@@ -1,0 +1,216 @@
+// Who runs, and who waits for a turn.
+//
+// Only so many requests run at once. One whose disk hangs keeps its turn until the disk is back, and nothing can take it away. So no
+// database may have all of them. **The last quarter of the turns is only for a database that holds less than half of what's still
+// free, rounded down.** The very last one is for a database that has none. With 64 turns, one database can have 48. If every one of
+// those hangs, the next can have 5, and the one after it 4. It takes eight databases that hang before another can't run anything.
+//
+// **A turn that's given back wakes the first in line that may have one.** Until that one is awake, any request that's already running can
+// take the turn first. That's quicker, because waking someone takes longer than many a request does. With 200 clients that each read one
+// row, giving every turn to whoever was first in line took a third to a half of the speed away. But whoever has waited for `PATIENT_NS`
+// comes before everyone who's younger, awake or not, so nobody is passed over for long.
+//
+// No more are woken than there are turns to take, whatever databases they wait for. Otherwise one turn could wake a thousand. So if
+// someone's awake already and hasn't looked yet, a turn that's given back wakes nobody else. When they look, they wake the next one.
+namespace hemolith.server
+
+/// Whose turns requests to `/manage` take. They wait for the disk that has the users. No database has this number.
+priv const NO_DATABASE: u32 = 0
+
+/// After this long in line, nobody else can take the turn first.
+priv const PATIENT_NS: u64 = 50_000_000
+
+struct Turns {
+    priv all: u64,
+    priv line: std.sync.Mutex<Line>,
+    /// What wakes each request that waits. No two use the same one at the same time. It's only opened while the line is locked, for
+    /// someone who's marked as woken or has just been given a turn. So outside the lock it can't be open for any other reason.
+    priv gates: Vec<std.sync.Semaphore>,
+}
+
+struct Line {
+    priv free: u64,
+    /// How many of those who wait are awake, or soon will be.
+    priv woken: u64 = 0,
+    /// Every database that has a turn or waits for one. The ones that have neither any more are used again for another database.
+    priv shares: Vec<Share>,
+    /// In the order they came.
+    priv waiting: Vec<InLine>,
+    /// The gates that nobody uses.
+    priv spare_gates: Vec<u64>,
+    /// The gates that have to be opened before the lock is given up.
+    priv to_open: Vec<u64> = [],
+}
+
+@derive(Copy)
+struct Share {
+    priv database: u32,
+    priv turns: u64 = 0,
+    priv waiting: u64 = 0,
+    /// How many of those are woken.
+    priv woken: u64 = 0,
+}
+
+@derive(Copy)
+struct InLine { priv share: u64, priv gate: u64, priv since: u64, priv is_woken: bool = false }
+
+/// How it went for someone who has looked whether it's their turn.
+@derive(Copy)
+struct Looked {
+    /// Whether their gate was opened for them.
+    priv was_open: bool,
+    /// Whether they have a turn now. `.None` means that they're still in line.
+    priv has_turn: Option<bool>,
+}
+
+/// `most_waiting` is how many requests can wait at once. Any more would be told that the server is busy.
+priv fn new_turns(all: u64, most_waiting: u64) -> Turns {
+    Turns { all, gates: [std.sync.Semaphore.new(0) for _ in 0..most_waiting], line: std.sync.Mutex.new(new_line(all, most_waiting)) }
+}
+
+priv fn new_line(all: u64, most_waiting: u64) -> Line { Line { free: all, shares: [], waiting: [], spare_gates: [i for i in 0..most_waiting] } }
+
+fn Turns.end(move t: Turns) {
+    let Turns { line, .. } = move t
+    let _ = std.sync.Mutex.into_inner(move line)
+}
+
+/// How many requests are running now.
+fn Turns.taken(t: Turns) -> u64 { t.all - t.line.with { mut line => line.free } }
+
+/// Which databases have turns now, and how many.
+fn Turns.shares(t: Turns) -> Vec<Share> { t.line.with { mut line => [s for s in line.shares if s.turns > 0] } }
+
+/// Where a database's share is. It makes one if there's none. While the database has a turn or waits for one, it stays there.
+fn Line.share_of(mut line: Line, database: u32) -> u64 {
+    let unused = line.shares.len()
+    for i in 0..line.shares.len() {
+        let s = line.shares[i]
+        if s.turns + s.waiting == 0 { unused = i } else if s.database == database { return i }
+    }
+    if unused == line.shares.len() { line.shares.push(Share { database }) } else { line.shares[unused] = Share { database } }
+    unused
+}
+
+/// How many more turns this database may have now, or at least one if it's more. The rule is at the top.
+fn Line.room_for(line: Line, all: u64, share: u64) -> u64 {
+    if line.free > all / 4 { return line.free - all / 4 }
+    if line.free > 0 && line.shares[share].turns < std.num.max(line.free / 2, 1) { 1 } else { 0 }
+}
+
+/// Takes a turn if this database may have one, or a place in the line. That's the number of its gate, or `.None` if the line is full.
+fn Line.come(mut line: Line, all: u64, database: u32, now: u64) -> (bool, Option<u64>) {
+    line.hand_out(all, now)
+    let i = line.share_of(database)
+    if line.room_for(all, i) > 0 {
+        line.free -= 1
+        line.shares[i].turns += 1
+        return (true, .None)
+    }
+    if line.spare_gates.is_empty() { return (false, .None) }
+    let gate = line.spare_gates.pop() ?? 0
+    line.waiting.push(InLine { share: i, gate, since: now })
+    line.shares[i].waiting += 1
+    (false, .Some(gate))
+}
+
+/// For someone who waits at this gate: whether they have a turn, or can have one now. With `give_up` they leave the line either way.
+fn Line.look(mut line: Line, all: u64, gate: u64, give_up: bool, now: u64) -> Looked {
+    // Whoever has waited too long comes first, and that can be the one who's looking.
+    line.hand_out(all, now)
+    let at: Option<u64> = .None
+    for i in 0..line.waiting.len() { if line.waiting[i].gate == gate { at = .Some(i) } }
+    // Whoever has gone from the line without leaving it has been given a turn.
+    let .Some(at) = at else { line.spare_gates.push(gate); return Looked { was_open: true, has_turn: .Some(true) } }
+    let w = line.waiting[at]
+    if w.is_woken { line.waiting[at].is_woken = false; line.shares[w.share].woken -= 1; line.woken -= 1 }
+    let can_have = line.room_for(all, w.share) > 0
+    if can_have || give_up {
+        line.leave(at)
+        line.spare_gates.push(gate)
+        if can_have { line.free -= 1; line.shares[w.share].turns += 1 }
+    }
+    line.hand_out(all, now)
+    Looked { was_open: w.is_woken, has_turn: if can_have || give_up { .Some(can_have) } else { .None } }
+}
+
+/// Takes someone out of the line.
+fn Line.leave(mut line: Line, at: u64) {
+    let w = line.waiting[at]
+    line.shares[w.share].waiting -= 1
+    if w.is_woken { line.shares[w.share].woken -= 1; line.woken -= 1 }
+    let _ = line.waiting.remove(at) ?? w
+}
+
+fn Line.take_back(mut line: Line, all: u64, database: u32, now: u64) {
+    let i = line.share_of(database)
+    line.free += 1
+    line.shares[i].turns -= 1
+    line.hand_out(all, now)
+}
+
+/// Gives a turn to everyone who has waited too long and may have one, and wakes as many others as there are turns left for.
+fn Line.hand_out(mut line: Line, all: u64, now: u64) {
+    let at: u64 = 0
+    while at < line.waiting.len() && line.free > 0 {
+        let w = line.waiting[at]
+        let is_due = now.saturating_sub(w.since) >= PATIENT_NS
+        // They're in the order they came, so nobody after this one is due either.
+        if !is_due && line.woken >= line.free { return }
+        let room = line.room_for(all, w.share)
+        if room > 0 && is_due {
+            line.leave(at)
+            line.free -= 1
+            line.shares[w.share].turns += 1
+            // If they were woken, their gate is open already, and they'll find that they have a turn.
+            if !w.is_woken { line.to_open.push(w.gate) }
+            continue
+        }
+        if !w.is_woken && line.shares[w.share].woken < room && line.woken < line.free {
+            line.waiting[at].is_woken = true
+            line.shares[w.share].woken += 1
+            line.woken += 1
+            line.to_open.push(w.gate)
+        }
+        at += 1
+    }
+}
+
+/// Waits for a turn until then, or until the server is stopping. Whoever gets one has to give it back. `waited` becomes true if there
+/// was none straight away.
+fn Turns.take(t: Turns, database: u32, until: u64, mut waited: bool, phase_now: || -> u32) -> bool needs { std.sys.Clock } {
+    let (got, gate) = t.line.with { mut line =>
+        let came = line.come(t.all, database, std.sys.Clock.now())
+        t.open_gates(mut line)
+        came
+    }
+    if got { return true }
+    waited = true
+    let .Some(mine) = gate else { return false }
+    loop {
+        let left = until.saturating_sub(std.sys.Clock.now())
+        let woke = t.gates[mine].acquire_timeout(1, std.time.nanos(std.num.min(left, LOOK_NS)))
+        if t.look(mine, woke, until, phase_now) is .Some(yes) { return yes }
+    }
+}
+
+/// Looks once whether there's a turn for whoever waits at this gate. `woke` is whether they came through it.
+fn Turns.look(t: Turns, gate: u64, woke: bool, until: u64, phase_now: || -> u32) -> Option<bool> needs { std.sys.Clock } {
+    t.line.with { mut line =>
+        let now = std.sys.Clock.now()
+        let looked = line.look(t.all, gate, now >= until || phase_now() >= FINISHING, now)
+        t.open_gates(mut line)
+        // It was opened just after they stopped waiting for it, or just now. Whoever uses it next has to find it shut.
+        if looked.was_open && !woke { let _ = t.gates[gate].try_acquire(1) }
+        looked.has_turn
+    }
+}
+
+fn Turns.give_back(t: Turns, database: u32) needs { std.sys.Clock } {
+    t.line.with { mut line => line.take_back(t.all, database, std.sys.Clock.now()); t.open_gates(mut line) }
+}
+
+fn Turns.open_gates(t: Turns, mut line: Line) {
+    for gate in line.to_open { t.gates[gate].release(1) }
+    line.to_open.clear()
+}

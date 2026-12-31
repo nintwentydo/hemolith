@@ -1,0 +1,211 @@
+// From what `hemolith.run` has to what's sent: parameters on the way in, and columns, values and refusals on the way out.
+namespace hemolith.engine
+
+/// What the request sent for each `$name`, with whatever type it came with. Only text that was sent on its own can take the type of what it meets.
+priv fn read_params(given: [hemolith.wire.Parameter]) -> hemolith.run.Params {
+    let params = hemolith.run.Params.new()
+    for p in given { params.set(p.name.clone(), read_param(p.value)) }
+    params
+}
+
+priv fn read_param(given: hemolith.wire.Given) -> hemolith.run.Param {
+    match given {
+        .Plain(text) => .Text(text.clone()),
+        .Value(v) => .Exact(v.clone()),
+        .Choice(text) => .Choice(text.clone()),
+        .Row { table, id } => .Row { table: table.clone(), id },
+    }
+}
+
+priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType {
+    match t {
+        .Null => .Null,
+        .Text => .Text,
+        .Bool => .Bool,
+        .Bytes => .Bytes,
+        .Json => .Json,
+        .Enum(_) => .Enum,
+        .Int => .Int,
+        .Decimal(places) => .Decimal(places),
+        .Float => .Float,
+        .Date => .Date,
+        .Time => .Time,
+        .Timestamp => .Timestamp,
+        // `run` never gives a whole row as a column.
+        .Id(_) | .Row(_) => .Id,
+        .TableAndId(_) => .TableAndId,
+        .List(items) => .List([column_type(item) for item in items]),
+    }
+}
+
+/// How many rows to write between two calls to `send`, unless they're long.
+priv const ROWS_BETWEEN_SENDS: u64 = 16
+
+/// Once this much is waiting, it's time to call `send`, however few rows that is. One row can have megabytes of text, and all that's
+/// waiting is in memory.
+priv const MOST_WAITING_BYTES: u64 = 1_048_576
+
+/// Whether to call `send` after this row, counted from 0.
+fn is_time_to_send(row: u64, waiting_bytes: u64) -> bool {
+    row % ROWS_BETWEEN_SENDS == ROWS_BETWEEN_SENDS - 1 || waiting_bytes >= MOST_WAITING_BYTES
+}
+
+/// Writes every row. `after_some` is called now and then, and stops it by giving an error.
+priv fn write_rows(a: hemolith.run.Answer, mut w: hemolith.wire.AnswerWriter, after_some: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
+    let columns = [hemolith.wire.Column { name: c.heading.clone(), kind: column_type(c.kind) } for c in a.columns]
+    w.columns(columns)?
+    for row in 0..a.row_count() {
+        w.begin_row()?
+        for column in 0..a.columns.len() { write_shown(mut w, a, a.cell(row, column))? }
+        w.end_row()?
+        if is_time_to_send(row, w.ready_len()) { tell(after_some(mut w))? }
+    }
+}
+
+priv fn tell(move stop: Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { match move stop { .Some(e) => fail e, .None => () } }
+
+/// Lists are only as deep as the query that made them, and the parser limits that.
+priv fn write_shown(mut w: hemolith.wire.AnswerWriter, a: hemolith.run.Answer, shown: hemolith.run.Shown) fails { hemolith.wire.Error } {
+    match shown {
+        .Missing => w.missing()?,
+        .Text(x) => w.text(x)?,
+        .Choice(x) => w.choice(x)?,
+        .Json(x) => w.json(x)?,
+        .Bytes(x) => w.bytes(x)?,
+        .Bool(x) => w.bool(x)?,
+        .Int(x) => w.int(x)?,
+        .Decimal(x) => w.decimal(x)?,
+        .Float(x) => w.float(x)?,
+        .Date(x) => w.date(x)?,
+        .Time(x) => w.time(x)?,
+        .Timestamp(x) => w.timestamp(x)?,
+        .Id(x) => w.id(x)?,
+        .TableAndId { table: .Some(name), id } => w.id_in(std.text.from_utf8_lossy(name), id)?,
+        // The table is one that this login can't see.
+        .TableAndId { table: .None, id } => w.id_in_hidden(id)?,
+        .List(place) => {
+            w.begin_list()?
+            for at in 0..place.count {
+                // An item with one value stands by itself.
+                if place.width != 1 { w.begin_item()? }
+                for part in 0..place.width { write_shown(mut w, a, a.item(place, at, part))? }
+                if place.width != 1 { w.end_item()? }
+            }
+            w.end_list()?
+        },
+    }
+}
+
+// --- Refusals -------------------------------------------------------------------------------------------
+
+/// The text couldn't be read as a request.
+priv fn unreadable(e: hemolith.query.Error) -> hemolith.wire.Error {
+    let r = hemolith.wire.Error.new(.BadRequest, e.code.name(), e.message)
+        .with_position(hemolith.wire.Position { start: e.start, end: e.end, line: e.line, column: e.column })
+    if e.correction is .Some(text) { r.with_detail("correction", text) } else { r }
+}
+
+/// A refusal from `run`, in the form that's sent. `text` is the request's own.
+priv fn refused(e: hemolith.run.Error, text: str, row_limit: Option<u64>) -> hemolith.wire.Error {
+    // `run` says what to do now. The words for the same trouble before a write would be wrong, because they say that nothing changed.
+    // A write ID that is too old has its own code, and its words never say that.
+    let r = if e.maybe_done && !(e.kind is .WriteExpired) { hemolith.wire.Error.new(.Broken, code_of(e), e.message).with_maybe_done() } else { in_other_words(e, row_limit) }
+    if e.at is .Some(span) { r.with_position(place(text, span)) } else { r }
+}
+
+/// Some things have another code over HTTP. The trouble with storage keeps its own here, because after a write it isn't the same trouble.
+priv fn code_of(e: hemolith.run.Error) -> str {
+    match e.kind {
+        .SchemaChanged => "structure_changed",
+        .TimeLimit => "out_of_time",
+        .RowLimit => "too_many_rows",
+        .ReplyTooLong => "reply_too_big",
+        _ => e.code(),
+    }
+}
+
+priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolith.wire.Error {
+    let message = e.message
+    match e.kind {
+        .WriteExpired => hemolith.wire.write_id_too_old(message),
+        .WriteIdReused => hemolith.wire.write_id_reused(),
+        .BadWriteId => hemolith.wire.write_id_too_new(message),
+        .SchemaChanged => hemolith.wire.structure_changed(message),
+        .ReplyTooLong => hemolith.wire.Error.new(.Limit, code_of(e), message),
+        .DeleteBlocked => {
+            let blockers = [hemolith.wire.Blocker { table: b.table.clone(), field: b.field.clone(), count: b.count, first: b.first.clone() } for b in e.blockers]
+            hemolith.wire.delete_blocked(message, blockers, e.hidden_blockers)
+        },
+        // The server has the same limit, but it only sees the rows after they've been saved.
+        .RowLimit if row_limit.is_some() => hemolith.wire.Error.new(.Limit, code_of(e), "The answer has more than the ${row_limit ?? 0} rows that row_limit allows."),
+        .RowLimit | .TimeLimit => hemolith.wire.Error.new(.Limit, code_of(e), message),
+        .Storage(code) => match code {
+            "disk_full" => hemolith.wire.disk_full(message),
+            "write_too_large" => hemolith.wire.Error.new(.Limit, code, message),
+            "database_stopped" => shut_for_now("This database"),
+            "change_needs_every_row" => hemolith.wire.Error.new(.BadRequest, code, "This has to read every row of a table that already has some, and Hemolith can't do that yet. Nothing was changed."),
+            _ => hemolith.wire.Error.new(.Broken, code, message),
+        },
+        _ => hemolith.wire.Error.new(kind_of(e.kind), e.code(), message),
+    }
+}
+
+priv fn kind_of(kind: hemolith.run.Error.Kind) -> hemolith.wire.Error.Kind {
+    match kind {
+        .MissingPermission => .NotAllowed,
+        // It depends on what's saved, so the same request could work another time.
+        .IdTaken | .NotOne | .UniqueClash | .MissingRow | .DeleteBlocked | .NotEmpty | .DoesNotFit | .LosesData => .Conflict,
+        .WorkLimit | .MemoryLimit | .RowLimit | .TimeLimit | .ReplyTooLong => .Limit,
+        .Damaged | .Storage(_) => .Broken,
+        _ => .BadRequest,
+    }
+}
+
+/// Where a stretch of the text is. Lines and columns count from 1, and a column is a character.
+priv fn place(text: [u8], span: hemolith.query.Span) -> hemolith.wire.Position {
+    let line: u64 = 1
+    let column: u64 = 1
+    let start = std.num.min(span.start.to_u64(), text.len())
+    for b in text[..start] {
+        if b == '\n' {
+            line += 1
+            column = 1
+        } else if (b & 0xc0) != 0x80 { column += 1 }
+    }
+    hemolith.wire.Position { start, end: std.num.clamp(span.end.to_u64(), start, text.len()), line, column }
+}
+
+/// Says which one it is, because someone who asked for a list of roles named none. Whoever gets this may know that it's there.
+priv fn unavailable(name: str, health: Health) -> hemolith.wire.Error {
+    let it = "The database '$name'"
+    match health { .Broken(why) => shut(it, why), .Waiting(why) => waiting(it, why), .Fine | .Opening => shut_for_now(it) }
+}
+
+/// The database's disk failed a moment ago and a keeper is opening it again, or the server has just started.
+priv fn shut_for_now(it: str) -> hemolith.wire.Error {
+    hemolith.wire.Error.new(.Busy, "database_unavailable", "$it is being opened. This request changed nothing. Send it again in a moment.")
+}
+
+/// Its disk won't let a keeper open it, and the keeper will try again.
+priv fn waiting(it: str, why: str) -> hemolith.wire.Error {
+    hemolith.wire.Error.new(.Busy, "database_unavailable", "$it can't be opened just now: $why. The server is going to try again. This request changed nothing. Send it again in a moment.")
+}
+
+/// The database can't be used at all until someone does something about it.
+priv fn shut(it: str, why: str) -> hemolith.wire.Error {
+    hemolith.wire.Error.new(.Broken, "database_unavailable", "$it can't be used now: $why. This request changed nothing.")
+}
+
+priv fn not_there(name: str) -> hemolith.wire.Error {
+    // The same words as the server's own, for a database that went after the server had looked.
+    hemolith.wire.Error.new(.NotFound, "unknown_database", "There's no database '${if name.len() <= MAX_NAME_BYTES { name.clone() } else { "with that name" }}' that this login can use.")
+}
+
+/// Trouble before a request has begun, so nothing was changed.
+priv fn not_begun(e: hemolith.tables.Error) -> hemolith.wire.Error {
+    match e {
+        .Store { error: .Stopped } => shut_for_now("This database"),
+        .Store { error: .TooManySessions } => hemolith.wire.Error.new(.Busy, "too_busy", "Too many requests are using this database. Try again soon."),
+        _ => hemolith.wire.Error.new(.Broken, e.code(), "This database couldn't be read: $e. Nothing was changed."),
+    }
+}

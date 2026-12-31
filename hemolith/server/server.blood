@@ -9,13 +9,16 @@
 /// | `rights.blood` | what a login may do, and whose write it is |
 /// | `room.blood` | what requests share: memory, and how many run at once |
 /// | `connection.blood` | one connection, on one thread, from start to end |
+/// | `turns.blood` | whose turn it is to run, so that one database can't stop the others |
 /// | `run.blood` | running a request and sending its answer |
 /// | `management.blood` | managing users, roles and databases, and the service behind that |
 /// | `users.blood` | the users and roles that every request is checked against |
 /// | `upkeep.blood` | what the database needs done beside requests |
+/// | `heap.blood` | how much freed memory may stay with the server |
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
 /// | `log.blood` | the log, which nothing ever waits for |
+/// | `ending.blood` | ending when a disk doesn't answer |
 /// | `setup.blood` | making the first admin |
 ///
 /// **One thread owns each connection**, reads its requests, runs them and writes the answers. So a slow
@@ -59,12 +62,12 @@ pub shareable service Database {
     /// to `read_request`, `change_request` and `change_request_once` as their `may`. Never ask the users and
     /// roles again, not even for a new try, or one request could mix old permissions with new ones.
     ///
-    /// **Call `send` after each batch of rows, and at least every 100 ms while there are no rows.** It
-    /// costs about as much as reading a clock when there's nothing to do. It sends what's ready once
+    /// **Call `send` after each batch of rows, sooner once the batch passes 1 MiB, and at least every 100 ms while there are no rows.**
+    /// It costs about as much as reading a clock when there's nothing to do. It sends what's ready once
     /// there's enough of it, and waits if the client reads slowly. If it gives back an error, undo
-    /// everything and fail with that error: the time is up, the client has gone, there are too many rows
-    /// or the server is stopping. **Never save that error as the reply to a write.** The write wasn't
-    /// refused, it was only stopped, and sending it again has to be able to work.
+    /// everything and fail with that error: the time is up, the client has gone, there are too many rows, the answer has no room
+    /// beside others that wait for their readers, or the server is stopping. **Never save that error as the reply to a write.** The
+    /// write wasn't refused, it was only stopped, and sending it again has to be able to work.
     ///
     /// **A client that closes its side has gone,** even if it could still read. HTTP lets a client do that, but
     /// from here it looks the same as one that crashed. `send` says so, and the client gets no answer.
@@ -72,7 +75,8 @@ pub shareable service Database {
     /// **Do these in this order, once the last row is written:**
     ///
     /// 1. `answer.finish()`, which fails if the answer isn't whole. With `work.once` it's `finish_to_save()`.
-    /// 2. `send`, for the last time. It's the last chance for any of those to stop the request.
+    /// 2. `send`, for the last time. It's the last chance for any of those to stop the request. It also makes sure that there's room
+    ///    for the answer until the client has read it.
     /// 3. Save.
     ///
     /// After saving, don't write to the answer or call `send`. If something can't work in that order:
@@ -131,6 +135,8 @@ pub shareable service Database {
     ///
     /// The memory for reading the text is set aside before this is called and given back when it returns.
     /// Memory for anything else, such as sorting and grouping, isn't counted here.
+    ///
+    /// Most of what it frees usually goes back to the machine within a second or so, or once [[Database.upkeep]] returns. See `heap.blood`.
     fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
         fails { hemolith.wire.Error }
 
@@ -141,10 +147,12 @@ pub shareable service Database {
     /// calls this straight away. When the server stops, the last request ends, then this is called once more, and
     /// then [[serve]] returns. Nothing uses the database after that.
     ///
-    /// **Requests go on while it runs, however long it takes.** Only stopping waits for it.
+    /// **Requests go on while it runs, however long it takes.** Stopping waits for it, and so does giving back the
+    /// memory that requests have freed.
     ///
     /// **When it fails, the server logs the message and calls it again.** The same failure is logged once a minute
     /// at most. People who may not see the data can read the log, so never quote any data in the message.
+    /// With `is_warning` nothing failed, and the server only logs the message.
     fn upkeep() fails { UpkeepError }
 }
 
@@ -154,8 +162,10 @@ pub struct StartError { pub message: str }
 
 /// Threads that tell a connection there's no room for it.
 priv const TURNING_AWAY: u64 = 4
-/// Those, the one that calls `upkeep`, and the one that writes the log.
-priv const OTHER_THREADS: u64 = TURNING_AWAY + 2
+/// Those, the one that calls `upkeep`, the one that writes the log, and the one that ends the program when stopping takes too long.
+priv const OTHER_THREADS: u64 = TURNING_AWAY + 3
+/// The one that calls [[serve]], and room for a few that the program around it has, such as those that look after the databases.
+priv const THREADS_BESIDES: u64 = 8
 
 /// What every connection shares.
 priv struct Shared {
@@ -168,10 +178,15 @@ priv struct Shared {
     priv started: std.sync.Atomic<u64>,
     /// Has one to give once the last request has ended.
     priv over: std.sync.Semaphore,
+    /// Has one to give once everything has been told to stop, and another one once it has.
+    priv stopping: std.sync.Semaphore,
+    priv stopped: std.sync.Semaphore,
     priv log: Log,
     /// Whether new connections can be taken.
     priv taking: std.sync.Mutex<Trouble>,
     priv free: Free,
+    /// Whether a request has ended since the last [[trim]].
+    priv leftovers: std.sync.Atomic<bool>,
 }
 
 // The phases, in order.
@@ -186,36 +201,45 @@ priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 /// Serves until SIGINT or SIGTERM, then lets running requests finish and returns. A second signal stops
 /// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use.
 ///
-/// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`.
+/// **If something still can't stop, this doesn't return.** A request that waits for a disk that doesn't answer is one. Five seconds after
+/// everything was told to stop, the log says what it was, and the program ends with 1. See `ending.blood`.
+///
+/// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`. Call it once. If the program has
+/// threads of its own before this, use [[get_ready]] and [[serve_ready]] instead.
 pub fn serve(settings: Settings)
-    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Database, Management, Malloc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+    fails { StartError } {
+    let ready = get_ready(settings)?
+    defer ready.close()
+    serve_ready(settings, ready)?
+}
+
+/// [[serve]], after [[get_ready]] with the same settings.
+pub fn serve_ready(settings: Settings, ready: view Prepared)
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { StartError } {
     let address = check_settings(settings)?
-    // And this one, with one to spare.
-    let threads = settings.connections + OTHER_THREADS + 2
-    if threads > std.tasks.Tasks.carrier_limit() {
-        fail StartError { message: "This machine allows ${std.tasks.Tasks.carrier_limit()} threads, and ${settings.connections} connections need $threads. Lower the number of connections." }
-    }
     if !Database.has_admin() {
         fail StartError { message: "There's no admin yet, so nobody could log in. Make one first: ${settings.setup_command}" }
     }
-    make_room_for_files(settings)?
-    // Before any threads start, so that they all leave these signals to this one.
-    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Usr1]) catch { e => fail cannot("watch for signals", e) }
-    defer { std.sys.Signals.close(move signals) ?? () }
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail cannot("listen on ${address.text()}", e) }
     let port = std.sys.Net.local_port(listener) ?? address.port()
     let shared = Shared {
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
-        over: std.sync.Semaphore.new(0), log: new_log(), taking: new_taking(), free: all_free(settings),
+        over: std.sync.Semaphore.new(0), stopping: std.sync.Semaphore.new(0), stopped: std.sync.Semaphore.new(0),
+        log: new_log(), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
     }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
     let all_started = false
+    let failed: Option<StartError> = .None
+    say_limits(shared.log, ready.has_limits)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let writer = fork { write_lines(shared.log, shared.started) }
+        // Before anything that can wait for a disk.
+        let ending = fork { see_it_end(shared) }
         let upkeep = fork { keep_up(shared) }
         for _ in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
@@ -223,9 +247,8 @@ pub fn serve(settings: Settings)
         // started, a thread gets its share like any other. So they all start before anyone can ask for anything.
         all_started = wait_for_threads(shared, settings.connections + OTHER_THREADS)
         if all_started {
-            say_listening(shared, address.with_port(port))
-            let accepting = try accept_until_told(listener, signals, waiting, extra, shared)
-            if accepting is .Err(e) { say(shared.log, "Can't accept connections: ${e.kind.message()}") }
+            let accepting = try accept_until_told(listener, address.with_port(port), ready.signals, waiting, extra, shared)
+            if accepting is .Err(e) { failed = .Some(cannot("accept connections", e)) }
         }
         shared.phase.store(FINISHING, .Release)
         // New clients get a refusal from the machine rather than a wait.
@@ -235,29 +258,61 @@ pub fn serve(settings: Settings)
         say(shared.log, "Stopping")
         let until = std.sys.Clock.now() + settings.stop_time_ms * MS
         while shared.open.load(.Acquire) > 0 && std.sys.Clock.now() < until {
-            if must_stop(std.sys.Signals.wait(signals, .Some(20 * MS)) ?? .None, shared) { break }
+            if must_stop(std.sys.Signals.wait(ready.signals, .Some(20 * MS)) ?? .None, shared) { break }
         }
         shared.phase.store(STOPPING, .Release)
+        shared.stopping.release(1)
         for t in move tasks { std.tasks.Task.join_ok(move t) }
         shared.over.release(1)
         std.tasks.Task.join_ok(move upkeep)
+        shared.stopped.release(1)
+        std.tasks.Task.join_ok(move ending)
         say(shared.log, "Stopped")
         shared.log.ended.store(true, .Release)
+        // The log can be on a disk that doesn't answer, and then the writer never ends.
+        if !shared.log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS)) { std.sys.Process.exit(1) }
         std.tasks.Task.join_ok(move writer)
     }
     std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
-    let Shared { log, taking, .. } = move shared
+    let Shared { log, taking, free, .. } = move shared
     end_log(move log)
     let _ = std.sync.Mutex.into_inner(move taking)
+    end_free(move free)
     if !all_started {
         fail StartError { message: "This machine didn't start the ${settings.connections + OTHER_THREADS} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
     }
+    // Whoever started the server has to hear that it never served anyone.
+    if move failed is .Some(e) { fail e }
 }
 
-/// Files the server can have open besides those of its connections: ones it's turning away, and what the
-/// database itself needs.
-priv const OTHER_FILES: u64 = 256
+/// What [[get_ready]] did. Close it once every thread has ended.
+pub linear struct Prepared { priv signals: std.sys.SignalWatcher, priv has_limits: bool }
+
+pub fn Prepared.close(move p: Prepared) needs { std.sys.Signals } {
+    let Prepared { signals, .. } = move p
+    std.sys.Signals.close(move signals) ?? ()
+}
+
+/// Does what has to be done before any threads start. [[serve]] does this itself. A program that starts threads of its own first
+/// calls this before them, and then [[serve_ready]].
+///
+/// - Every thread that starts afterwards leaves the signals to the server. Without that, Linux could give one to a thread that isn't
+///   waiting for it, and the program would end there and then, with requests still running.
+/// - It makes room for every file the server could open, and limits how much freed memory the C library keeps. Neither goes well with
+///   threads running.
+/// - It refuses if Linux doesn't allow enough threads. When Blood can't start a thread for a task, it can run the task right where it was
+///   started. If that's one that only ends when the server does, the server never starts, and never says why.
+pub fn get_ready(settings: Settings) -> Prepared needs { Malloc, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { StartError } {
+    let _ = check_settings(settings)?
+    let threads = settings.connections + OTHER_THREADS + THREADS_BESIDES
+    if threads > std.tasks.Tasks.carrier_limit() {
+        fail StartError { message: "This machine allows ${std.tasks.Tasks.carrier_limit()} threads, and ${settings.connections} connections need $threads. Lower the number of connections." }
+    }
+    make_room_for_files(settings)?
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Usr1]) catch { e => fail cannot("watch for signals", e) }
+    Prepared { signals: move signals, has_limits: limit_kept_memory() { limit, value => set_limit(limit, value) } }
+}
 
 /// Opens as many files as the server could ever need, then closes them all.
 ///
@@ -267,7 +322,7 @@ priv const OTHER_FILES: u64 = 256
 /// gets shorter, so this makes it long enough before there's anyone to keep waiting.
 priv fn make_room_for_files(settings: Settings) needs { std.sys.Poll } fails { StartError } {
     // Each connection has the connection itself, what watches it, and a file that Blood wakes that with.
-    let wanted = 3 * settings.connections + OTHER_FILES
+    let wanted = 3 * settings.connections + settings.other_files
     let open: Vec<std.sys.Poller> = []
     let stopped: Option<std.sys.IoError> = .None
     while open.len() < wanted && stopped.is_none() {
@@ -279,7 +334,7 @@ priv fn make_room_for_files(settings: Settings) needs { std.sys.Poll } fails { S
     let got = open.len()
     for p in mut open { std.sys.Poll.close(mut p) ?? () }
     if stopped is .Some(e) {
-        fail StartError { message: "${settings.connections} connections need $wanted open files, and this machine stopped at $got: ${e.kind.message()}. Raise the limit on open files, or lower the number of connections." }
+        fail StartError { message: "${settings.connections} connections need $wanted open files besides the ones there are, and this machine stopped at $got: ${e.kind.message()}. Raise the limit on open files, or lower the number of connections." }
     }
 }
 
@@ -307,9 +362,9 @@ priv const MS: u64 = 1_000_000
 
 priv fn cannot(what: str, e: std.sys.IoError) -> StartError { StartError { message: "Can't $what: ${e.kind.message()}" } }
 
-/// Hands each new connection to a thread until a signal comes. Nothing that goes wrong with one
-/// connection, or with accepting, ends this.
-priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
+/// Hands each new connection to a thread until a signal comes. It only fails before it has said that the server is listening. After
+/// that, nothing that goes wrong with one connection, or with accepting, ends this.
+priv fn accept_until_told(listener: std.os.Fd, address: std.sys.SocketAddr, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
                           extra: std.sync.Channel<std.os.Fd>, shared: Shared)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
@@ -319,6 +374,8 @@ priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, w
     if std.sys.Signals.poll_fd(signals) is .Some(watched) {
         std.sys.Poll.register_fd(mut poll, watched, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     }
+    // Whoever started the server waits for this, so everything that can fail comes before it.
+    say_listening(shared, address)
     let events: Vec<std.sys.PollEvent> = []
     let in_a_row: u64 = 0
     while true {

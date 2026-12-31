@@ -1,0 +1,257 @@
+/// The highest row number of a table. A big walk decides from it how much memory to take, so it has to be the same answer for the same
+/// rows, and a read that goes wrong can't look like an empty table.
+namespace hemolith.tables
+
+/// Enough rows with this much text to fill many pages.
+priv const PLENTY: u64 = 300
+priv fn long_text() -> str { "x".repeat(500) }
+
+/// Asks twice, and compares with the last row that a scan finds.
+priv fn top_is(table: u32, want: Option<u64>) needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    assert hemolith.run.Rows.highest(table)? == want
+    let rows = hemolith.run.RowBatch.new()
+    rows.reset(PLENTY * 2, 10_000_000)
+    assert !hemolith.run.Rows.scan(table, .None, mut rows)?
+    let last: Option<u64> = if rows.len() == 0 { .None } else { .Some(rows.number(rows.len() - 1)) }
+    assert last == want
+    assert hemolith.run.Rows.highest(table)? == want
+}
+
+/// The same question from a moment of its own.
+priv fn top_now(mut s: Session, want: Option<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } { top_is(number_of_table(m.schema(), "T"), want)? }
+}
+
+/// Saves rows with these IDs.
+priv fn add_rows(mut s: Session, ids: [u64]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        for i in 0..ids.len {
+            if i % 50 == 0 { begin_now()? }
+            let _ = put_row(m.schema(), "T", ids[i], [("body", .Text(long_text()))])?
+            if i % 50 == 49 || i + 1 == ids.len { save_it()? }
+        }
+    }
+}
+
+test "reads: the highest row number only changes when the rows do" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            top_now(mut s, .None)?
+            add_rows(mut s, [i for i in 1..=PLENTY])?
+            top_now(mut s, .Some(PLENTY))?
+            {
+                let m = s.start()?
+                defer m.close()
+                let t = number_of_table(m.schema(), "T")
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    top_is(t, .Some(PLENTY))?
+                    // A third of the table goes from the end, so there's a long way to the highest one that's left.
+                    let _ = remove(m.schema(), "T", [i for i in 201..=PLENTY], PLENTY)?
+                    top_is(t, .Some(200))?
+                    hemolith.run.Changes.undo()
+                    top_is(t, .Some(PLENTY))?
+                    begin_now()?
+                    let _ = remove(m.schema(), "T", [i for i in 201..=PLENTY], PLENTY)?
+                    save_it()?
+                }
+            }
+            top_now(mut s, .Some(200))?
+            s.tidy()?
+            top_now(mut s, .Some(200))?
+        }
+        // Opened again, with nothing read yet.
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let other = db.open_session()?
+        defer other.close()
+        top_now(mut s, .Some(200))?
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let t = number_of_table(schema, "T")
+            provide { Tables.Stored(m) } {
+                top_is(t, .Some(200))?
+                // Someone else saves rows and tidies up. This moment still sees the rows it started with.
+                add_rows(mut other, [1000, 1001])?
+                top_is(t, .Some(200))?
+                other.tidy()?
+                top_is(t, .Some(200))?
+                // A request that changes things sees the newest rows, and then its own.
+                begin_now()?
+                let top = hemolith.run.Rows.highest(t)? ?? 0
+                assert top > PLENTY
+                top_is(t, .Some(top))?
+                let new = put_row(schema, "T", 2000, [])?
+                assert new > top
+                top_is(t, .Some(new))?
+                let _ = remove(schema, "T", [new], 1)?
+                top_is(t, .Some(top))?
+                let _ = remove(schema, "T", [top, 1], 2)?
+                top_is(t, .Some(top - 1))?
+                hemolith.run.Changes.undo()
+                top_is(t, .Some(200))?
+                // With every row gone, there isn't one. With one new row, there is.
+                begin_now()?
+                let _ = remove(schema, "T", [i for i in 1..=top], PLENTY)?
+                top_is(t, .None)?
+                let last = put_row(schema, "T", 2001, [])?
+                top_is(t, .Some(last))?
+                hemolith.run.Changes.undo()
+            }
+        }
+    }
+}
+
+/// Whether the disk can be read.
+priv shareable service Blinder {
+    fn blind(is_blind: bool)
+    fn is_blind() -> bool
+}
+
+priv layer Blinding: Blinder {
+    let state: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn blind(is_blind: bool) { std.sync.Shared.with_mutex(state) { mut b => b = is_blind } }
+    fn is_blind() -> bool { std.sync.Shared.with_mutex(state) { mut b => b } }
+}
+
+/// Files in memory that can't be read while the disk is blind.
+priv layer BlindFs: std.sys.Fs needs { std.sys.Fs, Blinder } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if Blinder.is_blind() { fail std.sys.io(.Other { code: 5 }, "read") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "reads: a read that fails doesn't make a table look empty" {
+    provide { std.sys.MemFs, Blinding, BlindFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            add_rows(mut s, [i for i in 1..=PLENTY])?
+            // Otherwise opening would find the rows in the log, and have them in memory already.
+            s.tidy()?
+        }
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let t = number_of_table(m.schema(), "T")
+        provide { Tables.Stored(m) } {
+            Blinder.blind(true)
+            for _ in 0..2 { assert (try hemolith.run.Rows.highest(t)) is .Err(e) && e.code == "disk_error" }
+            Blinder.blind(false)
+            top_is(t, .Some(PLENTY))?
+            begin_now()?
+            // This session has a request open, so a second one can't read through it.
+            let another = provide { Tables.Stored(m) } { try hemolith.run.Rows.highest(t) }
+            assert another is .Err(e) && e.code == "busy"
+            let _ = put_row(m.schema(), "T", 5000, [])?
+            save_it()?
+            assert (try hemolith.run.Rows.highest(t)) == Result<Option<u64>, hemolith.run.ReadError>.Err(fault("request_over", 0))
+        }
+    }
+}
+
+test "reads: a row or an index entry whose number is damaged is an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [["n"]], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (t, rule) = {
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "T", 1, [("n", .Int(1))])?
+                save_it()?
+            }
+            (number_of_table(m.schema(), "T"), m.schema().tables()[0].uniques[0].number)
+        }
+        // After every real row.
+        for key in [[1u8].to_vec(), [255u8; 8].to_vec()] {
+            meddle(s, rows_tree(t), key, .Some([]))?
+            {
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    assert (try hemolith.run.Rows.highest(t)) == Result<Option<u64>, hemolith.run.ReadError>.Err(fault("damaged_row", 0))
+                }
+            }
+            meddle(s, rows_tree(t), key, .None)?
+        }
+        let last: u64 = 0
+        // Row 0 has the value that a new row wants. There's no such row, so nobody can say if the two clash.
+        let entry: Vec<u8> = []
+        hemolith.value.push_key(mut entry, .Int(5), .Int, false)?
+        meddle(s, index_tree(rule), both(entry, number_key(0)), .Some([]))?
+        {
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "T", 2, [("n", .Int(5))])?
+                assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(.Failed(fault("damaged_entry", index_tree(rule))))
+                hemolith.run.Changes.undo()
+                begin_now()?
+                last = put_row(m.schema(), "T", 2, [("n", .Int(6))])?
+                save_it()?
+            }
+        }
+        top_now(mut s, .Some(last))?
+    }
+}
+
+test "reads: a link whose other end is damaged is an error, and not a link to nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("L", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.Between { a: "a", b: "b" }))])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (p, link, one, tree) = {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            let one: u64 = 0
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                one = put_row(schema, "P", 1, [])?
+                let _ = put_row(schema, "P", 2, [])?
+                let _ = put_row(schema, "L", 11, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))])?
+                save_it()?
+            }
+            (p, index_of(schema, "L", "a"), one, links_tree(std.num.min(index_of(schema, "L", "a"), index_of(schema, "L", "b"))))
+        }
+        // The row at the other end, and which end this one is. Nothing at all can't say that.
+        for (value, is_damaged) in [([0u8; 8].to_vec(), true), ([1u8, 2, 3].to_vec(), true), ([9u8, 0, 0, 0, 0, 0, 0, 0].to_vec(), false)] {
+            meddle(s, tree, both(number_key(one), number_key(1)), .Some(value.clone()))?
+            let m = s.start()?
+            defer m.close()
+            let numbers = hemolith.run.NumberBatch.new()
+            numbers.reset(5)
+            provide { Tables.Stored(m) } {
+                let got = try hemolith.run.Rows.links(link, hemolith.run.RowAt { table: p, number: one }, .None, mut numbers)
+                assert got == (if is_damaged { Result<bool, hemolith.run.ReadError>.Err(fault("damaged_entry", tree)) } else { .Ok(false) })
+            }
+        }
+    }
+}

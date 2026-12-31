@@ -768,12 +768,12 @@ test "threads: a full check can still read what gets replaced while it runs" {
     }
 }
 
-/// Lets the held flush fail once a tidy-up has written its pages and wants to flush them.
-priv fn lets_it_fail(db: Store, shows_lost: bool) -> bool needs { std.sys.Fs, Drive, std.tasks.Tasks } {
+/// Lets the held flush go on once a tidy-up has written its pages and wants to flush them. These are the faults from then on.
+priv fn lets_go_late(db: Store, faults: Faults) -> bool needs { std.sys.Fs, Drive, std.tasks.Tasks } {
     for _ in 0u64..500 { if db.stats().unwritten > 0 { a_moment() } }
     let ready = db.stats().unwritten == 0
     for _ in 0u64..3 { a_moment() }
-    Drive.set_faults(Faults { flush: 1, shows_lost })
+    Drive.set_faults(faults)
     Drive.let_go()
     ready
 }
@@ -804,7 +804,7 @@ test "threads: a tidy-up doesn't trust its own flush after somebody else's faile
                 scope {
                     let saver = fork { saves_one(db, "new", "v") }
                     Drive.wait_for_hold()
-                    let other = fork { lets_it_fail(db, shows_lost) }
+                    let other = fork { lets_go_late(db, Faults { flush: 1, shows_lost }) }
                     tidied = (try finish_tidy(s, log, move t)).is_ok()
                     ready = std.tasks.Task.join_ok(move other)
                     saved = std.tasks.Task.join_ok(move saver)
@@ -821,6 +821,62 @@ test "threads: a tidy-up doesn't trust its own flush after somebody else's faile
             is_healthy(s)?
         }
     }
+}
+
+/// The same, but that flush works. It began before the tidy-up wrote its pages, so it says nothing about them, and the tidy-up has to flush
+/// them itself before it writes its root. The power goes at every moment after that flush.
+test "threads: a tidy-up doesn't count on a flush that began before its pages were written" {
+    let (power, tidied) = (2u64, false)
+    while !tidied {
+        // Some of these keep every piece but one, and that's usually a piece of a page.
+        for seed in [0u64, 1, 2, 3, 11, 19] {
+            provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+                let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
+                create("/db", options)?
+                let (saved, ready) = (false, false)
+                {
+                    let db = open<Error>("/db", options, again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    let .Some(log) = s.log else { assert false; return }
+                    s.store.make_room(0, 200)?
+                    for i in 0u64..12 { save(s, 1, "k$i", "$i ".repeat(1500))? }
+                    s.store.turn.acquire(1)
+                    let started = try start_tidy(s, log)
+                    s.store.turn.release(1)
+                    let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+                    let .Some(t) = move begun else { assert false; return }
+                    // The save flushes the log first, and then the data file.
+                    Drive.set_faults(Faults { hold: 2 })
+                    scope {
+                        let saver = fork { saves_one(db, "new", "v") }
+                        Drive.wait_for_hold()
+                        // The held flush is the first thing that counts.
+                        let other = fork { lets_go_late(db, Faults { power }) }
+                        tidied = (try finish_tidy(s, log, move t)).is_ok()
+                        ready = std.tasks.Task.join_ok(move other)
+                        saved = std.tasks.Task.join_ok(move saver)
+                    }
+                    if !ready || !saved { let _ = dbg("power $power, seed $seed: ready $ready, saved $saved") }
+                    assert ready && saved
+                }
+                Drive.cut(seed)
+                let db = open<Error>("/db", options, again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                for i in 0u64..12 { assert value_of(s, 1, "k$i")? == .Some("$i ".repeat(1500)) }
+                assert value_of(s, 1, "new")? == .Some("v")
+                is_healthy(s)?
+            }
+        }
+        power += 1
+    }
+    // The held flush, the pages' flush, the root's write and flush, and the note's write make five, so this ends at 7. Without the pages'
+    // flush it ends at 6. That has to be noticed by what's lost, and not here.
+    if power < 6 { let _ = dbg("the tidy-up was done by $power") }
+    assert power >= 6
 }
 
 /// Loads one long value with a session of its own. Says whether that worked.

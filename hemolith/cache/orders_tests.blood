@@ -64,6 +64,12 @@ test "nothing goes wrong in any order: LateForget" { provide { std.sys.MemFs, st
 
 test "nothing goes wrong in any order: OneSpare" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.OneSpare, 3, false, 500, [5])? } }
 
+test "nothing goes wrong in any order: Renew" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Renew, 3, false, 500, [3, 6])? } }
+
+test "nothing goes wrong in any order: Others" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Others, 2, false, 500, [3, 6])? } }
+
+test "nothing goes wrong in any order: TwoChecks" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.TwoChecks, 3, false, 500, [3, 6])? } }
+
 test "a planted mistake is noticed: VacateSpare" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
     caught(.VacateSpare, .Spare, 2, false, .Mixed)?
 } }
@@ -165,4 +171,62 @@ test "a planted mistake is noticed: NoteChange" { provide { std.sys.MemFs, std.t
 
 test "a planted mistake is noticed: EmptyIsNothing" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
     caught(.EmptyIsNothing, .Empty, 2, false, .Other)?
+} }
+
+test "a planted mistake is noticed: CheckRetired" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.CheckRetired, .Renew, 2, false, .Mixed)?
+    caught(.CheckRetired, .Replace, 2, true, .Mixed)?
+} }
+
+test "a planted mistake is noticed: CheckOthers" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.CheckOthers, .Others, 2, false, .Mixed)?
+} }
+
+test "a planted mistake is noticed: LeaveNewer" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.LeaveNewer, .TwoChecks, 3, false, .Mixed)?
+} }
+
+/// Holds a thread up the first time it's halfway through copying a page, until the test lets it go on.
+struct Halfway { times: std.sync.Atomic<u64>, held_up: std.sync.Semaphore, go_on: std.sync.Semaphore }
+
+impl Steps for Halfway {
+    fn at(s: Self, step: Step) {
+        if step == .HalfFilled && s.times.fetch_add(1, .SeqCst) == 0 { s.held_up.release(1); s.go_on.acquire(1) }
+    }
+    fn skips(_s: Self, _rule: Rule) -> bool { false }
+}
+
+// The checks above that see part of a page rely on this step being where its name says.
+test "halfway through a copy, half of the page is there and nobody can find it" { provide { std.tasks.PoolTasks } {
+    let stop = Halfway { times: std.sync.Atomic.new<u64>(0), held_up: std.sync.Semaphore.new(0), go_on: std.sync.Semaphore.new(0) }
+    let c = Cache.with_steps(move stop, small(4, 1))?
+    defer Cache.close(move c)
+    // No word is 0, which is what a frame holds before its first page.
+    let words = [std.sync.Atomic.new<u64>(i + 1) for i in 0u64..hemolith.pages.WORDS]
+    let page = hemolith.pages.PageView.over(words).get()?
+    // For each frame, because all of it has to be in the one that's found in the end.
+    let copied = [0u64 for _ in 0u32..4]
+    let wrong: u64 = 0
+    let is_hidden = false
+    scope {
+        let writer = fork {
+            let _ = try c.put(at(1, 1), page)
+            // So that the test ends even if the copy never stopped.
+            c.steps.held_up.release(1)
+        }
+        c.steps.held_up.acquire(1)
+        is_hidden = c.locked { mut _b => c.frames.find(1) == NONE }
+        for f in 0u32..4 {
+            let frame = c.frames.words_of(f)
+            for i in 0u64..hemolith.pages.WORDS {
+                let n = frame[i].load(.Relaxed)
+                if n != 0 { copied[f.to_u64()] += 1; if n != i + 1 || i >= hemolith.pages.WORDS / 2 { wrong += 1 } }
+            }
+        }
+        c.steps.go_on.release(1)
+        writer.join_ok()
+    }
+    let found = c.locked { mut _b => c.frames.find(1) }
+    assert is_hidden && found != NONE && wrong == 0 && c.steps.times.load(.SeqCst) == 1
+    assert copied[found.to_u64()] == hemolith.pages.WORDS / 2
 } }

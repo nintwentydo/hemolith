@@ -1,0 +1,207 @@
+/// Runs requests through `hemolith.client` for a test in another language.
+///
+/// ```
+/// client_driver HOST:PORT USER PASSWORD_FILE [setting=number …]
+/// ```
+///
+/// It reads one JSON object a line from standard input, and writes one a line for each to standard output:
+///
+/// ```json
+/// {"id":7,"do":"write","request":{"database":"shop","query":"add 1"}}
+/// {"id":7,"tries":1,"outcome":"worked","write_id":"019b…","answer":{…}}
+/// ```
+///
+/// `do` is `read`, `read_each`, `write`, `structure` or `manage`, and `request` is one as in `hemolith/wire/README.md`. What
+/// comes back from `manage` has no `tries` if it worked, because the library doesn't say. The settings are
+/// the whole numbers in `hemolith.client.Settings`, and `threads`. With more than one thread, lines can come
+/// back in any order. With `read_each`, `"stop_after":3` beside `do` stops it after 3 rows, and the reply has
+/// `"stopped":true`. `"pause_ms":100` makes it an app that takes that long over each row.
+namespace client_driver
+
+pub fn main()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process } {
+    let ended = provide { std.tasks.PoolTasks } { try run() }
+    if ended is .Err(e) {
+        std.sys.Stdio.eprintln(e.text)
+        std.sys.Process.exit(2)
+    }
+}
+
+priv struct Failed { priv text: str }
+
+priv fn failed(text: str) -> Failed { Failed { text: text.clone() } }
+
+priv const USAGE: str = "Usage: client_driver HOST:PORT USER PASSWORD_FILE [setting=number ...]"
+
+priv fn run()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } fails { Failed } {
+    let (.Some(server), .Some(user), .Some(path)) = (std.sys.Env.arg(0), std.sys.Env.arg(1), std.sys.Env.arg(2)) else { fail failed(USAGE) }
+    let password = std.sys.Fs.read_text(path) catch { _ => fail failed("The password file can't be read.") }
+    if password.ends_with("\r\n") { password = password[0..password.len() - 2].clone() }
+    else if password.ends_with("\n") { password = password[0..password.len() - 1].clone() }
+    let colon = std.text.rfind(server, ":") catch { _ => fail failed(USAGE) }
+    let port = std.text.parse_u64(server[colon + 1..server.len()]) catch { _ => fail failed(USAGE) }
+    let host = server[0..colon]
+    let address = if host.starts_with("[") && host.ends_with("]") && host.len() > 2 { host[1..host.len() - 1].clone() } else { host.clone() }
+    let settings = hemolith.client.Settings {
+        user, password: hemolith.client.Password.new(password), database: "shop", address,
+        port: std.num.min(port, 65_535u64).to_u16(),
+    }
+    let threads = read_settings(mut settings)?
+    let db = hemolith.client.Client.new(settings) catch { e => fail failed(e.message) }
+    let lines: std.sync.Channel<str> = std.sync.Channel.new(256)
+    // One line at a time leaves, whole.
+    let out = std.sync.Mutex.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..threads { tasks.push_linear(fork { answer_lines(db, lines, out) }) }
+        read_lines(lines)
+        std.sync.Channel.close(lines)
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move lines)
+    let _ = std.sync.Mutex.into_inner(move out)
+    hemolith.client.Client.close(move db)
+}
+
+/// Changes the settings that were given, and gives back how many threads to use.
+priv fn read_settings(mut s: hemolith.client.Settings) -> u64 needs { std.sys.Env } fails { Failed } {
+    let threads: u64 = 1
+    let i: u64 = 3
+    while std.sys.Env.arg(i) is .Some(given) {
+        i += 1
+        let at = given.find("=") ?? given.len()
+        let name = given[0..at]
+        let n = std.text.parse_u64(given[std.num.min(at + 1, given.len())..given.len()]) catch { _ => fail failed("'$given' isn't a setting and a number.") }
+        if name == "threads" { threads = std.num.clamp(n, 1u64, 64u64) }
+        else if name == "tries" { s.tries = n }
+        else if name == "total_ms" { s.total_ms = n }
+        else if name == "first_wait_ms" { s.first_wait_ms = n }
+        else if name == "longest_wait_ms" { s.longest_wait_ms = n }
+        else if name == "time_limit_ms" { s.time_limit_ms = n }
+        else if name == "extra_wait_ms" { s.extra_wait_ms = n }
+        else if name == "connect_ms" { s.connect_ms = n }
+        else if name == "most_answer_bytes" { s.most_answer_bytes = n }
+        else if name == "idle_connections" { s.idle_connections = n }
+        else if name == "idle_ms" { s.idle_ms = n }
+        else { fail failed("There's no setting '$name'.") }
+    }
+    threads
+}
+
+priv fn read_lines(lines: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let held = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        let from = held.len()
+        let n = std.sys.Stdio.read_in(mut held) ?? 0u64
+        if n == 0 { return }
+        let start: u64 = 0
+        loop {
+            let end = held.view_of().find_byte(std.num.max(start, from), held.len(), '\n')
+            if end == held.len() { break }
+            if end > start { let _ = lines.send(std.text.from_utf8_lossy(held.view_range(start, end))) }
+            start = end + 1
+        }
+        held.consume(start)
+    }
+}
+
+priv fn answer_lines(db: hemolith.client.Client, lines: std.sync.Channel<str>, out: std.sync.Mutex<u64>)
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    loop {
+        let line = lines.recv() catch { std.sync.ChannelClosed {} => return }
+        let reply = std.bytes.Bytes.with_capacity(256)
+        let answered = try answer_line(db, line, mut reply)
+        if answered is .Err(e) {
+            reply.clear()
+            reply.push_str("{\"bad_line\":")
+            std.json.push_str(mut reply, e.text)
+            reply.push_byte('}')
+        }
+        reply.push_byte('\n')
+        out.with() { mut n => { n += 1; std.sys.Stdio.write_out(reply.view_of()) ?? () } }
+    }
+}
+
+/// Runs one line. It fails only if the line itself makes no sense.
+priv fn answer_line(db: hemolith.client.Client, line: str, mut out: std.bytes.Bytes)
+    needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Failed } {
+    let (id, what, request, stop_after, pause_ms) = read_line(line) catch { _ => fail failed("This line isn't one the driver knows.") }
+    if what == "manage" { return manage_line(db, id, request, mut out)? }
+    let r = hemolith.wire.read_request(request) catch { e => fail failed("The request isn't one Hemolith knows: ${e.message}") }
+    let ask = hemolith.client.Ask {
+        query: r.query.clone(), parameters: r.parameters.clone(), database: .Some(r.database.clone()), write_id: r.write_id, time_limit_ms: r.time_limit_ms, row_limit: r.row_limit,
+    }
+    out.push_str("{\"id\":")
+    out.push_bytes(id)
+    let ended: Result<(), hemolith.client.Error> = if what == "read" {
+        try { let found = db.read(ask)?; push_worked(mut out, found.tries, .None, try hemolith.client.write_answer(found.answer)) }
+    } else if what == "read_each" {
+        try { read_each(db, ask, stop_after, pause_ms, mut out)? }
+    } else if what == "write" {
+        try { let done = db.write(ask)?; push_worked(mut out, done.tries, .Some(done.write_id), try hemolith.client.write_answer(done.answer)) }
+    } else if what == "structure" {
+        try { let done = db.change_structure(ask)?; push_worked(mut out, done.tries, .Some(done.write_id), try hemolith.client.write_answer(done.answer)) }
+    } else { fail failed("'$what' isn't something the driver does.") }
+    if move ended is .Err(e) { push_failure(mut out, e, what == "read_each") }
+    out.push_byte('}')
+}
+
+/// A password that Hemolith made goes to the test, which is what asked for it.
+priv fn manage_line(db: hemolith.client.Client, id: [u8], request: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Failed } {
+    let change = hemolith.wire.read_manage(request) catch { e => fail failed("The request isn't one Hemolith knows: ${e.message}") }
+    out.push_str("{\"id\":")
+    out.push_bytes(id)
+    match try db.manage(change) {
+        .Ok(found) => { out.push_str(",\"outcome\":\"worked\",\"answer\":"); hemolith.wire.push_managed(mut out, found) },
+        .Err(e) => push_failure(mut out, e, false),
+    }
+    out.push_byte('}')
+}
+
+/// The ID as it was sent, what to do, the request as it was sent, how many rows to stop after, and how long to take over each.
+priv fn read_line(line: str) -> ([u8], str, [u8], u64, u64) from { line } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let id = c.field("id")?
+    let request = c.field("request")?
+    (id.raw()?, c.field("do")?.as_str()?, request.raw()?, c.u64_or("stop_after", std.u64.MAX)?, c.u64_or("pause_ms", 0)?)
+}
+
+priv fn read_each(db: hemolith.client.Client, ask: hemolith.client.Ask, stop_after: u64, pause_ms: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { hemolith.client.Error } {
+    let w = hemolith.wire.AnswerWriter.new()
+    let begun = false
+    let broken = false
+    let given: u64 = 0
+    let last = db.read_each(ask) { row =>
+        if !begun { begun = true; if (try w.columns(row.columns())).is_err() { broken = true } }
+        if (try hemolith.client.write_row(mut w, row.columns(), row.cells())).is_err() { broken = true }
+        given += 1
+        if pause_ms > 0 { std.sys.Clock.sleep(std.time.millis(std.num.min(pause_ms, 60_000u64).to_i64())) }
+        if given == stop_after { .Stop } else { .GoOn }
+    }?
+    if !begun && (try w.columns(last.columns)).is_err() { broken = true }
+    if (try w.finish()).is_err() { broken = true }
+    push_worked(mut out, last.tries, .None, if broken { .Err(hemolith.wire.Error.new(.Broken, "broken", "A row couldn't be written.")) } else { .Ok(w.ready().to_vec()) })
+    if last.stopped { out.push_str(",\"stopped\":true") }
+}
+
+priv fn push_worked(mut out: std.bytes.Bytes, tries: u64, write_id: Option<std.Uuid>, answer: Result<Vec<u8>, hemolith.wire.Error>) {
+    out.push_str(",\"tries\":$tries,\"outcome\":\"worked\"")
+    if write_id is .Some(id) { out.push_str(",\"write_id\":\"${id.text()}\"") }
+    match answer {
+        .Ok(bytes) => { out.push_str(",\"answer\":"); out.push_bytes(bytes) },
+        .Err(e) => { out.push_str(",\"cannot_write_answer\":"); std.json.push_str(mut out, e.message) },
+    }
+}
+
+priv fn push_failure(mut out: std.bytes.Bytes, e: hemolith.client.Error, by_row: bool) {
+    let outcome = match e.ending { .Refused => "refused", .NoAnswer => "no_answer", .Unknown => "unknown" }
+    out.push_str(",\"tries\":${e.tries},\"outcome\":\"$outcome\",\"code\":")
+    std.json.push_str(mut out, e.code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, e.message)
+    if e.ending is .Unknown && e.write_id is .Some(id) { out.push_str(",\"write_id\":\"${id.text()}\"") }
+    if by_row { out.push_str(",\"rows_before\":${e.rows_before}") }
+}

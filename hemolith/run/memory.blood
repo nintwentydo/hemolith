@@ -205,8 +205,7 @@ priv fn mem_leave(store: MemoryStore, is_ours: bool) {
 /// - A key can be any length, so nothing is ever `KeyTooLong`.
 /// - Calls in the wrong order are refused with `not_begun`, `already_begun` or `must_undo`. The last is
 ///   for anything but a read or an undo after a change that failed.
-/// - `finish` refuses a reply for a write ID that already has one, with `write_id_used`, and one that's
-///   too old, with `write_id_expired`.
+/// - `finish` refuses a reply for a write ID that already has one, with `write_id_used`.
 /// - The structure's number can go up by more than one, because one that was undone isn't used again.
 /// - Time only moves when someone calls [[MemoryStore.read_clock]]. That's for the age of saved replies. A
 ///   [[Cutoff]] goes by the clock itself.
@@ -320,6 +319,12 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
         r?
     }
 
+    fn refused_rows(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_find(s, table, ids, mut batch) }
+        r?
+    }
+
     fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
         let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_keep_refusal(mut s, reply) }
@@ -386,12 +391,16 @@ priv fn mem_earlier(s: MemState, write: WriteKey) -> Earlier fails { ChangeError
 /// What's known about a write ID. An app makes an ID when it first sends the write, so the time in it says
 /// whether a missing record means that the write is new.
 priv fn mem_standing(s: MemState, write: WriteKey) -> Earlier fails { ChangeError } {
-    // The first 48 bits are milliseconds since 1970, so this can't overflow.
-    if !hemolith.value.is_v7(write.id) || (write.id.hi >> 16).to_i64() > s.now.saturating_add(MEM_DAY) / MEM_MILLISECOND { fail .BadWriteId }
-    match s.replies.get_view(MemId { id: write.id }) {
-        .Some(r) => if r.saved.write == write { .Same(r.saved.reply.clone()) } else { .Different },
-        .None => if s.newest_gone is .Some(last) && !(write.id.cmp(last) is .Greater) { .Expired } else { .New },
+    if !hemolith.value.is_v7(write.id) { fail .BadWriteId }
+    // This comes before anything about the clock. If the clock has gone back, a write that was saved can look as if it's
+    // from too far ahead, and refusing it would make the app send it again with a new ID.
+    if s.replies.get_view(MemId { id: write.id }) is .Some(r) {
+        return if r.saved.write == write { .Same(r.saved.reply.clone()) } else { .Different }
     }
+    if s.newest_gone is .Some(last) && !(write.id.cmp(last) is .Greater) { return .Expired }
+    // The first 48 bits are milliseconds since 1970, so this can't overflow.
+    if (write.id.hi >> 16).to_i64() > s.now.saturating_add(MEM_DAY) / MEM_MILLISECOND { fail .BadWriteId }
+    .New
 }
 
 priv fn mem_forget_old(mut s: MemState) {
@@ -436,7 +445,7 @@ priv fn mem_finish(mut s: MemState, reply: Option<SavedReply>, cutoff: MemCutoff
         // that the write happened twice.
         match mem_standing(s, r.write)? {
             .New => {},
-            .Expired => fail .Failed(mem_fault("write_id_expired", 0)),
+            .Expired => fail .WriteExpired,
             .Same(_) | .Different => fail .Failed(mem_fault("write_id_used", 0)),
         }
     }

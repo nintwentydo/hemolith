@@ -1,0 +1,216 @@
+// The databases that the server knows, open or not, and how a request gets hold of one.
+namespace hemolith.engine
+
+/// An open database, and what's worth keeping between requests to it.
+struct Opened {
+    number: u32,
+    db: hemolith.tables.Database,
+    /// Its tables, for permissions. Whoever changes the structure brings this up to date before anyone hears about it.
+    tables: std.sync.Mutex<std.sync.Shared<Tables>>,
+    /// Which structure those tables are from.
+    structure: std.sync.Atomic<u64>,
+    /// Structures from earlier requests. Copying one costs more than most requests do.
+    spare: std.sync.Mutex<Vec<hemolith.run.Structure>>,
+}
+
+/// The files that an open database keeps open: its lock, its data and its two logs.
+priv const FILES_EACH: u64 = 4
+/// The same for everything else in the engine: the lock on the folder, the small database, the files and folders that are open for a
+/// moment by each keeper and each request that makes or removes a database, the ones every program has, and the connections that wait to
+/// hear that there's no room for them. The server takes up to 64 of those, and tells four at a time.
+priv const FILES_BESIDES: u64 = 144
+/// How many databases can be made before the next start without running into what [[Engine.more_files]] counted.
+priv const FILES_FOR_NEW: u64 = 48
+
+/// How many files this can open besides the databases that are open already. The server makes room for them before it starts, because Linux
+/// can hold everything up while it makes more. If far more databases are made than this allows for, that can happen once, and the next
+/// start counts them.
+pub fn Engine.more_files(e: Engine) -> u64 {
+    let shut: u64 = e.places.all.with { mut all =>
+        let n: u64 = 0
+        for i in 0..all.len_linear() { if all[i].open.len_linear() == 0 { n += 1 } }
+        n
+    }
+    FILES_BESIDES + FILES_EACH * (shut + FILES_FOR_NEW)
+}
+
+/// Whether the caches of all the databases could take more memory than there is. It's said after the start and after each new database,
+/// and only a program that serves asks for it. The commands don't know which `cache_mb` the server will get.
+fn Engine.warning(e: Engine) -> Option<str> needs { std.sys.Fs } {
+    if !e.has_more.swap(false, .AcqRel) { return .None }
+    let .Some(memory) = hemolith.store.memory_here() else { return .None }
+    let count: u64 = e.places.all.with { mut all =>
+        let n: u64 = 0
+        for i in 0..all.len_linear() { if !all[i].is_removed { n += 1 } }
+        n
+    }
+    too_much_cache(count, e.options.database.store.cache_bytes, memory)
+}
+
+fn too_much_cache(count: u64, each: u64, memory: u64) -> Option<str> {
+    let most = count.saturating_mul(each)
+    if most <= memory { return .None }
+    let databases = if count == 1 { "1 database" } else { "$count databases" }
+    .Some("$databases with cache_mb=${each / MB} can take ${most / MB} MB of memory for busy pages, and there's ${memory / MB} MB here. Start the server with a lower cache_mb, or Linux may stop it once they're busy.")
+}
+
+priv const MB: u64 = 1_048_576
+
+/// In order of number.
+struct Tables { all: Vec<hemolith.server.Numbered> }
+
+fn Tables.has(t: Tables, number: u32) -> bool {
+    let i = std.slice.partition_point(t.all, { x: hemolith.server.Numbered => x.number < number })
+    match t.all.get_view(i) { .Some(x) => x.number == number, .None => false }
+}
+
+/// Whether requests can use a database.
+@derive(Eq)
+enum Health {
+    Fine,
+    /// Not yet, but in a moment.
+    Opening,
+    /// Opening it failed, but whatever this says can pass, so a keeper tries again.
+    Waiting(str),
+    /// Not until something changes on the disk. This says why.
+    Broken(str),
+}
+
+/// One database on the list. Whoever has claimed it is the only one who can open it, close it or take it off, and requests can go on
+/// using it meanwhile.
+linear struct Place {
+    number: u32,
+    name: str,
+    /// One if it's open, or none.
+    open: Vec<std.sync.Shared<Opened>>,
+    /// The numbers of the tables it had when it was last closed, in order. `.None` if it hasn't been open since the server started.
+    known: Option<Vec<u32>>,
+    health: Health,
+    /// It's gone as far as anyone can tell. Its files go once nobody is using them.
+    is_removed: bool,
+    /// The disk failed while it was being made or removed, so nobody knows whether it exists. Nobody can use it until that's certain.
+    is_in_doubt: bool,
+    /// Its own files have been deleted, and this is why its folder is still there.
+    why_it_stays: Option<str>,
+    is_claimed: bool,
+    /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
+    next_look: u64,
+    tries: Tries,
+}
+
+fn Place.new(number: u32, name: str) -> Place {
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, why_it_stays: .None, is_claimed: false, next_look: 0, tries: Tries {} }
+}
+
+/// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.
+fn Place.why_shut(p: Place) -> Option<Health> {
+    if p.is_in_doubt { return .Some(.Waiting("the disk failed while it was being made or removed, so nobody knows yet whether it exists")) }
+    if p.health != .Fine { return .Some(p.health.clone()) }
+    if p.open.len_linear() == 0 { .Some(.Opening) } else { .None }
+}
+
+/// The numbers of its tables, if it's open or has been. The caller has the lock on the places.
+fn Place.tables_known(p: Place) -> Option<Vec<u32>> {
+    if p.open.len_linear() == 0 { return p.known.clone() }
+    let numbers: Vec<u32> = p.open[0].with { o => o.with_tables { t => [x.number for x in t.all] } }
+    .Some(numbers)
+}
+
+/// What a request finds under a name.
+linear enum Found {
+    Open(std.sync.Shared<Opened>),
+    /// It's there, but can't be used now.
+    Shut { number: u32, name: str, health: Health, known: Option<Vec<u32>> },
+    NotThere,
+}
+
+/// Every place, in no order. A removed one can have the same name as a new one.
+struct Places { all: std.sync.Mutex<Vec<Place>> }
+
+fn Places.new() -> Places { Places { all: std.sync.Mutex.new(Vec.new_linear<Place>()) } }
+
+/// Finds a database by name, and holds on to it. Give an open one back with [[let_go]].
+fn Places.find(p: Places, name: str) -> Found {
+    p.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].is_removed || all[i].name != name { continue }
+            if all[i].why_shut() is .Some(health) { return .Shut { number: all[i].number, name: all[i].name.clone(), health, known: all[i].tables_known() } }
+            return .Open(all[i].open[0].share())
+        }
+        .NotThere
+    }
+}
+
+/// The same by number.
+fn Places.find_number(p: Places, number: u32) -> Found {
+    p.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].is_removed || all[i].number != number { continue }
+            if all[i].why_shut() is .Some(health) { return .Shut { number: all[i].number, name: all[i].name.clone(), health, known: all[i].tables_known() } }
+            return .Open(all[i].open[0].share())
+        }
+        .NotThere
+    }
+}
+
+/// A place always holds its own share while it's open, so this is never the last one.
+priv fn let_go(move o: std.sync.Shared<Opened>) needs { std.sys.Fs } { std.sync.Shared.release_with(move o) { move x => close_opened(move x) } }
+
+priv fn close_opened(move o: Opened) needs { std.sys.Fs } {
+    let Opened { db, tables, spare, .. } = move o
+    std.sync.Shared.release(std.sync.Mutex.into_inner(move tables))
+    let _ = std.sync.Mutex.into_inner(move spare)
+    db.close()
+}
+
+/// Opens the database in `folder`, and makes again everything that was saved but isn't in its data file yet.
+priv fn open_database(folder: str, number: u32, options: hemolith.tables.Options) -> Opened needs { std.sys.Fs, std.sys.Random } fails { hemolith.tables.Error } {
+    let db = hemolith.tables.open(folder, options)?
+    let read = try tables_now(db)
+    match move read {
+        .Ok((structure, tables)) => Opened {
+            number, db: move db, tables: std.sync.Mutex.new(std.sync.Shared.new(tables)), structure: std.sync.Atomic.new(structure), spare: std.sync.Mutex.new([]),
+        },
+        .Err(e) => {
+            db.close()
+            fail e
+        },
+    }
+}
+
+priv fn tables_now(db: hemolith.tables.Database) -> (u64, Tables) needs { std.sys.Fs } fails { hemolith.tables.Error } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close();
+    (m.structure().number, tables_of(m.schema()))
+}
+
+priv fn tables_of(schema: hemolith.schema.Schema) -> Tables {
+    let all = [hemolith.server.Numbered { number: t.number, name: t.name.clone() } for t in schema.tables()]
+    all.sort_by { a, b => a.number.cmp(b.number) }
+    Tables { all }
+}
+
+/// Brings the list of tables up to date, if this moment has a newer structure than it does.
+fn Opened.learn(o: Opened, m: hemolith.tables.Moment) {
+    let number = m.structure().number
+    if number <= o.structure.load(.Acquire) { return }
+    let newer = std.sync.Shared.new(tables_of(m.schema()))
+    let old = o.tables.with { mut now =>
+        // Someone with a newer one could have got here first.
+        if number <= o.structure.load(.Acquire) { move newer } else {
+            o.structure.store(number, .Release)
+            std.mem.replace(mut now, move newer)
+        }
+    }
+    std.sync.Shared.release(move old)
+}
+
+/// Runs `body` with the tables there are now.
+fn Opened.with_tables<R>(o: Opened, body: |Tables| -> R) -> R {
+    let now = o.tables.with { mut t => t.share() }
+    let found = now.with(body)
+    std.sync.Shared.release(move now)
+    found
+}

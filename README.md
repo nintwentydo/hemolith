@@ -1,19 +1,7 @@
 # Hemolith
 
-Hemolith is a relational and graph database server being designed in
-[Blood](https://blood-lang.org/). There is no runnable server yet.
+https://github.com/user-attachments/assets/6edf825d-436c-451c-be35-67f79e29f075
 
-Blood is a new language, and Hemolith is a go at building the best database we
-can with it.
+A graph and relational database written in Blood. This might be a good idea. Or it might be a disaster.
 
-Imagine a shipment from one warehouse to another. The shipment is both a row
-with a cost and an edge between the warehouses. You can total shipping costs
-by warehouse or follow shipments to trace a delivery. Correct a cost either
-way and both queries see the same correction.
-
-The goal is one readable query language and one ACID transaction across
-tables and graphs. It's meant for everyday app reads and writes and for
-following links. Big analytical queries should work, but it won't be tuned for
-them.
-
-Hemolith is [MIT licensed](LICENSE).
+In development. LLMs are running wild in here and I still need to review their work.

@@ -36,6 +36,57 @@ priv fn is_wanted(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [Cel
     false
 }
 
+/// What working out just enough of a row to place it says.
+@derive(Copy, Eq)
+priv enum Rank {
+    /// It could be in the answer. All of its sort keys are in the row now.
+    Wanted,
+    Unwanted,
+    /// Neither it nor anything after it is wanted.
+    Past,
+}
+
+/// Works out a row's sort keys one at a time, and stops as soon as there are enough better rows. Most rows of a long list go no further than
+/// the first key, so nothing else about them is worked out. This is only for a row that [[can_be_lazy]] allows.
+///
+/// `leading` is how many of the keys the rows come in order of. `done` says which columns it had to work out.
+priv fn rank(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], columns: [u32], leading: u64, mut row: Vec<Cell>, mut done: Vec<bool>) -> Rank needs { Rows, std.sys.Clock } fails { Stop } {
+    row.clear()
+    done.clear()
+    for _ in 0..columns.len() {
+        row.push(.Missing)
+        done.push(false)
+    }
+    if k.most == 0 { return .Unwanted }
+    let is_better = k.last is .None
+    for i in 0..order.len() {
+        let cell: Cell = .Missing
+        if p.nodes[order[i].value.to_u64()].op is .Heading(at) {
+            let j = at.to_u64()
+            if !done[j] {
+                row[j] = eval(p, mut r, columns[j])?
+                done[j] = true
+            }
+            cell = row[j]
+        } else { cell = eval(p, mut r, order[i].value)? }
+        row.push(cell)
+        if is_better { continue }
+        let .Some(last) = k.last else { continue }
+        let compared: u64 = 0
+        let best = k.cells[last * k.stride + k.width + i]
+        let o = order_way(order_long(p, r, cell, best, mut compared), cell, best, order[i].descending)
+        pay_for_bytes(mut r, compared)?
+        if o is .Greater { return if i < leading { .Past } else { .Unwanted } }
+        if o is .Less { is_better = true }
+    }
+    if is_better { .Wanted } else { .Unwanted }
+}
+
+/// Works out the columns that [[rank]] had no need of.
+priv fn finish_row(p: Plan, mut r: Runner, columns: [u32], mut row: Vec<Cell>, done: Vec<bool>) needs { Rows, std.sys.Clock } fails { Stop } {
+    for i in 0..columns.len() { if !done[i] { row[i] = eval(p, mut r, columns[i])? } }
+}
+
 /// Compares two cells, and counts how many bytes that could have taken.
 @inline
 priv fn order_long(p: Plan, r: Runner, a: Cell, b: Cell, mut compared: u64) -> Ordering {
@@ -72,6 +123,20 @@ priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [
     hold_other(mut r, k.stride * std.mem.size_of<Cell>())?
     if order.is_empty() || k.most == std.u64.MAX { return }
     if k.count >= k.most.saturating_mul(2).saturating_add(FIRST_ROWS) { drop_worst(mut k, p, mut r, order, place, from)? }
+    // From here on, a row has to be better than one of these.
+    if k.count == k.most && k.last is .None { k.last = .Some(worst_row(k, p, mut r, order)?) }
+}
+
+priv fn worst_row(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> u64 needs { std.sys.Clock } fails { Stop } {
+    let worst: u32 = 0
+    let cost = new_sort_cost(r)
+    for i in 1..k.count {
+        let o = compare_rows(k, p, r, order, i.to_u32(), worst, mut cost) catch { e => fail end_sort(mut r, e) }
+        if o is .Greater { worst = i.to_u32() }
+    }
+    pay_for_bytes(mut r, cost.long)?
+    pay_for(mut r, k.count / 16)?
+    worst.to_u64()
 }
 
 /// The numbers of the rows in order, best first. Rows that tie stay in the order they came.
@@ -80,27 +145,60 @@ priv fn sorted_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> Vec<
     for i in 0..k.count { rows.push(i.to_u32()) }
     if order.is_empty() { return rows }
     spend(mut r, k.count)?
-    let cutoff = r.cutoff
-    // Comparing two rows counts as much as this many bytes, and long values add their own.
-    let compared: u64 = 0
-    rows.sort_unstable_by { a, b =>
-        compared += BYTES_PER_UNIT
-        if compared >= ROWS_PER_LOOK * BYTES_PER_UNIT {
-            compared = 0
-            cutoff.check()?
-        }
-        compare_rows(k, p, r, order, a, b, mut compared)
-    } catch { e => fail cut_off(mut r, e) }
+    let cost = new_sort_cost(r)
+    rows.sort_unstable_by { a, b => compare_rows(k, p, r, order, a, b, mut cost)? } catch { e => fail end_sort(mut r, e) }
+    pay_for_bytes(mut r, cost.long)?
     rows
 }
 
-priv fn compare_rows(k: Keeper, p: Plan, r: Runner, order: [SortKey], a: u32, b: u32, mut compared: u64) -> Ordering {
+/// What a sort has read. It's paid for at the end, but the sort stops as soon as it's more than there's work left for.
+/// Rows can have thousands of sort keys, with long values in each, so this looks between keys as well as between rows.
+@derive(Copy)
+priv struct SortCost {
+    /// How much there was to do since the last look at the clock.
+    priv since: u64,
+    /// The bytes of long values, and the most there can be.
+    priv long: u64,
+    priv most: u64,
+    priv cutoff: Cutoff,
+}
+
+priv enum SortEnd { TooMuch, Cut(ChangeError) }
+
+priv fn new_sort_cost(r: Runner) -> SortCost { SortCost { since: 0, long: 0, most: r.work_left.saturating_mul(BYTES_PER_UNIT), cutoff: r.cutoff } }
+
+@cold
+priv fn end_sort(mut r: Runner, e: SortEnd) -> Stop {
+    match e {
+        .TooMuch => out_of_work(mut r),
+        .Cut(why) => cut_off(mut r, why),
+    }
+}
+
+/// Comparing two rows counts as this many bytes, and each key as this many more, for how soon to look at the clock.
+/// Long values add their own.
+priv const BYTES_PER_KEY: u64 = 64
+
+@inline
+priv fn count_sorted(mut s: SortCost, short: u64, long: u64) needs { std.sys.Clock } fails { SortEnd } {
+    s.long += long
+    s.since += short + long
+    if s.since < ROWS_PER_LOOK * BYTES_PER_UNIT { return }
+    s.since = 0
+    if s.long > s.most { fail .TooMuch }
+    s.cutoff.check() catch { e => fail .Cut(e) }
+}
+
+priv fn compare_rows(k: Keeper, p: Plan, r: Runner, order: [SortKey], a: u32, b: u32, mut cost: SortCost) -> Ordering needs { std.sys.Clock } fails { SortEnd } {
+    count_sorted(mut cost, BYTES_PER_UNIT, 0)?
     let x = a.to_u64() * k.stride + k.width
     let y = b.to_u64() * k.stride + k.width
     for i in 0..order.len() {
         let left = k.cells[x + i]
         let right = k.cells[y + i]
-        let o = order_way(order_long(p, r, left, right, mut compared), left, right, order[i].descending)
+        let read: u64 = 0
+        let o = order_way(order_long(p, r, left, right, mut read), left, right, order[i].descending)
+        count_sorted(mut cost, BYTES_PER_KEY, read)?
         if !(o is .Equal) { return o }
     }
     a.cmp(b)
@@ -110,13 +208,32 @@ priv fn compare_rows(k: Keeper, p: Plan, r: Runner, order: [SortKey], a: u32, b:
 priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], place: Keep, from: Mark) needs { std.sys.Clock } fails { Stop } {
     let rows = sorted_rows(k, p, mut r, order)?
     rows.truncate(k.most)
+    // Taken out while it's packed. It goes back even if that's refused, because it also holds what came before this list, and the request can
+    // carry on another way. See `turns.blood`.
     let h = take_held(mut r, place)
     let packed = new_held(h.number)
+    let result = try pack_rows(k, p, mut r, order, rows, h, from, mut packed)
+    if result.is_ok() {
+        h.bytes.truncate(from.bytes)
+        h.bytes.push_bytes(packed.bytes)
+        h.items.truncate(from.items)
+        h.items.append_cloned(packed.items)
+    }
+    put_held(mut r, place, move h)
+    let cells = result?
+    let_go(mut r, (k.count - rows.len()) * k.stride * std.mem.size_of<Cell>())
+    k.count = rows.len()
+    k.cells = move cells
+    k.last = if k.count == k.most { .Some(k.count - 1) } else { .None }
+}
+
+/// Copies what some rows hold out of `h`, and gives their cells.
+priv fn pack_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], rows: Vec<u32>, h: Held, from: Mark, mut packed: Held) -> Vec<Cell> needs { std.sys.Clock } fails { Stop } {
     let cells: Vec<Cell> = Vec.with_capacity(k.cells.len())
     for row in rows {
         let at = row.to_u64() * k.stride
         let first = cells.len()
-        let had = packed.bytes.len()
+        let had = weight(packed)
         for i in 0..k.stride {
             // As in [[keep_row]], sorting by a column shares its copy.
             if i >= k.width && p.nodes[order[i - k.width].value.to_u64()].op is .Heading(column) {
@@ -126,19 +243,11 @@ priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], plac
             }
             cells.push(pack(h, mut packed, from, k.cells[at + i]))
         }
-        pay_for_bytes(mut r, packed.bytes.len() - had)?
+        pay_for_bytes(mut r, weight(packed) - had)?
         // Both copies are there until the end.
         if bytes_held(r) + weight(h) + weight(packed) + cells.len() * std.mem.size_of<Cell>() > r.memory { fail out_of_memory(mut r) }
     }
-    h.bytes.truncate(from.bytes)
-    h.bytes.push_bytes(packed.bytes)
-    h.items.truncate(from.items)
-    h.items.append_cloned(packed.items)
-    put_held(mut r, place, move h)
-    let_go(mut r, (k.count - rows.len()) * k.stride * std.mem.size_of<Cell>())
-    k.count = rows.len()
-    k.cells = move cells
-    k.last = if k.count == k.most { .Some(k.count - 1) } else { .None }
+    cells
 }
 
 /// Copies a kept value to where it'll be once everything before `from` is followed by what's packed.

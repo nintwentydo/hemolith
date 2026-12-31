@@ -1,0 +1,112 @@
+// Where the server is, who's asking, and every limit.
+namespace hemolith.client
+
+/// How to reach a server. Only the first two have to be given.
+pub struct Settings {
+    pub user: str,
+    pub password: Password,
+    /// The database that requests go to, unless they name another. Leave it out for a client that only manages users,
+    /// roles and databases, or that names one in every request.
+    pub database: str = ""
+    /// An IP address, `localhost`, or a host name, without a port.
+    ///
+    /// **Nothing is encrypted**, so anything but this machine is refused unless `allow_unprotected` is set.
+    pub address: str = "127.0.0.1"
+    pub port: u16 = 7654
+    /// Allows an address that isn't this machine. The password and all the data travel to it unprotected, so
+    /// anyone on the way can read and change them. Only use it on a private network that you trust.
+    pub allow_unprotected: bool = false
+    /// How long the server may work on a request that doesn't say.
+    pub time_limit_ms: u64 = 30_000
+    /// How much longer than that to wait for the reply. One that's still arriving then gets as long again.
+    pub extra_wait_ms: u64 = 5_000
+    /// How long to wait for a connection.
+    pub connect_ms: u64 = 5_000
+    /// The most times to send one request.
+    pub tries: u64 = 6
+    /// The most time for one request, with all its tries and the waits between them. It has to be at least
+    /// `time_limit_ms` and `extra_wait_ms` together, which is one try. A request that gives a longer limit of its
+    /// own gets enough for one try, even if that's more than this.
+    pub total_ms: u64 = 60_000
+    /// The wait after the first try. Each one after it can be twice as long, up to `longest_wait_ms`. While
+    /// the server has no free connection, they start there and go up to 8 times as long.
+    /// Each is really a random time between half of that and all of it, and the server can ask for longer.
+    pub first_wait_ms: u64 = 50
+    pub longest_wait_ms: u64 = 2_000
+    /// The longest answer that [[Client.read]] holds. [[Client.read_each]] has no such limit.
+    pub most_answer_bytes: u64 = 67_108_864
+    /// The most open connections to keep for later.
+    pub idle_connections: u64 = 8
+    /// How long to keep one. The server closes a connection that's been quiet for 60 seconds.
+    pub idle_ms: u64 = 30_000
+}
+
+/// A password. It can't be printed, and it's never in an error.
+pub struct Password { priv text: str }
+
+pub fn Password.new(text: str) -> Password { Password { text: text.clone() } }
+
+/// The most any time setting can be: a day.
+priv const LONGEST_MS: u64 = 86_400_000
+/// The longest reply that a write can have is a little over 1 MiB, and its answer always has to fit. A change can have a
+/// longer one: removing a manager gives back the name of every user it made, and nothing limits that.
+priv const LEAST_ANSWER_BYTES: u64 = 2_097_152
+
+priv fn check_settings(s: Settings) fails { Error } {
+    let ranges: [(str, u64, u64, u64)] = [
+        ("port", s.port.to_u64(), 1, 65_535), ("time_limit_ms", s.time_limit_ms, 1, LONGEST_MS),
+        ("extra_wait_ms", s.extra_wait_ms, 1, LONGEST_MS), ("connect_ms", s.connect_ms, 1, LONGEST_MS),
+        ("tries", s.tries, 1, 1_000), ("total_ms", s.total_ms, 1, LONGEST_MS),
+        ("first_wait_ms", s.first_wait_ms, 0, LONGEST_MS), ("longest_wait_ms", s.longest_wait_ms, 0, LONGEST_MS),
+        ("most_answer_bytes", s.most_answer_bytes, LEAST_ANSWER_BYTES, 1_099_511_627_776),
+        ("idle_connections", s.idle_connections, 0, 1_000), ("idle_ms", s.idle_ms, 0, LONGEST_MS),
+    ]
+    for r in ranges {
+        let (name, value, least, most) = r
+        if value < least || value > most { fail refuse("bad_settings", "The setting $name is $value. It has to be from $least to $most.") }
+    }
+    let one_try = s.time_limit_ms + s.extra_wait_ms
+    if s.total_ms < one_try {
+        fail refuse("bad_settings", "The setting total_ms is ${s.total_ms}, which is too short for one try. Make it at least time_limit_ms and extra_wait_ms together, which is $one_try, or make one of those shorter.")
+    }
+    if s.user.is_empty() { fail refuse("bad_settings", "Give the name of a user.") }
+}
+
+/// Where to connect.
+@derive(Show)
+priv enum Place { Ip(str), Name(str) }
+
+/// Reads the address, and refuses one that the password shouldn't travel to.
+priv fn find_place(s: Settings) -> Place fails { Error } {
+    let given = s.address
+    let lower = std.text.ascii_lower_str(given)
+    if lower.starts_with("https://") { fail unprotected("Hemolith's library can't use https yet.") }
+    if given.is_empty() || given.contains("/") || given.contains("@") || given.contains("[") {
+        fail refuse("bad_address", "The address has to be an IP address or a host name on its own, such as 127.0.0.1. Leave out http://, and give the port by itself.")
+    }
+    if lower == "localhost" { return .Ip("127.0.0.1") }
+    let ip = try std.sys.IpAddr.parse(given)
+    match ip {
+        .Ok(ip) => {
+            if !is_this_machine(ip) && !s.allow_unprotected { fail unprotected("The address isn't this machine.") }
+            .Ip(ip.text())
+        },
+        .Err(_) => {
+            std.sys.dns_validate_host(given) catch { _ => fail refuse("bad_address", "The address isn't an IP address or a host name.") }
+            // Whoever runs the names on this network decides where one leads.
+            if !s.allow_unprotected { fail unprotected("A host name can lead to another machine.") }
+            .Name(given.clone())
+        },
+    }
+}
+
+priv fn is_this_machine(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => v4.bits() >> 24 == 127,
+        .V6(v6) => v6.hi == 0 && v6.lo == 1,
+    }
+}
+
+priv fn unprotected(why: str) -> Error {
+    refuse("unprotected_address", "$why Blood has no encryption that's ready to rely on, so the password and all the data would travel where anyone on the way can read them. On a private network that you trust, set allow_unprotected. Otherwise, connect through something on this machine that encrypts, such as an SSH tunnel.")
+}

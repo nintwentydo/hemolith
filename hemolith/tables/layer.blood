@@ -1,0 +1,470 @@
+/// The layer behind `Rows` and `Changes`, and how a request begins and ends.
+namespace hemolith.tables
+
+/// What one request at a time works with. A session keeps it, so its buffers are only made once.
+linear struct Desk {
+    /// A layer has it.
+    is_used: bool,
+    phase: Phase,
+    /// This layer saved something, or may have, so the moment is older than what it did. Only the end of the layer clears this.
+    is_over: bool,
+    trees: Trees,
+    /// Answers that have to wait until what they came from is safe.
+    unsure: Vec<hemolith.store.Unsure<()>>,
+    /// Saving went wrong, so there's no way to tell what this request read is safe other than to try again.
+    is_unsettled: bool,
+    /// What writes share, while this one has its turn.
+    common: Vec<Common>,
+    /// The request's own structure, if it isn't the moment's.
+    plan: Vec<Plan>,
+    kit: Kit,
+    work: Work,
+    // Buffers. What's in them means nothing between two calls.
+    old: Vec<u8>,
+    new: Vec<u8>,
+    value: Vec<u8>,
+    from: Vec<u8>,
+    to: Vec<u8>,
+    pointers: Vec<Pointer>,
+}
+
+@derive(Copy, Eq)
+enum Phase {
+    /// Nothing has begun. Reads come from the moment.
+    Idle,
+    Open,
+    /// A change failed partway, so all that's left is to undo.
+    Failed,
+}
+
+priv fn new_desk(key: std.crypto.SipKey) -> Desk {
+    Desk {
+        is_used: false, phase: .Idle, is_over: false, trees: Trees { write: Vec.new_linear<hemolith.store.Write>(), roots: [], moment: 1, part: hemolith.pages.Entries.new(), mark: [], most: 0 }, unsure: Vec.new_linear<hemolith.store.Unsure<()>>(),
+        is_unsettled: false, common: [], plan: [], kit: Kit {}, work: Work.new(key), old: [], new: [], value: [], from: [], to: [], pointers: [],
+    }
+}
+
+/// Ends whatever a desk still holds. A layer leaves nothing open, so there's only something to do here if one never ended.
+fn drop_desk(s: hemolith.store.Session, move d: Desk) needs { std.sys.Fs } {
+    let Desk { trees, unsure, .. } = move d
+    let Trees { write, .. } = move trees
+    // Nobody is left to tell if one of these fails. Nothing that was promised depends on them.
+    for w in move write { wait_quietly(s, w.give_up(s, ())) }
+    for u in move unsure { wait_quietly(s, move u) }
+}
+
+priv fn wait_quietly(s: hemolith.store.Session, move u: hemolith.store.Unsure<()>) needs { std.sys.Fs } {
+    match (try u.wait(s)) { .Ok(_) | .Err(_) => {} }
+}
+
+/// Where a layer stands: what it takes from the moment, kept in one place so that no call has to work it out again.
+@derive(Copy)
+struct Here {
+    s: view Session,
+    snapshot: view hemolith.store.Snapshot,
+    /// `.None` if the disk failed when we asked. Then each call asks again, and says what went wrong.
+    reader: Option<hemolith.store.Reader>,
+}
+
+priv fn stand_at(m: Moment) -> Here from { m } needs { std.sys.Fs } {
+    // A snapshot only gives its reader with a tree.
+    let reader: Option<hemolith.store.Reader> = match (try m.snapshot.tree(META)) { .Ok(tree) => .Some(tree.reader), .Err(_) => .None }
+    Here { s: m.s, snapshot: m.snapshot, reader }
+}
+
+@inline
+priv fn Here.take_desk(m: Here) -> Vec<Desk> {
+    let d = m.s.desk.with { mut d => std.mem.replace(mut d, Vec.new_linear<Desk>()) }
+    if d.is_empty_linear() { d.push_linear(new_desk(m.s.db.map_key)) }
+    d
+}
+
+@inline
+priv fn Here.give_desk(m: Here, move d: Vec<Desk>) needs { std.sys.Fs } {
+    // Nobody else can have put one there, because a session belongs to one thread.
+    let old = m.s.desk.with { mut own => std.mem.replace(mut own, move d) }
+    for x in move old { drop_desk(m.s.inner, move x) }
+}
+
+/// Whether this layer has the session's desk to itself.
+priv fn enter(m: Here) -> bool needs { std.sys.Fs } {
+    let d = m.take_desk()
+    let is_ours = !d[0].is_used
+    d[0].is_used = true
+    m.give_desk(move d)
+    is_ours
+}
+
+/// Ends a layer. A request it left open is undone, and what it waited for is waited for here.
+priv fn leave(m: Here, is_ours: bool) needs { std.sys.Fs } {
+    if !is_ours { return }
+    let d = m.take_desk()
+    end_early(m, mut d[0])
+    // Whoever left the request didn't ask, so there's nobody to tell. The next one waits for it again.
+    if (try settle_all(m, mut d[0])) is .Err(_) { d[0].is_unsettled = true }
+    d[0].is_over = false
+    d[0].is_used = false
+    m.give_desk(move d)
+}
+
+@inline
+priv fn pick(own: [Plan], base: Plan) -> view Plan from { own, base } { if own.len() > 0 { own[0] } else { base } }
+
+@cold
+priv fn busy() -> hemolith.run.ReadError { hemolith.run.ReadError { code: "busy", at: 0, detail: "This session has another request open. Give each one a session of its own." } }
+
+@inline
+priv fn check_reading(is_ours: bool, d: Desk) fails { hemolith.run.ReadError } {
+    if !is_ours { fail busy() }
+    // A change that failed can have got partway.
+    if d.phase is .Failed { fail fault("must_undo", 0) }
+    // It sees everything through its own write.
+    if d.trees.is_writing() { return }
+    check_undone(d)?
+    if d.is_over { fail fault("request_over", 0) }
+}
+
+/// If saving failed, what this request did is gone. Reading the moment before the undo would show a request that never happened.
+@inline
+priv fn check_undone(d: Desk) fails { hemolith.run.ReadError } { if !d.trees.is_writing() && !(d.phase is .Idle) { fail fault("must_undo", 0) } }
+
+/// Everything but a read or an undo needs a request that's open and that hasn't failed.
+fn check_open(d: Desk) fails { hemolith.run.ChangeError } {
+    match d.phase {
+        .Open => {},
+        .Idle => fail refused("not_begun", 0),
+        .Failed => fail refused("must_undo", 0),
+    }
+}
+
+/// Rows, and changes to them, for one request.
+///
+/// It reads the moment it was given. From `begin` on it reads through its own write, so it sees its own changes. Where the two
+/// services leave something open:
+///
+/// - Reads after `finish` are refused with `request_over`, because the moment is older than the change. That's for as long as the layer
+///   lasts, however later requests end. `structure` and another `begin` are fine, and reads inside that request see everything.
+/// - After `MaybeSaved` the store has stopped, so every change is refused until the database is opened again. If it came from `finish`,
+///   the request is over in the same way. After `keep_refusal` or `settle`, reads carry on, because no row has changed.
+/// - **If `begin` fails with `StructureChanged`, start again from a new [[Moment]].** This one will never have the new structure.
+/// - In the middle of a request, the other end of a link is 0 if there's no row there. That's never a row.
+/// - A request that's been told to give up does so within about a thousand entries, one row, or 50 ms of waiting for its turn. Dropping
+///   one tree can't be stopped partway, and neither can waiting for the disk.
+/// - Calls in the wrong order are refused with `not_begun`, `already_begun` or `must_undo`. After a change that failed, that goes for
+///   reads of rows as well, because they could see half of it. `structure` still answers then, because all it can give is the structure
+///   from before that change. Once a save has failed, it's refused as well, because the request's own structure has gone.
+/// - A session has one request at a time. A second layer over the same one is refused with `busy`.
+pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let here: Here = stand_at(m)
+    let is_ours: bool = enter(here)
+    defer leave(here, is_ours)
+
+    fn structure(mut known: hemolith.run.Structure) fails { hemolith.run.ReadError } {
+        if !is_ours { fail busy() }
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try {
+            check_undone(d[0])?
+            let plan = pick(own, here.s.plan)
+            let id = hemolith.run.StructureId { opened: here.s.db.opened, number: plan.number }
+            if known.id != id { known = hemolith.run.Structure { id, schema: plan.schema.clone() } }
+        }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn scan(table: u32, after: Option<u64>, mut batch: hemolith.run.RowBatch) -> bool fails { hemolith.run.ReadError } {
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { check_reading(is_ours, d[0])?; read_scan(here, pick(own, here.s.plan), mut d[0], table, after, mut batch)? }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn get(table: u32, numbers: [u64], mut batch: hemolith.run.RowBatch) fails { hemolith.run.ReadError } {
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { check_reading(is_ours, d[0])?; read_get(here, pick(own, here.s.plan), mut d[0], table, numbers, mut batch)? }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn find(table: u32, ids: [std.Uuid], mut batch: hemolith.run.RowBatch) fails { hemolith.run.ReadError } {
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { check_reading(is_ours, d[0])?; read_find(here, pick(own, here.s.plan), mut d[0], table, ids, mut batch)? }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn number_of(table: u32, id: std.Uuid) -> Option<u64> fails { hemolith.run.ReadError } {
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { check_reading(is_ours, d[0])?; read_number(here, pick(own, here.s.plan), mut d[0], table, id)? }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn range(index: u32, keys: hemolith.run.KeyRange, backwards: bool, mut place: hemolith.run.Place, mut batch: hemolith.run.NumberBatch) -> bool fails { hemolith.run.ReadError } {
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { check_reading(is_ours, d[0])?; read_range(here, pick(own, here.s.plan), mut d[0], index, keys, backwards, mut place, mut batch)? }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn links(index: u32, target: hemolith.run.RowAt, after: Option<u64>, mut batch: hemolith.run.NumberBatch) -> bool fails { hemolith.run.ReadError } {
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { check_reading(is_ours, d[0])?; read_links(here, pick(own, here.s.plan), mut d[0], index, target, after, mut batch)? }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn targets(index: u32, table: u32, after: Option<u64>, mut batch: hemolith.run.NumberBatch) -> bool fails { hemolith.run.ReadError } {
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { check_reading(is_ours, d[0])?; read_targets(here, pick(own, here.s.plan), mut d[0], index, table, after, mut batch)? }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn highest(table: u32) -> Option<u64> fails { hemolith.run.ReadError } {
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { check_reading(is_ours, d[0])?; read_highest(here, pick(own, here.s.plan), mut d[0], table)? }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn begin(structure: hemolith.run.StructureId, cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
+        if !is_ours { fail .Failed(busy()) }
+        let d = here.take_desk()
+        let done = try begin_request(here, mut d[0], structure, cutoff)
+        here.give_desk(move d)
+        done?
+    }
+
+    fn earlier(write: hemolith.run.WriteKey) -> hemolith.run.Earlier fails { hemolith.run.ChangeError } {
+        if !is_ours { fail .Failed(busy()) }
+        let d = here.take_desk()
+        let done = try { check_open(d[0])?; look_earlier(here, mut d[0].trees.write[0], write, std.sys.Clock.wall().ns)? }
+        here.give_desk(move d)
+        done?
+    }
+
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> hemolith.run.NewRow fails { hemolith.run.ChangeError } {
+        if !is_ours { fail .Failed(busy()) }
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { start_change(mut d[0])?; insert_row(here, pick(own, here.s.plan), mut d[0], table, id, row)? }
+        if done.is_ok() { d[0].phase = .Open }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn update(table: u32, number: u64, row: [u8]) fails { hemolith.run.ChangeError } {
+        if !is_ours { fail .Failed(busy()) }
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { start_change(mut d[0])?; update_row(here, pick(own, here.s.plan), mut d[0], table, number, row)? }
+        if done.is_ok() { d[0].phase = .Open }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) -> u64 fails { hemolith.run.ChangeError } {
+        if !is_ours { fail .Failed(busy()) }
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { start_change(mut d[0])?; delete_rows(here, pick(own, here.s.plan), mut d[0], table, numbers, most, cutoff, mut cleared)? }
+        if done.is_ok() { d[0].phase = .Open }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
+        if !is_ours { fail .Failed(busy()) }
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { start_change(mut d[0])?; change_structure(here, pick(own, here.s.plan), mut d[0], next, steps, cutoff)? }
+        match move done {
+            .Ok(plan) => {
+                d[0].plan = [plan]
+                d[0].phase = .Open
+                here.give_desk(move d)
+            },
+            .Err(e) => {
+                d[0].plan = own
+                here.give_desk(move d)
+                fail e
+            },
+        }
+    }
+
+    fn finish(reply: Option<hemolith.run.SavedReply>, cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
+        if !is_ours { fail .Failed(busy()) }
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = try { start_change(mut d[0])?; finish_request(here, pick(own, here.s.plan), mut d[0], reply, cutoff)? }
+        // Nobody calls `undo` after either of these. After any other error they do, and the plan is there until then.
+        if done is .Ok(_) | .Err(.MaybeSaved(_)) {
+            d[0].phase = .Idle
+            d[0].is_over = true
+        } else { d[0].plan = own }
+        here.give_desk(move d)
+        done?
+    }
+
+    fn refused_rows(table: u32, ids: [std.Uuid], mut batch: hemolith.run.RowBatch) fails { hemolith.run.ReadError } {
+        if !is_ours { fail busy() }
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        // Every other read is refused by now. `finish` checks unique rules and what's in the way before it changes anything,
+        // so after one of those two refusals the rows are all still there. After any other they may not be.
+        let done = try { if !d[0].trees.is_writing() { fail fault("not_begun", 0) }; read_find(here, pick(own, here.s.plan), mut d[0], table, ids, mut batch)? }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
+    fn keep_refusal(reply: hemolith.run.SavedReply) -> hemolith.run.Earlier fails { hemolith.run.ChangeError } {
+        if !is_ours { fail .Failed(busy()) }
+        let d = here.take_desk()
+        let done = try save_refusal(here, mut d[0], reply)
+        here.give_desk(move d)
+        done?
+    }
+
+    fn undo() {
+        if !is_ours { return }
+        let d = here.take_desk()
+        end_early(here, mut d[0])
+        here.give_desk(move d)
+    }
+
+    fn settle() fails { hemolith.run.ChangeError } {
+        if !is_ours { fail .Failed(busy()) }
+        let d = here.take_desk()
+        let done = try { if !(d[0].phase is .Idle) { fail refused("must_undo", 0) }; settle_all(here, mut d[0])? }
+        here.give_desk(move d)
+        done?
+    }
+}
+
+/// The start of anything that changes something. It counts as failed until the end says that it worked, so there's no way to leave
+/// early and forget.
+priv fn start_change(mut d: Desk) fails { hemolith.run.ChangeError } {
+    check_open(d)?
+    d.phase = .Failed
+}
+
+priv fn begin_request(m: Here, mut d: Desk, structure: hemolith.run.StructureId, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+    if d.phase is .Open | .Failed { fail refused("already_begun", 0) }
+    let w = take_turn(m, cutoff)?
+    if (try cutoff.check()) is .Err(why) {
+        d.unsure.push_linear(w.give_up(m.s.inner, ()))
+        fail why
+    }
+    match move (try check_structure(m, mut w, structure)) {
+        .Ok(own) => d.plan = own,
+        .Err(why) => {
+            // The newest state might not be safe yet. If we didn't wait, whoever called this would start again, see the old structure,
+            // and come straight back here.
+            w.give_up(m.s.inner, ()).wait(m.s.inner) catch { e => fail store_refusal(e) }
+            fail why
+        },
+    }
+    d.common = m.s.db.common.with { mut c => std.mem.take(mut c) }
+    d.trees.write.push_linear(move w)
+    d.work.clear()
+    d.kit.suspects.clear()
+    d.kit.ends.clear()
+    d.phase = .Open
+}
+
+/// How long to wait for a turn without a look at the cutoff, in milliseconds.
+priv const TURN_WAIT_MS: i64 = 50
+
+/// Waits until no other request is writing, or until the cutoff says to give up. The store has no queue, so asking again loses nothing.
+priv fn take_turn(m: Here, cutoff: hemolith.run.Cutoff) -> hemolith.store.Write needs { std.sys.Clock } fails { hemolith.run.ChangeError } {
+    loop {
+        cutoff.check()?
+        match move (try m.s.inner.begin_within(std.time.millis(TURN_WAIT_MS))) {
+            .Ok(.Some(w)) => return w,
+            .Ok(.None) => {},
+            .Err(e) => fail store_refusal(e),
+        }
+    }
+}
+
+/// The request's own plan if it was checked against a structure that the moment doesn't have, and nothing if it has it.
+priv fn check_structure(m: Here, mut w: hemolith.store.Write, structure: hemolith.run.StructureId) -> Vec<Plan> needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    let number = structure_number({ key, mut out => try w.get(m.s.inner, META, key, mut out) }) catch { e => fail read_refusal(e) }
+    if structure.opened != m.s.db.opened || structure.number != number { fail .StructureChanged }
+    if number == m.s.plan.number { return [] }
+    let plan = load_plan({ key, mut out => try w.get(m.s.inner, META, key, mut out) }) catch { e => fail read_refusal(e) }
+    [plan]
+}
+
+/// Gives back what writes share. It has to happen before the store lets the next write start.
+fn give_common(m: Here, mut d: Desk) {
+    if d.common.is_empty() { return }
+    let own = std.mem.take(mut d.common)
+    m.s.db.common.with { mut c => std.mem.swap(mut c, mut own) }
+}
+
+/// Ends the request without saving anything. What it read might not be safe, so `settle_all` has to come before any answer.
+fn end_early(m: Here, mut d: Desk) {
+    // Any old replies that this write cleared away are back.
+    if !d.common.is_empty() { d.common[0].oldest = .None }
+    give_common(m, mut d)
+    match move (try d.trees.write.pop_linear()) {
+        .Ok(w) => d.unsure.push_linear(w.give_up(m.s.inner, ())),
+        .Err(_) => {},
+    }
+    d.plan = []
+    d.work.clear()
+    d.phase = .Idle
+}
+
+/// Drops everything that was still to be waited for, because a write has just been saved. It came after all of that, so that's safe
+/// too. **Nothing here can fail**, or a saved write would be reported as an error.
+fn forget_waits(m: Here, mut d: Desk) needs { std.sys.Fs } {
+    let unsure = std.mem.replace(mut d.unsure, Vec.new_linear<hemolith.store.Unsure<()>>())
+    for u in move unsure { wait_quietly(m.s.inner, move u) }
+    d.is_unsettled = false
+}
+
+/// Waits until everything this session has read is safe. If it can't be, it fails with `MaybeSaved`: an answer could have come from a
+/// write that's lost now, or that isn't.
+fn settle_all(m: Here, mut d: Desk) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    let why: Option<hemolith.store.Error> = .None
+    while !d.unsure.is_empty_linear() {
+        match move (try d.unsure.pop_linear()) {
+            .Ok(u) => if (try u.wait(m.s.inner)) is .Err(e) { why = .Some(e) },
+            .Err(_) => {},
+        }
+    }
+    if d.is_unsettled {
+        // The newest state came after everything this request read.
+        let waited = try {
+            let w = m.s.inner.begin()?
+            w.give_up(m.s.inner, ()).wait(m.s.inner)?
+        }
+        if waited is .Err(e) { why = .Some(e) } else { d.is_unsettled = false }
+    }
+    if why is .Some(e) { fail maybe_saved(e) }
+}

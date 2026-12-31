@@ -1,0 +1,191 @@
+// Going through a loop that can find its rows in two ways.
+//
+// A loop can start from another table, or read its own in the plain way. See `lead.blood`. Which is quicker depends on what's in the tables, and
+// nobody can tell without looking. For the newest posts by people in Perth, it's quick to go through the newest posts if a lot of people live
+// there, and quick to start from the people if only a few do.
+//
+// So the two ways take turns. Each turn has a limited amount of work, starts from nothing, and gives the whole answer if it finishes. First each
+// way has a quick look. After that they get as much as each other, the likelier way goes first, and each round has four times as much as the one
+// before. So the better way soon has enough. The way that goes first never costs more than about four times what it needs by itself, and the
+// other never more than about eight times.
+//
+// **Everything comes out of the request's own limits,** whichever way did it. So what the wrong way tried can leave the request short of work, or of
+// memory. Then the whole request starts over, and this time every loop goes the plain way. That run says whether it's refused. So a shortcut can never
+// get a request refused, and it never makes one do more than twice the work it's allowed. See [[ran_short]].
+//
+// The same goes for an index that only gives the start of an order, though that takes no turns. It can cost more than it saves too.
+//
+// **A turn that's lost leaves nothing half done.** What it was working on is dropped. What it found out is kept if it's just as true for the other way,
+// such as what a small table says that's the same for every row.
+namespace hemolith.run
+
+/// How a loop with a choice finds its rows.
+@derive(Copy, Eq)
+priv enum Going { ByLead, Plainly }
+
+/// Which ways a loop may go. A test can hold it to one, to see what each costs. Or it can cut the first turn off after some work and leave the
+/// rest to the other way, to see that a turn can be lost at any point.
+@derive(Copy, Eq, Show)
+priv enum Allowed { Both, OnlyByLead, OnlyPlainly, LeadCutAt(u64), PlainCutAt(u64) }
+
+/// The work that a quick look gets. A small table is read in one, and so are the first few rows of an index if they're the ones wanted. The
+/// other table needs more, because it leads to rows that have to be read too.
+priv const PLAIN_LOOK: u64 = 64
+priv const LEAD_LOOK: u64 = 256
+/// The work that each way gets in the first round. It's more if there's a reason to think that one of them is better.
+priv const FIRST_ROUND: u64 = 1_024
+priv const LIKELY_ROUND: u64 = 4_096
+/// How many times as much each round gets as the one before.
+priv const ROUND_GROWTH: u64 = 4
+
+/// Where the turns are up to.
+priv struct Turns {
+    priv number: u32,
+    /// Off if there's only one way, or only one left. Then nothing here limits it.
+    priv has_choice: bool,
+    /// Whether they're still having a quick look.
+    priv looking: bool = true,
+    /// Whether the other way has had its turn in this round.
+    priv is_second: bool = false,
+    /// The work that each gets in this round, or in the first one if they're still looking.
+    priv round: u64 = 0,
+    /// What was left when this turn began, and what the turn got.
+    priv left: u64 = 0,
+    priv given: u64 = 0,
+    priv from: Mark = Mark { items: 0, bytes: 0 },
+    /// How many loops had been counted by then, and how many rows had been followed. See [[put_back]].
+    priv counted: u64 = 0,
+    priv followed: u64 = 0,
+}
+
+/// Starts the first turn, if the loop has a choice.
+@inline
+priv fn first_turn(p: Plan, mut r: Runner, n: u32) -> Turns {
+    let t = Turns { number: n, has_choice: p.loops[n.to_u64()].way is .Lead(_) | .Each(_) }
+    if t.has_choice { choose_first(p, mut r, mut t) }
+    t
+}
+
+priv fn choose_first(p: Plan, mut r: Runner, mut t: Turns) {
+    let i = t.number.to_u64()
+    let is_likely: bool = match p.loops[i].way {
+        .Lead(x) => x.is_likely,
+        .Each(x) => x.is_likely,
+        _ => false,
+    }
+    r.states[i].declined = false
+    if r.changed || r.allowed is .OnlyPlainly | .OnlyByLead {
+        r.states[i].going = if r.changed || r.allowed is .OnlyPlainly { .Plainly } else { .ByLead }
+        t.has_choice = false
+        return
+    }
+    t.from = mark(r)
+    t.counted = r.counted.len()
+    t.followed = r.followed.rows.len()
+    t.round = if r.wary { 4 } else if is_likely { LIKELY_ROUND } else { FIRST_ROUND }
+    let way: Going = if is_likely { .ByLead } else { .Plainly }
+    if r.states[i].last_best is .Some(best) {
+        // The same loop has run before, for another row. What was quicker then most likely is again.
+        way = best
+        t.looking = false
+        if !r.wary { t.round = LIKELY_ROUND }
+    }
+    if r.allowed is .LeadCutAt(work) | .PlainCutAt(work) {
+        way = if r.allowed is .LeadCutAt(_) { .ByLead } else { .Plainly }
+        t.round = work
+        t.looking = false
+    }
+    begin_turn(mut r, mut t, way)
+}
+
+priv fn begin_turn(mut r: Runner, mut t: Turns, way: Going) {
+    let budget = if !t.looking { t.round } else if r.wary { 1 } else if way is .Plainly { PLAIN_LOOK } else { LEAD_LOOK }
+    t.left = r.work_left
+    t.given = std.num.min(budget, r.work_left)
+    r.took_a_chance = true
+    r.states[t.number.to_u64()].going = way
+    r.work_left = t.given
+}
+
+/// Leaves the rest to the plain way, with everything that's left.
+priv fn only_plainly(mut r: Runner, mut t: Turns) {
+    r.states[t.number.to_u64()].going = .Plainly
+    t.has_choice = false
+}
+
+/// Drops whatever a turn that's lost was working on. Its loops give back their memory too, and the rows it followed make way for others.
+priv fn put_back(p: Plan, mut r: Runner, t: Turns) {
+    r.problem = .None
+    release(mut r, t.from)
+    r.other_bytes = t.from.other
+    if r.followed.rows.len() > t.followed { drop_followed(mut r.followed, t.followed) }
+    // The loop and the ones that lead to it can have run before, for another row. Then they were counted before this turn.
+    let n = t.number
+    while true {
+        drop_loop(mut r, n)
+        match p.loops[n.to_u64()].way {
+            .Lead(x) => n = x.from,
+            .Each(x) => n = x.from,
+            _ => break,
+        }
+    }
+    while r.counted.len() > t.counted { if r.counted.try_pop() is .Some(other) { drop_loop(mut r, other) } }
+}
+
+priv fn drop_loop(mut r: Runner, n: u32) {
+    let old = std.mem.replace(mut r.states[n.to_u64()], new_state())
+    r.loop_bytes -= std.num.min(old.counted, r.loop_bytes)
+    r.states[n.to_u64()].last_best = old.last_best
+    r.states[n.to_u64()].declined = old.declined
+}
+
+/// Ends a turn. Says whether to start over, which is when it was the turn that ran out and not the request. `failed` is whether it was
+/// refused.
+///
+/// Whatever the turn held has been let go of by then, but whoever asks has to drop anything else it made.
+@inline
+priv fn another_turn(p: Plan, mut r: Runner, mut t: Turns, failed: bool) -> bool {
+    if !t.has_choice { return false }
+    end_turn(p, mut r, mut t, failed)
+}
+
+priv fn end_turn(p: Plan, mut r: Runner, mut t: Turns, failed: bool) -> bool {
+    let i = t.number.to_u64()
+    let led = r.states[i].going is .ByLead
+    let (no_work, no_memory) = match r.problem {
+        .Some(why) => (failed && why.kind is .WorkLimit, failed && why.kind is .MemoryLimit),
+        .None => (false, false),
+    }
+    r.work_left = t.left - (t.given - std.num.min(t.given, r.work_left))
+    // If it had everything that was left, the other way can't have any more.
+    let is_lost = no_work && t.given < t.left || no_memory && led
+    if !is_lost {
+        if !failed { r.states[i].last_best = .Some(if r.states[i].led is .No { .Plainly } else { .ByLead }) }
+        return false
+    }
+    put_back(p, mut r, t)
+    if r.states[i].declined || no_memory {
+        // The other table leads to too many rows, and it's no use finding that out again.
+        only_plainly(mut r, mut t)
+        return true
+    }
+    if r.allowed is .LeadCutAt(_) | .PlainCutAt(_) {
+        r.states[i].going = if led { .Plainly } else { .ByLead }
+        t.has_choice = false
+        return true
+    }
+    if t.is_second {
+        if t.looking { t.looking = false } else { t.round = t.round.saturating_mul(ROUND_GROWTH) }
+    }
+    t.is_second = !t.is_second
+    begin_turn(mut r, mut t, if led { .Plainly } else { .ByLead })
+    true
+}
+
+/// Whether a request that's been refused has to start over and go the plain way, because of what it tried first. If there was never a choice, it
+/// would only be refused again.
+///
+/// A change that drops data is refused if there's no work left to look for any, and that's running short too.
+priv fn ran_short(r: Runner) -> bool {
+    r.took_a_chance && if r.problem is .Some(why) { why.kind is .WorkLimit | .MemoryLimit || why.kind is .LosesData && r.work_left == 0 } else { false }
+}

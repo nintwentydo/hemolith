@@ -1,0 +1,175 @@
+/// Runs requests from the command line, and looks after users, roles and databases.
+///
+/// ```
+/// hemolith-cli run "select name from Customer" --user ann --database shop
+/// hemolith-cli user add app --role orders --user ann
+/// ```
+///
+/// | File | What it has |
+/// | --- | --- |
+/// | `main.blood` | the commands, their options, and the exit codes |
+/// | `connect.blood` | the server's address and the password |
+/// | `run.blood` | one request |
+/// | `manage.blood` | the commands for users, roles and databases |
+/// | `lists.blood` | lists of them |
+/// | `stop.blood` | Ctrl-C while a write or a change is on its way |
+/// | `shell.blood` | requests typed one after another |
+/// | `print.blood` | an answer as it arrives, in any format |
+/// | `table.blood` | a table for people |
+/// | `cells.blood` | one value as text, and keeping control characters away from a terminal |
+/// | `messages.blood` | what to say when something goes wrong |
+///
+/// **Part of an answer never looks whole**, and **a write or a change that might have happened never looks like a
+/// failure**: each ending has its own exit code.
+namespace hemolith.cli
+
+/// Sends requests to a Hemolith server, and looks after its users, roles and databases
+@derive(cli.Command)
+@cli.Command(name: "hemolith-cli", version: "hemolith-cli 0.1", after_help: "Nothing between this and the server is encrypted. Use it on one machine, or a private network that you trust.\n\nThe password comes from --password-file, then HEMOLITH_PASSWORD, then a prompt that hides it.\n\nExit codes:\n  0  it worked\n  1  refused, and nothing changed\n  2  the command or its input is wrong. Nothing was sent, but shell may have sent the requests before that\n  3  no answer, and nothing changed\n  4  a write or a change may or may not have happened\n  5  a write or a change happened, but its answer couldn't be written out")
+priv enum Command {
+    @cli.Command(help: "Run one request: all of it happens, or none does")
+    Run(RunOptions),
+    @cli.Command(help: "Type requests one after another")
+    Shell(ShellOptions),
+    @cli.Command(help: "Look after users and their passwords")
+    User(UserCommand),
+    @cli.Command(help: "Look after roles, and what each allows")
+    Role(RoleCommand),
+    @cli.Command(help: "Look after databases")
+    Database(DatabaseCommand),
+}
+
+/// What a query needs: which server, who's asking, and the rest.
+@derive(cli.Command)
+priv struct Connection {
+    login: Login,
+    @cli.Command(help: "The database", value_name: "NAME", env: "HEMOLITH_DATABASE")
+    database: Option<str>,
+    @cli.Command(help: "How the answer is written", default: "table")
+    format: Format,
+    @cli.Command(help: "How long the server may work on a request", value_name: "SECONDS", default: "30")
+    time_limit: u64,
+}
+
+@derive(cli.Command)
+priv struct RunOptions {
+    @cli.Command(positional: true, value_name: "REQUEST", help: "The request. Without one, it's read from --file or standard input")
+    request: Option<str>,
+    @cli.Command(help: "Read the request from a file", value_name: "PATH")
+    file: Option<str>,
+    @cli.Command(help: "A parameter as text, which takes the type of what it meets", value_name: "NAME=VALUE")
+    param: Vec<str>,
+    @cli.Command(help: "A parameter as JSON, such as cost=12.50 or 'day={\"date\":\"2026-12-31\"}'", value_name: "NAME=JSON")
+    param_json: Vec<str>,
+    @cli.Command(help: "Ask again about a write that may have happened", value_name: "ID")
+    write_id: Option<str>,
+    @cli.Command(help: "Send it as a change to the structure, which can have more text")
+    structure: bool,
+    connection: Connection,
+}
+
+@derive(cli.Command)
+priv struct ShellOptions { connection: Connection }
+
+/// How an answer is written.
+@derive(cli.Value, Copy, Eq, Show)
+priv enum Format { Table, Json, Csv }
+
+// What the program ends with. Scripts act on these, so they never change.
+priv const WORKED: u8 = 0
+priv const REFUSED: u8 = 1
+priv const WRONG_USAGE: u8 = 2
+priv const NO_ANSWER: u8 = 3
+priv const UNKNOWN: u8 = 4
+priv const WORKED_UNSEEN: u8 = 5
+
+/// Why the program can't start on what it was asked to do. Nothing has been sent.
+priv struct Usage { priv text: str }
+
+priv fn usage(text: str) -> Usage { Usage { text: text.clone() } }
+
+pub fn main()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads } {
+    let code = provide { std.tasks.PoolTasks } { start() catch { e => { say(e.text); WRONG_USAGE } } }
+    if code != 0 { std.sys.Process.exit(code) }
+}
+
+priv fn start() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
+    refuse_a_password(std.os.args())?
+    let read = try cli.try_parse_env_as<Command>("hemolith-cli", "")
+    match move read {
+        .Ok(.Run(options)) => run_one(options)?,
+        .Ok(.Shell(options)) => run_shell(options)?,
+        .Ok(.User(c)) => run_user(c)?,
+        .Ok(.Role(c)) => run_role(c)?,
+        .Ok(.Database(c)) => run_database(c)?,
+        .Err(u) => {
+            // Help and the version are a success.
+            if u.code == 0 { return cli.report(move u) }
+            fail usage(explain(u, std.os.args()))
+        },
+    }
+}
+
+/// What to say about options that can't be read. A value is never repeated, in case it's a secret.
+priv fn explain(u: cli.Usage, args: Vec<str>) -> str {
+    let place = known_words(args)
+    let more = "To see every option, use hemolith-cli$place --help."
+    if !args.is_empty() && args[0].starts_with("-") { return "Say run, shell, user, role or database first, and put the options after it. $more" }
+    let manages = !args.is_empty() && !(second_words(args[0]) is .None)
+    let what = match u.kind {
+        .Error { err: .UnknownFlag { flag, suggestion, .. } } => {
+            if flag.contains(" ") || flag.contains("\n") {
+                return if manages { "There's an option here that this command doesn't have. $more" } else { "A request that starts with a comment looks like an option. Use --file or standard input for it, or put -- by itself before it. $more" }
+            }
+            let hint = if suggestion is .Some(s) { " Did you mean $s?" } else { "" }
+            "There's no option called $flag.$hint"
+        },
+        .Error { err: .UnexpectedArgument { .. } } => if manages {
+            "There's more here than this command takes. Put quotes around a name with spaces. If you typed a real password, change it, because everyone on this machine can see it there, and your shell saves it."
+        } else { "There's more here than one request. Put quotes around the whole request." },
+        .Error { err: .UnknownSubcommand { .. } | .MissingSubcommand { .. } } =>
+            if manages { "After ${args[0]} comes ${second_words(args[0]) ?? ""}." } else { "The first word has to be run, shell, user, role or database." },
+        .Error { err: .MissingRequired { .. } } => "A name is missing.",
+        .Error { err: .MissingValue { flag, .. } } => "$flag needs a value after it.",
+        .Error { err: .InvalidValue { flag, expected, .. } } => "$flag has to be $expected.",
+        .Error { err: .Duplicate { flag, .. } } => "$flag is there twice.",
+        .Error { err: .UnexpectedValue { flag, .. } } => "$flag doesn't take a value.",
+        _ => "The options can't be read.",
+    }
+    "$what $more"
+}
+
+/// The words that can follow the first one, for the commands that have two.
+priv fn second_words(first: str) -> Option<str> {
+    if first == "user" { .Some("list, add, remove, password, give, take, allow-handing-out or stop-handing-out") }
+    else if first == "role" { .Some("list, add, remove, grant or revoke") }
+    else if first == "database" { .Some("list, add or remove") }
+    else { .None }
+}
+
+/// The words at the start that say which command it is, as they'd go in `--help`. Anything else is left out, in case
+/// it's a secret.
+priv fn known_words(args: Vec<str>) -> str {
+    if args.is_empty() { return "" }
+    if args[0] == "run" || args[0] == "shell" { return " ${args[0]}" }
+    let .Some(words) = second_words(args[0]) else { return "" }
+    if args.len() > 1 { for word in words.replace(" or ", ", ").split(", ") { if word == args[1] { return " ${args[0]} ${args[1]}" } } }
+    " ${args[0]}"
+}
+
+/// A password typed as an option can be seen by everyone on the machine, and it stays in the shell's history.
+/// So nothing that looks like one is taken, and what was typed is never repeated.
+priv fn refuse_a_password(args: Vec<str>) fails { Usage } {
+    for arg in args {
+        if arg == "--" { return }
+        if !arg.starts_with("-") { continue }
+        let lower = std.text.ascii_lower_str(arg)
+        let name = lower[0..lower.find("=") ?? lower.len()]
+        if name == "--password-file" || name == "--new-password-file" || lower == "--choose-password" { continue }
+        if name.contains("pass") || name.contains("pw") || (name.starts_with("-p") && !name.starts_with("--")) {
+            fail usage("A password can't be an option, because everyone on this machine can see it there, and your shell saves it. If you typed a real password, change it. Put yours in a file that only you can read and use --password-file, or set HEMOLITH_PASSWORD, or leave it out and type it when asked. For someone's new password, there's --new-password-file and --choose-password.")
+        }
+    }
+}

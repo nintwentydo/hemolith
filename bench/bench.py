@@ -114,6 +114,8 @@ class Bench:
             raise SystemExit(f"unknown workloads {sorted(unknown)}; there are {self.spec['workloads']}")
         if db and not db["is_database"] and not self.args.workloads:
             names = STAND_INS_ASK
+        if db:
+            names = [w for w in names if w not in (db.get("cannot") or {})]
         return [w for w in names if writes is None or (w in self.spec["writes"]) == writes]
 
     def data_id(self):
@@ -150,6 +152,8 @@ class Bench:
         if step == "load":
             return out
         out |= {"settings": self.settings_id(db), "options": self.args.opt}
+        if db.get("program"):
+            out["program"] = file_id(self.program(db))
         if step == "check":
             return out | {"answers": self.marker("answers").get("answers")}
         if step == "time":
@@ -235,9 +239,14 @@ class Bench:
             a += ["-v", f"{data}:/data"]
         if db.get("needs_pool") or db.get("embedded"):
             a += ["-v", f"{self.driver}:/driver:ro", "-v", f"{self.pool}:/pool:ro"]
+        if db.get("program"):
+            a += ["-v", f"{self.program(db)}:/program:ro"]
         for k, v in (db.get("env") or {}).items():
             a += ["-e", f"{k}={v}"]
         return a
+
+    def program(self, db):
+        return os.path.join(self.bin, db["name"])
 
     def passwd(self):
         """Some servers refuse to run as a user the image doesn't know."""
@@ -269,6 +278,9 @@ class Bench:
     @contextlib.contextmanager
     def running(self, db, data, cores, extra, memory):
         self.stop(db)
+        if db.get("password_file"):
+            with open(os.path.join(data, db["password_file"])) as f:
+                os.environ["BENCH_PASSWORD"] = f.read().strip()  # for the driver
         command = self.docker_args(db, data, cores, memory) + ["-d"]
         if db.get("entrypoint"):
             command += ["--entrypoint", db["entrypoint"]]
@@ -330,6 +342,14 @@ class Bench:
             run(["docker", "build", "-q", "-t", TOOLS, DRIVER_DIR], stdout=subprocess.DEVNULL)
         run([os.path.join(DRIVER_DIR, "build.sh"), self.args.cache, self.bin])
         say("driver built")
+        self._spec = None
+        for db in self.databases():
+            if db.get("program"):
+                if self.args.program:
+                    shutil.copy(self.args.program, self.program(db))
+                else:
+                    run(["blood", "build", db["program"], "--release", "-o", self.program(db)], cwd=os.path.dirname(HERE))
+                say(f"{db['name']} built")
 
     def gen(self):
         if self.skip("gen"):
@@ -435,10 +455,12 @@ class Bench:
         os.makedirs(out)
         data = self.fresh(db, f"check-{os.getpid()}") if db["is_database"] else None
         args = ["-out", self.inside(db, out), "-clients", "8"]
+        # Everything, unless we were asked for a few or it can't do them all.
+        only = ",".join(self.workloads(writes=False, db=db)) if db.get("cannot") else self.args.workloads
         if plant:
             args += ["-plant", plant]
-        if self.args.workloads:
-            args += ["-workloads", self.args.workloads]
+        if only:
+            args += ["-workloads", only]
         with self.server(db, data, self.args.quiet_cores):
             c = self.driver_command(db, "ask", *args, data=data, options=self.args.opt)
             asked = subprocess.run(c, text=True, stdout=subprocess.PIPE)
@@ -455,7 +477,7 @@ class Bench:
             say(f"{db['name']}: " + ("the driver was happy with every answer" if asked.returncode == 0 else f"THE DRIVER FAILED, exit code {asked.returncode}"))
             return asked.returncode == 0
         r = subprocess.run(["taskset", "-c", "0-23", "python3", os.path.join(HERE, "oracle.py"), "compare", "--csv", self.csv,
-                            "--pool", self.pool, "--got", out, "--only", self.args.workloads], text=True, capture_output=True)
+                            "--pool", self.pool, "--got", out, "--only", only], text=True, capture_output=True)
         print(r.stdout[-2500:], end="")
         self.last_problems = [line.strip() for line in r.stdout.split("\n") if "WRONG" in line]
         if r.returncode not in (0, 1) or r.stderr:
@@ -892,7 +914,7 @@ class Run:
         self.full_copy = self.write and bench.size != "large" if full_copy is None else full_copy
         self.quiet_cores = self.quiet_client = None
         self.results, self.balance, self.proc, self.data, self.server, self.context = [], None, None, None, None, None
-        self.settings, self.memory, self.lines, self.out, self.began, self.overran = {}, None, [], None, time.time(), False
+        self.settings, self.memory, self.lines, self.out, self.began, self.overran, self.late = {}, None, [], None, time.time(), False, None
 
     def start(self):
         with self.bench.quiet_place(self.embedded) as (self.quiet_cores, self.quiet_client):
@@ -941,12 +963,33 @@ class Run:
                 move_process(self.proc.pid, a.client_cores)
             self.proc.stdin.write(f"GO {spare:.0f}\n")
             self.proc.stdin.flush()
-            self.lines = expect(self.proc, "DONE", self.why_it_stopped)
+            self.lines = expect(self.proc, "DONE", self.why_it_stopped, self.look_inside)
         finally:
             if guard:
                 guard.cancel()
         if self.server:  # off the timing cores before the next database starts
             move_container(self.server.name, self.quiet_cores)
+
+    def look_inside(self, line):
+        """A request is still waiting, long after its burst. Keeps what the server is doing, because the server and its log go away with the turn.
+        The second line says whether the server answers on another connection."""
+        if line.startswith(("but ", "and ")):
+            say(f"{self.db['name']}: {line}")
+            if self.late:
+                with open(self.late, "a") as f:
+                    f.write(line + "\n")
+            return
+        say(f"{self.db['name']}: a request of {line} is still waiting, 15 s after the end of its burst")
+        if not self.server:
+            return
+        self.late = os.path.join(self.bench.home, f"late-{self.db['name']}-{self.tag}-{time.time():.0f}.txt")
+        if self.db["name"] == "hemolith":  # it says in its log how many connections and running requests it has
+            run(["docker", "kill", "--signal", "USR1", self.server.name], stdout=subprocess.DEVNULL, check=False)
+        with open(self.late, "w") as f:
+            f.write(line + "\n" + threads_of(self.server.cgroup))
+            f.flush()
+            run(["docker", "logs", "--tail", "50", self.server.name], stdout=f, stderr=f, check=False)
+        say(f"what the server was doing is in {self.late}")
 
     def give_up(self):
         """The turn is running over, and other people are waiting for the lock."""
@@ -1098,16 +1141,64 @@ def move_process(pid, cores):
                 os.sched_setaffinity(int(task), core_list(cores))
 
 
-def expect(proc, word, why=None):
-    """Read lines until this word. Returns the lines before it. If the program stops first, `why` says what happened."""
+def expect(proc, word, why=None, late=None):
+    """Read lines until this word. Returns the lines before it. If the program stops first, `why` says what happened. `late` gets each line
+    that says a request is still waiting for its answer."""
     lines = []
     for line in proc.stdout:
         line = line.rstrip("\n")
         if line == word:
             return lines
+        if late and line.startswith("LATE "):
+            late(line.removeprefix("LATE "))
+            continue
         lines.append(line)
     proc.wait()
     raise SystemExit(f"the driver stopped before saying {word} ({why() if why else f'exit code {proc.returncode}'}): " + "\n".join(lines[-5:]))
+
+
+def text_of(path):
+    with open(path) as f:
+        return f.read()
+
+
+def threads_of(cgroup):
+    """What every thread of a server is doing, three times over, and which connections have bytes that nobody has taken.
+
+    Each thread has its state, the processor time it has used, what in Linux it waits for, and the call it's in with its arguments. If they're
+    all asleep in all three, it hangs. For a lock, the first argument says which one."""
+    pids = text_of(os.path.join(cgroup, "cgroup.procs")).split()
+    out = []
+    for _ in range(3):
+        for task in sorted(glob.glob("/proc/[0-9]*/task/*"), key=lambda t: int(t.rsplit("/", 1)[1])):
+            if task.split("/")[2] not in pids:
+                continue
+            with contextlib.suppress(OSError):
+                stat, call = text_of(task + "/stat").rpartition(")")[2].split(), text_of(task + "/syscall").split()
+                out.append(" ".join([*task.split("/")[2::2], stat[0], str(int(stat[11]) + int(stat[12])), text_of(task + "/wchan"), *call]))
+                if len(call) > 2:
+                    out.append("    maybe called from " + " ".join(callers(task.split("/")[2], int(call[-2], 16))))
+        out.append("")
+        time.sleep(0.5)
+    # In hexadecimal: this side, the other side, the state (01 is open, 08 is closed by the other side), and bytes to send:to read.
+    out += [" ".join(c[1:5]) for c in (x.split() for x in text_of("/proc/net/tcp").splitlines()[1:]) if c[4] != "00000000:00000000"]
+    return "\n".join(out) + "\n\n"
+
+
+def callers(pid, stack):
+    """What on a thread's stack looks like a place in the server's own code, nearest first, as offsets in its file. A build of the same code with
+    its symbols kept can put names to them. Some are left over from calls that have ended."""
+    code = []
+    program = os.readlink(f"/proc/{pid}/exe")
+    for line in text_of(f"/proc/{pid}/maps").splitlines():
+        part = line.split()
+        if part[-1] == program and "x" in part[1]:
+            start, end = (int(x, 16) for x in part[0].split("-"))
+            code.append((start, end, int(part[2], 16)))
+    with open(f"/proc/{pid}/mem", "rb", 0) as memory:
+        memory.seek(stack)
+        words = memoryview(memory.read(4096)).cast("Q")
+    return [f"{w - start + offset:x}" for w in words for start, end, offset in code if start <= w < end][:40]
 
 
 def wait_for_trace(pids):
@@ -1343,9 +1434,12 @@ def render(folder, spec, now):
             out += clone_table(read_json(clones))
         have = {(f["database"], f["workload"]) for f in files if not f.get("options") and not any("void" in x["notes"] for x in f["measurements"])}
         gaps = [f"{d['label']}: {', '.join(w) if len(w) < len(spec['workloads']) else 'everything'}" for d in spec["databases"] if d["is_database"]
-                if (w := [w for w in spec["workloads"] if (d["name"], w) not in have])]
+                if (w := [w for w in spec["workloads"] if (d["name"], w) not in have and w not in (d.get("cannot") or {})])]
         if gaps:
             out += ["**Not measured yet, or void:**", ""] + [f"- {g}" for g in gaps] + [""]
+        cannot = [f"- {d['label']}: {w}, because {why}" for d in spec["databases"] for w, why in (d.get("cannot") or {}).items()]
+        if cannot:
+            out += ["**Can't be asked yet:**", "", *cannot, ""]
         unsure = [f for f in files if f["is_database"] and f.get("balance") and not f["balance"]["ok"]]
         if unsure:
             out += ["**Writes that didn't balance, or that we can't be sure about:**", ""]
@@ -1454,6 +1548,7 @@ def main():
     p.add_argument("--db", default="", help="only these databases, comma-separated")
     p.add_argument("--workloads", default="", help="only these workloads, comma-separated")
     p.add_argument("--clients", default=",".join(map(str, CLIENTS)))
+    p.add_argument("--program", help="a Hemolith server that's already built, for the build step to use")
     p.add_argument("--opt", action="append", default=[], help="name=value for the adapter, such as isolation=serializable")
     p.add_argument("--tag", default="", help="added to the database's name in the results, for a second configuration")
     p.add_argument("--server-cores", default="24-27")

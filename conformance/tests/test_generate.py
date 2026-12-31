@@ -4,9 +4,12 @@ import io
 import itertools
 import json
 import os
+import random
+import re
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +23,7 @@ if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[2])
 
 from conformance import generate, mutants
-from conformance.compare import Loose
+from conformance.compare import Loose, right_in_another_order, rows_fit
 from conformance.databases import SQLite, tables_from
 from conformance.generate import Case, Checks, Different, Maker, as_question, features, read_back, shrink, write
 from conformance.reader import Reader, known_codes
@@ -170,7 +173,7 @@ class Translating(unittest.TestCase):
         schema = SCHEMA + "; create table Note (n int); create table Pin (what references Shop | Trip optional, shop references Shop optional)"
         id = generate.row_id(1)
         good = {"table": "Shop", "id": id}
-        for text, value in [("what = $x", good), ("$x = shop", good), ("what.id = $x", good), ("shop.id = $x", good), ("shop = $x", id),
+        for text, value in [("what = $x", good), ("$x = shop", good), ("what.id = $x", good), ("shop.id = $x", good), ("$x is null", good), ("shop = $x", id),
                             ("shop.id = $x", id.upper()), ("shop = $x", None), ("shop = one(Trip).src", None), ("shop.id = one(Trip).src.id", None),
                             (f"shop.id = uuid '{id}'", None), (f"uuid '{id}' < shop.id", None), ("shop.id < one(Shop).id", None)]:
             sql(f"select shop.id from Pin where {text}", {"x": value}, schema=schema)
@@ -178,11 +181,28 @@ class Translating(unittest.TestCase):
                             ("what = $x", {**good, "n": 1}), ("shop = $x", {"id": id}), ("what.id = $x", {**good, "table": None}),
                             ("shop.id = $x", {**good, "id": 1}), ("what = $x", {**good, "table": "shop"}), ("what = $x", ["Shop", id]),
                             ("shop = $x", {**good, "id": id.replace("-7", "-4")}), ("shop = $x", "5"), ("shop.id = $x", id + "0"), ("what = $x", {**good, "table": ["Shop"]}),
+                            ("$x is null", {**good, "table": "Nothing"}), ("$x is null", {**good, "id": "x"}), ("$x = $x", good), ("$x < what.id", good),
                             ("shop.id = one(Trip).id", None), ("shop.id < one(Trip).id", None), ("shop = one(Trip).id", None),
                             ("what.id = one(Note).id", None), (f"what.id = uuid '{id}'", None),
                             ("shop.id = uuid '019b0000-0000-4000-8000-000000000001'", None), ("uuid '5' = uuid '5'", None)]:
             with self.subTest(text, value=value), self.assertRaises(Disagree):
                 sql(f"select shop.id from Pin where {text}", {"x": value}, schema=schema)
+
+    def test_a_heading_already_has_its_type(self):
+        schema = SCHEMA + "; create table Pin (n int, what references Shop | Trip)"
+        params = {"x": {"table": "Shop", "id": generate.row_id(1)}}
+        engine = SQLite()
+        self.addCleanup(engine.close)
+        engine.load("x", tables_from(schema), {**ROWS, "Pin": [
+            {"id": generate.row_id(7), "n": 1, "what": params["x"]},
+            {"id": generate.row_id(8), "n": 2, "what": {"table": "Trip", "id": generate.row_id(4)}}]})
+        for text, wanted in [("select n, what.id as x from Pin order by x = $x, n", [2, 1]), ("select n, $x as x from Pin order by x = what.id, n", [2, 1]),
+                             ("select n, $x as x from Pin order by x = $x, n desc", [2, 1])]:
+            with self.subTest(text):
+                self.assertEqual([r[0] for r in engine.run(sql(text, params, schema=schema).sql)], wanted)
+        for text in ["select n, $x as x from Pin order by x = one(Shop)", "select n, '5' as x from Pin order by x = n"]:
+            with self.subTest(text), self.assertRaises(Disagree):
+                sql(text, params, schema=schema)
 
 
 class Making(unittest.TestCase):
@@ -253,7 +273,7 @@ class Making(unittest.TestCase):
                           "count(distinct rows …)", "group by an expression", "a check between fields", "int default", "decimal default",
                           "float default", "text default", "boolean default", "date default", "time default", "timestamp default",
                           "enum default", "json default", "bytes default", "date '…'", "time '…'", "timestamp '…'", "bytes '…'",
-                          "uuid '…'", "an exponent", "create index"} - used, set())
+                          "uuid '…'", "an exponent", "create index", "a heading inside a sort key"} - used, set())
 
     def test_a_cost_is_checked_in_several_ways(self):
         beside, alone = set(), set()
@@ -315,10 +335,14 @@ class Making(unittest.TestCase):
                 found["in a list"] += any(kind.startswith("list(") and "table_and_id" in kind for kind in kinds)
             both = {name for name, value in c.params.items() if isinstance(value, dict) and set(value) == {"table", "id"}}
             for s in c.request:
+                found["shown by itself"] += asked.code is None and any(isinstance(x.value, t.Param) and x.value.name in both for x in getattr(s, "columns", ()))
+                found["compared with nothing"] += asked.code is None and any(isinstance(x, t.IsNull) and isinstance(x.value, t.Param) and x.value.name in both for x in generate.nodes(s))
+                found["counted"] += asked.code is None and any(isinstance(x, t.Call) and x.name == "count" and any(isinstance(a, t.Param) and a.name in both for a in x.args) for x in generate.nodes(s))
+                found["JSON"] += asked.code is None and any(isinstance(x, t.Param) and x.name in both and c.params[x.name]["table"] == "Nothing" for _, _, x in getattr(s, "sets", ()))
                 found["set"] += asked.code is None and any(isinstance(x, t.Param) and x.name in both for _, _, x in getattr(s, "sets", ()))
                 found["compared"] += asked.code is None and any(isinstance(x, t.Compare) and any(
                     isinstance(side, t.Param) and side.name in both for side in (x.left, x.right)) for x in generate.nodes(s))
-        for what in ["a column", "in a list", "set", "compared"]:
+        for what in ["a column", "in a list", "set", "compared", "shown by itself", "compared with nothing", "counted", "JSON"]:
             self.assertGreater(found[what], 0, what)
 
     def test_a_longer_condition_that_starts_with_a_key_turns_up(self):
@@ -379,11 +403,295 @@ class Noticing(unittest.TestCase):
         for c in cases:
             self.assertRegex(self.differs(checks, c) or "", "in order|compared a row", c.text)
 
+    def test_a_smaller_case_has_the_same_problem(self):
+        class Finds:        # One check finds what's wrong with the whole request, and another finds something else in a part of it.
+            def check(self, c):
+                self.whole(c) if "cost" in c.text and "name" in c.text else self.part()
+            def whole(self, c):
+                raise Different(f"The whole is wrong: {c.text}")
+            def part(self):
+                raise Different("A part is wrong.")
+        found, why = shrink(case("select name, cost + 1 as x from Shop where cost > -5 order by name"), Finds())
+        self.assertLess(len(found.text), 45)
+        self.assertEqual(why, f"The whole is wrong: {found.text}")
+
+    def test_a_problem_the_checks_cannot_see_stays_whole(self):
+        """The reference refuses a good request, which only the main loop knows. The checks find something else in every cut."""
+        whole, output = [], io.StringIO()
+        def ask(self, c, text=None, rows=None):
+            whole.append(c.text)
+            return generate.Asked("syntax")
+        def check(self, c):
+            if c.text != whole[0]:
+                raise Different("Some other problem.")
+            return "refused"
+        with mock.patch.object(Checks, "ask", ask), mock.patch.object(Checks, "check", check), contextlib.redirect_stdout(output):
+            self.assertEqual(generate.main(["--count", "1", "--stop-after", "1", "--seed", "3"]), 1)
+        self.assertIn("The request follows every rule, and the reference refuses it with syntax.", output.getvalue())
+        self.assertIn(f"--- ask\n{whole[0]}\n", output.getvalue())
+        self.assertIn("# This is the whole request", output.getvalue())
+        self.assertNotIn("Some other problem", output.getvalue())
+
+    def test_a_missing_row_does_not_become_a_wrong_count(self):
+        class LosesRows:        # It leaves out the last of several rows. With one row or none, it says something changed.
+            def open(self, schema, rows):
+                self.case = schema, rows
+            def ask(self, text, params):
+                asked = Checks(None).ask(case(text, params, *self.case))
+                said = {"error": {"code": asked.code}} if asked.code else generate.reply(asked.answer, asked.changed)
+                if len(said.get("rows", ())) > 1:
+                    return {**said, "rows": said["rows"][:-1]}
+                return said if asked.code else {**said, "changed": 7}
+            def dump(self):
+                db = generate.Database()
+                db.open(*self.case)
+                return db.dump()
+        checks, whole = Checks(None), case("select name, cost + 1 as x from Shop where name != 'q' order by name")
+        checks.program = LosesRows()
+        kind, why = generate.problem(whole, checks)
+        self.assertIn("It should have 3 rows, and it has 2.", why)
+        found, smaller_why = shrink(whole, checks, kind)
+        self.assertLess(len(found.text), len(whole.text) / 2)
+        self.assertRegex(smaller_why, r"It should have \d rows, and it has \d")
+
+    def test_a_failure_that_comes_and_goes_keeps_its_report(self):
+        for times in range(1, 8):
+            seen, output = [], io.StringIO()
+            def check(self, c):
+                seen.append(c.text)
+                if len(seen) <= times:
+                    raise Different(f"Report number {len(seen)}.")
+                return "agreed"
+            with self.subTest(times), mock.patch.object(Checks, "check", check), contextlib.redirect_stdout(output):
+                self.assertEqual(generate.main(["--count", "1", "--seed", "3"]), 1)
+                said = output.getvalue()
+                self.assertRegex(said, r"# +Report number 1\.\n")      # Whatever it says later.
+                self.assertIn(seen[0], said)        # The request it came from, even if a cut failed too.
+                self.assertEqual("because the same problem didn't come back" in said, times == 1)
+                self.assertEqual("because it couldn't be cut down" in said, times == 2)
+                self.assertEqual("# It was cut down from this" in said, times > 2)
+
+    def test_another_problem_the_second_time_is_left_alone(self):
+        seen, output = [], io.StringIO()
+        def check(self, c):
+            self.ask(c)
+            seen.append(c)
+            raise Different("The first problem.", "one") if len(seen) == 1 else Different("Some other problem.", "two")
+        with mock.patch.object(Checks, "check", check), contextlib.redirect_stdout(output):
+            self.assertEqual(generate.main(["--count", "1", "--seed", "3"]), 1)
+        self.assertIn("# The first problem.", output.getvalue())
+        self.assertIn("because the same problem didn't come back", output.getvalue())
+        self.assertNotIn("Some other problem", output.getvalue())
+
+    def test_the_first_report_stays_when_only_rows_go(self):
+        whole = case("select name from Shop")
+        fewer = replace(whole, rows={"Shop": whole.rows["Shop"][:1]})
+        said = generate.report(whole, fewer, "Three rows are wrong.", "One row is wrong.", "--seed 3")
+        self.assertEqual(said.splitlines()[0], "One row is wrong.")
+        self.assertIn("  select name from Shop\n", said)
+        self.assertIn("  Three rows are wrong.\n", said)
+        self.assertNotIn("whole request", said)
+
+    def test_the_first_request_can_be_made_again(self):
+        def run(check, *args):
+            output = io.StringIO()
+            with mock.patch.object(Checks, "check", check), contextlib.redirect_stdout(output):
+                generate.main(["--seed", "3", *args])
+            return output.getvalue()
+
+        def fails(self, c):
+            self.ask(c)     # The real one starts with this, so a cut has to be a request.
+            if "distinct" in c.text:
+                failed.append(c)
+                raise Different("It has distinct.")
+            return "agreed"
+
+        def whole(case, *_):        # Don't cut anything, so each one that fails is the first of its own.
+            return case, None
+        failed = []
+        with mock.patch.object(generate, "shrink", whole):
+            said = run(fails, "--count", "200", "--stop-after", "5")
+            again = re.findall(r"To make the first request again.*: (--seed 3 .*?),", said)
+            self.assertEqual((len(again), len(failed)), (5, 5))     # More than the 3 it stops after by itself.
+            last = failed[-1]
+            failed.clear()
+            run(fails, *again[-1].split())
+        self.assertEqual((len(failed), failed[-1]), (5, last))
+
+    def test_a_broken_reference_still_gives_a_report(self):
+        output = io.StringIO()
+        with mock.patch.object(generate.Database, "ask", side_effect=RuntimeError("oh no")), contextlib.redirect_stdout(output):
+            self.assertEqual(generate.main(["--count", "1", "--seed", "3"]), 1)
+        self.assertIn("--- ask\n", output.getvalue())
+        self.assertIn("The reference broke: RuntimeError('oh no')", output.getvalue())
+
+    def test_differences_have_kinds(self):
+        columns = [("a", "text"), ("b", "int")]
+        fixed, free = Loose.in_order([["x", 1], ["y", None], ["z", 3]]), Loose.any_order([["x", 1], ["y", None], ["z", 3]])
+        for rows, kind in [([["x", 1], ["y", None]], "too few rows"), ([["x", 1], ["y", None], ["z", 3], ["z", 3]], "too many rows"),
+                           ([["x", 2], ["y", None], ["z", 3]], "another value"), ([["x", 1], ["y", None], ["z", None]], "a value is missing"),
+                           ([["x"], ["y", None], ["z", 3]], "another shape")]:
+            for loose in (fixed, free):
+                self.assertEqual(generate.difference(columns, loose, {"columns": [list(c) for c in columns], "rows": rows}).kind, kind, (rows, loose))
+        swapped = {"columns": [list(c) for c in columns], "rows": [["y", None], ["x", 1], ["z", 3]]}
+        self.assertEqual(generate.difference(columns, fixed, swapped).kind, "another order")
+        self.assertIsNone(generate.difference(columns, free, swapped))
+        one = Loose.in_order([["y", None]])
+        self.assertEqual(generate.difference(columns, one, {"columns": [list(c) for c in columns], "rows": [["y", 0]]}).kind, "a value that should be missing")
+
+    def test_a_wrong_order_is_told_from_a_wrong_value(self):
+        """Against trying every order. The lists inside some rows can come in any order themselves."""
+        rng, found = random.Random(1), Counter()
+        for n in range(3000):
+            inside = n % 5 == 0
+            def row():
+                return [Loose.any_order(rng.choices([1, 2], k=2))] if inside else [rng.randint(1, 3)]
+            ties = [[row() for _ in range(rng.randint(1, 3))] for _ in range(rng.randint(1, 4))]
+            answer = Loose(generate.cut(ties, rng.choice([None, 1, 2, 3]), rng.choice([0, 0, 1, 2])).groups)
+            count, types = sum(take for _, take in answer.groups), ["list(int)" if inside else "int"]
+            if count > 5:
+                continue        # There are too many orders to try.
+            rows = [[rng.choices([1, 2], k=2)] if inside else [rng.randint(1, 3)] for _ in range(count)]
+            if n % 2:       # Half of them hold rows that are really there, so more of them only need sorting.
+                rows = [[rng.sample(list(m[0].groups[0][0]), 2)] if inside else list(m) for m in rng.sample([m for tie in ties for m in tie], count)]
+            if not rows_fit(types, answer, rows):
+                sorts = any(rows_fit(types, answer, list(way)) for way in itertools.permutations(rows))
+                self.assertEqual(right_in_another_order(types, answer, rows), sorts, (answer, rows))
+                found[inside, sorts, len(answer.groups) > 1] += 1
+        self.assertTrue(all(found[inside, sorts, True] > 20 for inside in (False, True) for sorts in (False, True)), found)
+
+    def test_naming_a_wrong_answer_takes_little_memory(self):
+        columns, many = [("n", "int")], [[1]] * 3000
+        for groups, rows in [([(many, 1)], [[9]]), ([([[0]], 1), (many, 1)], [[1], [0]]), ([(many, 2999), (many, 1)], [*many[1:], [9]])]:
+            loose = Loose(tuple((tuple(members), take) for members, take in groups))
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+            generate.difference(columns, loose, {"columns": [["n", "int"]], "rows": rows}).kind
+            self.assertLess(tracemalloc.get_traced_memory()[1], 5_000_000)
+            tracemalloc.stop()
+
+    def test_a_wrong_order_stays_a_wrong_order(self):
+        schema = "create table T (n int, k int)"
+        rows = {"T": [{"id": generate.row_id(n), "n": n, "k": k} for n, k in [(1, 1), (2, 2), (3, 2)]]}
+        checks, whole = Checks(None), case("select n from T order by k limit 2", None, schema, rows)
+        answer = checks.ask(whole).answer
+        for given, kind in [([[2], [1]], "another order"), ([[3], [1]], "another order"), ([[2], [3]], "another value"), ([[4], [1]], "another value")]:
+            wrong = generate.difference(generate.columns(answer), generate.loose(answer), {"columns": [["n", "int"]], "rows": given})
+            self.assertEqual(wrong.kind, kind, given)
+
+        class Backwards:        # It gives several rows the wrong way round. With only one, it gets the value wrong.
+            def open(self, schema, rows):
+                self.case = schema, rows
+            def ask(self, text, params):
+                asked = Checks(None).ask(case(text, params, *self.case))
+                said = {"error": {"code": asked.code}} if asked.code else generate.reply(asked.answer, asked.changed)
+                rows = said.get("rows", ())
+                return {**said, "rows": rows[::-1] if len(rows) > 1 else [[7 for _ in row] for row in rows]} if rows else said
+            def dump(self):
+                db = generate.Database()
+                db.open(*self.case)
+                return db.dump()
+        checks.program = Backwards()
+        kind, _ = generate.problem(whole, checks)
+        self.assertEqual(kind[1], "another order")
+        found, _ = shrink(whole, checks, kind)
+        self.assertEqual(len(checks.ask(found).answer.rows.first()), 2)
+
+    def test_a_total_that_is_too_big_only_matters_if_it_is_needed(self):
+        """Reading cost-overflow. Going from 1 to 2 and from 2 to 3 takes one hop each, and both totals fit an int. Going from 1 to 3
+        takes two hops, and its total is one too many. The answers are worked out by hand."""
+        schema = "create table Place (n int); create table Road (a references Place, b references Place, cost int check (cost >= 0), from a to b)"
+        ids = [generate.row_id(n) for n in range(5)]
+        rows = {"Place": [{"id": i, "n": n} for n, i in enumerate(ids[:3], 1)],
+                "Road": [{"id": ids[3], "a": ids[0], "b": ids[1], "cost": "9223372036854775807"}, {"id": ids[4], "a": ids[1], "b": ids[2], "cost": 1}]}
+        checks, by_start = Checks(None), "select start.n as s, count(*) as c from cheapest(Road, cost) group by start.n"
+
+        def says(text, answer, changed=0, keep=True, data=rows, first="number_overflow"):
+            made = case(text, None, schema, data)
+            asked = checks.ask(made)
+            self.assertEqual(asked.code, first, text)
+            reply = answer if isinstance(answer, dict) else {"columns": [[h, "int"] for h in headings(text)], "rows": answer, "changed": changed}
+            checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: reply, dump=lambda: asked.dump if keep else {})
+            return checks.compare_program(made, asked)
+
+        def headings(text):
+            return ["s", "c"] if text.startswith("select start") else ["x"] if " as x " in text else ["hops"]
+        for text, right, wrong in [
+                ("select hops from cheapest(Road, cost) limit 0", [], [[[1]]]),
+                ("select hops from cheapest(Road, cost) limit 0 offset 3", [], [[[1]]]),
+                ("select hops from cheapest(Road, cost) where hops = 1", [[1], [1]], [[], [[1]], [[1], [2]], [[1], [1], [2]]]),
+                ("select hops from cheapest(Road, cost) limit 2", [[1], [1]], [[[1]], [[1], [2]]]),
+                ("select hops from cheapest(Road, cost) order by hops limit 1 offset 1", [[1]], [[], [[2]]]),
+                ("select distinct hops from cheapest(Road, cost) where hops = 1", [[1]], [[], [[2]], [[1], [1]]]),
+                ("select distinct hops from cheapest(Road, cost) limit 0", [], [[[1]]]),
+                ("select count(*) as x from cheapest(Road, cost) where hops = 1", [[2]], [[[1]], [[3]]]),
+                (by_start.replace(" group", " where hops = 1 group") + " order by s", [[1, 1], [2, 1]], [[[1, 2], [2, 1]], [[2, 1]]]),
+                (by_start + " limit 0", [], [[[1, 2]]])]:
+            with self.subTest(text):
+                self.assertEqual(says(text, right), "agreed")
+                self.assertEqual(says(text, {"error": {"code": "number_overflow"}}), "refused")
+                self.assertRaises(Different, says, text, right, changed=7)
+                self.assertRaises(Different, says, text, right, keep=False)
+                for answer in wrong:
+                    self.assertRaises(Different, says, text, answer)
+        for text, answer in [       # Each needs the pair, or could fail on it. The answer is what it would be if an int had no end.
+                ("select hops from cheapest(Road, cost)", [[1], [1], [2]]),
+                ("select hops from cheapest(Road, cost) where hops > 0", [[1], [1], [2]]),
+                ("select hops from cheapest(Road, cost) where hops > 0", [[-1]]),
+                ("select hops from cheapest(Road, cost) order by hops offset 1", [[1], [2]]),
+                ("select hops from cheapest(Road, cost) limit 3", [[1], [1], [2]]),
+                ("select hops from cheapest(Road, cost) limit 1 offset 2", [[1]]),
+                ("select hops from cheapest(Road, cost) order by hops desc limit 1", [[2]]),
+                ("select distinct hops from cheapest(Road, cost) limit 1", [[1]]),
+                ("select distinct hops from cheapest(Road, cost) limit 2", [[1], [2]]),
+                ("select distinct 1 as x from cheapest(Road, cost) limit 2", [[1]]),        # It can't know there's no other row.
+                ("select count(*) as x from cheapest(Road, cost) limit 1", [[3]]),
+                ("select min(hops) as x from cheapest(Road, cost)", [[1]]),
+                (by_start + " order by s limit 1", [[1, 2]]),
+                (by_start + " order by s desc limit 1", [[2, 1]]),
+                (by_start + " order by c, s limit 1", [[2, 1]]),        # It can't know that 1 has more without counting the pair.
+                (by_start + " having count(*) = 1", [[2, 1]]),
+                (by_start + " having count(*) = 1 order by s limit 1", [[2, 1]]),
+                ("select hops from paths(Road, 1); select hops from cheapest(Road, cost)", [[1], [1]]),
+                ("select 1 / (hops - 2) as x from cheapest(Road, cost) limit 1", [[-1]])]:
+            for fewer in range(len(answer) + 1):
+                with self.subTest(text, fewer=fewer):
+                    self.assertRaises(Different, says, text, answer[fewer:])
+        # Six free loops at 2 make thousands of routes. With one hop there's still only 1 to 2 and 2 to 3, and now each loop.
+        loops = [{"id": generate.row_id(n), "a": ids[1], "b": ids[1], "cost": 0} for n in range(10, 16)]
+        long, many = "select hops from cheapest(Road, cost) where exists(Road) and hops = 1", {**rows, "Road": rows["Road"] + loops}
+        self.assertEqual(says(long, [[1]] * 8, data=many), "agreed")
+        self.assertRaises(Different, says, long, [[1]] * 7, data=many)
+        self.assertEqual(says(long.replace("hops from", "count(*) as x from", 1), [[8]], data=many), "agreed")      # It goes over them twice.
+        with mock.patch.object(Checks, "more_steps", 20_000):
+            self.assertIn("skipped because the reference ran out of steps", says(long, [[1]] * 8, data=many))
+            self.assertEqual(says(long, {"error": {"code": "number_overflow"}}, data=many), "refused")
+        fits = {**rows, "Road": [{**road, "cost": 1} for road in rows["Road"]]}
+        with mock.patch.object(Checks, "steps", 2):     # Too few for the first look, and enough for the closer one.
+            self.assertEqual(says("select hops from cheapest(Road, cost)", [[1], [1], [2]], data=fits, first="work_limit"), "agreed")
+            self.assertRaises(Different, says, "select hops from cheapest(Road, cost)", [[1], [1]], data=fits, first="work_limit")
+        self.assertRaises(Different, says, "select hops + 9223372036854775807 as x from cheapest(Road, cost) limit 1", [[1]], data=fits)
+        self.assertRaises(Different, says, "select 9223372036854775807 + n as x from Place limit 0", [])
+
+    def test_a_smaller_insert_keeps_its_id(self):
+        """The reference makes up an ID that isn't given, so two runs would save something else."""
+        whole = case("insert into Shop set id = '019b0000-0000-7000-8000-000000000009', name = 'x', cost = 1")
+        texts = [c.text for c in generate.smaller_cases(whole)]
+        self.assertTrue(any("cost" not in x for x in texts))
+        self.assertFalse([x for x in texts if "insert" in x and " id = " not in x])
+
     def test_a_wrong_sum_is_found_and_made_smaller(self):
+        """Shop 3 has two kids, itself with -2 and the new one with -9. So the sum is -11 and the greatest is -2. Only the new one has
+        no kids, because a sum of nothing is another problem: 0 and null."""
+        first, *others = ROWS["Shop"]
+        kid = {"id": generate.row_id(7), "name": "C", "cost": -9, "parent": generate.row_id(3)}
+        whole = case("select name, sum(cost from kids) + 1 as total from Shop where cost > -5 and name != 'q' order by name",
+                     rows=ROWS | {"Shop": [{**first, "parent": generate.row_id(2)}, *others, kid]})
         self.spoil(generate, "translate", lambda old: lambda text, *a, **k: old(text.replace("sum(", "max("), *a, **k))
         checks = Checks("sqlite")
         self.addCleanup(checks.close)
-        found, why = shrink(case("select name, sum(cost from kids) + 1 as total from Shop where cost > -5 and name != 'q' order by name"), checks)
+        self.assertIn("'total' should be -10, and it is -1.", str(generate.problem(whole, checks)[1]))     # Before anything is cut.
+        found, why = shrink(whole, checks)
         self.assertIn("SQLite gives another answer", why)
         self.assertLess(len(found.text), 60)
         self.assertEqual(len(found.tables), 1)
@@ -394,6 +702,25 @@ class Noticing(unittest.TestCase):
             Path(folder, "questions", "found.txt").write_text(text.replace("why:", "why: It was found by accident.") + "\n")
             questions, problems = Reader(Path(folder)).read_all()
         self.assertEqual((len(questions), problems), (1, []))
+
+    def test_a_wrong_sum_seen_from_the_start_is_made_smaller(self):
+        """Two of shop 1's kids have a cost, 4 and 7, so the sum and the greatest differ before anything is cut."""
+        kids = [{"id": generate.row_id(n), "name": name, "cost": cost, "parent": generate.row_id(1)} for n, name, cost in ((7, "C", 4), (8, "D", 7))]
+        whole = case("select name, sum(cost from kids) + 1 as total from Shop where cost > -5 and name != 'q' order by name",
+                     rows=ROWS | {"Shop": ROWS["Shop"] + kids})
+        checks = Checks("sqlite")
+        self.addCleanup(checks.close)
+        self.assertEqual(generate.problem(whole, checks), (None, None))     # Nothing's wrong until the mistake is planted.
+        self.spoil(generate, "translate", lambda old: lambda text, *a, **k: old(text.replace("sum(", "max("), *a, **k))
+        which, why = generate.problem(whole, checks)
+        self.assertIn("SQLite gives another answer", why)
+        self.assertIn('["B", 8]', why)      # 7 + 1, and it should be 4 + 7 + 1 = 12.
+        found, smaller_why = shrink(whole, checks, which)
+        self.assertEqual(generate.problem(found, checks), (which, smaller_why))
+        self.assertRegex(smaller_why, r"SQLite gives another answer.* (it is|Row \d is) \[?-?\d")     # Not 0 and null, which is another problem.
+        self.assertLess(len(found.text), 60)
+        self.assertLess(generate.size(found), generate.size(whole))
+        self.assertIn("sum(", found.text)
 
     def test_a_wrong_type_is_found(self):
         checks = Checks("sqlite")
@@ -626,6 +953,16 @@ class Mutants(unittest.TestCase):
             broken, caught = mutants.try_mistake(harmless, [], options)
         self.assertIn("generate.py broke", broken)
         self.assertEqual(caught, [])
+
+    def test_steps_in_the_right_order_pass(self):
+        """If the planted steps were wrong before any swap, a question that notices a swap would prove nothing."""
+        questions = [q for q in Reader(mutants.HERE).read_all()[0] if Path(q.file).name[:2] in ("07", "08", "09", "21")]
+        self.assertGreater(len(questions), 100)
+        options = SimpleNamespace(timeout=20, with_generator=False)
+        for kind in ("plain read", "grouped read", "list"):
+            with self.subTest(kind):
+                right = "steps in the right order", *mutants.in_stages(kind, mutants.STEPS if kind == "grouped read" else mutants.FEWER)
+                self.assertEqual(mutants.try_mistake(right, questions, options), (None, []))
 
     def test_a_late_reply_only_counts_if_it_stays_late(self):
         questions, _ = Reader(mutants.HERE).read_all()

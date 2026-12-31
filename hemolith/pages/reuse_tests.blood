@@ -33,7 +33,13 @@ test "a whole page is copied, whatever was in the memory it goes to" (seed: u64)
         assert words.as_view().copy_page(mut none)
         assert none == page
         let .Some(bytes) = PageBytes.over(page) else { std.test.fail_msg("a whole page wasn't accepted"); return }
-        for i in 0u64..WORDS + 2 { assert PageSource.word(bytes, i) == words.as_view().word(i) }
+        for second in [false, true] {
+            // Longer than a page on both sides, so that a word in the wrong place shows.
+            let (a, b) = ([std.sync.Atomic.new<u64>(i) for i in 0u64..WORDS * 3], [std.sync.Atomic.new<u64>(i) for i in 0u64..WORDS * 3])
+            PageSource.copy_half(bytes, second, a.view_of()[WORDS..WORDS * 2])
+            PageSource.copy_half(words.as_view(), second, b.view_of()[WORDS..WORDS * 2])
+            for i in 0u64..WORDS * 3 { assert a[i].load(.Relaxed) == b[i].load(.Relaxed) }
+        }
     }
 }
 

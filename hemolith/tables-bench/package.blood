@@ -1,0 +1,14 @@
+Package {
+    name: "hemolith.tables_bench"
+    entry: "hemolith.tables_bench.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "hemolith.tables", caps: [.Fs, .Clock, .Random, .Scheduler] },
+        Dep { name: "hemolith.store", caps: [.Fs, .Scheduler] },
+        Dep { name: "hemolith.log", caps: [.Fs] },
+        Dep { name: "hemolith.pages", caps: [.Fs] },
+        Dep { name: "hemolith.run", caps: [.Clock] },
+        Dep { name: "hemolith.schema", caps: [] },
+        Dep { name: "hemolith.value", caps: [] },
+    ]
+}

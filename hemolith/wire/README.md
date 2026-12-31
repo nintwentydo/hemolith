@@ -24,7 +24,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `/query` | `POST` | Any request. Its text can be up to 256 KB, and its body up to 8 MB. |
 | `/structure` | `POST` | The same, for text up to 8 MB that changes the structure, such as loading a whole one. The body can be up to 16 MB. One runs at a time, and the login has to be allowed to change the structure. |
 | `/manage` | `POST` | One change to users, roles or databases, or a list of them. See [managing](#managing-users-roles-and-databases). The body can be up to 1 MB. |
-| `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. |
+| `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. `HEAD` gets the same headers, and no body. |
 
 ## Headers
 
@@ -34,23 +34,29 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Content-Type` | `application/json` |
 | `Authorization` | HTTP Basic. Every request needs it. |
 | `Content-Length`, or `Transfer-Encoding: chunked` | One of the two, as usual |
-| `Hemolith-Request` | Only if you like: a name for this request, of 1 to 64 letters, digits or hyphens. The answer has the same one. |
+| `Hemolith-Request` | A new name for each request, of 1 to 64 letters, digits or hyphens. The answer has the same one. You can leave it out, but **don't send a write without one**. See [below](#naming-a-request). The examples leave it out to stay short. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
 - **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request and you get no answer. A change may still have happened.
 - **Wait for the answer before you send the next request.** If you send 64 KB or more after a request to `/manage`, the server also takes it that you've left.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
+- **An answer to `HEAD` has no body, and that goes for refusals too.** There's one exception: a refusal from before the first letter of the request has arrived, because the server can't know then that it's a `HEAD`. A server with no room for another connection waits a tenth of a second for that letter, and then sends `too_many_connections` whether or not you've asked for anything. The connection closes after a refusal like that.
 
 ### Naming a request
 
-Send `Hemolith-Request` with a new name each time, and you can be sure that an answer belongs to the request you're waiting on. Refusals and `/health` have it too. It isn't part of a saved answer, so a write that's sent again gets the name it was sent with this time.
+Send `Hemolith-Request` with a new name each time. **An answer is only yours if it has the same name.** Without that, it could be an old answer to something else, from a connection that was used before or from something between you and the server.
 
-Three kinds of refusal can't have it:
+**An answer that doesn't name your write settles nothing,** whatever `settled` and `maybe_done` say in it. Nobody knows whether the write happened, just as if no answer had come. With a `write_id`, send it again with the same ID and a new name. Without one, look at the data first. If you believe such an answer instead, a write can happen twice or get lost.
 
-- **The headers couldn't be read:** `bad_http`, `head_too_big`, `head_too_slow`, `bad_expectation`, and sometimes `http_version`, `not_supported`, `body_too_big` and `stopping`.
-- **They were never read:** `too_many_connections`.
-- **The name itself was refused:** `bad_request_id`.
+Refusals and `/health` have the name too. It isn't part of a saved answer, so a write that's sent again gets the name it was sent with this time. Only these refusals can come without it, because the server hadn't read it:
+
+| Refusal | Why it has no name |
+| --- | --- |
+| `too_many_connections` | The server never read the request. |
+| `bad_http`, `head_too_big`, `head_too_slow`, `bad_expectation` | It couldn't read the headers. |
+| `http_version`, `not_supported`, `stopping` | Sometimes it couldn't read the headers. Otherwise they have the name. |
+| `bad_request_id` | The name itself was refused. |
 
 ### Logging in
 
@@ -113,6 +119,7 @@ A field that's unknown, or there twice, is refused.
 
 - **Text on its own takes the type of whatever it meets in the query.** `"2026-12-31"` works as a date, an exact number, an enum's choice or an ID. To say a type, use an object with one key.
 - A number with a point or an exponent is a `decimal`, read exactly as it's written. If your JSON library only writes floats, send `{"decimal": "12.50"}`.
+- **`-0.0` loses its minus sign,** as a `decimal` and as a `float`. `{"json": -0.0}` keeps it.
 - **Dates and times have one form.** Write seconds even if they're 0, put a `T` between a date and a time, and give a time zone as `Z` or like `+11:00`. So `"09:30"` is refused, and `"09:30:00"` is right.
 - A list or any other object is refused. To send JSON, use `{"json": …}`.
 - **JSON comes back exactly as you sent it, or it's refused.** It's refused if most programs would lose part of it: a name that's there twice in one object, or a number with more digits than an `int` or a `float` can keep. Put such a number in quotes.
@@ -161,6 +168,8 @@ Skip any field you don't know, because a newer server can add some.
 
 With a `write_id` the whole answer is always held until the write is saved.
 
+**Read answers as soon as they come.** One that you haven't read takes memory that all clients share. If too much of it is taken, a request that's writing an answer over 1 MB gets `answers_busy`. A write never gets that once it's saved, and neither does a change to users, roles or databases.
+
 ## An error
 
 ```sh
@@ -183,7 +192,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 
 ### Did the write happen?
 
-`settled` and `maybe_done` answer that. They're never both true.
+`settled` and `maybe_done` answer that, **but only in an answer that [names your request](#naming-a-request).** In any other, they say nothing about your write. They're never both true.
 
 | `settled` | `maybe_done` | What it means |
 | --- | --- | --- |
@@ -210,13 +219,14 @@ A connection can break after a write is saved and before you hear about it. **To
 
 | What you got | The write had a `write_id` | It didn't |
 | --- | --- | --- |
+| Anything that doesn't [name your request](#naming-a-request) | It isn't your answer. Send the write again, with the same ID. | It isn't your answer. **Not safe. It may have happened.** Look at the data first. |
 | `"complete":true` | It's done. | It's done. **Sending it again would do it twice.** |
 | An error with `settled` | It didn't happen, and it never will with this ID. | This never comes. |
 | An error with neither mark | Safe to send again, with the same ID | This try changed nothing, so it's safe. If you'd already sent it before and never heard back, that one may have happened. |
 | An error with `maybe_done` | Send it again with the same ID to find out. If it's marked **look first** below, that won't help, so look at the data. | **Not safe. It may have happened.** Look at the data first. |
 | No answer, a cut-off one, or your own time ran out | Safe to send again, with the same ID | **Not safe. It may have happened.** Look at the data first. |
 
-A request that only reads is always safe to send again.
+A request that only reads is always safe to send again. An answer that doesn't name it isn't its answer either, so don't use the rows in it.
 
 ## Managing users, roles and databases
 
@@ -234,6 +244,9 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 **Keep that password. It's never shown again.** Hemolith makes one unless you send your own, and only keeps a hash of it.
 
 - **One request makes one change,** and all of it happens or none. An answer means it's saved, and it works for every request that starts from then on.
+- **Once you have the answer to `replace_password` or `remove_user`, the old password doesn't let anything new in.** The server also looks again at a request that it had let in before that, once all of it has arrived and once more if it had to wait for its turn. If the password has been replaced by then, it doesn't run. It gets `bad_login`, or the refusal for something else that's wrong with it.
+- **A request that has passed its last look goes on to its end, and can still save what it changes.** That look comes just before it runs, so it may only start to run after you have your answer. Replacing a password with the same one stops nothing.
+- **What a login may do in a database is looked at once,** when all of the request has arrived. If you take a role or a permission away after that, the request goes on without noticing, even if it was still waiting for its turn.
 - Only one change is made at a time. The others wait a second for their turn, and then get `management_busy`. A list only has to wait if users or roles keep changing while it's being made, or after the server's disk failed.
 - Admins can do all of this. A manager can only make ordinary users, and look after the ones it made. It can only hand out the roles that an admin put on its list, and it can't replace its own password. Everyone else is refused with `not_allowed`.
 - A manager who names a user, role or database that it can't manage gets the same answer as if there were none. There's one exception: `name_taken` tells it that a user has that name.
@@ -429,6 +442,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 422 | `too_many_parameters` | It has more than 10,000 parameters. | fix it |
 | 422 | `too_many_listed` | `roles` or `permissions` has more than 1,000 in it. | fix it |
 | 422 | `row_too_big` | One row of the answer is over 8 MB. | fix it |
+| 422 | `answer_too_big` | The part of the answer that has to go out at once takes more memory than there is for all answers. Select less in each row. | fix it |
 | 422 | `reply_too_big` | The answer to a write with a `write_id` is over 1 MB. | fix it |
 | 431 | `head_too_big` | The headers are over 16 KB, or there are more than 64. | fix it |
 | 500 | `damaged_reply` | The write came before, but its saved answer is damaged. | look first |
@@ -439,7 +453,8 @@ These come from the server itself and from reading the request, and a few are sh
 | 503 | `too_many_bodies` | There's no room to read another request yet. | soon |
 | 503 | `structure_busy` | Another `/structure` request is running. | soon |
 | 503 | `memory_busy` | Other requests are using too much of the memory. | soon |
-| 503 | `too_busy` | Too many requests are running. | soon |
+| 503 | `answers_busy` | Answers that other clients haven't read yet are using too much of the memory. | soon |
+| 503 | `too_busy` | Too many requests are running, or this database has as many as one database may have. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
 | 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. This request changed nothing. | fix it |

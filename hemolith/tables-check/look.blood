@@ -1,0 +1,188 @@
+// Reading, in small pieces, through `Rows` alone.
+namespace hemolith.tables_check
+
+/// Reads everything that was asked for. It keeps to the rules of each call, and notes any that the layer breaks.
+priv fn look_at(s: hemolith.schema.Schema, look: Look) -> Seen needs { hemolith.run.Rows } fails { BadLine, hemolith.run.ReadError } {
+    let seen = Seen {}
+    let rows = hemolith.run.RowBatch.new()
+    let numbers = hemolith.run.NumberBatch.new()
+    for t in look.tables {
+        let table = look_at_table(s, look, t, mut rows, mut seen.faults)?
+        seen.tables.push(move table)
+    }
+    for r in look.ranges {
+        let found = walk_range(s, look, r, mut numbers, mut seen.faults)?
+        seen.ranges.push(move found)
+    }
+    for l in look.links {
+        let all: Vec<Vec<SeenLink>> = []
+        for number in l.numbers {
+            let found = walk_links(look, l.index, hemolith.run.RowAt { table: l.table, number }, mut numbers, mut seen.faults)?
+            all.push(move found)
+        }
+        seen.links.push(move all)
+    }
+    for t in look.targets {
+        let found = walk_targets(look, t, mut numbers, mut seen.faults)?
+        seen.targets.push(move found)
+    }
+    seen
+}
+
+priv fn look_at_table(s: hemolith.schema.Schema, look: Look, asked: LookTable, mut batch: hemolith.run.RowBatch, mut faults: Vec<str>) -> SeenTable needs { hemolith.run.Rows } fails { BadLine, hemolith.run.ReadError } {
+    let .Some(t) = s.table(asked.table) else { fail bad_line("no table ${asked.table}") }
+    let rows: Vec<SeenRow> = []
+    let after: Option<u64> = .None
+    let told_more = false
+    while true {
+        batch.reset(look.rows, look.bytes)
+        let more = hemolith.run.Rows.scan(t.number, after, mut batch)?
+        for i in 0..batch.len() {
+            if !batch.is_here(i) { faults.push("scan gave an absent row"); continue }
+            after = .Some(batch.number(i))
+            rows.push(say_row(s, t, batch, i, mut faults))
+        }
+        if batch.len() > look.rows { faults.push("scan put ${batch.len()} rows in a batch of ${look.rows}") }
+        if batch.len() == 0 && (told_more || more) { faults.push("scan said there was more, and there wasn't") }
+        told_more = more
+        if !more || batch.len() == 0 { break }
+    }
+    let get: Vec<Option<SeenRow>> = []
+    while get.len() < asked.get.len() {
+        batch.reset(look.rows, look.bytes)
+        let from = get.len()
+        hemolith.run.Rows.get(t.number, asked.get.view_of()[from..], mut batch)?
+        if batch.len() == 0 || batch.len() > asked.get.len() - from { faults.push("get answered ${batch.len()} of ${asked.get.len() - from} numbers"); break }
+        for i in 0..batch.len() {
+            if !batch.is_here(i) { get.push(.None); continue }
+            get.push(.Some(say_row(s, t, batch, i, mut faults)))
+        }
+    }
+    let ids: Vec<std.Uuid> = []
+    for text in asked.find {
+        let id = read_id(text)?
+        ids.push(id)
+    }
+    let find: Vec<Option<SeenRow>> = []
+    while find.len() < ids.len() {
+        batch.reset(look.rows, look.bytes)
+        let from = find.len()
+        hemolith.run.Rows.find(t.number, ids.view_of()[from..], mut batch)?
+        if batch.len() == 0 || batch.len() > ids.len() - from { faults.push("find answered ${batch.len()} of ${ids.len() - from} IDs"); break }
+        for i in 0..batch.len() {
+            if !batch.is_here(i) { find.push(.None); continue }
+            find.push(.Some(say_row(s, t, batch, i, mut faults)))
+        }
+    }
+    let numbers: Vec<Option<u64>> = []
+    for id in ids {
+        let number = hemolith.run.Rows.number_of(t.number, id)?
+        numbers.push(number)
+    }
+    SeenTable { rows, get, find, numbers, highest: hemolith.run.Rows.highest(t.number)? }
+}
+
+priv fn say_row(s: hemolith.schema.Schema, t: hemolith.schema.Table, batch: hemolith.run.RowBatch, i: u64, mut faults: Vec<str>) -> SeenRow {
+    let number = batch.number(i)
+    let id = batch.id(i).text()
+    let .Some(row) = hemolith.value.Row.open(batch.row(i)) else {
+        faults.push("row $number of ${t.name} can't be opened")
+        return SeenRow { n: number, id, v: [] }
+    }
+    let whole = try row.check_old(t.slots())
+    if whole is .Err(e) { faults.push("row $number of ${t.name} isn't in row form: ${e.message()}") }
+    let v: Vec<Option<str>> = []
+    for f in t.fields {
+        match row.value(f.slot.to_u64(), f.kind) {
+            .Here(value) => v.push(say_value(s, value)),
+            .Missing => v.push(.None),
+            .NotYet => v.push(say_value(s, f.before)),
+            .Damaged => faults.push("${t.name}.${f.name} of row $number is damaged"),
+        }
+    }
+    SeenRow { n: number, id, v }
+}
+
+/// The start of an index's keys, from the values of its first few fields.
+priv fn make_edge(s: hemolith.schema.Schema, index: u32, edge: Option<Edge>) -> Option<Vec<u8>> fails { BadLine } {
+    let .Some(e) = edge else { return .None }
+    let parts = key_parts(s, index)
+    if e.values.len() > parts.len() { fail bad_line("index $index has ${parts.len()} fields") }
+    let key: Vec<u8> = []
+    for i in 0..e.values.len() {
+        let v = read_value(s, e.values[i], parts[i].kind)?
+        hemolith.value.push_key(mut key, v, parts[i].kind, parts[i].descending) catch { x => fail bad_line(x.message()) }
+    }
+    if e.after { hemolith.value.after_prefix(key) } else { .Some(key) }
+}
+
+priv struct KeyPart { kind: hemolith.value.FieldType, descending: bool }
+
+priv fn key_parts(s: hemolith.schema.Schema, index: u32) -> Vec<KeyPart> {
+    for t in s.tables() {
+        for u in t.uniques {
+            if u.number == index { return [KeyPart { kind: f.kind.clone(), descending: false } for slot in u.fields if t.field(slot) is .Some(f)] }
+        }
+        for x in t.indexes {
+            if x.number == index { return [KeyPart { kind: f.kind.clone(), descending: each.descending } for each in x.fields if t.field(each.slot) is .Some(f)] }
+        }
+    }
+    []
+}
+
+priv fn walk_range(s: hemolith.schema.Schema, look: Look, asked: LookRange, mut batch: hemolith.run.NumberBatch, mut faults: Vec<str>) -> Vec<u64> needs { hemolith.run.Rows } fails { BadLine, hemolith.run.ReadError } {
+    let from = make_edge(s, asked.index, asked.from)? ?? []
+    let to = make_edge(s, asked.index, asked.to)?
+    let keys = hemolith.run.KeyRange { from, to }
+    let place = hemolith.run.Place {}
+    let all: Vec<u64> = []
+    let told_more = false
+    while true {
+        batch.reset(look.numbers)
+        let more = hemolith.run.Rows.range(asked.index, keys, asked.backwards, mut place, mut batch)?
+        note_batch("range", batch, look, told_more, more, mut faults)
+        for n in batch.numbers() { all.push(n) }
+        told_more = more
+        if !more || batch.len() == 0 { break }
+    }
+    all
+}
+
+priv fn note_batch(what: str, batch: hemolith.run.NumberBatch, look: Look, told_more: bool, more: bool, mut faults: Vec<str>) {
+    if batch.len() > look.numbers { faults.push("$what put ${batch.len()} numbers in a batch of ${look.numbers}") }
+    if batch.len() == 0 && (told_more || more) { faults.push("$what said there was more, and there wasn't") }
+}
+
+priv fn walk_links(look: Look, index: u32, target: hemolith.run.RowAt, mut batch: hemolith.run.NumberBatch, mut faults: Vec<str>) -> Vec<SeenLink> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let all: Vec<SeenLink> = []
+    let after: Option<u64> = .None
+    let told_more = false
+    while true {
+        batch.reset(look.numbers)
+        let more = hemolith.run.Rows.links(index, target, after, mut batch)?
+        note_batch("links", batch, look, told_more, more, mut faults)
+        let numbers = batch.numbers()
+        let others = batch.others()
+        if others.len() != 0 && others.len() != numbers.len() { faults.push("links gave ${others.len()} other ends for ${numbers.len()} links") }
+        for i in 0..numbers.len() { all.push(SeenLink { n: numbers[i], other: if others.len() == numbers.len() { .Some(others[i]) } else { .None } }) }
+        if numbers.len() > 0 { after = .Some(numbers[numbers.len() - 1]) }
+        told_more = more
+        if !more || numbers.len() == 0 { break }
+    }
+    all
+}
+
+priv fn walk_targets(look: Look, asked: LookTargets, mut batch: hemolith.run.NumberBatch, mut faults: Vec<str>) -> Vec<u64> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let all: Vec<u64> = []
+    let told_more = false
+    while true {
+        batch.reset(look.numbers)
+        let after = if all.is_empty() { Option<u64>.None } else { Option<u64>.Some(all[all.len() - 1]) }
+        let more = hemolith.run.Rows.targets(asked.index, asked.table, after, mut batch)?
+        note_batch("targets", batch, look, told_more, more, mut faults)
+        for n in batch.numbers() { all.push(n) }
+        told_more = more
+        if !more || batch.len() == 0 { break }
+    }
+    all
+}

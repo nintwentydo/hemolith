@@ -1,0 +1,703 @@
+/// Shortcuts: that each one is used, reads few rows, and never changes what a request says.
+///
+/// `checks/shortcuts.py` asks many more requests, and compares them with something that isn't written in Blood.
+namespace hemolith.run
+
+priv const CROWD_SETUP: str = "
+    create table Person (name text unique, n int optional, boss references Person optional inverse staff);
+    create table Link (a references Person, b references Person, between a and b inverse friends, unique (a, b));
+    create table Met (a references Person, b references Person, between a and b inverse met);
+    create table Follow (a references Person inverse following, b references Person inverse followers, from a to b);
+    create table Post (author references Person optional inverse posts, at int, score int optional);
+    create index on Post (author, at desc);
+    create index on Post (score, at)"
+
+/// The hub has a link with everyone up to here, and nobody else has more than a few.
+priv const CROWD: u64 = 150
+priv const PEOPLE: u64 = 200
+
+priv fn crowd_id(i: u64) -> str { "'${uid(i).text()}'" }
+
+/// Person 1 is linked with nearly everyone, 160 only with 3, 170 with itself, and 180 with nobody. Everyone has five posts, and five have
+/// no author. Persons 190 and 191 each have 20 links before the one that joins them, which is saved the wrong way round for its rule.
+priv fn crowd_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let parts: Vec<str> = [CROWD_SETUP.clone()]
+    for i in 1..=PEOPLE {
+        let boss = if i > 1 { ", boss = ${crowd_id(i / 2)}" } else { "" }
+        parts.push("insert into Person set id = ${crowd_id(i)}, name = 'p$i', n = ${i % 5}$boss")
+    }
+    let next: u64 = 1_000
+    for table in ["Link", "Met", "Follow"] {
+        let pairs: Vec<(u64, u64)> = [(1, i) for i in 2..=CROWD]
+        for pair in [(3u64, 2u64), (4, 2), (3, 160), (170, 170), (160, 5)] { pairs.push(pair) }
+        // The same two again, which only a table with no unique rule can have.
+        if table != "Link" { for pair in [(1u64, 3u64), (3, 1), (3, 160), (170, 170)] { pairs.push(pair) } }
+        for i in 100..120u64 { for busy in [190u64, 191] { pairs.push((busy, i)) } }
+        pairs.push((191, 190))
+        for (a, b) in pairs {
+            next += 1
+            parts.push("insert into $table set id = ${crowd_id(next)}, a = ${crowd_id(a)}, b = ${crowd_id(b)}")
+        }
+    }
+    for i in 0..PEOPLE * 5 + 5 {
+        next += 1
+        let author = if i < PEOPLE * 5 { "author = ${crowd_id(i % PEOPLE + 1)}, " } else { "" }
+        parts.push("insert into Post set id = ${crowd_id(next)}, ${author}at = ${i * 37 % 501}, score = ${i % 7}")
+    }
+    store_with(std.text.join(parts, "; "))?
+}
+
+/// What a request says with shortcuts, which has to be the same without them, when it gives up on them as soon as it can, and when it never does.
+priv fn all_say(store: MemoryStore, text: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let fast = both_say(store, text, Params.new())
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } {
+        Rows.structure(mut known) catch { e => return error_text(storage_error(e)) }
+        for warily in [true, false] {
+            let now: i64 = 1_798_675_200_000_000
+            let ready = if warily {
+                check_warily(request, text, known, Params.new(), now, anything) catch { e => return error_text(e) }
+            } else { check_stubbornly(request, text, known, Params.new(), now, anything) catch { e => return error_text(e) } }
+            let said = match (try read(ready, PLENTY)) {
+                .Ok(a) => "changed 0 ${answer_text(a)}",
+                .Err(e) => error_text(e),
+            }
+            if said != fast { dbg("$text\n$fast\n$said ${if warily { "warily" } else { "stubbornly" }}") }
+            assert said == fast
+        }
+    }
+    if fast.starts_with("changed") {
+        let quick = rows_looked_at(store, text) catch { e => { assert error_text(e) == fast; return fast } }
+        let slow = rows_looked_at_plainly(store, text) catch { e => { assert error_text(e) == fast; return fast } }
+        // Finding out that a shortcut is no help costs something. See `turns.blood` for how much it can be.
+        if quick > slow * 4 + PLAIN_LOOK + LEAD_LOOK { dbg("$text read $quick rows, and $slow without shortcuts") }
+        assert quick <= slow * 4 + PLAIN_LOOK + LEAD_LOOK
+    }
+    fast
+}
+
+/// How many rows, links and index entries a request reads.
+priv fn rows_looked_at(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let watch = new_watch()
+    defer end_watch(move watch)
+    let _ = send_watched(store, watch, text, PLENTY, anything)?
+    rows_seen(watch)
+}
+
+priv fn rows_looked_at_plainly(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let watch = new_watch()
+    defer end_watch(move watch)
+    read_plainly(store, watch, text)?
+    rows_seen(watch)
+}
+
+priv fn read_plainly(store: MemoryStore, watch: TablesWatch, text: str) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = check_plainly(request, text, known, Params.new(), 0, anything)?
+        let _ = read(ready, PLENTY)?
+    }
+}
+
+priv fn rows_seen(watch: TablesWatch) -> u64 {
+    let looks: u64 = 0
+    for op in [TablesOp.Scan, .Get, .Find, .Range, .Links, .Targets] { looks += rows_of(watch, op) }
+    looks
+}
+
+test "shortcuts: each one reads few rows" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        let (hub, quiet, alone, nobody) = (crowd_id(1), crowd_id(160), crowd_id(170), crowd_id(180))
+        for (text, most) in [
+            // Two rows' links, side by side. The hub has 149, and the other end only has a few.
+            ("select exists(friends where id = $quiet) as x from Person where id = $hub", 4u64),
+            ("select exists(friends where id = $hub) as x from Person where id = $quiet", 20),
+            ("select count(met where id = $alone) as x from Person where id = $alone", 4),
+            // Once it has the hub's links, it doesn't read anyone else's.
+            ("select count(*) as n from Person where not exists(friends where id = $hub)", 440),
+            // One row of a small table.
+            ("select exists(posts where id = ${crowd_id(1_600)}) as x from Person where id = $hub", 2),
+            // A walk that isn't told to list everyone first, just because it can't end where it started.
+            ("select count(*) as n from paths(Link, 2) where start.id = $quiet and end.id != $quiet", 10),
+            // A total for every group, and a name for only the ones that are wanted.
+            ("select end.name as name, count(*) as n from paths(Link, 2) where start.id = ${crowd_id(5)} group by end order by n desc, end.id limit 3", 310),
+            // Friends, found from the other side.
+            ("select name from Person where exists(friends where id = $quiet) order by name", 8),
+            ("select name from Person where exists(followers where a = $quiet) order by name", 8),
+            // The newest few posts of each friend.
+            ("select id, at from Post where exists(author.friends where id = $quiet) order by at desc, id limit 3", 30),
+            // Someone's name says nothing about how much they write, so it has a quick look at the newest posts first.
+            ("select id, at from Post where author.name = 'p7' order by at desc, id limit 3", 14 + PLAIN_LOOK * 2),
+            // Rows that tie on what the index has still get sorted. 144 posts have the lowest score, and each batch is four times the last.
+            ("select id, at from Post where author = $hub order by at desc, id limit 2", 10),
+            ("select id, score from Post order by score, id limit 2", 510),
+        ] {
+            let _ = all_say(store, text)
+            let looks = rows_looked_at(store, text)?
+            if looks > most { dbg("$text read $looks") }
+            assert looks <= most
+        }
+        assert all_say(store, "select exists(friends where id = $nobody) as x, exists(friends where id = $alone) as y from Person where id = $alone") == "changed 0 x, y | false, true"
+        assert all_say(store, "select count(met where id = $hub) as x, count(friends where id = $hub) as y from Person where id = ${crowd_id(3)}") == "changed 0 x, y | 3, 1"
+        // Two rows that both have a lot of links. Only the first of these tables has a rule that can find the one between them.
+        for (here, there) in [(190u64, 191u64), (191, 190)] {
+            let text = "select count(friends where id = ${crowd_id(there)}) as x, count(met where id = ${crowd_id(there)}) as y from Person where id = ${crowd_id(here)}"
+            assert all_say(store, text) == "changed 0 x, y | 1, 1"
+        }
+        // Nobody has this ID. The hub is the first row there is, so it's the one that a wrong number would find.
+        let gone = crowd_id(9_999)
+        for list in ["friends where id = $gone", "met where id = $gone", "following where b = $gone", "staff where id = $gone", "posts where id = $gone"] {
+            assert all_say(store, "select count($list) as x, exists($list) as y from Person where id = ${crowd_id(5)}") == "changed 0 x, y | 0, false"
+            assert all_say(store, "select count(*) as n from Person where exists($list)") == "changed 0 n | 0"
+            assert all_say(store, "select count(*) as n from Post where not exists(author.$list)") == "changed 0 n | 1005"
+        }
+        assert all_say(store, "select count(*) as n from paths(Link, 1) where start.id = $hub and end.id != $gone") == "changed 0 n | 149"
+        // It's linked with 3 and 5, and they're both linked with 1. Only 3 is linked with 2, and 4 is linked with 2.
+        assert all_say(store, "select hops, count(*) as n from reachable(Link) where start.id = $quiet and end.id != $quiet and hops < 3 group by hops order by hops") == "changed 0 hops, n | 1, 2 | 2, 2"
+        assert all_say(store, "select end.name as x from reachable(Link) where start.id = $quiet and hops <= 2 and end.id != $quiet order by hops, end.name") == "changed 0 x | 'p3' | 'p5' | 'p1' | 'p2'"
+    }
+}
+
+test "shortcuts: missing values and repeats don't change what a request says" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        let (hub, quiet, alone) = (crowd_id(1), crowd_id(160), crowd_id(170))
+        for text in [
+            // A post with no author has no author's friends. `not` makes that true, so these can't be found from the friends.
+            "select count(*) as n from Post where not exists(author.friends where id = $quiet)",
+            "select count(*) as n from Post where author.name is null",
+            "select count(*) as n from Post where author.name = 'p3' or author is null",
+            "select count(*) as n from Post where count(author.friends) = 0",
+            // Two links between the same two rows still make one friend.
+            "select name from Person where exists(met where id = ${crowd_id(3)}) order by name",
+            "select name from Person where exists(met where id = $alone) order by name",
+            "select count(*) as n from Post where exists(author.met where id = ${crowd_id(3)})",
+            "select name, count(met where id = $hub) as n from Person order by n desc, name limit 5",
+            // Two conditions on the same row, and on two.
+            "select id from Post where exists(author.friends where id = $hub) and author.n = 2 and at > 400 order by at desc, id limit 4",
+            "select id from Post where exists(author.friends where id = $hub) and exists(author.friends where id = $quiet) order by at, id limit 4",
+            "select id from Post where author.boss.name = 'p3' order by at desc, id limit 4 offset 2",
+            "select id from Post where author.boss = author.boss.boss order by id limit 4",
+            // Only the first of these can be asked of the boss alone.
+            "select name from Person where boss.name = 'p3' and boss.boss != boss and exists(boss.staff where n = 2)",
+            // The person comes from the row itself, so nothing can be found from there.
+            "select count(*) as n from Person where exists(friends where id = boss.id)",
+            "select name from Person as p where exists(staff where n = p.n) order by name limit 6",
+            "select count(*) as n from Post where exists(author.staff where n = 2 and boss.n = 1)",
+            // Everything ties.
+            "select id from Post where score = 3 order by score, id limit 5",
+            "select id, score from Post where at > 490 order by score desc, id desc limit 5",
+            "select id from Post order by score, at, id limit 0",
+            "select id from Post where exists(author.friends where id = $hub) limit 0",
+            "select name, list(at from posts order by at desc, id limit 2) as newest from Person where exists(friends where id = $quiet) order by name",
+            // A row that isn't wanted can still refuse the request, so all of these see every row.
+            "select id, 6 / score as x from Post where exists(author.friends where id = $quiet) order by at desc, id limit 1",
+            "select id from Post where exists(author.friends where id = $quiet) order by at desc, 6 / score limit 1",
+            "select id from Post where 6 / score > 1 and exists(author.friends where id = $quiet) order by at desc, id limit 1",
+            "select id from Post where exists(author.friends where id = $quiet) and 6 / score > 1 order by at desc, id limit 1",
+            // Groups made of what a filter reads.
+            "select end.name as name, count(*) as n from paths(Link, 1) where start.id = $hub group by end having exists(Post where author.name = end.name and at > 450) order by n desc, end.name limit 5",
+            "select end.n as n, count(*) as c from paths(Link, 1) where start.id = $hub group by end.n having exists(Person where boss.n = end.n) order by end.n",
+        ] { let _ = all_say(store, text) }
+        // Persons 6 and 7 have 3 as their boss, whose `n` is 3. Theirs are 1 and 2.
+        assert all_say(store, "select name from Person where boss.name = 'p3' and boss.n > n order by name") == "changed 0 name | 'p6' | 'p7'"
+    }
+}
+
+test "shortcuts: a row that comes too late to be wanted can still refuse the request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        let quiet = crowd_id(160)
+        assert say(store, "delete from Post where author is null and at = 37", Params.new(), anything) == "changed 1 "
+        // Each of these is too big for only the last rows in order, and for only the group that comes last.
+        for text in [
+            "select id from Post where at * 18450000000000000 > -1 order by at, id limit 0",
+            "select id from Post where at * 18450000000000000 > -1 order by at, id limit 2",
+            "select id from Post where at * 18450000000000000 > -1 order by at limit 2",
+            "select id from Post where at * 18450000000000000 > -1 order by id limit 2",
+            "select id from Post where at * 18450000000000000 > -1 order by score, id limit 0",
+            "select id from Post where (500 - at) * 18450000000000000 > -1 and author is null order by at desc, id limit 2",
+            "select id, list(id from posts where (500 - at) * 19513379444666193 > -1 order by at desc, id limit 1) as x from Person where id = $quiet",
+            "select id, list(id from posts where (500 - at) * 19513379444666193 > -1 order by at desc, id limit 0) as x from Person where id = $quiet",
+            "select author.id as a, count(*) as n from Post group by author having (9 - count(*)) * 1844674407370955162 > 0 order by n, a limit 0",
+            "select author.id as a, count(*) as n from Post group by author having (9 - count(*)) * 1844674407370955162 > 0 order by n desc, a limit 1",
+        ] {
+            let said = all_say(store, text)
+            if !said.starts_with("number_overflow") { dbg("$text: $said") }
+            assert said.starts_with("number_overflow")
+        }
+    }
+}
+
+test "shortcuts: asking for no rows doesn't hide a lowest total that's too big" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Shop (n int); create table Trip (a references Shop, b references Shop, toll int check (toll >= 0), from a to b);
+            insert into Shop set id = ${crowd_id(1)}, n = 1; insert into Shop set id = ${crowd_id(2)}, n = 2; insert into Shop set id = ${crowd_id(3)}, n = 3;
+            insert into Trip set a = ${crowd_id(3)}, b = ${crowd_id(1)}, toll = 5;
+            insert into Trip set a = ${crowd_id(1)}, b = ${crowd_id(2)}, toll = 9223372036854775807; insert into Trip set a = ${crowd_id(2)}, b = ${crowd_id(3)}, toll = 1")?
+        defer MemoryStore.release(move store)
+        for end in ["", " limit 0", " limit 0 offset 2", " order by hops limit 0", " order by hops desc, start.id limit 0", " where start.n = 1 limit 0", " where end.n = 3 order by hops limit 0"] {
+            let said = all_say(store, "select hops from cheapest(Trip, toll)$end")
+            if !said.starts_with("number_overflow") { dbg("$end: $said") }
+            assert said.starts_with("number_overflow")
+        }
+    }
+}
+
+test "shortcuts: a row that something else rules out can still refuse the request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        // A post with no author isn't ruled out by a question about its author, only left unsure. So the next condition is still asked.
+        assert say(store, "delete from Post where author is null and at = 37", Params.new(), anything) == "changed 1 "
+        // Neither condition is true of every row, and the rows that divide by zero aren't among those that the other one leads to.
+        for (table, divides, leads) in [
+            ("Person", "0 / n = 0", "exists(friends where id = ${crowd_id(2)})"),
+            ("Person", "0 / n = 0", "exists(followers where a = ${crowd_id(4)})"),
+            ("Post", "0 / (at - 37) = 0", "author.name = 'p7'"),
+            ("Post", "0 / (at - 37) = 0", "author.boss = ${crowd_id(3)}"),
+            ("Post", "0 / (at - 37) = 0", "exists(author.friends where id = ${crowd_id(2)})"),
+        ] {
+            // Conditions are asked from left to right, and the first false one is the last that's asked.
+            let refused = all_say(store, "select id from $table where $divides and $leads")
+            let answered = all_say(store, "select id from $table where $leads and $divides")
+            if !refused.starts_with("divide_by_zero") || !answered.starts_with("changed 0 ") { dbg("$leads: $refused, then $answered") }
+            assert refused.starts_with("divide_by_zero") && answered.starts_with("changed 0 ")
+        }
+        // The hub has no boss, so nobody can say whether a friend is that person. It's not a no, so the next condition is asked about each friend.
+        for (who, wanted) in [(1u64, "divide_by_zero"), (160, "changed 0 e | false")] {
+            let said = all_say(store, "select exists(friends as f where f.id = p.boss.id and 0 / (f.n - 2) = 0) as e from Person as p where id = ${crowd_id(who)}")
+            if !said.starts_with(wanted) { dbg("$who: $said") }
+            assert said.starts_with(wanted)
+        }
+    }
+}
+
+/// Lopsided on purpose. Nearly everyone lives in the first town, and the first person wrote most of the posts. `Tiny` has one row, and `Gone` has
+/// one left out of many.
+priv fn lopsided_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let parts: Vec<str> = []
+    for i in 0..40u64 { parts.push("insert into Town set id = ${crowd_id(i + 1)}, name = 't$i', size = $i") }
+    for i in 0..1_500u64 {
+        let town = if i % 20 != 0 { 0 } else { i / 20 % 40 }
+        parts.push("insert into Person set id = ${crowd_id(100 + i)}, name = 'p$i', town = ${crowd_id(town + 1)}, n = $i, z = ${i % 3}")
+    }
+    for i in 0..3_000u64 { parts.push("insert into Post set id = ${crowd_id(5_000 + i)}, author = ${crowd_id(if i % 4 != 0 { 100 } else { 100 + i / 4 })}, at = $i, score = ${i % 10}") }
+    for i in 0..60u64 { parts.push("insert into S set k = $i") }
+    for i in 0..500u64 { parts.push("insert into Gone set p = ${crowd_id(100 + i)}, k = $i") }
+    parts.push("insert into Tiny set p = ${crowd_id(100)}")
+    parts.push("delete from Gone where k > 0")
+    let store = store_with("create table Town (name text unique, size int); create table Person (name text unique, town references Town inverse people, n int, z int); create index on Person (n);
+        create table Post (author references Person inverse posts, at int, score int); create index on Post (at desc);
+        create table Tiny (p references Person); create table Gone (p references Person, k int); create table S (k int)")?
+    // One request can only be so long.
+    let some: Vec<str> = []
+    for i in 0..parts.len() {
+        some.push(parts[i].clone())
+        if some.len() < 1_000 && i + 1 < parts.len() { continue }
+        assert say(store, std.text.join(some, "; "), Params.new(), anything).starts_with("changed")
+        some.clear()
+    }
+    store
+}
+
+/// What a request says and how many rows it reads, if a loop with a choice may only go one way. With `.Both` it's the same as ever.
+priv fn going(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> (str, u64) needs { std.sys.Clock, std.sys.Random } {
+    let before = rows_seen(watch)
+    let said = match (try held_to(store, watch, text, allowed, limits)) { .Ok(answer) => answer_text(answer), .Err(e) => e.code() }
+    (said, rows_seen(watch) - before)
+}
+
+priv fn held_to(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> Answer needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = check(request, text, known, Params.new(), 0, anything)?
+        ready.allowed = allowed
+        read(ready, limits)?
+    }
+}
+
+/// The least of a limit that's enough for a request, if it goes the plain way.
+priv fn enough_plainly(store: MemoryStore, watch: TablesWatch, text: str, most: u64, code: str, limits: u64 -> Limits) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let (low, high) = (0u64, most)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if going(store, watch, text, .OnlyPlainly, limits(middle)).0 == code { low = middle } else { high = middle }
+    }
+    high
+}
+
+/// Nobody can tell which way is quicker without looking, so a request tries both a little at a time. Each of these is lopsided one way or the
+/// other, and the wrong way reads thousands of rows.
+test "shortcuts: a request that can go two ways never reads much more than the better one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = lopsided_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let (led, plain): (u64, u64) = (0, 0)
+        for text in [
+            // One row to look at, and a condition that the whole of the other table passes or nearly passes.
+            "select count(*) as n from S as s where exists(Tiny where p.n >= 0 and p.z = s.k)",
+            "select count(*) as n from S as s where exists(Gone where p.n >= 0 and p.z = s.k)",
+            "select count(*) as n from Tiny where p.n >= 0 and p.z = 5",
+            "select count(*) as n from S as s where exists(Post where author.n >= 1400 and score = s.k)",
+            // The newest few, by people in the town where nearly everybody lives, and in one where hardly anybody does.
+            "select at from Post where author.town.name = 't0' order by at desc limit 5",
+            "select at from Post where author.town.name = 't7' order by at desc limit 5",
+            "select at from Post where author.n >= 0 order by at desc limit 5",
+            "select at from Post where author.n >= 749 and author.n < 751 order by at desc limit 5",
+            "select at from Post where author.n > 5000 order by at desc limit 5",
+            // One person is found at once. That one wrote most of the posts, or hardly any.
+            "select at, score from Post where author.name = 'p0' and at > 2990 order by score, at",
+            "select at, score from Post where author.name = 'p0' order by at desc limit 3",
+            "select at, score from Post where author.name = 'p700' and at > 5 order by score, at",
+            "select at, score from Post where author.name = 'p700' order by at desc limit 3",
+            // Nothing stops these two early.
+            "select count(*) as n, sum(score) as s from Post where author.town.name = 't0'",
+            "select count(*) as n, sum(score) as s from Post where author.town.name = 't7'",
+            "select name, exists(Post where author.n = 40 and score = 0) as e, list(at from Post where author.town.name = 't3' order by at desc limit 2) as few from Town order by name limit 10",
+            "select count(*) as n from Person where exists(posts where at < 9)",
+            "select count(*) as n from Person where exists(posts where at >= 0)",
+        ] {
+            let (one, lead_rows) = going(store, watch, text, .OnlyByLead, PLENTY)
+            let (two, plain_rows) = going(store, watch, text, .OnlyPlainly, PLENTY)
+            let (both, rows) = going(store, watch, text, .Both, PLENTY)
+            let better = std.num.min(lead_rows, plain_rows)
+            let most = better * 8 + LIKELY_ROUND + PLAIN_LOOK + LEAD_LOOK
+            if one != two || both != two || rows > most { dbg("$text read $rows, $lead_rows from the other table and $plain_rows plainly") }
+            if !one.starts_with("n") && !one.starts_with("at") { dbg("$text: $one") }
+            assert one.starts_with("n") || one.starts_with("at")
+            assert one == two && both == two && rows <= most
+            if lead_rows * 10 < plain_rows { led += 1 }
+            if plain_rows * 10 < lead_rows { plain += 1 }
+        }
+        // Otherwise this proves nothing.
+        if led < 3 || plain < 4 { dbg("The other table is much better for $led of them, and the plain way for $plain") }
+        assert led >= 3 && plain >= 4
+    }
+}
+
+test "shortcuts: turns that run out never take more than the request's own limit" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = lopsided_store()?
+        defer MemoryStore.release(move store)
+        // One where the other table is the likely way, and one where it isn't.
+        for (text, likely) in [("select at from Post where author.name = 'p0'", true), ("select at from Post where author.n >= 0", false)] {
+            let request = hemolith.query.parse(text)?
+            let known = Structure.unknown()
+            provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+            let ready = check(request, text, known, Params.new(), 0, anything)?
+            let .Read(step) = ready.steps[0] else { assert false; return }
+            for limit in [0u64, 1, 63, 64, 65, 319, 320, 321, 1_000, 5_000, 100_000, 10_000_000, std.u64.MAX / 2] {
+                let r = new_runner(ready, Limits { work: limit, ..PLENTY }, .None)?
+                let t = first_turn(ready.plan, mut r, step.body)
+                assert t.has_choice && (r.states[step.body.to_u64()].going is .ByLead) == likely
+                let (spent, turns): (u64, u64) = (0, 0)
+                while true {
+                    spent += r.work_left
+                    turns += 1
+                    // Each one uses all that it's given, and that isn't enough.
+                    let _ = out_of_work(mut r)
+                    if !another_turn(ready.plan, mut r, mut t, true) { break }
+                }
+                if spent != limit { dbg("$text with $limit: $spent in $turns turns") }
+                assert spent == limit && turns <= 60 && r.work_left == 0 && ran_short(r)
+            }
+        }
+    }
+}
+
+test "shortcuts: what one tries and gives up on never gets a request refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = lopsided_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let tried: u64 = 0
+        for text in [
+            "select count(*) as n from Tiny where p.n >= 0 and p.z = 5",
+            "select at from Post where author.town.name = 't0' order by at desc limit 5",
+            "select at from Post where author.town.name = 't0' order by at desc limit 400",
+            "select at from Post where author.n >= 0 order by at desc limit 900",
+            "select at, score from Post where author.name = 'p0' order by at desc limit 3",
+            "select count(*) as n, sum(score) as s from Post where author.town.name = 't0'",
+            "select count(*) as n, sum(score) as s from Post where author.town.name = 't7'",
+            "select name, list(at from Post where author.town.name = 't3' order by at desc limit 2) as few from Town order by name limit 3",
+            // Starting from the author wins each time, and costs more than reading every post.
+            "select count(*) as n from S as s where k >= 8 and k < 14 and exists(Post where author.name = 'p0' and score = s.k)",
+        ] {
+            let (whole, plain_rows) = going(store, watch, text, .OnlyPlainly, PLENTY)
+            let work = enough_plainly(store, watch, text, 1_000_000, "work_limit", { work => Limits { work, ..PLENTY } })
+            let (said, rows) = going(store, watch, text, .Both, Limits { work, ..PLENTY })
+            if said != whole || work < plain_rows { dbg("$text read $rows rows with a limit of $work: ${said[..std.num.min(said.len(), 60)]}") }
+            assert work >= plain_rows && said == whole
+            if rows > plain_rows { tried += 1 }
+            // With anything less, it's refused or it gives the whole answer.
+            for less in [work / 2, work / 8, work / 64, 0] {
+                let (said, _) = going(store, watch, text, .Both, Limits { work: less, ..PLENTY })
+                if said != whole && said != "work_limit" { dbg("$text with a limit of $less: ${said[..std.num.min(said.len(), 60)]}") }
+                assert said == whole || said == "work_limit"
+            }
+            let memory = enough_plainly(store, watch, text, 64_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+            let (said, _) = going(store, watch, text, .Both, Limits { memory, ..PLENTY })
+            if said != whole { dbg("$text with $memory bytes: ${said[..std.num.min(said.len(), 60)]}") }
+            assert said == whole
+        }
+        // Otherwise this proves nothing.
+        assert tried >= 4
+    }
+}
+
+/// A request for each shortcut.
+priv fn quick_requests() -> Vec<str> {
+    let (hub, quiet, near) = (crowd_id(1), crowd_id(160), crowd_id(190))
+    [
+        "select count(friends where id = $near) as x from Person where id = ${crowd_id(191)}",
+        "select count(met where id = $near) as x from Person where id = ${crowd_id(191)}",
+        "select count(*) as n from Person where not exists(friends where id = $hub)",
+        "select end.name as name, count(*) as n from paths(Link, 2) where start.id = ${crowd_id(5)} group by end order by n desc, end.id limit 3",
+        "select count(*) as n from reachable(Link) where start.id = $quiet and hops <= 2",
+        "select name from Person where exists(friends where id = $hub) order by name limit 30",
+        "select id, at from Post where exists(author.friends where id = $hub) order by at desc, id limit 9",
+        "select count(*) as n from Post where author.boss = $hub",
+        "select id, at from Post order by score, at desc, id limit 20",
+        "select id, list(at from posts order by at desc, id limit 2) as x from Person where n = 3",
+    ]
+}
+
+test "shortcuts: a limit gives the whole answer or an error, and nothing between" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        for text in quick_requests() {
+            let whole = limited(store, text, PLENTY)
+            assert whole.starts_with("changed")
+            for (code, limit) in [("work_limit", 0u64), ("memory_limit", 1)] {
+                let stopped: u64 = 0
+                let size: u64 = 0
+                while true {
+                    let limits = PLENTY
+                    if limit == 0 { limits.work = size } else { limits.memory = size * 8 }
+                    let said = limited(store, text, limits)
+                    if said == whole { break }
+                    if said != code { dbg("$text with $code $size\n$said") }
+                    assert said == code && size < 1_000_000
+                    stopped += 1
+                    size += 1 + size / 16
+                }
+                assert stopped > 0
+            }
+        }
+    }
+}
+
+test "shortcuts: each one pays for the rows it reads, looks at the clock, and stops" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        for text in quick_requests() {
+            let rows = rows_looked_at(store, text)?
+            let looks = looks_of(store, text)
+            if looks < rows / ROWS_PER_LOOK { dbg("$text read $rows rows, and looked $looks times") }
+            assert looks >= rows / ROWS_PER_LOOK
+            for allowed in [Allowed.OnlyByLead, .OnlyPlainly] {
+                let (_, held) = going(store, watch, text, allowed, PLENTY)
+                let (said, _) = going(store, watch, text, allowed, Limits { work: held - 1, ..PLENTY })
+                if said != "work_limit" { dbg("$text read $held rows, and could do it for less") }
+                assert said == "work_limit"
+            }
+            // Whichever look finds that it's time to stop, nothing comes of the request. After the last one there's nothing left to stop.
+            let (whole, all) = stop_at_look(store, text, 0)
+            for nth in 1..all {
+                let (said, seen) = stop_at_look(store, text, nth)
+                let fine = said == "stopped" && seen <= nth || said == whole && nth + 1 >= all
+                if !fine { dbg("$text at look $nth of $all, after $seen: $said") }
+                assert fine
+            }
+        }
+    }
+}
+
+test "shortcuts: what each one keeps counts as memory" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        // The hub has 149 links, and 160 has 2 of its own.
+        for start in ["Person where not exists(friends", "Person where exists(friends", "Post where exists(author.friends"] {
+            let (many, few) = ("select count(*) as n from $start where id = ${crowd_id(1)})", "select count(*) as n from $start where id = ${crowd_id(160)})")
+            let more = memory_needed(store, many, Params.new()) - memory_needed(store, few, Params.new())
+            if more < 147 * 8 { dbg("$start: $more") }
+            assert more >= 147 * 8
+        }
+    }
+}
+
+test "shortcuts: a huge request doesn't get a huge plan" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(CROWD_SETUP)?
+        defer MemoryStore.release(move store)
+        let many = std.text.join(["author.boss.boss.boss.n != $i" for i in 0..6_000u64], " and ")
+        let nested = std.text.join(["exists(author.staff where exists(boss.staff where exists(boss.staff where n = $i)))" for i in 0..1_500u64], " and ")
+        for text in ["select id from Post where author.boss.boss.boss.name = 'x' and $many", "select id from Post where author.boss.name = 'x' and $nested"] {
+            let plan = plan_of(store, text, Params.new())?
+            let parts = plan.nodes.len()
+            let plainly = plain_parts(store, text)?
+            // Each part it looks at makes one part at most, and so does each way that it tries.
+            if parts > plainly + 20_000 { dbg("${text[..80]}: $parts parts, and $plainly without shortcuts") }
+            assert parts > plainly && parts <= plainly + 20_000
+        }
+    }
+}
+
+/// How many parts the plan of a request has without shortcuts.
+priv fn plain_parts(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock } fails { ReadError, Error } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return 0 }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let ready = check_plainly(request, text, known, Params.new(), 0, anything)?
+    ready.plan.nodes.len()
+}
+
+test "shortcuts: a request says when it starts from the other side" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(CROWD_SETUP)?
+        defer MemoryStore.release(move store)
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        let params = Params.new()
+        params.set("id", .Text(uid(1).text()))
+        for (text, steps) in [
+            ("select at from Post where author.name = 'a' order by at desc, id limit 3",
+                "Read Post: for each row that this finds, the rows with author = that row, partly in order, from the index on (author, at).\n  First read Person: the rows with name = 'a', from the unique rule on (name).\n    Keep the ones where author.name = 'a'.\n  Keep the ones where author.name = 'a'.\n  Sort, and keep the first 3 rows.\n"),
+            ("select name from Person where exists(friends where id = $$id)",
+                "Read Person: the rows that this leads to.\n  First read Link: the links from $$id, whichever way they were saved.\n  Keep the ones where exists(friends where id = $$id).\n    For each, read Link: the links between here and $$id, whichever way they were saved.\n      Keep the ones where id = $$id.\n      Stop at the first one.\n"),
+        ] {
+            let request = hemolith.query.parse(text)?
+            let ready = check(request, text, known, params, 0, anything)?
+            let found = ready.explain(text)
+            if found != steps { dbg("$text\n$found") }
+            assert found == steps
+        }
+    }
+}
+
+/// Rows with the same first field come out of its index in the order they were added, and the fields after it still have to sort those.
+test "shortcuts: an index on the first field to sort by isn't taken for the whole order" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Top (n int); create table Row (a int, b int, top references Top inverse rows); create index on Row (a); create index on Row (top, a); insert into Top set n = 1;
+            insert into Row set a = 1, b = 3, top = one(Top); insert into Row set a = 1, b = 1, top = one(Top); insert into Row set a = 0, b = 9, top = one(Top); insert into Row set a = 1, b = 2, top = one(Top);
+            insert into Row set a = 0, b = 4, top = one(Top)")?
+        defer MemoryStore.release(move store)
+        for (text, wanted) in [
+            ("select a, b from Row order by a, b", "a, b | 0, 4 | 0, 9 | 1, 1 | 1, 2 | 1, 3"),
+            ("select a, b from Row order by a, b desc", "a, b | 0, 9 | 0, 4 | 1, 3 | 1, 2 | 1, 1"),
+            ("select a, b from Row order by a desc, b", "a, b | 1, 1 | 1, 2 | 1, 3 | 0, 4 | 0, 9"),
+            ("select a, b from Row order by a, b limit 1", "a, b | 0, 4"),
+            ("select a, b from Row order by a desc, b limit 2", "a, b | 1, 1 | 1, 2"),
+            ("select a, b from Row where a = 1 order by a, b limit 1", "a, b | 1, 1"),
+            ("select b from Row where top.n = 1 order by a, b limit 3", "b | 4 | 9 | 1"),
+            ("select list(b from rows order by a, b) as x from Top", "x | [4, 9, 1, 2, 3]"),
+            ("select list(b from rows order by a desc, b limit 1) as x from Top", "x | [1]"),
+        ] {
+            let said = all_say(store, text)
+            if said != "changed 0 $wanted" { dbg("$text\n$said") }
+            assert said == "changed 0 $wanted"
+        }
+    }
+}
+
+/// Notes can be about a shop or about a person. Only the ones about shops lead to a shop, and the others aren't damage.
+test "shortcuts: a reference to several tables only leads to the rows of one of them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Shop (name text); create table Person (name text); create table Note (about references Shop | Person inverse notes, n int); create index on Note (n)"]
+        for i in 1..=30u64 { parts.push("insert into Shop set id = ${crowd_id(i)}, name = 's$i'") }
+        // There are more people than shops, so the notes about people lead to numbers that no shop has.
+        for i in 1..=60u64 { parts.push("insert into Person set id = ${crowd_id(500 + i)}, name = 'p$i'") }
+        for i in 1..=30u64 { parts.push("insert into Note set about = one(${if i % 2 == 0 { "Shop" } else { "Person" }} where id = ${crowd_id(if i % 2 == 0 { i } else { 530 + i })}), n = ${i % 3}") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        for (text, found) in [
+            ("select name from Shop where exists(notes where n = 1) order by name", "s10"),
+            ("select name from Person where exists(notes where n = 1) order by name", "p43"),
+            ("select count(*) as c from Shop where exists(notes where n = 1)", " | 5"),
+            ("select name, count(notes) as c from Shop as s where exists(Note where about = s and n = 2) order by name", "s14"),
+        ] {
+            let said = all_say(store, text)
+            if !said.contains(found) { dbg("$text: $said") }
+            assert said.contains(found)
+        }
+    }
+}
+
+/// Every new row comes before the ones so far, but for the first. So rows are sorted out again and again, and the first one always stays.
+test "shortcuts: lists in the first few rows are still whole after the rest are dropped, and so is the room they took" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Top (n int unique); create table Under (top references Top inverse unders, word text)"]
+        for i in 0..1_200u64 { parts.push("insert into Top set id = ${crowd_id(1 + i)}, n = ${if i == 0 { 0 } else { 2_000 - i }}") }
+        for i in 0..1_200u64 { if i < 4 || i > 1_190 { parts.push("insert into Under set top = ${crowd_id(1 + i)}, word = 'a$i'; insert into Under set top = ${crowd_id(1 + i)}, word = 'b$i'") } }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        // Sorting by something that no index has, so every row is read in the order it was saved.
+        let text = "select n, list(word from unders order by word) as words from Top order by n + 0, n limit 3"
+        let said = all_say(store, text)
+        if !said.contains("'a0'") || !said.contains("'b1199'") || !said.contains("'a1198'") { dbg(said.clone()) }
+        assert said.contains("'a0'") && said.contains("'b1199'") && said.contains("'a1198'")
+        // Keeping all 1,200 of them would take several times as much.
+        let least = enough_plainly(store, watch, "select n, list(word from unders order by word) as words from Top order by n + 0, n limit 3", 4_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+        if least > 1 { dbg("It takes $least bytes") }
+        assert least < 60_000
+    }
+}
+
+/// What checking a request takes: what counts toward [[MOST_EFFORT]], and the planning that only shortcuts need.
+priv fn planning(store: MemoryStore, text: str, shortcuts: bool) -> (u64, u64) needs { std.sys.Clock } fails { ReadError, Stop } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return (0, 0) }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let c = new_checker(shortcuts)
+    let params = Params.new()
+    let hidden = hidden_tables(known.schema, true, anything, mut c.readable)
+    let _ = statements(mut c, Asked { request, text, everything: known.schema, hidden, may_restructure: true, params, now: 0 })?
+    (MOST_EFFORT - c.effort_left, c.lead_effort)
+}
+
+test "shortcuts: planning them never counts toward what checking can take, and stops when there's been enough" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = std.text.join(["f$i int" for i in 0..100u64], ", ")
+        let indexes = std.text.join(["create index on B (f$i, f${i + 1}, f${i + 2})" for i in 0..98u64], "; ")
+        let values = std.text.join(["f$i = $i" for i in 0..100u64], ", ")
+        let store = store_with("create table A (n int, m int); create table B (a references A inverse bs, $fields); $indexes;
+            insert into A set id = ${crowd_id(1)}, n = 1, m = 2; insert into A set id = ${crowd_id(2)}, n = 3, m = 4; insert into B set a = ${crowd_id(1)}, $values")?
+        defer MemoryStore.release(move store)
+        // Comparing two fields of one row is no help to an index, so it looks at each of these and starts from none of them.
+        for (start, each, end, indexed) in [("select n from A where ", "exists(bs where f0 < f1)", " order by n", 98u64 * 3), ("select f1 from B where ", "a.n < a.m", "", 0)] {
+            for many in [1u64, 40, 2_000] {
+                let text = "$start${"$each and ".repeat(many - 1)}$each$end"
+                let (with, leads) = planning(store, text, true)?
+                let (without, none) = planning(store, text, false)?
+                let least = std.num.min(many * (2 + indexed / NAMES_PER_EFFORT), MOST_LEAD_EFFORT)
+                let most = if many == 2_000 { MOST_LEAD_EFFORT + 4 * many + indexed } else { MOST_LEAD_EFFORT }
+                if with != without || none != 0 || leads < least || leads > most { dbg("$many times $each: $with and $without, with $leads for shortcuts, from $least to $most") }
+                assert with == without && none == 0
+                assert leads >= least && leads <= most
+            }
+        }
+        // The last one is worth starting from, but by then it has stopped looking.
+        let long = "select n from A where ${"exists(bs where f0 < f1) and ".repeat(1_000)}exists(bs where f0 = 0)"
+        assert all_say(store, long) == "changed 0 n | 1"
+    }
+}

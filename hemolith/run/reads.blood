@@ -1,7 +1,7 @@
 // Checking a `select`.
 namespace hemolith.run
 
-priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep fails { Stop } {
+priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep needs { std.sys.Clock } fails { Stop } {
     let first_total = c.plan.totals.len().to_u32()
     let first_node = c.plan.nodes.len()
     let source = statement_source(mut c, q, s.from)?
@@ -25,9 +25,9 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep f
     for i in 0..s.columns.len() {
         let f = expression(mut c, q, s.columns[i].value)?
         plain(mut c, q, f, "a column")?
-        if s.distinct { sortable(mut c, q, f, "distinct")? }
+        if s.distinct { different(mut c, q, f, "distinct")? }
         let heading = q.request.heading(s.columns[i])
-        columns.push(f.node)
+        columns.push(shown_node(mut c, f))
         names.push(Heading { name: heading.clone(), kind: f.kind.clone() })
         headings.push(Column { heading, kind: f.kind.clone() })
     }
@@ -47,8 +47,6 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep f
             fail refuse(mut c, .HavingNeedsGroup, at, "having chooses between groups, and there aren't any. Use where to choose rows.")
         }
     }
-    // An index is only worth reading in order if the rows come out one by one.
-    let wanted = if gathers { any_order() } else { wanted_order(c.plan, order, columns, 0, limit.is_some()) }
     if gathers {
         for i in 0..columns.len() { fixed(mut c, q, columns[i], group)? }
         if having is .Some(wish) { fixed(mut c, q, wish, group)? }
@@ -59,12 +57,16 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep f
     let ones = early_ones(c.plan, first_node)
     let columns_safe = true
     for i in 0..columns.len() { if !is_safe(c.plan, columns[i], c.changed) { columns_safe = false } }
-    let has_order = !order.is_empty()
-    if c.shortcuts { source = pin_ends(mut c, q, move source, filters) }
-    let body = add_loop(mut c, q, 0, move source, move filters, wanted, true)
-    let done: view Loop = c.plan.loops[body.to_u64()]
-    let in_order = !has_order || done.way is .ByIndex(IndexWay { sorted: true, .. })
-    let stops_early = c.shortcuts && !gathers && limit.is_some() && in_order && done.all_safe && columns_safe
+    let lazy = c.shortcuts && !s.distinct && can_be_lazy(c.plan, order, columns, limit.is_some(), c.changed)
+    // An index is only worth reading in order if the rows come out one by one.
+    let wanted = if gathers { any_order() } else { wanted_order(c.plan, order, columns, 0, limit.is_some() && columns_safe, lazy) }
+    let settled: Vec<u32> = []
+    if c.shortcuts { source = pin_ends(mut c, q, move source, filters, mut settled)? }
+    let body = add_loop(mut c, q, 0, move source, move filters, settled, wanted, true)?
+    // It still has to find out whether the rows come in the right order.
+    // Any pair of rows can have a lowest total that's too big for an int. With no rows wanted, nothing else would come across it.
+    let hides_total = limit is .Some(0) && if c.plan.loops[body.to_u64()].source is .Routes(x) { x.ask is .Cheapest } else { false }
+    let stops_early = c.shortcuts && !gathers && limit.is_some() && c.plan.loops[body.to_u64()].all_safe && columns_safe && !hides_total
     ReadStep {
         body,
         ones,
@@ -76,12 +78,16 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep f
         columns,
         headings,
         distinct: s.distinct,
-        order: if in_order && c.shortcuts { [] } else { order },
+        order,
         limit,
         offset,
         stops_early,
+        lazy,
     }
 }
+
+/// What to work out for something that's going to be shown.
+priv fn shown_node(mut c: Checker, f: Found) -> u32 { if f.kind is .TableAndId(_) { add_over(mut c, .WithTable(f.node), f.at, f.node, false) } else { f.node } }
 
 /// Every `one` made since `from` that reads no row but its own. Inner ones were made first.
 priv fn early_ones(p: Plan, from: u64) -> Vec<u32> {
@@ -94,19 +100,19 @@ priv fn early_ones(p: Plan, from: u64) -> Vec<u32> {
     ones
 }
 
-priv fn group_key(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 fails { Stop } {
+priv fn group_key(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 needs { std.sys.Clock } fails { Stop } {
     let f = expression(mut c, q, id)?
     if f.is_route { fail refuse(mut c, .WholeRow, f.at, "Every route is different, so a group would hold one. Pick a field.") }
-    if !(f.kind is .Row(_)) { sortable(mut c, q, f, "group by")? }
+    if !(f.kind is .Row(_)) { different(mut c, q, f, "group by")? }
     if is_constant(c.plan, f.node) {
-        fail refuse(mut c, .BadSort, f.at, "'${said(q, f.at)}' is the same for every row, so it can't make groups. Use a field.")
+        fail refuse(mut c, .BadSort, f.at, "${quoted(q, f.at)} is the same for every row, so it can't make groups. Use a field.")
     }
     f.node
 }
 
 /// Checks that something is the same for every row of a group, and makes the parts of it that are in
 /// the group's key read them from there.
-priv fn fixed(mut c: Checker, q: Asked, id: u32, group: Vec<u32>) fails { Stop } {
+priv fn fixed(mut c: Checker, q: Asked, id: u32, group: Vec<u32>) needs { std.sys.Clock } fails { Stop } {
     take_effort(mut c, group.len(), c.plan.nodes[id.to_u64()].at)?
     for i in 0..group.len() {
         if same(c.plan, q.text, id, group[i]) {
@@ -164,7 +170,7 @@ priv fn fixed(mut c: Checker, q: Asked, id: u32, group: Vec<u32>) fails { Stop }
 /// The longest key that a run of `and`, or of `or`, starts with, and how many conditions it covers. `a and b`
 /// can be a key and the start of `a and b and c`. A sum needs nothing like this, because it's made of pairs
 /// and the first one is the start.
-priv fn key_at_start(mut c: Checker, q: Asked, run: Node, first: u32, count: u32, group: Vec<u32>) -> Option<(u32, u32)> fails { Stop } {
+priv fn key_at_start(mut c: Checker, q: Asked, run: Node, first: u32, count: u32, group: Vec<u32>) -> Option<(u32, u32)> needs { std.sys.Clock } fails { Stop } {
     let best: Option<(u32, u32)> = .None
     for i in 0..group.len() {
         let (start, covered): (u32, u32) = match (run.op, c.plan.nodes[group[i].to_u64()].op) {
@@ -188,7 +194,7 @@ priv fn row_key(p: Plan, group: Vec<u32>) -> Option<u32> {
 
 @cold
 priv fn varies(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop {
-    refuse(mut c, .NotFixed, at, "'${said(q, at)}' can be different for each row that's added up. Put it in group by, or use a total such as max.")
+    refuse(mut c, .NotFixed, at, "${quoted(q, at)} can be different for each row that's added up. Put it in group by, or use a total such as max.")
 }
 
 /// A table by name, or a refusal that suggests one.
@@ -197,7 +203,7 @@ priv fn table_at(mut c: Checker, q: Asked, name: hemolith.query.Name) -> view he
     fail refuse(mut c, .UnknownTable, name.span, "There's no table called '${name.text}'. ${suggest(name.text, seen_tables(q))}")
 }
 
-priv fn statement_source(mut c: Checker, q: Asked, from: hemolith.query.Source) -> Source fails { Stop } {
+priv fn statement_source(mut c: Checker, q: Asked, from: hemolith.query.Source) -> Source needs { std.sys.Clock } fails { Stop } {
     match from {
         .Table(name) => {
             let t = table_at(mut c, q, name)?
@@ -215,7 +221,7 @@ priv fn statement_source(mut c: Checker, q: Asked, from: hemolith.query.Source) 
     }
 }
 
-priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolith.graph.Ask, cost: Option<view hemolith.query.Name>) -> Source fails { Stop } {
+priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolith.graph.Ask, cost: Option<view hemolith.query.Name>) -> Source needs { std.sys.Clock } fails { Stop } {
     let t = table_at(mut c, q, name)?
     let (first, second, both_ways): (u16, u16, bool) = match t.ends {
         .Some(.From { start, end }) => (start, end, false),
@@ -225,9 +231,10 @@ priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolit
     let (.Some(start), .Some(end)) = (link_end(mut c, q, t.number, first)?, link_end(mut c, q, t.number, second)?) else {
         fail refuse(mut c, .BadEnds, name.span, "${t.name} has an end that isn't a reference to one table.")
     }
-    if hides(q, start.table) || hides(q, end.table) { fail out_of_sight(mut c, q, name.span) }
+    // A walk to a table that isn't made yet finds nothing.
+    if !q.may_restructure && (hides(q, start.table) || hides(q, end.table)) { fail out_of_sight(mut c, q, name.span) }
     if start.table != end.table && !(ask is .Paths { steps: 1 }) {
-        fail refuse(mut c, .BadEnds, name.span, "A ${t.name} goes from a ${seen_name(q, start.table)} to a ${seen_name(q, end.table)}, so a route can't carry on after one step. Use paths(${t.name}, 1).")
+        fail refuse(mut c, .BadEnds, name.span, "${t.name} goes from ${seen_name(q, start.table)} to ${seen_name(q, end.table)}, so a route can't carry on after one step. Use paths(${t.name}, 1).")
     }
     need(mut c, .Read, t.number)
     need(mut c, .Read, start.table)
@@ -235,24 +242,28 @@ priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolit
     let cost_field = NOTHING
     if cost is .Some(wanted) { cost_field = cost_at(mut c, q, t, wanted)? }
     c.levels.push(Level { row: .Route(RouteRow { start: start.table, end: end.table, link: t.number, whole: !(ask is .Reachable) }), alias: .None })
-    .Routes(Routes { ask, table: t.number, start, end, both_ways, cost: cost_field, starts: NOTHING, ends: NOTHING, at: name.span })
+    .Routes(Routes { ask, table: t.number, start, end, both_ways, cost: cost_field, starts: NOTHING, ends: NOTHING, hops: [], at: name.span })
 }
 
-priv fn link_end(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<LinkEnd> fails { Stop } {
+priv fn link_end(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<LinkEnd> needs { std.sys.Clock } fails { Stop } {
     let .Some((field, index)) = link_field(mut c, q, table, slot)? else { return .None }
     .Some(LinkEnd { field, table: end_table(c.plan, field), index })
 }
 
 /// The field that `cheapest` adds up. It has to be there in every link, and a check has to keep it from
 /// going below zero, so that a longer route is never cheaper.
-priv fn cost_at(mut c: Checker, q: Asked, t: hemolith.schema.Table, name: hemolith.query.Name) -> u32 fails { Stop } {
+priv fn cost_at(mut c: Checker, q: Asked, t: hemolith.schema.Table, name: hemolith.query.Name) -> u32 needs { std.sys.Clock } fails { Stop } {
     let .Some(f) = t.field_named(name.text) else {
         let names: Vec<str> = [field.name.clone() for field in t.fields]
         fail refuse(mut c, .UnknownField, name.span, "${t.name} has no '${name.text}'. ${suggest(name.text, names)}")
     }
     let held = false
     if f.kind is .Int && !f.optional {
-        for i in 0..t.checks.len() { if keeps_positive(t.checks[i].text, f.name) { held = true } }
+        for i in 0..t.checks.len() {
+            if held { break }
+            take_effort(mut c, t.checks[i].text.len(), name.span)?
+            held = keeps_positive(t.checks[i].text, f.name)
+        }
     }
     if !held {
         fail refuse(mut c, .BadCost, name.span, "cheapest needs a cost that's always there and never negative. Make '${f.name}' a required int with check (${f.name} >= 0).")

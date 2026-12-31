@@ -154,3 +154,33 @@ test "memory: a write that fails late leaves nothing changed, and nothing waitin
         }
     }
 }
+
+test "memory: a page whose bytes went elsewhere is refused, and the right one stays" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let w = s.begin()?
+        let made = try { for i in 0u64..60 { w.put(s, 1, number_key(i).view_of(), std.bytes.of_str("v".repeat(900)).view_of())? } }
+        let Write { inner, .. } = move w
+        assert made.is_ok()
+        let hemolith.pages.SealedBytes { sealed, bytes, .. } = seal_bytes(s.store, s.reader(), move inner)?
+        put_pages(s, sealed, bytes)?
+        assert sealed.pages.len() > 6
+        let right: u64 = 0
+        for i in 0u64..sealed.pages.len() {
+            let at = sealed.pages[i].at
+            // `seal_bytes` leaves these words empty.
+            assert (try s.store.cache.put(at, sealed.pages[i].words.as_view())) == .Err(hemolith.cache.Error.NotWhole { page: at.page })
+            let there: Vec<u8> = []
+            if hemolith.pages.PageReader.look(s.reader(), at, { p => let _ = p.copy_page(mut there) }) && there == bytes[i] { right += 1 }
+        }
+        assert right == bytes.len()
+        undo(s.store, sealed)
+        s.store.turn.release(1)
+        save(s, 1, "a", "one")?
+        is_healthy(s)?
+    }
+}

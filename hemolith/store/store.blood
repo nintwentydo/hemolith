@@ -175,9 +175,36 @@ struct Desk {
     promised: u64,
     /// How many pages went to the data file since `keep_pace` last flushed it.
     unflushed: u64,
+    pace: Pace,
     /// For `Stats`.
+    held_back: u64,
+    squeezes: u64,
     tidied: u64,
     written: u64,
+}
+
+/// A point on a line: when this much of a tidy-up is done, this much of the log can be used.
+@derive(Copy, Eq, Hash)
+struct Line { done: u64, used: u64 }
+
+/// How far the tidy-up that's running has got, so that writes can keep in step with it.
+@derive(Copy)
+struct Pace {
+    is_running: bool,
+    /// How many pages it had to write when it began, and how many have been written since.
+    work: u64,
+    done: u64,
+    /// Every page is written, and only the last flushes are left.
+    is_out: bool,
+    /// Where the line starts that the log has to stay under. See `room_in_step`.
+    from: Line,
+    /// For how long writes have waited for a tidy-up while none was running, in nanoseconds, since the last one that worked. It's for all
+    /// writes together, because a request may give up long before it has waited for a second by itself.
+    idle: u64,
+    /// One of the writes that are waiting keeps that count. So a second is a second, however many of them there are.
+    is_counted: bool,
+    /// Writes waited for a tidy-up that never came. Until somebody calls `upkeep` again, they do them.
+    is_overdue: bool,
 }
 
 /// How many snapshots are open on one state.
@@ -222,6 +249,10 @@ struct Core {
     priv desk_turn: std.sync.Semaphore,
     priv desk: std.sync.Mutex<Desk>,
     priv shown: std.sync.Mutex<Shown>,
+    /// How many pages that aren't in the file yet fit in memory.
+    priv most_unwritten: u64,
+    /// Nobody ever lets go of this, so waiting for it is a short sleep.
+    priv never: std.sync.Semaphore,
 }
 
 fn page_error(e: hemolith.pages.Error) -> Error { Error.Page { error: e } }
@@ -336,6 +367,10 @@ pub struct Stats {
     /// the data file.
     pub tidied: u64,
     pub written: u64,
+    /// How many times a write had to wait before it got the turn, because the data file was too far behind.
+    pub held_back: u64,
+    /// How many new pages found memory full, so that everyone had to wait until there was room. That should hardly ever happen.
+    pub squeezes: u64,
 }
 
 /// How long the data file is, in pages. A write that was refused late can have had numbers past the end, but never a page there.
@@ -345,8 +380,14 @@ pub fn Store.stats(s: Store) -> Stats {
     let states_read = s.core.shown.with { mut v => v.readers.len() }
     let log_bytes = s.log.used()
     s.core.with_desk { mut d =>
-        Stats { pages: d.length(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written }
+        Stats { pages: d.length(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written, held_back: d.held_back, squeezes: d.squeezes }
     }
+}
+
+/// How many times anyone has looked for a page, since the database was opened: those that found it in memory, and those that didn't.
+pub fn Store.page_looks(s: Store) -> (u64, u64) {
+    let seen = s.core.cache.stats()
+    (seen.hits, seen.misses)
 }
 
 /// Closes the files. Every session has to be closed first, which Blood checks. Every write that finished is safe already.

@@ -57,7 +57,7 @@ Someone building an app would run into these before the rest. The tables further
 | `two-way-unique` | `unique (a, b)` treats both orders as one pair. A unique rule on only one of the two ends is refused. |
 | `check-own-row` | A check reads its own row and nothing else. It can't follow a reference. |
 | `several-tables` | A reference to several tables can be set, compared, grouped, counted with `distinct` and tested with `is null`. `owner.id` gives its table and ID together, and it's missing if the reference is. You can do the same things with `owner.id` as with `owner`, and also show it, count it and use `select distinct`. Two are equal if the table and the ID both are. It can't be sorted (`type_mismatch`), because nothing says which table comes first. That goes for `<`, `min` and `max` too. It can't meet an ID on its own, such as `uuid '…'`, because that doesn't say which table it's from. Any other field after the dot is `unsupported`. |
-| `reference-parameter` | A parameter can be `{"table": "Post", "id": "…"}`. It can be compared with, or set into, any reference that can name that table, whether it names one table or several. It can also be compared with `owner.id`, and with the ID of a row in that table. If the reference can't name that table, it's `type_mismatch`. If there's no such table, it's `unknown_table`. A row that isn't there is equal to nothing, and setting it is `missing_row`. An ID that isn't a UUIDv7 is `bad_value`. It can't be sorted either. In a JSON field it's only JSON, and so is an object with anything else in it. |
+| `reference-parameter` | A parameter can be `{"table": "Post", "id": "…"}`. It can be compared with, or set into, any reference that can name that table, whether it names one table or several. It can also be compared with `owner.id`, and with the ID of a row in that table. If the reference can't name that table, it's `type_mismatch`. If there's no such table, it's `unknown_table`. A row that isn't there is equal to nothing, and setting it is `missing_row`. An ID that isn't a UUIDv7 is `bad_value`. It can't be sorted either. With nothing to compare it with, it's a `table_and_id`: `select $p` shows one, `$p is null` is false, and the table still has to be there. Two of them can't be compared with each other (`type_mismatch`), because neither says what the other has to be. Set into a JSON field, it's only JSON, whatever its table and ID say. An object with anything else in it is JSON everywhere. |
 
 ## Values
 
@@ -111,6 +111,7 @@ Someone building an app would run into these before the rest. The tables further
 | `limit-forms` | `limit`, `offset` and the steps in `paths` take a whole number or a parameter, not a sum. |
 | `list-only-tail` | Only `list` takes `order by`, `limit` and `offset`. `one`, `exists`, `count` and the other totals don't. |
 | `list-distinct` | `list(distinct …)` works like `select distinct`. |
+| `lists-in-lists` | Lists can go 32 deep, one inside another. One more is `too_deep` before anything runs, even if there are no rows to put in it. |
 | `list-opaque` | A list can't be compared, sorted, grouped or used with `distinct`. |
 
 ## Graph sources
@@ -118,7 +119,7 @@ Someone building an app would run into these before the rest. The tables further
 | Name | What the reference does |
 | --- | --- |
 | `cost-rule` | `cheapest` needs a required `int` field with a check that keeps it at zero or more, such as `check (cost >= 0)`, `check (0 <= cost)` or `check (cost > -1)`. That can be seen before reading any rows. |
-| `cost-overflow` | Only the least total has to fit an `int`. A dearer route that doesn't fit changes nothing. The reference refuses even if `where` would drop that pair. A program that never looks at the pair can answer, and no question tests that. |
+| `cost-overflow` | Only the least total has to fit an `int`. A dearer route that doesn't fit changes nothing. The reference refuses even if `where` would drop that pair, or `limit` would cut it. A program that never looks at the pair can answer, whichever of the two is the reason, and no question tests that. It can only stop early if nothing in the request could fail on a route it hasn't reached, because `errors-before-limit` covers those. |
 | `steps-from-one` | `paths(Shipment, 0)` is refused. |
 | `two-way-loop` | A two-way link from a row to itself is one step, not two. |
 

@@ -118,6 +118,9 @@ test "a request reads no more rows than it has to" {
         for (text, answer, most) in [
             ("select name from Customer where email = 'e7'", "name | 'c7'", 1u64),
             ("select placed from Purchase where customer = one(Customer where email = 'e3') order by placed desc limit 2", "placed | 183 | 163", 3),
+            // Either end of a range leaves out the rest of the customer's ten.
+            ("select placed from Purchase where customer = one(Customer where email = 'e3') and placed < 40 order by placed", "placed | 3 | 23", 3),
+            ("select placed from Purchase where customer = one(Customer where email = 'e3') and placed > 150 order by placed", "placed | 163 | 183", 3),
             ("select name, count(purchases) as n from Customer where email = 'e3'", "name, n | 'c3', 10", 1),
             // A route from one row only looks at the links it follows.
             ("select end.name from paths(Follows, 2) where start.email = 'e3'", "name | 'c5'", 6),
@@ -168,6 +171,18 @@ test "shortcuts never change what comes back" (seed: u64) {
             if !same { dbg("$text\n$one\n$two") }
             assert same
             assert saved_rows(with, tables)? == saved_rows(without, tables)?
+        }
+    }
+}
+
+test "an index on a field that can be missing never hides a mistake in another filter" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, o int optional, a int); create index on T (o); insert into T set n = 1, a = 0"
+        // The row has no o, so neither filter on it is false, and the last one still has to be worked out.
+        for filters in ["o = 0", "o > 2", "o = 0 and o > 2", "o > 1 and o < 3", "o > 1 and o < 3 and o = 2", "o = 0 and n = 1 and o = 0"] {
+            for text in ["select n from T where $filters and 10 / a > 7", "select n from T where 10 / a > 7 and $filters"] {
+                assert both_say_afresh(setup, text, Params.new())?.starts_with("divide_by_zero ")
+            }
         }
     }
 }
@@ -251,6 +266,8 @@ test "a shortcut doesn't hide a row that has to refuse the request" {
             ("select start.d as d from paths(Way, 1) where not (start.c = 1) and 10 / end.x > 1", "divide_by_zero"),
             ("select start.d as d from paths(Way, 1) where start.c is null and 10 / end.x > 1", "divide_by_zero"),
             ("select start.d as d from paths(Way, 1) where start.c is not null and 10 / end.x > 1", "changed 0 d | 1"),
+            // Asking about the same field twice doesn't mean it's there the second time.
+            ("select start.d as d from paths(Way, 1) where start.c > 0 and start.c < 9 and 10 / end.x > 1", "divide_by_zero"),
             // Nothing can equal a missing value, but nothing's ruled out by it either.
             ("select start.d as d from paths(Way, 1) where start.d = $$nothing and 10 / end.x > 1", "divide_by_zero"),
             ("select start.d as d from paths(Way, 1) where start = $$nothing and 10 / end.x > 1", "divide_by_zero"),
@@ -281,6 +298,50 @@ test "a range has the right ends, whichever way its index goes" {
                 let said = both_say(store, "select list(c from T where k = 1 and $test_text order by c) as cs from T limit 1", Params.new())
                 if said != "changed 0 cs | [$wanted]" { dbg("$test_text$way: $said") }
                 assert said == "changed 0 cs | [$wanted]"
+            }
+        }
+    }
+}
+
+test "two references can be compared if there's a table that both can name" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table A (n int); create table B (n int); create table C (n int); create table D (n int);
+            create table T (n int, ab references A | B, cb references C | B, cd references C | D, b references B, d references D);
+            insert into A set id = '${uid(1).text()}', n = 1; insert into B set id = '${uid(2).text()}', n = 2; insert into C set id = '${uid(3).text()}', n = 3; insert into D set id = '${uid(4).text()}', n = 4;
+            insert into T set n = 1, ab = one(B), cb = one(B), cd = one(C), b = one(B), d = one(D); insert into T set n = 2, ab = one(A), cb = one(C), cd = one(C), b = one(B), d = one(D)")?
+        defer MemoryStore.release(move store)
+        for (one, two, wanted) in [
+            // The one that they share is the last one of both.
+            ("ab", "cb", "1"), ("cb", "ab", "1"), ("ab", "b", "1"), ("b", "cb", "1"), ("cb", "cd", "2"), ("cb", "cb", "same_both_sides"),
+            ("ab", "cd", "type_mismatch"), ("cd", "ab", "type_mismatch"), ("ab", "d", "type_mismatch"), ("d", "cb", "type_mismatch"),
+        ] {
+            for text in ["select n from T where $one = $two", "select n from T where $one.id = $two.id"] {
+                let said = both_say(store, text, Params.new())
+                let right = if wanted.len() == 1 { said == "changed 0 n | $wanted" } else { said.starts_with("$wanted ") }
+                if !right { dbg("$text: $said") }
+                assert right
+            }
+        }
+        // One can only be saved in the other if it can name every table that the value could be from.
+        for (into, from_field, fits) in [("ab", "b", true), ("cb", "b", true), ("cd", "d", true), ("ab", "cb", false), ("b", "ab", false), ("cd", "b", false)] {
+            let said = say(store, "update T set $into = $from_field where false", Params.new(), anything)
+            if (said == "changed 0 ") != fits { dbg("$into = $from_field: $said") }
+            assert (said == "changed 0 ") == fits && (fits || said.starts_with("type_mismatch "))
+        }
+    }
+}
+
+test "an index only gives an order that it has, forwards or backwards" {
+    let rows = [(1u64, 1u64), (1, 2), (2, 1), (2, 2), (3, 1)]
+    let fill = std.text.join(["insert into T set a = ${row.0}, b = ${row.1}" for row in rows], "; ")
+    for index in ["a, b", "a, b desc", "a desc, b", "a desc, b desc"] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let store = store_with("create table T (a int, b int); create index on T ($index); $fill")?
+            defer MemoryStore.release(move store)
+            for (order, wanted) in [("a, b", "1, 1 | 1, 2 | 2, 1"), ("a, b desc", "1, 2 | 1, 1 | 2, 2"), ("a desc, b", "3, 1 | 2, 1 | 2, 2"), ("a desc, b desc", "3, 1 | 2, 2 | 2, 1")] {
+                let said = both_say(store, "select a, b from T order by $order limit 3", Params.new())
+                if said != "changed 0 a, b | $wanted" { dbg("$index, $order: $said") }
+                assert said == "changed 0 a, b | $wanted"
             }
         }
     }
@@ -570,17 +631,29 @@ test "an ID that's only compared with nothing is still read" {
     }
 }
 
-test "a link can name a table that the next structure command makes, but not one that comes after anything else" {
+test "a link can name a table that a later statement makes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let new = uid(50).text()
         let setup = "create table Place (name text); insert into Place set name = 'A'"
         let link = "create table Road (a references Place, b references City, from a to b)"
         let city = "create table City (name text)"
-        let fill = "insert into Road set a = one(Place), b = uuid '$new'; insert into City set id = '$new', name = 'N'; select end.name as name from paths(Road, 1)"
+        let fill = "insert into Road set a = one(Place where name = 'A'), b = uuid '$new'; insert into City set id = '$new', name = 'N'; select end.name as name from paths(Road, 1)"
         assert both_say_afresh(setup, "$link; $city; $fill", Params.new())? == "changed 2 name | 'N'"
-        // It's refused before anything runs, and nothing's left of it.
-        for between in ["select count(*) as n from paths(Road, 1)", "insert into Place set name = 'B'", "select count(*) as n from Road where b.id is null"] {
+        for between in ["select count(*) as n from paths(Road, 1)", "insert into Place set name = 'B'", "select count(*) as n from Road where b is null", "delete from Road where true", "create index on Place (name)"] {
+            let said = both_say_afresh(setup, "$link; $between; $city; $fill", Params.new())?
+            let changed: u64 = if between.starts_with("insert") { 3 } else { 2 }
+            if said != "changed $changed name | 'N'" { dbg("$between: $said") }
+            assert said == "changed $changed name | 'N'"
+        }
+        // Until then, nothing can say its name or read a row of it. It's refused before anything runs.
+        for between in ["select count(*) as n from City", "select count(*) as n from Road where b.id is null", "select b.name as x from Road", "insert into City set name = 'early'", "alter table City add column n int", "drop table City"] {
             assert both_say_afresh(setup, "$link; $between; $city; $fill", Params.new())?.starts_with("unknown_table")
+        }
+        // Nobody makes it, or another table tries to take its name.
+        for (after, wanted) in [("select count(*) as n from Road", "unknown_table"), ("select count(*) as n from Road; create table Town (name text); alter table Town rename to City", "table_taken")] {
+            let said = both_say_afresh(setup, "$link; $after", Params.new())?
+            if !said.starts_with(wanted) { dbg("$after: $said") }
+            assert said.starts_with(wanted)
         }
     }
 }

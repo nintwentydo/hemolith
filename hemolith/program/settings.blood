@@ -1,0 +1,77 @@
+// Settings from the command line, as `name=value`.
+namespace hemolith.program
+
+priv const MB: u64 = 1_048_576
+/// Sessions a database needs besides those of the requests: its keeper's, and one to spare.
+priv const OTHER_SESSIONS: u64 = 8
+priv const MOST_RUNNING: u64 = hemolith.store.MOST_SESSIONS - OTHER_SESSIONS
+/// With small rows, a start after a crash can take over an hour with this.
+priv const MOST_LOG_MB: u64 = 16_384
+
+/// Reads everything after the folder.
+fn read_settings(folder: str) -> (hemolith.server.Settings, hemolith.engine.Options) needs { std.sys.Env } fails { Failed } {
+    let s = hemolith.server.Settings { setup_command: "hemolith setup $folder NAME" }
+    let o = hemolith.engine.Options {}
+    let i: u64 = 2
+    while std.sys.Env.arg(i) is .Some(given) {
+        i += 1
+        let at = given.find("=") catch { _ => fail Failed { text: "'$given' isn't a setting. Write it as NAME=VALUE." } }
+        let name = given[0..at].clone()
+        let value = given[at + 1..given.len()].clone()
+        match name {
+            "unprotected_address" => { s.unprotected_address = .Some(value); continue },
+            "host_name" => { s.host_names.push(value); continue },
+            _ => (),
+        }
+        let n = std.text.parse_u64(value) catch { _ => fail Failed { text: "The setting $name has to be a whole number, not '$value'." } }
+        set(mut s, mut o, name, n)?
+    }
+    if s.running > MOST_RUNNING { fail Failed { text: "The setting running is ${s.running}. A database can have at most $MOST_RUNNING requests running at once." } }
+    o.database.store.sessions = s.running.saturating_add(OTHER_SESSIONS)
+    (s, o)
+}
+
+priv fn set(mut s: hemolith.server.Settings, mut o: hemolith.engine.Options, name: str, n: u64) fails { Failed } {
+    match name {
+        "port" => {
+            if n > 65_535 { fail Failed { text: "A port goes up to 65535." } }
+            s.port = n.to_u16()
+        },
+        "connections" => s.connections = n,
+        "running" => s.running = n,
+        "turn_wait_ms" => s.turn_wait_ms = n,
+        "max_head_bytes" => s.max_head_bytes = n,
+        "max_headers" => s.max_headers = n,
+        "max_body_bytes" => s.max_body_bytes = n,
+        "max_structure_body_bytes" => s.max_structure_body_bytes = n,
+        "max_manage_body_bytes" => s.max_manage_body_bytes = n,
+        "max_bodies_bytes" => s.max_bodies_bytes = n,
+        "max_answers_bytes" => s.max_answers_bytes = n,
+        "structures_running" => s.structures_running = n,
+        "max_reading_bytes" => s.max_reading_bytes = n,
+        "reading_bytes_per_byte" => s.reading_bytes_per_byte = n,
+        "query_reading_bytes" => s.query_reading_bytes = n,
+        "structure_reading_bytes" => s.structure_reading_bytes = n,
+        "small_reading_bytes" => s.small_reading_bytes = n,
+        "head_time_ms" => s.head_time_ms = n,
+        "request_time_ms" => s.request_time_ms = n,
+        "idle_time_ms" => s.idle_time_ms = n,
+        "time_limit_ms" => s.time_limit_ms = n,
+        "max_time_limit_ms" => s.max_time_limit_ms = n,
+        "first_piece_bytes" => s.first_piece_bytes = n,
+        "piece_bytes" => s.piece_bytes = n,
+        "stop_time_ms" => s.stop_time_ms = n,
+        // Each database has this much memory for its busy pages.
+        "cache_mb" => o.database.store.cache_bytes = n.saturating_mul(MB),
+        // A database moves its log into its data file once the log is this big.
+        "log_mb" => {
+            if n > MOST_LOG_MB { fail Failed { text: "The setting log_mb is $n. It can be at most $MOST_LOG_MB, because a start after a crash has to go through the whole log." } }
+            o.database.store.log_limit = n.saturating_mul(MB)
+        },
+        // One request may do this much work: a unit for each row, link or index entry it reads.
+        "work" => o.limits.work = n,
+        "memory_mb" => o.limits.memory = n.saturating_mul(MB),
+        "rows" => o.limits.rows = n,
+        _ => fail Failed { text: "There's no setting called '$name'." },
+    }
+}

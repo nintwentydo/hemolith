@@ -1,0 +1,46 @@
+// What to say when something goes wrong. It all goes to standard error, so it's never taken for an answer.
+namespace hemolith.cli
+
+/// One message, on one line.
+priv fn say(text: str) needs { std.sys.Stdio } { say_lines([text.clone()]) }
+
+/// One message, on these lines. A server's words, and whatever was typed, can be in any of them. So a line
+/// break inside one is escaped like the rest, or it could start something that looks like a line of ours.
+priv fn say_lines(lines: Vec<str>) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(one_message(lines)) }
+
+priv fn one_message(lines: Vec<str>) -> str {
+    let safe: Vec<str> = [escaped(line) for line in lines]
+    "hemolith-cli: ${std.text.join(safe, "\n")}"
+}
+
+/// Explains a failure, and gives the exit code for it. `shown` is whether any of the answer has been written
+/// out.
+priv fn say_failure(e: hemolith.client.Error, shown: bool, source: Source) -> u8 needs { std.sys.Stdio } {
+    let start = match e.ending { .Refused => "Refused. Nothing changed. ", .NoAnswer => "No answer. Nothing changed. ", .Unknown => "" }
+    let lines: Vec<str> = ["$start${e.message}"]
+    if e.refusal is .Some(r) && r.position is .Some(at) { lines.push("Where: line ${at.line}, column ${at.column}") }
+    lines.push("Code: ${e.code}")
+    if e.ending is .Unknown { add_how_to_ask(mut lines, e, source) }
+    say_lines(lines)
+    if shown { say("The rows that came out aren't the whole answer, so don't use them.") }
+    match e.ending { .Refused => REFUSED, .NoAnswer => NO_ANSWER, .Unknown => UNKNOWN }
+}
+
+/// How to send exactly the same write again from here.
+priv fn add_how_to_ask(mut lines: Vec<str>, e: hemolith.client.Error, source: Source) {
+    let .Some(id) = e.write_id else { return }
+    if e.can_ask_again() && source is .Command {
+        lines.push("To find out, run the same command again and add: --write-id ${id.text()}")
+        return
+    }
+    lines.push("Write ID: ${id.text()}")
+    if !e.can_ask_again() { return }
+    lines.push(how_to_ask_again(source))
+}
+
+/// How to ask about a write that already has its ID.
+priv fn how_to_ask_again(source: Source) -> str {
+    if source is .Shell { "To find out, type again on a line of its own." } else { "To find out, run exactly the same command again." }
+}
+
+priv fn rows(n: u64) -> str { if n == 1 { "1 row" } else { "$n rows" } }

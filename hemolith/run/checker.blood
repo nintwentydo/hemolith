@@ -11,7 +11,8 @@ priv struct Asked {
     priv text: [u8],
     /// The whole structure. Only `sight.blood` looks for tables in it, because of what's hidden.
     priv everything: view hemolith.schema.Schema,
-    /// The tables that the login behind the request can't use at all. Usually there are none.
+    /// The tables that the login behind the request can't use at all. Usually there are none. For one that can
+    /// change the structure, it's the tables that this request points at and hasn't made yet.
     priv hidden: [u32],
     priv may_restructure: bool,
     priv params: view Params,
@@ -33,15 +34,29 @@ priv struct Checker {
     /// Whether an earlier statement of this request changed any rows. If so, a reference can point at a
     /// row that's gone, or that isn't there yet.
     priv changed: bool,
+    /// How many ways in from the other side are being planned, one inside another. See [[from_afar]].
+    priv leads: u32,
+    /// How many there have been so far.
+    priv leads_tried: u32,
+    /// How much planning they've taken. See [[take_lead]].
+    priv lead_effort: u64,
     priv needs: Vec<Need>,
+    /// The tables whose rows the login can read, in order of their numbers. A plan can only start from another table if it's one of these. See `lead.blood`.
+    priv readable: Vec<u32>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
+    /// The same ones, to find one quickly.
+    priv is_named: std.Map<u32, bool>,
     /// Why it was refused. Nearly every function here can refuse, and this keeps what they pass back small.
     priv problem: Option<Error>,
     /// Off for tests, which compare every answer with and without shortcuts.
     priv shortcuts: bool,
     /// How much of [[MOST_EFFORT]] is left.
     priv effort_left: u64,
+    /// When to give up.
+    priv cutoff: Cutoff,
+    /// How much more effort goes by before the next look at the clock.
+    priv next_look: u64,
     /// Long constants that something else in the request could need again.
     priv copies: Vec<Copied>,
     /// The tables that have a plan, with the structure as it is for this statement.
@@ -125,7 +140,7 @@ priv struct SmallTable { priv source: Source, priv tables: Vec<u32>, priv at: he
 /// What a name can turn out to be.
 priv enum Named { Value(Found), Rows(SmallTable) }
 
-priv fn new_checker(shortcuts: bool) -> Checker {
+priv fn new_checker(shortcuts: bool, cutoff: Cutoff = Cutoff {}) -> Checker {
     Checker {
         plan: new_plan(),
         levels: [],
@@ -134,11 +149,18 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         sees_headings: false,
         in_rule: false,
         changed: false,
+        leads: 0,
+        leads_tried: 0,
+        lead_effort: 0,
         needs: [],
+        readable: [],
         named: [],
+        is_named: std.Map.new(),
         problem: .None,
         shortcuts,
         effort_left: MOST_EFFORT,
+        cutoff,
+        next_look: EFFORT_PER_LOOK,
         copies: [],
         planned: [],
         reached: [],
@@ -157,11 +179,37 @@ priv fn refuse(mut c: Checker, kind: Error.Kind, at: hemolith.query.Span, move m
 /// looking at everything on one list for each thing on another. This is a fraction of a second.
 priv const MOST_EFFORT: u64 = 20_000_000
 
-/// Counts work that grows faster than the request does. Checking has no time limit, so a request made to
-/// be slow has to stop here.
-priv fn take_effort(mut c: Checker, units: u64, at: hemolith.query.Span) fails { Stop } {
+/// Counts work that grows faster than the request does, and sees whether the request has to give up.
+priv fn take_effort(mut c: Checker, units: u64, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
     if units > c.effort_left { fail refuse(mut c, .WorkLimit, at, "There's too much in this request to check at once. Nothing was changed or returned. Split it into smaller ones.") }
     c.effort_left -= units
+    look(mut c, units)?
+}
+
+/// How much effort goes by before the clock is looked at. It's a few milliseconds.
+priv const EFFORT_PER_LOOK: u64 = 100_000
+
+/// How much closer each expression brings the next look at the clock. An `exists` on a table with thousands of
+/// fields takes a third of a millisecond, and none of that counts as effort.
+priv const LOOK_PER_EXPRESSION: u64 = 5_000
+
+/// Sees whether the request has to give up. It looks at the clock only now and then. `units` is how much effort
+/// has gone by since the last call.
+priv fn look(mut c: Checker, units: u64) needs { std.sys.Clock } fails { Stop } {
+    if is_stopped(c.cutoff) { fail give_up_checking(mut c, was_stopped()) }
+    if units < c.next_look {
+        c.next_look -= units
+        return
+    }
+    c.next_look = EFFORT_PER_LOOK
+    if is_late(c.cutoff) { fail give_up_checking(mut c, took_too_long()) }
+}
+
+/// This isn't about anything in the request, so it goes before what was wrong with it.
+@cold
+priv fn give_up_checking(mut c: Checker, move why: Error) -> Stop {
+    c.problem = .Some(move why)
+    .Refused
 }
 
 /// How many bytes of a value count as one comparison, when a check has to read them all.
@@ -172,6 +220,35 @@ priv fn said(q: Asked, at: hemolith.query.Span) -> str {
     let start = std.num.min(at.start.to_u64(), q.text.len())
     let end = std.num.clamp(at.end.to_u64(), start, q.text.len())
     shorten(std.text.from_utf8_lossy(q.text[start..end]))
+}
+
+/// The same words in quotes. A text constant has its own already.
+priv fn quoted(q: Asked, at: hemolith.query.Span) -> str {
+    let start = std.num.min(at.start.to_u64(), q.text.len())
+    let end = std.num.clamp(at.end.to_u64(), start, q.text.len())
+    let words = said(q, at)
+    if !is_text_constant(q.text[start..end]) { return "'$words'" }
+    if end - start <= MOST_SAID { return words }
+    // It's cut short, and its last quote went with the rest. Half of a doubled quote would look like the end.
+    let kept = words.len() - "…".len()
+    let quotes: u64 = 0
+    while kept - quotes > 1 && words.byte(kept - quotes - 1) == '\'' { quotes += 1 }
+    "${words[..kept - quotes % 2]}…'"
+}
+
+/// Whether this is one text constant, from its first quote to its last.
+priv fn is_text_constant(words: [u8]) -> bool {
+    if words.len() < 2 || words[0] != '\'' { return false }
+    let i: u64 = 1
+    while i < words.len() {
+        if words[i] == '\'' {
+            if i + 1 == words.len() { return true }
+            if words[i + 1] != '\'' { return false }
+            i += 1
+        }
+        i += 1
+    }
+    false
 }
 
 /// The most of anyone's words a message repeats.
@@ -189,7 +266,35 @@ priv fn need(mut c: Checker, action: Action, table: u32) {
 }
 
 /// Notes that a refusal could name this table, or a row of it, once the request runs.
-priv fn might_name(mut c: Checker, table: u32) { if !c.named.contains(table) { c.named.push(table) } }
+priv fn might_name(mut c: Checker, table: u32) {
+    if c.is_named.contains(table) { return }
+    c.is_named.insert(table, true)
+    c.named.push(table)
+}
+
+/// Counts a list of tables that an expression keeps. It has 4 bytes for each, in the plan and in every copy of its type.
+priv fn count_tables(mut c: Checker, tables: u64, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } { take_effort(mut c, tables.saturating_mul(EFFORT_PER_KEPT), at)? }
+
+/// Counts finding out whether two types go together, which looks once at each table that a reference can name, or at each
+/// choice of two enum types.
+priv fn count_both(mut c: Checker, s: hemolith.schema.Schema, a: Type, b: Type, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
+    let parts = match (a, b) {
+        (.Enum(x), .Enum(y)) => if x == y { 0 } else { choices_in(s, x) + choices_in(s, y) },
+        _ => tables_in(a) + tables_in(b),
+    }
+    if parts > 2 { count_tables(mut c, parts, at)? }
+}
+
+priv fn tables_in(t: Type) -> u64 { match t { .Row(tables) | .Id(tables) | .TableAndId(tables) => tables.len(), _ => 0 } }
+
+priv fn choices_in(s: hemolith.schema.Schema, number: u32) -> u64 { if s.enum_type(number) is .Some(t) { t.choices.len() } else { 0 } }
+
+/// How many tables in a list can be copied for the same effort as one comparison.
+priv const TABLES_PER_EFFORT: u64 = 4
+
+/// What keeping a few bytes in the plan counts as, for things that a request can ask for over and over. It keeps the plan
+/// of any request to a few hundred megabytes.
+priv const EFFORT_PER_KEPT: u64 = 4
 
 // --- Building the plan ---
 
@@ -218,7 +323,7 @@ priv fn add_pair(mut c: Checker, op: Op, at: hemolith.query.Span, left: u32, rig
 
 /// Keeps a value with the plan, and gives its number. Each copy counts, because a request can need the same
 /// long one many times. That also keeps all of them together far below what a 32-bit place can hold.
-priv fn add_constant(mut c: Checker, v: hemolith.value.Value, at: hemolith.query.Span) -> u32 fails { Stop } {
+priv fn add_constant(mut c: Checker, v: hemolith.value.Value, at: hemolith.query.Span) -> u32 needs { std.sys.Clock } fails { Stop } {
     take_effort(mut c, 1 + long_bytes(v) / BYTES_PER_EFFORT, at)?
     let id = c.plan.constants.items.len().to_u32()
     let cell = hold_value(mut c.plan.constants, v)
@@ -236,7 +341,7 @@ priv fn long_bytes(v: hemolith.value.Value) -> u64 {
     }
 }
 
-priv fn constant(mut c: Checker, v: hemolith.value.Value, move kind: Type, soft: Soft, at: hemolith.query.Span) -> Found fails { Stop } {
+priv fn constant(mut c: Checker, v: hemolith.value.Value, move kind: Type, soft: Soft, at: hemolith.query.Span) -> Found needs { std.sys.Clock } fails { Stop } {
     let held = add_constant(mut c, v, at)?
     let node = add_node(mut c, .Constant(held), at, NOTHING, false)
     Found { node, kind, is_route: false, soft, at }
@@ -295,7 +400,7 @@ priv fn hold_bytes(mut h: Held, bytes: [u8]) -> Stretch {
 }
 
 /// The field of a table as the plan knows it.
-priv fn plan_field(mut c: Checker, table: u32, f: hemolith.schema.Field) -> u32 fails { Stop } {
+priv fn plan_field(mut c: Checker, table: u32, f: hemolith.schema.Field) -> u32 needs { std.sys.Clock } fails { Stop } {
     for i in 0..c.plan.fields.len() {
         let known: view PlanField = c.plan.fields[i]
         // An earlier step of the request could have changed its type.
@@ -338,6 +443,7 @@ priv fn a_kind(q: Asked, t: Type) -> str {
         .Enum(_) => "an enum",
         .Row(tables) => "a ${table_list(q, tables)} row",
         .Id(tables) => if tables.is_empty() { "an ID" } else { "the ID of a ${table_list(q, tables)}" },
+        .TableAndId(tables) => "the ID of a ${table_list(q, tables)}, with its table",
         .Json => "json",
         .Bytes => "bytes",
         .Text => "text",
@@ -357,8 +463,8 @@ priv fn table_name(s: hemolith.schema.Schema, number: u32) -> str {
 /// Whether it's a number of any kind.
 priv fn is_number(t: Type) -> bool { t is .Int | .Decimal(_) | .Float }
 
-/// Whether `order by`, `distinct`, `min` and `max` can use it.
-priv fn is_sortable(t: Type) -> bool { !(t is .Json | .Row(_) | .List(_)) }
+/// Whether `distinct` and `group by` can tell two of them apart.
+priv fn can_differ(t: Type) -> bool { !(t is .Json | .Row(_) | .List(_)) }
 
 priv fn kind_of(t: Type) -> hemolith.value.Kind {
     match t {
@@ -372,7 +478,7 @@ priv fn kind_of(t: Type) -> hemolith.value.Kind {
         .Date => .Date,
         .Time => .Time,
         .Timestamp => .Timestamp,
-        .Id(_) | .Row(_) => .Reference,
+        .Id(_) | .TableAndId(_) | .Row(_) => .Reference,
         // A total of nothing but missing values never looks at one, so any kind will do.
         .Text | .Null | .List(_) => .Text,
     }

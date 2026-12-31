@@ -21,6 +21,9 @@ pub enum Param {
     Choice(str),
     /// A row's ID. With its table's name, it can stand for a row in a reference to several tables.
     Row { table: Option<str>, id: std.Uuid },
+    /// An object with a `table` and an `id`, from somewhere that can't say whether it's a row or JSON. It's JSON
+    /// when a JSON field is set to it, and a row everywhere else. `json` is the whole object.
+    RowOrJson { table: str, id: str, json: str },
     /// Something that can't be kept exactly, such as a whole number too big for an int. It's only
     /// refused if the request uses it. The text finishes "The value of $name ...".
     Unusable(str),
@@ -99,11 +102,24 @@ pub enum Type {
     Timestamp,
     /// A row's ID. The tables it could be from.
     Id(Vec<u32>),
+    /// A row's ID and which table it's from, because there's more than one that it could be.
+    TableAndId(Vec<u32>),
     /// One whole row. It can be compared, grouped and followed, but never shown. The tables it could
     /// be from.
     Row(Vec<u32>),
     /// What each item of a list holds. One type means plain values, and several mean tuples.
     List(Vec<Type>),
+}
+
+/// How many lists can go inside each other, counting the one outside. It's as many as an answer can be sent with.
+pub const MOST_LISTS: u64 = 32
+
+/// How many lists are inside each other. [[MOST_LISTS]] keeps it from running out of stack.
+priv fn lists_deep(t: Type) -> u64 {
+    let .List(items) = t else { return 0 }
+    let most: u64 = 0
+    for i in 0..items.len() { most = std.num.max(most, lists_deep(items[i])) }
+    most + 1
 }
 
 /// The name of a type in an answer, such as `decimal(2)` or `list(int, text)`.
@@ -123,6 +139,7 @@ pub fn Type.name(t: Type) -> str {
         .Time => "time",
         .Timestamp => "timestamp",
         .Id(_) => "id",
+        .TableAndId(_) => "table_and_id",
         .Row(_) => "row",
         .List(items) => {
             let names: Vec<str> = [item.name() for item in items]
@@ -137,6 +154,9 @@ pub fn Type.name(t: Type) -> str {
 pub struct Limits {
     /// One unit for each row, link or index entry read, for each step of a walk, for each row that's sorted, and
     /// for every 1,024 bytes that are copied, compared or hashed. So does working out 64 parts of an expression.
+    ///
+    /// Some requests can go two ways, and try both. If that leaves one short of work or memory, it starts over and only goes
+    /// the plain way. So a request can do up to twice as much as this.
     pub work: u64,
     /// Bytes that this request holds at once. What other requests hold doesn't count. More than 32 GiB counts
     /// as 32 GiB.
@@ -157,9 +177,14 @@ pub struct Answer {
     /// Each enum type in the answer, with its choices in order of their numbers. An answer can have millions of
     /// values, so [[find_choice]] has to be quick.
     priv enums: Vec<hemolith.schema.EnumType>,
+    /// The tables that a `table_and_id` in the answer could name, in order of their numbers. It leaves out any that
+    /// the login can't see.
+    priv tables: Vec<TableName>,
     /// Every answer has at least one column, so this is `cells.len() / columns.len()`.
     priv rows: u64,
 }
+
+priv struct TableName { priv number: u32, priv name: str }
 
 @derive(Eq, Show)
 pub struct Column { pub heading: str, pub kind: Type }
@@ -187,6 +212,8 @@ pub enum Shown {
     /// Microseconds since 1970-01-01T00:00:00Z.
     Timestamp(i64),
     Id(std.Uuid),
+    /// `table` is valid UTF-8. It's `.None` if this login can't see that table.
+    TableAndId { table: Option<[u8]>, id: std.Uuid },
     /// Read its items with [[Answer.item]].
     List(ListPlace),
 }
@@ -209,7 +236,8 @@ pub fn Answer.item(a: Answer, list: ListPlace, at: u64, part: u64) -> Shown from
 
 priv fn Answer.show(a: Answer, cell: Cell) -> Shown from { a } {
     match cell {
-        .Missing => .Missing,
+        // [[keep]] never lets an `At` into an answer.
+        .Missing | .At(_) => .Missing,
         .Bool(x) => .Bool(x),
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),
@@ -222,8 +250,16 @@ priv fn Answer.show(a: Answer, cell: Cell) -> Shown from { a } {
         .Json(at) => .Json(lend(a.held, at)),
         .Enum(choice) => .Choice(a.choice_text(choice)),
         .Ref(to) => .Id(to.id),
+        .Named(to) => .TableAndId { table: a.table_text(to.table), id: to.id },
         .List(place) => .List(place),
     }
+}
+
+priv fn Answer.table_text(a: Answer, number: u32) -> Option<[u8]> from { a } {
+    let at = a.tables[..].partition_point { t => t.number < number }
+    let .Some(found) = a.tables.get_view(at) else { return .None }
+    if found.number != number { return .None }
+    .Some(found.name)
 }
 
 /// Empty if there's no such choice, which the runner has already refused.

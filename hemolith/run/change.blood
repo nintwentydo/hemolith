@@ -13,7 +13,7 @@ priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { R
         match ready.steps[i] {
             .Read(s) => {
                 let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
-                if i + 1 == ready.steps.len() { answer = .Some(make_answer(mut r, s, schema, move k, rows)?) } else { let_go(mut r, keeper_weight(k)) }
+                if i + 1 == ready.steps.len() { answer = .Some(make_answer(mut r, s, schema, ready.hidden, move k, rows)?) } else { let_go(mut r, keeper_weight(k)) }
             },
             .Insert(s) => {
                 run_insert(ready.plan, mut r, s, schema)?
@@ -83,6 +83,7 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
     spend(mut r, 1)?
     let made = Changes.insert(t.number, id, r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
     mark_changed(mut r)
+    if !r.first_new.contains(t.number) { r.first_new.insert(t.number, made.number) }
     check_new_row(p, mut r, t, made.number, made.id)?
 }
 
@@ -98,7 +99,10 @@ priv fn held_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.Fiel
 priv fn write_row(mut r: Runner, t: TablePlan, values: Vec<hemolith.value.Value>, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
     r.new_row.clear()
     hemolith.value.push_row(mut r.new_row, t.version, t.slots, values) catch {
-        e => fail stop(mut r, .BadValue, at, "This row doesn't fit in ${t.name}. ${e.message()}"),
+        e => {
+            let why = if e.kind is .TooLong { "It's too long. One value can have up to ${hemolith.value.MAX_VALUE_BYTES} bytes, and a whole row up to ${hemolith.value.MAX_ROW_BYTES} as it's stored." } else { e.message() }
+            fail stop(mut r, .BadValue, at, "This row doesn't fit in ${t.name}. $why")
+        },
     }
     check_memory(mut r)?
     let size = r.new_row.len()
@@ -144,8 +148,16 @@ priv fn blame_rule(mut r: Runner, table: str, rule: str) {
     r.problem = .Some(refusal(why.kind, .None, message))
 }
 
-/// What a statement matched, before anything is changed.
-priv struct Matched { priv numbers: Vec<u64>, priv ids: Vec<std.Uuid> }
+/// The rows that an update matched and what each will be, before anything is changed.
+priv struct Matched {
+    priv numbers: Vec<u64>,
+    priv ids: Vec<std.Uuid>,
+    /// The new rows one after the other, and where each stops.
+    priv bytes: Vec<u8>,
+    priv ends: Vec<u64>,
+    /// Why one of them couldn't be worked out.
+    priv why: Option<Error>,
+}
 
 /// Refuses unless `one` found just the one row.
 priv fn check_one(mut r: Runner, one: bool, count: u64, what: str, table: str, at: hemolith.query.Span) fails { Stop } {
@@ -155,17 +167,37 @@ priv fn check_one(mut r: Runner, one: bool, count: u64, what: str, table: str, a
 priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schema.Schema) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
     let t: view TablePlan = p.tables[s.table.to_u64()]
     look_up_ones(p, mut r, s.ones)?
-    let found = Matched { numbers: [], ids: [] }
-    // Every new row is worked out from the old ones before any of them changes.
-    let bytes: Vec<u8> = []
-    let ends: Vec<u64> = []
-    let why: Option<Error> = .None
+    let turns = first_turn(p, mut r, s.body)
+    let result = try new_rows(p, mut r, s, t)
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try new_rows(p, mut r, s, t) }
+    let Matched { numbers, ids, bytes, ends, why } = result?
+    check_one(mut r, s.one, numbers.len(), "update", t.name, s.at)?
+    raise(mut r, move why)?
+    let from: u64 = 0
+    for i in 0..numbers.len() {
+        pay_for_bytes(mut r, ends[i] - from)?
+        r.new_row.clear()
+        r.new_row.push_bytes(bytes[from..ends[i]])
+        from = ends[i]
+        check_new_row(p, mut r, t, numbers[i], ids[i])?
+        spend(mut r, 1)?
+        check_time(mut r, 1)?
+        Changes.update(t.number, numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    }
+    let_go(mut r, bytes.len() + ends.len() * 32)
+    if !numbers.is_empty() { mark_changed(mut r) }
+    numbers.len()
+}
+
+/// Works out every new row from the old ones, before any of them changes.
+priv fn new_rows(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan) -> Matched needs { Rows, std.sys.Clock } fails { Stop } {
+    let found = Matched { numbers: [], ids: [], bytes: [], ends: [], why: .None }
     start(p, mut r, s.body)?
     while next(p, mut r, s.body)? {
         let spot = r.spots[0]
         found.numbers.push(spot.number)
         found.ids.push(spot.id)
-        if why.is_some() {
+        if found.why.is_some() {
             hold_other(mut r, 24)?
             continue
         }
@@ -173,28 +205,14 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         let made = try changed_row(p, mut r, s, t, spot)
         release(mut r, before)
         if made is .Err(_) {
-            why = .Some(hold_back(mut r, before)?)
+            found.why = .Some(hold_back(mut r, before)?)
             continue
         }
-        bytes.push_bytes(r.new_row)
-        ends.push(bytes.len())
+        found.bytes.push_bytes(r.new_row)
+        found.ends.push(found.bytes.len())
         hold_other(mut r, r.new_row.len() + 32)?
     }
-    check_one(mut r, s.one, found.numbers.len(), "update", t.name, s.at)?
-    raise(mut r, move why)?
-    let from: u64 = 0
-    for i in 0..found.numbers.len() {
-        r.new_row.clear()
-        r.new_row.push_bytes(bytes[from..ends[i]])
-        from = ends[i]
-        check_new_row(p, mut r, t, found.numbers[i], found.ids[i])?
-        spend(mut r, 1)?
-        check_time(mut r, 1)?
-        Changes.update(t.number, found.numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
-    }
-    let_go(mut r, bytes.len() + ends.len() * 32)
-    if !found.numbers.is_empty() { mark_changed(mut r) }
-    found.numbers.len()
+    move found
 }
 
 /// Puts what a row will be into `new_row`.
@@ -232,20 +250,29 @@ priv fn old_value(r: Runner, t: TablePlan, spot: Spot, slot: u64) -> hemolith.va
 
 priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schema.Schema) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
     look_up_ones(p, mut r, s.ones)?
-    let numbers: Vec<u64> = []
-    start(p, mut r, s.body)?
-    while next(p, mut r, s.body)? {
-        numbers.push(r.spots[0].number)
-        hold_other(mut r, 8)?
-    }
+    let turns = first_turn(p, mut r, s.body)
+    let result = try numbers_found(p, mut r, s.body)
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try numbers_found(p, mut r, s.body) }
+    let numbers = result?
     check_one(mut r, s.one, numbers.len(), "delete", table_name(schema, s.table), s.at)?
     if numbers.is_empty() { return 0 }
     let cleared: Vec<RowAt> = []
-    let removed = Changes.delete(s.table, numbers, r.work_left, r.cutoff, mut cleared) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    // All of the rows could be ones that only have a reference cleared, and those come back as a list.
+    let room = r.memory.saturating_sub(bytes_held(r)) / std.mem.size_of<RowAt>()
+    let most = std.num.min(r.work_left, room)
+    let removed = Changes.delete(s.table, numbers, most, r.cutoff, mut cleared) catch {
+        e => {
+            if e is .TooManyRows && room < r.work_left { fail out_of_memory(mut r) }
+            fail change_refused(mut r, e, schema, s.at)
+        },
+    }
     let_go(mut r, numbers.len() * 8)
     spend(mut r, removed.saturating_add(cleared.len()))?
     mark_changed(mut r)
+    let list = cleared.len() * std.mem.size_of<RowAt>()
+    hold_other(mut r, list)?
     check_cleared(p, mut r, s, cleared)?
+    let_go(mut r, list)
     numbers.len()
 }
 
@@ -260,7 +287,7 @@ priv fn check_cleared(p: Plan, mut r: Runner, s: DeleteStep, cleared: Vec<RowAt>
             batch.reset(1, BATCH_BYTES)
             Rows.get(t.number, [cleared[i].number], mut batch) catch { e => fail read_failed(mut r, e) }
             if batch.len() != 1 || !batch.is_here(0) { fail broken_storage(mut r) }
-            check_time(mut r, batch.bytes.len() / BYTES_PER_UNIT)?
+            pay_for_bytes(mut r, batch.bytes.len())?
             hold_other(mut r, batch.bytes.len())?
             r.new_row.clear()
             r.new_row.push_bytes(batch.row(0))
@@ -274,14 +301,7 @@ priv fn check_cleared(p: Plan, mut r: Runner, s: DeleteStep, cleared: Vec<RowAt>
 // --- Structure ---
 
 priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith.schema.Schema) needs { Rows, Changes, std.sys.Clock } fails { Stop } {
-    let batch = RowBatch.new()
-    for i in 0..s.unsaid.len() {
-        batch.reset(1, BATCH_BYTES)
-        let _ = Rows.scan(s.unsaid[i].table, .None, mut batch) catch { e => fail read_failed(mut r, e) }
-        if batch.len() > 0 {
-            fail stop(mut r, .LosesData, s.unsaid[i].at, "This would lose ${s.unsaid[i].what}, and there's data in it. If that's what you want, add with data.")
-        }
-    }
+    check_unsaid(mut r, s.unsaid)?
     Changes.restructure(s.next, s.steps, r.cutoff) catch {
         e => {
             let at = step_place(s, e)
@@ -296,6 +316,88 @@ priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith
     }
     mark_changed(mut r)
     for i in 0..s.again.len() { check_saved_rows(p, mut r, p.tables[s.again[i].to_u64()])? }
+}
+
+/// Refuses the first command that would lose data and doesn't say so. It goes through each table once, however many of
+/// its fields are dropped.
+priv fn check_unsaid(mut r: Runner, unsaid: Vec<Unsaid>) needs { Rows, std.sys.Clock } fails { Stop } {
+    let tables: Vec<Vec<u64>> = []
+    let places: std.Map<u32, u64> = std.Map.new()
+    for i in 0..unsaid.len() {
+        if places.lookup(unsaid[i].table) is .Some(at) { tables[at].push(i); continue }
+        places.insert(unsaid[i].table, tables.len())
+        tables.push([i])
+    }
+    let first = unsaid.len()
+    for own in tables {
+        // The tables are in the order of their first command, so the rest can only have later ones.
+        if own[0] > first { break }
+        if first_lost(mut r, unsaid, own.clone())? is .Some(i) { first = std.num.min(first, i) }
+    }
+    if first == unsaid.len() { return }
+    let lost: view Unsaid = unsaid[first]
+    let why = if lost.field.is_some() && has_number(r.unseen, lost.table) { "there are rows in the table, which this login can't read" } else { "there's data in it" }
+    fail stop(mut r, .LosesData, lost.at, "This would lose ${lost.what}, and $why. If that's what you want, add with data.")
+}
+
+/// The first of these that has something to lose. They're all about the same table.
+priv fn first_lost(mut r: Runner, unsaid: Vec<Unsaid>, move left: Vec<u64>) -> Option<u64> needs { Rows, std.sys.Clock } fails { Stop } {
+    let table = unsaid[left[0]].table
+    // Whether a row has a value in one field is as good as reading it, so a login that can't is only told that there are rows.
+    let is_hidden = has_number(r.unseen, table)
+    let found: Option<u64> = .None
+    let batch = RowBatch.new()
+    let after: Option<u64> = .None
+    let most: u64 = 1
+    while true {
+        batch.reset(most, BATCH_BYTES)
+        let more = Rows.scan(table, after, mut batch) catch { e => fail read_failed(mut r, e) }
+        if batch.len() == 0 {
+            if more { fail broken_storage(mut r) }
+            return found
+        }
+        // The first row settles it for a hidden one, and how long that is stays a secret.
+        let held = batch.len() * ROW_EXTRA + if is_hidden { 0 } else { batch.bytes.len() }
+        hold_other(mut r, held)?
+        let units = batch.len() + batch.len() * left.len() / FIELDS_PER_UNIT
+        if units > r.work_left {
+            let next: view Unsaid = unsaid[left[0]]
+            // Without this it wouldn't be clear that work is what's short. See [[ran_short]].
+            r.work_left = 0
+            fail stop(mut r, .LosesData, next.at, "This would lose ${next.what}. The table has too many rows to look through them all for data. If that's what you want, add with data.")
+        }
+        spend(mut r, units)?
+        check_time(mut r, units + batch.bytes.len() / BYTES_PER_UNIT)?
+        for i in 0..batch.len() {
+            for j in 0..left.len() {
+                if !is_hidden && !has_something(mut r, unsaid[left[j]], batch.row(i))? { continue }
+                found = .Some(left[j])
+                left.truncate(j)
+                break
+            }
+            if left.is_empty() { break }
+        }
+        after = .Some(batch.number(batch.len() - 1))
+        let_go(mut r, held)
+        if left.is_empty() || !more { return found }
+        most = MOST_ROWS
+    }
+    found
+}
+
+/// How many fields of a row can be looked at for what one row costs.
+priv const FIELDS_PER_UNIT: u64 = 64
+
+/// Whether a row has anything that would be lost.
+priv fn has_something(mut r: Runner, u: Unsaid, row: [u8]) -> bool fails { Stop } {
+    let .Some(f) = u.field else { return true }
+    let .Some(saved) = hemolith.value.Row.open(row) else { fail damaged(mut r) }
+    match saved.bytes(f.slot.to_u64()) {
+        .Here(_) => true,
+        .Missing => false,
+        .NotYet => f.older_have,
+        .Damaged => fail damaged(mut r),
+    }
 }
 
 /// Where in the request the change was that a step belongs to.
@@ -335,6 +437,101 @@ priv fn check_saved_rows(p: Plan, mut r: Runner, t: TablePlan) needs { Rows, std
 
 // --- What a refusal from the storage means ---
 
+/// Puts why [[Changes.finish]] refused in words. Two of its reasons say what's in the rows they're about, unless this
+/// login can't read them.
+@cold
+priv fn save_refused(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u32], first_new: std.Map<u32, u64>) -> Error needs { Changes } {
+    match e {
+        .UniqueClash { table, index, ids: (first, second) } if !has_number(unseen, table) => {
+            let batch = RowBatch.new()
+            batch.reset(2, std.u64.MAX)
+            let there = (try Changes.refused_rows(table, [first, second], mut batch)).is_ok() && batch.len() == 2 && batch.is_here(0) && batch.is_here(1)
+            if there { if schema.table(table) is .Some(t) { return clash_error(schema, t, index, batch, first_new.lookup(table) ?? std.u64.MAX) } }
+        },
+        .DeleteBlocked(found) => {
+            let names: Vec<str> = []
+            let named: u64 = 0
+            for i in 0..found.len() {
+                if named == MOST_TABLES_NAMED { break }
+                // A hidden one doesn't count, or the names that are left out would say how many there are.
+                if has_number(unseen, found[i].table) {
+                    names.push("")
+                    continue
+                }
+                named += 1
+                names.push(blocker_names(schema, found[i]))
+            }
+            return blocked_error(found, schema, unseen, names)
+        },
+        _ => {},
+    }
+    change_error(e, schema, unseen, NOWHERE)
+}
+
+/// Two rows that clash, the older one first. Rows from number `first_new` on were added by this request, so nobody can
+/// look them up by their IDs.
+priv fn clash_error(schema: hemolith.schema.Schema, t: hemolith.schema.Table, index: u32, batch: RowBatch, first_new: u64) -> Error {
+    let same = "same ${unique_fields(schema, t.number, index)}${clash_values(schema, t, index, batch.row(0))}, which has to be unique"
+    let words = if batch.number(0) >= first_new {
+        "This request adds two rows to ${t.name} with the $same."
+    } else if batch.number(1) >= first_new {
+        "Another ${t.name} already has the $same: ${batch.id(0)}."
+    } else {
+        "Two rows of ${t.name} have the $same: ${batch.id(0)} and ${batch.id(1)}."
+    }
+    refusal(.UniqueClash, .None, words)
+}
+
+/// What a row has in the fields of a unique rule, such as `, 'Ana' and 3`. Empty if one of them can't be put in words.
+priv fn clash_values(schema: hemolith.schema.Schema, t: hemolith.schema.Table, index: u32, row: [u8]) -> str {
+    for u in t.uniques {
+        if u.number != index { continue }
+        let values: Vec<str> = []
+        for slot in u.fields { if value_words(schema, t, slot, row) is .Some(words) { values.push(words) } else { return "" } }
+        return ", ${std.text.join(values, " and ")}"
+    }
+    ""
+}
+
+/// What a row has in a field, for a message. `.None` if it has nothing there, or only something that nobody would know it by.
+priv fn value_words(schema: hemolith.schema.Schema, t: hemolith.schema.Table, slot: u16, row: [u8]) -> Option<str> {
+    let f = t.field(slot)?
+    let saved = hemolith.value.Row.open(row)?
+    let v = match saved.value(slot.to_u64(), f.kind) {
+        .Here(v) => move v,
+        .NotYet => f.before.clone(),
+        .Missing | .Damaged => return .None,
+    }
+    match v {
+        .Text(text) => .Some(in_quotes(shorten(text))),
+        .Enum(choice) => .Some(in_quotes(schema.choice_text(choice)?)),
+        .Missing | .Json(_) | .Bytes(_) | .Reference(_) => .None,
+        _ => (try hemolith.value.to_text(v)).ok(),
+    }
+}
+
+/// Text as a request writes it, so that one name can't look like two.
+priv fn in_quotes(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+/// How many tables a refused delete gives the names of rows from. It reads those rows, and there can be thousands of tables.
+priv const MOST_TABLES_NAMED: u64 = 10
+
+/// What the first few rows in the way go by, such as ` ('Ana', 'Ben' and 3 more)`. Empty if the table doesn't say what its
+/// rows are named by.
+priv fn blocker_names(schema: hemolith.schema.Schema, b: Blocker) -> str needs { Changes } {
+    let .Some(t) = schema.table(b.table) else { return "" }
+    let .Some(slot) = t.named_by else { return "" }
+    let batch = RowBatch.new()
+    batch.reset(b.first.len(), std.u64.MAX)
+    if (try Changes.refused_rows(b.table, b.first, mut batch)).is_err() { return "" }
+    let names: Vec<str> = []
+    for i in 0..batch.len() { if batch.is_here(i) { if value_words(schema, t, slot, batch.row(i)) is .Some(words) { names.push(words) } } }
+    if names.is_empty() { return "" }
+    if b.count > names.len() { return " (${std.text.join(names, ", ")} and ${b.count - names.len()} more)" }
+    let last = names.pop() catch { NotFound => return "" }
+    if names.is_empty() { " ($last)" } else { " (${std.text.join(names, ", ")} and $last)" }
+}
+
 @cold
 /// `unseen` is the tables whose rows this login can't read.
 priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u32], at: hemolith.query.Span) -> Error {
@@ -344,6 +541,7 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
         .Stopped => was_stopped(),
         .OutOfTime => took_too_long(),
         .BadWriteId => refusal(.BadWriteId, .None, "A write's ID has to be a UUIDv7 made when it's first sent, by a clock that's right."),
+        .WriteExpired => write_expired(),
         .IdTaken { table, id } => refusal(.IdTaken, place, "${table_name(schema, table)} has already used the ID $id."),
         .UniqueClash { table, index, ids: (first, second) } => {
             let which: str = if has_number(unseen, table) { "" } else { ": $first and $second" }
@@ -353,25 +551,13 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
             let what = if has_number(unseen, target.table) { "row" } else { table_name(schema, target.table) }
             refusal(.MissingRow, .None, "${field_words(schema, table, slot)} points at a $what that isn't there.")
         },
-        .DeleteBlocked(found) => {
-            let out: Vec<InTheWay> = []
-            let words: Vec<str> = []
-            let hidden = false
-            for i in 0..found.len() {
-                if has_number(unseen, found[i].table) {
-                    hidden = true
-                    continue
-                }
-                let table = table_name(schema, found[i].table)
-                let field = if schema.table(found[i].table) is .Some(t) { field_name(t, found[i].slot) } else { "" }
-                words.push("${found[i].count} in $table, through $field")
-                out.push(InTheWay { table, field, count: found[i].count, first: found[i].first.clone() })
-            }
-            if hidden { words.push("some that this login can't see") }
-            Error { kind: .DeleteBlocked, at: .None, message: "Rows still point at what this deletes: ${std.text.join(words, " and ")}.", blockers: out, hidden_blockers: hidden, maybe_done: false }
-        },
+        .DeleteBlocked(found) => blocked_error(found, schema, unseen, []),
         .TooManyRows => refusal(.WorkLimit, place, "This delete reaches too many rows for one request. Nothing was changed. Delete them in smaller lots."),
         .KeyTooLong { table, index, .. } => refusal(.KeyTooLong, place, "What's in ${unique_fields(schema, table, index)} of a ${table_name(schema, table)} is too long to index."),
+        .RowTooLong { table, id } => {
+            let which: str = if has_number(unseen, table) { "" } else { " with the ID $id" }
+            refusal(.DoesNotFit, place, "This delete clears a reference in a ${table_name(schema, table)}$which. That writes the whole row again, and it wouldn't fit in the ${hemolith.value.MAX_ROW_BYTES} bytes that a row can have. Nothing was changed. Shorten that row first.")
+        },
         .NotEmpty { .. } => refusal(.NotEmpty, place, "This only works on a table with no rows, because they'd have nothing in the new field. Give it a default, or make it optional."),
         .DoesNotFit { slot, id, .. } => {
             let what = if slot is .Some(_) { "a value in the row" } else { "the row" }
@@ -381,6 +567,25 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
         // Whoever ends the request puts it in words. See [[nobody_knows]].
         .MaybeSaved(why) => Error { maybe_done: true, ..storage_error(why) },
     }
+}
+
+/// `names` is what [[blocker_names]] gives for each of the first few in `found`.
+priv fn blocked_error(found: Vec<Blocker>, schema: hemolith.schema.Schema, unseen: [u32], names: [str]) -> Error {
+    let out: Vec<InTheWay> = []
+    let words: Vec<str> = []
+    let hidden = false
+    for i in 0..found.len() {
+        if has_number(unseen, found[i].table) {
+            hidden = true
+            continue
+        }
+        let table = table_name(schema, found[i].table)
+        let field = if schema.table(found[i].table) is .Some(t) { field_name(t, found[i].slot) } else { "" }
+        words.push("${found[i].count} in $table, through $field${if i < names.len() { names[i] } else { "" }}")
+        out.push(InTheWay { table, field, count: found[i].count, first: found[i].first.clone() })
+    }
+    if hidden { words.push("some that this login can't see") }
+    Error { kind: .DeleteBlocked, at: .None, message: "Rows still point at what this deletes: ${std.text.join(words, " and ")}.", blockers: out, hidden_blockers: hidden, maybe_done: false }
 }
 
 priv fn field_words(schema: hemolith.schema.Schema, table: u32, slot: u16) -> str {

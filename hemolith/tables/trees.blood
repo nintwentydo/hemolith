@@ -1,0 +1,160 @@
+/// What each tree is called, and the bytes of the small keys and values in them.
+namespace hemolith.tables
+
+const META: u64 = 1 << 32
+/// Saved replies, by write ID.
+const REPLIES: u64 = 2 << 32
+fn rows_tree(table: u32) -> u64 { 3 << 32 | table.to_u64() }
+/// The number of each row that's there, by ID.
+fn ids_tree(table: u32) -> u64 { 4 << 32 | table.to_u64() }
+/// IDs that an app made, whose rows are gone.
+fn used_tree(table: u32) -> u64 { 5 << 32 | table.to_u64() }
+fn links_tree(index: u32) -> u64 { 6 << 32 | index.to_u64() }
+fn index_tree(index: u32) -> u64 { 7 << 32 | index.to_u64() }
+
+/// Row numbers go from 1 to this. Two more bits have to fit beside one.
+const MOST_ROWS: u64 = (1 << 62) - 1
+
+@inline
+fn number_key(number: u64) -> [u8; 8] {
+    [(number >> 56).to_u8(), (number >> 48 & 255).to_u8(), (number >> 40 & 255).to_u8(), (number >> 32 & 255).to_u8(),
+     (number >> 24 & 255).to_u8(), (number >> 16 & 255).to_u8(), (number >> 8 & 255).to_u8(), (number & 255).to_u8()]
+}
+
+@inline
+fn id_key(id: std.Uuid) -> [u8; 16] {
+    let a = number_key(id.hi)
+    let b = number_key(id.lo)
+    [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
+fn push_id(mut out: Vec<u8>, id: std.Uuid) {
+    out.push_u64_be(id.hi)
+    out.push_u64_be(id.lo)
+}
+
+/// The ID in the 16 bytes at `at`, which have to be there.
+@inline
+fn id_at(b: [u8], at: u64) -> std.Uuid { std.Uuid { hi: std.bytes.load_u64_be(b, at), lo: std.bytes.load_u64_be(b, at + 8) } }
+
+/// A row number that's a whole value, as in the tree of IDs. `.None` if it can't be one.
+@inline
+fn number_in(b: [u8]) -> Option<u64> {
+    if b.len() != 8 { return .None }
+    let n = std.bytes.load_u64_be(b, 0)
+    if n == 0 || n > MOST_ROWS { .None } else { .Some(n) }
+}
+
+/// The row number that ends a key. `.None` if it can't be one.
+@inline
+fn last_number(key: [u8]) -> Option<u64> { if key.len() < 8 { .None } else { number_in(key[key.len() - 8..]) } }
+
+fn push_varint(mut out: Vec<u8>, x: u64) {
+    let rest = x
+    while rest >= 128 {
+        out.push((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// Reads a varint that was written the shortest way, and moves `at` past it.
+fn take_varint(b: [u8], mut at: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0u64..10 {
+        if at >= b.len() { return .None }
+        let x = b[at]
+        at += 1
+        // Only one bit is left for the tenth byte.
+        if i == 9 && x > 1 { return .None }
+        n = n | (x & 127).to_u64() << i * 7
+        if x < 128 { return if x == 0 && i > 0 { .None } else { .Some(n) } }
+    }
+    .None
+}
+
+/// Where a saved row's reference points, by row number.
+@derive(Copy, Eq, Show)
+struct Pointer { slot: u16, number: u64 }
+
+/// A row as it's saved: its row form, then the row numbers its references point at, the length of those, and its ID.
+@derive(Copy)
+struct Saved { row: [u8], pointers: [u8], id: std.Uuid }
+
+/// What comes after the row form, not counting the pointers.
+const TAIL: u64 = 18
+
+/// `.None` if the bytes are too short to be a saved row. It doesn't look at the row or the pointers.
+@inline
+fn open_saved(b: [u8]) -> Option<Saved> {
+    if b.len() < TAIL { return .None }
+    let end = b.len() - TAIL
+    let size = std.bytes.load_u16_be(b, end).to_u64()
+    if size >= end { return .None }
+    .Some(Saved { row: b[..end - size], pointers: b[end - size..end], id: id_at(b, end + 2) })
+}
+
+/// Reads the pointers of a saved row, in order of slot. False if they make no sense.
+fn read_pointers(b: [u8], mut out: Vec<Pointer>) -> bool {
+    out.clear()
+    let at: u64 = 0
+    while at < b.len() {
+        let .Some(slot) = take_varint(b, mut at) else { return false }
+        let .Some(number) = take_varint(b, mut at) else { return false }
+        if slot >= hemolith.value.MAX_SLOTS || number == 0 || number > MOST_ROWS { return false }
+        let p = Pointer { slot: slot.to_u16(), number }
+        if out.len() > 0 && out[out.len() - 1].slot >= p.slot { return false }
+        out.push(p)
+    }
+    true
+}
+
+/// Where the reference in `slot` points, or 0. `pointers` is in order of slot.
+@inline
+fn pointer_of(pointers: [Pointer], slot: u16) -> u64 {
+    let at = std.slice.partition_point(pointers) { p => p.slot < slot }
+    if at < pointers.len() && pointers[at].slot == slot { pointers[at].number } else { 0 }
+}
+
+/// Puts what comes after the row form at the end of `out`. The most fields a table can have take 45 KB, so the length fits, and so does
+/// the longest row with all of that behind it. A tree takes 64 KB more than a row can be.
+fn push_tail(mut out: Vec<u8>, pointers: [Pointer], id: std.Uuid) {
+    let start = out.len()
+    for p in pointers {
+        push_varint(mut out, p.slot.to_u64())
+        push_varint(mut out, p.number)
+    }
+    let size = out.len() - start
+    out.push_u16_be(size.to_u16())
+    push_id(mut out, id)
+}
+
+/// What a link's entry says: the number of the row at its other end, or 0, and which ends the target is at.
+@derive(Copy, Eq, Show)
+struct Across { other: u64, side: u64 }
+
+/// The target is the field that's named first, or the link only goes one way.
+const FIRST_SIDE: u64 = 1
+const SECOND_SIDE: u64 = 2
+const BOTH_SIDES: u64 = 3
+
+@inline
+fn push_across(mut out: Vec<u8>, a: Across) { out.push_u64_le(a.other << 2 | a.side) }
+
+@inline
+fn across_in(b: [u8]) -> Option<Across> {
+    if b.len() != 8 { return .None }
+    let n = std.bytes.load_u64_le(b, 0)
+    if n & 3 == 0 { .None } else { .Some(Across { other: n >> 2, side: n & 3 }) }
+}
+
+/// The first key after every key that starts with `prefix`. False if there's no such key.
+fn after_all(prefix: [u8], mut out: Vec<u8>) -> bool {
+    out.clear()
+    let n = prefix.len()
+    while n > 0 && prefix[n - 1] == 255 { n -= 1 }
+    if n == 0 { return false }
+    out.push_bytes(prefix[..n])
+    out[n - 1] = out[n - 1] + 1
+    true
+}

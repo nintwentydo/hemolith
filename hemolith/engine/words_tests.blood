@@ -1,0 +1,56 @@
+/// What a refusal says has to fit what it's marked as.
+namespace hemolith.engine
+
+priv fn a_refusal(kind: hemolith.run.Error.Kind, maybe_done: bool) -> hemolith.wire.Error {
+    let e = hemolith.run.Error { kind: kind.clone(), at: .None, message: "What run said.", blockers: [], hidden_blockers: false, maybe_done }
+    refused(e, "select 1", .None)
+}
+
+test "when nobody knows whether a write was saved, the reply never says that nothing changed" {
+    let kinds: Vec<hemolith.run.Error.Kind> = [.Storage("database_stopped"), .Storage("disk_full"), .Storage("write_too_large"), .Storage("maybe_saved"), .SchemaChanged, .TimeLimit]
+    for kind in kinds {
+        let e = a_refusal(kind, true)
+        assert e.maybe_done()
+        assert e.message == "What run said."
+        assert e.kind == .Broken
+    }
+}
+
+test "a refusal has the same code, whether or not anyone knows what happened to the write" {
+    let kinds: Vec<hemolith.run.Error.Kind> = [.SchemaChanged, .TimeLimit, .RowLimit, .ReplyTooLong, .WorkLimit, .MemoryLimit, .Damaged, .WriteIdReused]
+    for kind in kinds { assert a_refusal(kind, true).code == a_refusal(kind, false).code }
+}
+
+test "a database that stopped before the write is worth another try" {
+    let e = a_refusal(.Storage("database_stopped"), false)
+    assert !e.maybe_done()
+    assert e.code == "database_unavailable"
+    assert e.kind == .Busy
+}
+
+test "a write ID that's too old keeps its own code, and still leaves open whether the write happened" {
+    let e = a_refusal(.WriteExpired, true)
+    assert e.code == "write_id_too_old"
+    assert e.kind == .Conflict
+    assert e.maybe_done()
+    assert e.message == "What run said."
+}
+
+test "a change that isn't built yet says so, and doesn't blame the disk" {
+    let e = a_refusal(.Storage("change_needs_every_row"), false)
+    assert e.code == "change_needs_every_row"
+    assert e.kind == .BadRequest
+    assert !e.maybe_done()
+    assert !e.message.contains("storage")
+}
+
+test "a request can put lists as deep as an answer can name, and no deeper" {
+    assert hemolith.run.MOST_LISTS == hemolith.wire.MAX_LIST_DEPTH
+}
+
+test "short rows go out sixteen at a time, and long ones as soon as a megabyte is waiting" {
+    assert [row for row in 0u64..40 if is_time_to_send(row, 100 * (row % 16 + 1))] == [15, 31]
+    assert is_time_to_send(0, 8_388_608)
+    assert is_time_to_send(3, 1_048_576)
+    assert !is_time_to_send(3, 1_048_575)
+}

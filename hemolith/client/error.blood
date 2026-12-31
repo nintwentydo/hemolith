@@ -1,0 +1,49 @@
+// What went wrong, in a form that an app can act on.
+namespace hemolith.client
+
+/// Why there's no answer. **Look at `ending` first**: it says whether anything can have changed.
+@derive(Show)
+pub struct Error {
+    pub ending: Ending,
+    /// A short name that never changes, for programs to act on. It's the server's own if the server said what
+    /// was wrong. The library's are in the README.
+    pub code: str,
+    /// What happened and what to do, for people. The wording can change.
+    pub message: str,
+    /// All of what the server said, if it was the server that refused. For [[Client.manage]] it has the library's own words,
+    /// because a password could have found its way into the server's.
+    pub refusal: Option<hemolith.wire.Error> = .None,
+    /// The ID of the write. For a write it's always there when `ending` is `Unknown`. [[Client.manage]] has none.
+    pub write_id: Option<std.Uuid> = .None,
+    /// How many times the request was tried. 0 means that nothing was sent.
+    pub tries: u64 = 0,
+    /// How many rows [[Client.read_each]] had already given the app. **They count for nothing.**
+    pub rows_before: u64 = 0,
+}
+
+/// What an error means for the data.
+@derive(Copy, Eq, Hash, Show)
+pub enum Ending {
+    /// The server said no, or the library did before it sent anything. Nothing changed.
+    Refused,
+    /// Nothing changed, but there's no answer either. It couldn't connect, or a read was cut off.
+    NoAnswer,
+    /// **A write or a change may or may not have happened.** To find out about a write, send exactly the same one again
+    /// with the same `write_id`, within a day. It still only happens once. A change to users, roles or databases has no
+    /// ID, so look at the lists.
+    Unknown,
+}
+
+/// Whether sending exactly the same write again, with the same ID, would show what became of it. It's false
+/// if this didn't end in [[Ending.Unknown]], or if the server would only say the same thing again.
+pub fn Error.can_ask_again(e: Error) -> bool {
+    e.ending is .Unknown && e.write_id.is_some() && e.tries > 0 && asking_tells(e.code)
+}
+
+/// What went wrong on one try, when it wasn't a refusal from Hemolith.
+priv struct Trouble { priv code: str, priv message: str }
+
+priv fn trouble(code: str, message: str) -> Trouble { Trouble { code: code.clone(), message: message.clone() } }
+
+/// Something the library refuses before it sends anything.
+priv fn refuse(code: str, message: str) -> Error { Error { ending: .Refused, code: code.clone(), message: message.clone() } }

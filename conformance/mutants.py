@@ -37,6 +37,10 @@ MISTAKES = [
     ("limit can't name a field", "text.py", "select from where having", "select from where limit having"),
     ("nesting goes to 129 levels", "text.py", "MOST_LEVELS = 128", "MOST_LEVELS = 129"),
     ("nesting stops at 127 levels", "text.py", "MOST_LEVELS = 128", "MOST_LEVELS = 127"),
+    ("lists go 33 deep", "check.py", "MOST_LISTS = 32 ", "MOST_LISTS = 33 "),
+    ("lists stop at 31 deep", "check.py", "MOST_LISTS = 32 ", "MOST_LISTS = 31 "),
+    ("only the first thing in a list can make it deeper", "check.py", "max(map(lists_deep, type.items), default=0)", "max(map(lists_deep, type.items[:1]), default=0)"),
+    ("every thing in a list makes it deeper", "check.py", "max(map(lists_deep, type.items), default=0)", "sum(map(lists_deep, type.items))"),
     ("a long sum is one level", "text.py", "found = max(found, depth(value)) + 1\n            return found", "found = max(found, depth(value))\n            return found + 1"),
     ("each and is a level", "text.py", "            inside = tree.parts\n", "            return len(tree.parts) + max(map(depth, tree.parts))\n"),
     ("a dot can follow anything", "text.py", "            if not (isinstance(value, (Name, Dot)) or isinstance(value, Call) and value.name == \"one\"):", "            if False:"),
@@ -252,8 +256,8 @@ MISTAKES = [
      "            order = [(plan.columns[n.index] if isinstance(n, Heading) else n, down) for n, down in plan.order]\n            if plan.limit and len(order) < 2 and all(isinstance(n, Get) for n in (*plan.columns, *(n for n, _ in order))) and not (plan.total or plan.distinct):\n                rows, frames = [f for tied in rank(frames, self.keys(order)) for f in tied], []\n                for f in rows:\n                    if len(frames) < plan.offset + plan.limit and self.value(plan.where, f) is True:\n                        frames.append(f)\n            else:\n                frames = [f for f in frames if self.value(plan.where, f) is True]\n        if plan.total:"),
     ("a limit of 0 skips the columns and the sort", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
      "        if plan.limit == 0:\n            frames = []\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
-    ("one row isn't sorted", "evaluate.py", "        groups = [[f.out for f in g] for g in rank(frames, self.keys(plan.order))]",
-     "        groups = [[f.out for f in g] for g in ([frames] if len(frames) == 1 else rank(frames, self.keys(plan.order)))]"),
+    ("one row isn't sorted", "evaluate.py", "        if plan.distinct:\n            frames = self.different(frames)\n",
+     "        if plan.distinct:\n            frames = self.different(frames)\n        if len(frames) == 1:\n            plan = __import__(\"dataclasses\").replace(plan, order=())\n"),
     ("select distinct stops at the limit", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
      "        if plan.distinct and plan.limit is not None and not plan.order:\n            some = []\n            for f in frames:\n                try:\n                    f.out = [self.value(c, f) for c in plan.columns]\n                    some.append(f)\n                except Refused:\n                    if len(self.different(some)) < plan.offset + plan.limit:\n                        raise\n            frames = some\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
     ("having stops at the limit", "evaluate.py", "            frames = [f for f in frames if self.value(plan.having, f) is True]\n        for f in frames:",
@@ -266,8 +270,8 @@ MISTAKES = [
      "        if node.where and node.function == \"list\" and node.limit and not node.how and all(isinstance(n, Get) for n in (*node.args, *(n for n, _ in node.order))):\n            rows, frames = [f for tied in rank(frames, self.keys(node.order)) for f in tied], []\n            for f in rows:\n                if len(frames) < node.offset + node.limit and self.value(node.where, f) is True:\n                    frames.append(f)\n        elif node.where:\n            frames = [f for f in frames if self.value(node.where, f) is True]\n        match"),
     ("a list with a limit of 0 skips its values and its sort", "evaluate.py", "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]",
      "        if node.limit == 0:\n            return cut([], 0, 0)\n        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
-    ("a list of one row isn't sorted", "evaluate.py", "        if node.order:\n            groups = rank(frames, self.keys(node.order))",
-     "        if node.order:\n            groups = [frames] if len(frames) == 1 else rank(frames, self.keys(node.order))"),
+    ("a list of one row isn't sorted", "evaluate.py", "            frames = self.different(frames)\n        if node.order:\n",
+     "            frames = self.different(frames)\n        if node.order and len(frames) != 1:\n"),
     ("list(distinct …) stops at the limit", "evaluate.py", "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]",
      "        if node.how and node.limit is not None and not node.order:\n            some = []\n            for f in frames:\n                try:\n                    f.out = [self.value(a, f) for a in node.args]\n                    some.append(f)\n                except Refused:\n                    if len(self.different(some)) < node.offset + node.limit:\n                        raise\n            frames = some\n        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
     ("later sort keys are only worked out for ties", "evaluate.py", "    values = [[read(unit) for read, _ in keys] for unit in units]\n",
@@ -300,6 +304,8 @@ MISTAKES = [
     ("a list ignores its limit", "evaluate.py", "return cut(groups, node.limit, node.offset)", "return cut(groups, None, node.offset)"),
     ("a list of one value isn't a list", "evaluate.py", "return [show(v, type.items[0]) for v in value.first()]",
      "return [show(v, type.items[0]) for v in value.first()] if len(value.first()) != 1 else show(value.first()[0], type.items[0])"),
+    ("a change looks for rows through the row they point at", "database.py", "        rows = [r for r in self.evaluator.table(plan.table)\n                if self.evaluator.value(plan.where, Frame({0: r})) is True]\n",
+     "        rows = [r for r in self.evaluator.table(plan.table)\n                if self.evaluator.value(plan.where, Frame({0: r})) is True]\n        ref = getattr(getattr(plan.where, \"right\", None), \"value\", None)\n        if isinstance(ref, Ref) and plan.where.sign == \"=\" and ref.id not in self.state.rows.get(ref.table, ()):\n            rows = []\n"),
     # Graph sources
     ("a link can be used again", "evaluate.py", "if link in edges:", "if link in edges[-1:]:"),
     ("a route can't come back to a place", "evaluate.py", "if link in edges:", "if link in edges or end in nodes:"),
@@ -504,19 +510,30 @@ MISTAKES = [
     ("a walk can start at a row that's gone", "evaluate.py", "if all(end.id in self.state.rows.get(end.table, ()) for end in (a, b)):", "if b.id in self.state.rows.get(b.table, ()):"),
     ("friends can be gone", "evaluate.py", "for _, a, b in self.links(node.table) if base in (a, b)]",
      "for x in [self.state.schema.tables[node.table].ends] for r in self.table(node.table) for a, b in [(self.stored(r)[x.a], self.stored(r)[x.b])] if base in (a, b)]"),
-    ("a parameter's table is ignored", "check.py", "value=Ref(table, read_text_as", "value=Ref(next(iter(self.schema.tables)), read_text_as"),
-    ("a parameter's table can be any table", "check.py", "type=Type(kind, tables=(table,)), kind=kind", "type=Type(kind, tables=tuple(self.schema.tables)), kind=kind"),
+    ("a parameter's table is ignored", "check.py", "Ref(table, read_text_as", "Ref(next(iter(self.schema.tables)), read_text_as"),
+    ("a parameter's table can be any table", "check.py", 'Type("table_and_id", tables=(table,))', 'Type("table_and_id", tables=tuple(self.schema.tables))'),
     ("a parameter with more than a table and an ID is one", "check.py", 'set(said) == {"table", "id"}', 'set(said) >= {"table", "id"}'),
     ("a parameter's table can be missing", "check.py", "all(isinstance(v, str) for v in said.values())", 'isinstance(said["id"], str)'),
     ("a parameter's ID can be a number", "check.py", "all(isinstance(v, str) for v in said.values())", 'isinstance(said["table"], str)'),
-    ("a table that isn't there is the wrong type", "check.py", 'table = self.table(said["table"], node.at).name', 'table = said["table"]'),
-    ("a table that isn't there can be spelled another way", "check.py", 'table = self.table(said["table"], node.at).name', 'table = self.table(said["table"].capitalize(), node.at).name'),
-    ("a parameter's ID can be anything", "check.py", 'value=Ref(table, read_text_as(said["id"], ID, node.at))', 'value=Ref(table, said["id"])'),
-    ("a parameter with a table can't meet a row", "check.py", 'node.type.name == "json" and kind in ("row", "id", "table_and_id")', 'node.type.name == "json" and kind in ("id", "table_and_id")'),
-    ("a parameter with a table can't meet the ID of a row", "check.py", 'node.type.name == "json" and kind in ("row", "id", "table_and_id")', 'node.type.name == "json" and kind in ("row", "table_and_id")'),
-    ("a parameter with a table can't meet an ID with its table", "check.py", 'node.type.name == "json" and kind in ("row", "id", "table_and_id")', 'node.type.name == "json" and kind in ("row", "id")'),
-    ("JSON in the request can be a reference", "check.py", 'if soft == "param" and node.type.name == "json" and', 'if node.type.name == "json" and'),
-    ("a parameter with a table is an ID on its own", "check.py", 'return self.reference(node, "row" if kind == "row" else "table_and_id")', 'return self.reference(node, "row" if kind == "row" else kind)'),
+    ("a table that isn't there is the wrong type", "check.py", 'table = self.table(said["table"], at).name', 'table = said["table"]'),
+    ("a table that isn't there can be spelled another way", "check.py", 'table = self.table(said["table"], at).name', 'table = self.table(said["table"].capitalize(), at).name'),
+    ("a parameter's ID can be anything", "check.py", 'Ref(table, read_text_as(said["id"], ID, at))', 'Ref(table, said["id"])'),
+    ("a parameter with a table can't meet a row", "check.py", 'if soft == "named" and kind == "row":', "if False:"),
+    ("a parameter with a table can't meet the ID of a row", "check.py", '        if soft == "named" and kind == "row":\n', '        if soft == "named" and kind == "id":\n            return replace(node, type=Type("json"))\n        if soft == "named" and kind == "row":\n'),
+    ("a parameter with a table can't meet an ID with its table", "check.py", '        if soft == "named" and kind == "row":\n', '        if soft == "named" and kind == "table_and_id":\n            return replace(node, type=Type("json"))\n        if soft == "named" and kind == "row":\n'),
+    ("JSON in the request can be a reference", "check.py", "        if tree.kind in t.TYPED:\n", """        if tree.kind == "json":
+            value = read_text_as(tree.value, SIMPLE["json"], tree.at)
+            if isinstance(value, dict) and set(value) == {"table", "id"}:
+                return Value(Type("table_and_id", tables=(value["table"],)), tree.at, said, "table_and_id", Ref(**value), "named")
+        if tree.kind in t.TYPED:
+"""),
+    ("a parameter with a table is an ID on its own", "check.py", 'if soft == "named" and kind == "row":\n            return replace(node, type=replace(node.type, name="row"), kind="row")', 'if soft == "named" and kind in ("row", "id"):\n            return replace(node, type=replace(node.type, name=kind), kind=kind)'),
+    ("a parameter with a table names a row in a JSON field", "check.py", 'return self.json_param(tree) if wanted.name == "json" and self.names_a_row(tree) else self.expression(tree, scope)', "return self.expression(tree, scope)"),
+    ("a parameter with a table is JSON in any field", "check.py", 'if wanted.name == "json" and self.names_a_row(tree)', "if self.names_a_row(tree)"),
+    ("is null doesn't look at a parameter's table", "check.py", "value = self.one_value(self.expression(tree.value, scope))", "value = self.json_param(tree.value) if self.names_a_row(tree.value) else self.one_value(self.expression(tree.value, scope))"),
+    ("a parameter with a table is shown as JSON", "check.py", "node = self.plain(self.expression(c.value, scope), \"a column\")", "node = self.json_param(c.value) if self.names_a_row(c.value) else self.plain(self.expression(c.value, scope), \"a column\")"),
+    ("two parameters with tables can meet", "check.py", ' or all(getattr(n, "soft", "") == "named" for n in (left, right))', ""),
+    ("a parameter with a table can't meet a missing one", "check.py", 'or all(getattr(n, "soft", "") == "named" for n in (left, right))', 'or any(getattr(n, "soft", "") == "named" for n in (left, right)) and NULL in (left.type, right.type)'),
     ("is null doesn't read the ID of a row that's gone", "evaluate.py", "return (self.value(node.value, frame) is None) == node.wanted",
      'return (self.value(node.value.base if isinstance(node.value, Get) and node.value.name == "id" else node.value, frame) is None) == node.wanted'),
     ("the way back from a row that's gone is empty", "evaluate.py", "        self.stored(base, node.at)\n        if node.field",
@@ -531,8 +548,8 @@ MISTAKES = [
      "        if node.field or base.id in self.state.used.get(base.table, ()):\n            self.stored(base, node.at)\n        if node.field:"),
     ("only the first table of a reference has to be there", "check.py", "                for table in type.tables:\n                    self.table(table, tree.at)",
      "                self.table(type.tables[0], tree.at)"),
-    ("two parameters with one table and ID are the same", "check.py", 'value=Ref(table, read_text_as(said["id"], ID, node.at)), soft="")',
-     'value=Ref(table, read_text_as(said["id"], ID, node.at)), soft="", param="")'),
+    ("two parameters with one table and ID are the same", "check.py", "return replace(self.param_value(tree), param=tree.name)",
+     'return replace(self.param_value(tree), param="" if self.names_a_row(tree) else tree.name)'),
     ("a unique rule looks at the ID and not the table", "database.py", "            else:\n                key = tuple(values)",
      "            else:\n                key = tuple(getattr(v, 'id', v) for v in values)"),
     ("clearing references looks at the ID and not the table", "database.py", "if self.evaluator.stored(r)[f.name] in removed:",
@@ -551,8 +568,8 @@ MISTAKES = [
      "frames = [frame.inside(node.level, row) for row in (() if node.function in ('sum', 'min', 'max', 'avg') and isinstance(node.source, Back) "
      "and not self.table(node.source.table) else self.rows(node.source, frame))]"),
     ("what a request removed goes by ID and not by table", "database.py", "if target in self.gone:", "if target.id in {x.id for x in self.gone}:"),
-    ("a wrong table on the left is only a wrong type", "check.py", 'table = self.table(said["table"], node.at).name',
-     'table = said["table"] if self.text[:node.at].rstrip()[-1:] not in "=<>" and said["table"] not in self.schema.tables else self.table(said["table"], node.at).name'),
+    ("a wrong table on the left is only a wrong type", "check.py", 'table = self.table(said["table"], at).name',
+     'table = said["table"] if self.text[:at].rstrip()[-1:] not in "=<>" and said["table"] not in self.schema.tables else self.table(said["table"], at).name'),
     ("two text parameters that turn into one value are the same", "check.py", "return replace(node, type=other.type, kind=str(other.type), soft=\"\",",
      "return replace(node, type=other.type, kind=str(other.type), soft=\"\", param=\"\","),
     ("clearing a reference to one table looks at the ID alone", "database.py", "if self.evaluator.stored(r)[f.name] in removed:",
@@ -566,11 +583,117 @@ MISTAKES = [
     ("IDs with their tables need no table in common", "check.py", 'if a.name in ("row", "id", "table_and_id"):',
      'if a.name == b.name == "table_and_id" and min(len(a.tables), len(b.tables)) > 1:\n            return True\n        if a.name in ("row", "id", "table_and_id"):'),
     ("an ID with its table meets a row", "check.py", ' and {a.name, b.name} != {"id", "table_and_id"}', ' and not {a.name, b.name} <= {"row", "id", "table_and_id"}'),
-    ("a parameter with a table and no ID is missing", "check.py", '        said = node.value\n',
-     '        said = node.value\n        if isinstance(said, dict) and set(said) == {"table", "id"} and said["id"] is None:\n            return replace(node, type=NULL, kind="null", value=None)\n'),
-    ("a parameter keeps its capitals", "check.py", 'value=Ref(table, read_text_as(said["id"], ID, node.at))', 'value=Ref(table, said["id"] if read_text_as(said["id"], ID, node.at) else "")'),
+    ("a parameter with a table and no ID is missing", "check.py", "        if value is None:\n            return Value(NULL, at",
+     '        if value is None or isinstance(value, dict) and set(value) == {"table", "id"} and value["id"] is None:\n            return Value(NULL, at'),
+    ("a parameter keeps its capitals", "check.py", 'Ref(table, read_text_as(said["id"], ID, at))', 'Ref(table, said["id"] if read_text_as(said["id"], ID, at) else "")'),
     ("an ID can be read before one of its tables is made", "check.py", "                for table in type.tables:\n                    self.table(table, tree.at)\n", ""),
 ]
+
+# Reads and lists that do two of their steps in the wrong order. Each mistake swaps the usual code for STAGES, which does the
+# steps in whatever order it's given. In the right order it passes every question (test_generate.py checks some of them).
+STEPS = "where", "group", "having", "columns", "distinct", "order", "offset", "limit"
+FEWER = tuple(s for s in STEPS if s not in ("group", "having"))     # what a list has, and a read with no totals
+STAGES = '''
+        def in_stages(groups, plan, columns, distinct, total=False, having=None, one=lambda f: f.out):
+            stages = STAGES_HERE if total == GROUPED else STAGES_ELSEWHERE
+
+            class Late(dict):       # Works a column out when something first asks for it, so a sort key needs only its own.
+                def __init__(late, f):
+                    late.f = f
+
+                def __missing__(late, i):
+                    late[i] = self.value(columns[i], late.f)
+                    return late[i]
+
+            def late(f):
+                f.out = f.out if isinstance(f.out, Late) else Late(f)
+                return f.out
+
+            def out(f):
+                return tuple(late(f)[i] for i in range(len(columns)))
+
+            def only(test):
+                return [kept for g in groups if (kept := [f for f in g if test(f)])]
+
+            def key(node):
+                return lambda f: (late(f), self.value(node, f))[1]
+
+            for i, stage in enumerate(stages):
+                flat, seen = [f for g in groups for f in g], set()
+                if stage == "where" and plan.where and total and "group" in stages[:i]:     # Take rows out of the groups.
+                    left = [(f, [r for r in f.group if self.value(plan.where, r) is True]) for f in flat]
+                    groups = [[Frame(kept[0].rows if kept else {}, kept, f.out) for f, kept in left if kept or not plan.group]]
+                elif stage == "where" and plan.where:
+                    groups = only(lambda f: self.value(plan.where, f) is True)
+                elif stage == "group" and total:
+                    groups = [self.gather(plan, flat)]
+                elif stage == "having" and having:
+                    groups = only(lambda f: self.value(having, f) is True)
+                elif stage == "columns":
+                    groups = only(lambda f: out(f) is not None)
+                elif stage == "distinct" and distinct:
+                    groups = only(lambda f: not (out(f) in seen or seen.add(out(f))))
+                elif stage == "order" and plan.order:
+                    groups = rank(flat, [(key(n), down) for n, down in plan.order])
+                    if getattr(plan, "oldest", False):
+                        groups = [[f] for g in groups for f in g]
+                elif stage == "offset" and stages[-2:] == ("offset", "limit"):
+                    break       # Nothing comes after these two, so cut() can do them and keep the ties.
+                elif stage == "offset" and plan.offset:
+                    groups = [[f] for f in flat[plan.offset:]]
+                elif stage == "limit" and plan.limit is not None:
+                    groups = [[f] for f in flat[:plan.limit]]
+            cuts = (plan.limit, plan.offset) if stages[-2:] == ("offset", "limit") else (None, 0)
+            for f in (f for g in groups for f in g):
+                f.out = list(out(f))
+            return cut([[one(f) for f in g] for g in groups], *cuts)
+'''
+
+
+def in_stages(kind, stages):
+    """The mistake that does the steps of a "plain read", a "grouped read" or a "list" in this order, without its name."""
+    grouped = kind == "grouped read"
+    body = STAGES.replace("STAGES_HERE", repr(tuple(stages))).replace("STAGES_ELSEWHERE", repr(STEPS)).replace("GROUPED", repr(grouped))
+    if kind == "list":
+        old = "        if node.where:\n            frames = [f for f in frames if self.value(node.where, f) is True]\n"
+        return "evaluate.py", old, body + (
+            "        if node.function == \"list\":\n"
+            "            groups = [[f] for f in frames] if isinstance(node.source, Get) else [frames] if frames else []\n"
+            "            return in_stages(groups, node, node.args, node.how, one=lambda f: f.out[0] if len(node.args) == 1 else tuple(f.out))\n") + old
+    old = "        frames = [Frame({0: row}) for row in source]\n"
+    return "evaluate.py", old, old + body + (
+        "        return Answer(plan.headings, tuple(c.type for c in plan.columns),\n"
+        "                      in_stages([frames] if frames else [], plan, plan.columns, plan.distinct, bool(plan.total), plan.having))\n")
+
+
+# Swaps that change nothing, so no question could notice them.
+SAME = {
+    "distinct before columns": "it has to work the columns out to compare them",
+    "order before columns": "both look at every row, and any-one-error allows either error",
+    "columns after order": "both look at every row, and any-one-error allows either error",
+    "order before distinct": "with distinct, a sort key has to be one of the columns, so rows that repeat are together",
+}
+
+
+def possible(stages):
+    """Everything that can read a total needs the groups to be there."""
+    return "group" not in stages or set(stages[:stages.index("group")]) <= {"where", "offset", "limit"}
+
+
+def swaps(kind):
+    """Every pair of steps the wrong way round: the later one moved up, then the earlier one moved down if that's different."""
+    steps = STEPS if kind == "grouped read" else FEWER
+    for i, first in enumerate(steps):
+        for j in range(i + 1, len(steps)):
+            up = *steps[:i], steps[j], *steps[i:j], *steps[j + 1:]
+            down = *steps[:i], *steps[i + 1:j + 1], first, *steps[j + 1:]
+            yield f"{steps[j]} before {first}", up
+            if down != up:
+                yield f"{first} after {steps[j]}", down
+
+
+MISTAKES += [(f"in a {kind}, {name}", *in_stages(kind, stages)) for kind in ("plain read", "grouped read", "list")
+             for name, stages in swaps(kind) if name not in SAME and possible(stages)]
 
 
 def plant(folder, file, old, new):
