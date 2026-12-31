@@ -445,37 +445,45 @@ priv fn no_way_through() -> MemoryStore needs { std.sys.Clock, std.sys.Random } 
     store
 }
 
+/// How a request ends if it's stopped at a look at the clock and has only so much work, and how many looks there were.
+priv fn stop_within(store: MemoryStore, text: str, nth: u64, work: u64) -> (str, u64) needs { std.sys.Random } {
+    let ticks = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let said = send_with_flag(store, text, nth, work, ticks, stop)
+    (said, ticks.load(.Relaxed))
+}
+
 test "a walk that has read everything can still be stopped" {
     let text = "select hops from paths(Way, 21) where start.n = 0 and end.n = 1"
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed } {
-        let store = no_way_through()?
-        defer MemoryStore.release(move store)
-        for asked in [text.clone(), "update Spot set n = n + 100 where n = 8; $text"] {
-            let best: u64 = std.u64.MAX
-            for _ in 0..3 {
-                let (said, took) = stop_after(store, asked, 30)
-                if said != "stopped" { dbg("$asked: $said") }
-                assert said == "stopped"
-                best = std.num.min(best, took)
-                if best < 100_000_000 { break }
-            }
-            if best >= 100_000_000 { dbg("$asked took ${best / 1_000_000} ms to stop") }
-            assert best < 100_000_000
-        }
-        assert say(store, "select n from Spot where n > 50", Params.new(), anything) == "changed 0 n"
-    }
     provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
         let store = no_way_through()?
         defer MemoryStore.release(move store)
+        // This counts steps, not time, because a busy computer can take seconds to do anything.
+        for asked in [text.clone(), "update Spot set n = n + 100 where n = 8; $text"] {
+            for nth in 1..=8u64 {
+                // The least work that gets as far as this look. There's one for every 64 times that the walk says it's
+                // still busy, which is every 1,024 steps.
+                let (low, high): (u64, u64) = (0, nth * 70_000)
+                assert stop_within(store, asked, nth, high).1 >= nth
+                while low + 1 < high {
+                    let middle = (low + high) / 2
+                    if stop_within(store, asked, nth, middle).1 >= nth { high = middle } else { low = middle }
+                }
+                // The flag goes up there, and the walk ends before it takes many more steps.
+                let (said, looks) = stop_within(store, asked, nth, high + 1_100)
+                if said != "stopped" || looks != nth { dbg("$asked, look $nth, after $high steps: $said, with $looks looks") }
+                assert said == "stopped" && looks == nth
+            }
+        }
+        assert say(store, "select n from Spot where n > 50", Params.new(), anything) == "changed 0 n"
         let limits = Limits { until: .Some(std.sys.Clock.now() + 4), work: 3_000_000, ..PLENTY }
         let said = limited(store, text, limits)
         if said != "time_limit" { dbg(said.clone()) }
         assert said == "time_limit"
-        // However fast the computer is, it looks at the clock all the way through.
+        // It looks at the clock all the way through.
         let before = std.sys.Clock.now()
         assert limited(store, text, Limits { until: .Some(std.u64.MAX), work: 3_000_000, ..PLENTY }) == "work_limit"
-        let looks = std.sys.Clock.now() - before
-        assert looks > 20
+        assert std.sys.Clock.now() - before >= 3_000_000 / 70_000
     }
 }
 
@@ -492,15 +500,10 @@ priv layer PullsTheFlag(ticks: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>
 }
 
 /// How a request ends if it's stopped at a look at the clock, and how many looks there were.
-priv fn stop_at_look(store: MemoryStore, text: str, nth: u64) -> (str, u64) needs { std.sys.Random } {
-    let ticks = std.sync.Atomic.new(0u64)
-    let stop = std.sync.Atomic.new(false)
-    let said = send_with_flag(store, text, nth, ticks, stop)
-    (said, ticks.load(.Relaxed))
-}
+priv fn stop_at_look(store: MemoryStore, text: str, nth: u64) -> (str, u64) needs { std.sys.Random } { stop_within(store, text, nth, PLENTY.work) }
 
-priv fn send_with_flag(store: MemoryStore, text: str, nth: u64, ticks: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Random } {
-    provide { PullsTheFlag(ticks, stop, nth) } { send_stoppable(store, text, Limits { until: .Some(std.u64.MAX), ..PLENTY }, stop) }
+priv fn send_with_flag(store: MemoryStore, text: str, nth: u64, work: u64, ticks: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Random } {
+    provide { PullsTheFlag(ticks, stop, nth) } { send_stoppable(store, text, Limits { until: .Some(std.u64.MAX), work, ..PLENTY }, stop) }
 }
 
 test "a sort can be stopped while it's going" {

@@ -602,15 +602,23 @@ test "a table that's only expected can be saved and loaded, but not used" {
     assert save(apply(back, [made.clone()], 0)?.schema)? == save(apply(waiting, [made], 0)?.schema)?
     // One that has anything in it was never made by a list of changes.
     let full = apply(Schema.new(), [table("Stop", [field("n", .Int)])], 0)?.schema
-    for part in 0..4u64 {
-        // It has a field and a slot, only one of those, or a rule and neither.
+    let with_rules = apply(full, [.AddUnique { table: "Stop", unique: unique(["n"]) }, .CreateIndex { table: "Stop", index: index(["n"]) }], 0)?.schema
+    for part in ["field and slot", "field", "slot", "check", "unique rule", "index", "ends", "name", "version"] {
         let odd = full.clone()
-        odd.tables[0].version = 0
-        if part == 1 || part == 3 { odd.tables[0].fields = [] }
-        if part == 2 || part == 3 { odd.tables[0].next_slot = 0 }
-        if part == 3 { odd.tables[0].checks = [check("1 = 1")] }
-        let bad = save(odd)?
-        assert (try load(bad)) is .Err(.Refused(_))
+        if part != "version" { odd.tables[0].version = 0 }
+        if part != "field and slot" && part != "slot" { odd.tables[0].next_slot = 0 }
+        if part != "field and slot" && part != "field" { odd.tables[0].fields = [] }
+        match part {
+            "check" => odd.tables[0].checks = [check("1 = 1")],
+            "unique rule" => odd.tables[0].uniques = with_rules.tables[0].uniques.clone(),
+            "index" => odd.tables[0].indexes = with_rules.tables[0].indexes.clone(),
+            "ends" => odd.tables[0].ends = .Some(.From { start: 0, end: 0 }),
+            "name" => odd.tables[0].named_by = .Some(0),
+            _ => {},
+        }
+        let said = try load(save(odd)?)
+        if !(said is .Err(.Refused(_))) { dbg("One with a $part was loaded") }
+        assert said is .Err(.Refused(_))
     }
     // The way back is taken as soon as it's named, so the new table can't have a field with that name.
     let back = NewField { name: "to", kind: .Reference(["Stop"]), inverse: .Some("trips") }
