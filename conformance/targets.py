@@ -17,6 +17,9 @@ import time
 from conformance.compare import read_json
 
 
+LATE = ("didn't reply within", "kept running for")      # what Trouble says if time ran out
+
+
 class Trouble(Exception):
     """The program didn't reply properly."""
 
