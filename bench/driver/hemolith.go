@@ -43,7 +43,7 @@ func init() {
 		// Files here, and not folders as in the others. The server keeps its users in a database of its own.
 		LogDirs:   []string{"server/databases/*/log?", "server/users/log?"},
 		Cannot:    map[string]string{"filtered_route": "a search can't leave out links yet"},
-		Asked:     "It gets the text of each question every time, with the values beside it",
+		Asked:     "It gets the text of each question every time, with the values beside it. The client uses Go's own HTTP and JSON libraries",
 		Isolation: "serialisable (the only one it has), which is stricter than read committed",
 		Notes: []string{"Each request goes over HTTP, as JSON, with a password.",
 			"It clears its log at 256 MB (`log_mb`). **That isn't its default, which is 64.** Postgres has 8 GB here (`max_wal_size`). We loaded further from a " +
@@ -298,9 +298,10 @@ func (c *hemolithClient) named(ctx context.Context, name string, v values) (hemo
 	return c.ask(ctx, hemolithRequest{Query: c.db.queries[name], Parameters: v})
 }
 
+// refusedWith says whether it was refused for this reason, and nothing can have happened.
 func refusedWith(err error, code string) bool {
 	var e *hemolithError
-	return errors.As(err, &e) && e.Code == code
+	return errors.As(err, &e) && e.Code == code && !errors.Is(err, errUnknown)
 }
 
 // ------------------------------------------------------------ the database

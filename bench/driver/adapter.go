@@ -109,6 +109,7 @@ type Config struct {
 	Clients  int
 	Settings string // bench/settings
 	Options  map[string]string
+	Timed    bool   // this is the part that gets timed, so nothing may check more than it has to
 	Disk     string // major:minor of the disk that the database is on, to see how busy it was when the server stopped answering
 }
 
@@ -138,6 +139,8 @@ type Spec struct {
 	// that has the password. The driver gets that in BENCH_PASSWORD.
 	Program      string `json:"program,omitempty"`
 	PasswordFile string `json:"password_file,omitempty"`
+	// For a second way of asking a database that's described already: that one's name. Both ask the same server, with the same data in it.
+	SameServerAs string `json:"same_server_as,omitempty"`
 	// Stopping leaves its log as it is, and starting goes through it and clears it. So after loading it's started once more.
 	StartClearsLog bool              `json:"start_clears_log,omitempty"`
 	Cannot         map[string]string `json:"cannot,omitempty"` // workloads it can't do yet, and why
