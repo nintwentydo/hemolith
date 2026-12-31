@@ -269,3 +269,57 @@ test "real threads notice a planted mistake: ReadSeats" { provide { std.sys.MemF
 test "real threads notice a planted mistake: FillFirst" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.FillFirst, 3, true, .Mixed)? } }
 
 test "real threads notice a planted mistake: RefuseLateKeep" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.RefuseLateKeep, 3, false, .Old)? } }
+
+/// Readers look at ten pages while the writer replaces them, in a cache with a hundred times as many frames. Meanwhile this
+/// thread keeps `held` looks open, on pages that have been forgotten. Returns how many frames were ever used.
+///
+/// Goes again until a run has had more than 500 writes, and more than 500 hits in each seat, because on a busy machine one
+/// can have fewer. The last seat only opens if every reader has one at once, so this needs all of them.
+///
+/// The writer goes too soon. By the rule it would wait for the readers, and there would be few writes on a busy machine.
+priv fn frames_in_a_crowd(broken: Rule, held: u32) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, std.NotFound, Error } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    if std.tasks.Tasks.width() < 2 { fail .NoSeats }
+    let readers = std.num.min(7, std.tasks.Tasks.width() - 1)
+    let ids = [i for i in 0u64..readers + 1]
+    for _ in 0u64..ROUNDS {
+        let s = Store.new(true, false, readers)
+        for i in 0u64..PEOPLE { s.home[i].store(256 + i, .Relaxed); s.file[i].store(1, .Relaxed) }
+        let c = Cache.with_steps(Jitter { broken, salt: std.sync.Atomic.new<u64>(1) }, small(1000, readers + 2))?
+        defer Cache.close(move c)
+        let one = c.open_seat()?
+        defer Seat.close(move one)
+        let two = c.open_seat()?
+        defer Seat.close(move two)
+        let page = page_words(1, 1)?
+        for p in 1..held + 1 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+        // Two seats have enough words for 16 looks, so none is pinned.
+        hold_open(one.reader(file), 1, std.num.min(held, 8)) { => hold_open(two.reader(file), 9, held) { =>
+            for p in 1..held + 1 { c.forget(p) }
+            std.tasks.par_for(ids.view_of()) { me =>
+                if me == readers { s.writer(c, 500) } else { try { s.reader(c, me, file)? } catch { e => { s.fault(.Stuck); let _ = try std.sys.Stdio.write_out("stopped: $e\n") } } }
+            }
+        } }
+        assert audit(c) == ""
+        for i in 0u64..FAULTS { assert s.faults[i].load(.Relaxed) == 0 }
+        let writes = s.writes.load(.Relaxed)
+        let fewest = std.u64.MAX
+        for i in 2u64..readers + 2 { fewest = std.num.min(fewest, c.seats[i].hits()) }
+        std.sys.Stdio.write_out("$broken, $held looks held: ${touched(c)} frames used, $writes writes, ${s.looks.load(.Relaxed)} reads, at least $fewest hits in each seat\n")?
+        if writes > 500 && fewest > 500 { return touched(c) }
+    }
+    // Not one run had enough.
+    fail .Busy
+}
+
+test "real threads that keep replacing ten pages leave most frames unused" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
+    for held in [0u32, 12] { assert frames_in_a_crowd(.None, held)? < 250 }
+} }
+
+test "real threads notice a planted mistake: RetiredFirst" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
+    // Nearly every write takes a frame that was never used.
+    assert frames_in_a_crowd(.RetiredFirst, 0)? > 500
+} }
