@@ -80,6 +80,8 @@ priv fn read_all_of_list(bytes: [u8]) -> Option<DatabaseList> {
     let r = std.bytes.Reader.new(bytes)
     if r.u8()? != LIST_VERSION { return .None }
     let l = DatabaseList { next: r.u32_le()? }
+    // No database has number 0.
+    if l.next == 0 { return .None }
     let count = r.u32_le()?
     let last: u32 = 0
     for _ in 0..count {

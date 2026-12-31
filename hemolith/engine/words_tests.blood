@@ -16,6 +16,11 @@ test "when nobody knows whether a write was saved, the reply never says that not
     }
 }
 
+test "a refusal has the same code, whether or not anyone knows what happened to the write" {
+    let kinds: Vec<hemolith.run.Error.Kind> = [.SchemaChanged, .TimeLimit, .RowLimit, .ReplyTooLong, .WorkLimit, .MemoryLimit, .Damaged, .WriteIdReused]
+    for kind in kinds { assert a_refusal(kind, true).code == a_refusal(kind, false).code }
+}
+
 test "a database that stopped before the write is worth another try" {
     let e = a_refusal(.Storage("database_stopped"), false)
     assert !e.maybe_done()

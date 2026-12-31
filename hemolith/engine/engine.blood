@@ -227,14 +227,14 @@ fn Engine.save_list(e: Engine, move next: DatabaseList) needs { std.sys.Fs, std.
     e.list.with { mut l => l = next }
 }
 
-/// If a disk failed while the list was being saved, finds out which one is there now and goes by that. The caller has the turn.
+/// If a disk failed while the list was being saved, finds out which one is there now and goes by that. The caller has the turn, so this
+/// leaves it to the keepers to open a database that turns out to be there.
 fn Engine.be_sure(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     if !e.is_unsure.load(.Acquire) { return }
     let found = e.with_own { o => try o.load_list() }?
     e.list.with { mut l => l = found }
     e.is_unsure.store(false, .Release)
     e.fit_places()
-    e.open_all()
 }
 
 /// Makes the places fit the list: one for each database that's on it, and nothing but removed ones besides.
@@ -246,15 +246,21 @@ fn Engine.fit_places(e: Engine) {
             if d.stage == .BeingMade && making.contains(d.number) { continue }
             let at: Option<u64> = .None
             for i in 0..all.len_linear() { if all[i].number == d.number { at = .Some(i) } }
-            if at is .Some(i) { all[i].is_removed = d.stage != .Ready } else {
+            if at is .Some(i) { if d.stage == .Ready { all[i].is_removed = false } else { gone(mut all[i]) } } else {
                 let p = Place.new(d.number, d.name)
                 p.is_removed = d.stage != .Ready
                 all.push_linear(move p)
                 e.has_more.store(true, .Release)
             }
         }
-        for i in 0..all.len_linear() { if !list.all.any({ d => d.number == all[i].number }) { all[i].is_removed = true } }
+        for i in 0..all.len_linear() { if !list.all.any({ d => d.number == all[i].number }) { gone(mut all[i]) } }
     }
+}
+
+/// Marks a database as removed. A keeper deletes its files, even if nobody was going to look at it again.
+priv fn gone(mut p: Place) {
+    p.is_removed = true
+    p.next_look = 0
 }
 
 /// A new database that has everything but a name.
@@ -329,12 +335,7 @@ pub fn Engine.create_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
     if mine.len_linear() == 0 {
         match move (try e.make_one()) { .Ok(p) => mine.push_linear(move p), .Err(why) => done = .Err(why) }
     }
-    for p in move mine {
-        let folder = e.database_folder(p.number)
-        done = try e.give_name(move p, name)
-        // The name counts already. If this can't be flushed, the next start marks the folder again.
-        if done.is_ok() { flush_names(folder) ?? () }
-    }
+    for p in move mine { done = try e.give_name(move p, name) }
     done?
 }
 
@@ -351,9 +352,8 @@ priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys
         e.save_list(list)?
     }
     if saved is .Err(why) {
-        // Its files are as good as new, so the next one can have them.
         if !(why is .MaybeSaved) {
-            e.prepared.with { mut all => all.push_linear(Prepared { number, id, opened: move opened }) }
+            e.keep_prepared(Prepared { number, id, opened: move opened })
             fail why
         }
         // `be_sure` finds out whether it's there, and opens it or has its files deleted.
@@ -361,14 +361,36 @@ priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys
         e.is_made(number)
         fail why
     }
-    mark_named(e.database_folder(number), id) ?? ()
+    // It exists now. But nobody may save a row in it before its folder says so too. Otherwise an older list could still have it deleted.
+    let marked = try is_its_own(e.database_folder(number), id)
     let place = Place.new(number, name)
-    place.health = .Fine
-    place.tries.opened(std.sys.Clock.now())
-    place.open.push_linear(std.sync.Shared.new(move opened))
+    if marked is .Ok(true) {
+        place.health = .Fine
+        place.tries.opened(std.sys.Clock.now())
+        place.open.push_linear(std.sync.Shared.new(move opened))
+    } else {
+        // A keeper tries this again, and says what's wrong if it can't be done.
+        close_opened(move opened)
+    }
     e.places.all.with { mut all => all.push_linear(move place) }
     e.has_more.store(true, .Release)
     e.is_made(number)
+}
+
+/// Keeps a prepared database for whoever makes the next one, because its files are as good as new. If enough are waiting already, they go.
+priv fn Engine.keep_prepared(e: Engine, move p: Prepared) needs { std.sys.Fs } {
+    let extra = Vec.new_linear<Prepared>()
+    extra.push_linear(move p)
+    e.prepared.with { mut all =>
+        let coming = e.coming.with { mut n => n }
+        if all.len_linear() + coming < MOST_PREPARED { for x in move std.mem.replace(mut extra, Vec.new_linear<Prepared>()) { all.push_linear(move x) } }
+    }
+    for x in move extra {
+        let Prepared { number, opened, .. } = move x
+        close_opened(move opened)
+        e.is_made(number)
+        e.add_removed(number, "")
+    }
 }
 
 /// Leaves the files of a database that never came to be for a keeper to delete.
@@ -411,5 +433,5 @@ fn Engine.remove_now(e: Engine, list: DatabaseList, number: u32) needs { std.sys
     let next = list.clone()
     next.set_stage(number, .BeingRemoved)
     e.save_list(next)?
-    e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { all[i].is_removed = true; all[i].next_look = 0 } } }
+    e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { gone(mut all[i]) } } }
 }

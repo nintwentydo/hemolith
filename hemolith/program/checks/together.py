@@ -132,7 +132,7 @@ def structure(program, seconds):
 
         def write(client):
             refused, got = code(client.ask, "insert into Seen set x = one(T where k = 1).a; update Seen set y = one(T where k = 1).a where y is null", write_id=uuid7())
-            need(refused in (None, "schema_changed"), f"a write was refused: {got}")
+            need(refused in (None, "structure_changed"), f"a write was refused: {got}")
             with lock:
                 ways["written" if not refused else refused] += 1
 

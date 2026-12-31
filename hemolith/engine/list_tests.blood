@@ -46,6 +46,8 @@ test "a list that the server couldn't have written is refused" {
     assert is_refused_after({ mut l => l.all[4].name = "x".repeat(129) })
     assert is_refused_after({ mut l => l.all[3].number = 5 })
     assert is_refused_after({ mut l => l.next = 8 })
+    // The next database would get number 0, and then nothing could read the list.
+    assert is_refused(DatabaseList { next: 0 }.to_bytes())
 }
 
 test "a missing end or one byte too many is refused, and no change to a byte is a trap" {

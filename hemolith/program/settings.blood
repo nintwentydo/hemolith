@@ -4,6 +4,7 @@ namespace hemolith.program
 priv const MB: u64 = 1_048_576
 /// Sessions a database needs besides those of the requests: its keeper's, and one to spare.
 priv const OTHER_SESSIONS: u64 = 8
+priv const MOST_RUNNING: u64 = hemolith.store.MOST_SESSIONS - OTHER_SESSIONS
 
 /// Reads everything after the folder.
 fn read_settings(folder: str) -> (hemolith.server.Settings, hemolith.engine.Options) needs { std.sys.Env } fails { Failed } {
@@ -29,6 +30,7 @@ fn read_settings(folder: str) -> (hemolith.server.Settings, hemolith.engine.Opti
         let n = std.text.parse_u64(value) catch { _ => fail Failed { text: "The setting $name has to be a whole number, not '$value'." } }
         set(mut s, mut o, name, n)?
     }
+    if s.running > MOST_RUNNING { fail Failed { text: "The setting running is ${s.running}. A database can have at most $MOST_RUNNING requests running at once." } }
     o.database.store.sessions = s.running.saturating_add(OTHER_SESSIONS)
     (s, o)
 }

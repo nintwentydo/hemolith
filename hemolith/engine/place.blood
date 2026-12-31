@@ -18,12 +18,20 @@ priv const FILES_EACH: u64 = 4
 /// The same for everything else in the engine: the lock on the folder, the small database, the files and folders that are open for a
 /// moment by each keeper and each request that makes or removes a database, and the ones every program has.
 priv const FILES_BESIDES: u64 = 64
-/// How many databases can be made before the next start without running into what [[Engine.files]] counted.
+/// How many databases can be made before the next start without running into what [[Engine.more_files]] counted.
 priv const FILES_FOR_NEW: u64 = 48
 
-/// How many files this can have open at once. The server makes room for them before it starts, because Linux can hold everything up
-/// while it makes more. If far more databases are made than this allows for, that can happen once, and the next start counts them.
-pub fn Engine.files(e: Engine) -> u64 { FILES_BESIDES + FILES_EACH * (e.places.all.with({ mut all => all.len_linear() }) + FILES_FOR_NEW) }
+/// How many files this can open besides the databases that are open already. The server makes room for them before it starts, because Linux
+/// can hold everything up while it makes more. If far more databases are made than this allows for, that can happen once, and the next
+/// start counts them.
+pub fn Engine.more_files(e: Engine) -> u64 {
+    let shut: u64 = e.places.all.with { mut all =>
+        let n: u64 = 0
+        for i in 0..all.len_linear() { if all[i].open.len_linear() == 0 { n += 1 } }
+        n
+    }
+    FILES_BESIDES + FILES_EACH * (shut + FILES_FOR_NEW)
+}
 
 /// Whether the caches of all the databases could take more memory than there is. It's said after the start and after each new database,
 /// and only a program that serves asks for it. The commands don't know which `cache_mb` the server will get.

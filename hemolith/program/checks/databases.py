@@ -631,6 +631,39 @@ def little_memory(program):
         print("  7 databases and 64 MB of memory: a warning with cache_mb=16, and none with 8")
 
 
+def left_alone(program):
+    """A database that the server has given up on stays shut until the next start, whatever happens under the users and the list. If its
+    disk fails, each opening uses up something on it, and everyone who manages anything would wait for a slow one."""
+    with Real(program, ("shop", "other"), plug=True) as server:
+        folder, aside, look = server.data / "databases/1", server.folder / "aside", "select count(*) as n from T"
+        server.start()
+        server.client().ask("create table T (n int)", database="shop")
+        server.stop()
+        folder.rename(aside)
+        server.start()
+        c = server.client()
+        check(refusal(c.ask, look, database="shop") == "database_unavailable", "a database without a folder can be used")
+        # Nothing tells the server that this is back. So if the database works later, something opened it.
+        aside.rename(folder)
+        server.fail_flush("/users/", always=100)
+        try:
+            c.manage("remove_database", database="other")
+            unsure = False
+        except Refused as e:
+            unsure = e.maybe_done
+        check(unsure, "the change to the list wasn't unsure, so this shows nothing")
+        # The next change has to find out which list was saved.
+        server.mend()
+        until = time.monotonic() + 30
+        while refusal(c.manage, "create_database", database="after") is not None and time.monotonic() < until:
+            time.sleep(0.05)
+        check(refusal(c.ask, look, database="shop") == "database_unavailable", "a database that the server had given up on was opened again")
+        check((code := refusal(c.ask, "create table T (n int)", database="after")) is None, f"a database made after that gets {code}")
+        server.stop()
+        server.start()
+        check((code := refusal(server.client().ask, look, database="shop")) is None, f"after a new start it gets {code}")
+
+
 def odd_settings(program):
     """Whatever a setting is, the server either works or says what's wrong with it. It never just crashes."""
     settings = ["port"] + re.findall(r'^        "(\w+)" => (?:s\.|o\.)', (WORKSPACE / "hemolith/program/settings.blood").read_text(), re.M)
@@ -658,7 +691,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, room_for_files, little_memory, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, room_for_files, little_memory, left_alone, odd_settings]
 
 
 def main():

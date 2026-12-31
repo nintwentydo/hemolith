@@ -282,7 +282,7 @@ priv fn make_room_for_files(settings: Settings) needs { std.sys.Poll } fails { S
     let got = open.len()
     for p in mut open { std.sys.Poll.close(mut p) ?? () }
     if stopped is .Some(e) {
-        fail StartError { message: "${settings.connections} connections need $wanted open files, and this machine stopped at $got: ${e.kind.message()}. Raise the limit on open files, or lower the number of connections." }
+        fail StartError { message: "${settings.connections} connections need $wanted open files besides the ones there are, and this machine stopped at $got: ${e.kind.message()}. Raise the limit on open files, or lower the number of connections." }
     }
 }
 

@@ -96,8 +96,19 @@ priv fn unreadable(e: hemolith.query.Error) -> hemolith.wire.Error {
 priv fn refused(e: hemolith.run.Error, text: str, row_limit: Option<u64>) -> hemolith.wire.Error {
     // `run` says what to do now. The words for the same trouble before a write would be wrong, because they say that nothing changed.
     // A write ID that is too old has its own code, and its words never say that.
-    let r = if e.maybe_done && !(e.kind is .WriteExpired) { hemolith.wire.Error.new(.Broken, e.code(), e.message).with_maybe_done() } else { in_other_words(e, row_limit) }
+    let r = if e.maybe_done && !(e.kind is .WriteExpired) { hemolith.wire.Error.new(.Broken, code_of(e), e.message).with_maybe_done() } else { in_other_words(e, row_limit) }
     if e.at is .Some(span) { r.with_position(place(text, span)) } else { r }
+}
+
+/// Some things have another code over HTTP. The trouble with storage keeps its own here, because after a write it isn't the same trouble.
+priv fn code_of(e: hemolith.run.Error) -> str {
+    match e.kind {
+        .SchemaChanged => "structure_changed",
+        .TimeLimit => "out_of_time",
+        .RowLimit => "too_many_rows",
+        .ReplyTooLong => "reply_too_big",
+        _ => e.code(),
+    }
 }
 
 priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolith.wire.Error {
@@ -107,15 +118,14 @@ priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolit
         .WriteIdReused => hemolith.wire.write_id_reused(),
         .BadWriteId => hemolith.wire.write_id_too_new(message),
         .SchemaChanged => hemolith.wire.structure_changed(message),
-        .ReplyTooLong => hemolith.wire.Error.new(.Limit, "reply_too_big", message),
+        .ReplyTooLong => hemolith.wire.Error.new(.Limit, code_of(e), message),
         .DeleteBlocked => {
             let blockers = [hemolith.wire.Blocker { table: b.table.clone(), field: b.field.clone(), count: b.count, first: b.first.clone() } for b in e.blockers]
             hemolith.wire.delete_blocked(message, blockers, e.hidden_blockers)
         },
         // The server has the same limit, but it only sees the rows after they've been saved.
-        .RowLimit if row_limit.is_some() => hemolith.wire.Error.new(.Limit, "too_many_rows", "The answer has more than the ${row_limit ?? 0} rows that row_limit allows."),
-        .RowLimit => hemolith.wire.Error.new(.Limit, "too_many_rows", message),
-        .TimeLimit => hemolith.wire.Error.new(.Limit, "out_of_time", message),
+        .RowLimit if row_limit.is_some() => hemolith.wire.Error.new(.Limit, code_of(e), "The answer has more than the ${row_limit ?? 0} rows that row_limit allows."),
+        .RowLimit | .TimeLimit => hemolith.wire.Error.new(.Limit, code_of(e), message),
         .Storage(code) => match code {
             "disk_full" => hemolith.wire.disk_full(message),
             "write_too_large" => hemolith.wire.Error.new(.Limit, code, message),

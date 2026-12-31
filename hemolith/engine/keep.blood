@@ -244,11 +244,12 @@ fn can_store_pass(why: hemolith.store.Error) -> bool {
 /// cut, so that comes last. If anything fails, the next start tries again. A folder that turns out to be someone's stays.
 fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock } {
     let done = try {
-        let is_gone = match e.listed(number) { .Some(d) => delete_folder(e.database_folder(number), d)?, .None => true }
-        if !is_gone { e.note("The folder databases/$number stays, because this server can't be sure that it's the one it was going to delete. No database on the list uses it now.") }
+        let left: Option<str> = match e.listed(number) { .Some(d) => delete_folder(e.database_folder(number), d)?, .None => .None }
         flush_names("${e.folder}/databases")?
-        e.turn.acquire(1)
+        // Whoever has the turn can be waiting for a slow disk. If every keeper waited too, nobody would look after the databases.
+        if !e.turn.try_acquire(1) { return e.try_later(number) }
         defer e.turn.release(1)
+        if left is .Some(why) { e.note("The folder databases/$number stays, because $why. No database on the list uses it now.") }
         // After a failed save, nobody knows which list is on the disk. Leaving this one on it does no harm.
         if !e.is_unsure.load(.Acquire) {
             let next = e.list.with { mut l => l.clone() }
@@ -263,6 +264,18 @@ fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock
         gone
     }
     for p in move gone { drop_place(move p) }
+}
+
+/// Gives up the claim on a removed place, so that a keeper comes back to it.
+priv fn Engine.try_later(e: Engine, number: u32) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].number != number { continue }
+            all[i].is_claimed = false
+            all[i].next_look = now + UPKEEP_NS
+        }
+    }
 }
 
 /// Closes a place's database, if it's still open and nobody else is using it.

@@ -83,7 +83,7 @@ priv fn say_unknown(folder: str, e: hemolith.engine.Engine) needs { std.sys.Fs, 
         .Ok(names) => if !names.is_empty() {
             let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
             let some = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), MOST_NAMES)], ", ")
-            std.sys.Stdio.eprintln("These folders in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
+            std.sys.Stdio.eprintln("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
         },
         .Err(why) => std.sys.Stdio.eprintln("Can't look for folders that don't belong to any database: $why."),
     }
@@ -109,7 +109,7 @@ priv fn serve(folder: str)
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
     let (settings, options) = read_settings(folder)?
     let e = open_folder(folder, options)?
-    settings.other_files = e.files()
+    settings.other_files = e.more_files()
     let shared = std.sync.Shared.new(move e)
     // This has to come before the keepers start.
     let ready = try hemolith.server.get_ready(settings)

@@ -30,16 +30,14 @@ fn make_folder(folder: str, id: std.Uuid) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.close_quiet(move file)
 }
 
-/// Says in the folder that the database has a name now. If the power goes before this is safe, [[is_its_own]] does it at the next start.
-fn mark_named(folder: str, id: std.Uuid) needs { std.sys.Fs } fails { Error } {
-    std.sys.Fs.rename("$folder/${new_mark(id)}", "$folder/${named_mark(id)}") catch { why => fail disk_error(why) }
-}
-
-/// Whether the folder of a ready database holds that database, and not another one with its number.
+/// Whether the folder of a ready database holds that database, and not another one with its number. It can be a link to the folder, for
+/// someone who moved the database to another disk.
 fn is_its_own(folder: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } {
-    if is_there("$folder/${named_mark(id)}")? { return true }
-    if !is_there("$folder/${new_mark(id)}")? { return false }
-    mark_named(folder, id)?
+    if !is_there("$folder/${named_mark(id)}")? {
+        if !is_there("$folder/${new_mark(id)}")? { return false }
+        std.sys.Fs.rename("$folder/${new_mark(id)}", "$folder/${named_mark(id)}") catch { why => fail disk_error(why) }
+    }
+    // Even with the right mark there already. An earlier try can have got as far as this, and then the disk failed.
     flush_names(folder)?
     true
 }
@@ -49,26 +47,35 @@ priv fn is_as_listed(folder: str, d: Listed) -> bool needs { std.sys.Fs } fails 
     is_there("$folder/${new_mark(d.id)}")? || (d.stage != .BeingMade && is_there("$folder/${named_mark(d.id)}")?)
 }
 
-/// Deletes the folder of a database that was removed or never finished. Gives back whether there's nothing left of it. If the folder
-/// holds anything that isn't surely that database's, this leaves it as it is.
-fn delete_folder(folder: str, d: Listed) -> bool needs { std.sys.Fs } fails { Error } {
-    if d.stage == .Ready { return false }
-    if !is_there(folder)? { return true }
-    if is_as_listed(folder, d)? {
+/// Deletes the folder of a database that was removed or never finished, as far as the server made it. Gives back why the folder is still
+/// there, or `.None` once it's gone.
+fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if d.stage == .Ready { return .Some("a database on the server's list uses it") }
+    if !is_there(folder)? { return .None }
+    // The server only ever makes folders. A file is someone's, and a link can lead to a database that another server uses.
+    let there = std.sys.Fs.stat(folder) catch { why => fail disk_error(why) }
+    if there.kind != .Dir { return .Some("the server didn't put a file or a link there") }
+    let is_ours = is_as_listed(folder, d)?
+    if is_ours {
         // The mark goes last. Until then, the next start can see that it may go on with this.
-        let marks: Vec<str> = [new_mark(d.id), named_mark(d.id)]
-        for f in std.sys.Fs.list(folder) catch { why => fail disk_error(why) } {
-            if !marks.contains(f.name) { std.sys.Fs.remove_tree("$folder/${f.name}") catch { why => fail disk_error(why) } }
-        }
+        delete_all(folder, hemolith.store.FILES)?
         flush_names(folder)?
-        for name in marks { if is_there("$folder/$name")? { std.sys.Fs.remove("$folder/$name") catch { why => fail disk_error(why) } } }
+        delete_all(folder, [new_mark(d.id), named_mark(d.id)])?
     }
-    // This only works on an empty folder. One without a mark is what's left if the server ended just after making or emptying it.
+    // On a folder, this only works if it's empty. One without a mark is what's left if the server ended just after making or emptying it.
     let removed = try std.sys.Fs.remove(folder)
     match removed {
-        .Ok(_) => true,
-        .Err(why) => if why.kind == .NotEmpty { false } else { fail disk_error(why) },
+        .Ok(_) => .None,
+        .Err(why) => if why.kind != .NotEmpty { fail disk_error(why) } else if is_ours {
+            .Some("something in it isn't part of the database. The database's own files are gone")
+        } else {
+            .Some("this server can't be sure that it's the one it was going to delete")
+        },
     }
+}
+
+priv fn delete_all(folder: str, names: [str]) needs { std.sys.Fs } fails { Error } {
+    for name in names { if is_there("$folder/$name")? { std.sys.Fs.remove("$folder/$name") catch { why => fail disk_error(why) } } }
 }
 
 /// The same, but an empty folder counts too. The server could have ended just after making or emptying it.
@@ -76,13 +83,12 @@ priv fn could_be_listed(folder: str, d: Listed) -> bool needs { std.sys.Fs } fai
     is_as_listed(folder, d)? || (std.sys.Fs.list(folder) catch { why => fail disk_error(why) }).is_empty()
 }
 
-/// The names of the folders beside the databases that no database on the list uses. Someone put them there, or the list is an older
-/// copy. Nothing uses, changes or deletes them.
+/// The names of whatever is beside the databases and isn't on the list. Someone put it there, or the list is an older copy. Nothing uses,
+/// changes or deletes it.
 pub fn Engine.unknown_folders(e: Engine) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     let list = e.list.with { mut l => l.clone() }
     let found: Vec<str> = []
     for f in std.sys.Fs.list("${e.folder}/databases") catch { why => fail disk_error(why) } {
-        if f.kind != .Dir { continue }
         let is_known = false
         for d in list.all {
             if "${d.number}" != f.name { continue }

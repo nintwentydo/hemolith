@@ -77,7 +77,7 @@ def end(server):
 
 def unknown(server):
     """The folders that the server said it knows nothing about, when it started."""
-    found = re.search(r"don't belong to any database.*?: (.*?)\. ", server.log())
+    found = re.search(r"don't belong to any database.*?: (.*?)\. Nothing", server.log())
     return found[1].split(", ") if found else []
 
 
@@ -161,6 +161,66 @@ def made_by_hand(program):
         end(server)
         for name, had in before.items():
             need(contents(server, name) == had, f"{name} had {sorted(had)}, and now it has {sorted(contents(server, name))}")
+
+
+def not_its_own(program):
+    """Where a removed database's folder should be, there's a link, a file, or a folder with something else in it. None of those go."""
+    names = ("linked", "swapped for a file", "swapped for a link", "with notes", "plain")
+    with Real(program, names) as server:
+        for by_command in (False, True):
+            server.start()
+            c = server.client()
+            for n, name in enumerate(names):
+                fill(c, name, n)
+            end(server)
+            first = min(int(name) for name in folders(server) if name.isdigit())
+            linked, file, link, noted, plain = (server.data / "databases" / str(first + i) for i in range(5))
+            aside = server.folder / f"aside-{first}"
+            aside.mkdir()
+            for path in (linked, file, link):
+                path.rename(aside / path.name)
+            # Someone moved this one to another disk. It's still the same database, so it works.
+            linked.symlink_to(aside / linked.name)
+            (aside / linked.name / "precious.txt").write_text("mine")
+            file.write_text("someone's file")
+            (aside / "other").mkdir()
+            (aside / "other/precious.txt").write_text("mine too")
+            link.symlink_to(aside / "other")
+            (noted / "notes.txt").write_text("and mine")
+            had = {name: sorted(contents(server, f"../../{aside.name}/{name}")) for name in (linked.name, file.name, link.name, "other")}
+
+            if by_command:
+                said = "".join(server.command("remove-database", server.data, name).stderr for name in names)
+            else:
+                server.start()
+                c = server.client()
+                need(rows(c, "linked") == [0], f"a database that was moved and linked to gave {rows(c, 'linked')}")
+                for name in ("swapped for a file", "swapped for a link"):
+                    need(rows(c, name) == "database_unavailable", f"{name}: it gave {rows(c, name)}")
+                for name in names:
+                    c.manage("remove_database", database=name)
+                until(lambda: not plain.exists(), "the plain database's files are gone")
+                settle(server, c)
+                end(server)
+                said = server.log()
+            need(not plain.exists(), "the plain database's files are still there")
+            need(linked.is_symlink() and link.is_symlink(), "a link that the server didn't make is gone")
+            need(file.is_file() and file.read_text() == "someone's file", "a file that the server didn't make is gone")
+            need(noted.is_dir() and [p.name for p in noted.iterdir()] == ["notes.txt"], f"in the folder with someone's notes there's now {sorted(p.name for p in noted.iterdir()) if noted.exists() else 'nothing'}")
+            has = {name: sorted(contents(server, f"../../{aside.name}/{name}")) for name in had}
+            need(has == had, f"files that a link leads to are gone: {had} became {has}")
+            stays = [linked.name, file.name, link.name, noted.name]
+            for name in stays:
+                need(f"databases/{name} stays" in said, f"it said nothing about databases/{name}, which it left: {said}")
+            made = server.command("create-database", server.data, "one more")
+            need(all(name in made.stderr for name in stays), f"the next start says nothing about what's there: {made.stderr}")
+            server.command("remove-database", server.data, "one more")
+            # For the second time round.
+            for name in names if not by_command else ():
+                server.command("create-database", server.data, name)
+                for path in (linked, file, link):
+                    path.unlink(missing_ok=True)
+                shutil.rmtree(noted, ignore_errors=True)
 
 
 def old_stages(program):
@@ -257,7 +317,7 @@ def main():
     options.add_argument("--only", default="")
     given = options.parse_args()
     program, problems = given.program or build(), 0
-    for check in (newest_missing, made_by_hand, old_stages):
+    for check in (newest_missing, made_by_hand, not_its_own, old_stages):
         name = check.__name__.replace("_", " ")
         if given.only not in name:
             continue
