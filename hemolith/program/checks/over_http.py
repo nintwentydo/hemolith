@@ -127,7 +127,7 @@ class Target:
         answer = json.loads(got)
         if "error" in answer:
             e = Refused(status, answer["error"])
-            e.is_not_yet = e.code in NOT_YET and bool(NOT_YET[e.code].search(text))
+            e.is_not_yet = status == 400 and e.code in NOT_YET and bool(NOT_YET[e.code].search(text))
             raise e
         if answer.pop("complete", None) is not True:
             raise ValueError(f"an answer without its end: {got[:300]}")
