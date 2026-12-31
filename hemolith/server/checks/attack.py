@@ -753,7 +753,8 @@ def leaves_before_the_save(server, ann):
     gone before that second look."""
     ways, ms, asked, in_time = (lambda s: s.close(), reset, lambda s: s.shutdown(socket.SHUT_WR)), 40, 0, 0
     before = int(server.client().value("total"))
-    for _ in range(6):
+    # On a busy machine, few of them may get away in time. Then it takes more of them.
+    while asked < 72 or in_time < 24 and asked < 720:
         lines, group = len(re.findall(" request=", server.log())), []
         for n in range(12):
             s, more = connect(server.port), {"write_id": v7()} if n % 2 else {}
@@ -772,7 +773,7 @@ def leaves_before_the_save(server, ann):
         for s, _, _ in group:
             s.close()
     saved = int(server.client().value("total")) - before
-    expect(in_time >= asked / 3, f"only {in_time} of {asked} clients left in time, so this shows nothing")
+    expect(in_time >= 24, f"only {in_time} of {asked} clients left in time, so this shows nothing")
     expect(saved <= asked - in_time, f"{saved} of {asked} writes were saved, and {in_time} clients had left before that was decided")
     left = server.log().count(" code=client_left ")
     expect(left == asked - saved, f"{asked - saved} writes weren't saved, and the log says of {left} that the client left")
