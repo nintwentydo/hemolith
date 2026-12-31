@@ -1,0 +1,163 @@
+// The layers behind the services of `hemolith.server`.
+namespace hemolith.engine
+
+/// Everything a server needs, over one open folder.
+pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, hemolith.server.Management
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn has_admin() -> bool { shared.with { e => e.users.has_admin() } }
+
+    fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
+        let tried = shared.with { e => try e.users.log_in(name, password) }
+        tried?
+    }
+
+    fn allowed(by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> { shared.with { e => e.allowed(by, database) } }
+
+    fn run(work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+           send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
+        let done = shared.with { e => try e.run(work, mut answer, send) }
+        done?
+    }
+
+    /// Looks after the small database, and says what's wrong with any of them. The others are looked after by the keepers of
+    /// [[Engine.look_after]], on several threads. With one thread, a slow disk would hold up every database.
+    fn upkeep() fails { hemolith.server.UpkeepError } {
+        let warning = shared.with { e =>
+            e.look_after_own()
+            e.warning()
+        }
+        // One call can only tell one thing. Whatever else is wrong is still wrong at the next one, a moment later.
+        if warning is .Some(message) { fail hemolith.server.UpkeepError { message: message.clone(), is_warning: true } }
+        let wrong = shared.with { e => e.trouble() }
+        if wrong is .Some(message) { fail hemolith.server.UpkeepError { message: message.clone() } }
+    }
+
+    fn with_users(look: |hemolith.server.Users| -> ()) { shared.with { e => look(e.users) } }
+
+    fn save_users(state: [u8]) fails { hemolith.wire.Error } {
+        let done = shared.with { e => try e.save_users(state) }
+        if done is .Err(why) { fail not_saved(why) }
+    }
+
+    fn databases() -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
+        let found = shared.with { e => try e.numbered() }
+        match move found {
+            .Ok(all) => all,
+            .Err(_) => fail hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed during an earlier change to the databases, and it's still failing. This request did nothing."),
+        }
+    }
+
+    fn tables(database: u32) -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
+        let found = shared.with { e => try e.tables_of(database) }
+        found?
+    }
+
+    fn prepare_database() fails { hemolith.wire.Error } {
+        let done = shared.with { e => try e.prepare_database() }
+        if done is .Err(why) { fail not_saved(why) }
+    }
+
+    fn create_database(name: str) fails { hemolith.wire.Error } {
+        let done = shared.with { e => try e.create_database(name) }
+        if done is .Err(why) { fail not_saved(why) }
+    }
+
+    fn remove_database(number: u32) fails { hemolith.wire.Error } {
+        let done = shared.with { e => try e.remove_number(number) }
+        if done is .Err(why) { fail not_saved(why) }
+    }
+}
+
+/// See `hemolith.server.Database.allowed`.
+fn Engine.allowed(e: Engine, by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> needs { std.sys.Fs } {
+    match move e.places.find(database) {
+        .Open(o) => {
+            let found = o.with { x => x.with_tables { tables => e.users.allowed(by, x.number, { table => tables.has(table) }) } }
+            let_go(move o)
+            .Some(found)
+        },
+        // If it hasn't been open since the server started, nobody knows its tables. Then permissions on ones that were dropped count
+        // too. All those let a login hear is that the database can't be used.
+        .Shut { number, known, .. } => .Some(e.users.allowed(by, number, { table => match known { .Some(tables) => tables.contains(table), .None => true } })),
+        .NotThere => {
+            // About as much work as for a database that's there but hidden, so the time says nothing. No database has number 0.
+            let _ = e.users.allowed(by, 0, { _ => false })
+            .None
+        },
+    }
+}
+
+/// See `hemolith.server.Database.run`.
+fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+              send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
+    match move e.places.find(work.request.database) {
+        .Open(o) => {
+            let done = o.with { x => try answer_request(x, e.options, work, mut answer, send) }
+            let_go(move o)
+            done?
+        },
+        .Shut { name, health, .. } => fail unavailable(name, health),
+        .NotThere => fail not_there(work.request.database),
+    }
+}
+
+/// See `hemolith.server.Management.databases`.
+fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if e.is_unsure.load(.Acquire) {
+        e.turn.acquire(1)
+        defer e.turn.release(1)
+        e.be_sure()?
+    }
+    e.places.all.with { mut all =>
+        [hemolith.server.Numbered { number: all[i].number, name: all[i].name.clone() } for i in 0..all.len_linear() if !all[i].is_removed]
+    }
+}
+
+/// For measuring. See [[hemolith.store.Store.page_looks]]. `.None` if the database isn't open.
+pub fn Engine.page_looks(e: Engine, database: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    match move e.places.find(database) {
+        .Open(o) => {
+            let found = o.with { x => x.db.page_looks() }
+            let_go(move o)
+            .Some(found)
+        },
+        .Shut { .. } | .NotThere => .None,
+    }
+}
+
+fn Engine.tables_of(e: Engine, database: u32) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs } fails { hemolith.wire.Error } {
+    match move e.places.find_number(database) {
+        .Open(o) => {
+            let found = o.with { x => x.with_tables { tables => tables.all.clone() } }
+            let_go(move o)
+            found
+        },
+        .Shut { name, health, .. } => fail unavailable(name, health),
+        .NotThere => [],
+    }
+}
+
+/// Keeps the users where the server finds them, for the setup command. Nothing else can have the folder open meanwhile.
+pub layer SetupUsers(e: view Engine): hemolith.server.SavedUsers needs { std.sys.Fs, std.sys.Clock } {
+    fn load() -> Option<Vec<u8>> fails { hemolith.server.SetupError } {
+        e.load_users() catch { why => fail hemolith.server.SetupError { message: "The saved users can't be read: $why." } }
+    }
+    fn save(state: [u8]) fails { hemolith.server.SetupError } {
+        e.save_users(state) catch { why => fail hemolith.server.SetupError { message: "The admin couldn't be saved: $why." } }
+    }
+}
+
+/// For the server's own requests about users and databases.
+priv fn not_saved(why: Error) -> hemolith.wire.Error {
+    let is_full = match why {
+        .Own { why: .DiskFull } | .NotMade { why: .Store { error: .DiskFull } } => true,
+        .Disk { kind: .Other { code } } => code == std.os.ENOSPC,
+        _ => false,
+    }
+    if is_full { return hemolith.wire.disk_full("The server's disk is full, and nothing was changed.") }
+    match why {
+        .MaybeSaved => hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed while this was being saved, so nobody knows whether it was.").with_maybe_done(),
+        _ => hemolith.wire.Error.new(.Broken, "not_saved", "This couldn't be saved, and nothing was changed: $why."),
+    }
+}

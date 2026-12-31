@@ -1,0 +1,145 @@
+/// The Hemolith server.
+///
+/// ```sh
+/// hemolith setup FOLDER NAME               # makes the first admin, and shows their password once
+/// hemolith create-database FOLDER NAME
+/// hemolith serve FOLDER [SETTING=VALUE …]
+/// ```
+///
+/// README.md shows how to use it from start to end. `settings.blood` has every setting.
+namespace hemolith.program
+
+priv const USAGE: str = "Usage:
+  hemolith setup FOLDER NAME               make an admin, and show their password once
+  hemolith serve FOLDER [SETTING=VALUE ...]
+  hemolith create-database FOLDER NAME
+  hemolith remove-database FOLDER NAME     remove a database and everything in it
+  hemolith databases FOLDER                list the databases
+
+FOLDER is where everything is kept. Only one hemolith can use a folder at a time, so stop the server before you run any other command."
+
+/// Why the program stopped, in words for whoever ran it.
+struct Failed { text: str }
+
+/// How many threads look after databases. With more than one, a slow disk doesn't hold up the other databases.
+priv const KEEPERS: u64 = 4
+
+/// How many folders that nobody knows about are named, at most.
+priv const MOST_NAMES: u64 = 20
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process } {
+    let ended = provide { std.tasks.PoolTasks, hemolith.server.Malloc } { try start() }
+    if ended is .Err(why) {
+        std.sys.Stdio.eprintln(why.text)
+        std.sys.Process.exit(1)
+    }
+}
+
+priv fn start()
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
+    let (.Some(verb), .Some(folder)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else { fail Failed { text: USAGE } }
+    if verb == "serve" { return serve(folder)? }
+    if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
+    let .Some(name) = std.sys.Env.arg(2) else { fail Failed { text: USAGE } }
+    if std.sys.Env.arg(3).is_some() { fail Failed { text: USAGE } }
+    match verb {
+        "setup" => set_up(folder, name)?,
+        "create-database" => {
+            let e = open_folder(folder, hemolith.engine.Options {})?
+            defer e.close()
+            e.create_database(name) catch {
+                hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "made") },
+                why => fail Failed { text: "'$name' wasn't made: $why." },
+            }
+            say_trouble(e)
+            std.sys.Stdio.eprintln("Made the database '$name'.")
+        },
+        "remove-database" => {
+            let e = open_folder(folder, hemolith.engine.Options {})?
+            defer e.close()
+            e.remove_database(name) catch {
+                hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "removed") },
+                why => fail Failed { text: "'$name' wasn't removed: $why." },
+            }
+            e.finish_removals()
+            say_trouble(e)
+            std.sys.Stdio.eprintln("Removed the database '$name'.")
+        },
+        _ => fail Failed { text: USAGE },
+    }
+}
+
+priv fn nobody_knows(folder: str, name: str, what: str) -> str {
+    "Nobody knows whether '$name' was $what, because the disk failed while that was being saved. Check the disk, then look at the list: hemolith databases $folder"
+}
+
+/// While it's serving, the server's log does this.
+priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.Stdio } {
+    if e.trouble() is .Some(text) { std.sys.Stdio.eprintln(text) }
+}
+
+priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let e = hemolith.engine.open(folder, options) catch {
+        hemolith.engine.Error.NotSetUp => fail Failed { text: "There's no server in $folder yet. Make its first admin with: hemolith setup $folder NAME" },
+        why => fail Failed { text: "Can't open $folder: $why." },
+    }
+    say_unknown(folder, e)
+    e
+}
+
+/// Someone who put back an older copy of the list would think that the databases made since then are gone.
+priv fn say_unknown(folder: str, e: hemolith.engine.Engine) needs { std.sys.Fs, std.sys.Stdio } {
+    match (try e.unknown_folders()) {
+        .Ok(names) => if !names.is_empty() {
+            let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
+            let some = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), MOST_NAMES)], ", ")
+            std.sys.Stdio.eprintln("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
+        },
+        .Err(why) => std.sys.Stdio.eprintln("Can't look for folders that don't belong to any database: $why."),
+    }
+}
+
+priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    hemolith.engine.set_up(folder) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
+    let e = open_folder(folder, hemolith.engine.Options {})?
+    defer e.close()
+    provide { hemolith.engine.SetupUsers(e) } { hemolith.server.set_up_admin(name) catch { why => fail Failed { text: why.message } } }
+}
+
+priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let e = open_folder(folder, hemolith.engine.Options {})?
+    defer e.close()
+    for d in e.databases() {
+        let line = match d.1 { .None => "${d.0}\n", .Some(why) => "${d.0}\tcan't be used: $why\n" }
+        std.sys.Stdio.write_out(line) catch { _ => fail Failed { text: "Can't write the list." } }
+    }
+}
+
+priv fn serve(folder: str)
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
+    let (settings, options) = read_settings(folder)?
+    let e = open_folder(folder, options)?
+    settings.other_files = e.more_files()
+    let shared = std.sync.Shared.new(move e)
+    // This has to come before the keepers start.
+    let done = try hemolith.server.get_ready(settings)
+    let ready = match move done {
+        .Ok(ready) => ready,
+        .Err(why) => {
+            std.sync.Shared.release_with(move shared) { move e => e.close() }
+            fail Failed { text: why.message.clone() }
+        },
+    }
+    let served: Option<str> = .None
+    scope {
+        let keepers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..KEEPERS { keepers.push_linear(fork { shared.with { e => e.look_after() } }) }
+        let ended = provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve_ready(settings, ready) }
+        if ended is .Err(why) { served = .Some(why.message.clone()) }
+        shared.with { e => e.stop() }
+        for k in move keepers { std.tasks.Task.join_ok(move k) }
+    }
+    ready.close()
+    std.sync.Shared.release_with(move shared) { move e => e.close() }
+    if served is .Some(text) { fail Failed { text: text.clone() } }
+}
