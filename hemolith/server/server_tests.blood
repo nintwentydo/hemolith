@@ -86,6 +86,35 @@ test "a connection doesn't keep the buffers of a big request or answer" {
     }
 }
 
+/// A machine with no open files left. If `can_open`, there was one for what watches a connection, but it can't be used.
+priv layer NoFiles(can_open: bool): std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        if !can_open { fail no_files() }
+        std.sys.Poll.open()?
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { fail no_files() }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { fail no_files() }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { fail no_files() }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { fail no_files() }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+priv fn no_files() -> std.sys.IoError { std.sys.IoError { kind: .Other { code: std.os.EMFILE }, path: "" } }
+
+test "the log says why a connection was closed before it could ask for anything" {
+    for can_open in [false, true] {
+        provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Poll.Live } {
+            let fd = std.sys.Net.listen(check_settings(Settings {})?.with_port(0), std.sys.ListenOptions { backlog: 1 })?
+            let shared = shared_for(Settings {}, SERVING)
+            let used = false
+            provide { NoFiles(can_open) } { with_conn(move fd, shared) { _, _ => used = true } }
+            let said = shared.log.waiting.with() { mut w => std.text.from_utf8_lossy(w.text.view_of()).clone() }
+            end_shared(move shared)
+            assert !used && said == "Taking connections failed: Too many open files\n"
+        }
+    }
+}
+
 test "the server isn't ready until every thread has started, and gives up if one doesn't" {
     // This clock only moves when something sleeps.
     provide { std.sys.Clock.Test } {

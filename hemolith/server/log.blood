@@ -133,7 +133,15 @@ priv fn write_out(mut out: Out, lines: [u8], log: Log) -> u64 needs { std.sys.Cl
 
 /// Waits until standard error can take more. False once it's time to give up.
 priv fn wait_for_room(mut out: Out, log: Log) -> bool needs { std.sys.Clock, std.sys.Poll } {
-    let .Some(poll) = out.poll else { return true }
+    // Taken out and put back, because `let .Some(poll) = out.poll` makes a copy. The first wait on each copy opens a file that nobody
+    // closes, and at Linux's limit on open files the server can't accept a connection any more.
+    let .Some(poll) = std.mem.take(mut out.poll) else { return true }
+    let has_room = wait_on(mut poll, mut out, log)
+    out.poll = .Some(poll)
+    has_room
+}
+
+priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs { std.sys.Clock, std.sys.Poll } {
     loop {
         // An error counts as ready, and the write finds out what it is.
         if (std.sys.Poll.wait(mut poll, mut out.events, .Some(LOG_PAUSE_MS.to_u64() * MS)) ?? 1) > 0 { return true }
