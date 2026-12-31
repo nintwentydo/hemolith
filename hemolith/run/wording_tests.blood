@@ -163,6 +163,9 @@ test "dropping a column only needs with data if a row has something in it" {
             ("alter table T rename column b to z, rename column a to b, drop column b", "changed 0"),
             ("alter table T drop column a, rename column b to a, drop column a", "This would lose what's in T.a, and"),
             ("alter table T rename to U; alter table Other rename to T; alter table U drop column b", "This would lose what's in U.b, and"),
+            // The column got its new name while the table still had its old one.
+            ("alter table T rename column a to z; alter table T rename to U; alter table U drop column z", "changed 0"),
+            ("alter table T rename column a to z, rename column b to a; alter table T rename to U; alter table U drop column a", "This would lose what's in U.a, and"),
             ("alter table T rename to U; alter table Other rename to T; alter table T drop column y", "changed 0"),
             ("alter table T alter column b type decimal(1), drop column b", "This would lose what's in T.b, and"),
             ("alter table T alter column a type decimal(1), drop column a", "changed 0"),
