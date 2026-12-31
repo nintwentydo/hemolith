@@ -46,6 +46,8 @@ priv struct Runner {
     priv took_a_chance: bool,
     /// Whether any of that was for a step's second plan. See [[next_try]].
     priv took_second_plan: bool,
+    /// Whether any of it was for a shortcut that's given up before the others. See [[take_extra]].
+    priv took_extra: bool,
     /// Bytes that haven't added up to a unit of work yet.
     priv unpaid: u64,
     /// The most bytes it may hold.
@@ -61,7 +63,7 @@ priv struct Runner {
     priv shortcuts: bool,
     /// On for tests, which need to see what happens when it gives up on a shortcut. See [[check_warily]].
     priv wary: bool,
-    /// Both, except for tests.
+    /// Both, except for tests and when it had to start over.
     priv allowed: Allowed,
     /// Whether a reference can point at a row that's gone, or that isn't there yet. It's false until a step leaves one, or could have. From
     /// then on it stays true, whatever a later step puts right.
@@ -120,6 +122,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         work_left: limits.work,
         took_a_chance: false,
         took_second_plan: false,
+        took_extra: false,
         unpaid: 0,
         memory: std.num.min(limits.memory, MOST_MEMORY),
         other_bytes: 0,

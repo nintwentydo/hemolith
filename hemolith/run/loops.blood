@@ -48,6 +48,12 @@ priv struct LoopState {
     /// How many more rows it reads before it gives up, or before it finds out how many are too many.
     priv left: u64,
     priv room_known: bool,
+    /// How many rows it has read in order of ID, and how many of its rows a filter dropped. See [[drops_too_many]].
+    priv read: u64,
+    priv dropped: u64,
+    /// Whether it gave up on the order of ID. That lasts for the rest of the request, because it was no help for one row and most likely won't
+    /// be for the next.
+    priv not_by_id: bool,
     /// How much of its buffers the memory limit has been told about.
     priv counted: u64,
 }
@@ -107,6 +113,9 @@ priv fn new_state() -> LoopState {
         gave_up: false,
         left: 0,
         room_known: false,
+        read: 0,
+        dropped: 0,
+        not_by_id: false,
         counted: 0,
     }
 }
@@ -131,7 +140,7 @@ priv const ROW_EXTRA: u64 = 32
 /// Makes a loop ready for its first row.
 priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fails { Stop } {
     let l: view Loop = p.loops[n.to_u64()]
-    let way = plain_of(p, r, l.way)
+    let way = plain_of(p, r, n, l.way)
     match l.source {
         .Table(t) => start_table(p, mut r, n, l, way, t)?,
         .Back { target, table, field, index } => {
@@ -191,8 +200,10 @@ priv fn order_given(p: Plan, r: Runner, n: u32) -> (bool, u64) {
     (w.sorted, if w.sorted { 0 } else { w.leading })
 }
 
-/// Lets a loop give up on an index that only gives an order, or on the order of ID, once it has read a good part of the table without finding
-/// enough rows. Each of those is read on its own, which takes several times as long as going through them all.
+/// Lets a loop give up on an index that only gives an order, once it has read a good part of the table without finding enough rows. Each of those is
+/// read on its own, which takes several times as long as going through them all.
+///
+/// It can give up on the order of ID too. See [[drops_too_many]].
 ///
 /// [[next]] says there are no more rows when that happens. Whoever calls this has to ask [[gave_up]] then, and start over.
 priv fn may_give_up(p: Plan, mut r: Runner, n: u32) {
@@ -203,18 +214,21 @@ priv fn may_give_up(p: Plan, mut r: Runner, n: u32) {
         .InOrder(_) => if !(coming is .InOrder) { return },
         _ => return,
     }
-    r.states[n.to_u64()].left = if r.wary { 1 } else { GIVE_UP_LEAST }
+    r.states[n.to_u64()].left = if r.wary { 1 } else if coming is .InOrder { DROP_LEAST } else { GIVE_UP_LEAST }
     r.states[n.to_u64()].may_give_up = true
 }
 
 /// How many rows it reads through an index before it looks at how many there are.
 priv const GIVE_UP_LEAST: u64 = 1_024
+/// The same for the rows that a filter drops in order of ID, on top of as many as it keeps.
+priv const DROP_LEAST: u64 = 256
 /// It gives up after one row in this many.
 priv const GIVE_UP_SHARE: u64 = 16
 
 priv fn gave_up(r: Runner, n: u32) -> bool { r.states[n.to_u64()].gave_up }
 
 priv fn scan_instead(p: Plan, mut r: Runner, n: u32) {
+    if r.states[n.to_u64()].coming is .InOrder { r.states[n.to_u64()].not_by_id = true }
     if p.loops[n.to_u64()].source is .Table(t) { reset(mut r, n, t, .Scan) }
 }
 
@@ -228,12 +242,32 @@ priv fn count_down(mut r: Runner, n: u32, got: u64) -> bool needs { Rows } fails
     // The first time, it finds out how big the table is.
     if r.states[i].room_known { return leave_index(mut r.states[i]) }
     if r.wary { return leave_index(mut r.states[i]) }
-    r.states[i].room_known = true
-    let highest = Rows.highest(r.states[i].table) catch { e => fail read_failed(mut r, e) }
-    let share: u64 = if highest is .Some(number) { number / GIVE_UP_SHARE } else { std.u64.MAX }
+    let share = share_of_table(mut r, n)?
     if share < GIVE_UP_LEAST + got { return leave_index(mut r.states[i]) }
     r.states[i].left = share - GIVE_UP_LEAST - got
     false
+}
+
+/// Gives up on the order of ID if a filter dropped too many of the rows so far.
+///
+/// A row that's kept costs less than it would the plain way, because it doesn't have to be sorted. So a page can be as long as it likes, and as far into
+/// the table. Only a row that's dropped costs more. Each one that's kept makes up for one of those.
+priv fn drops_too_many(mut r: Runner, n: u32) -> bool needs { Rows } fails { Stop } {
+    let i = n.to_u64()
+    if r.wary { return r.states[i].read > 0 && leave_index(mut r.states[i]) }
+    let made_up = r.states[i].read.saturating_sub(r.states[i].dropped)
+    if r.states[i].dropped <= made_up + r.states[i].left { return false }
+    if r.states[i].room_known { return leave_index(mut r.states[i]) }
+    let share = share_of_table(mut r, n)?
+    r.states[i].left = std.num.max(share, DROP_LEAST)
+    r.states[i].dropped > made_up + r.states[i].left && leave_index(mut r.states[i])
+}
+
+/// How many rows a loop may read for nothing, once it finds out how big its table is.
+priv fn share_of_table(mut r: Runner, n: u32) -> u64 needs { Rows } fails { Stop } {
+    r.states[n.to_u64()].room_known = true
+    let highest = Rows.highest(r.states[n.to_u64()].table) catch { e => fail read_failed(mut r, e) }
+    if highest is .Some(number) { number / GIVE_UP_SHARE } else { std.u64.MAX / 2 }
 }
 
 priv fn leave_index(mut s: LoopState) -> bool {
@@ -295,6 +329,8 @@ priv fn reset_state(mut s: LoopState, kept: u64, table: u32, coming: Coming) {
     s.may_give_up = false
     s.gave_up = false
     s.room_known = false
+    s.read = 0
+    s.dropped = 0
     s.kept = kept
 }
 
@@ -372,7 +408,7 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
                 r.states[n.to_u64()].declined = true
             }
             reset(mut r, n, table, .InHand)
-            start_table(p, mut r, n, l, plain_of(p, r, p.ways[x.otherwise.to_u64()]), table)?
+            start_table(p, mut r, n, l, plain_of(p, r, n, p.ways[x.otherwise.to_u64()]), table)?
         },
         .Each(x) => {
             if r.states[n.to_u64()].going is .ByLead {
@@ -380,7 +416,7 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
                 r.states[n.to_u64()].declined = true
             }
             reset(mut r, n, table, .InHand)
-            start_table(p, mut r, n, l, plain_of(p, r, p.ways[x.otherwise.to_u64()]), table)?
+            start_table(p, mut r, n, l, plain_of(p, r, n, p.ways[x.otherwise.to_u64()]), table)?
         },
     }
 }
@@ -388,7 +424,7 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
 /// Points a loop at its rows in order of ID, or at the stretch of them that its filters leave. All of those are safe, so it reads nothing if one of
 /// them can't be true for any row.
 priv fn start_in_order(p: Plan, mut r: Runner, n: u32, w: OrderWay, table: u32) needs { Rows, std.sys.Clock } fails { Stop } {
-    r.took_a_chance = true
+    take_extra(mut r)
     let ids = EVERY_ID
     if w.above is .Some(edge) {
         match eval(p, mut r, edge.value)? {
@@ -527,6 +563,7 @@ priv fn next(p: Plan, mut r: Runner, n: u32) -> bool needs { Rows, std.sys.Clock
     while true {
         while advance(p, mut r, n, l)? {
             if l.rest.is_empty() || passes(p, mut r, l)? { return true }
+            r.states[n.to_u64()].dropped += 1
         }
         if !next_member(p, mut r, n, l)? { return false }
     }
@@ -627,12 +664,14 @@ priv fn refill(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, st
         return true
     }
     if !r.states[n.to_u64()].more { return false }
+    let counts = r.states[n.to_u64()].may_give_up
+    if counts && coming is .InOrder { if drops_too_many(mut r, n)? { return false } }
     let got = read_more(mut r.states[n.to_u64()]) catch { e => fail read_failed(mut r, e) }
     if got == 0 && r.states[n.to_u64()].more { fail broken_storage(mut r) }
     if coming is .PairLinks && r.states[n.to_u64()].numbers.others().len() != got { fail broken_storage(mut r) }
     count_buffers(mut r, n)?
     pay_for_batch(mut r, n, got)?
-    if r.states[n.to_u64()].may_give_up { if count_down(mut r, n, got)? { return false } }
+    if coming is .InOrder { r.states[n.to_u64()].read += got } else if counts { if count_down(mut r, n, got)? { return false } }
     got > 0
 }
 

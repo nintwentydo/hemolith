@@ -233,22 +233,23 @@ test "shortcuts: the order of ID is given up when a filter drops nearly everythi
         let watch = new_watch()
         defer end_watch(move watch)
         let again: u64 = 0
-        for text in [
-            "select a from Post where a = 500 order by id limit 3",
-            "select a from Post where a = 500 order by id desc limit 3",
-            "select a from Post where a = 500 and id > ${crowd_id(110)} order by id limit 3",
-            "select note from Post where a = 5 order by id limit 9",
-            "select a, note from Post order by id limit 1500",
-            "select a from Post where a = 7 order by id limit 2",
+        for (text, wanted) in [
+            ("select a from Post where a = 500 order by id limit 3", 3u64),
+            ("select a from Post where a = 500 order by id desc limit 3", 3),
+            ("select a from Post where a = 500 and id > ${crowd_id(110)} order by id limit 3", 3),
+            ("select note from Post where a = 5 order by id limit 9", 9),
+            ("select a, note from Post order by id limit 1500", 1_500),
+            ("select a from Post where a = 7 order by id limit 2", 2),
         ] {
             let (whole, plain_rows) = going(store, watch, text, .OnlyPlainly, PLENTY)
             let (said, rows) = going(store, watch, text, .Both, PLENTY)
             if said != whole || rows > plain_rows * 2 { dbg("$text read $rows rows, and $plain_rows plainly") }
             assert said == whole && rows <= plain_rows * 2
-            // It never goes through the whole of the table in order of ID.
+            // It only goes through the whole of the table in order of ID if every row is wanted.
             let by_id = rows_by_id(store, text)
-            if by_id > GIVE_UP_LEAST + MOST_ROWS { dbg("$text read $by_id rows in order of ID") }
-            assert by_id > 0 && by_id <= GIVE_UP_LEAST + MOST_ROWS
+            let is_right = if wanted == 1_500 { by_id == wanted } else { by_id > 0 && by_id <= 2 * wanted + DROP_LEAST + MOST_ROWS }
+            if !is_right { dbg("$text read $by_id rows in order of ID") }
+            assert is_right
             let work = enough_plainly(store, watch, text, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })
             assert work >= plain_rows
             for limit in [work, work + 1, work * 3 / 2, work * 2] {

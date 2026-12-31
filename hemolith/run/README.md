@@ -101,12 +101,15 @@ to get wrong:
   a hundred links between them where the rule says one.
 - **A shortcut that turns out to be no help is given up.** Starting from another table is
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
-  turns with a limited amount of work, and the first to finish gives the answer. If that
-  leaves the request short of work or memory, it starts over and only goes the plain way.
-  The start of an order and the order of ID are given up like that too. So none of these can
-  get a request refused, and none makes one do more than twice the work it's allowed. If a
-  second plan falls short, the request first starts over without those, so then it's three
-  times. `turns.blood` has the details.
+  turns with a limited amount of work, and the first to finish gives the answer. The start
+  of an order takes no turns, but it's given up after a small part of the table. So is the
+  order of ID, once a filter has dropped many more rows than it kept.
+- **What a shortcut wasted never gets a request refused.** If it leaves the request short of
+  work or memory, the request starts over: without extras such as the order of ID, then
+  without second plans, then the plain way. It skips whatever it didn't use. So a read can do
+  up to three times the work it's allowed, and a change up to four times. Its time limit
+  still counts for all of it together. `turns.blood` has the details, and says how to add an
+  extra.
 - **An index isn't given up.** Finding the rows that point at one person costs a lookup and
   two units for each row, where looking at the whole table costs one for each. If nearly
   every row is wanted, a request can need up to about twice the limit that `check_plainly`
