@@ -46,7 +46,22 @@ A **tidy-up** moves what's in memory to the data file, so that the log can start
 
 A crash at any point leaves the last root and everything it needs.
 
-The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up doesn't leave the disk with everything to do at once.
+A tidy-up is due when the log reaches `log_limit`, or when the pages that aren't in the data file yet take up three quarters of the memory they can have. Whichever comes first depends on the writes. Changes all over a big table fill memory long before they fill the log.
+
+The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up doesn't leave the disk with everything to do at once. `upkeep` does the same after the file has grown, because the new part is full of zeros that have to be flushed too.
+
+### When writes come faster than the disk
+
+**Writes slow down a little at a time, so that they seldom have to stop for a whole tidy-up.** While one runs, the log can only grow in step with it: once a third of the work is done, writes can use a third of the room. A write that's too early waits before it starts, without its turn. So nobody waits behind it, and `begin_within` can still give up, if a little late.
+
+- **With room to spare, nobody waits.** That goes for a lone writer, and for a short burst.
+- **Waiting helps, but it's no promise.** The last quarter of a limit is only for sessions that have waited, and the longer they have, the more of it they can use. But there's no queue. Whenever there's room, whoever comes first can take all of it. So with enough other writers, one session can be unlucky for as long as they keep coming.
+- **After a large record, everyone waits longer.** It takes the room of many small ones. If it goes far past the line, the line moves up, so that others can go on more slowly. By the time the tidy-up's last page is written, the log has room again for anyone who has waited for a second, unless it's over twice its limit. Then everyone waits until the tidy-up ends. Nobody knows how large a record is until it's there, so a single one can be enough for that.
+- **Memory holds writes back too**, once pages that aren't in the file yet fill nearly all of it. There's more room after each batch of pages.
+- **The log stops at about twice its limit.**
+- **Nobody is refused**, not even on a full disk. A write only waits while a tidy-up is running. If none is, it goes ahead after a second, and from then on writes do the tidy-ups themselves until somebody calls `upkeep` again.
+
+If memory fills up all the same, or one write is bigger than all of it, the write that has the turn writes 8 MB to the file and goes on. Everyone waits for that, so it should hardly ever happen. `Stats.squeezes` counts it, and `Stats.held_back` counts the writes that waited before they started.
 
 Sometimes a save has to change what the root says about the log. It then saves the last root again, in between two of a tidy-up's flushes, before anyone hears about the save. That happens for three saves: the first after a tidy-up, the first after opening, and the first that goes in a part that has been added to the log's file. The file grows a little ahead of time, so that last one often comes after the save that made it grow. Every other save flushes only the log.
 
@@ -119,6 +134,7 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | `threads:` | Many writers and readers on real threads, with power cuts and failed flushes, and with far less memory than data |
 | `model:` | Try every order of events in the design, with two writers sharing flushes |
 | `reuse:` | The same for one page number that's used again while a tidy-up writes |
+| `pace:` | Nobody waits for the disk longer than they have to. `model of the pace:` tries every order of writes and tidy-ups, with an `upkeep` that's slow or never called again, writes that are bigger than memory, and a disk that fails |
 
 ## What it doesn't do
 

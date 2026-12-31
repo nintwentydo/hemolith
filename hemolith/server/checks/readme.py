@@ -57,20 +57,22 @@ def rows_under(text, heading):
 
 def codes_in_source():
     """Each status and code, the codes that always have maybe_done, and the ones that go away by waiting."""
-    found, maybe_done, soon = set(), set(), {"head_too_slow", "request_too_slow"}
-    for path in [*HEMOLITH.glob("wire/*.blood"), *HEMOLITH.glob("server/*.blood")]:
+    found, maybe_done, without, soon = set(), set(), set(), {"head_too_slow", "request_too_slow"}
+    for path in [*HEMOLITH.glob("wire/*.blood"), *HEMOLITH.glob("server/*.blood"), *HEMOLITH.glob("engine/*.blood")]:
         if path.name.endswith("_tests.blood") or path.name == "setup.blood":
             continue
         text = path.read_text()
         for status, kind, code in re.findall(r'\brefus(?:e|al)\((\d+), \.(\w+), "(\w+)"', text):
             found.add((int(status), code))
+            without.add(code)
             if kind == "Busy":
                 soon.add(code)
         for kind, code in re.findall(r'Error\.new\(\.(\w+), "(\w+)"', text):
             found.add((STATUS[kind], code))
             if kind == "Busy":
                 soon.add(code)
-        maybe_done |= set(re.findall(r'Error\.new\(\.\w+, "(\w+)",(?:(?!Error\.new).)*?\)\.with_maybe_done\(\)', text, re.S))
+        for new in re.finditer(r'Error\.new\(\.\w+, "(\w+)",((?:(?!Error\.new).)*?\)\.with_maybe_done\(\))?', text, re.S):
+            (maybe_done if new[2] else without).add(new[1])
         for code in re.findall(r'\bbusy\("(\w+)"', text):
             found.add((503, code))
             soon.add(code)
@@ -83,6 +85,12 @@ def codes_in_source():
     statuses = {name: int(status) for name, status in re.findall(r"^        \.(\w+)(?: \{[^}]*\})? =>\s*\((\d+), ", said, re.M)}
     check(set(codes) - set(statuses) == {"MissingPermission", "BadBytes"}, f"these refusals have no status: {set(codes) - set(statuses)}")
     found |= {(status, codes[name]) for name, status in statuses.items()}
+    # The storage's own codes for a write that nobody knows about. They reach a client as they are.
+    storage = set(re.findall(r'\.MaybeSaved\(hemolith\.run\.ReadError \{ code: "(\w+)"', "".join(p.read_text() for p in HEMOLITH.glob("tables/*.blood") if not p.name.endswith("_tests.blood"))))
+    storage |= set(re.findall(r'^        \.Stopped => "(\w+)",$', (HEMOLITH / "store/store.blood").read_text(), re.M))
+    check(len(storage) == 2, f"found {storage} in the storage, and there were two")
+    maybe_done = maybe_done - without | storage
+    found |= {(503, code) for code in storage}
     # Nobody knowing what happened is a 500, apart from the one refusal that's about an earlier try.
     found = {(500 if code in maybe_done and code != "write_id_too_old" else status, code) for status, code in found if code not in NEVER_SENT}
     return found, maybe_done, soon
@@ -97,12 +105,12 @@ def check_codes(text):
     check(source - set(now) == set(), f"the README leaves out {sorted(source - set(now))}")
     check(set(now) - source == set(), f"nothing sends {sorted(set(now) - source)}")
     for (status, code), again in now.items():
-        check(again in ("soon", "fix it", "look first"), f"{code} says '{again}'")
+        check(again in ("soon", "fix it", "same ID", "look first"), f"{code} says '{again}'")
         # Only waiting helps with these, and nothing happened.
         check((again == "soon") == (code in soon), f"{code} is a {status} and says '{again}'")
         check((status == 500) == (code in maybe_done and code != "write_id_too_old"), f"{code} is a {status}")
         # A mark that's always there, and the one refusal that's about another write.
-        check((again == "look first") == (code in maybe_done or code == "write_id_reused"), f"{code} says '{again}', and {'has' if code in maybe_done else 'never has'} maybe_done")
+        check((again in ("same ID", "look first")) == (code in maybe_done or code == "write_id_reused"), f"{code} says '{again}', and {'has' if code in maybe_done else 'never has'} maybe_done")
     print(f"      {len(now)} codes in the README, {len(source)} in the source")
 
 
