@@ -21,51 +21,65 @@ priv fn a_shop() -> str {
     text
 }
 
-test "check: a changed byte in a server's files is noticed, or it makes no difference" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let before = {
-            let e = new_server("/server")?
-            defer e.close()
-            e.create_database("shop")?
-            let made = a_shop()
-            for each in made.split(";") { if !each.trim().is_empty() { tell_it(e, "shop", each)? } }
-            rows_of(e, "/before")?
-        }
-        assert before.len() == 2
-        let files = files_under("/server")?
-        // How many kept the server from starting, how many the check found, and how many made no difference.
-        let (refused, found_some, same, in_pages): (u64, u64, u64, u64) = (0, 0, 0, 0)
-        let n: u64 = 0
-        for (path, bytes) in files {
-            // One byte in each block that's in use, but not in more than 40 of them.
-            let used = [at for at in 0..bytes.len() / 4_096 if has_any(bytes[at * 4_096..(at + 1) * 4_096])]
-            for i in 0..std.num.min(used.len(), 40) {
-                n += 1
-                let changed = bytes.clone()
-                let at = used[i * used.len() / std.num.min(used.len(), 40)] * 4_096 + n * 1_217 % 4_096
-                changed[at] ^= 1 << (n % 8).to_u8()
-                std.sys.Fs.remove_tree("/server")?
-                for f in files { std.sys.Fs.make_dir_all(parent_of(f.0))?; if f.0 == path { std.sys.Fs.write(f.0, changed)? } else { std.sys.Fs.write(f.0, f.1)? } }
-                match move (try open("/server", small())) {
-                    .Err(_) => refused += 1,
-                    .Ok(e) => {
-                        defer e.close()
-                        let found = e.check_databases(.None)?
-                        assert found.len() == 2
-                        for p in found[1].problems { if p.starts_with("The data file: ") { in_pages += 1; break } }
-                        if !found[0].problems.is_empty() || !found[1].problems.is_empty() { found_some += 1 } else {
-                            same += 1
-                            if rows_of(e, "/after")? != before { let _ = dbg((path.clone(), at)); assert false }
-                        }
-                    },
-                }
+/// How the damage was noticed, for one changed byte at a time.
+priv struct Noticed { refused: u64 = 0, found: u64 = 0, same: u64 = 0, in_pages: u64 = 0 }
+
+/// Changes a byte in a server's files, one at a time, and fails if that made a difference that nobody noticed. With `is_moved`, all that's in
+/// the logs has been moved to the data files first.
+priv fn change_bytes(is_moved: bool) -> Noticed needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.tables.Error, std.sys.IoError } {
+    let before = {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("shop")?
+        let made = a_shop()
+        for each in made.split(";") { if !each.trim().is_empty() { tell_it(e, "shop", each)? } }
+        if is_moved { let _ = e.check_databases(.None)? }
+        rows_of(e, "/before")?
+    }
+    assert before.len() == 2
+    let files = files_under("/server")?
+    let all = Noticed {}
+    let n: u64 = 0
+    for (path, bytes) in files {
+        // One byte in each block that's in use, but not in more than 40 of them.
+        let used = [at for at in 0..bytes.len() / 4_096 if has_any(bytes[at * 4_096..(at + 1) * 4_096])]
+        for i in 0..std.num.min(used.len(), 40) {
+            n += 1
+            let changed = bytes.clone()
+            let at = used[i * used.len() / std.num.min(used.len(), 40)] * 4_096 + n * 1_217 % 4_096
+            changed[at] ^= 1 << (n % 8).to_u8()
+            std.sys.Fs.remove_tree("/server")?
+            for f in files { std.sys.Fs.make_dir_all(parent_of(f.0))?; if f.0 == path { std.sys.Fs.write(f.0, changed)? } else { std.sys.Fs.write(f.0, f.1)? } }
+            match move (try open("/server", small())) {
+                .Err(_) => all.refused += 1,
+                .Ok(e) => {
+                    defer e.close()
+                    let found = e.check_databases(.None)?
+                    assert found.len() == 2
+                    for p in found[1].problems { if p.starts_with("The data file: ") { all.in_pages += 1; break } }
+                    if !found[0].problems.is_empty() || !found[1].problems.is_empty() { all.found += 1 } else {
+                        all.same += 1
+                        if rows_of(e, "/after")? != before { let _ = dbg((path.clone(), at)); assert false }
+                    }
+                },
             }
         }
-        let _ = dbg((n, refused, found_some, same))
-        let _ = dbg(in_pages)
-        assert refused > 0 && found_some > 5
-        // The pages of a database are looked at by themselves too, and not only by way of the rows.
-        assert in_pages > 0
+    }
+    let _ = dbg((all.refused, all.found, all.same, all.in_pages))
+    all
+}
+
+test "check: a changed byte in a server's files is noticed, or it makes no difference" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let all = change_bytes(false)?
+        assert all.refused > 0 && all.found > 5
+    }
+}
+
+test "check: a changed byte in the data files is noticed, and the pages are looked at by themselves too" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let all = change_bytes(true)?
+        assert all.found > 5 && all.in_pages > 0
     }
 }
 
@@ -135,26 +149,49 @@ test "check: it goes through the tables and their indexes too, and not only the 
     }
 }
 
-/// A disk that opens every file and can't read any.
-priv layer Unreadable(): std.sys.Fs needs { std.sys.Fs } {
-    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Other { code: 5 }, "read") }
+/// A disk that can't read any more after some reads.
+priv layer StopsReading(count: std.sync.Atomic<u64>, after: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if count.fetch_add(1, .Relaxed) >= after { fail std.sys.io(.Other { code: 5 }, "read") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
     ..
+}
+
+priv fn check_until(e: Engine, count: std.sync.Atomic<u64>, after: u64) -> Vec<Checked> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    provide { StopsReading(count, after) } { e.check_databases(.None)? }
+}
+
+/// Checks a server that was only just opened, so that nothing is in memory yet. It says whether a read failed, and what the check found.
+priv fn check_once(after: u64) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let e = open("/server", small())?
+    defer e.close()
+    { let o = e.get_hold_of("shop")?; let_go(move o) }
+    let count = std.sync.Atomic.new(0u64)
+    let all: Vec<str> = []
+    for c in check_until(e, count, after)? { for p in c.problems { all.push(p.clone()) } }
+    (count.load(.Relaxed) > after, all)
 }
 
 test "check: files that can't be read any more are never called sound" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let e = new_server("/server")?
-        defer e.close()
-        e.create_database("shop")?
-        let made = a_shop()
-        for each in made.split(";") { if !each.trim().is_empty() { tell_it(e, "shop", each)? } }
-        // It's open already, and all that's safe in the log has moved to the data file.
-        for c in e.check_databases(.None)? { assert c.problems.is_empty() }
-        let found = provide { Unreadable() } { e.check_databases(.None)? }
-        let _ = dbg([c.problems.clone() for c in found])
-        assert found.len() == 2 && !found[0].problems.is_empty() && !found[1].problems.is_empty()
-        assert found[1].problems[found[1].problems.len() - 1].starts_with("It can't be read: ")
-        // The disk works again, and nothing was wrong with the files.
-        for c in e.check_databases(.None)? { assert c.problems.is_empty() }
+        {
+            let e = new_server("/server")?
+            defer e.close()
+            e.create_database("shop")?
+            let made = a_shop()
+            for each in made.split(";") { if !each.trim().is_empty() { tell_it(e, "shop", each)? } }
+            for c in e.check_databases(.None)? { assert c.problems.is_empty() }
+        }
+        // How often it was one of the pages, and how often there was nothing on the list and it stopped instead.
+        let (by_page, by_stopping): (u64, u64) = (0, 0)
+        for after in 0u64..10_000 {
+            let (has_failed, found) = check_once(after)?
+            if found.is_empty() == has_failed { let _ = dbg((after, has_failed, found.clone())); assert false }
+            if !has_failed { break }
+            for p in found { if p.starts_with("It can't be read: ") { by_stopping += 1 } else { by_page += 1 } }
+        }
+        let _ = dbg((by_page, by_stopping))
+        assert by_page > 0 && by_stopping > 0
     }
 }

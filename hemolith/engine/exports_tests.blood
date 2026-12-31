@@ -123,6 +123,7 @@ test "the names of a loaded database's files are flushed once they're all there,
         let e = new_server("/server")?
         defer e.close()
         e.create_database("first")?
+        tell_it(e, "first", "create table T (n int, unique (n)); insert into T set n = 1")?
         let _ = e.export_database("first", "/export")?
         std.sys.Fs.write("/steps", [])?
         let _ = provide { Stepping() } { e.load_database("second", "/export")? }

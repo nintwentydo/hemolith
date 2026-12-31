@@ -52,7 +52,7 @@ priv fn without_slash(path: str) -> str {
 }
 
 priv fn export_one(folder: str, name: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    let e = open_folder(folder, hemolith.engine.Options {})?
+    let e = open_here(folder)?
     defer e.close()
     let all = e.export_database(name, without_slash(to)) catch { why => fail Failed { text: "'$name' wasn't exported: ${ended("$why")}" } }
     say("Exported '$name' to $to, and read every file back. ${contents(all)}.")
@@ -85,11 +85,19 @@ priv fn not_loaded(name: str, why: str) -> Failed { Failed { text: "'$name' wasn
 /// Some reasons end with a full stop already.
 priv fn ended(why: str) -> str { if why.ends_with(".") { why.clone() } else { "$why." } }
 
+priv fn open_here(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let e = open_quietly(folder, hemolith.engine.Options {})?
+    warn_of_unknown(folder, e)
+    e
+}
+
+priv fn warn_of_unknown(folder: str, e: hemolith.engine.Engine) needs { std.sys.Fs, std.sys.Stdio } { if about_unknown(folder, e) is .Some(text) { say(text) } }
+
 /// Makes a folder for a server if there isn't one, and says so in case the path is wrong.
 priv fn open_or_set_up(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     match move (try hemolith.engine.open(folder, hemolith.engine.Options {})) {
         .Ok(e) => {
-            say_unknown(folder, e)
+            warn_of_unknown(folder, e)
             return move e
         },
         .Err(why) => if !(why is .NotSetUp) { fail Failed { text: "Can't open $folder: $why." } },
@@ -101,7 +109,7 @@ priv fn open_or_set_up(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs
     }
     hemolith.engine.set_up(folder) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
     say("There was no server in $folder, so this made one. It has no users yet.")
-    open_folder(folder, hemolith.engine.Options {})?
+    open_here(folder)?
 }
 
 /// Whether a folder has anything in it, apart from the lock that trying to open it leaves there.
@@ -147,7 +155,7 @@ priv fn full_check(path: str, work: str) needs { std.sys.Fs, std.sys.Clock, std.
 }
 
 priv fn check_files(folder: str, only: Option<str>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    let e = open_folder(folder, hemolith.engine.Options {})?
+    let e = open_here(folder)?
     defer e.close()
     let found = e.check_databases(only) catch { why => fail Failed { text: "Can't check that: ${ended("$why")}" } }
     let bad: u64 = 0
@@ -166,7 +174,7 @@ priv fn check_files(folder: str, only: Option<str>) needs { std.sys.Fs, std.sys.
 }
 
 priv fn export_users(folder: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    let e = open_folder(folder, hemolith.engine.Options {})?
+    let e = open_here(folder)?
     defer e.close()
     let n = e.export_users(to) catch { why => fail Failed { text: "The users weren't exported: ${ended("$why")}" } }
     say("Exported ${counted(n.users, "user")} and ${counted(n.roles, "role")} to $to. It has password hashes in it, so keep it private.")

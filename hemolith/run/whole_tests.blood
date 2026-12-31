@@ -79,8 +79,8 @@ test "whole: rules that took many requests to make can all be used at once" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let choices = std.text.join(["'$i'" for i in 0u64..6_000], ", ")
         let text = "create type E as enum ($choices); create table T (e E"
-        // The numbers only make each rule another one.
-        for i in 0u64..12 { text.push(", check (e in ($choices) or $i = 100)") }
+        // Each comparison counts as looking through the choices of the type.
+        for i in 0u64..500 { text.push(", check (${std.text.join(["e = '$i'" for _ in 0u64..120], " or ")})") }
         text.push(")")
         let empty = Structure.unknown()
         let request = hemolith.query.parse_structure(text)?

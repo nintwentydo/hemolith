@@ -287,7 +287,7 @@ def read_server(client, targets, database="shop"):
             check(len(answer["rows"]) == 2 * len({row[0] for row in answer["rows"]}), "Knows: a link doesn't go both ways")
             tables[table] = {row[0]: {"ends": {row[1], row[2]}, "since": exact("date?", row[3], False)} for row in answer["rows"]}
             continue
-        asked = [f"{name}.id as {name}" if kind == "ref" or kind == "ref?" else name for name, kind in fields.items()]
+        asked = [f"{name}.id as {name}" if kind.rstrip("?") in ("ref", "any") else name for name, kind in fields.items()]
         answer = client.ask(f"select id, {', '.join(asked)} from {table}", database=database, time_limit_ms=120_000)
         tables[table] = {row[0]: {name: exact(kind, v, False) for (name, kind), v in zip(fields.items(), row[1:])} for row in answer["rows"]}
     for table, target in targets:
