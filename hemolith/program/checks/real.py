@@ -1,0 +1,213 @@
+"""The real server, for the checks in this folder. The client comes from the server's own checks."""
+
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+WORKSPACE = Path(__file__).resolve().parents[3]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
+
+import plug as plug_c  # noqa: E402
+from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
+
+__all__ = ["Client", "Incomplete", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
+
+# How the server's log says that something's wrong with a database, before what it is.
+TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
+# Lines the server writes when nothing is wrong. Anything else is worth a look. On a machine this busy with checks, the log can fall
+# behind, and then it says how much is missing.
+USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't be written fast enough|Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
+
+
+def uuid7(ms=None):
+    ms = int(time.time() * 1000) if ms is None else ms
+    n = ms << 80 | 7 << 76 | random.getrandbits(12) << 64 | 2 << 62 | random.getrandbits(62)
+    text = f"{n:032x}"
+    return "-".join((text[:8], text[8:12], text[12:16], text[16:20], text[20:]))
+
+
+def threads(pid):
+    """What each thread of a process is doing: its state, how long it has run, and what in Linux it waits for."""
+    found = {}
+    for task in Path(f"/proc/{pid}/task").iterdir():
+        try:
+            after_name = (task / "stat").read_text().rpartition(")")[2].split()
+            found[task.name] = (after_name[0], int(after_name[11]) + int(after_name[12]), (task / "wchan").read_text())
+        except OSError:
+            pass  # It has just ended.
+    return found
+
+
+class Patient(Client):
+    """When a request runs out of time, this looks at what the server is doing before anyone stops it. On a busy machine it may only be
+    waiting for a processor. If every thread is asleep, it really hangs."""
+
+    server = None
+
+    def post(self, *given, **headers):
+        try:
+            return super().post(*given, **headers)
+        except TimeoutError:
+            raise TimeoutError(f"no answer after {self.http.timeout} s. {self.server.look()}") from None
+
+
+def build(source=WORKSPACE, into=None, entry="hemolith.program.main"):
+    into = Path(into or tempfile.mkdtemp(prefix="hemolith-built-", dir=os.environ.get("CHECK_FOLDER"))) / "server"
+    made = subprocess.run(["blood", "--db", str(into.parent / "db"), "build", entry, "--release", "-o", str(into)],
+                          cwd=source, capture_output=True, text=True, timeout=600)
+    if made.returncode:
+        raise SystemExit(f"The server didn't build:\n{made.stdout}{made.stderr}")
+    return into
+
+
+class Real:
+    """A server with a folder of its own, that can be stopped, killed and started again. Use it in a `with`."""
+
+    def __init__(self, program, databases=("shop",), plug=False, slow=None, there=None, pretend_mb=None, **settings):
+        """`there` is a folder that a server has been set up in already, as (the folder it's in, everyone's passwords).
+
+        With `pretend_mb`, the server is told that the computer has that much memory. It can still use more."""
+        self.program, self.settings = Path(program).resolve(), settings
+        self.folder = there[0] if there else Path(tempfile.mkdtemp(prefix="hemolith-real-", dir=os.environ.get("CHECK_FOLDER"))).resolve()
+        self.data, self.process, self.starts = self.folder / "data", None, 0
+        # With this, a kill can also take away what wasn't flushed, and `fail_flush` works. See plug.c.
+        self.plug, self.sectors_lost = plug_c.build(self.folder) if plug or slow else None, 0
+        self.slow = slow  # such as (2000, "databases/"), and then each flush in there takes 2 seconds longer
+        self.env, self.is_mine, self.pretend_mb = {}, not there, pretend_mb
+        # Set `pipe` before a start, and what the server says comes through a pipe. Nobody reads it any more once `is_stuck` is set.
+        self.pipe, self.is_stuck = None, False
+        if there:
+            self.passwords = dict(there[1])
+            return
+        made = self.command("setup", self.data, "ann")
+        self.passwords = {"ann": made.stdout.strip()}
+        for name in databases:
+            self.command("create-database", self.data, name)
+
+    def command(self, *words, works=True):
+        ran = subprocess.run([self.program, *map(str, words)], capture_output=True, text=True, timeout=60)
+        if works and ran.returncode:
+            raise SystemExit(f"hemolith {' '.join(map(str, words))} failed: {ran.stderr}")
+        return ran
+
+    def begin(self):
+        """Starts the process, and doesn't wait for it."""
+        self.starts += 1
+        self.log_path = self.folder / f"log{self.starts}"
+        env = dict(self.env)
+        if self.slow:
+            env.update(LD_PRELOAD=str(self.plug), PLUG_ROOT=str(self.folder), PLUG_SLOW=f"{self.slow[0]} {self.data}/{self.slow[1]}")
+        elif self.plug:
+            env.update(LD_PRELOAD=str(self.plug), PLUG_ROOT=str(self.folder), PLUG_JOURNAL=str(self.folder / "journal"), PLUG_FAIL=str(self.folder / "fail"))
+        with open(self.log_path, "wb") as log:
+            out = log
+            if self.pipe is not None:
+                self.pipe, out = os.pipe()
+                threading.Thread(target=self.follow, args=(self.pipe, self.log_path), daemon=True).start()
+            before = []
+            if self.pretend_mb is not None:
+                (self.folder / "meminfo").write_text(f"MemTotal: {self.pretend_mb * 1024} kB\n")
+                # Only this server sees it, because it gets its own view of what's mounted where.
+                before = ["unshare", "--map-root-user", "--mount", "sh", "-c", 'mount --bind "$0" /proc/meminfo && exec "$@"', str(self.folder / "meminfo")]
+            # If this script is killed, its server goes too. Only the server gets these variables, because `setpriv` can't run with the plug.
+            self.process = subprocess.Popen([*before, "setpriv", "--pdeathsig", "KILL", "env", *(f"{k}={v}" for k, v in env.items()), self.program, "serve", self.data, "port=0",
+                                             *(f"{k}={v}" for k, v in self.settings.items())], stdout=out, stderr=out)
+            if out is not log:
+                os.close(out)
+
+    def follow(self, pipe, path):
+        with open(path, "ab", 0) as log:
+            while not self.is_stuck and (got := os.read(pipe, 4096)):
+                log.write(got)
+
+    def start(self, timeout=60):
+        self.begin()
+        until = time.monotonic() + timeout
+        while time.monotonic() < until and self.process.poll() is None:
+            if self.find_port():
+                return self
+            time.sleep(0.005)
+        raise SystemExit(f"The server didn't start:\n{self.log()}")
+
+    def find_port(self):
+        found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
+        self.port = int(found[1]) if found else None
+        return self.port
+
+    def stop(self, how=signal.SIGTERM, timeout=60):
+        self.process.send_signal(how)
+        return self.process.wait(timeout)
+
+    def pull_plug(self, rng):
+        """Ends it as a power cut would: at once, and with any part of what it hadn't flushed gone."""
+        self.stop(signal.SIGKILL)
+        if self.plug:
+            self.sectors_lost += plug_c.pull(self.folder / "journal", rng)
+
+    def fail_flush(self, path, lose=False, always=None, after=0):
+        """Makes the next flush of a file with this in its path fail, once. With `always`, that many in 100 fail, until `mend`. The first
+        `after` still work."""
+        ready = self.folder / "fail.new"
+        ready.write_text(f"{path}\n{'lose' if lose else 'keep'}{f' always {always}' if always else ''}{f' after {after}' if after else ''}\n")
+        ready.rename(self.folder / "fail")
+
+    def mend(self):
+        (self.folder / "fail").unlink(missing_ok=True)
+
+    def flush_failed(self):
+        return not (self.folder / "fail").exists()
+
+    def log(self):
+        return self.log_path.read_text(errors="replace")
+
+    def odd_lines(self):
+        """What the server said that it doesn't say on a good day."""
+        return [line for line in self.log().split("\n")[:-1] if not USUAL.match(line)]
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def memory(self):
+        """The most memory it has used, in bytes."""
+        return int(re.search(r"VmHWM:\s+(\d+) kB", Path(f"/proc/{self.process.pid}/status").read_text())[1]) * 1024
+
+    def client(self, name="ann", timeout=30):
+        client = Patient(self.port, name, self.passwords[name], timeout)
+        client.server = self
+        return client
+
+    def look(self):
+        """Whether the server is doing anything, going by three looks at its threads. They're kept in a file."""
+        if not self.alive():
+            return f"The server has ended with {self.process.returncode}."
+        looks = []
+        for _ in range(3):
+            looks.append(threads(self.process.pid))
+            time.sleep(0.5)
+        kept = self.folder.parent / f"threads-{self.process.pid}.txt"
+        kept.write_text("\n\n".join("\n".join(f"{task} {state} {ran} {wait}" for task, (state, ran, wait) in look.items()) for look in looks) + f"\n\n{self.log()[-3000:]}")
+        # The threads that look after the databases wake up now and then, for no time at all. One that waits for a disk or a processor
+        # is the same in every look.
+        busy_ones = [task for task in looks[0] if all(look.get(task, "S")[0] != "S" for look in looks)]
+        is_asleep = not busy_ones and sum(ran for _, ran, _ in looks[2].values()) - sum(ran for _, ran, _ in looks[0].values()) <= 2
+        busy = os.getloadavg()[0] / os.cpu_count()
+        return f"{'EVERY THREAD IS ASLEEP, so it hangs' if is_asleep else 'Some of its threads are doing something'}. See {kept}. The machine has {busy:.1f} times the work it can do."
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.process and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        if self.is_mine:
+            shutil.rmtree(self.folder, ignore_errors=True)

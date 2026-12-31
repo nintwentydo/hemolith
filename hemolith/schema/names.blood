@@ -88,7 +88,7 @@ priv fn nearest(wrong: str, names: Vec<str>) -> Option<str> {
 
 priv fn table_names(s: Schema) -> Vec<str> {
     let names: Vec<str> = []
-    for i in 0..s.tables.len() { names.push(s.tables[i].name.clone()) }
+    for i in 0..s.tables.len() { if s.tables[i].version != 0 { names.push(s.tables[i].name.clone()) } }
     names
 }
 

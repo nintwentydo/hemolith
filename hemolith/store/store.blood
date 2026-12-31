@@ -330,6 +330,12 @@ pub fn Store.stats(s: Store) -> Stats {
     }
 }
 
+/// How many times anyone has looked for a page, since the database was opened: those that found it in memory, and those that didn't.
+pub fn Store.page_looks(s: Store) -> (u64, u64) {
+    let seen = s.core.cache.stats()
+    (seen.hits, seen.misses)
+}
+
 /// Closes the files. Every session has to be closed first, which Blood checks. Every write that finished is safe already.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { core, log } = move s

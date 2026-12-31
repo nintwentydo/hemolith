@@ -307,6 +307,22 @@ class Readings(StructureReadings, Case):
                      p={**post, "table": "Nothing"})
         self.refuses("bad_value", "select number from Item where about = $p", p={**post, "id": "x"})
         self.refuses("missing_row", "update Item set about = $p where true", p={**post, "id": row_id(999)})
+        # With nothing beside it that asks for a row, it's still one. It doesn't have to be there.
+        gone, nothing, bad = {**post, "id": row_id(999)}, {**post, "table": "Nothing"}, {**post, "id": "x"}
+        self.gives("select $p as x, count($p) as n, count(distinct $p) as d from Post", [[gone, 1, 1]], p=gone)
+        self.gives("select list($p from Post) as l from Photo", [[[post]]], p=post)
+        self.gives("select count(*) as n from Item where $p is not null", [[3]], p=gone)
+        self.gives("select count(*) as n from Item where $p = $q", [[0]], p=post, q=None)
+        for text in ["select $p as x from Post", "select number from Item where $p is null", "select count($p) as n from Item"]:
+            self.refuses("unknown_table", text, p=nothing)
+            self.refuses("bad_value", text, p=bad)
+        self.refuses("type_mismatch", "select number from Item where $p = $q", p=post, q=post)
+        self.refuses("type_mismatch", "select $p + 1 as x from Post", "select max($p) as x from Post", "select number from Item where data = $p", "select number from Item where $p", p=post)
+        self.refuses("bad_count", "select number from Item limit $p", p=nothing)
+        for value in (nothing, bad):
+            self.works("update Item set data = $p where number = 3", 1, p=value)
+            self.gives("select data from Item where number = 3", [[value]])
+        self.refuses("unknown_table", "update Item set data = $p, about = $p where number = 3", p=nothing)
 
     # Values
 

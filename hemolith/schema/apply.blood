@@ -8,8 +8,9 @@ priv struct Draft {
     notes: Vec<Note>,
     /// The change that gave out each table or index number, starting from the old schema's next one.
     numbered: Vec<u64>,
-    /// References to tables that didn't exist yet.
+    /// References to tables that didn't exist yet, and which of them wait for each name.
     waiting: Vec<Waiting>,
+    waited_for: std.Map<str, Vec<u64>>,
     /// Tables and enum types that are gone. Something may still use one until the list ends.
     gone_tables: Vec<Gone>,
     gone_enums: Vec<GoneEnum>,
@@ -34,13 +35,15 @@ priv struct GoneEnum { change: u64, number: u32, name: str, choices: Vec<Choice>
 /// `default now()` was added all get this moment, so adding one doesn't have to rewrite them.
 ///
 /// A reference means the table that has that name when its change is made. If there's no such table
-/// yet, it means the one that has the name when the list ends.
+/// yet, it means the first one that's made with that name after that, and until then nothing else can
+/// take the name: no other table and no enum type. If none is made, the list is refused, even if the
+/// field is gone by then. Only a new field can wait like this, not one that changes its type.
 ///
 /// ```blood
 /// let applied = apply(schema, [.RenameTable { table: "Depot", to: "Warehouse" }], now)?
 /// ```
 pub fn apply(s: Schema, changes: [Change], now: i64) -> Applied fails { Error } {
-    let d = Draft { schema: s.clone(), notes: [], numbered: [], waiting: [], gone_tables: [], gone_enums: [], at: 0, now }
+    let d = Draft { schema: s.clone(), notes: [], numbered: [], waiting: [], waited_for: std.Map.new(), gone_tables: [], gone_enums: [], at: 0, now }
     for i in 0..changes.len() {
         d.at = i
         make(mut d, s, changes[i]) catch { e => fail at_change(move e, i) }
@@ -62,9 +65,17 @@ priv fn at_change(move e: Error, change: u64) -> Error {
 priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
     match change {
         .CreateTable(table) => create_table(mut d, table)?,
+        .ExpectTable(name) => {
+            check_free(d.schema, name)?
+            let at = empty_table(mut d, name)?
+            name_given(mut d, at)
+        },
         .RenameTable { table, to } => {
             let at = find_table(d.schema, table)?
-            if table != to { check_free(d.schema, to)? }
+            if table != to {
+                check_name(to)?
+                check_not_taken(d, to)?
+            }
             d.schema.tables[at].name = to.clone()
         },
         .DropTable(table) => drop_table(mut d, table)?,
@@ -139,12 +150,16 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
         },
         .DropIndex(name) => drop_index(mut d.schema, name)?,
         .CreateType { name, choices } => {
-            check_free_type(d.schema, name)?
+            check_type_name(name)?
+            check_not_taken(d, name)?
             let _ = add_enum(mut d.schema, .Some(name.clone()), choices)?
         },
         .RenameType { name, to } => {
             let at = find_enum(d.schema, .Named(name.clone()))?
-            if name != to { check_free_type(d.schema, to)? }
+            if name != to {
+                check_type_name(to)?
+                check_not_taken(d, to)?
+            }
             d.schema.enums[at].name = .Some(to.clone())
         },
         .DropType(name) => {
@@ -198,7 +213,8 @@ priv fn next_version(mut t: Table) fails { Error } {
 
 priv fn find_table(s: Schema, name: str) -> u64 fails { Error } {
     let at = table_named_at(s, name)
-    if at == s.tables.len() { fail unknown(.UnknownTable, "", name, table_names(s)) }
+    // Only a new field can point at a table that's still to come.
+    if at == s.tables.len() || s.tables[at].version == 0 { fail unknown(.UnknownTable, "", name, table_names(s)) }
     at
 }
 
@@ -278,9 +294,11 @@ priv fn check_free(s: Schema, name: str) fails { Error } {
     if s.table_named(name).is_some() || s.enum_named(name).is_some() { fail about(.TableTaken, "", name) }
 }
 
-priv fn check_free_type(s: Schema, name: str) fails { Error } {
-    check_type_name(name)?
-    check_free(s, name)?
+/// Whether something that isn't a new table can have a name. If a reference is waiting for a new table with that name,
+/// nothing else can take it first.
+priv fn check_not_taken(d: Draft, name: str) fails { Error } {
+    if d.waited_for.contains_str(name) { fail about(.TableTaken, "", name) }
+    check_free(d.schema, name)?
 }
 
 priv fn check_free_field(t: Table, name: str) fails { Error } {
@@ -297,25 +315,29 @@ priv fn check_free_choice(s: Schema, at: u64, text: str) fails { Error } {
 // Tables and fields.
 
 priv fn create_table(mut d: Draft, table: NewTable) fails { Error } {
-    check_free(d.schema, table.name)?
-    let number = next_number(mut d)?
-    let at = d.schema.tables.len()
-    d.schema.tables.push(Table {
-        number,
-        name: table.name.clone(),
-        version: 1,
-        fields: [],
-        next_slot: 0,
-        ends: .None,
-        uniques: [],
-        checks: table.checks.clone(),
-        indexes: [],
-        named_by: .None,
-    })
+    // It only goes through the names once. A request can make thousands of tables in a structure with thousands more.
+    let at = table_named_at(d.schema, table.name)
+    if at == d.schema.tables.len() {
+        check_name(table.name)?
+        if d.schema.enum_named(table.name).is_some() { fail about(.TableTaken, "", table.name) }
+        at = empty_table(mut d, table.name)?
+        name_given(mut d, at)
+    } else if d.schema.tables[at].version != 0 {
+        fail about(.TableTaken, "", table.name)
+    }
+    d.schema.tables[at].version = 1
+    d.schema.tables[at].checks = table.checks.clone()
     for i in 0..table.fields.len() { add_field(mut d, at, table.fields[i])? }
     for i in 0..table.uniques.len() { add_unique(mut d, at, table.uniques[i])? }
     if table.ends is .Some(ends) { d.schema.tables[at].ends = .Some(ends_slots(d.schema.tables[at], ends)?) }
     d.schema.tables[at].named_by = named_slot(d.schema.tables[at], table.named_by)?
+}
+
+/// Adds a table with no fields, and gives its place.
+priv fn empty_table(mut d: Draft, name: str) -> u64 fails { Error } {
+    let number = next_number(mut d)?
+    d.schema.tables.push(Table { number, name: name.clone(), version: 0, fields: [], next_slot: 0, ends: .None, uniques: [], checks: [], indexes: [], named_by: .None })
+    d.schema.tables.len() - 1
 }
 
 priv fn drop_table(mut d: Draft, name: str) fails { Error } {
@@ -388,7 +410,11 @@ priv fn new_kind(mut d: Draft, at: u64, slot: u16, kind: NewType) -> hemolith.va
                     targets.push(.Known(d.schema.tables[t].number))
                     known.push(d.schema.tables[t].number)
                 } else {
+                    // The table couldn't be made until the type is gone, and nothing waits for that.
+                    if d.schema.enum_named(names[i]).is_some() { fail unknown(.UnknownTable, "", names[i], table_names(d.schema)) }
                     targets.push(.Named(names[i].clone()))
+                    let place = d.waited_for.ensure_str(names[i], [])
+                    d.waited_for.push_at(place, d.waiting.len())
                 }
             }
             if known.len() < targets.len() {
@@ -863,23 +889,32 @@ priv fn drop_own_enum(mut s: Schema, kind: hemolith.value.FieldType) {
 
 // When the list ends.
 
-/// Finds the tables that references were waiting for.
+/// Points every reference that was waiting for this table's name at it.
+priv fn name_given(mut d: Draft, at: u64) {
+    let number = d.schema.tables[at].number
+    let .Some(places) = d.waited_for.remove(d.schema.tables[at].name) else { return }
+    for place in places {
+        for j in 0..d.waiting[place].targets.len() {
+            if d.waiting[place].targets[j] is .Named(name) && name == d.schema.tables[at].name { d.waiting[place].targets[j] = .Known(number) }
+        }
+    }
+}
+
+/// Points each reference that had to wait at the tables it was waiting for.
 priv fn find_waiting(mut d: Draft) fails { Error } {
     for i in 0..d.waiting.len() {
-        let t = table_at(d.schema, d.waiting[i].table)
-        if t == d.schema.tables.len() { continue }
-        let f = slot_at(d.schema.tables[t], d.waiting[i].slot)
-        if f == d.schema.tables[t].fields.len() { continue }
+        // This comes before anything else, because a field that's gone by now is refused as well.
         let numbers: Vec<u32> = []
         for j in 0..d.waiting[i].targets.len() {
             match d.waiting[i].targets[j] {
                 .Known(number) => numbers.push(number),
-                .Named(name) => {
-                    let at = find_table(d.schema, name) catch { e => fail at_change(move e, d.waiting[i].change) }
-                    numbers.push(d.schema.tables[at].number)
-                },
+                .Named(name) => fail at_change(unknown(.UnknownTable, "", name, table_names(d.schema)), d.waiting[i].change),
             }
         }
+        let t = table_at(d.schema, d.waiting[i].table)
+        if t == d.schema.tables.len() { continue }
+        let f = slot_at(d.schema.tables[t], d.waiting[i].slot)
+        if f == d.schema.tables[t].fields.len() { continue }
         d.schema.tables[t].fields[f].kind = .Reference(numbers)
     }
 }

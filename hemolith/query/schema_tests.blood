@@ -357,6 +357,8 @@ priv fn text_of(change: hemolith.schema.Change) -> str {
             for i in 0..t.uniques.len() { lines.push(named_rule(t.uniques[i].name, "unique (${std.text.join(t.uniques[i].fields, ", ")})")) }
             "create table ${t.name} (${std.text.join(lines, ", ")})"
         },
+        // The parser never makes this one, and nothing can be written for it.
+        .ExpectTable(name) => "(expect table $name)",
         .RenameTable { table, to } => "alter table $table rename to $to",
         .DropTable(name) => "drop table $name",
         .AddField { table, field } => "alter table $table add column ${field_text(field)}",
@@ -611,6 +613,7 @@ priv fn read_changes(text: str) -> Vec<hemolith.schema.Change> fails { Unusable 
 priv fn change_kind(change: hemolith.schema.Change) -> str {
     match change {
         .CreateTable(_) => "create table",
+        .ExpectTable(_) => "expect table",
         .RenameTable { .. } => "rename table",
         .DropTable(_) => "drop table",
         .AddField { .. } => "add field",

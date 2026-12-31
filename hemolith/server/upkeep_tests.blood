@@ -46,6 +46,16 @@ test "a long message is cut, between two characters" {
     assert line.len() < 1_100 && line.ends_with("é")
 }
 
+test "a warning is logged each time, and isn't a failure or the end of one" {
+    let t = Trouble { what: "Upkeep" }
+    let lines: Vec<str> = []
+    let failure = UpkeepError { message: "No." }
+    let warning = UpkeepError { message: "Little\nmemory.", is_warning: true }
+    let calls: Vec<Result<(), UpkeepError>> = [.Err(warning.clone()), .Ok(()), .Err(failure.clone()), .Err(warning), .Err(failure), .Ok(())]
+    for i in 0..calls.len() { if line_for(mut t, calls[i], i * TENTH) is .Some(line) { lines.push("$i $line") } }
+    assert lines == ["0 Warning: Little\\u{a}memory.", "2 Upkeep failed: No.", "3 Warning: Little\\u{a}memory."]
+}
+
 test "what comes and goes many times a second can't fill the log either" {
     let t = Trouble { what: "Taking connections", calm_ns: ANOTHER_NS }
     let lines: Vec<str> = []
