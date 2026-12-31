@@ -86,6 +86,8 @@ MISTAKES = [
      "fail Error.HasToBeCopied { why: \"$why\" }", "fail why", SHUT_TESTS),
     ("a server that can't close everything says that all is well on any disk", E + "engine.blood",
      "if e.has_unproven.load(.Relaxed) {", "if false && e.has_unproven.load(.Relaxed) {", SHUT_TESTS),
+    ("the same about a database that the server never got open", E + "keep.blood",
+     "{ e.has_unproven.store(true, .Relaxed) }", "{}", SHUT_TESTS),
     ("a load hands over a database that couldn't be saved to the end", "hemolith/export/load.blood",
      "if !is_told && !", "if false && !is_told && !", LOADS),
     ("a new database whose name couldn't be flushed is opened anyway", E + "engine.blood",

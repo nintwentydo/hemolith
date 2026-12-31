@@ -183,7 +183,7 @@ test "shut: trouble while a database is opened that isn't about saving can pass 
 
 priv fn refused_once(kind: std.sys.IoKind, times: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
     fails { Error, hemolith.access.Error } {
-    provide { Moving(at), Kinds(BTRFS, BTRFS) } {
+    provide { Moving(at), Kinds(hemolith.direct.EXT4, BTRFS) } {
         let (first, _) = with_ann(allowing())?
         let made = try first.create_database("shop")
         first.close()
@@ -194,6 +194,8 @@ priv fn refused_once(kind: std.sys.IoKind, times: std.sync.Atomic<u64>, at: std.
             e.look_once(std.sys.Clock.now())
             let why = e.databases()[0].1 ?? ""
             assert why != "" && !why.contains("copy") && times.load(.Relaxed) > 0
+            // It never got open. If the server has to end during the next try, whatever that has done to the disk is in doubt.
+            assert e.if_it_cant_close().contains("First copy the server's whole folder")
             ten_minutes(e)
             assert e.databases()[0].1 == .None
         }

@@ -78,7 +78,7 @@ pub struct Engine {
     /// What to know about the disk that the small database is on, if there's something. Then nobody has tested what's left there after it has
     /// failed, so the small database isn't opened again after that. See [[stays_shut]].
     priv own_disk: Option<str>,
-    /// Whether anything it has opened is on a disk that this wasn't tested on.
+    /// Whether anything it has opened, or has begun to open, is on a disk that this wasn't tested on.
     priv has_unproven: std.sync.Atomic<bool>,
     /// The same for any of them, until [[Engine.warning]] says it.
     priv disks: std.sync.Mutex<Vec<str>>,
