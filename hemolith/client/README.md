@@ -48,7 +48,7 @@ It has 2 rows.
 
 One `Client` can be shared by every thread. It keeps its connections open and uses them again. The rest of the examples have a client called `db`.
 
-## Four things to ask for
+## What you can ask for
 
 | Call | For | What you get |
 | --- | --- | --- |
@@ -56,6 +56,7 @@ One `Client` can be shared by every thread. It keeps its connections open and us
 | `db.read_each(ask) { row => … }` | Reading an answer of any size, a row at a time | `Last`, with how many rows there were |
 | `db.write(ask)` | Changing rows | `Done`, with `answer` and the `write_id` |
 | `db.change_structure(ask)` | Changing the structure, which can have more text | the same |
+| `db.manage(change)` | [Users, roles and databases](#users-roles-and-databases) | `Managed` |
 
 One `Ask` can hold several statements with `;` between them. All of them happen, or none do.
 
@@ -141,6 +142,36 @@ if table.columns().len() > 1 { print("${table.columns()[1].name} is an ${table.c
 count is an int
 ```
 
+## Users, roles and databases
+
+`db.manage` makes one change, or asks for a list. [The format's page](../wire/README.md#managing-users-roles-and-databases) says what each one does and who may do it.
+
+```blood
+let _ = db.manage(.CreateRole { role: "orders" })?
+let _ = db.manage(.Grant { role: "orders", permissions: [.Rows { action: .Read, database: "shop", table: .Some("Order") }] })?
+let made = db.manage(.CreateUser { user: "app", kind: .Ordinary, roles: ["orders"], password: .None })?
+if made is .Password(password) { print("Hemolith made a password of ${password.len()} characters") }
+if db.manage(.ListUsers)? is .Users(users) { for u in users { print("${u.name}, ${u.kind.name()}, with ${u.roles.len()} of the roles") } }
+```
+
+```
+Hemolith made a password of 32 characters
+ann, admin, with 0 of the roles
+app, ordinary, with 1 of the roles
+```
+
+**Keep a password that Hemolith made.** It's never shown again, and it's plain text here, so leave it out of logs.
+
+**A change has no ID, so the library never sends it again once it may have happened.** It ends as `.Unknown` instead, and `can_ask_again()` is false. Look at the lists before you send it again, because someone else may have changed the same names since. [If you don't hear back](../wire/README.md#if-you-dont-hear-back) has the details, and your [own password](../wire/README.md#your-own-password) needs more care. A list is only a read, so it's tried again like any other.
+
+No change needs a database, so a client that does nothing else can leave it out of its settings:
+
+```blood
+let settings = hemolith.client.Settings { user: "ann", password: hemolith.client.Password.new("not her password") }
+let keeper = hemolith.client.Client.new(settings)?
+defer hemolith.client.Client.close(move keeper)
+```
+
 ## When it doesn't work
 
 Every error has an `ending`. Look at that first.
@@ -149,11 +180,11 @@ Every error has an `ending`. Look at that first.
 | --- | --- |
 | `.Refused` | The server said no, or the library did before it sent anything. Nothing changed. |
 | `.NoAnswer` | Nothing changed, but there's no answer either. It couldn't connect, or a read was cut off. |
-| `.Unknown` | **A write may or may not have happened.** `write_id` says which. |
+| `.Unknown` | **A write or a change may or may not have happened.** For a write, `write_id` says which. |
 
-The library already tries again when that could help: up to 6 times, for up to a minute. So don't put a loop of your own around it.
+The library already tries again when that could help: up to 6 times, for up to a minute. So don't put a loop of your own around it. A change to users, roles or databases is only tried again if it surely did nothing.
 
-**A write that meets a full server on every try ends as `.Unknown`, and not as `.Refused`.** The code is `too_many_connections`. A server with no free connection answers before it has read which request it's answering, and an old answer from a proxy would look the same. So the library waits longer between those tries, half a minute or more in all.
+**A write that meets a full server on every try ends as `.Unknown`, and not as `.Refused`.** The code is `too_many_connections`. A server with no free connection answers before it has read which request it's answering, and an old answer from a proxy would look the same. So the library waits longer between those tries, half a minute or more in all. A change to users, roles or databases ends the same way on the first try.
 
 ```blood
 let ended = try db.write(hemolith.client.Ask { query: "refuse" })
@@ -170,7 +201,7 @@ if ended is .Err(e) {
 Nothing changed: refused
 ```
 
-**After `.Unknown`, send exactly the same write again with the same ID** to find out, within a day. If `e.can_ask_again()` is false, that won't help, so look at the data. To be able to ask even if your program stops halfway, make the ID yourself and save it first. `write_id_is_new` says that it has never been sent, so a server that can't be reached means `.NoAnswer`. **Leave it out when you send the write again**, or a write that happened can look as if it didn't:
+**After a write ends as `.Unknown`, send exactly the same write again with the same ID** to find out, within a day. If `e.can_ask_again()` is false, that won't help, so look at the data. To be able to ask even if your program stops halfway, make the ID yourself and save it first. `write_id_is_new` says that it has never been sent, so a server that can't be reached means `.NoAnswer`. **Leave it out when you send the write again**, or a write that happened can look as if it didn't:
 
 ```blood
 let id = std.Uuid.v7() catch { _ => return }
@@ -187,7 +218,7 @@ if ended is .Err(e) && e.can_ask_again() {
 
 ### Codes
 
-`code` never changes, so a program can act on it. If the server said what was wrong, it's [the server's](../wire/README.md#error-codes), and `refusal` has everything it said. The library has these of its own:
+`code` never changes, so a program can act on it. If the server said what was wrong, it's [the server's](../wire/README.md#error-codes), and `refusal` has everything it said. For `db.manage` it's the server's code with the library's own words, because something on the way could have put a password in the server's. The library has these codes of its own:
 
 | Code | What happened |
 | --- | --- |
@@ -199,6 +230,8 @@ if ended is .Err(e) && e.can_ask_again() {
 | `unknown_column_type` | The answer has a type of column that this version doesn't know. A newer one may. |
 | `wrong_reply` | The reply was to another request, or didn't say which one it was to. For a write, even a refusal like that isn't believed. |
 | `answer_too_big` | The answer is over `most_answer_bytes`. Use `read_each`. |
+| `no_database` | Neither the settings nor the request named a database. Nothing was sent. |
+| `unknown_refusal` | The server refused a change with a code that this version doesn't know. A newer one may. |
 | `not_a_read` | `read` got something that doesn't only read. Nothing was sent. |
 | `bad_settings` | A setting is empty or out of range, or `total_ms` is too short for one try. |
 | `bad_address` | The address isn't an IP address or a host name. |
@@ -207,10 +240,11 @@ if ended is .Err(e) && e.can_ask_again() {
 
 ## Settings
 
-Only `user`, `password` and `database` have to be there.
+Only `user` and `password` have to be there.
 
 | Setting | Starts as | What it is |
 | --- | --- | --- |
+| `database` | `""` | Where requests go, unless they name another. One of the two has to be there, apart from `db.manage`. |
 | `address`, `port` | `"127.0.0.1"`, 7654 | Where the server is |
 | `allow_unprotected` | false | See [another machine](#another-machine) |
 | `time_limit_ms` | 30,000 | How long the server may work on a request that doesn't say |
@@ -222,7 +256,7 @@ Only `user`, `password` and `database` have to be there.
 | `most_answer_bytes` | 67,108,864 | The biggest answer that `read` holds |
 | `idle_connections`, `idle_ms` | 8, 30,000 | How many open connections to keep, and for how long |
 
-**The password can't be printed by accident.** `Password` has no way to turn into text, and no error ever has it.
+**Your password can't be printed by accident.** `Password` has no way to turn into text, and no error ever has it.
 
 ## Another machine
 

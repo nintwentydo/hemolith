@@ -36,7 +36,7 @@ priv fn try_whole(c: Client, work: Work, id: str, until: u64, mut answer: Option
         if ended is .Err(short) && short is .Late | .TooLong { return cut(short) }
         let read = try hemolith.wire.read_answer(held.view_of())
         if ended.is_ok() && read is .Err(.NotValid { .. }) && unknown_type(held.view_of()) is .Some(name) { return cant_read(name) }
-        judge_answer(ended, move read, work.write_id.is_some(), mut answer)
+        judge_answer(ended, move read, work.sort != .Read, mut answer)
     }
 }
 
@@ -154,7 +154,9 @@ priv fn try_rows(c: Client, work: Work, id: str, until: u64, mut given: u64, mut
 priv fn exchange(c: Client, work: Work, id: str, until: u64, take: |std.os.Fd, mut Line, mut Body, u64| -> Came) -> Came
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
     let started = std.sys.Clock.now()
-    let idle = take_idle(c)
+    // The server may be closing a kept connection just as this goes out. A write can be asked about after that, and
+    // a change can't, so it goes on one of its own.
+    let idle: Option<Link> = if work.sort == .Change { .None } else { take_idle(c) }
     let opened: Result<Link, Trouble> = match move idle {
         .Some(link) => .Ok(move link),
         .None => try connect(c, std.num.min(until, started + c.settings.connect_ms * MS)),
@@ -194,10 +196,11 @@ priv fn talk(fd: std.os.Fd, mut line: Line, work: Work, id: str, until: u64, mut
             let body = Body { framing: reply.framing, left: match reply.framing { .Sized { len } => len, _ => 0 }, chunks: http.ChunkedDecoder.new(), done: false }
             let came = if reply.status == 200 { take(fd, mut line, mut body, reply_until) } else { read_refusal(fd, mut line, mut body, reply.status, reply.retry_after_ms, reply_until) }
             clean = body.done && line.rx.is_empty() && reply.keep
+            if work.about is .Some(about) && came.refusal is .Some(e) { came.refusal = .Some(in_own_words(about, e)) }
             // The server only leaves the name off when it refuses before it has read the headers. An old refusal
             // can look the same, and a proxy can send one on a new connection too. A write that happened must
-            // never look refused, so for a write this isn't an answer. A read loses nothing by believing it.
-            if reply.request.is_none() && came.outcome is .Refused { .. } && (line.reused || work.write_id.is_some()) { came = nameless(move came) }
+            // never look refused, so for a write or a change this isn't an answer. A read loses nothing by believing it.
+            if reply.request.is_none() && came.outcome is .Refused { .. } && (line.reused || work.sort != .Read) { came = nameless(move came) }
             came
         },
     }
@@ -318,7 +321,7 @@ priv fn nameless(move came: Came) -> Came {
 /// Whether a code is safe to repeat. Hemolith's are all like this.
 priv fn is_plain_code(code: str) -> bool {
     if code.is_empty() || code.len() > 64 { return false }
-    for b in std.bytes.of_str(code) { if b != '_' && !(b >= 'a' && b <= 'z') { return false } }
+    for b in std.bytes.of_str(code) { if b != '_' && !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') { return false } }
     true
 }
 

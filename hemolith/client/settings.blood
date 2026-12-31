@@ -1,12 +1,13 @@
 // Where the server is, who's asking, and every limit.
 namespace hemolith.client
 
-/// How to reach a server. Only the first three have to be given.
+/// How to reach a server. Only the first two have to be given.
 pub struct Settings {
     pub user: str,
     pub password: Password,
-    /// The database that requests go to, unless they name another.
-    pub database: str,
+    /// The database that requests go to, unless they name another. Leave it out for a client that only manages users,
+    /// roles and databases, or that names one in every request.
+    pub database: str = ""
     /// An IP address, `localhost`, or a host name, without a port.
     ///
     /// **Nothing is encrypted**, so anything but this machine is refused unless `allow_unprotected` is set.
@@ -47,7 +48,7 @@ pub fn Password.new(text: str) -> Password { Password { text: text.clone() } }
 
 /// The most any time setting can be: a day.
 priv const LONGEST_MS: u64 = 86_400_000
-/// The longest reply a write can have is a little over 1 MiB, and its answer always has to fit.
+/// The longest reply a write or a change can have is a little over 1 MiB, and its answer always has to fit.
 priv const LEAST_ANSWER_BYTES: u64 = 2_097_152
 
 priv fn check_settings(s: Settings) fails { Error } {
@@ -68,7 +69,6 @@ priv fn check_settings(s: Settings) fails { Error } {
         fail refuse("bad_settings", "The setting total_ms is ${s.total_ms}, which is too short for one try. Make it at least time_limit_ms and extra_wait_ms together, which is $one_try, or make one of those shorter.")
     }
     if s.user.is_empty() { fail refuse("bad_settings", "Give the name of a user.") }
-    if s.database.is_empty() { fail refuse("bad_settings", "Give the name of a database.") }
 }
 
 /// Where to connect.
