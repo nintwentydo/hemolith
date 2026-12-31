@@ -35,9 +35,28 @@ priv fn try_whole(c: Client, work: Work, id: str, until: u64, mut answer: Option
         // and reading them could take far more time and memory than they did to arrive.
         if ended is .Err(short) && short is .Late | .TooLong { return cut(short) }
         let read = try hemolith.wire.read_answer(held.view_of())
-        if ended.is_ok() && read is .Err(.NotValid { .. }) && unknown_type(held.view_of()) is .Some(name) { return cant_read(name) }
+        if ended.is_ok() && read is .Err(.NotValid { .. }) && unknown_type(held.view_of()) is .Some(name) {
+            // A whole answer to a write only comes once it's saved. One that lost its end proves nothing, so it's asked for again.
+            if says_complete(held.view_of()) { let came = cant_read(name); came.happened = true; return came }
+        }
         judge_answer(ended, move read, work.sort != .Read, mut answer)
     }
+}
+
+/// Whether a body is one whole piece of JSON that ends by saying it's complete, and has no error in it. `hemolith.wire`
+/// stops at a type that it doesn't know, so it hasn't looked at the end.
+priv fn says_complete(body: [u8]) -> bool {
+    let said = try {
+        let rest = std.json.Cursor.new(body)
+        let (complete, failed) = (false, false)
+        while rest.next_field()? is .Some(f) {
+            failed = failed || f.key_raw == b"error"
+            // Only the last one counts, because nothing comes after the real one.
+            complete = f.key_raw == b"complete" && f.value.as_bool()?
+        }
+        complete && !failed && rest.at_end()
+    }
+    said is .Ok(true)
 }
 
 /// The first type among an answer's columns that `hemolith.wire` doesn't know. `body` only has to have the
@@ -206,7 +225,8 @@ priv fn talk(fd: std.os.Fd, mut line: Line, work: Work, id: str, until: u64, mut
         },
     }
     keep = clean && all_sent && (came.outcome is .Worked | .Refused { .. })
-    // The server can't have acted on a request that it never had all of.
+    // The server can't have acted on a request that it never had all of, whatever it says.
+    if !all_sent { came.happened = false }
     if !all_sent && !(came.outcome is .Refused { .. }) {
         came.outcome = .NotRun
         if came.trouble.code != "lost_connection" && !came.was_full { came.trouble = trouble("lost_connection", "The connection broke before all of the request was sent.") }
@@ -300,7 +320,10 @@ priv fn read_refusal(fd: std.os.Fd, mut line: Line, mut body: Body, status: u16,
 priv fn refused(status: u16, move e: hemolith.wire.Error, retry_after_ms: Option<u64>) -> Came {
     Came {
         outcome: heard(status, e),
-        trouble: trouble("", ""), was_full: status == 503 && e.code == FULL, refusal: .Some(e), retry_after_ms: if status == 503 { retry_after_ms } else { .None },
+        trouble: trouble("", ""), was_full: status == 503 && e.code == FULL,
+        // The server only has this code for this. It isn't believed with another status, or with `maybe_done` false.
+        happened: status == 500 && e.code == "saved_without_answer" && e.maybe_done(),
+        refusal: .Some(e), retry_after_ms: if status == 503 { retry_after_ms } else { .None },
     }
 }
 

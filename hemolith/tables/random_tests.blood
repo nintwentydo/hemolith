@@ -55,7 +55,7 @@ priv fn any_target(table: u32, can_be_own: bool, made: [Made], own: std.Uuid, mu
 priv fn any_request(mut s: Session, mut made: Vec<Made>, mut d: Dice, mut next_id: u64, mut next_name: u64, mut tally: Tally) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
     let m = s.start()?
     defer m.close()
-    let schema = m.schema().to_owned()
+    let schema = m.schema()
     let new: Vec<Made> = []
     let is_reshaped = false
     provide { Tables.Stored(m) } {

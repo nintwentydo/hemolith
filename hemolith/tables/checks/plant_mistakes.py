@@ -51,12 +51,12 @@ TOO_FAR_AHEAD = "    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }
 MISTAKES = [
     # The highest row number, and how many rows a delete removed
     ("an error while finding the highest row counts as no answer", "layer.blood",
-     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n        done?",
-     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n"
+     "read_highest(here, plan, mut d[0], table)? } }\n        d[0].plan = own\n        here.give_desk(move d)\n        done?",
+     "read_highest(here, plan, mut d[0], table)? } }\n        d[0].plan = own\n        here.give_desk(move d)\n"
      "        match done { .Ok(last) => last, .Err(_) => .None }"),
     ("only a disk that fails counts as no answer", "layer.blood",
-     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n        done?",
-     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n"
+     "read_highest(here, plan, mut d[0], table)? } }\n        d[0].plan = own\n        here.give_desk(move d)\n        done?",
+     "read_highest(here, plan, mut d[0], table)? } }\n        d[0].plan = own\n        here.give_desk(move d)\n"
      "        if done is .Err(e) && e.code == \"disk_error\" { return .None }\n        done?"),
     ("a damaged highest row counts as no answer", "reads.blood", "    if is_bad { fail damaged_row(0) }\n    last\n", "    last\n"),
     ("the highest row number isn't given once the request has changed the table", "reads.blood",
@@ -259,7 +259,7 @@ MISTAKES = [
     ("`settle` says yes between a save that was refused and its undo", "layer.blood",
      "if !(d[0].phase is .Idle) { fail refused(\"must_undo\", 0) }; settle_all", "if d[0].trees.is_writing() { fail refused(\"must_undo\", 0) }; settle_all"),
     ("the structure can be read between a save that was refused and its undo", "layer.blood",
-     "            check_undone(d[0])?\n            let plan", "            if false { check_undone(d[0])? }\n            let plan"),
+     "            check_undone(d[0])?\n            let id", "            if false { check_undone(d[0])? }\n            let id"),
     ("an undo forgets that something was saved", "layer.blood",
      "    d.phase = .Idle\n}\n", "    d.phase = .Idle\n    d.is_over = false\n}\n"),
     ("an undone structure change goes in the next record", "writes.blood",
@@ -534,6 +534,29 @@ MISTAKES = [
     # nobody knows about a write that was safe.
     ("the store forgets that a tidy-up has told the root how long the log's files are", "../store/tidy.blood",
      "        d.unsure = 0\n        d.known = known\n", "        d.unsure = 0\n        d.known = Known { sizes: d.known.sizes, reached: known.reached }\n"),
+    # The structure that sessions share
+    ("a shared structure is used whatever its number is", "tables.blood", "    if number == known { return .None }", "    if known != 0 { return .None }"),
+    ("a newer structure is used for an older moment", "tables.blood",
+     "    if newest.with({ p => p.number }) == number { return .Some(move newest) }\n", "    if newest.with({ p => p.number }) >= number { return .Some(move newest) }\n"),
+    ("what a request changes the structure to is shared before it's saved, and its number is used again", "structure.blood",
+     "    d.common[0].structures = std.num.max(d.common[0].structures, plan.number) + 1\n    let new = Plan.of(d.common[0].structures, next.clone())\n",
+     "    d.common[0].structures = plan.number + 1\n    let new = Plan.of(d.common[0].structures, next.clone())\n"
+     "    std.sync.Shared.release(share_plan(m.s.db, Plan.of(d.common[0].structures, next.clone())))\n"),
+    ("a session starts with the newest structure and never looks at the moment", "tables.blood",
+     "    let known = s.plan.with { p => p.number }\n",
+     "    let taken = s.db.newest.with { mut newest => newest.share() }\n        let is_newer = taken.with { p => p.number } > s.plan.with { p => p.number }\n"
+     "        std.sync.Shared.release(std.mem.replace(mut s.plan, move taken))\n        if is_newer { return Moment { s, snapshot: s.inner.read() catch { e => fail store_error(e) } } }\n"
+     "        let known = s.plan.with { p => p.number }\n"),
+    ("a request that's running goes by the newest structure", "layer.blood",
+     "            if known.id != id { known = hemolith.run.Structure { id, schema: plan.schema.clone() } }\n",
+     "            if known.id != id { known = hemolith.run.Structure { id, schema: here.s.db.newest.with { mut newest => newest.with { p => p.schema.clone() } } } }\n"),
+    ("the structure of a change that was undone is shared", "layer.blood", "    d.plan = []\n    d.work.clear()\n    d.phase = .Idle\n}\n",
+     "    let undone = std.mem.take(mut d.plan)\n    for i in 0..undone.len() { std.sync.Shared.release(share_plan(m.s.db, undone[i].clone())) }\n    d.work.clear()\n    d.phase = .Idle\n}\n"),
+    ("an older structure takes the place of a newer one", "tables.blood", "        if newest.with({ p => p.number }) < number {", "        if newest.with({ p => p.number }) != number {"),
+    ("new sessions never get a newer structure, so each one works it out", "tables.blood", "        if newest.with({ p => p.number }) < number {", "        if newest.with({ p => p.number }) == 0 {"),
+    ("two sessions that work out the same structure both keep their own", "tables.blood", "    if other.with({ p => p.number }) == number {", "    if other.with({ p => p.number }) > std.u64.MAX - 1 {"),
+    ("a session starts with a structure of its own, so it's worked out for each one", "tables.blood",
+     "    let plan = db.newest.with { mut newest => newest.share() }\n    Session {", "    let plan = std.sync.Shared.new(Plan.nothing())\n    Session {"),
 ]
 
 
