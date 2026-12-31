@@ -50,7 +50,7 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 
 A cache usually takes its memory as it fills, but plan for all of them to be full.
 
-To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Checking a very big request before it runs can take hundreds of MB more. Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
+To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and nothing counts them together. With 86 at once, that could be 11 GB if they all took the most they can. With `running=64` it would be 8 GB. Each can take more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Checking a very big request before it runs can take hundreds of MB more. Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
 
 If all the caches together could take more than the computer or the container has, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. It doesn't notice a limit that's set on a systemd service, such as `MemoryMax`.
 

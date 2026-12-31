@@ -215,6 +215,8 @@ Everything in the folder can only be read by the user who ran `setup`. One progr
 
 To choose a number, take the memory you can spare, leave a good part of it for the requests, and divide the rest by the number of databases. With a smaller cache, a database that's bigger than it has to read from the disk more often.
 
+**More requests at once can take more memory.** One can hold up to 128 MB for its answer (`memory_mb`), also while somebody reads that slowly, and nothing counts them together. So the 86 that run at once (`running`) could take 11 GB if every one of them needed the most it may. With `running=64` that would be 8 GB. A short question takes less than 1 MB.
+
 If the caches of all the databases could take more than the computer or the container has, the server warns about it in its log, with both figures. It does that when it starts and when a database is made, and it goes on working.
 
 **With 20 databases or more, let the server open more files.** Each database keeps 4 files open, and each connection up to 3. Many systems stop a program at 1,024 open files. The server works out what it could need, and if that's too much, it says so and doesn't start. This raises the limit for whatever you start in the same terminal:
