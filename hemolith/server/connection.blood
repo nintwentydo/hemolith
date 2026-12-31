@@ -50,7 +50,7 @@ priv fn with_conn(move fd: std.os.Fd, shared: Shared, body: |std.os.Fd, mut Conn
     defer std.sys.Net.close_quiet(move fd)
     let poll = std.sys.Poll.open() catch { e => { note_taking(shared, .Some(e.kind.message())); return } }
     let watched = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
-    let c = Conn { poll, rx: std.bytes.Bytes.with_capacity(4096), tx: std.bytes.Bytes.with_capacity(4096) }
+    let c = Conn { poll, rx: std.bytes.Bytes.with_capacity(4096), tx: std.bytes.Bytes.with_capacity(4096), opened: std.sys.Clock.now() }
     note_taking(shared, match watched { .Ok(_) => .None, .Err(e) => .Some(e.kind.message()) })
     if watched is .Ok(_) { body(fd, mut c) }
     std.sys.Poll.close(mut c.poll) ?? ()
@@ -59,7 +59,7 @@ priv fn with_conn(move fd: std.os.Fd, shared: Shared, body: |std.os.Fd, mut Conn
 /// Waits for one request and answers it. Says whether the connection can take another.
 priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if c.rx.is_empty() && receive(fd, mut c, std.sys.Clock.now() + idle_time(c.logged_in, shared.settings) * MS, FINISHING, shared) != .More { return false }
+    if c.rx.is_empty() && receive(fd, mut c, idle_until(c, shared.settings), FINISHING, shared) != .More { return false }
     c.id = ""
     let started = std.sys.Clock.now()
     let number = shared.requests.fetch_add(1, .Relaxed) + 1
@@ -79,6 +79,15 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
 /// How long a connection may sit before its next request.
 priv fn idle_time(logged_in: bool, s: Settings) -> u64 { if logged_in { s.idle_time_ms } else { std.num.min(s.idle_time_ms, s.idle_time_before_login_ms) } }
 
+/// Until when a connection may sit before its next request. Before a login that counts from when it opened, so nobody can keep one by
+/// asking for `/health` over and over.
+priv fn idle_until(c: Conn, s: Settings) -> u64 needs { std.sys.Clock } {
+    (if c.logged_in { std.sys.Clock.now() } else { c.opened }) + idle_time(c.logged_in, s) * MS
+}
+
+/// Whether nobody has logged in on this connection in time. Then its next answer is the last one, and says so.
+priv fn is_overdue(c: Conn, s: Settings) -> bool needs { std.sys.Clock } { !c.logged_in && std.sys.Clock.now() >= idle_until(c, s) }
+
 /// Why a request stopped before it could run.
 priv enum Stopped { Refused(Refusal), Left }
 
@@ -91,7 +100,7 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
         .Ok(.Manage(p)) => run_managing(fd, mut c, move p, mut room, mut outcome, shared),
         .Ok(.Health) => {
             let body: str = "{\"status\":\"up\"}"
-            let keep = stays_open(whole, shared)
+            let keep = stays_open(whole && !is_overdue(c, shared.settings), shared)
             push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep }, c.id, std.sys.Clock.wall())
             outcome.status = 200
             if !c.head_only { c.tx.push_str(body); outcome.bytes = body.len() }

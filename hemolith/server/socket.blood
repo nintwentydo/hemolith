@@ -19,6 +19,8 @@ priv struct Conn {
     priv thread: u64 = 0,
     /// Whether any of its requests had a right name and password.
     priv logged_in: bool = false,
+    /// When it opened.
+    priv opened: u64 = 0,
 }
 
 /// How waiting for bytes ended.

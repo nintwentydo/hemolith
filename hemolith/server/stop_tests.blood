@@ -24,6 +24,19 @@ test "a request is told to stop once, for the first reason, and the next one in 
     end_stoppers(move stoppers)
 }
 
+test "a look leaves a request alone that's just beginning or ending, and comes back for it" {
+    let stoppers = all_stoppers(1)
+    let nobody: Option<Why> = .None
+    begin_place(stoppers[0], 7)
+    // Waiting here would never end, because this is what holds the lock.
+    stoppers[0].now.with() { _ => look_at_place(stoppers[0], true) { _ => true } }
+    assert why_told(stoppers[0]) == nobody && !is_set(stoppers[0])
+    look_at_place(stoppers[0], true) { _ => true }
+    assert why_told(stoppers[0]) == .Some(Why.Stopping)
+    let _ = end_place(stoppers[0])
+    end_stoppers(move stoppers)
+}
+
 test "our reason takes the place of the code and the message, and never of the mark" {
     let said = hemolith.wire.Error.new(.Busy, "stopped", "Stopped.")
     let unsure = said.clone().with_maybe_done()

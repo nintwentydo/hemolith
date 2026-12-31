@@ -11,6 +11,7 @@ Without --program it builds the stand-in first.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -1510,7 +1511,8 @@ def idle_ends(server, ann):
 
 
 def strangers_wait_less(server, ann):
-    """Until a request has a right name and password, a connection can only sit for 2 seconds here. After that it's 6."""
+    """Until a request has a right name and password, a connection only stays open for 2 seconds here, whatever it asks for. After
+    that it can sit for 6."""
     health = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
     wrong = basic("ann", "wrong").encode()
     shapes = {
@@ -1533,7 +1535,37 @@ def strangers_wait_less(server, ann):
         expect(end == "closed" and (5 < took < 9 if known else took < 4), f"after {what}, the connection was {end} after {took:.1f} s, with {got[:100]!r}")
         expect(what not in ("nothing", "health") or took > 1.5, f"after {what}, it closed after only {took:.1f} s")
 
-    side_by_side([lambda w=w: one(w) for w in shapes], len(shapes))
+    def keeps_asking(pause):
+        """Asking again and again doesn't keep a connection. It ends with an answer that says so, or between two requests."""
+        opened, answers = time.monotonic(), 0
+        s = connect(server.port, 12)
+        with contextlib.suppress(ConnectionError):
+            while time.monotonic() - opened < 8:
+                s.sendall(health)
+                got = s.recv(65536)
+                if not got:
+                    break
+                answers += 1
+                if b"\r\nconnection: close\r\n" in got.lower():
+                    break
+                time.sleep(pause)
+        took = time.monotonic() - opened
+        s.close()
+        expect(answers > 1 and 1.5 < took < 6, f"after {answers} answers about its health, the connection was open for {took:.1f} s")
+
+    def ends_too_late():
+        """The answer to a request that began in time and ended after that says that the connection closes."""
+        s = connect(server.port, 12)
+        s.sendall(health[:20])
+        time.sleep(3)
+        s.sendall(health[20:])
+        got, end = read_all(s)
+        s.close()
+        ((status, headers, _),) = answers_in(got)
+        expect((status, headers.get("connection"), end) == (200, "close", "closed"), f"a late answer was {got!r}, {end}")
+
+    side_by_side([lambda w=w: one(w) for w in shapes]
+                 + [lambda p=p: keeps_asking(p) for p in (0, 0.3)] + [ends_too_late], len(shapes) + 3)
 
 
 def healthy(server):
@@ -2699,7 +2731,7 @@ SLOW_ATTACKS = [
     ("an idle connection", idle_ends, {}, 0),
     ("HEAD never has a body", head_has_no_body, {}, 0),
     ("too many connections", too_many_connections, {"connections": 20, "idle_time_ms": 60_000}, 0),
-    ("an idle connection that never logged in", strangers_wait_less, {"idle_time_ms": 6000, "idle_time_before_login_ms": 2000}, 0),
+    ("an idle connection that never logged in", strangers_wait_less, {"idle_time_ms": 6000, "idle_time_before_login_ms": 2000, "head_time_ms": 10_000}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
     ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),
     ("more memory than there is", more_memory_than_there_is, {**MEMORY, "query_reading_bytes": 32 * MB, "max_reading_bytes": 128 * MB, "structure_reading_bytes": 16 * MB}, 0),

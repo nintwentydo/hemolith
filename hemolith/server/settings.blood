@@ -72,8 +72,9 @@ pub struct Settings {
     pub request_time_ms: u64 = 30_000
     /// How long a connection may sit between requests.
     pub idle_time_ms: u64 = 60_000
-    /// The same until one of its requests has had a right name and password, so that people without one can't keep
-    /// every connection for long. It's never longer than `idle_time_ms`.
+    /// How long a connection stays open until one of its requests has had a right name and password, so that people without
+    /// one can't keep every connection for long. It counts from when it opened, whatever it has asked for since. It's never
+    /// longer than `idle_time_ms`.
     pub idle_time_before_login_ms: u64 = 10_000
     /// For running a request and sending its answer, when the request doesn't ask for its own limit.
     pub time_limit_ms: u64 = 30_000
