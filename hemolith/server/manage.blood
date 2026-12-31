@@ -17,25 +17,34 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
             else { .None }
         }
     }
-    give_back(mut room, shared)
-    let worked = done.is_ok()
-    match done {
-        .Ok(managed) => {
-            let body = std.bytes.Bytes.with_capacity(256)
-            hemolith.wire.push_managed(mut body, managed)
+    let body = std.bytes.Bytes.new()
+    let refused: Option<Refusal> = match move done {
+        .Ok(managed) => { hemolith.wire.push_managed(mut body, managed); .None },
+        .Err(r) => .Some(r),
+    }
+    let fits = hold_answer(mut room, body.cap(), shared)
+    if !fits && only_looks(ready.wanted) {
+        let why = no_room_for_answer(body.cap(), shared.settings)
+        refused = .Some(Refusal { status: status_of(why.refusal()), error: why })
+        body = std.bytes.Bytes.new()
+    }
+    // A change has been made by now, so its answer can't be refused. If there's no room, it keeps its turn until it has gone.
+    if fits || refused.is_some() { give_back(mut room, shared) }
+    let worked = refused.is_none()
+    match refused {
+        .None => {
             outcome.status = 200
             outcome.bytes = body.len()
             push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep: ready.keep }, c.id, std.sys.Clock.wall())
-            c.tx.push_bytes(body.view_of())
         },
-        .Err(r) => {
+        .Some(r) => {
             outcome.status = r.status
             outcome.code = r.error.code.clone()
             if left { return false }
             outcome.bytes = put_error(mut c, r.status, r.error, "", ready.keep)
         },
     }
-    if send_all(fd, mut c, std.sys.Clock.now() + LAST_PIECE_NS, shared) != .All {
+    if send_around(fd, mut c, body.view_of(), "", std.sys.Clock.now() + LAST_PIECE_NS, shared) != .All {
         if worked { outcome.code = "saved_but_client_left" }
         return false
     }

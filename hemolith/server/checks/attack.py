@@ -1346,6 +1346,213 @@ def files_are_closed(server, ann):
         expect(time.monotonic() < until, f"{before} files were open, and {after} after 80 connections and 4,000 requests")
 
 
+ANSWERS = {"max_answers_bytes": 64 * MB, "idle_time_ms": 60_000}
+# Linux's C library keeps freed memory for each thread. With this it gives long pieces straight back, so that what the server still takes
+# is what it holds.
+NOTHING_KEPT = {"before": ["env", "MALLOC_MMAP_THRESHOLD_=131072", "MALLOC_TRIM_THRESHOLD_=131072"]}
+# This answer takes a buffer of 8 MB, and 7 MB of that is counted.
+LONG = 8 * MB - 4096
+
+
+def ask_and_leave_unread(server, ann, text, path=b"/query", **more):
+    s = connect(server.port, timeout=20, small_window=True)
+    send(s, post(ann, query(text, **{"time_limit_ms": 600_000, **more}), line=b"POST " + path + b" HTTP/1.1"))
+    return s
+
+
+def read_now(s):
+    """All of an answer that was left unread, or as much as comes before the connection closes. The bigger window makes it quick."""
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * MB)
+    got, wanted = bytearray(), None
+    try:
+        while wanted is None or len(got) < wanted:
+            piece = s.recv(MB)
+            if not piece:
+                break
+            got += piece
+            if wanted is None and (at := got.find(b"\r\n\r\n")) >= 0:
+                length = re.search(rb"\r\nContent-Length: (\d+)", got[:at])
+                wanted = at + 4 + int(length[1]) if length else float("inf")
+    except ConnectionResetError:
+        pass
+    return bytes(got)
+
+
+def fill_answers(server, ann):
+    """Slow readers that take so much of the room for answers that another one like theirs has none."""
+    held = [ask_and_leave_unread(server, ann, f"pad 0 {LONG}") for _ in range(12)]
+    until = time.monotonic() + 15
+    while (took := server.held()["answers"]) <= 57 * MB or server.held()["running"]:
+        expect(time.monotonic() < until, f"12 long answers only took {took} bytes of the room")
+        time.sleep(0.02)
+    return held
+
+
+def answers_nobody_reads(server, ann):
+    """Answers that wait for slow readers take memory too, so they have to stay within what the settings allow. An answer is only held
+    once, a small one needs no room, and a write that's refused for want of room changed nothing."""
+    c = server.client()
+    small = [ask_and_leave_unread(server, ann, "pad 0 900000") for _ in range(20)]
+    time.sleep(1)
+    held = server.held()
+    expect(held["answers"] == 0 and held["running"] == 0, f"20 small answers that nobody reads hold {held}")
+    for s in small:
+        s.close()
+    total, before = int(c.value("total")), server.memory_now()
+    waiting = [ask_and_leave_unread(server, ann, f"pad 1 {LONG}") for _ in range(30)]
+    until = time.monotonic() + 20
+    while server.held()["running"] or server.log().count("code=answers_busy") < 21:
+        expect(time.monotonic() < until, f"30 long answers with room for 9 hold {server.held()}, and {server.log().count('code=answers_busy')} were refused")
+        time.sleep(0.05)
+    took, counted = server.memory_now() - before, server.held()["answers"]
+    expect(counted == 9 * 7 * MB, f"9 answers that take 7 MB each past the first count as {counted}")
+    # They're 72 MB. The rest is far less than a second copy of them, and more than 30 connections need.
+    while took > 72 * MB + 30 * MB and time.monotonic() < until:
+        time.sleep(0.1)
+        took = server.memory_now() - before
+    expect(took <= 72 * MB + 30 * MB, f"9 answers of 8 MB took {took / MB:.0f} MB")
+    # Nobody waits for them.
+    slowest = 0
+    for i in range(40):
+        started = time.monotonic()
+        expect(c.value("who") == "ann" and c.ask("add 0")["complete"], "a small request got a wrong answer")
+        slowest = max(slowest, took_since(started))
+    expect(slowest < 0.5, f"a small request took {slowest:.2f} s beside answers that nobody read")
+    statuses = []
+    for s in waiting:
+        got = read_now(s)
+        s.close()
+        (status, headers, body), = answers_in(got)
+        statuses.append(status)
+        if status == 200:
+            answer = json.loads(body)
+            expect(answer["complete"] and answer["rows"] == [["x" * LONG]], f"a long answer came back wrong: {body[:80]!r} {body[-80:]!r}")
+        else:
+            error = json.loads(body)["error"]
+            expect(status == 503 and error["code"] == "answers_busy" and not error["maybe_done"] and "retry-after" in headers, f"got {status} {headers} {error}")
+    now = int(c.value("total"))
+    expect(statuses.count(200) == 9 == now - total, f"{statuses.count(200)} writes worked, and {now - total} were saved")
+    all_room_is_free(server)
+    print(f"      9 of 30 answers of 8 MB were held in {took / MB:.0f} MB, and the slowest small request beside them took {slowest * 1000:.0f} ms")
+
+
+def answers_give_room_back(server, ann):
+    """Every way out: an answer that's read, a client that leaves or resets, time that runs out, and an error part way."""
+    for how, text, more in (
+        ("read", f"pad 0 {LONG}", {}), ("closed", f"pad 0 {LONG}", {}), ("reset", f"pad 0 {LONG}", {}), ("out of time once it's saved", f"pad 0 {LONG}", {"time_limit_ms": 1000}),
+        ("out of time part way", "wide 40 7000000 1 0", {"time_limit_ms": 1000}), ("too many rows", "wide 5 7000000 1 0", {"row_limit": 3}),
+        ("an error after its ending", f"wide 2 7000000 5 0", {"row_limit": 1}),
+    ):
+        s = ask_and_leave_unread(server, ann, text, **more)
+        if how != "an error after its ending":
+            wait_until_held(server, "answers", 7 * MB)
+        if how in ("read", "too many rows"):
+            got = read_now(s)
+            expect((b'"complete":true}' if how == "read" else b'"too_many_rows"') in got[-400:], f"{how}: it ended with {got[-300:]!r}")
+        elif how.startswith("out of time"):
+            # What's left of a whole answer gets 5 seconds, even when its time is up.
+            time.sleep(6 if "saved" in how else 1.5)
+        elif how == "reset":
+            reset(s)
+        else:
+            s.close()
+        try:
+            all_room_is_free(server)
+        except Wrong as e:
+            raise Wrong(f"{how}: {e}")
+        s.close()
+
+
+def no_room_for_answers(server, ann):
+    """With no room left for answers, whatever is refused has changed nothing, whatever is saved gets its whole answer, and a request that
+    isn't finished never passes for one that is."""
+    c = server.client(timeout=30)
+    # Each sent row gives its room back, so a long answer only needs as much as one of its pieces.
+    s = connect(server.port, timeout=30)
+    send(s, post(ann, query("wide 3 7000000 1 5000", time_limit_ms=60_000)))
+    got = b""
+    while len(got) < 7_000_000:
+        got += s.recv(MB)
+    time.sleep(0.5)
+    held = server.held()
+    expect(held["answers"] == 0 and held["running"] == 1, f"between two rows, it holds {held}")
+    again = query("pad 1 1000000", write_id=v7())
+    first = c.send(again)
+    expect(first[0] == 200, f"a write with an ID got {first[0]}")
+    waiting = fill_answers(server, ann)
+    total = int(c.value("total"))
+    # The next row has no room. Its answer has begun, so it can only be cut short.
+    rest, end = read_all(s)
+    got += rest
+    s.close()
+    expect(end == "closed" and not got.endswith(b"0\r\n\r\n"), f"an answer without room ended as if it were whole, {end}")
+    body, _ = read_chunks(got.partition(b"\r\n\r\n")[2] + b"0\r\n\r\n")
+    answer = json.loads(body)
+    expect(answer["error"]["code"] == "answers_busy" and "complete" not in answer and len(answer["rows"]) == 1, f"it had {len(answer['rows'])} rows, and ended with {body[-300:]!r}")
+    # One that hasn't sent anything gets an ordinary refusal.
+    for text in (f"pad 1 {LONG}", "wide 1 7000000 1 0"):
+        status, body = c.send(query(text))
+        expect(status == 503 and code_of(body) == "answers_busy", f"{text} got {status} {body[:200]}")
+    # A saved write gets its answer: a reply that's kept, a new one, and one that `send` never saw. That one keeps its turn.
+    expect(c.send(again) == first, "a write that was sent again got something else")
+    status, body = c.send(query("pad 1 1000000", write_id=v7()))
+    expect(status == 200 and code_of(body) == "ok", f"a new write with an ID got {status} {body[:200]}")
+    late = ask_and_leave_unread(server, ann, "late 1 200000")
+    held = wait_until_held(server, "running")
+    time.sleep(1)
+    expect(server.held()["running"] == 1, f"an answer that found no room gave up its turn: {held}")
+    got = read_now(late)
+    late.close()
+    (status, _, body), = answers_in(got)
+    expect(status == 200 and len(json.loads(body)["rows"]) == 200_000, f"an answer from after the save got {status} {body[:200]}")
+    expect(int(c.value("total")) == total + 1, "the total isn't what was answered")
+    for w in waiting:
+        w.close()
+    all_room_is_free(server)
+    expect(c.send(query(f"pad 1 {LONG}"))[0] == 200, "there was still no room after the slow readers left")
+    # This can't ever fit, so it's no use trying again.
+    status, body = c.send(query("wide 12 7000000 12 0"))
+    expect(status == 422 and code_of(body) == "answer_too_big", f"an answer that can never fit got {status} {body[:200]}")
+
+
+def lists_nobody_reads(server, ann):
+    """A list of users can be long too, so it's counted and can be refused. The answer to a change can't be."""
+    c = server.client(timeout=30)
+
+    def manage(**what):
+        status, body = c.post("/manage", json.dumps(what).encode())
+        return status, code_of(body), len(body)
+
+    # Each character takes 6 bytes in JSON.
+    roles = [f"{i:08}" + "\x01" * 120 for i in range(100)]
+    for r in roles:
+        expect(manage(action="create_role", role=r)[0] == 200, "a role couldn't be made")
+    for i in range(40):
+        expect(manage(action="create_user", user=f"user {i}", roles=roles, password="x" * 20)[0] == 200, "a user couldn't be made")
+    status, _, length = manage(action="list_users")
+    expect(status == 200 and length > 2 * MB, f"the list got {status}, and has {length} bytes")
+    s = connect(server.port, small_window=True)
+    send(s, post(ann, b'{"action":"list_users"}', line=b"POST /manage HTTP/1.1"))
+    held = wait_until_held(server, "answers", 2 * MB)
+    expect(held["running"] == 0, f"a list that nobody reads holds {held}")
+    s.close()
+    all_room_is_free(server)
+    # Whoever may change or delete may read too, so taking away only the reading names the other two for each of these.
+    databases = [f"{i:08}" + "\x01" * 120 for i in range(700)]
+    for d in databases:
+        expect(manage(action="create_database", database=d)[0] == 200, "a database couldn't be made")
+    every = lambda what: [{"allow": what, "database": d, "all_tables": True} for d in databases]
+    for what in ("read", "change", "delete"):
+        expect(manage(action="grant", role=roles[0], permissions=every(what))[0] == 200, f"{what} couldn't be granted")
+    waiting = fill_answers(server, ann)
+    got = manage(action="list_users")
+    expect(got[:2] == (503, "answers_busy"), f"a long list without room got {got}")
+    got = manage(action="revoke", role=roles[0], permissions=every("read"))
+    expect(got[:2] == (200, "ok") and got[2] > MB, f"a change with a long answer and no room for it got {got}")
+    for w in waiting:
+        w.close()
+
+
 def every_thread_starts_first(server, ann):
     """Blood starts a thread once a processor is free. If busy queries came before the threads for other
     connections had started, those connections would wait until the queries end."""
@@ -1707,6 +1914,10 @@ SLOW_ATTACKS = [
     ("every way out gives memory back", leaving_gives_memory_back, {**MEMORY, "structure_reading_bytes": 16 * MB}, 0),
     ("memory comes back", memory_comes_back, {"idle_time_ms": 60_000, "request_time_ms": 20_000, "first_piece_bytes": 8 * MB}, 0),
     ("memory is used again", memory_is_used_again, {}, 0),
+    ("answers that nobody reads", answers_nobody_reads, {**ANSWERS, **NOTHING_KEPT}, 0),
+    ("answers give their room back", answers_give_room_back, ANSWERS, 0),
+    ("no room for answers", no_room_for_answers, ANSWERS, 0),
+    ("lists that nobody reads", lists_nobody_reads, {**ANSWERS, "max_answers_bytes": 64 * MB - MB // 2}, 0),
     ("too many open files", few_files, {}, 0),
     ("files for every connection", files_for_every_connection, {}, 0),
     ("accepting can't start", accepting_cannot_start, {}, 0),
@@ -1770,7 +1981,7 @@ def all_room_is_free(server):
     until = time.monotonic() + 3
     while True:
         held = server.held()
-        if not any(held[k] for k in ("bodies", "structures", "reading", "running")):
+        if not any(held[k] for k in ("answers", "bodies", "structures", "reading", "running")):
             return
         expect(time.monotonic() < until, f"still held afterwards: {held}")
         time.sleep(0.02)

@@ -291,14 +291,37 @@ pub fn AnswerWriter.ready(w: AnswerWriter) -> [u8] from { w } { w.out.view_range
 
 pub fn AnswerWriter.ready_len(w: AnswerWriter) -> u64 { if w.open.is_empty() { w.out.len() } else { w.row_start } }
 
+/// How much memory the text of the answer takes now. That can be twice as much as there's text.
+pub fn AnswerWriter.memory(w: AnswerWriter) -> u64 { w.out.cap() }
+
+/// The most memory an answer keeps for what comes next, once the rest has been sent.
+priv const KEPT_BYTES: u64 = 1_048_576
+
 /// Forgets everything that's [[AnswerWriter.ready]], because it's been sent.
 pub fn AnswerWriter.clear_ready(mut w: AnswerWriter) {
     let n = w.ready_len()
     if n == 0 { return }
     w.out.consume(n)
+    // One long row doesn't make the answer keep that much memory until it ends.
+    if w.out.cap() > KEPT_BYTES {
+        let kept = std.bytes.Bytes.with_capacity(w.out.len())
+        kept.push_bytes(w.out.view_of())
+        w.out = kept
+    }
     w.row_start = 0
     w.ending = 0
     w.started = true
+}
+
+/// Drops everything that hasn't been taken yet, and the memory it was in. Only [[AnswerWriter.finish_with_error]] can come after
+/// this, because rows are missing now.
+pub fn AnswerWriter.drop_rest(mut w: AnswerWriter) {
+    w.out = std.bytes.Bytes.new()
+    w.open.clear()
+    w.row_start = 0
+    w.ending = 0
+    // An ending that nobody has seen is gone too.
+    if w.stage is .Ended { w.stage = .Rows }
 }
 
 /// Whether any of the answer has been taken with [[AnswerWriter.clear_ready]]. Until then an error can
@@ -342,7 +365,8 @@ pub fn AnswerWriter.finish_with_error(mut w: AnswerWriter, e: Error) {
     w.refusal = .Some(e.refusal())
     if !w.started {
         w.open.clear()
-        w.out.clear()
+        // The error is short, and what it replaces may have been long.
+        w.out = std.bytes.Bytes.new()
         w.ending = 0
         push_error(mut w.out, e)
         return
