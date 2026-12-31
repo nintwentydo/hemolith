@@ -263,7 +263,8 @@ test "reads: an ID that leads nowhere, or to another row, is an error and not a 
                                     .Err(e) => { said = .Some(e); break },
                                     .Ok(more) => {
                                         seen += batch.len()
-                                        if !more { break }
+                                        // A row with another ID could send it back to the start, over and over.
+                                        if !more || seen > 10 { break }
                                         let last = batch.id(batch.len() - 1)
                                         if backwards { left.to = .Some(last) } else { left.from = std.Uuid { hi: last.hi, lo: last.lo + 1 } }
                                     },
