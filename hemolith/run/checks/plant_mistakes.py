@@ -215,12 +215,21 @@ MISTAKES = [
 
 
 def run(folder, seconds, *command):
+    """Gives the exit code and what it said. The code is None if it ran out of time."""
     env = dict(os.environ, BLOOD_JOBS=os.environ.get("BLOOD_JOBS", "4"), BLOOD_TEST_TIMEOUT_MS="60000")
-    try:
-        done = subprocess.run(command, cwd=folder, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=seconds)
-        return done.returncode, done.stdout
-    except subprocess.TimeoutExpired as e:
-        return None, (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else e.stdout or ""
+    with subprocess.Popen(command, cwd=folder, env=env, text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as started:
+        try:
+            said, _ = started.communicate(timeout=seconds)
+            return started.returncode, said
+        except subprocess.TimeoutExpired:
+            # `blood` stops its test program only if it's asked to end. If it's killed, a mistake that never ends would run for ever.
+            started.terminate()
+        try:
+            said, _ = started.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            started.kill()
+            said, _ = started.communicate()
+        return None, said
 
 
 def fresh_copy(folder):
