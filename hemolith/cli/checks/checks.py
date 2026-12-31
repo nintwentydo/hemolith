@@ -22,6 +22,7 @@ import os
 import pty
 import random
 import re
+import resource
 import select
 import shlex
 import signal
@@ -545,6 +546,43 @@ def losing(server, lost):
         return True
 
     return step
+
+
+@check
+def a_try_that_never_goes_out_settles_nothing(b):
+    """With too few files left to watch for Ctrl-C, the tool sends nothing. A write that was unclear before is still unclear then."""
+    with client.Server(b.server.program) as server:
+        relay = hostile.Server(losing(server, {"add 1 ;": True}))
+        env = b.env(relay.port, HEMOLITH_PASSWORD=server.passwords["ann"])
+        with subprocess.Popen([b.tool, "shell"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            def typed(line, until):
+                p.stdin.write(line)
+                p.stdin.flush()
+                said = b""
+                while until not in said:
+                    more = os.read(p.stderr.fileno(), 65_536) if select.select([p.stderr], [], [], 30)[0] else b""
+                    assert more, f"it never said {until}, only {said}"
+                    said += more
+                return said.decode()
+
+            try:
+                first = re.search(r"^Write ID: (\S+)$", typed(b"add 1 ;\n", b"type again on a line of its own"), re.M)[1]
+                sent, files = len(relay.seen), resource.prlimit(p.pid, resource.RLIMIT_NOFILE)
+                resource.prlimit(p.pid, resource.RLIMIT_NOFILE, (5, files[1]))
+                said = typed(b"again\n", b"type again on a line of its own")
+                assert "Nothing was sent. The tool can't keep watch" in said and "as unclear as before" in said and said.count(first) == 2, said
+                assert len(relay.seen) == sent, "it was sent"
+                resource.prlimit(p.pid, resource.RLIMIT_NOFILE, files)
+                out, said = p.communicate(b"again\nagain\n", timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        assert p.returncode == 4 and b"changed" in out and b"is settled now" in said and len(relay.seen) == sent + 1, (p.returncode, out, said)
+        assert int(server.client().value("total")) == 1
+        # The same with an ID on the command line. This one only happened if the server says so.
+        limited = subprocess.run(["bash", "-c", 'ulimit -n 5; exec "$@"', "bash", b.tool, "run", "add 1 ;", "--write-id", first], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        assert limited.returncode == 4 and limited.stdout == "" and "run exactly the same command again" in limited.stderr and first in limited.stderr, limited
+        assert len(relay.seen) == sent + 1, "it was sent"
 
 
 @check

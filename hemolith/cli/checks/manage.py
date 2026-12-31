@@ -342,6 +342,11 @@ def what_it_shows_works_for_names_with_a_dash(b):
                 if args[1] == "add" and args[0] == "user":
                     # It never got there, so there's nobody of that name. The command was understood all the same.
                     assert "Code: unknown_user" in ends(in_bash(m, commands[1]), 1)[2]
+    # Nobody can add their own name, and a made password would lock them out. So it doesn't suggest one.
+    with Own(b, "own name") as m:
+        relay = hostile.Server(passing(m.server, lambda n: False if n == 0 else None))
+        said = ends(m.run("user", "add", "ann", "--password-file", m.file, port=relay.port, password=False), 4)[2]
+        assert "run: hemolith-cli user list" in said and "hemolith-cli user password" not in said, said
 
 
 @check
@@ -359,7 +364,8 @@ def nothing_goes_out_if_nobody_can_watch_for_ctrl_c(b):
             if server.seen:
                 assert (p.returncode, out) == (4, "") and "Stopped. This " in said, (files, args, p.returncode, out, said)
             else:
-                assert p.returncode in (2, 3) and out == "" and said.startswith("hemolith-cli: "), (files, args, p.returncode, out, said)
+                codes = (3,) if "can't keep watch" in said else (2, 3)
+                assert p.returncode in codes and out == "" and said.startswith("hemolith-cli: "), (files, args, p.returncode, out, said)
             found.add((args[0], "sent" if server.seen else "not watched" if "Nothing was sent. The tool can't keep watch for Ctrl-C here (" in said else "failed"))
             if "can't keep watch" in said and args[0] == "run":
                 # A read needs nobody to watch over it. With the fewest files, there isn't one left for a connection.

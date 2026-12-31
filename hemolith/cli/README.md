@@ -136,7 +136,7 @@ The request has to be exactly the same, down to the last space. If it says `writ
 
 Nothing can tell you the ID if the machine stops, or if something kills the tool outright (SIGKILL). If that would matter, make a version 7 UUID yourself, save it, and give it with `--write-id` the first time.
 
-If the system won't let the tool keep watch for Ctrl-C, such as by allowing it no second thread, it sends no write and ends with 3.
+If the system won't let the tool keep watch for Ctrl-C, such as by allowing it no second thread, it sends no write and ends with 3. If you gave it a write's ID, it ends with 4: that write may have happened earlier, and this try didn't find out.
 
 ## The shell
 

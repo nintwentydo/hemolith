@@ -47,10 +47,10 @@ priv fn send_it(db: hemolith.client.Client, what: Sending, source: Source, at: s
 priv fn send_watched(db: hemolith.client.Client, what: Sending, source: Source) -> Ended
     needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
     let at = std.sync.Atomic.new(SENDING)
-    if !has_second_thread() { return say_unwatched("no second thread could start") }
+    if !has_second_thread() { return say_unwatched(what, source, "no second thread could start") }
     // Before the thread starts, so that it leaves these signals to this one.
     let opened = try start_watching()
-    let watch = match move opened { .Ok(w) => move w, .Err(why) => return say_unwatched(why.kind.message()) }
+    let watch = match move opened { .Ok(w) => move w, .Err(why) => return say_unwatched(what, source, why.kind.message()) }
     let Watch { signals, poll, waker } = move watch
     let leaving: Option<std.sys.Signal> = .None
     let ended = Ended { code: UNKNOWN, lost: .None }
@@ -81,8 +81,14 @@ priv fn send_watched(db: hemolith.client.Client, what: Sending, source: Source) 
 }
 
 /// Without a watch, a signal would end this without a word, and nobody would know what to look for. So nothing is sent.
-priv fn say_unwatched(reason: str) -> Ended needs { std.sys.Stdio } {
-    say("Nothing was sent. The tool can't keep watch for Ctrl-C here ($reason), and without that it couldn't say whether this happened.")
+priv fn say_unwatched(what: Sending, source: Source, reason: str) -> Ended needs { std.sys.Stdio } {
+    let said = "Nothing was sent. The tool can't keep watch for Ctrl-C here ($reason), and without that it couldn't say whether this happened."
+    // An ID that isn't new was sent before, and this try says nothing about that one.
+    if what is .Write { ask, .. } && !ask.write_id_is_new && ask.write_id is .Some(id) {
+        say_lines([said, "Whether it happened earlier is as unclear as before.", "Write ID: ${id.text()}", how_to_ask_again(source)])
+        return Ended { code: UNKNOWN, lost: .Some(Lost { id, can_ask: true }) }
+    }
+    say(said)
     Ended { code: NO_ANSWER, lost: .None }
 }
 

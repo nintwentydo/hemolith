@@ -86,9 +86,9 @@ class Bench:
         restarting.result()
         copies = self.proxy.copies_of(tag)
         self.copies[min(3, sum(c.reached for c in copies))] += 1
-        # The client heard nothing back from the first one, so that may have happened, and a change has no ID to say it's the same one.
-        if do == "manage" and len(copies) > 1 and not copies[0].given:
-            self.problems.append(f"It sent a change {len(copies)} times, and nobody knew what became of the first one: {said}")
+        # If the client heard nothing back, that one may have happened, and a change has no ID to say that the next is the same one.
+        if do == "manage" and any(not c.given for c in copies[:-1]):
+            self.problems.append(f"It sent a change {len(copies)} times, and nobody knew what became of an earlier one: {said}")
         return said
 
     def judge(self, said, times):

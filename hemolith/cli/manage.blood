@@ -443,6 +443,8 @@ priv fn how_to_find_out(e: Errand) -> Vec<str> {
             "The first request can still arrive after that, and then the password you were shown stops working. So log in with it before you hand it out, and if it ever stops working, run the command again.",
         ],
         .ReplacePassword { .. } => ["The new password may work already, or the old one still may.", "If nobody else changes this user, run the same command again, with the same new password."],
+        // It's this login's own name, so the user was there before, and a made password isn't for that one.
+        .CreateUser { user, .. } if is_own(user, e.login) => [look, again],
         .CreateUser { user, .. } => [
             look, again,
             "If that says name_taken, the user may be yours from this time. To get a password that works, run: ${command("user password", [user.clone()], e.login)}",

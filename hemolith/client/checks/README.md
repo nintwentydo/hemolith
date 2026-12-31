@@ -98,6 +98,8 @@ After each write, it counts the rows. After each `create_database`, it looks at 
 
 `conformance_target.py` is a program that `conformance/run.py --target` can start. The user it logs in as has to be an admin. It makes a new database for each question, and removes the one before it. If `run.py` has to kill it, because a reply was late or can't be read, the last one stays behind. Its name starts with `conformance_`.
 
+**Give it a server that nobody else uses.** If nobody hears whether a database was made, it removes the one with that name. The names are random, so it's very unlikely that somebody else has the same one, but it can't be ruled out.
+
 This asks a real server all of them, from the top folder of this repository. [The server's own page](../../program/README.md) says more about each command.
 
 ```sh
