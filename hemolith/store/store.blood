@@ -342,7 +342,7 @@ pub struct Stats {
     pub written: u64,
     /// How many times a write had to wait before it got the turn, because the data file was too far behind.
     pub held_back: u64,
-    /// How many times a write found memory full while it had the turn, so that everyone else had to wait. That should hardly ever happen.
+    /// How many new pages found memory full, so that everyone had to wait until there was room. That should hardly ever happen.
     pub squeezes: u64,
 }
 

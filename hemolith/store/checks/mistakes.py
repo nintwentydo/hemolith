@@ -258,9 +258,10 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     # Keeping writes and tidy-ups in step.
     ('a write that finds memory full writes out everything', 'pace: a write that finds', '', [(TIDY, 's.write_some(s.store.burst_pages())?', 's.write_some(std.u64.MAX)?')]),
     ('a write gives up once it has found memory full', "pace: a write that's bigger", '', [(WRITE, 'if !(s.squeeze()?) { tries += 1 }', '{ let _ = s.squeeze()?; tries += TRIES }')]),
+    ('a write gives up on memory while a tidy-up is making room', 'pace: a write that finds memory full while', '', [(TIDY, 'acquire_timeout(1, std.time.millis(1)); return true }', 'acquire_timeout(1, std.time.millis(1)); return false }')]),
+    ('counts a page that finds memory full each time it asks', 'pace: a write that waits', '', [(WRITE, 'if !was_full { was_full = true; ', 'if true { ')]),
     ("whoever waits for room in memory doesn't look if the store has stopped", 'pace: a write that waits', '', [
-        (TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    s.store.with_desk { mut d => d.squeezes += 1 }', '    s.store.with_desk { mut d => d.squeezes += 1 }'),
-        (TIDY, '    if !s.store.file_turn.try_acquire(1) { let _', '    if s.store.is_stopped() || !s.store.file_turn.try_acquire(1) { let _')]),
+        (TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    if !s.store.file_turn.try_acquire(1) { let _', '    if s.store.is_stopped() || !s.store.file_turn.try_acquire(1) { let _')]),
     ("memory that's filling up doesn't make a tidy-up due", 'pace: memory', '', [(TIDY, 's.store.with_desk({ mut d => d.unwritten.len() }) >= std.num.max(s.store.most_unwritten * 3 / 4, 1)', 'false')]),
     ('waits for another tidy-up with the turn', 'pace: whoever wants', '', [
         (TIDY, '        s.store.turn.release(1)\n        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n        s.store.turn.acquire(1)\n', '        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n')]),

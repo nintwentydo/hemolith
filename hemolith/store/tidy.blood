@@ -126,7 +126,6 @@ priv fn write_zeros(data: std.os.Fd, from: u64, to: u64) needs { std.sys.Fs } fa
 /// False if there was nothing to write, so asking again won't help.
 fn Session.squeeze(s: Session) -> bool needs { std.sys.Fs } fails { Error } {
     if s.store.is_stopped() { fail Error.Stopped }
-    s.store.with_desk { mut d => d.squeezes += 1 }
     if !s.store.file_turn.try_acquire(1) { let _ = s.store.never.acquire_timeout(1, std.time.millis(1)); return true }
     defer s.store.file_turn.release(1)
     s.write_some(s.store.burst_pages())? > 0

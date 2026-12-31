@@ -24,9 +24,29 @@ test "pace: a write that finds memory full writes out one burst, and not everyth
         let _ = dbg("$before, then $after")
         assert before.unwritten >= 200 && before.squeezes == 0
         let burst = small().burst / hemolith.pages.PAGE
-        assert after.squeezes == 1 && after.written - before.written == burst
+        assert after.written - before.written == burst
         // Pages that nobody needs any more are dropped as well.
         assert after.unwritten <= before.unwritten - burst && after.unwritten >= before.unwritten - burst - before.free
+    }
+}
+
+test "pace: a write that finds memory full while somebody else has the file asks again" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", Options { log_limit: 8_388_608, ..small() }, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        fill_memory(db, s, 20)?
+        let before = db.stats().written
+        db.core.file_turn.acquire(1)
+        // There's something to write, so it isn't over, though this one can't write it.
+        assert s.squeeze()? && s.squeeze()?
+        assert db.stats().written == before
+        db.core.file_turn.release(1)
+        s.write_out()?
+        assert db.stats().written > before && db.stats().unwritten == 0
+        assert !(s.squeeze()?)
     }
 }
 
@@ -86,9 +106,10 @@ test "pace: a write that waits for room in memory hears about it when the store 
             let one = fork { tidies(db) }
             Drive.wait_for_hold()
             let two = fork { hears_of_stop(db) }
-            // Until it has found memory full a few times. The one with the file is stuck, so there won't be any room.
-            for _ in 0u64..500 { if db.stats().squeezes < 5 { a_moment() } }
-            assert db.stats().squeezes >= 5
+            for _ in 0u64..500 { if db.stats().squeezes == 0 { a_moment() } }
+            // The one with the file is stuck, so there won't be any room, however often it asks. It's still only one page that didn't fit.
+            for _ in 0u64..5 { a_moment() }
+            assert db.stats().squeezes == 1
             Drive.let_go()
             tidied = std.tasks.Task.join_ok(move one)
             heard = std.tasks.Task.join_ok(move two)

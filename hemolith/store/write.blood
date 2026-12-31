@@ -406,11 +406,16 @@ priv const TRIES: u64 = 10_000
 priv fn put_page(s: Session, p: hemolith.pages.NewPage) -> hemolith.cache.Ticket needs { std.sys.Fs } fails { Error } {
     let last = hemolith.cache.Error.Busy
     let tries: u64 = 0
+    let was_full = false
     while tries < TRIES {
         match (try s.store.cache.put(p.at, p.words.as_view())) {
             .Ok(ticket) => return ticket,
             .Err(.Busy) => { tries += 1 },
-            .Err(.Full) => if !(s.squeeze()?) { tries += 1 },
+            .Err(.Full) => {
+                // However often it has to ask, it's one page that didn't fit.
+                if !was_full { was_full = true; s.store.with_desk { mut d => d.squeezes += 1 } }
+                if !(s.squeeze()?) { tries += 1 }
+            },
             .Err(e) => fail Error.Cache { error: e },
         }
     }
