@@ -54,10 +54,9 @@ priv fn check_private(folder: str) needs { std.sys.Fs } fails { Error } {
 /// Flushes a folder and every one that it's inside, so that all of them are still there after a power cut.
 ///
 /// Any of those could be new. This try can have made them, or an earlier one that stopped before it got here.
-priv fn keep_folder(folder: str) needs { std.sys.Fs } fails { Error } {
+fn keep_folder(folder: str) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => fail disk_error(e) }
-    let at = parent_of(folder)
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(at)) catch { e => fail disk_error(e) }
+    let at = folder.clone()
     loop {
         let up = parent_of(at)
         if up == at { return }
