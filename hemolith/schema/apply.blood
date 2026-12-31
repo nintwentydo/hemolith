@@ -458,7 +458,7 @@ priv fn targets_in(kind: hemolith.value.FieldType) -> u64 { if kind is .Referenc
 priv fn add_field(mut d: Draft, at: u64, field: NewField) fails { Error } {
     check_free_field(d.schema.tables[at], field.name, mut d.left)?
     let slot = next_slot(mut d.schema.tables[at])?
-    let kind = new_kind(mut d, at, slot, field.kind)?
+    let kind = new_kind(mut d, at, slot, field.name, field.kind)?
     let table = d.schema.tables[at].name.clone()
     let default = new_default(mut d, table, field.name, kind, field.default)?
     let before: hemolith.value.Value = match default {
@@ -486,8 +486,9 @@ priv fn add_field(mut d: Draft, at: u64, field: NewField) fails { Error } {
 }
 
 /// The type a field in this slot gets, by number. It makes an enum type for a list of choices, and
-/// leaves a note if a reference has to wait for its table.
-priv fn new_kind(mut d: Draft, at: u64, slot: u16, kind: NewType) -> hemolith.value.FieldType fails { Error } {
+/// leaves a note if a reference has to wait for its table. A length that no vector can have is refused
+/// here, so that dropping the field again in the same list doesn't hide it.
+priv fn new_kind(mut d: Draft, at: u64, slot: u16, field: str, kind: NewType) -> hemolith.value.FieldType fails { Error } {
     match kind {
         .Text => .Text,
         .Bool => .Bool,
@@ -499,7 +500,10 @@ priv fn new_kind(mut d: Draft, at: u64, slot: u16, kind: NewType) -> hemolith.va
         .Date => .Date,
         .Time => .Time,
         .Timestamp => .Timestamp,
-        .Vector { length, measure } => .Vector { length, measure },
+        .Vector { length, measure } => {
+            if !hemolith.value.is_vector_length(length) { fail about(.BadLength, d.schema.tables[at].name, field) }
+            .Vector { length, measure }
+        },
         .Choices(choices) => .Enum(add_enum(mut d, .None, choices)?),
         .Enum(name) => {
             let e = find_enum(mut d, .Named(name.clone()))?
@@ -639,7 +643,7 @@ priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewTyp
     let was = d.schema.tables[at].fields[f].kind.clone()
     let to = next_slot(mut d.schema.tables[at])?
     if kind is .Reference(names) { for i in 0..names.len() { find_table(mut d, names[i])? } }
-    let made = new_kind(mut d, at, to, kind)?
+    let made = new_kind(mut d, at, to, field, kind)?
     if !can_convert(was, made) { fail about(.CannotConvert, table, field) }
     // Matched here and now, because the next change could rename a choice.
     let choices: Vec<ChoiceMove> = []
