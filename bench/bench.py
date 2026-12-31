@@ -126,13 +126,21 @@ def now():
 MOST_SECONDS = {"docker": 900, "sync": 600, "everything else": 3600}
 
 
+def begin(command, **kw):
+    """Start a program. A thread that goes on after we've been told to stop doesn't get to keep one, because nobody would be left to end it."""
+    p = subprocess.Popen(command, text=True, **kw)
+    if STOPPING.is_set() and threading.current_thread() is not threading.main_thread():  # the main thread still has to clear up
+        p.kill()
+    return p
+
+
 def run(command, check=True, capture_output=False, **kw):
     """Run a command, but not for ever. `subprocess.run` can't do this: it waits for what it killed, and a command that waits for the disk can't be killed."""
     if capture_output:
         kw |= {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     name = os.path.basename(command[0])
     most = MOST_SECONDS["everything else" if name not in MOST_SECONDS or "build" in command[:2] else name]
-    p = subprocess.Popen(command, text=True, **kw)
+    p = begin(command, **kw)
     try:
         out, err = p.communicate(timeout=most)
     except subprocess.TimeoutExpired:
@@ -1645,8 +1653,8 @@ class Run:
         if self.plant:
             args += ["-plant", self.plant]
         cores = self.quiet_cores if self.embedded else self.quiet_client
-        self.proc = subprocess.Popen(b.driver_command(db, "time", *args, data=self.data, name=self.client, options=self.options, cores=cores),
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.proc = begin(b.driver_command(db, "time", *args, data=self.data, name=self.client, options=self.options, cores=cores),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         # The driver stops settling by itself. This is for one that can't, and for a server that takes connections and never answers.
         most = len(self.workloads) * (3 * (b.settle_most or b.args.settle or p["settle"]) + 180) + 600
         guard = daemon_timer(most, self.give_up, [f"it was still warming up after {most / 60:.0f} minutes"])
@@ -2523,7 +2531,7 @@ def compare(a, b):
           f"Only in the first: {len(set(one) - set(two))}. Only in the second: {len(set(two) - set(one))}.")
 
 
-def main():
+def options():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     steps = ["all", "prepare", "build", "gen", "answers", "load", "check", "safety", "clone-test", "plant", "time", "report", "outcome", "compare"]
     p.add_argument("step", choices=steps)
@@ -2557,6 +2565,11 @@ def main():
     p.add_argument("--cache", default="/mnt/data/cache/go")
     p.add_argument("--workers", type=int, default=8, help="processes the oracle may use")
     p.add_argument("--again", action="store_true", help="repeat a step that's already done")
+    return p
+
+
+def main():
+    p = options()
     a = p.parse_args()
 
     signal.signal(signal.SIGTERM, told_to_stop)

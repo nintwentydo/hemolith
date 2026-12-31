@@ -10,6 +10,7 @@ again without the trouble. It has to do what's missing and nothing else. This is
 """
 
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -37,7 +38,9 @@ KINDS = {
     "wrong-answer": ("check", None, "gave a wrong answer"),
     "cut-off": (None, None, None),
     "told-to-stop": (None, None, None),
+    "told-while-starting": (None, None, None),
 }
+EARLY = [0, 0.3, 0.6, 1, 1.5, 2, 3, 5]  # seconds into the first turn. Its servers and clients are being started by threads of their own then
 
 
 def soon(seconds, what, container):
@@ -121,6 +124,17 @@ def containers(port_shift):
     return [n for n in names if re.search(rf"-{port_shift}(-|$)", n)]
 
 
+def programs(home):
+    """Whatever still runs with this folder in its command."""
+    found = []
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        with contextlib.suppress(OSError):  # it has ended
+            words = bench.text_of(path).split("\0")
+            if any(w.startswith(home + os.sep) for w in words):
+                found.append(" ".join(words)[:200])
+    return found
+
+
 def files_of(home):
     return {os.path.basename(p): (os.stat(p).st_mtime_ns, open(p).read()) for p in glob.glob(os.path.join(home, "results", "tiny", "time-*.json"))}
 
@@ -147,6 +161,20 @@ def look(kind, args, number):
 
     results = os.path.join(home, "results")
     step, workload, words = KINDS[kind]
+    nothing_left = lambda when: (expect(not containers(args.port_shift + 100 * number), f"left these containers {when}: {containers(args.port_shift + 100 * number)}"),
+                                 expect(not programs(home), f"left these programs {when}: {programs(home)}"))
+    for wait in EARLY if kind == "told-while-starting" else ():
+        seen = os.path.getsize(log.name)
+        p = all_of_it(False)
+        while p.poll() is None and "tiny: turn 1 of" not in bench.text_of(log.name)[seen:]:
+            time.sleep(0.05)
+        time.sleep(wait)
+        p.send_signal(signal.SIGTERM)
+        expect(p.wait() == 1, f"ended with {p.returncode} when it was told to stop after {wait} s, and not 1")
+        nothing_left(f"when it was told to stop after {wait} s")
+    if kind == "told-while-starting":
+        log.close()
+        return bad
     p = all_of_it(False)
     if kind in ("cut-off", "told-to-stop"):
         while p.poll() is None and len(files_of(home)) < 4:
@@ -154,7 +182,7 @@ def look(kind, args, number):
         p.send_signal(signal.SIGKILL if kind == "cut-off" else signal.SIGTERM)  # the first has no time to tidy up, as when the power goes
         p.wait()
         if kind == "told-to-stop":
-            expect(not containers(args.port_shift + 100 * number), f"left these containers when it was told to stop: {containers(args.port_shift + 100 * number)}")
+            nothing_left("when it was told to stop")
             expect(not glob.glob(os.path.join(results, "tiny", "failed-*")), "being told to stop counts as a failure")
         expect(4 <= len(files_of(home)) < 20, f"{len(files_of(home))} results when it was cut off")
         expect(bench.read_json(os.path.join(results, "all.json"))["finished"] is None, "a run that was cut off says it finished")
@@ -193,7 +221,7 @@ def look(kind, args, number):
     expect(not glob.glob(os.path.join(results, "tiny", "failed-*")), "the second run left failures behind")
     page = open(os.path.join(results, "README.md")).read()
     expect("went wrong" not in page and "isn't finished" not in page and "| void |" not in page, "the page still says that something went wrong")
-    expect(not containers(args.port_shift + 100 * number), f"left these containers: {containers(args.port_shift + 100 * number)}")
+    nothing_left("at the end")
     log.close()
     if not bad:
         shutil.rmtree(os.path.join(home, "work"))
@@ -217,7 +245,7 @@ def main():
     p.add_argument("rest", nargs="*")
     a = p.parse_args()
     if a.one:
-        if a.one not in ("none", "cut-off", "told-to-stop"):
+        if a.one != "none" and any(KINDS[a.one]):
             make(a.one, a)
         sys.argv = ["bench.py", *a.rest]
         try:

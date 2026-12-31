@@ -62,6 +62,25 @@ use its figures.
   after 10 or 15 minutes. What needed it counts as a failure and isn't timed, and the run goes on.
 - **It has its folder to itself.** A second run in the same `--work` folder refuses to start, and so does one that would take over a container in use.
 
+### Timing one commit again
+
+`again.py` shows what a change to Hemolith did, without timing all four databases again. It needs a run that has finished the small data:
+
+```sh
+python3 bench/again.py COMMIT --before RESULTS --before-work WORK --data DATA --work FOLDER
+```
+
+It builds that commit, loads the small data with it, checks every answer, counts flushes and times it. The earlier run's folders are only read, and
+their figures go beside the new ones. Three things are timed on Postgres in between. Postgres hasn't changed, so if its figures have, the machine isn't
+as it was, and the page says so.
+
+- **It takes about 40 minutes on a quiet machine.** With `--prepare` first, which doesn't need one, 5 of those are done already. It doesn't start on
+  anything that would end after `--minutes`, and it lists what it left out.
+- **The timings are shorter than in `final`:** 3 repeats of 5 seconds for reads, and 3 of 10 for writes.
+- **A change only counts if it's more than two equal runs were apart:** 20% for reads and 50% for writes.
+- **It uses the same cores as the earlier run.** Other options are the same as for `bench.py`. `--rehearse` does all of it in a few minutes, and its
+  figures mean nothing.
+
 ### When something goes wrong
 
 A failure is written down as what it is, and the rest goes on: it **never started**, **stopped by itself**, **stopped answering**, **gave a wrong
@@ -86,7 +105,8 @@ do it too.
 A workload that fails while it shares a server with others is tried once more by itself, so one bad workload can't take good ones with it. A server that
 doesn't start three times in a row isn't tried again on that size.
 
-`trouble.py` proves all this. It makes a real server die, hang, never start and give a wrong answer, cuts a whole run off, and looks at the results:
+`trouble.py` proves all this. It makes a real server die, hang, never start and give a wrong answer, cuts a whole run off, stops one while its first
+servers are starting, and looks at what's left:
 
 ```sh
 python3 bench/bench.py all --size tiny --preset try --work WORK --data DATA    # something to start from
