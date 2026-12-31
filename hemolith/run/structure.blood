@@ -227,9 +227,15 @@ priv fn refuse_change(mut c: Checker, a: Asking, e: hemolith.schema.Error) -> St
 priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop needs { std.sys.Clock } {
     // If it stopped because it ran out of time or work, there's none left to look for anything else.
     if c.problem is .Some(why) { if why.kind is .WorkLimit | .TimeLimit | .Stopped { return stop } }
+    // The first problem that's written down stays, so this one is put aside. If looking is too much, that's the refusal. Nobody knows then
+    // whether this command is the first that's wrong.
+    let found: Option<Error> = .None
+    std.mem.swap(mut c.problem, mut found)
     count_apply(mut c, q.everything, a) catch { too_much => return too_much }
-    let .Some(e) = hemolith.schema.first_refused(q.everything, a.changes, q.now) else { return stop }
-    c.problem = .None
+    let .Some(e) = hemolith.schema.first_refused(q.everything, a.changes, q.now) else {
+        c.problem = move found
+        return stop
+    }
     refuse_change(mut c, a, e)
 }
 
