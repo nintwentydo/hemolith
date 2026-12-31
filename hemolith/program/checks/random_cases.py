@@ -184,6 +184,8 @@ def main():
             skipped = re.findall(r"^  (\d+) skipped because (.*)", ran.stdout, re.M)
             for n, why in skipped:
                 differ[why.removeprefix(KNOWN_BECAUSE)] += int(n)
+            for n, why in re.findall(r"^  (\d+) refused (?:for|with) (.*)", ran.stdout, re.M):
+                differ[f"both refuse, for {why.removeprefix('for ')}"] += int(n)
             # Nothing else may be left out quietly.
             wrong += ran.returncode != 0 or any(not why.startswith(KNOWN_BECAUSE) for _, why in skipped)
             if ran.returncode:

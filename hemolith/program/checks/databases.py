@@ -232,8 +232,10 @@ def damaged_files(program):
             odd = server.odd_lines()
             check(odd and all(TROUBLE.match(line) and TROUBLE.sub("", line).startswith("Database 2 can't be opened: ") for line in odd), f"{what}: the log says {odd}")
             check(server.stop() == 0, f"{what}: it didn't stop cleanly")
-            listed = server.command("databases", server.data).stdout
+            ran = server.command("databases", server.data, works=False)
+            listed = ran.stdout
             check(re.search(r"^bad\tcan't be used: .", listed, re.M) and "good\n" in listed, f"{what}: {listed}")
+            check(ran.returncode == 1 and "1 of the 3 databases" in ran.stderr, f"{what}: a script couldn't tell from {ran.returncode} and {ran.stderr!r} that one can't be used")
             print(f"  {what}: {said}")
             if folder.exists():
                 folder.chmod(0o755)
@@ -567,6 +569,40 @@ def what_stays(program):
         for words in (("databases", theirs), ("create-database", theirs, "a"), ("remove-database", theirs, "a"), ("serve", theirs, "port=0")):
             ran = server.command(*words, works=False)
             check(ran.returncode == 1 and sorted(p.name for p in theirs.rglob("*")) == ["names.txt", "users"], f"{words[0]} ended with {ran.returncode}, and in someone's own folder there's now {sorted(p.name for p in theirs.rglob('*'))}")
+
+
+def last_words(program):
+    """The same, and then the server stops or is killed a moment later. After a stop, somebody has said about each folder why it stays. A
+    killed server can take a reason with it, but the next command names the folder then, and gives the reason for each one that it gets to."""
+    names, explained = [f"d{i}" for i in range(8)], 0
+    for how in ("a stop", "a kill and a command"):
+        # After a kill, the command should have most of the work left. So the server is slow with its list.
+        with Real(program, names, slow=(20 if how == "a stop" else 400, "users/"), cache_mb=8) as server:
+            folders = [server.data / "databases" / str(i + 1) for i in range(len(names))]
+            for folder in folders:
+                (folder / "notes.txt").write_text("mine")
+            server.start()
+            c = server.client()
+            for name in names[:-1]:
+                c.manage("remove_database", database=name)
+            if how == "a stop":
+                time.sleep(0.3)
+                c.manage("remove_database", database=names[-1])
+                check(server.stop() == 0, "it didn't stop")
+                said = server.log()
+                server.start()
+                time.sleep(3)
+                said += server.log()
+            else:
+                server.stop(9)
+                by_command = server.command("remove-database", server.data, names[-1]).stderr
+                said = server.log() + by_command
+                explained += by_command.count(" stays, because ")
+            unknown = re.search(r"don't belong to any database on the server's list: ([\d, ]+)", said)
+            named = set(unknown[1].split(", ")) if unknown and how != "a stop" else set()
+            missing = [f.name for f in folders if f"databases/{f.name} stays, because" not in said and f.name not in named]
+            check(not missing, f"after {how}, nobody said why these stay: {missing}. It said: {said[-1500:]}")
+    check(explained >= 5, f"the command only had {explained} folders to explain, and that always fits")
 
 
 def busy_disk(program):
@@ -1015,7 +1051,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, log_limits, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
 
 
 def main():
