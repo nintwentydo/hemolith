@@ -23,8 +23,8 @@ To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives
 **The last line of its log is `Stopped` if all went well.** Otherwise the last line says what went wrong, and the server ends with 1. Nothing comes after it. If the last line is something else, the server hasn't ended yet, it was killed, or whatever takes its log was too slow for the end of it.
 
 - **If you're in a hurry,** send `SIGTERM` a second time. The server gives up on running requests, and doesn't begin to tidy up another database. You lose nothing, and only the next start takes longer.
-- **If a long read or a disk holds it up,** it doesn't wait for ever. About 5 seconds after those 10 it ends with 1, and its log says what it was waiting for. If a disk hangs while the databases close, that takes about 20 seconds, and one more for each database. If the log itself goes to a disk that hangs, the server ends with 1 before it has closed its databases, and the next start has more to read back. It's as safe as [a crash](#after-a-crash).
-- **If a disk has failed,** and the server couldn't close a database properly, its last line says which one, and it ends with 1. Everything that was answered as saved is safe, but some of the latest changes may only be in that database's log files. Keep all its files together, and don't change or remove any of them until the server has started again. Otherwise the newest changes can be gone [without a word](differences.md#known-faults). You can copy the whole folder.
+- **If a long read or a disk holds it up,** it doesn't wait for ever. About 5 seconds after those 10 it ends with 1, and its log says what it was waiting for. If a disk hangs while the databases close, that takes about 20 seconds, and one more for each database. The server can't know then if another disk has failed too, so if anything isn't on ext4 or XFS, its last line says to [copy the whole folder first](#which-disks). If the log itself goes to a disk that hangs, the server ends with 1 before it has closed its databases, and the next start has more to read back. It's as safe as [a crash](#after-a-crash).
+- **If a disk has failed,** and the server couldn't close a database properly, its last line says which one, and it ends with 1. If that isn't on ext4 or XFS, [copy it before you do anything else](#which-disks). On those two, everything that was answered as saved is safe, but some of the latest changes may only be in that database's log files. Keep all its files together, and don't change or remove any of them until the server has started again. Otherwise the newest changes can be gone [without a word](differences.md#known-faults). You can copy the whole folder.
 - **A service manager has to allow for that.** With systemd and up to 20 databases, `TimeoutStopSec=60` is enough. If you've raised `stop_time_ms`, add as much to that.
 
 ## Settings
@@ -60,9 +60,19 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 
 ## Which disks
 
-**Use ext4 or XFS.** On those we tested what's left after a disk has failed to save something. On any other file system, such as btrfs or ZFS, Hemolith refuses to make a database. If the disk fails to save something there, a database could be lost the next time it's opened, and the server opens it again by itself. So keep backups.
+**Use ext4 or XFS.** On those we tested what's left after a disk has failed to save something. On any other file system, such as btrfs or ZFS, Hemolith refuses to make a database. If the disk fails to save something there, a database could be lost the next time it's opened.
 
-To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning.
+To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning. Keep backups. **On such a disk, one error while something is being written keeps the database shut until you start the server again,** as below. A full disk can do that too.
+
+**If the disk fails to save something on a file system like that, the server leaves the database shut.** On ext4 and XFS it opens it again by itself. Here, Linux may say with the next write that it lost an earlier one, or show something that it never saved. So requests to it get `database_unavailable`, and the log says which folder it is. If there are too many for one line, stop the server: its last line names every one. The other databases go on. Then do this, in this order:
+
+1. **Copy that folder to another disk.** Go to where you want the copy, and run `cp -aL FOLDER COPY && find COPY -exec sync {} + && sync .`. COPY has to be a name that isn't there yet. If any of it fails, don't trust the copy. [A copy of the folder](#a-copy-of-the-folder) says why each part is there. This time the server can go on running, because it doesn't touch that folder any more. Linux may still have changes in memory that never got to the disk. The copy saves what's left of those, and step 3 takes them away.
+2. **Stop the server, and read its last line.** Another disk may have failed since. If the line names a folder that you haven't copied, copy that one too.
+3. **Restart the computer if you can,** once the copy is finished. If you only restart the server, Linux still shows what it never saved, and opening the database on top of that is what can lose it. Restarting a container does no more than that. If the server starts by itself when the computer does, that's step 4.
+4. **Start the server, and look at the database before anyone changes it.** Ask it for the last changes that you know of.
+5. **If it doesn't open, or something is missing,** stop the server again. Move the folder somewhere else, and put a copy of your copy in its place, on a disk that works. Then start the server.
+
+If the folder is `users`, that's the server's own small database. Logins and queries still work, and changes to users and databases are refused with `not_saved`. The steps are the same.
 
 With Docker, keep the folder in a volume. What's outside one is usually on `overlayfs`, and that's refused too.
 
@@ -84,7 +94,7 @@ Each connection and each database needs a few open files, and Linux limits how m
 
 A new database takes about 50 MB, even when it's empty. Most of that is two log files and a data file, which start at 16 MB each. They all grow in steps of 16 MB when they need to.
 
-When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
+When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. (On a disk that isn't ext4 or XFS, the database [may shut](#which-disks) instead.) If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
 
 Make room on the disk then. A little space is kept back for requests that only delete rows or drop things. So a small one may still work, but a big one can be refused as well.
 
@@ -236,7 +246,7 @@ Without that, you get `unknown_host`. The check is there so that a web page can'
 
 One database in trouble doesn't stop the others.
 
-- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again.
+- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again. Nor does it if the disk has failed to save something and isn't [ext4 or XFS](#which-disks).
 - **Its disk doesn't answer, and gives no error.** Requests that need it wait until it does, whatever their time limit, and new ones soon get `too_busy`. The other databases go on. If it happens while the server starts, it runs without that database, and opens it once the disk answers.
-- **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `"maybe_done":true`.
+- **Its disk fails while the server is running.** The server closes the database and opens it again by itself, but only on ext4 and XFS. Anywhere else it [stays shut](#which-disks). A change that was being saved gets an error with `"maybe_done":true`.
 - **Its disk fails just as you make it or remove it.** If the answer has `"maybe_done":true`, nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.

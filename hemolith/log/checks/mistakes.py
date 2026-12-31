@@ -116,6 +116,8 @@ MISTAKES = [
 
     # Switching and starting.
     ("uses the old file again when the new root isn't safe", 'ordinary', [(LOG, 'errdefer stop(log, .None)', 'errdefer log.state.with { mut s => s.root = mark.generation; s.switching = false }')]),
+    ("grows after a note that nobody flushed", 'errors', [(LOG, 'if has_note { flush(fd)? }', 'if false && has_note { flush(fd)? }')]),
+    ("flushes before it grows even if there's no note", 'errors', [(LOG, 'has_note: s.next_block > s.safe_blocks }', 'has_note: true }')]),
     ("a switch doesn't flush the old file", 'power', [(LOG, FLUSH, 'if !t.records.is_empty() && !t.switched { flush(fd)? }')]),
     ("finishes another log's switch", 'ordinary', [(LOG, 'if from != log.id { stop(log, .None) }', 'let _ = from')]),
     ('starts writing before the new root is safe', 'ordinary', [

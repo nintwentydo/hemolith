@@ -260,7 +260,7 @@ def no_rush(program, *_):
                 c.manage("create_user", user="late", password="a-long-enough-password")
                 break
             except Refused as e:
-                need("kept failing" not in str(e), f"25 requests in a row were enough to give up on the disk: {e}")
+                need("won't try it again" not in str(e), f"25 requests in a row were enough to give up on the disk: {e}")
                 need(time.monotonic() - started < 90, f"the disk has worked for 90 s, and it's still {e}")
                 time.sleep(0.1)
         print(f"  saved again {time.monotonic() - started:.1f} s after the disk worked")

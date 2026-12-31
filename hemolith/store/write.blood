@@ -360,9 +360,8 @@ fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64
     } catch { e => { undo(store, sealed); if e == Error.Stopped { store.stop() }; fail e } }
     // Nobody can move the log on to its other file while this write has the turn, so these look at the right one.
     store.keep_in_step(log.used())
-    let looked = try store.look_at_sizes(log.used())
+    store.look_at_sizes(log)
     store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
-    if looked.is_err() { store.stop(); fail Error.Stopped }
     logged
 }
 

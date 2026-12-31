@@ -280,7 +280,7 @@ fn disk_error(e: std.sys.IoError) -> Error { if is_full(e.kind) { .DiskFull } el
 /// Linux's code for a disk quota that has run out, or macOS's.
 priv const EDQUOT: i32 = if std.os.linux() { 122 } else { 69 }
 /// Whether a write ran out of room. Never ask this about a flush.
-fn is_full(k: std.sys.IoKind) -> bool { k is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
+pub fn is_full(k: std.sys.IoKind) -> bool { k is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
 
 /// Runs `body` with the desk, while nobody else can use it. It must not reach the disk, and it can't fail: in Blood 0.0.27 that would
 /// skip giving the turn back.
@@ -396,8 +396,12 @@ pub fn Store.warning(s: Store) -> Option<str> {
     let .Some(.UnprovenDisk { kind, reads_directly }) = s.core.warning else { return .None }
     let name = hemolith.direct.name_of(kind)
     let what = if reads_directly { "where Hemolith hasn't been tested" } else { "which doesn't read straight from the disk when it's asked to" }
-    .Some("is on $name, $what. If the disk fails to save something, everything in it could be lost the next time it's opened, and the server does that by itself. Keep backups.")
+    .Some("is on $name, $what. If the disk fails to save something, everything in it could be lost the next time it's opened. Keep backups.")
 }
+
+/// Whether the database in `folder` is on a disk where a failed flush was tested. It doesn't have to be open. If it isn't tested, **don't open it
+/// again after the disk has failed** before somebody has copied its files. If Linux can't say what kind of disk it is, this is false.
+pub fn is_on_proven_disk(folder: str) -> bool needs { std.sys.Fs, hemolith.direct.Disk } { doubt_about_files(folder).is_none() }
 
 /// How many times anyone has looked for a page, since the database was opened: those that found it in memory, and those that didn't.
 pub fn Store.page_looks(s: Store) -> (u64, u64) {
