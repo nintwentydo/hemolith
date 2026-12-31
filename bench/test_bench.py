@@ -786,6 +786,34 @@ class Page(unittest.TestCase):
         self.assertEqual(rows_of(bench.page(run | {"wanted": before["wanted"]}, before)[0], "hemolith insert_order, 1"),
                          [["hemolith insert_order, 1", "nobody counted", "9.0 ms", "none in 10 s", "500,123", "9.0 ms", "none in 10 s"]])
 
+    def test_a_second_way_to_ask_the_same_server(self):
+        runs = [a_run(speed, ("hemolith", "hemolith-by-hand", "postgres")) for speed in (150, 100)]
+        for run in runs:
+            run["databases"]["hemolith-by-hand"] |= {"label": "By hand", "same_server_as": "hemolith"}
+        for m in runs[0]["results"]:
+            if m["database"] == "postgres":
+                m["repeats"][0]["per_second"] = 100
+        text, good = bench.page(*runs)
+        self.assertTrue(good, text)
+        self.assertEqual([r[1:] for r in rows_of(text, "order_by_id, 8")], [["100", "150", "+50%", "faster"] * 2 + ["100", "100", "+0%"]])
+        self.assertIn("Of 8 speeds, 4 are faster", text)  # those of Hemolith, in both ways
+        self.assertNotIn("Careful", text)  # so nothing here says that the machine has changed
+        text, good = bench.page(runs[0])
+        self.assertEqual(rows_of(text, "order_by_id, 8"), [["order_by_id, 8", "150", "1.50", "150", "1.50", "100", "1.50"]])
+        self.assertIn("\n- By hand: hemolith-by-hand is asked nicely.", text)
+
+    def test_the_server_is_known_through_either_way_to_ask_it(self):
+        def run(*dbs, **server):
+            r = a_run(100, dbs)
+            for name in dbs:
+                r["databases"][name] |= {"image": "i", "settings_files": "s"} | server | ({"same_server_as": "hemolith"} if name == "hemolith-by-hand" else {})
+            return r
+
+        both, one, other = ("hemolith", "hemolith-by-hand"), ("hemolith-by-hand",), ("hemolith",)
+        for now, before in ((one, one), (one, both), (other, both), (one, other), (both, both)):
+            self.assertNotIn("Careful: Hemolith's", bench.page(run(*now), run(*before))[0], (now, before))
+            self.assertIn("**Careful: Hemolith's base image and settings or queries changed too,**", bench.page(run(*now), run(*before, image="old", settings_files="old"))[0], (now, before))
+
     def test_a_void_figure_shows_nowhere_and_ends_as_a_failure(self):
         for which in ("now", "before"):
             runs = {"now": a_run(100), "before": a_run(100)}
@@ -989,6 +1017,27 @@ class Runs(Quiet):
         self.did.clear()
         self.assertEqual(self.go("--wait", steps={"load": broken})[0], 1)  # there's nothing to time, so there's nothing to wait for
         self.assertNotIn(("waits",), self.did)
+
+    def test_a_second_way_to_ask_is_only_timed_if_somebody_wants_it(self):
+        by_hand = {"name": "hemolith-by-hand", "label": "By hand", "image": "i", "is_database": True, "cannot": {"filtered_route": "it can't"}, "program": "p", "same_server_as": "hemolith"}
+        self.patch(sys.modules[__name__], "SPEC", SPEC | {"databases": [SPEC["databases"][0], by_hand, *SPEC["databases"][1:]]})
+        code, run, _ = self.go()
+        self.assertEqual((code, list(run["databases"])), (0, ["hemolith", "postgres"]))
+        for chosen in ("hemolith,hemolith-by-hand,postgres", "hemolith-by-hand"):
+            self.did.clear()
+            code, run, text = self.go("--db", chosen)
+            self.assertEqual((code, list(run["databases"])), (0, chosen.split(",")), text)
+            self.assertEqual(sorted(w for ws in self.timed("hemolith-by-hand") for w in ws), sorted(w for w in WORKLOADS if w != "filtered_route"))
+            self.assertEqual(run["program"]["commit"], "0123456789abcdef")  # its server is Hemolith's, so that has to be built
+            mine = run["databases"]["hemolith-by-hand"]
+            self.assertEqual((mine["same_server_as"], mine["settings_files"]), ("hemolith", bench.folder_id(os.path.join(bench.HERE, "settings", "hemolith"))))
+        # Beside an earlier run, it's no other database that only does a few things and has to be as it was.
+        before = self.whole(databases=self.theirs() | {"hemolith-by-hand": self.theirs()["hemolith"] | {"image": "x", "settings_files": "x", "same_server_as": "hemolith"}})
+        before["results"] += [m | {"database": "hemolith-by-hand"} for m in before["results"] if m["database"] == "hemolith"]
+        self.did.clear()
+        code, run, text = self.go("--clients", "1,8", "--db", "hemolith,hemolith-by-hand", "--opt", "log_mb=64", before=before)
+        self.assertEqual((code, len([w for ws in self.timed("hemolith-by-hand") for w in ws])), (0, 13), text)
+        self.assertIn("options, which may change the other databases too", self.go("--db", "hemolith-by-hand,postgres", "--opt", "log_mb=64", before=before)[0])
 
     def test_no_turn_with_the_lock_is_too_long(self):
         for preset, size in (("again", "small"), ("final", "small"), ("again", "large")):
@@ -1224,6 +1273,24 @@ class Steps(AStep):
         self.b.ask = lambda db, command, *a, **k: {"orders": 4, "likes": 2} if command == "totals" else {}
         self.assertEqual(self.fails("has the wrong rows", self.b.load, self.db), "totals are off by {'orders': -1}")
 
+    def test_the_same_server_is_loaded_once_for_both_ways_to_ask_it(self):
+        by_hand, asked = self.db | {"name": "hemolith-by-hand", "same_server_as": "hemolith"}, []
+        bench.write(os.path.join(self.b.pool, "totals.json"), '{"orders": 5}')
+        self.b.run["databases"]["hemolith-by-hand"] = {}
+        self.b.ask = lambda db, command, *a, **k: asked.append((db["name"], command)) or ({"orders": 5} if command == "totals" else {})
+        self.assertEqual(self.b.loaded(by_hand), self.b.loaded(self.db))
+        self.b.load(self.db)
+        self.b.load(by_hand)
+        self.assertEqual(asked, [("hemolith", "load"), ("hemolith", "totals")])
+        self.assertEqual([bool(d.get("load")) for d in self.b.run["databases"].values()], [True, False])
+        self.b.size = "small"  # and if it comes first, or alone, it loads them itself
+        os.makedirs(self.b.pool)
+        bench.write(os.path.join(self.b.pool, "totals.json"), '{"orders": 6}')
+        self.fails("has the wrong rows", self.b.load, by_hand)
+        self.assertEqual(asked[2:], [("hemolith-by-hand", "load"), ("hemolith-by-hand", "totals")])
+        self.assertIn("asks the same server as hemolith, and that one couldn't be loaded", self.fails("never started", self.b.load, self.db))
+        self.assertEqual(len(asked), 4)
+
     def test_the_balance_after_writing(self):
         ledger = os.path.join(self.dir, "ledger.json")
         bench.write(ledger, '{"unknown": 2}')
@@ -1261,9 +1328,10 @@ class Steps(AStep):
         with self.assertRaises(bench.Trouble) as e, bench.Bench.server(self.b, self.db, self.dir, "0"):
             pass
         self.assertIn("another server already answers on its port", e.exception.why)
-        with bench.only_us(f"hemolith {self.b.args.port_shift}"), self.assertRaises(bench.Trouble) as e, bench.Bench.server(self.b, self.db, self.dir, "0"):
-            pass
-        self.assertIn("another run is using its port", e.exception.why)
+        for db in (self.db, self.db | {"name": "hemolith-by-hand", "same_server_as": "hemolith"}):
+            with bench.only_us(f"hemolith {self.b.args.port_shift}"), self.assertRaises(bench.Trouble) as e, bench.Bench.server(self.b, db, self.dir, "0"):
+                pass
+            self.assertIn("another run is using its port", e.exception.why)
         self.assertEqual([c for c in started if c[0] == "docker"], [])
 
     def test_a_copy_has_logs_of_its_own_and_goes_away(self):
