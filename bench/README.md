@@ -42,9 +42,12 @@ changed, so if their figures have, the machine isn't as it was, and the page say
 - **Only like is compared with like.** If the data, the questions, the time limit, the cores, or another database's version or settings differ, the run
   doesn't start. If Hemolith's own settings or the client differ, the page says so, because those may be what's being tried. If the options of the two
   runs differ, Hemolith can only be timed alone.
+- **A question that was asked in another way isn't compared.** The page says which one, and the run ends with 1. Each result says how it was asked, if
+  there has been more than one way. Older results don't, so Hemolith's `friend_feed` can't be compared with those. Everything else can.
 - **The timings are shorter than in `final`:** 3 repeats of 5 seconds for reads, and 3 of 10 for writes.
 
-**It ends with 0 only if every figure that was asked for is there and can be used,** also in the earlier run. The page lists what's missing first.
+**It ends with 0 only if every figure that was asked for is there and can be used,** also in the earlier run, and can be compared with it. The page lists what's
+missing first.
 
 **If other people need the machine,** add `--wait`. The run then builds, loads and checks everything, says `READY TO TIME`, and waits until there's a file
 called `go` in its folder. The machine only has to be quiet from then on.

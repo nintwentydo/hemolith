@@ -874,9 +874,14 @@ def cell(m):
     return "–" if m is None else "void" if m["void"] else rate(speed(m)) + ("~" if m["notes"] else "")
 
 
+def way(m):
+    """How a question was asked, if it has been asked in more than one way. The client says so beside the settings. Older results don't, so they never match newer ones."""
+    return (m.get("settings") or {}).get(m["workload"])
+
+
 def change(old, new, write_):
     """How much faster or slower, and a word for it if that's more than chance."""
-    if not old or not new or old["void"] or new["void"] or not speed(old) or not speed(new):
+    if not old or not new or old["void"] or new["void"] or not speed(old) or not speed(new) or way(old) != way(new):
         return "–", ""
     x, y = speed(old), speed(new)
     word = "" if max(x, y) / min(x, y) - 1 <= MEANS_NOTHING["writes" if write_ else "reads"] else "faster" if y > x else "SLOWER"
@@ -899,10 +904,12 @@ def missing(run, counts, wanted, when):
 
 
 def page(run, before=None):
-    """The page for a run, and whether every figure that was asked for is there and can be used, also in the earlier run."""
+    """The page for a run, and whether every figure that was asked for is there and can be used, also in the earlier run, and can be compared with it."""
     counts, dbs, writes, asked = run["clients"], run["databases"], run["writes"], list(dict.fromkeys(w for ws in run["wanted"].values() for w in ws))
     new, old = ({(m["database"], m["workload"], m["clients"]): m for m in r["results"]} for r in (run, before or {"results": []}))
     bad = missing(run, counts, run["wanted"], "") + (missing(before, counts, run["wanted"], "before: ") if before else [])
+    bad += dict.fromkeys(f"{db}: {w} can't be compared, because it was asked in another way. Before: {way(old[db, w, n]) or 'nobody kept a note'}. Now: {way(x) or 'nobody kept a note'}"
+                         for (db, w, n), x in new.items() if (db, w, n) in old and way(old[db, w, n]) != way(x))
     out = ["# Hemolith timed again" if before else "# How fast each database is", ""]
     if run["preset"] == "try":
         out += ["**This is a rehearsal, to see that everything works. Don't use its figures.**", ""]
