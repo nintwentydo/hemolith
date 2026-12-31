@@ -162,6 +162,33 @@ test "odd: a cache bigger than the memory there is gets refused" {
     }
 }
 
+test "odd: only a part of the groups can be seen, and another program's limit doesn't count" {
+    // Which part, the group this runs in, which groups have a limit, and what's left. The computer has 9,216,000 bytes.
+    let cases: Vec<(str, str, Vec<(str, str)>, u64)> = [
+        ("/", "/jobs/db", [("/jobs/db", "7000000\n")], 7_000_000),
+        ("/jobs", "/jobs/db", [("/db", "7000000\n"), ("/jobs/db", "4000000\n")], 7_000_000),
+        ("/jobs", "/jobs/db", [("", "6000000\n"), ("/db", "7000000\n")], 6_000_000),
+        ("/jobs/db", "/jobs/db", [("", "6000000\n"), ("/jobs/db", "4000000\n")], 6_000_000),
+        // It starts with the same letters, and it's another one.
+        ("/jobs", "/jobs2/db", [("", "6000000\n"), ("/db", "4000000\n"), ("2/db", "4000000\n")], 9_216_000),
+        ("/jobs", "/web/db", [("", "6000000\n"), ("/web/db", "4000000\n")], 9_216_000),
+        ("/../..", "/db", [("", "6000000\n"), ("/db", "4000000\n")], 6_000_000),
+    ]
+    for (top, mine, limits, want) in cases {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/proc/self")?
+            std.sys.Fs.write("/proc/meminfo", std.bytes.of_str("MemTotal:       9000 kB\n"))?
+            std.sys.Fs.write("/proc/self/cgroup", std.bytes.of_str("0::$mine\n"))?
+            std.sys.Fs.write("/proc/self/mountinfo", std.bytes.of_str("22 28 0:20 / /sys rw - sysfs sysfs rw\n30 22 0:27 $top /sys/fs/cgroup ro,nosuid shared:8 - cgroup2 cgroup2 rw\n31 28 0:9 /no /tmp rw - tmpfs tmpfs rw\n"))?
+            for (group, limit) in limits {
+                std.sys.Fs.make_dir_all("/sys/fs/cgroup$group")?
+                std.sys.Fs.write("/sys/fs/cgroup$group/memory.max", std.bytes.of_str(limit))?
+            }
+            std.test.assert_eq("in $mine, seeing $top", memory_here(), .Some(want))
+        }
+    }
+}
+
 test "odd: the lowest limit of the group this runs in, or any group around it, is what there is" {
     // Which groups have a limit, and what's left. The computer has 9,216,000 bytes.
     let cases: Vec<(str, Vec<(str, str)>, u64)> = [

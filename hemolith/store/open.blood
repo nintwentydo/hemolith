@@ -106,12 +106,12 @@ priv fn within_reason(o: Options) -> Options {
 /// a limit in systemd.
 ///
 /// Linux keeps such limits on groups of programs, and a group is in another group, up to the one that has everything. Each of them can
-/// have a limit, and whichever is reached first counts. A container only sees the groups that are its own, and to it the top one is the
-/// container. If one of them can't be read, there may be less memory than this says.
+/// have a limit, and whichever is reached first counts. To a container, the top one it sees is usually the container. If one of them can't
+/// be read, there may be less memory than this says.
 pub fn memory_here() -> Option<u64> needs { std.sys.Fs } {
     let least = std.u64.MAX
     if number_in("/proc/meminfo", "MemTotal:") is .Some(kb) { least = kb.saturating_mul(1024) }
-    let group = group_here()
+    let group = group_here() ?? { return if least == std.u64.MAX { .None } else { .Some(least) } }
     loop {
         if number_in("/sys/fs/cgroup$group/memory.max", "") is .Some(bytes) { least = std.num.min(least, bytes) }
         let parent = group.rfind("/") ?? { break }
@@ -120,17 +120,36 @@ pub fn memory_here() -> Option<u64> needs { std.sys.Fs } {
     if least == std.u64.MAX { .None } else { .Some(least) }
 }
 
-/// The group that this program is in, such as `/system.slice/hemolith.service`. Empty for the top one, or if Linux doesn't say.
-priv fn group_here() -> str needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("/proc/self/cgroup") ?? { return "" }
+/// Where the group that this program is in can be found under `/sys/fs/cgroup`, such as `/system.slice/hemolith.service`. Empty for the
+/// top one, or if Linux doesn't say. `.None` if the groups that can be seen there are other programs'.
+priv fn group_here() -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/cgroup") ?? { return .Some("") }
+    let top = top_group()
     for line in text.lines() {
         // Lines with another number are from the older kind of groups, which work in another way.
         if !line.starts_with("0::/") { continue }
-        // Exactly as it's there, because a name can end with a space. One that goes up from the top isn't in this container.
-        let group = line[3..line.len()]
-        return if group == "/" || "$group/".contains("/../") { "" } else { group.clone() }
+        // Exactly as it's there, because a name can end with a space.
+        let group = line[3..line.len()].clone()
+        // If this program was moved out of its container's groups, or the top is from outside of them, there's no telling which it's in. That
+        // goes for a top with a backslash too, because that's how Linux writes odd letters. The top one is around it then.
+        if "$group/".contains("/../") || top.starts_with("/..") || top.contains("\\") { return .Some("") }
+        if group == top { return .Some("") }
+        if top == "/" { return .Some(group) }
+        return if group.starts_with("$top/") { .Some(group[top.len()..group.len()].clone()) } else { .None }
     }
-    ""
+    .Some("")
+}
+
+/// Which group is at the top of `/sys/fs/cgroup`. It's nearly always `/`, but a container can be shown only a part.
+priv fn top_group() -> str needs { std.sys.Fs } {
+    let top = "/"
+    let text = std.sys.Fs.read_text("/proc/self/mountinfo") ?? { return top }
+    for line in text.lines() {
+        // The fourth part is the group and the fifth is where it is. The kind comes after a dash. If there are two, the later one hides the other.
+        let parts = line.split(" ")
+        if parts.len() > 4 && parts[4] == "/sys/fs/cgroup" && line.contains(" - cgroup2 ") { top = parts[3].clone() }
+    }
+    top
 }
 
 /// The number that comes after `label` in one of Linux's own files. Nothing if there's no such file or number.

@@ -115,6 +115,8 @@ def main():
     options.add_argument("--program")
     options.add_argument("--only", default="")
     given = options.parse_args()
+    if not any(given.only in what for what, *_ in COSTLY):
+        sys.exit(f"nothing here has '{given.only}' in its name")
     program, problems = Path(given.program or build()).resolve(), []
     with Real(program, ("shop", "other"), cache_mb=16, memory_mb=MEMORY_MB) as server:
         server.start()
@@ -152,13 +154,16 @@ def main():
             ends, slowest, lock = collections.Counter(), [0], threading.Lock()
 
             def one(i):
-                mine = server.client(timeout=60)
-                for k in range(3):
-                    end, took = ask(mine, *COSTLY[(i + k * 7) % len(COSTLY)][1:])
-                    with lock:
-                        ends[end] += 1
-                        slowest[0] = max(slowest[0], took)
-                mine.close()
+                try:
+                    mine = server.client(timeout=60)
+                    for k in range(3):
+                        end, took = ask(mine, *COSTLY[(i + k * 7) % len(COSTLY)][1:])
+                        with lock:
+                            ends[end] += 1
+                            slowest[0] = max(slowest[0], took)
+                    mine.close()
+                except Exception as e:  # Nobody else would hear of it.
+                    problems.append(f"40 at once: number {i} got no proper answer: {type(e).__name__} {e}")
             many = [threading.Thread(target=one, args=(i,)) for i in range(40)]
             for t in many:
                 t.start()
@@ -168,6 +173,8 @@ def main():
             time.sleep(1)
             _, after = peak(pid)
             print(f"  40 at once, three times: {dict(ends)}, the slowest after {slowest[0]:.1f} s, {most - start:.0f} MB more at most, {after - start:.0f} MB more a second later")
+            if sum(ends.values()) != 120:
+                problems.append(f"40 at once: {sum(ends.values())} of 120 requests got an answer")
             if odd := set(ends) - KNOWN_ENDS - {"answered"}:
                 problems.append(f"40 at once: some ended with {odd}")
             if slowest[0] > LIMIT + SLACK:
@@ -178,6 +185,8 @@ def main():
                 problems.append(f"a second after 40 at once, the server still had {after - start:.0f} MB more than before")
         neighbour.over = True
         neighbour.join(30)
+        if neighbour.is_alive() or not neighbour.count:
+            problems.append("the other database: somebody still waits for an answer")
         print(f"  the other database answered {neighbour.count} small requests meanwhile, the slowest after {neighbour.slowest:.2f} s")
         problems += [f"the other database: {what}" for what in neighbour.wrong[:3]]
         if neighbour.slowest > SLACK:

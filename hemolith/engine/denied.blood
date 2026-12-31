@@ -1,29 +1,44 @@
 // Naming the file that this program isn't allowed to use. Linux only says "Permission denied", and that leaves someone to look through
 // all of them.
+//
+// This looks again after something was refused, so it can find another file than the one that was. That one is in the way too. Folders that
+// can't be listed come last, because a file in one can still be opened by its name.
 namespace hemolith.engine
 
 /// The files of each database, and of the small one.
 priv const FILES: [str; 4] = ["lock", "data", "log0", "log1"]
 
-/// The first thing in a server's folder that has to be right for it to start and that this program may not use. `.None` if it may use all
-/// of those.
-pub fn first_denied(folder: str) -> Option<str> needs { std.sys.Fs } {
-    if is_folder_denied(folder) { return .Some(folder.clone()) }
-    if is_file_denied("$folder/lock") { return .Some("$folder/lock") }
-    denied_in(own_folder(folder))
+/// What to add to a message about a server that can't start, because this program isn't allowed to use something in its folder.
+pub fn denied_at_start(folder: str) -> str needs { std.sys.Fs } {
+    let own = own_folder(folder)
+    if denied_in(folder, ["lock"]) is .Some(path) { return say_denied(path) }
+    if denied_in(own, FILES) is .Some(path) { return say_denied(path) }
+    for f in [own, folder.clone()] { if !can_list(f) { return say_denied(f) } }
+    say_denied("$folder and everything in it")
 }
 
-/// The same for the folder of one database.
-fn denied_in(folder: str) -> Option<str> needs { std.sys.Fs } {
-    if is_folder_denied(folder) { return .Some(folder.clone()) }
-    for name in FILES { if is_file_denied("$folder/$name") { return .Some("$folder/$name") } }
+/// The same for one database of a server that runs. People who only use the database get this too, so it doesn't say where the server's
+/// folder is.
+fn Engine.denied_too(e: Engine, number: u32) -> str needs { std.sys.Fs } {
+    let (all, folder) = ("${e.folder}/databases", e.database_folder(number))
+    let path = if !can_enter(all) { all } else { match denied_in(folder, FILES) {
+        .Some(path) => path,
+        .None => if can_list(folder) && !can_list(all) { all } else { folder },
+    } }
+    say_denied(path.strip_prefix("${e.folder}/") ?? path)
+}
+
+/// The first of these files that this program may not use, or the folder that they're in.
+priv fn denied_in(folder: str, files: [str]) -> Option<str> needs { std.sys.Fs } {
+    if !can_enter(folder) { return .Some(folder.clone()) }
+    for name in files { if is_file_denied("$folder/$name") { return .Some("$folder/$name") } }
     .None
 }
 
-/// Whether this program can't see what's in a folder, or can't go into it. Those are two different permissions.
-fn is_folder_denied(folder: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.list(folder)) is .Err(std.sys.IoError { kind: .Denied, .. }) || (try std.sys.Fs.stat("$folder/.")) is .Err(std.sys.IoError { kind: .Denied, .. })
-}
+/// Whether this program may open what's in a folder. Seeing which files there are is another permission.
+priv fn can_enter(folder: str) -> bool needs { std.sys.Fs } { !((try std.sys.Fs.stat("$folder/.")) is .Err(std.sys.IoError { kind: .Denied, .. })) }
+
+priv fn can_list(folder: str) -> bool needs { std.sys.Fs } { !((try std.sys.Fs.list(folder)) is .Err(std.sys.IoError { kind: .Denied, .. })) }
 
 priv fn is_file_denied(path: str) -> bool needs { std.sys.Fs } {
     match move (try std.sys.Fs.open(path, .ReadWrite)) {
@@ -32,5 +47,4 @@ priv fn is_file_denied(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// What to add to a message about a disk error, once it's known which file it's about.
-pub fn say_denied(path: str) -> str { ". The user that runs this has to be able to read and write $path, and to go into it if it's a folder" }
+priv fn say_denied(path: str) -> str { ". The user that runs this has to be able to read and write $path, and to go into it if it's a folder" }

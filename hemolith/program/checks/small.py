@@ -18,6 +18,7 @@ import argparse
 import collections
 import os
 import random
+import shlex
 import signal
 import subprocess
 import sys
@@ -60,7 +61,7 @@ class Small(Real):
             subprocess.run(["systemctl", "--user", "--runtime", "set-property", group, f"MemoryMax={limit_mb}M", "MemorySwapMax=0"], check=True)
             limits = []
         wrapper = self.folder / "in-a-group"
-        wrapper.write_text(f"#!/bin/sh\nexec systemd-run --user --scope --quiet --collect --slice={group} {' '.join(limits)} {self.program} \"$@\"\n")
+        wrapper.write_text(f"#!/bin/sh\nexec systemd-run --user --scope --quiet --collect --slice={group} {' '.join(limits)} {shlex.quote(str(self.program))} \"$@\"\n")
         wrapper.chmod(0o755)
         self.program = wrapper
 
@@ -75,6 +76,8 @@ def seen(program, _):
             while server.alive() and not server.find_port() and time.monotonic() < until:
                 time.sleep(0.02)
             is_listening = "Listening on" in server.log()
+            if limit and is_listening and server.log().find(warning) > server.log().index("Listening on"):
+                problem(f"{where}, the warning only comes once the databases are open: {server.log()[-500:]}")
             if (warning in server.log()) != bool(limit) or not limit and not is_listening:
                 problem(f"{where}, the log says '{server.log()[-500:]}', and the server {'runs' if server.alive() else f'ended with {server.process.returncode}'}")
             # With a limit, Linux may have stopped it by now, and that's not what this is about.

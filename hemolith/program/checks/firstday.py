@@ -57,8 +57,8 @@ def ran(program, *words, before=(), timeout=30):
 
 
 def names(text, want):
-    """Whether these words are in it. A path has to be the whole path, and not the start of a longer one."""
-    return re.search(re.escape(str(want)) + r"(?![\w/-])", text) if isinstance(want, Path) else want in text
+    """Whether these words are in it. A path has to be the whole path, and not a part of a longer one."""
+    return re.search(r"(?<![\w/.-])" + re.escape(str(want)) + r"(?![\w/-]|\.\w)", text) if isinstance(want, Path) else want in text
 
 
 def says(what, got, *wants):
@@ -70,12 +70,12 @@ def says(what, got, *wants):
 
 
 def filled(program, databases=("shop", "other")):
-    """A server with a row in each database, that has been stopped."""
+    """A server with a row in each database, 1 in the first and 2 in the second, that has been stopped."""
     server = Real(program, databases, cache_mb=8)
     server.start()
     c = server.client()
-    for name in databases:
-        c.ask("create table T (n int unique); insert into T set n = 1", database=name)
+    for n, name in enumerate(databases, 1):
+        c.ask(f"create table T (n int unique); insert into T set n = {n}", database=name)
     c.close()
     need(server.stop() == 0, "it didn't stop cleanly")
     return server
@@ -84,10 +84,12 @@ def filled(program, databases=("shop", "other")):
 def still_right(server, what, databases=("shop", "other")):
     server.start()
     c = server.client()
-    for name in databases:
-        need(c.ask("select n from T", database=name)["rows"] == [[1]], f"{what}: '{name}' doesn't have its row any more")
+    for n, name in enumerate(databases, 1):
+        need(c.ask("select n from T", database=name)["rows"] == [[n]], f"{what}: '{name}' doesn't have its row any more")
     c.close()
     need(server.stop() == 0, f"{what}: it didn't stop cleanly afterwards")
+    code, listed = ran(server.program, "databases", server.data)
+    need(code == 0 and sorted(listed.split()) == sorted(databases), f"{what}: these databases are there now: {listed}")
 
 
 def nothing(program, base):
@@ -133,11 +135,12 @@ def denied(program, base):
                             try:
                                 got = c.ask("select n from T", database=database)["rows"]
                             except Refused as e:
-                                got = e.code
+                                got, said = e.code, e.error["message"]
                             is_shut = number in (None, str(k))
-                            need(got == ("database_unavailable" if is_shut else [[1]]), f"{what}: a read of '{database}' gave {got}")
+                            need(got == ("database_unavailable" if is_shut else [[k]]), f"{what}: a read of '{database}' gave {got}")
+                            need(not is_shut or str(server.data) not in said, f"{what}: whoever uses the database is told where the server's folder is: {said}")
                         until = time.monotonic() + 5
-                        while not any("Permission denied" in line and names(line, path) for line in server.log().splitlines()):
+                        while not any("Permission denied" in line and names(line, name) for line in server.log().splitlines()):
                             need(time.monotonic() < until, f"{what}: the log doesn't name it. It says: {server.log()[-500:]}")
                             time.sleep(0.02)
                         c.close()
@@ -166,7 +169,7 @@ def twice(program, base):
         for what, words in (("a second server", ("serve", server.data, "port=0")), ("one through a link", ("serve", link, "port=0")), ("a command", ("databases", server.data)),
                             ("making a database", ("create-database", server.data, "new")), ("setup", ("setup", server.data, "bob"))):
             says(what, ran(program, *words), "another server or command is using this folder")
-        need(server.client().value("select count(*) as n from T") == 1, "the first server lost its row")
+        need(server.client().value("select n from T") == 1, "the first server lost its row")
         need(server.stop() == 0, "the first server didn't stop cleanly")
         # Another server's folder, with this one's database in it.
         two = base / "two"
@@ -182,7 +185,9 @@ def twice(program, base):
             except Refused as e:
                 got = e.code
             need(got == "database_unavailable", f"two servers opened the same database, and the second one read {got}")
-            need(second.client().value("select count(*) as n from T", database="other") == 1, "the second server's own database doesn't work")
+            need("this database is already open" in second.log(), f"the second server doesn't say why it can't open that database: {second.log()[-400:]}")
+            need(second.client().value("select n from T", database="other") == 2, "the second server's own database doesn't work")
+            need(second.stop() == 0, "the second server didn't stop cleanly")
         need(server.stop() == 0, "the first server didn't stop cleanly")
         still_right(server, "a second server was there")
 
@@ -235,14 +240,17 @@ def copied(program, base):
                         need("Can't open" in str(e) and copy.process.poll() == 1, f"copy {k} didn't start: {e}")
                         went["didn't start"] += 1
                         continue
-                    d, until = copy.client(), time.monotonic() + 30
+                    d, until, top = copy.client(), time.monotonic() + 30, None
                     while True:
                         try:
-                            top, rows = d.value("select n from Last"), d.ask("select n, words from T order by n")["rows"]
+                            # Each answer has to be right, also if the next question is refused.
+                            top = d.value("select n from Last")
+                            need(first <= top <= last, f"copy {k} says that the last row is {top}, and it was copied between {first} and {last}")
+                            rows = d.ask("select n, words from T order by n")["rows"]
                             break
                         except Refused as e:
                             need(e.code == "database_unavailable", f"copy {k}: {e.code} {e.error['message']}")
-                            if "being opened" not in e.error["message"]:
+                            if "being opened" not in e.error["message"] and "going to try again" not in e.error["message"]:
                                 rows = None
                                 break
                             need(time.monotonic() < until, f"copy {k} was still being opened after 30 s: {copy.log()[-400:]}")
@@ -252,7 +260,7 @@ def copied(program, base):
                         need("Database 1 can't be opened" in copy.log(), f"copy {k} was refused, and the log doesn't say why: {copy.log()[-400:]}")
                         went["refused"] += 1
                         continue
-                    need(rows == [[n, texts[n]] for n in range(max(1, top - 199), top + 1)] and first <= top <= last,
+                    need(rows == [[n, texts[n]] for n in range(max(1, top - 199), top + 1)],
                          f"copy {k} opened with a mix: the last row is {top}, there are {len(rows)} from {[n for n, _ in rows[:1]]} to {[n for n, _ in rows[-1:]]}, and it was copied between {first} and {last}")
                     went["opened"] += 1
         finally:
@@ -284,7 +292,8 @@ def clock(program, base):
             wrong the clock is, a write that's still known gets its first answer again. Otherwise an app would send it with another ID."""
             n = n or len(there) + 1
             try:
-                c.ask("insert into T set n = $n", {"n": n}, **({"write_id": id} if id else {}))
+                reply = c.ask("insert into T set n = $n", {"n": n}, **({"write_id": id} if id else {}))
+                need(reply["changed"] == 1, f"it's {when}, and a write says that it changed {reply['changed']} rows")
                 got = "saved"
             except Refused as e:
                 got = e.code
