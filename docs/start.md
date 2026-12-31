@@ -4,7 +4,7 @@ This page builds Hemolith, sets it up, and makes a small database of shipments. 
 
 Copy each block into a terminal, in order. You need Linux, [Blood](https://blood-lang.org/) 0.0.27, `curl` and Python 3.
 
-> Hemolith is new, and there's no release yet. Don't keep anything in it that you can't lose.
+> Hemolith is new, and there's no release yet. It has [known faults](differences.md#known-faults), so never keep your only copy of anything in it.
 
 ## Build it
 

@@ -4,7 +4,7 @@ Every error has `settled` and `maybe_done`, which say [what became of your chang
 
 A program needs six rules for most of this page. **Keep them in this order:**
 
-1. If the answer doesn't [have your request's name](http.md#naming-a-request), it says nothing about your request, whatever its code and marks are. Take it as "nobody knows", and send the same request again with the same `write_id`.
+1. If the answer doesn't [have your request's name](http.md#naming-a-request), it says nothing about your request, whatever its code and marks are. Take it as "nobody knows". If the request only reads, ask again. If it's a change that had a `write_id`, send the same request again with the same one. **If it had none, don't send it again before you've [looked at the data](changes.md#when-you-cant-ask).** Changes to users, roles and databases never have one, and [have rules of their own](users.md#if-you-dont-hear-back).
 2. If the code is `saved_without_answer`, `write_id_reused`, `write_id_too_old` or `damaged_reply`, do [what's said about it](changes.md#what-an-error-tells-you). The marks aren't enough for those four.
 3. If `maybe_done` is `true`, the change may have happened. Send it again with the same `write_id` to find out. Without one, [look at the data](changes.md#when-you-cant-ask).
 4. If the code is one of the [busy ones](#busy), wait a second and send the same thing again, with the same `write_id`.
@@ -184,14 +184,14 @@ If a write with a `write_id` goes over the limit on work, memory or rows, that r
 
 ## Busy
 
-Wait a second, or as long as the `Retry-After` header says, and send the same thing again, with the same `write_id`.
+Wait a second, or as long as the `Retry-After` header says. Then look at the error again:
 
-- If the answer [has your request's name](http.md#naming-a-request), this try changed nothing. An earlier one that you never heard back from may have.
-- **If it doesn't, nobody knows whether a change happened,** so send the same request again with the same `write_id`. `too_many_connections` and `head_too_slow` never have the name, and `stopping` doesn't always. If the change had no `write_id`, [look at the data](changes.md#when-you-cant-ask) before you send it again. Changes to users, roles and databases [have rules of their own](users.md#if-you-dont-hear-back).
+- **It [has your request's name](http.md#naming-a-request), and `maybe_done` is `false`:** this try changed nothing. Send the same thing again, with the same `write_id`. An earlier try that you never heard back from may have worked.
+- **It doesn't have the name:** nobody knows whether a change happened. Do what rule 1 [at the top](#error-codes) says. `too_many_connections` and `head_too_slow` never have the name, and `stopping` doesn't always.
 
 | Code | What happened |
 | --- | --- |
-| `too_busy`, `too_many_connections`, `too_many_bodies`, `memory_busy` | Too much is going on at once. |
+| `too_busy`, `too_many_connections`, `too_many_bodies`, `memory_busy` | Too much is going on at once, or one database has as many requests as it may have. |
 | `structure_busy`, `management_busy` | Somebody else is changing the structure or the users. |
 | `head_too_slow`, `request_too_slow` | The request took too long to arrive. |
 | `cache_busy` | Every page in memory is in use. If it goes on, give the server more [memory](server.md#memory). |
