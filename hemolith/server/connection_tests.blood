@@ -143,6 +143,7 @@ priv layer OneUser(login: hemolith.access.Login): Database {
     fn run(work: Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { fail server_stopping() }
     fn upkeep() fails { UpkeepError } { }
     fn is_whole() -> bool { true }
+    fn if_it_cant_close() -> Option<str> { .None }
 }
 
 /// How a request with this body ends, if `others` takes all the room for bodies but this much. It checks what's left of it by the time that its
