@@ -23,6 +23,9 @@ struct Failed { text: str }
 
 /// How many threads look after databases. With more than one, a slow disk doesn't hold up the other databases.
 priv const KEEPERS: u64 = 4
+/// How long the server waits for all of them to be opened before it listens. One that takes longer is opened while the server runs. **Until
+/// it listens, `serve` itself never uses a database's folder,** because the disk might not answer.
+priv const OPEN_NS: u64 = 5_000_000_000
 
 /// How many folders that nobody knows about are named, at most.
 priv const MOST_NAMES: u64 = 20
@@ -79,12 +82,16 @@ priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.St
 }
 
 priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    let e = hemolith.engine.open(folder, options) catch {
-        hemolith.engine.Error.NotSetUp => fail Failed { text: "There's no server in $folder yet. Make its first admin with: hemolith setup $folder NAME" },
-        why => fail Failed { text: "Can't open $folder: $why." },
-    }
+    let e = hemolith.engine.open(folder, options) catch { why => fail cant_open(folder, why) }
     say_unknown(folder, e)
     e
+}
+
+priv fn cant_open(folder: str, why: hemolith.engine.Error) -> Failed {
+    match why {
+        .NotSetUp => Failed { text: "There's no server in $folder yet. Make its first admin with: hemolith setup $folder NAME" },
+        _ => Failed { text: "Can't open $folder: $why." },
+    }
 }
 
 /// Someone who put back an older copy of the list would think that the databases made since then are gone.
@@ -118,7 +125,7 @@ priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.
 priv fn serve(folder: str)
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
     let (settings, options) = read_settings(folder)?
-    let e = open_folder(folder, options)?
+    let e = hemolith.engine.open_for_keepers(folder, options) catch { why => fail cant_open(folder, why) }
     settings.other_files = e.more_files()
     let shared = std.sync.Shared.new(move e)
     // This has to come before the keepers start.
@@ -131,9 +138,18 @@ priv fn serve(folder: str)
         },
     }
     let served: Option<str> = .None
+    let looked = std.sync.Semaphore.new(0)
     scope {
         let keepers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..KEEPERS { keepers.push_linear(fork { shared.with { e => e.look_after() } }) }
+        let until = std.sys.Clock.now() + OPEN_NS
+        // This looks into the databases' folders too.
+        keepers.push_linear(fork {
+            shared.with { e => say_unknown(folder, e) }
+            looked.release(1)
+        })
+        shared.with { e => e.wait_for_databases(until) }
+        let _ = looked.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now())))
         let ended = provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve(settings) }
         if ended is .Err(why) { served = .Some(why.message.clone()) }
         shared.with { e => e.stop() }

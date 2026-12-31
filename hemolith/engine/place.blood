@@ -91,13 +91,20 @@ linear struct Place {
     /// The disk failed while its removal was being saved, so it may be gone at the next start. Nobody can use it until that's certain.
     is_in_doubt: bool,
     is_claimed: bool,
+    /// When it was claimed last, on the same clock as `next_look`.
+    claimed_at: u64,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
     next_look: u64,
     tries: Tries,
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, is_claimed: false, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, is_claimed: false, claimed_at: 0, next_look: 0, tries: Tries {} }
+}
+
+fn Place.claim(mut p: Place, now: u64) {
+    p.is_claimed = true
+    p.claimed_at = now
 }
 
 /// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.

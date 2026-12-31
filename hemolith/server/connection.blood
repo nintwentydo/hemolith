@@ -66,7 +66,8 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
         .Ok(.Run(p)) => run_request(fd, mut c, move p, mut room, mut outcome, shared),
         .Ok(.Manage(p)) => run_managing(fd, mut c, move p, mut room, mut outcome, shared),
         .Ok(.Health) => {
-            let body: str = "{\"status\":\"up\"}"
+            // The status is 200 either way. Another one would have a service manager start the server again, and that mends no disk.
+            let body: str = if Database.is_whole() { "{\"status\":\"up\"}" } else { "{\"status\":\"partly_up\"}" }
             push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep: whole }, c.id, std.sys.Clock.wall())
             outcome.status = 200
             if !head_only { c.tx.push_str(body); outcome.bytes = body.len() }

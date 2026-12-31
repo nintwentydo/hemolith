@@ -261,6 +261,7 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
         kept.with() { k => k.upkeep.inside.fetch_sub(1, .AcqRel) }
         if !message.is_empty() { fail hemolith.server.UpkeepError { message } }
     }
+    fn is_whole() -> bool { kept.with() { k => k.upkeep.how.with() { mut how => how.1.is_empty() } } }
 }
 
 /// Notes that a request has this place, and whether another one still had it.
