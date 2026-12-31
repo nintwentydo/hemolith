@@ -14,7 +14,7 @@ priv struct Log {
     priv wake: std.sync.Semaphore,
     /// Set once there are no more to come.
     priv ended: std.sync.Atomic<bool>,
-    /// Has one to give once the last line is out, or nothing will take it.
+    /// Has one to give once the writer is done, whether the last lines are out or nobody took them.
     priv written: std.sync.Semaphore,
 }
 
@@ -81,9 +81,8 @@ priv fn write_lines(log: Log, started: std.sync.Atomic<u64>) needs { std.sys.Clo
         }
         if last { break }
     }
+    if std.mem.take(mut out.poll) is .Some(poll) { std.sys.Poll.close(mut poll) ?? () }
     log.written.release(1)
-    let .Some(poll) = std.mem.take(mut out.poll) else { return }
-    std.sys.Poll.close(mut poll) ?? ()
 }
 
 /// Standard error, and what watches it.
