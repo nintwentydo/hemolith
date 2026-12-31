@@ -232,6 +232,8 @@ class StructureReadings:
     def test_enum_types(self):
         self.tries(None, "alter type Status add value 'lost'", ROW.replace("open", "lost"))
         self.tries("reserved_name", "create type Date as enum ('x')")
+        for ask in ("create type by as enum ('x')", "create type BY as enum ('x')", "alter type Status rename to By"):
+            self.tries("reserved_name", ask)
         self.tries("type_in_use", "drop type Status")
         self.tries(None, "alter table Item drop column st; drop type Status; create type Status as enum ('x')")
 

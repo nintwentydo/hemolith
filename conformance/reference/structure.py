@@ -641,6 +641,8 @@ class Changer:
     def new_type_name(self, name, at):
         if name.lower() in t.TYPES:
             raise Refused("reserved_name", f"{name!r} is a type already, so it can't name another one.", at)
+        if name.lower() == "by":
+            raise Refused("reserved_name", "An enum type can't be called 'by'. In create table, named by says which field a row goes by.", at)
         self.declarer.free_name(name, at)
 
     def known_type(self, name, at):

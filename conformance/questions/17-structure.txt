@@ -2272,6 +2272,36 @@ drop type Width
 - table Box
 ~ table Item (n int)
 
+=== An enum type can't be called by
+why: With such a type, `named by optional` in create table could be a field called named, or say that the table is named by its field optional. So the name is taken, in any mix of capitals. Tables and fields can still be called by, and so can a choice.
+reading: enum-types, named-by-words
+--- schema
+create type Status as enum ('by');
+create table Item (n int, optional text optional, named by optional)
+--- ask
+create type by as enum ('a')
+--- refuse reserved_name
+--- ask
+create type By as enum ('a')
+--- refuse reserved_name
+--- ask
+alter type Status rename to by
+--- refuse reserved_name
+--- ask
+create type State as enum ('a');
+alter type State rename to BY
+--- refuse reserved_name
+--- ask
+create table by (named Status, by int, named by by)
+--- changed 0
+--- after
++ table by
+--- ask
+insert into by set named = 'by', by = 1
+--- changed 1
+--- after
++ by {"named": "by", "by": 1}
+
 === An enum type's name and choices
 why: The name has to be free and can't be a type the language has, in any mix of capitals. The choices follow the rules that a field's own list has.
 reading: enum-types, last-one
@@ -5061,6 +5091,27 @@ alter table Item add column one int, alter column one set optional
 --- after
 ~ table Item (n int, one int optional)
 ~ x {"one": null}
+
+=== A default moves to its choice's new place
+why: The new order is b, a. So a row that gets b from the default comes before a, and it's the only one that's less than a.
+reading: converted-default
+--- schema
+create table Item (n int, s enum('a', 'b') default 'b')
+--- rows
+table Item n s
+x [1, "a"]
+--- ask
+alter table Item alter column s type enum('b', 'a');
+insert into Item set n = 2;
+select n, s, s < 'a' as less from Item order by s
+--- answer
+{"n": "int", "s": "enum", "less": "boolean"}
+[2, "b", true]
+[1, "a", false]
+--- changed 1
+--- after
+~ table Item (n int, s enum('b', 'a'))
++ Item {"n": 2, "s": "b"}
 
 === A default that doesn't fit comes before the rows
 why: 1.25 can't be a whole number, whatever is in the rows. So that's the problem, and not the field that would be lost. The row's 2.00 can become 2, so at first only the default is in the way. Then the row gets 1.50, and without the default that's what doesn't fit.
