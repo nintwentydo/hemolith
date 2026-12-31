@@ -83,7 +83,7 @@ func run(command string, args []string) error {
 		count     = fs.Int("n", 200, "how many writes")
 		ledger    = fs.String("ledger", "", "ledger file")
 		plant     = fs.String("plant", "", "a mistake to make on purpose")
-		silent    = fs.Float64("quiet", quiet.Seconds(), "seconds without any answer, while loading or asking everything, before the server counts as hung")
+		silent    = fs.Float64("quiet", quiet.Seconds(), "seconds without any answer, while loading or asking everything, before the server counts as hung. The settings, the rules and reading back get as long for all they do")
 	)
 	fs.Var(opts, "opt", "name=value for the adapter; can repeat")
 	if err := fs.Parse(args); err != nil {
@@ -108,6 +108,9 @@ func run(command string, args []string) error {
 	counts, err := numbers(*clients)
 	if err != nil {
 		return err
+	}
+	if command == "settings" || command == "rules" || command == "readback" { // these only do a few quick things
+		defer new(answers).watch(command)()
 	}
 	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1], Disk: *disk})
 	if err != nil {

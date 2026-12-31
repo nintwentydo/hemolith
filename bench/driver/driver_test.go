@@ -609,6 +609,24 @@ func TestAServerThatStopsAnsweringIsNoticed(t *testing.T) {
 	}
 }
 
+// The short commands have no limit for each request, so a server that hangs would hold them up until bench.py gave up on them.
+func TestAShortCommandEndsWhenTheServerHangs(t *testing.T) {
+	if command := os.Getenv("HANGS_IN"); command != "" {
+		register(Spec{Name: "hangs"}, func(context.Context, Config) (DB, error) { select {} })
+		t.Fatal("it went on", run(command, []string{"-db", "hangs", "-quiet", "0.3"}))
+	}
+	for _, command := range []string{"settings", "rules", "readback"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		c := exec.CommandContext(ctx, os.Args[0], "-test.run=TestAShortCommandEndsWhenTheServerHangs")
+		c.Env = append(os.Environ(), "HANGS_IN="+command)
+		out, err := c.CombinedOutput()
+		cancel()
+		if c.ProcessState.ExitCode() != exitHung || !strings.Contains(string(out), command+": no answer") {
+			t.Fatalf("%s: %v: %s", command, err, out)
+		}
+	}
+}
+
 // A server that hangs while it's timed answers nobody. That isn't a slow request, so the timing ends, and there's no figure that only looks slow.
 func TestAServerThatIsGoneWhileItIsTimedIsNoticed(t *testing.T) {
 	if os.Getenv("GONE") != "" {
