@@ -199,7 +199,7 @@ MISTAKES = [
      "        if number % 4 != 0 { batch.add_link(number, if work.is_gone(far_table, across.other) { 0 } else { across.other }) }\n",
      ("random_cases.py", "--seeds", "2", "--count", "150")),
     ("a write goes ahead after its client has left", E + "answer.blood",
-     "if send(mut answer).is_some() { leave_off(asked.hint) }", "let _ = send(mut answer)", ("again.py",)),
+     "if send(mut answer).is_some() { leave_off(asked.hint) }", "let _ = send(mut answer)", HINTS),
     ("a write that ran out of time can never be sent again", "hemolith/run/run.blood",
      "if e.kind is .Storage(_) | .TimeLimit | .Stopped {", "if e.kind is .Storage(_) | .Stopped {", ("again.py",)),
     ("a write that ran out of time still happens", "hemolith/run/run.blood",

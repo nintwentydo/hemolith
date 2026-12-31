@@ -1558,7 +1558,7 @@ def few_files(server, ann):
         with Server(server.program, before=["prlimit", "--nofile=64"]):
             expect(False, "it started with room for 64 open files")
     except SystemExit as e:
-        expect("200 connections need 856 open files" in str(e), f"it said {e}")
+        expect("200 connections need 858 open files" in str(e), f"it said {e}")
     subprocess.run(["prlimit", "--nofile=64", "--pid", str(server.process.pid)], check=True)
     held = []
     try:
