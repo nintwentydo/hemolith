@@ -27,7 +27,7 @@ A right query can get these, depending on what's saved. An app should expect the
 | `missing_row` | A reference points at a row that isn't there. | Check the ID. |
 | `delete_blocked` | Other rows still point at what would go. In `details`, `blockers` has the table and field they're in, how many there are, and the IDs of a few in `first`. `hidden_blockers` is `true` if there are more in tables that this login can't read. | Delete or change those first. |
 | `id_taken` | This table has already used that ID. | Make a new one. |
-| `does_not_fit` | A delete would clear a reference in another row, and that row would then be too big to save. It can happen to a row that was nearly too big before its table got another field. | Shorten that row first. The message says which one, if this login can read it. |
+| `does_not_fit` | Rows that are saved are in the way of a change to the structure. Or a delete would clear a reference in another row, and that row would then be too big to save. That can happen to a row that was nearly too big before its table got another field. | Fix those rows first. The message says which ones, if this login can read them. For a change to the structure, [they're in `details` too](structure.md#changes-that-go-through-every-row). |
 | `key_too_long` | A value is too long for an index or a unique rule. | Shorten it. |
 | `number_overflow` | The result of a sum is too big. | Change the sum, or use smaller numbers. |
 | `underflow` | The result, or a value you sent, is too small for a `float` to hold, and isn't zero. | Change the sum or the value. |
@@ -112,7 +112,6 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `unknown_choice`, `unknown_rule`, `unknown_index` | There's nothing like that to change. | Check how it was made. |
 | `loses_data` | It would throw data away. | Add `with data` if that's what you want. |
 | `not_empty` | The rows that are there would have nothing in the new field. | Make it `optional`, or give it a `default`. |
-| `change_needs_every_row` | It has to look at every row, and [Hemolith can't do that yet](structure.md). | Make the change while the table is empty. |
 | `table_in_use`, `field_in_use`, `type_in_use`, `choice_in_use`, `choice_in_check` | Something else in the structure still uses it. | Change that first, in the same request if you like. |
 | `not_structure` | `/structure` only takes structure commands. | Send it to `/query`. |
 | `no_fields`, `undeclared_field`, `field_twice` | A table has no fields, or a rule names a field that isn't there, or names one twice. | Fix the list of fields. |
@@ -212,6 +211,7 @@ Someone has to look at the server, and [its log](server.md#the-log) says more.
 | `disk_error` | The disk refused something. | Check the disk. |
 | `not_saved` | A change to the users, the roles or the list of databases couldn't be saved. After that, even a list can get this until the server knows what's on its disk. If `maybe_done` is `true`, nobody knows whether the change was saved. | Check the disk, and [look at the lists](users.md#if-you-dont-hear-back) before you send it again. |
 | `damaged_reply` | A saved answer to an earlier change is damaged. **Nobody knows whether your change happened.** | [Look first](changes.md#when-you-cant-ask). |
+| `temporary_file_damaged` | A change to the structure sorted something on the disk, and the disk gave back something else. Nothing was changed. | Check the disk, and send it again. |
 | `damaged`, `damaged_page` | Something that was saved makes no sense any more. | Don't write to it. Keep a copy of the folder. |
 | `saved_without_answer` | **The change happened,** but the server couldn't write its answer. | Don't send it again. |
 | `broken_answer`, `broken_storage`, `no_users`, `impossible` | That's a mistake in Hemolith. | Please report it. |

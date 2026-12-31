@@ -72,7 +72,7 @@ priv fn second_ends(mut p: Parser) -> Stop {
 @cold
 priv fn second_named_by(mut p: Parser) -> Stop {
     let span = joined(span_of(peek(p)), span_of(look(p, 1)))
-    stop(mut p, .DuplicateName, span, "This table already says which field its rows are named by. Keep one of them.", .None)
+    stop(mut p, .BadRule, span, "This table already says which field its rows are named by. Keep one of them.", .None)
 }
 
 /// Whether `primary key` or `foreign key` comes next. A field can still be called `primary`, because

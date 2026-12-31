@@ -18,7 +18,8 @@ priv fn say(store: MemoryStore, text: str, params: Params, may: Need -> bool) ->
 priv fn error_text(e: Error) -> str {
     let place: str = if e.at is .Some(at) { "${at.start}..${at.end}" } else { "nowhere" }
     let hidden: str = if e.hidden_blockers { " and hidden ones" } else { "" }
-    "${e.code()} at $place: ${e.message} ${e.blockers}$hidden"
+    let misfits: str = if e.misfits is .Some(m) { " and ${m.count} of ${m.table} ${m.first} ${["${c.repeat} like ${c.lowest}" for c in m.pairs]}" } else { "" }
+    "${e.code()} at $place: ${e.message} ${e.blockers}$hidden$misfits"
 }
 
 priv fn send(store: MemoryStore, request: hemolith.query.Request, text: str, params: Params, limits: Limits, may: Need -> bool) -> Done needs { std.sys.Clock, std.sys.Random } fails { Error } {

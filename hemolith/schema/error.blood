@@ -34,6 +34,8 @@ pub enum Error.Kind {
     // Things in the way.
     TableInUse, TypeInUse, FieldInUse, ChoiceInUse, ChoiceInCheck,
     NumbersRanOut, SlotsRanOut,
+    /// Only from [[apply_within]] and [[first_refused]]: making the list would take more than their limit.
+    TooMuchWork,
     /// Only from reading or printing a value.
     BadValue(hemolith.value.Error.Kind),
     /// Only from [[load]]: something a schema can't be, which no list of changes could make.
@@ -95,6 +97,7 @@ pub fn Error.code(e: Error) -> str {
         .ChoiceInCheck => "choice_in_check",
         .NumbersRanOut => "numbers_ran_out",
         .SlotsRanOut => "slots_ran_out",
+        .TooMuchWork => "too_much_work",
         .BadValue(_) => "bad_value",
         .Impossible => "impossible",
     }
@@ -156,6 +159,7 @@ pub fn Error.message(e: Error) -> str {
         .ChoiceInCheck => "'$name' is in $other, so $owner can't rename it, drop it or give another choice that name. Drop the check first. One request can do both.",
         .NumbersRanOut => "This database has used every number it can give to a table, an index or an enum type.",
         .SlotsRanOut => "$owner can't have any more fields. It has had $MAX_SLOTS, counting ones that were dropped.",
+        .TooMuchWork => "There's too much in this list of changes to make at once. Split it into smaller ones.",
         .BadValue(why) => why_not(why),
         .Impossible => "This isn't something a schema can hold: $name.",
     }

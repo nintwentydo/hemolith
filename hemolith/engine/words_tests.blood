@@ -36,15 +36,29 @@ test "a write ID that's too old keeps its own code, and still leaves open whethe
     assert e.message == "What run said."
 }
 
-test "a change that isn't built yet says so, and doesn't blame the disk" {
-    let e = a_refusal(.Storage("change_needs_every_row"), false)
-    assert e.code == "change_needs_every_row"
-    assert e.kind == .BadRequest
-    assert !e.maybe_done()
+test "a refusal about saved rows says which, and is worth another try once they've changed" {
+    let id = std.Uuid { hi: 1, lo: 2 }
+    let other = std.Uuid { hi: 1, lo: 3 }
+    for kind in [hemolith.run.Error.Kind.DoesNotFit, .CheckFailed, .DivideByZero, .UniqueClash, .KeyTooLong] {
+        let e = hemolith.run.Error {
+            kind: kind.clone(), at: .None, message: "What run said.", blockers: [], hidden_blockers: false, maybe_done: false,
+            misfits: .Some(hemolith.run.Error.Misfits { table: "Chat", count: 12, first: [id], pairs: [hemolith.run.Clash { lowest: id, repeat: other }] }),
+        }
+        let r = refused(e, "select 1", .None)
+        assert r.kind == .Conflict
+        let out = std.bytes.Bytes.new()
+        hemolith.wire.push_error(mut out, r)
+        let text = str.from_utf8_lossy(out.view_of())
+        assert text.contains("\"misfits\":{\"table\":\"Chat\",\"count\":12")
+        assert text.contains(id.text()) && text.contains(other.text())
+    }
+    assert a_refusal(.CheckFailed, false).kind == .BadRequest
+}
+
+test "a text index that the disk can't have yet says so, and doesn't blame the disk" {
+    let e = a_refusal(.Storage("no_text_indexes"), false)
+    assert e.code == "no_text_indexes" && e.kind == .BadRequest && !e.maybe_done()
     assert !e.message.contains("storage")
-    let words = a_refusal(.Storage("no_text_indexes"), false)
-    assert words.code == "no_text_indexes" && words.kind == .BadRequest && !words.maybe_done()
-    assert !words.message.contains("storage")
 }
 
 test "a vector's column says how long it is, wherever it is in an answer" {

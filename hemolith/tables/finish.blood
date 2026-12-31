@@ -238,7 +238,8 @@ priv fn save_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.ru
     if d.work.is_limit_new { push_limit(mut r, d.work.limit ?? 0) }
     r.push_bytes(d.work.record)
     push_rows(mut r, d.work, cutoff)?
-    let room: hemolith.store.Room = if d.work.has_deletes && !d.work.has_inserts { .Frees } else { .Ordinary }
+    // On a full disk, only this gets the room that's kept back. Dropping things has to work then, because it's how people get out of it.
+    let room: hemolith.store.Room = if (d.work.has_deletes || d.work.has_drops) && !d.work.has_inserts && !d.work.has_additions { .Frees } else { .Ordinary }
     // This is the last look. From here on the save wins.
     cutoff.check()?
     hand_over(m, mut d, now, r, room)?
@@ -252,6 +253,7 @@ fn hand_over(m: Here, mut d: Desk, now: i64, record: [u8], room: hemolith.store.
     let w = d.trees.write.pop_linear() catch { std.NotFound => fail refused("not_begun", 2) }
     give_common(m, mut d)
     let done = try w.finish(m.s.inner, now, record, room)
+    let is_slow = d.work.is_slow
     d.work.clear()
     if done is .Err(e) {
         forget_oldest(m)
@@ -260,4 +262,7 @@ fn hand_over(m: Here, mut d: Desk, now: i64, record: [u8], room: hemolith.store.
         fail store_refusal(e)
     }
     forget_waits(m, mut d)
+    // The log only has the new structure, so opening after a crash does all of that work again until this is done. The change is saved
+    // whatever happens here.
+    if is_slow { m.s.inner.tidy() ?? {} }
 }

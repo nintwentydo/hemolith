@@ -47,7 +47,9 @@ test "a field with a text index can be renamed, but not dropped or turned into s
         == "field_in_use 3: Warehouse.name is still used by text index on Warehouse (name). Drop that first. One request can do both."
     assert refusal([made.clone(), free[0].clone(), free[1].clone(), .DropTextIndex { table: "Warehouse", field: "name" }, .DropField { table: "Warehouse", field: "name" }])? == "allowed"
     assert refusal([made.clone(), .SetType { table: "Warehouse", field: "name", kind: .Text }])? == "allowed"
-    assert refusal([made.clone(), .SetType { table: "Warehouse", field: "name", kind: .Json }])?.starts_with("cannot_convert 1")
+    // So its index never has to move to another slot along with it.
+    let others: [NewType; 13] = [.Int, .Float, .Bool, .Date, .Time, .Timestamp, .Bytes, .Json, .Decimal(2), .Vector { length: 2, measure: .Dot }, .Choices(["a"]), .Enum("ShipStatus"), .Reference(["Warehouse"])]
+    for kind in others { std.test.assert_eq("a new type", refusal([made.clone(), .SetType { table: "Warehouse", field: "name", kind: kind.clone() }])?.starts_with("cannot_convert 1"), true) }
 }
 
 test "building a text index over rows that are there has a step of its own" {

@@ -113,6 +113,27 @@ priv fn write_row(mut r: Runner, t: TablePlan, values: Vec<hemolith.value.Value>
 
 /// Checks the row in `new_row`: every required field has something, and no rule says it's wrong.
 priv fn check_new_row(p: Plan, mut r: Runner, t: TablePlan, number: u64, id: std.Uuid) needs { Rows, std.sys.Clock } fails { Stop } {
+    check_required(mut r, t)?
+    if t.checks.is_empty() { return }
+    r.spots[0] = Spot { table: t.number, number, id, buffer: NEW_ROW, item: 0 }
+    for i in 0..t.checks.len() {
+        let kept = try keeps_rule(p, mut r, t.checks[i])
+        if kept is .Err(_) { blame_rule(mut r, t.name, t.checks[i].text) }
+        if !kept? { fail stop(mut r, .CheckFailed, NOWHERE, "This breaks a rule of ${t.name}, which is check (${shorten(t.checks[i].text)}).") }
+    }
+}
+
+/// Whether the row at level 0 keeps a rule. Only a definite "no" breaks one.
+@inline
+priv fn keeps_rule(p: Plan, mut r: Runner, c: PlanCheck) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    match eval(p, mut r, c.condition)? {
+        .Bool(true) | .Missing => true,
+        .Bool(false) => false,
+        _ => fail wrong_kind(mut r),
+    }
+}
+
+priv fn check_required(mut r: Runner, t: TablePlan) fails { Stop } {
     for i in 0..t.required.len() {
         let slot = t.required[i].slot.to_u64()
         let there: Option<bool> = {
@@ -123,18 +144,6 @@ priv fn check_new_row(p: Plan, mut r: Runner, t: TablePlan, number: u64, id: std
             .Some(true) => {},
             .Some(false) => fail stop(mut r, .NeedsValue, NOWHERE, "${t.name}.${t.required[i].name} needs a value."),
             .None => fail damaged(mut r),
-        }
-    }
-    if t.checks.is_empty() { return }
-    r.spots[0] = Spot { table: t.number, number, id, buffer: NEW_ROW, item: 0 }
-    for i in 0..t.checks.len() {
-        let answer = try eval(p, mut r, t.checks[i].condition)
-        if answer is .Err(_) { blame_rule(mut r, t.name, t.checks[i].text) }
-        match answer? {
-            // Only a definite "no" breaks a rule.
-            .Bool(true) | .Missing => {},
-            .Bool(false) => fail stop(mut r, .CheckFailed, NOWHERE, "This breaks a rule of ${t.name}, which is check (${shorten(t.checks[i].text)})."),
-            _ => fail wrong_kind(mut r),
         }
     }
 }
@@ -309,10 +318,13 @@ priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith
     Changes.restructure(s.next, s.steps, r.cutoff) catch {
         e => {
             let at = step_place(s, e)
-            if e is .DoesNotFit { step, slot, .. } {
-                if step < s.steps.len() && has_number(r.unseen, s.steps[step].table) {
-                    let what = if slot is .Some(_) { "a value in a row" } else { "a row" }
-                    fail stop(mut r, .DoesNotFit, at, "This doesn't suit what's already saved: $what that this login can't read doesn't fit.")
+            if e is .DoesNotFit { step, slot, rows } {
+                r.problem = .Some(does_not_fit(s, step, slot, rows, r.unseen, at))
+                fail .Refused
+            }
+            if e is .NotEmpty { step } {
+                for (one, field) in s.owing {
+                    if one == step { fail stop(mut r, .NotEmpty, at, "There are rows already, and they'd have nothing in $field. Give it a default, or make it optional.") }
                 }
             }
             fail change_refused(mut r, e, if e is .NotEmpty { .. } { schema } else { s.next }, at)
@@ -415,10 +427,18 @@ priv fn step_place(s: StructureStep, e: ChangeError) -> hemolith.query.Span {
     s.places[s.steps[step].change]
 }
 
-/// Asks a table's rules about every row that's saved, once they've changed.
+/// Asks a table's rules about every row that's saved, once they've changed. If some don't keep one, it goes on
+/// to the end, so that the refusal can say how many.
+///
+/// This doesn't count towards the work limit, because nobody could ask for less of it. So how much was left makes
+/// no difference to whether a row passes. The time limit still holds.
 priv fn check_saved_rows(p: Plan, mut r: Runner, t: TablePlan) needs { Rows, std.sys.Clock } fails { Stop } {
     let batch = RowBatch.new()
     let after: Option<u64> = .None
+    let broken: Option<BrokenRule> = .None
+    let work = r.work_left
+    let unpaid = r.unpaid
+    r.work_left = std.u64.MAX
     while true {
         batch.reset(MOST_ROWS, BATCH_BYTES)
         let more = Rows.scan(t.number, after, mut batch) catch { e => fail read_failed(mut r, e) }
@@ -428,14 +448,120 @@ priv fn check_saved_rows(p: Plan, mut r: Runner, t: TablePlan) needs { Rows, std
             r.new_row.clear()
             r.new_row.push_bytes(batch.row(i))
             check_memory(mut r)?
-            check_new_row(p, mut r, t, batch.number(i), batch.id(i))?
+            check_saved_row(p, mut r, t, batch.number(i), batch.id(i), mut broken)?
         }
-        spend(mut r, batch.len())?
         check_time(mut r, batch.len() + batch.bytes.len() / BYTES_PER_UNIT)?
         let_go(mut r, held)
-        if !more { return }
+        if !more { break }
         if batch.len() == 0 { fail broken_storage(mut r) }
         after = .Some(batch.number(batch.len() - 1))
+    }
+    r.work_left = work
+    r.unpaid = unpaid
+    // It would count as memory for the rest of the request.
+    r.new_row.clear()
+    if broken is .Some(b) {
+        r.problem = .Some(broken_rule(b, t, r.unseen))
+        fail .Refused
+    }
+}
+
+/// The first of a table's rules that saved rows don't keep.
+priv struct BrokenRule {
+    /// Which of the table's checks it is.
+    check: u64,
+    /// The rows it says no to.
+    no: Misfits,
+    /// The rows it can't be worked out for, by the kind of error.
+    unclear: Vec<Unclear>,
+}
+
+priv struct Unclear { why: Error, rows: Misfits }
+
+/// Checks the row in `new_row`, and notes it in `broken` if it doesn't keep a rule. Rules after the one that's
+/// broken already don't matter any more. `Changes.restructure` has already looked at required fields.
+priv fn check_saved_row(p: Plan, mut r: Runner, t: TablePlan, number: u64, id: std.Uuid, mut broken: Option<BrokenRule>) needs { Rows, std.sys.Clock } fails { Stop } {
+    r.spots[0] = Spot { table: t.number, number, id, buffer: NEW_ROW, item: 0 }
+    let end = if broken is .Some(b) { b.check + 1 } else { t.checks.len() }
+    for i in 0..end {
+        let before = mark(r)
+        let kept = try keeps_rule(p, mut r, t.checks[i])
+        release(mut r, before)
+        if kept is .Ok(true) { continue }
+        // Something that's no fault of the row's, such as running out of time, ends it here.
+        let why: Option<Error> = if kept is .Err(_) { .Some(hold_back(mut r, before)?) } else { .None }
+        let b = match std.mem.replace(mut broken, .None) {
+            .Some(b) if b.check == i => move b,
+            _ => BrokenRule { check: i, no: Misfits.new(), unclear: [] },
+        }
+        if why is .Some(e) { note_unclear(mut b.unclear, e, id) } else { b.no.add(id) }
+        broken = .Some(move b)
+        return
+    }
+}
+
+priv fn note_unclear(mut all: Vec<Unclear>, e: Error, id: std.Uuid) {
+    let at: u64 = 0
+    while at < all.len() && all[at].why.kind != e.kind { at += 1 }
+    if at == all.len() { all.push(Unclear { why: e.clone(), rows: Misfits.new() }) }
+    all[at].rows.add(id)
+}
+
+priv fn broken_rule(b: BrokenRule, t: TablePlan, unseen: [u32]) -> Error {
+    let rule = shorten(t.checks[b.check].text)
+    if b.no.count > 0 {
+        let what = if b.no.count == 1 { "breaks" } else { "break" }
+        return about_misfits(.CheckFailed, .None, "${some_rows(b.no.count, t.name)} $what a rule, which is check ($rule).", t.number, t.name, b.no, unseen)
+    }
+    // Rows can fail in different ways, and a refusal is only about one. It's the way that the row with the lowest ID fails.
+    let at: u64 = 0
+    for i in 1..b.unclear.len() { if b.unclear[i].rows.first[0] < b.unclear[at].rows.first[0] { at = i } }
+    let u: view Unclear = b.unclear[at]
+    let what = if u.rows.count == 1 { "suits" } else { "suit" }
+    about_misfits(u.why.kind, .None, "There's no telling whether ${some_rows(u.rows.count, t.name)} $what a rule, which is check ($rule). ${u.why.message}", t.number, t.name, u.rows, unseen)
+}
+
+// --- Saved rows that don't fit ---
+
+/// How many rows, in words, such as "3 rows of Chat".
+priv fn some_rows(count: u64, table: str) -> str { if count == 1 { "1 row of $table" } else { "$count rows of $table" } }
+
+/// An error about saved rows. It says which rows only to a login that can read them.
+priv fn about_misfits(kind: Error.Kind, at: Option<hemolith.query.Span>, what: str, number: u32, table: str, rows: Misfits, unseen: [u32]) -> Error {
+    let is_hidden = has_number(unseen, number)
+    let first: Vec<std.Uuid> = if is_hidden { [] } else { rows.first.clone() }
+    let which = which_rows([id.text() for id in first], rows.count, table)
+    Error { misfits: .Some(Error.Misfits { table: table.clone(), count: rows.count, first }), ..refusal(kind, at, "$what $which") }
+}
+
+/// Which rows they are. An empty list means that the login can't read the table.
+priv fn which_rows(first: Vec<str>, count: u64, table: str) -> str {
+    if first.is_empty() { return "This login can't read $table, so it can't see which." }
+    let all = std.text.join(first, ", ")
+    if first.len() < count { return "The first ${first.len()} by ID: $all." }
+    if count == 1 { "Its ID: $all." } else { "Their IDs: $all." }
+}
+
+/// Why saved rows don't fit a step of a structure change.
+priv fn does_not_fit(s: StructureStep, step: u64, slot: Option<u16>, rows: Misfits, unseen: [u32], at: hemolith.query.Span) -> Error {
+    let place: Option<hemolith.query.Span> = if at == NOWHERE { .None } else { .Some(at) }
+    let number: u32 = if s.steps.get_view(step) is .Some(x) { x.table } else { 0 }
+    let table = table_name(s.next, number)
+    let what = "${some_rows(rows.count, table)} ${misfit_words(s, step, slot, rows.count == 1)}"
+    about_misfits(.DoesNotFit, place, "This doesn't suit what's already saved. $what.", number, table, rows, unseen)
+}
+
+/// What's wrong with the rows, to go after "3 rows of Chat".
+priv fn misfit_words(s: StructureStep, step: u64, slot: Option<u16>, is_one: bool) -> str {
+    let has = if is_one { "has" } else { "have" }
+    let .Some(x) = s.steps.get_view(step) else { return "$has something that doesn't fit" }
+    let field: Option<view hemolith.schema.Field> = if slot is .Some(n) { if s.next.table(x.table) is .Some(t) { t.field(n) } else { .None } } else { .None }
+    let .Some(f) = field else { return "$has too much in it once it's changed" }
+    match x.work {
+        .Rewrite { .. } => "$has something in ${f.name} that can't change to its new type without becoming something else",
+        .CheckRows { why: .Choice { .. } } => "$has a choice in ${f.name} that isn't there any more",
+        .CheckRows { why: .Target { .. } } => "$has something in ${f.name} from a table that it can't point at any more",
+        _ => "$has nothing in ${f.name}, which is required now",
     }
 }
 
@@ -563,9 +689,20 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
             refusal(.DoesNotFit, place, "This delete clears a reference in a ${table_name(schema, table)}$which. That writes the whole row again, and it wouldn't fit in the ${hemolith.value.MAX_ROW_BYTES} bytes that a row can have. Nothing was changed. Shorten that row first.")
         },
         .NotEmpty { .. } => refusal(.NotEmpty, place, "This only works on a table with no rows, because they'd have nothing in the new field. Give it a default, or make it optional."),
-        .DoesNotFit { slot, id, .. } => {
-            let what = if slot is .Some(_) { "a value in the row" } else { "the row" }
-            refusal(.DoesNotFit, place, "This doesn't suit what's already saved: $what with the ID $id doesn't fit.")
+        // Only a structure change gives this, and [[does_not_fit]] puts it in words. Nobody else knows which table it's about.
+        .DoesNotFit { rows, .. } => refusal(.DoesNotFit, place, "This doesn't suit what's already saved. ${rows.count} saved rows don't fit."),
+        .SavedRowsClash { table, index, count, first } => {
+            let name = table_name(schema, table)
+            let what = if count == 1 { "repeats" } else { "repeat" }
+            let pairs: Vec<Clash> = if has_number(unseen, table) { [] } else { first.clone() }
+            let which = which_rows(["${c.repeat} (the same as ${c.lowest})" for c in pairs], count, name)
+            let message = "${some_rows(count, name)} $what the ${unique_fields(schema, table, index)} of another row, which has to be unique. $which"
+            Error { misfits: .Some(Error.Misfits { table: name, count, pairs }), ..refusal(.UniqueClash, place, message) }
+        },
+        .SavedKeysTooLong { table, index, rows } => {
+            let name = table_name(schema, table)
+            let has = if rows.count == 1 { "has" } else { "have" }
+            about_misfits(.KeyTooLong, place, "${some_rows(rows.count, name)} $has too much in ${unique_fields(schema, table, index)} to index.", table, name, rows, unseen)
         },
         .Failed(why) => storage_error(why),
         // Whoever ends the request puts it in words. See [[nobody_knows]].

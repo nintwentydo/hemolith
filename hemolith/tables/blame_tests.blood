@@ -1,0 +1,262 @@
+/// Which change a refusal is about when saved rows don't suit several of them, on these tables and in memory.
+///
+/// Both have to give the same words, place, count and rows, and what's expected is written out by hand. In a request, `^` marks the
+/// place that the refusal has to point at, and isn't sent. `#1` stands for the ID of row 1.
+namespace hemolith.tables
+
+priv struct Blamed {
+    setup: str,
+    /// Each request, and what's wrong with the rows. An empty one has to work.
+    asks: Vec<(str, str)>,
+}
+
+/// The request without its mark, and where the mark was.
+priv fn unmarked(text: str) -> (str, Option<u64>) {
+    let at: Option<u64> = try text.find("^")
+    (text.replace("^", ""), at)
+}
+
+priv fn with_ids(text: str) -> str {
+    let out = text.clone()
+    for n in 1u64..=6 { out = out.replace("#$n", uid(n).text()) }
+    out
+}
+
+/// What each layer has to be asked. The setup's statements go one at a time, so each change to the structure is a list of its own.
+priv fn requests_of(b: Blamed) -> Vec<str> {
+    let all = [with_ids(text) for text in b.setup.split(";")]
+    for (text, _) in b.asks { all.push(with_ids(unmarked(text).0)) }
+    all
+}
+
+/// Sends a request to whichever tables are provided. Gives the message, and where it points.
+priv fn ask_whole(text: str) -> (str, Option<u64>) needs { hemolith.run.Rows, hemolith.run.Changes, std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return ("not read: ${e.message}", .None) }
+    let known = hemolith.run.Structure.unknown()
+    let q = hemolith.run.Question { request, text, params: hemolith.run.Params.new(), now: 0, limits: hemolith.run.Limits { work: 1_000_000, memory: 64_000_000, rows: 1000, until: .None } }
+    match (try hemolith.run.change_request(q, mut known, { _ => true }) { move done => .Some(done.changed) }) {
+        .Ok(_) => ("", .None),
+        .Err(e) => (e.message.clone(), if e.at is .Some(at) { .Some(at.start.to_u64()) } else { .None }),
+    }
+}
+
+priv fn ask_in_memory(store: hemolith.run.MemoryStore, text: str) -> (str, Option<u64>) needs { std.sys.Clock, std.sys.Random } { provide { hemolith.run.Tables.InMemory(store) } { ask_whole(text) } }
+
+priv fn ask_stored(mut s: Session, text: str) -> (str, Option<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } { ask_whole(text) }
+}
+
+priv fn heard_in_memory(all: Vec<str>) -> Vec<(str, Option<u64>)> fails { hemolith.run.ReadError } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = hemolith.run.MemoryStore.new()?
+        defer hemolith.run.MemoryStore.release(move store)
+        [ask_in_memory(store, text) for text in all]
+    }
+}
+
+priv fn heard_stored(all: Vec<str>) -> Vec<(str, Option<u64>)> fails { Error } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let heard: Vec<(str, Option<u64>)> = []
+        for text in all { heard.push(ask_stored(mut s, text)?) }
+        check_all_is_well(mut s)?
+        heard
+    }
+}
+
+priv fn see_on_both(all: Vec<Blamed>) fails { Error, hemolith.run.ReadError } {
+    for b in all {
+        let requests = requests_of(b)
+        let wanted: Vec<(str, Option<u64>)> = [("", .None) for _ in b.setup.split(";")]
+        for (text, what) in b.asks { wanted.push((with_ids(what), unmarked(text).1)) }
+        for (layer, heard) in [("in memory", heard_in_memory(requests)?), ("stored", heard_stored(requests)?)] {
+            for i in 0..requests.len() { if heard[i] != wanted[i] { dbg("$layer: ${requests[i]}\n  said   ${heard[i]}\n  wanted ${wanted[i]}") } }
+            assert heard == wanted
+        }
+    }
+}
+
+test "blame: the earliest change that rows don't suit is the one a refusal is about, with only its own rows" {
+    let fit = "This doesn't suit what's already saved."
+    see_on_both([
+        Blamed {
+            setup: "create table T (a int optional, b int optional); insert into T set id = '#1', b = 7; insert into T set id = '#2', a = 5; insert into T set id = '#3', a = 6",
+            asks: [
+                ("alter table T alter column ^b drop optional, alter column a drop optional", "$fit 2 rows of T have nothing in b, which is required now. Their IDs: #2, #3."),
+                ("alter table T alter column ^a drop optional, alter column b drop optional", "$fit 1 row of T has nothing in a, which is required now. Its ID: #1."),
+            ],
+        },
+        // Two reasons in one field are for two changes, so they're never counted together.
+        Blamed {
+            setup: "create table T (s enum('a', 'b') optional); insert into T set id = '#1', s = 'a'; insert into T set id = '#2'; insert into T set id = '#3', s = 'a'",
+            asks: [
+                ("alter table T alter column ^s drop optional, alter column s drop value 'a'", "$fit 1 row of T has nothing in s, which is required now. Its ID: #2."),
+                ("alter table T alter column s drop value ^'a', alter column s drop optional", "$fit 2 rows of T have a choice in s that isn't there any more. Their IDs: #1, #3."),
+            ],
+        },
+        // The check comes first and every row keeps it. That can't move what the third change asks to the front.
+        Blamed {
+            setup: "create table T (n decimal(2), b int optional); insert into T set id = '#1', n = 1.50, b = 7; insert into T set id = '#2', n = 3; insert into T set id = '#3', n = 4",
+            asks: [
+                ("alter table T add check (n > 0), alter column ^n type int, alter column b drop optional", "$fit 1 row of T has something in n that can't change to its new type without becoming something else. Its ID: #1."),
+                ("alter table T add check (n > 0), alter column ^b drop optional, alter column n type int", "$fit 2 rows of T have nothing in b, which is required now. Their IDs: #2, #3."),
+            ],
+        },
+    ])?
+}
+
+test "blame: when one change spoils two fields, it's about the field that was made first" {
+    // `x` is written again twice, so its place in a saved row comes after `y`.
+    see_on_both([Blamed {
+        setup: "create type S as enum('a', 'b', 'c'); create table T (x S, y S); insert into T set id = '#1', x = 'a', y = 'b'; insert into T set id = '#2', x = 'b', y = 'a'; insert into T set id = '#3', x = 'b', y = 'a'; alter table T alter column x type enum('b', 'a', 'c'); alter table T alter column x type S",
+        asks: [("alter type S drop value ^'a'", "This doesn't suit what's already saved. 1 row of T has a choice in x that isn't there any more. Its ID: #1.")],
+    }])?
+}
+
+test "blame: choices and tables that go in one change count together, and in two they don't" {
+    let fit = "This doesn't suit what's already saved."
+    see_on_both([
+        Blamed {
+            setup: "create table T (s enum('a', 'b', 'c', 'd'), n int optional); insert into T set id = '#1', s = 'a', n = 1; insert into T set id = '#2', s = 'b'; insert into T set id = '#3', s = 'b'; insert into T set id = '#4', s = 'c', n = 5; insert into T set id = '#5', s = 'a'",
+            asks: [
+                ("alter table T alter column s drop value ^'a', alter column n drop optional, alter column s drop value 'b'", "$fit 2 rows of T have a choice in s that isn't there any more. Their IDs: #1, #5."),
+                // No row has 'd', so the first change is fine.
+                ("alter table T alter column s drop value 'd', alter column ^n drop optional, alter column s drop value 'b'", "$fit 3 rows of T have nothing in n, which is required now. Their IDs: #2, #3, #5."),
+                ("alter table T alter column s drop value 'd', alter column s drop value ^'b', alter column n drop optional", "$fit 2 rows of T have a choice in s that isn't there any more. Their IDs: #2, #3."),
+                ("alter table T alter column ^s type enum('c', 'd'), alter column n drop optional", "$fit 4 rows of T have a choice in s that isn't there any more. Their IDs: #1, #2, #3, #5."),
+            ],
+        },
+        Blamed {
+            setup: "create table A (n int); create table B (n int); create table C (n int); create table D (n int); create table T (r references A | B | C | D, n int optional); insert into A set id = '#1', n = 1; insert into B set id = '#1', n = 1; insert into T set id = '#1', r = one(A where id = '#1'), n = 1; insert into T set id = '#2', r = one(B where id = '#1'); insert into T set id = '#3', r = one(B where id = '#1'), n = 1",
+            asks: [
+                ("alter table T alter column ^r type references C | D", "$fit 3 rows of T have something in r from a table that it can't point at any more. Their IDs: #1, #2, #3."),
+                ("alter table T alter column ^r type references B | C | D, alter column n drop optional, alter column r type references C | D", "$fit 1 row of T has something in r from a table that it can't point at any more. Its ID: #1."),
+                ("alter table T alter column r type references A | B | C, alter column ^n drop optional, alter column r type references A | C", "$fit 1 row of T has nothing in n, which is required now. Its ID: #2."),
+            ],
+        },
+    ])?
+}
+
+test "blame: a new type is only at fault for what it can't turn over itself" {
+    let (fit, turn) = ("This doesn't suit what's already saved.", "something in s that can't change to its new type without becoming something else")
+    see_on_both([
+        Blamed {
+            setup: "create type S as enum('a', 'b', 'c', 'x'); create type R as enum('c', 'b', 'a'); create table T (s S, n int optional); insert into T set id = '#1', s = 'a', n = 1; insert into T set id = '#2', s = 'b'; insert into T set id = '#3', s = 'c', n = 3; insert into T set id = '#4', s = 'x', n = 4; insert into T set id = '#5', s = 'b', n = 5",
+            asks: [
+                ("alter table T alter column ^s type R", "$fit 1 row of T has $turn. Its ID: #4."),
+                // 'x' is the first change's fault, and 'a' the second's.
+                ("alter table T alter column ^s type R; alter type R drop value 'a'", "$fit 1 row of T has $turn. Its ID: #4."),
+                ("alter type S drop value ^'x'; alter table T alter column s type R", "$fit 1 row of T has a choice in s that isn't there any more. Its ID: #4."),
+                ("alter type S drop value ^'b'; alter table T alter column s type R; alter type R drop value 'a'", "$fit 2 rows of T have a choice in s that isn't there any more. Their IDs: #2, #5."),
+                // What comes in between is first now.
+                ("alter type R add value 'x'; alter table T alter column s type R; alter table T alter column ^n drop optional; alter type R drop value 'a'", "$fit 1 row of T has nothing in n, which is required now. Its ID: #2."),
+                ("alter type R add value 'x'; alter table T alter column s type R; alter type R drop value ^'b'; alter table T alter column n drop optional", "$fit 2 rows of T have a choice in s that isn't there any more. Their IDs: #2, #5."),
+                ("alter type R add value 'x'; alter table T alter column s type R; alter type R drop value ^'c'; alter type R drop value 'b'", "$fit 1 row of T has a choice in s that isn't there any more. Its ID: #3."),
+            ],
+        },
+        // Two fields lose 'b' to one change. It's about the one that was made first, whether or not it's the one with a new type.
+        Blamed {
+            setup: "create type S as enum('a', 'b'); create table T (y S, x enum('a', 'b')); insert into T set id = '#1', y = 'a', x = 'b'; insert into T set id = '#2', y = 'b', x = 'a'",
+            asks: [("alter table T alter column x type S; alter type S drop value ^'b'", "$fit 1 row of T has a choice in y that isn't there any more. Its ID: #2.")],
+        },
+        Blamed {
+            setup: "create type S as enum('a', 'b'); create table T (x enum('a', 'b'), y S); insert into T set id = '#1', y = 'a', x = 'b'; insert into T set id = '#2', y = 'b', x = 'a'",
+            asks: [("alter table T alter column x type S; alter type S drop value ^'b'", "$fit 1 row of T has a choice in x that isn't there any more. Its ID: #1.")],
+        },
+        Blamed {
+            setup: "create table A (n int); create table B (n int); create table C (n int); create table T (s references A | B | C, n int optional); insert into A set id = '#1', n = 1; insert into B set id = '#1', n = 1; insert into C set id = '#1', n = 1; insert into T set id = '#1', s = one(A where id = '#1'), n = 1; insert into T set id = '#2', s = one(B where id = '#1'); insert into T set id = '#3', s = one(C where id = '#1'), n = 3; insert into T set id = '#4', s = one(A where id = '#1'), n = 4",
+            asks: [
+                ("alter table T alter column ^s type references C", "$fit 3 rows of T have $turn. Their IDs: #1, #2, #4."),
+                ("alter table T alter column ^s type references B | C, alter column n drop optional, alter column s type references C", "$fit 2 rows of T have something in s from a table that it can't point at any more. Their IDs: #1, #4."),
+                ("alter table T alter column s type references A | C, alter column s type references A | B | C, alter column ^n drop optional, alter column s type references C", "$fit 1 row of T has nothing in n, which is required now. Its ID: #2."),
+            ],
+        },
+    ])?
+}
+
+test "blame: the links to a table are lost when it's dropped, not when the field gets another type" {
+    let (gone, turn) = ("something in r from a table that it can't point at any more", "something in r that can't change to its new type without becoming something else")
+    let fit = "This doesn't suit what's already saved."
+    see_on_both([Blamed {
+        setup: "create table A (n int); create table B (n int); create table C (n int); create table T (r references A | B | C, m int optional); insert into A set id = '#1', n = 1; insert into B set id = '#1', n = 1; insert into C set id = '#1', n = 1; insert into T set id = '#1', r = one(A where id = '#1'), m = 1; insert into T set id = '#2', r = one(B where id = '#1'); insert into T set id = '#3', r = one(C where id = '#1'), m = 3",
+        asks: [
+            // The reference stays where it is in the rows.
+            ("drop table ^A with data; alter table T alter column m drop optional, alter column r type references B | C", "$fit 1 row of T has $gone. Its ID: #1."),
+            ("alter table T alter column ^m drop optional; drop table A with data; alter table T alter column r type references B | C", "$fit 1 row of T has nothing in m, which is required now. Its ID: #2."),
+            // Here it's written again.
+            ("drop table ^A with data; alter table T alter column r type references C", "$fit 1 row of T has $gone. Its ID: #1."),
+            ("drop table ^B with data; drop table A with data; alter table T alter column r type references C", "$fit 1 row of T has $gone. Its ID: #2."),
+            // It had left A already, so dropping A did nothing to it.
+            ("alter table T alter column ^r type references B | C; drop table A with data", "$fit 1 row of T has $gone. Its ID: #1."),
+            ("alter table T alter column ^r type references C; drop table A with data", "$fit 2 rows of T have $turn. Their IDs: #1, #2."),
+            // Another table called A isn't the one that the rows point at.
+            ("drop table ^A with data; create table A (n int); alter table T alter column r type references A | B | C", "$fit 1 row of T has $gone. Its ID: #1."),
+        ],
+    }])?
+}
+
+test "blame: a check that rows break is on the table whose checks a change asked for first" {
+    let b_breaks = "2 rows of B break a rule, which is check (m < 0). Their IDs: #2, #3."
+    let a_breaks = "1 row of A breaks a rule, which is check (n < 0). Its ID: #1."
+    let rows = "insert into A set id = '#1', n = 1; insert into B set id = '#2', m = 2; insert into B set id = '#3', m = 3"
+    see_on_both([
+        Blamed {
+            setup: "create table A (n int optional); create table B (m int, k int optional); $rows",
+            asks: [
+                // Neither of these asks for a check on A, so they don't put it first.
+                ("alter table A alter column n drop optional; alter table B add check (m < 0); alter table A add check (n < 0)", "$b_breaks"),
+                ("alter table A alter column n type decimal(1); alter table B add check (m < 0); alter table A add check (n < 0)", "$b_breaks"),
+                // And this one was taken back.
+                ("alter table A add check (n > 100), drop check (n > 100); alter table B add check (m < 0); alter table A add check (n < 0)", "$b_breaks"),
+                ("alter table A add check (n < 0); alter table B add check (m < 0)", "$a_breaks"),
+                // What a field can have comes before any check.
+                ("alter table A add check (n < 0); alter table B alter column ^k drop optional", "This doesn't suit what's already saved. 2 rows of B have nothing in k, which is required now. Their IDs: #2, #3."),
+            ],
+        },
+        // Here the new type means that a check from before has to be asked again.
+        Blamed {
+            setup: "create table A (n int, check (n < 10)); create table B (m int); $rows",
+            asks: [("alter table A alter column n type decimal(1); alter table B add check (m < 0); alter table A add check (n < 0)", "$a_breaks")],
+        },
+    ])?
+}
+
+test "blame: rows whose keys are too long are only counted for a login that can't read them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let long = "long".repeat(400)
+        for text in ["create table T (n int, t text)", "insert into T set id = '#1', n = 1, t = 'short'", "insert into T set id = '#2', n = 2, t = '$long'", "insert into T set id = '#3', n = 3, t = '$long'"] {
+            assert ask_stored(mut s, with_ids(text))? == ("", .None)
+        }
+        let what = "2 rows of T have too much in t to index."
+        for reads in [true, false] {
+            let said = if reads { with_ids("$what Their IDs: #2, #3.") } else { "$what This login can't read T, so it can't see which." }
+            let first: Vec<std.Uuid> = if reads { [uid(2), uid(3)] } else { [] }
+            // In the last one, every row fits the first index and has to be counted for the second.
+            for text in ["create index on T (t)", "alter table T add unique (t)", "alter table T add unique (n), add unique (t)"] {
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    let request = hemolith.query.parse(text)?
+                    let known = hemolith.run.Structure.unknown()
+                    let q = hemolith.run.Question { request, text, params: hemolith.run.Params.new(), now: 0, limits: hemolith.run.Limits { work: 1_000_000, memory: 64_000_000, rows: 1000, until: .None } }
+                    let done = try hemolith.run.change_request(q, mut known, { need => reads || need.action is .Structure }) { move d => .Some(d.changed) }
+                    let .Err(e) = done else { assert false; return }
+                    let .Some(rows) = e.misfits else { assert false; return }
+                    if e.message != said { dbg("${e.message}") }
+                    assert e.message == said && rows.count == 2 && rows.first == first && rows.pairs.is_empty()
+                }
+            }
+        }
+    }
+}

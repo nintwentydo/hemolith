@@ -33,6 +33,10 @@ def cuts(words):
     return ("cuts.py", "--only", words, "--every", "20", "--at-once", "1")
 
 
+def structure(words):
+    return ("structure.py", "--only", words, "--rows", "20000", "--cuts", "24")
+
+
 # Blood's own tests, for what can't be brought about from outside.
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
 TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
@@ -201,6 +205,14 @@ MISTAKES = [
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
      ("    let done = try hemolith.server.get_ready(settings)\n    let ready = match move done {\n        .Ok(ready) => ready,\n        .Err(why) => {\n            close_all(move shared, std.sys.Clock.now() + CLOSE_NS)\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
       "hemolith.server.serve_ready(settings, ready)", "    ready.close()\n"), ("", "hemolith.server.serve(settings)", ""), KILL),
+    ("a refusal doesn't say which rows are in the way of a new structure", E + "words.blood",
+     "let r = if e.misfits is .Some(m) {", "let r = if e.misfits is .Some(m) && m.count == 0 {", structure("refusals")),
+    ("someone who can't read a table is told which of its rows are in the way", "hemolith/run/change.blood",
+     "    let is_hidden = has_number(unseen, number)\n", "    let is_hidden = has_number(unseen, number) && false\n", structure("refusals")),
+    ("the log forgets what a new structure means for the rows", "hemolith/tables/record.blood",
+     "    push_varint(mut r, steps.len())\n    for step in steps {", "    push_varint(mut r, 0)\n    for step in steps[..0] {", structure("cuts")),
+    ("a new structure is answered before it's in the log", S + "write.blood",
+     "    if (try log.wait(logged)).is_err() {", "    if logged < 6 && (try log.wait(logged)).is_err() {", structure("cuts")),
     ("a long line about folders that stay is cut off", E + "keep.blood",
      "if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }", "if false { break }", TELLING),
     ("what happened is forgotten if it didn't fit", E + "keep.blood",

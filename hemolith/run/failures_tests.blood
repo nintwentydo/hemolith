@@ -392,7 +392,8 @@ priv fn every_failure() -> Vec<ChangeError> {
     [
         .StructureChanged, .BadWriteId, .WriteExpired, .IdTaken { table: 1, id: one }, .UniqueClash { table: 1, index: 1, ids: (one, two) },
         .MissingRow { table: 1, slot: 0, id: one, target: hemolith.value.RowRef { table: 1, id: two } }, .DeleteBlocked([]), .TooManyRows,
-        .KeyTooLong { table: 1, index: 1, id: one }, .RowTooLong { table: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, id: one },
+        .KeyTooLong { table: 1, index: 1, id: one }, .RowTooLong { table: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, rows: Misfits { count: 1, first: [one] } },
+        .SavedRowsClash { table: 1, index: 1, count: 1, first: [Clash { lowest: one, repeat: two }] }, .SavedKeysTooLong { table: 1, index: 1, rows: Misfits { count: 1, first: [one] } },
         .Failed(ReadError { code: "torn", at: 4 }), .MaybeSaved(ReadError { code: "torn", at: 4 }), .Stopped, .OutOfTime,
     ]
 }
@@ -488,4 +489,12 @@ test "a reply that's too long to keep is a refusal, and stays one" {
             assert saved_rows(store, ["Shop"])? == before
         }
     }
+}
+
+test "a full disk says what still works" {
+    let e = storage_error(ReadError { code: "disk_full", at: 0, detail: "the disk is full" })
+    assert e.code() == "disk_full" && !e.maybe_done
+    assert e.message == "The disk is full, so nothing was changed. You can still delete rows, or drop a table or an index, in a request that doesn't add anything."
+    let other = storage_error(ReadError { code: "page_damaged", at: 7, detail: "" })
+    assert other.message == "The storage couldn't do it: page_damaged at 7."
 }

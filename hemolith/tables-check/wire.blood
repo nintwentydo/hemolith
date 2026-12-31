@@ -143,6 +143,10 @@ priv struct Refusal {
     step: Option<u64> = .None,
     change: Option<u64> = .None,
     ids: Vec<str> = [],
+    /// How many saved rows don't fit a structure change. `ids` or `pairs` has the first few.
+    count: Option<u64> = .None,
+    /// For a new unique rule: each row that repeats what another one has, after the one with the lowest ID.
+    pairs: Vec<Vec<str>> = [],
     target: Option<str> = .None,
     blockers: Vec<BlockerSays> = [],
     detail: str = "",

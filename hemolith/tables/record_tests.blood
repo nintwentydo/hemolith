@@ -67,7 +67,7 @@ priv fn place_of(work: hemolith.schema.Work) -> u64 {
         .LosesData => 0,
         .BuildIndex { .. } => 1,
         .BuildText { .. } => 2,
-        .CheckRows => 3,
+        .CheckRows { .. } => 3,
         .BuildUnique { .. } => 4,
         .NeedsNoRows => 5,
         .Rewrite { .. } => 6,
@@ -76,7 +76,7 @@ priv fn place_of(work: hemolith.schema.Work) -> u64 {
 
 test "each kind of step has a number of its own in the log, and comes back as it was" {
     let kinds: Vec<hemolith.schema.Work> = [
-        .LosesData, .BuildIndex { index: 1 }, .BuildText { index: 300 }, .CheckRows, .BuildUnique { index: 4_000_000_000 }, .NeedsNoRows,
+        .LosesData, .BuildIndex { index: 1 }, .BuildText { index: 300 }, .CheckRows { why: .Choice { slot: 7, choice: 300 } }, .BuildUnique { index: 4_000_000_000 }, .NeedsNoRows,
         .Rewrite { from: 7, to: 65_535, choices: [hemolith.schema.ChoiceMove { from: 0, to: 2 }] },
     ]
     assert [place_of(work) for work in kinds] == [i for i in 0..kinds.len()]
@@ -96,7 +96,7 @@ test "each kind of step has a number of its own in the log, and comes back as it
         for _ in 0u64..5 { let _ = next_number(alone, mut at, std.u64.MAX)? }
         numbers.push(alone[at])
     }
-    assert numbers == [0u8, 1, 7, 2, 3, 4, 5]
+    assert numbers == [0u8, 1, 7, 6, 3, 4, 5]
 }
 
 test "log: a damaged record never makes it trap, wherever the damage is" {
@@ -247,4 +247,23 @@ test "log: when a log file is wiped, opening says so or nothing is missing" {
         }
     }
     assert refused_ones > 0 && whole_ones > 0
+}
+
+test "log: a step comes back as it went in, and one from before steps said why is refused" {
+    let whys: Vec<hemolith.schema.Demand> = [.Rules, .Required { slot: 300 }, .Choice { slot: 2, choice: 65_535 }, .Target { slot: 0, table: 4_000_000_000 }]
+    let steps: Vec<hemolith.schema.Step> = [hemolith.schema.Step { change: 3, table: 9, work: .CheckRows { why } } for why in whys]
+    let r: Vec<u8> = []
+    push_structure(mut r, 1, [], steps)
+    // The kind of entry, the structure's number and its length take a byte each.
+    let at: u64 = 3
+    assert next_steps(r, mut at)? == steps && at == r.len()
+    for cut in 4..r.len() {
+        let from: u64 = 3
+        assert (try next_steps(r[..cut], mut from)).is_err()
+    }
+    // Kind 2 was a step that asked for a look at the rows, with nothing after it.
+    for old in [[1u8, 0, 1, 2], [1u8, 0, 1, 6], [1u8, 0, 1, 7]] {
+        let from: u64 = 0
+        assert (try next_steps(old, mut from)).is_err()
+    }
 }

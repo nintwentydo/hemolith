@@ -91,7 +91,11 @@ fn push_structure(mut r: Vec<u8>, number: u64, schema: [u8], steps: [hemolith.sc
         match step.work {
             .LosesData => r.push(0),
             .BuildIndex { index } => { r.push(1); push_varint(mut r, index.to_u64()) },
-            .CheckRows => r.push(2),
+            // 2 was a step that didn't say why. No record can have it now, so a log from then is refused.
+            .CheckRows { why } => {
+                r.push(6)
+                push_demand(mut r, why)
+            },
             .BuildUnique { index } => { r.push(3); push_varint(mut r, index.to_u64()) },
             .NeedsNoRows => r.push(4),
             .BuildText { index } => { r.push(7); push_varint(mut r, index.to_u64()) },
@@ -103,6 +107,15 @@ fn push_structure(mut r: Vec<u8>, number: u64, schema: [u8], steps: [hemolith.sc
                 for c in choices { push_varint(mut r, c.from.to_u64()); push_varint(mut r, c.to.to_u64()) }
             },
         }
+    }
+}
+
+priv fn push_demand(mut r: Vec<u8>, why: hemolith.schema.Demand) {
+    match why {
+        .Rules => r.push(0),
+        .Required { slot } => { r.push(1); push_varint(mut r, slot.to_u64()) },
+        .Choice { slot, choice } => { r.push(2); push_varint(mut r, slot.to_u64()); push_varint(mut r, choice.to_u64()) },
+        .Target { slot, table } => { r.push(3); push_varint(mut r, slot.to_u64()); push_varint(mut r, table.to_u64()) },
     }
 }
 
@@ -148,7 +161,6 @@ priv fn next_steps(b: [u8], mut at: u64) -> Vec<hemolith.schema.Step> fails { Er
         let work: hemolith.schema.Work = match kind {
             0 => .LosesData,
             1 => .BuildIndex { index: next_u32(b, mut at)? },
-            2 => .CheckRows,
             3 => .BuildUnique { index: next_u32(b, mut at)? },
             4 => .NeedsNoRows,
             5 => {
@@ -163,7 +175,7 @@ priv fn next_steps(b: [u8], mut at: u64) -> Vec<hemolith.schema.Step> fails { Er
                 }
                 .Rewrite { from, to, choices }
             },
-            // 6 is for a kind of step that's still to come.
+            6 => .CheckRows { why: next_demand(b, mut at)? },
             7 => .BuildText { index: next_u32(b, mut at)? },
             _ => fail bad_record(at),
         }
@@ -172,17 +184,34 @@ priv fn next_steps(b: [u8], mut at: u64) -> Vec<hemolith.schema.Step> fails { Er
     steps
 }
 
+priv fn next_demand(b: [u8], mut at: u64) -> hemolith.schema.Demand fails { Error } {
+    match next_byte(b, mut at)? {
+        0 => .Rules,
+        1 => .Required { slot: next_u16(b, mut at)? },
+        2 => {
+            let slot = next_u16(b, mut at)?
+            .Choice { slot, choice: next_u16(b, mut at)? }
+        },
+        3 => {
+            let slot = next_u16(b, mut at)?
+            .Target { slot, table: next_u32(b, mut at)? }
+        },
+        _ => fail bad_record(at),
+    }
+}
+
 /// Does the requests in the log again, in order, while a database is being opened.
 struct Replay {
     /// The structure so far. Its number is 0 until it's been read.
     plan: Plan,
     kit: Kit,
     old: Vec<u8>,
+    sorting: Sorting,
     /// What went wrong, in more detail than the store can pass on.
     why: Option<Error>,
 }
 
-fn Replay.new() -> Replay { Replay { plan: Plan.nothing(), kit: Kit { is_noting: false }, old: [], why: .None } }
+fn Replay.new() -> Replay { Replay { plan: Plan.nothing(), kit: Kit { is_noting: false }, old: [], sorting: Sorting.new(), why: .None } }
 
 fn Replay.apply(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { hemolith.store.Error } {
     let done = try a.apply_all(mut w, s, r.bytes)
@@ -290,7 +319,7 @@ priv fn Replay.structure(mut a: Replay, mut w: hemolith.store.Write, s: hemolith
     let schema = read_schema(bytes) catch { e => fail read_error(e) }
     let steps = next_steps(b, mut at)?
     let next = Plan.of(number, schema)
-    move_trees(mut w, s, a.plan, next, steps) catch { e => fail change_error(e) }
+    move_trees(mut w, s, a.plan, next, steps, a.sorting) catch { e => fail change_error(e) }
     save_schema(mut w, s, number, bytes) catch { e => fail store_error(e) }
     a.plan = next
 }

@@ -459,6 +459,9 @@ test "a choice that a check mentions can't be lost by changing the field's type"
     assert refusal([sent_check("status <> 'sent'"), .DropType("Status"), to("status", .Choices(["open"]))])?.starts_with("choice_in_check 2")
     // A new order makes this a new type, not a shorter list of the same choices.
     assert refusal([.AddCheck { table: "Shipment", check: check("size = 'large'") }, to("size", .Choices(["tiny", "small"]))])?.starts_with("choice_in_check 1")
+    // Choices that stay, on both sides of the one that goes, don't hide it.
+    assert refusal([.AddChoice { of: .Named("Status"), choice: "late" }, sent_check("status <> 'sent'"), to("status", .Choices(["open", "late"]))])?
+        .starts_with("choice_in_check 2")
     // Without this, the last change would let rows that were 'open' break the check.
     assert refusal([sent_check("status <> 'sent'"), to("status", .Choices(["open", "paid"])), .RenameChoice { of: .On { table: "Shipment", field: "status" }, choice: "open", to: "sent" }])?
         .starts_with("choice_in_check 1")
@@ -494,7 +497,7 @@ test "a type can only change to one that its values could fit" {
     assert refusal([to("origin", .Reference(["Shipment"]))])? == "allowed"
     // The default has to fit the new type too.
     assert refusal([to("size", .Choices(["large", "tiny"]))])?.starts_with("choice_in_use")
-    assert refusal([to("size", .Choices(["tiny", "large"]))])? == "unknown_choice 0: 'small' isn't one of the choices for Shipment.size."
+    assert refusal([to("size", .Choices(["tiny", "large"]))])? == "choice_in_use 0: 'small' can't be dropped from Shipment.size, because it's the default for Shipment.size. Change that first."
     assert refusal([to("size", .Choices(["large", "small"]))])? == "allowed"
 }
 
@@ -592,7 +595,7 @@ priv fn work_name(work: Work) -> str {
         .LosesData => "loses data",
         .BuildIndex { .. } => "build index",
         .BuildText { .. } => "build text",
-        .CheckRows => "check rows",
+        .CheckRows { .. } => "check rows",
         .BuildUnique { .. } => "build unique",
         .NeedsNoRows => "needs no rows",
         .Rewrite { .. } => "rewrite",
@@ -740,7 +743,7 @@ test "dropping a choice doesn't turn it into missing for older rows" {
     ]
     let s = apply(shop()?, [.AddField { table: "Shipment", field: added }], 0)?.schema
     let after = apply(s, drop_it, 0)?
-    assert after.steps.len() == 1 && after.steps[0].work == .CheckRows
+    assert after.steps.len() == 1 && after.steps[0].work == .CheckRows { why: .Choice { slot: 6, choice: 0 } }
     let .Some(t) = after.schema.table_named("Shipment") else { assert false; return }
     let .Some(f) = t.field_named("state") else { assert false; return }
     // A row from before the field still says "choice 0", which nothing can read as an answer.

@@ -104,7 +104,7 @@ class Language:
             runner.counts[f"not said in the language: {why}"] += 1
             self.open_as = None if refused is None else self.open_as
             return None
-        if refused and refused["code"] in {"too_many_rows", "key_too_long", "change_needs_every_row"}:
+        if refused and refused["code"] in {"too_many_rows", "key_too_long"}:
             runner.counts[f"not said in the language: {refused['code']}"] += 1
             return None
         step = runner.request["steps"][-1:]

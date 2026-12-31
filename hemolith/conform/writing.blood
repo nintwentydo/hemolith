@@ -156,9 +156,35 @@ priv fn refusal_json(r: Refusal, request: str) -> std.bytes.Bytes {
         }
         w.end_array()
     }
+    if r.misfits is .Some(m) { write_misfits(mut w, m) }
     w.end_object()
     w.end_object()
     w.finish_bytes()
+}
+
+/// Which saved rows a structure change can't keep.
+priv fn write_misfits(mut w: std.json.Writer, m: hemolith.run.Error.Misfits) {
+    w.key("misfits")
+    w.begin_object()
+    w.field_str("table", m.table)
+    w.field_u64("count", m.count)
+    if m.pairs.is_empty() {
+        w.key("first")
+        w.begin_array()
+        for id in m.first { w.str(id.text()) }
+        w.end_array()
+    } else {
+        w.key("pairs")
+        w.begin_array()
+        for c in m.pairs {
+            w.begin_array()
+            w.str(c.lowest.text())
+            w.str(c.repeat.text())
+            w.end_array()
+        }
+        w.end_array()
+    }
+    w.end_object()
 }
 
 /// Turns a byte offset into a line and a column, both from 1. It counts characters, and only `\n` ends a
