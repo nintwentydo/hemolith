@@ -32,14 +32,14 @@ priv const CLIENT_LOOK_NS: u64 = 50_000_000
 priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, started: u64, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let may_keep = ready.keep
-    if take_room(mut room, ready.work.kind, ready.work.request.query, ready.work.until, shared) is .Some(e) {
+    if take_room(mut room, ready.work.allowed.database_number(), ready.work.kind, ready.work.request.query, ready.work.until, shared) is .Some(e) {
         give_back(mut room, shared)
         outcome.status = status_of(e.refusal())
         outcome.code = e.code.clone()
         outcome.bytes = put_error(mut c, outcome.status, e, "", may_keep)
         return finish_reply(fd, mut c, may_keep, shared)
     }
-    ready.work.place = room.place ?? 0
+    ready.work.place = match room.place { .Some((place, _)) => place, .None => 0 }
     let s = Sending {
         deadline: ready.work.until, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some(), keep: may_keep,
         next_look: started + CLIENT_LOOK_NS,

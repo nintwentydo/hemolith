@@ -36,6 +36,7 @@ BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blo
 BLOOD_SOCKET, BLOOD_LOG = ("blood", "hemolith/server/socket_tests.blood"), ("blood", "hemolith/server/log_tests.blood")
 BLOOD_REPLY, BLOOD_SCAN = ("blood", "hemolith/server/reply_tests.blood"), ("blood", "hemolith/wire/scan_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
+BLOOD_TURNS = ("blood", "hemolith/server/turns_tests.blood")
 
 
 def attack(words):
@@ -74,7 +75,24 @@ MISTAKES = [
     ("a connection's place is never given back", S + "connection.blood",
      "shared.open.fetch_sub(1, .AcqRel)", "shared.open.fetch_sub(0, .AcqRel)", attack("too many connections")),
     ("a request's turn is never given back", S + "room.blood",
-     "        shared.free.turns.release(1)\n", "", attack("too many requests")),
+     "        shared.free.turns.give_back(database)\n", "", attack("too many requests")),
+    ("one database can have every turn", S + "turns.blood",
+     "    if line.free > all / 4 { return line.free - all / 4 }\n", "    if line.free > 0 { return line.free }\n", attack("too many requests to one")),
+    ("nobody is woken when a turn comes back", S + "turns.blood",
+     "line.take_back(t.all, database, std.sys.Clock.now()); t.open_gates(mut line) }", "line.take_back(t.all, database, std.sys.Clock.now()); line.to_open.clear() }", BLOOD_TURNS),
+    ("one turn that comes back wakes everyone", S + "turns.blood",
+     ["        if !is_due && line.woken >= line.free { return }\n", " && line.woken < line.free {\n"], ["", " {\n"], BLOOD_TURNS),
+    ("a new request goes before someone who has waited too long", S + "turns.blood",
+     "    line.hand_out(all, now)\n    let i = line.share_of(database)\n", "    let i = line.share_of(database)\n", BLOOD_TURNS),
+    ("someone can be passed over for ever", S + "turns.blood", "now.saturating_sub(w.since) >= PATIENT_NS", "false && now > w.since", BLOOD_TURNS),
+    ("a gate can still be open for whoever uses it next", S + "turns.blood",
+     "        if looked.was_open && !woke { let _ = t.gates[gate].try_acquire(1) }\n", "", BLOOD_TURNS),
+    ("a gate is shut before it's opened", S + "turns.blood",
+     ["        let looked = line.look(t.all, gate, now >= until || phase_now() >= FINISHING, now)\n        t.open_gates(mut line)\n",
+      "try_acquire(1) }\n        looked.has_turn\n"],
+     ["        let looked = line.look(t.all, gate, now >= until || phase_now() >= FINISHING, now)\n", "try_acquire(1) }\n        t.open_gates(mut line)\n        looked.has_turn\n"], BLOOD_TURNS),
+    ("someone is woken who can't have the turn", S + "turns.blood",
+     "        if !w.is_woken && line.shares[w.share].woken < room && line.woken < line.free {", "        if !w.is_woken && line.woken < line.free {", BLOOD_TURNS),
     ("a query goes on after its client has left", S + "run.blood",
      "if has_left(fd, mut c) {", "if false && has_left(fd, mut c) {", attack("a reader that leaves")),
     ("the time limit isn't looked at", S + "run.blood",
@@ -222,7 +240,7 @@ MISTAKES = [
      "std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST", "1, LARGEST", BLOOD_SERVER),
     # A place for each request, and work beside them
     ("every request has the same place", S + "run.blood",
-     "ready.work.place = room.place ?? 0", "ready.work.place = 0", attack("places are never shared")),
+     "ready.work.place = match room.place { .Some((place, _)) => place, .None => 0 }", "ready.work.place = 0", attack("places are never shared")),
     ("a place isn't given back", S + "room.blood",
      "        give_place(shared.free.places, place)\n", "", attack("places are never shared")),
     ("a place is given back before the request ends", S + "run.blood",
@@ -519,12 +537,12 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "let until = std.sys.Clock.now() + settings.stop_time_ms * MS", "let until = std.sys.Clock.now()", attack("stopping lets a request finish")),
     ("stopping never ends a long request", S + "server.blood",
      "        shared.phase.store(STOPPING, .Release)\n", "", attack("stopping ends a long request")),
-    ("a waiting request doesn't hear that the server is stopping", S + "room.blood",
-     "if left <= LOOK_NS || phase(shared) >= FINISHING { return false }", "if left <= LOOK_NS { return false }", attack("waiting for a turn")),
+    ("a waiting request doesn't hear that the server is stopping", S + "turns.blood",
+     "now >= until || phase_now() >= FINISHING, now)", "now >= until, now)", attack("waiting for a turn")),
     ("a request can wait for longer than its own time", S + "room.blood",
      "let until = std.num.min(std.sys.Clock.now() + s.turn_wait_ms * MS, deadline)", "let until = std.sys.Clock.now() + s.turn_wait_ms * MS", attack("waiting for a turn")),
     ("a request that got its turn too late still runs", S + "room.blood",
-     "    room.place = .Some(take_place(shared.free.places))\n    too_late(deadline, shared)\n", "    room.place = .Some(take_place(shared.free.places))\n    .None\n", BLOOD_SERVER),
+     "    room.place = .Some((take_place(shared.free.places), database))\n    too_late(deadline, shared)\n", "    room.place = .Some((take_place(shared.free.places), database))\n    .None\n", BLOOD_SERVER),
 
     # What a client that has gone, or a big request, leaves behind
     ("bytes that wait hide that a client has gone", S + "socket.blood",
