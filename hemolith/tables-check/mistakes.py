@@ -128,7 +128,7 @@ MISTAKES = [
     ("links start at the first number, so they pass over a damaged key below it", ROWS,
      (READS, "        d.from.push_u64_be(n)\n        d.from.push(0)\n    }\n", "        d.from.push_u64_be(n)\n        d.from.push(0)\n    } else { d.from.push_u64_be(1) }\n")),
     ("a link's key can be too long, and then it's from another row", ROWS,
-     (READS, "        if key.len() != start + 8 { is_bad = true; return false }\n        let .Some(number) = number_in(key[start..])", "        let .Some(number) = last_number(key)")),
+     (READS, "if key.len() == size { last_number(key) ?? 0 } else { 0 }", "last_number(key) ?? 0")),
     ("a target that's gone is still a target", ROWS, (READS, "            if work.is_gone(table, number) { last = number; repeats = 0; return true }\n", "")),
     ("a link that goes both ways is only found from one end", ROWS,
      (ENTRIES, "    if far != 0 { push_link(mut p, at, far, number, Across { other: near, side: BOTH_SIDES - points.side }) }\n", "")),

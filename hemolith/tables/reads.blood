@@ -192,7 +192,7 @@ fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run
     if d.work.is_gone(target.table, target.number) { return false }
     d.from.clear()
     push_target(mut d.from, points.several, target.table, target.number)
-    let start = d.from.len()
+    let size = d.from.len() + 8
     let ends = after_all(d.from, mut d.to)
     let to: Option<[u8]> = if ends { .Some(d.to) } else { .None }
     if after is .Some(n) {
@@ -208,8 +208,8 @@ fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run
     // Links are small, so a part has as many of them as it can. Asking twice means finding the place again.
     d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, MOST_COPIED, batch.room().saturating_add(1)) { key, value =>
         if !is_first && !batch.has_room() { more = true; return false }
-        if key.len() != start + 8 { is_bad = true; return false }
-        let .Some(number) = number_in(key[start..]) else { is_bad = true; return false }
+        let number = if key.len() == size { last_number(key) ?? 0 } else { 0 }
+        if number == 0 { is_bad = true; return false }
         is_first = false
         if !far {
             batch.add(number)
