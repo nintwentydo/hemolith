@@ -478,6 +478,33 @@ func takesNothingElse(t *testing.T, k known) {
 	}
 }
 
+// These are the ones that matter most, so they don't depend on what the changes above happen to reach.
+func TestWhatNoAnswerMayBe(t *testing.T) {
+	for _, k := range everyAnswer {
+		body := k.body(k.right[0])
+		if !strings.HasSuffix(body, `,"complete":true}`) {
+			t.Fatal(body)
+		}
+		start := strings.TrimSuffix(body, `,"complete":true}`)
+		for _, wrong := range []string{start + "}", start + `,"complete":false}`, start + `,"complete":null}`, start + `,"complete":1}`, start, body + "x", body + " ", body + body, "null", ""} {
+			for _, c := range eachWay(t, inOne(wrong)) {
+				if got, err := k.ask(c); !errors.Is(err, errBadAnswer) || !errors.Is(err, errUnknown) || !nothingIn(got) {
+					t.Errorf("%s: %T says %+v, %v about %s", k.workload, c, got, err, wrong)
+				}
+			}
+		}
+	}
+	// The server writes any number that's further from zero than this as text.
+	for _, n := range []int64{1<<53 - 1, 1 << 53, -(1<<53 - 1), -(1 << 53)} {
+		fine := n%2 != 0
+		for _, c := range eachWay(t, inOne(table(`{"name":"people","type":"int"}`, 0, []any{n}))) {
+			if got, err := c.Reachable3(t.Context(), 266); fine && (got != n || err != nil) || !fine && (got != 0 || !errors.Is(err, errBadAnswer)) {
+				t.Errorf("%T reads %d as %d, %v", c, n, got, err)
+			}
+		}
+	}
+}
+
 func TestAnAnswerThatStopsEarly(t *testing.T) {
 	hand := handFor(t)
 	for _, k := range everyAnswer {
@@ -572,6 +599,7 @@ func TestWhatHTTPSaysAroundTheAnswer(t *testing.T) {
 		"a piece below zero":   strings.Replace(inPieces(body, 30), "\r\n1e\r\n", "\r\n-1e\r\n", 1),
 		"a header at the end":  strings.TrimSuffix(inPieces(body, 30), "\r\n") + "Content-Length: 5\r\n\r\n",
 		"endless headers":      headers + strings.Repeat("a: b\r\n", 10_000) + "\r\n",
+		"headers without end":  headers + strings.Repeat("a: b\r\n", 10_000),
 		"too many headers":     strings.Replace(inOne(body), "\r\n\r\n", "\r\n"+strings.Repeat("a: b\r\n", 3000)+"\r\n", 1),
 	} {
 		for _, piece := range []int{100, 1 << 20} { // what's an answer can't depend on how it's cut up on the way
@@ -619,7 +647,7 @@ func TestALateAnswerSettlesNothing(t *testing.T) {
 	for _, late := range []string{done, refused} {
 		for _, c := range eachWay(t, done+later+late, "", done) {
 			for i, unknown := range []bool{false, true, false} { // the third request goes over a new connection
-				if err := c.InsertOrder(t.Context(), newOne); errors.Is(err, errUnknown) != unknown || (err != nil) != unknown {
+				if err := c.InsertOrder(t.Context(), newOne); errors.Is(err, errUnknown) != unknown || (err != nil) != unknown || errors.Is(err, errBadAnswer) {
 					t.Errorf("%T, request %d: %v, with %q coming late", c, i, err, late)
 				}
 			}
@@ -957,7 +985,7 @@ func TestWhenBothClientsRead(t *testing.T) {
 
 // The last rule is about an ID that's there already. Only a clear refusal shows that it holds, and not just any error.
 func TestTheRulesNeedAClearRefusal(t *testing.T) {
-	for err, fine := range map[error]bool{errors.New("the ID is taken"): true, fmt.Errorf("%w: gone", errUnknown): false, notExpected("rubbish"): false, nil: false} {
+	for err, fine := range map[error]bool{errors.New("the ID is taken"): true, fmt.Errorf("%w: gone", errUnknown): false, notExpected("rubbish"): false, fmt.Errorf("%w: rubbish", errBadAnswer): false, nil: false} {
 		_, problems, failed := checkRules(t.Context(), strictShop{taken: err}, &Work{customers: 5, prices: make([]int64, 9)})
 		if failed != nil || (len(problems) == 0) != fine {
 			t.Errorf("after %v: %v, %v", err, problems, failed)
