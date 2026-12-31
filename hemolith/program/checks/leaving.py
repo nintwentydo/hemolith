@@ -7,20 +7,26 @@ Each line of the table is one kind of request and one way to leave: how the log 
 are in the table afterwards. Run it on two builds to see what a change does to clients like these.
 
   a quick read       It can be over before anyone looks for its client, and then it counts as answered.
-  a slow read        Its client is missed while it runs, so it stops.
+  a slow read        Its client is missed when it has run, if not before. So nobody gets an answer, but it may run to its end.
   a quick write      It's looked at before it begins and again before it's saved.
   a write with an ID The same, with a look just before it's saved.
   a write that waits The server runs one request at a time here, and something slow is running. By its turn its client has gone.
   a read that waits  The same. It would be quick, and it's still looked at before it runs, because it came long ago by then.
+  a refusal that waits  The same, for a write with an ID to a table that isn't there. The refusal mustn't be kept either, so the
+                     table is made and every one is sent again.
   left half way      A write that takes a while. Its client goes after it has begun, and before it can have been saved. Then the same
                      with an ID. They take about 30 ms, because a read isn't looked at for 50, and no write may count as one.
 
 Whatever the numbers are, these have to be true: every request has one line in the log, a write is saved if the log says so and only
-then, a request that waited never runs, a write that was left half way is never saved, and no slow read gets to its end.
+then, a request that waited never runs, a write that was left half way is never saved, and no slow read is answered.
+
+`ran` counts the reads that had their rows before anyone missed their client. For a read that waited it has to be 0. For a slow read
+it can be all of them, because nothing looks while a query runs. This doesn't show that a slow read stops early.
 """
 
 import argparse
 import collections
+import contextlib
 import json
 import os
 import re
@@ -32,7 +38,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from real import Real, build, uuid7
+from real import Real, Refused, build, uuid7
 
 # Both look at every row of a table for every row of it.
 SLOW = "not exists(Slow as b where b.n * 2 = a.n * 2 + 1)"
@@ -46,6 +52,8 @@ def reset(s):
 
 WAYS = {"closes": lambda s: s.close(), "resets": reset, "closes its side": lambda s: s.shutdown(socket.SHUT_WR)}
 SAVED = ("ok", "saved_but_client_left")
+# What `ends` calls a request that had its rows before the server missed its client.
+RAN = "client_left, and it ran"
 
 
 class Bad(Exception):
@@ -65,7 +73,8 @@ def request(login, query, **more):
 def ends(server):
     """How each request of the clients that leave has ended. Everyone else here is called hold."""
     lines = [line for line in server.log().split("\n")[:-1] if " request=" in line and 'user="hold"' not in line]
-    return collections.Counter(re.search(r" code=(\S+) ", line)[1] for line in lines)
+    found = [re.search(r" code=(\S+) .*? rows=(\d+) ", line).groups() for line in lines]
+    return collections.Counter(RAN if code == "client_left" and rows != "0" else code for code, rows in found)
 
 
 def is_running(server):
@@ -157,6 +166,25 @@ def run(server, clients, rows):
         rows.append(("a slow read", way, found, None, None))
 
 
+@contextlib.contextmanager
+def something_slow(server):
+    """Has the only turn from before the block begins."""
+    slow = threading.Thread(target=lambda: server.client("hold", timeout=120).ask(f"select count(*) from Slow as a where {SLOW}", time_limit_ms=60_000))
+    slow.start()
+    while not is_running(server):
+        time.sleep(0.001)
+    yield
+    slow.join()
+
+
+def send_again(server, body):
+    try:
+        server.client("ann").ask(**body, time_limit_ms=60_000)
+        return "ok"
+    except Refused as e:
+        return e.code
+
+
 def run_waiting(server, clients, rows):
     """One request runs at a time, and a slow one is running."""
     hold = make_tables(server)
@@ -164,15 +192,24 @@ def run_waiting(server, clients, rows):
     for kind, way in [(kind, way) for kind in ("a write that waits", "a read that waits") for way in WAYS]:
         note, done = f"waits {way}" if "write" in kind else None, collections.Counter()
         for n in range(0, clients, 8):
-            slow = threading.Thread(target=lambda: server.client("hold", timeout=120).ask(f"select count(*) from Slow as a where {SLOW}", time_limit_ms=60_000))
-            slow.start()
-            while not is_running(server):
-                time.sleep(0.001)
             query = f"insert into Done set n = 1, note = '{note}'" if note else "select n, note from Done where n = 1"
-            found, _ = leave(server, lambda login, i: request(login, query), way, min(8, clients - n))
+            with something_slow(server):
+                found, _ = leave(server, lambda login, i: request(login, query), way, min(8, clients - n))
             done.update(found)
-            slow.join()
         rows.append((kind, way, done, saved(hold, note) if note else None, None))
+    for number, way in enumerate(WAYS):
+        # The same bytes each time a client's request goes out, so they're the same write.
+        bodies = [{"query": f"insert into Later{number} set n = {i}", "write_id": uuid7()} for i in range(clients)]
+        done = collections.Counter()
+        for n in range(0, clients, 8):
+            with something_slow(server):
+                found, _ = leave(server, lambda login, i: request(login, **bodies[n + i]), way, min(8, clients - n))
+            done.update(found)
+        hold.ask(f"create table Later{number} (n int)")
+        again = collections.Counter(send_again(server, body) for body in bodies)
+        need(again == {"ok": clients}, f"a refusal that waits, {way}: sent again once the table was there, they ended with {dict(again)}")
+        need(hold.value(f"select count(*) from Later{number}") == clients, f"a refusal that waits, {way}: sent again, they aren't all there")
+        rows.append(("a refusal that waits", way, done, None, None))
 
 
 def check(rows):
@@ -182,16 +219,16 @@ def check(rows):
         if there is not None and there != said:
             yield f"{kind}, {way}: {there} are saved, and the log says {said}"
         if kind.endswith("waits") and set(found) != {"client_left"}:
-            yield f"{kind}, {way}: some ran, and their clients had gone before their turn, {dict(found)}"
+            yield f"{kind}, {way}: some began, and their clients had gone before their turn, {dict(found)}"
         if kind.startswith("left half way") and there > late:
             yield f"{kind}, {way}: {there} were saved, and all but {late} of their clients had gone before that"
         if kind.startswith("left half way") and late > sum(found.values()) / 2:
             yield f"{kind}, {way}: {late} clients left too late, so this shows nothing"
-        if kind == "a slow read" and set(found) != {"client_left"}:
-            yield f"{kind}, {way}: it went on to its end, {dict(found)}"
+        if kind == "a slow read" and set(found) - {"client_left", RAN}:
+            yield f"{kind}, {way}: some were answered, {dict(found)}"
         if there is None and found["saved_but_client_left"]:
             yield f"{kind}, {way}: the log says that {found['saved_but_client_left']} were saved, and a read saves nothing"
-        if set(found) - {*SAVED, "client_left"}:
+        if set(found) - {*SAVED, "client_left", RAN}:
             yield f"{kind}, {way}: some ended in another way, {dict(found)}"
 
 
@@ -221,9 +258,9 @@ def main():
         parts = [pool.submit(on_its_own, program, given.clients, run), pool.submit(on_its_own, program, given.clients, run_waiting, running=1, turn_wait_ms=60_000)]
         rows, wrong = (sum(found, []) for found in zip(*(part.result() for part in parts)))
     wrong += check(rows)
-    print(f"{'':20} {'its client':16} {'ok':>4} {'saved, client left':>19} {'client left':>12} {'in the table':>13}")
+    print(f"{'':20} {'its client':16} {'ok':>4} {'saved, client left':>19} {'client left':>12} {'ran':>4} {'in the table':>13}")
     for kind, way, found, there, _ in rows:
-        print(f"{kind:20} {way:16} {found['ok']:>4} {found['saved_but_client_left']:>19} {found['client_left']:>12} {'-' if there is None else there:>13}")
+        print(f"{kind:20} {way:16} {found['ok']:>4} {found['saved_but_client_left']:>19} {found['client_left'] + found[RAN]:>12} {found[RAN]:>4} {'-' if there is None else there:>13}")
     if given.json:
         Path(given.json).write_text(json.dumps([(kind, way, dict(found), there) for kind, way, found, there, _ in rows]))
     for what in wrong:
