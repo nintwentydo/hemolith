@@ -36,8 +36,9 @@ MISTAKES = [
     ("nothing: a disk that hangs", [], hanging(""), None),
     ("each write of the log to a pipe leaves a file open",
      [("hemolith/server/log.blood",
-       "    let .Some(poll) = std.mem.take(mut out.poll) else { return true }\n    let has_room = wait_on(mut poll, mut out, log)\n    out.poll = .Some(poll)\n    has_room\n",
-       "    let .Some(poll) = out.poll else { return true }\n    wait_on(mut poll, mut out, log)\n")], LONG, "still growing: files"),
+       "    let .Some(poll) = std.mem.take(mut out.poll) else { return true }\n    let has_room = wait_on(mut poll, mut out, log)\n    out.poll = .Some(poll)\n    has_room\n}\n\n"
+       "priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs { std.sys.Clock, std.sys.Poll } {\n",
+       "    let .Some(poll) = out.poll else { return true }\n")], LONG, "still growing: files"),
     ("pages that only an old read still needed are never used again",
      [("hemolith/store/session.blood", "if state.number != v.state.number { v.gone.push(state.number) }", "if false { v.gone.push(state.number) }")], LONG, "still growing: data files"),
     ("nobody tidies up the log",
