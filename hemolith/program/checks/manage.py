@@ -10,6 +10,7 @@ import argparse
 import os
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -48,6 +49,8 @@ def main():
     options.add_argument("--only", default="")
     given = options.parse_args()
     program = Path(given.program or build()).resolve()
+    # Otherwise `timeout` or a plain `kill` would skip the `finally`, and leave the server running.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with Real(program, ()) as server:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
