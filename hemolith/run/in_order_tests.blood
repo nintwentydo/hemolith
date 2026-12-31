@@ -185,12 +185,40 @@ test "shortcuts: a page in order of ID reads and pays for the rows it needs, and
     }
 }
 
-/// How many rows a request reads in order of ID.
-priv fn rows_by_id(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } fails { Error } {
+/// How many rows a request reads in order of ID, even if it's refused after that.
+priv fn rows_by_id(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let watch = new_watch()
     defer end_watch(move watch)
-    let _ = send_watched(store, watch, text, PLENTY, anything)?
+    let _ = try send_watched(store, watch, text, PLENTY, anything)
     rows_of(watch, .InOrder)
+}
+
+/// A page that follows a reference can only stop early if every reference points at a row that's there. Otherwise a later row could refuse it.
+test "shortcuts: a page in order of ID stays quick after a change, unless a row could be missing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let gone = crowd_id(9)
+        for (change, repair, is_missing) in [
+            ("insert into Team set name = 'n'", "", false),
+            ("insert into Post set author = ${crowd_id(2)}, at = 0", "", false),
+            ("update Post set author = ${crowd_id(2)} where at = 1", "", false),
+            ("delete from Post where at = 2", "", false),
+            ("delete from Person where id = ${crowd_id(1)}", "; delete from Post where at = 1", true),
+            ("insert into Post set author = $gone, at = 0", "; insert into Person set id = $gone, name = 'late'", true),
+        ] {
+            for way in ["", " desc"] {
+                for (columns, follows) in [("at, author.name as who", true), ("at", false)] {
+                    let text = "$change; select $columns from Post order by id$way limit 1$repair"
+                    let store = store_with(left_setup())?
+                    defer MemoryStore.release(move store)
+                    let rows = rows_by_id(store, text)
+                    let said = both_say_afresh(left_setup(), text, Params.new())?
+                    if rows != (if is_missing && follows { 0u64 } else { 1 }) || said.starts_with("missing_row") != (is_missing && follows) { dbg("$text read $rows rows by ID: $said") }
+                    assert rows == if is_missing && follows { 0u64 } else { 1 }
+                    assert said.starts_with("missing_row") == (is_missing && follows)
+                }
+            }
+        }
+    }
 }
 
 /// Going through a whole table in order of ID takes about as long as sorting it would, so a filter that hardly anything passes makes it give up.
@@ -219,7 +247,7 @@ test "shortcuts: the order of ID is given up when a filter drops nearly everythi
             if said != whole || rows > plain_rows * 2 { dbg("$text read $rows rows, and $plain_rows plainly") }
             assert said == whole && rows <= plain_rows * 2
             // It never goes through the whole of the table in order of ID.
-            let by_id = rows_by_id(store, text)?
+            let by_id = rows_by_id(store, text)
             if by_id > GIVE_UP_LEAST + MOST_ROWS { dbg("$text read $by_id rows in order of ID") }
             assert by_id > 0 && by_id <= GIVE_UP_LEAST + MOST_ROWS
             let work = enough_plainly(store, watch, text, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })
