@@ -270,9 +270,9 @@ test "real threads notice a planted mistake: FillFirst" { provide { std.sys.MemF
 
 test "real threads notice a planted mistake: RefuseLateKeep" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.RefuseLateKeep, 3, false, .Old)? } }
 
-/// Readers look at ten pages while the writer replaces them, in a cache with a hundred times as many frames. Returns how many
-/// frames were ever used. Goes again if need be until a run has had more than 500 writes, because on a busy machine one can
-/// have fewer.
+/// Readers look at ten pages while the writer replaces them, in a cache with a hundred times as many frames. Returns how
+/// many frames were ever used. Goes again until a run has had more than 500 writes, because on a busy machine one can have
+/// fewer.
 ///
 /// The writer goes too soon. By the rule it would wait for the readers, and there would be few writes on a busy machine.
 priv fn frames_in_a_crowd(broken: Rule) -> u64
@@ -289,7 +289,7 @@ priv fn frames_in_a_crowd(broken: Rule) -> u64
         let c = Cache.with_steps(Jitter { broken, salt: std.sync.Atomic.new<u64>(1) }, small(1000, readers))?
         defer Cache.close(move c)
         std.tasks.par_for(ids.view_of()) { me =>
-            if me == readers { s.writer(c, 500) } else { try { s.reader(c, me, file)? } catch { _ => s.fault(.Stuck) } }
+            if me == readers { s.writer(c, 500) } else { try { s.reader(c, me, file)? } catch { e => { s.fault(.Stuck); let _ = try std.sys.Stdio.write_out("stopped: $e\n") } } }
         }
         assert audit(c) == ""
         for i in 0u64..FAULTS { assert s.faults[i].load(.Relaxed) == 0 }
@@ -297,6 +297,7 @@ priv fn frames_in_a_crowd(broken: Rule) -> u64
         std.sys.Stdio.write_out("$broken: ${touched(c)} frames used, $writes writes, ${s.looks.load(.Relaxed)} reads\n")?
         if writes > 500 { return touched(c) }
     }
+    // Not one run had enough.
     fail .Busy
 }
 
