@@ -272,6 +272,38 @@ test "layer: all sessions share one structure, and an old one goes with the last
     }
 }
 
+/// How many pages anyone has looked at.
+priv fn all_looks(db: Database) -> u64 { let (found, not_found) = db.page_looks(); found + not_found }
+
+test "layer: a start looks at the database once, even if the structure has changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let (one, two, three) = (db.open_session()?, db.open_session()?, db.open_session()?)
+        defer one.close()
+        defer two.close()
+        defer three.close()
+        // The first one finds nothing in memory, and that costs extra.
+        one.start()?.close()
+        let looks = all_looks(db)
+        one.start()?.close()
+        let usual = all_looks(db) - looks
+        for (last, name) in [("T", "U"), ("U", "V"), ("V", "W")] {
+            let old = one.plan.with { p => p.number }
+            restructure_now(mut three, [.RenameTable { table: last.clone(), to: name.clone() }])?
+            // This one has to read the new structure, and then the other doesn't.
+            two.start()?.close()
+            looks = all_looks(db)
+            let m = one.start()?
+            defer m.close()
+            // If it went round again for a newer moment, someone who keeps changing the structure could keep it here for ever.
+            assert all_looks(db) - looks == usual
+            assert m.structure().number > old && m.schema().table_named(name).is_some()
+            check_moment(m)?
+        }
+    }
+}
+
 test "layer: the structure for new sessions is only ever replaced by a newer one" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
