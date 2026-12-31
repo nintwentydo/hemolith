@@ -50,7 +50,7 @@ test "a field with a text index can be renamed, but not dropped or turned into s
     // So its index never has to move to another slot along with it.
     let others: [NewType; 13] = [.Int, .Float, .Bool, .Date, .Time, .Timestamp, .Bytes, .Json, .Decimal(2), .Vector { length: 2, measure: .Dot }, .Choices(["a"]), .Enum("Status"), .Reference(["Warehouse"])]
     let answers = [refusal([made.clone(), .SetType { table: "Warehouse", field: "name", kind: kind.clone() }])? for kind in others]
-    assert [a for a in answers if !a.starts_with("cannot_convert 1:")].is_empty()
+    assert answers.len() == 13 && answers.all { a => a.starts_with("cannot_convert 1:") }
 }
 
 test "building a text index over rows that are there has a step of its own" {
