@@ -488,7 +488,7 @@ class Shapes:
             what = self.pick(f"count(Post as o where {by}{more})", f"max(at from Post as o where {by}{more})", f"sum(score from Post as o where {by}{more})", f"count(Person as p where {who})",
                              f"count(Liked as l where l.post.{self.pick('author.name = ' + repr('ann'), 'author = ' + someone())})", f"count(Link as l where l.{'by' if self.both else self.pick('a', 'b', 'by')} = {self.pick(someone(), repr(late))})",
                              f"one(Person where {'name = ' + repr('ann') if self.chance(0.2) else 'id = ' + someone()}).n")
-            return f"insert into Seen set k = {k}, n = {what}"
+            return f"insert into Seen set id = '{fresh()}', k = {k}, n = {what}"
         steps = list(broken)
         self.rng.shuffle(steps)
         reads = [read(k) for k in range(self.pick(1, 2, 3))]
