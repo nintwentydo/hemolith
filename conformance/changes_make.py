@@ -557,6 +557,10 @@ class Maker(generate.Maker):
         free = [w for w in words if w not in taken]
         return self.pick(free) if free and self.chance(0.96) else self.pick(list(taken) or words)
 
+    def names(self):
+        """The names of the tables and enum types there are. They can't share one."""
+        return {**self.model, **self.shape.types}
+
     def new_field_name(self, table):
         return self.new_word(FIELDS, {*table.fields, *table.ways})
 
@@ -612,7 +616,7 @@ class Maker(generate.Maker):
     # One function for each kind in KINDS. None means nothing here suits it.
 
     def make_create_table(self):
-        word = self.new_word(TABLES, self.model)
+        word = self.new_word(TABLES, self.names())
         fields = [self.scalar_field(w) for w in self.rng.sample(FIELDS, self.pick([1, 2, 3]))]
         if self.chance(0.6):
             targets = self.rng.sample([*self.model, word], self.pick([1, 1, 2]) if self.model else 1)
@@ -627,7 +631,7 @@ class Maker(generate.Maker):
 
     def make_rename_to(self):
         table = self.table()
-        return table and self.edit(table, "rename to", to=table.name if self.chance(0.05) else self.new_word(TABLES, self.model))
+        return table and self.edit(table, "rename to", to=table.name if self.chance(0.05) else self.new_word(TABLES, self.names()))
 
     def make_add_column(self):
         # A new field without a value is fine in a table with no rows.
@@ -798,10 +802,10 @@ class Maker(generate.Maker):
         return self.type_choice("drop value", choice=self.pick)
 
     def make_alter_type_rename_to(self):
-        return self.type_choice("rename to", to=lambda old: self.new_word(("Stage", "Grade", "Mood", "Step"), self.shape.types))
+        return self.type_choice("rename to", to=lambda old: self.new_word(("Stage", "Grade", "Mood", "Step"), self.names()))
 
     def make_create_type(self):
-        return s.CreateType(0, 0, self.new_word(("Stage", "Grade", "Mood", "Step"), self.shape.types), 0,
+        return s.CreateType(0, 0, self.new_word(("Stage", "Grade", "Mood", "Step"), self.names()), 0,
                             tuple((c, 0) for c in self.rng.sample(["open", "paid", "done", "a", "b"], self.pick([1, 2, 3]))))
 
     def make_drop_type(self):

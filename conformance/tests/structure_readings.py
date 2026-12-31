@@ -171,6 +171,11 @@ class StructureReadings:
         self.tries("type_in_use", "drop type Status")
         self.tries(None, "alter table Item drop column st; drop type Status; create type Status as enum ('x')")
 
+    def test_shared_names(self):
+        for ask in ("create table Status (n int)", "create type Shop as enum ('a')", "alter table Bin rename to Status", "alter type Status rename to Bin"):
+            self.tries("duplicate_name", ask)
+        self.tries(None, "alter type Status rename to Mood; create table Status (n int); alter table Bin rename to Free; create type Bin as enum ('a')")
+
     def test_own_choices(self):
         self.tries(None, "alter table Item alter column s add value 'c'")
         self.tries("bad_field_option", "alter table Item alter column st add value 'c'")

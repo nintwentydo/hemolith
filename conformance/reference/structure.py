@@ -317,8 +317,7 @@ class Changer:
         old, new = table.name, e.to
         if new == old:
             return self.done(e.what)
-        if new in self.schema.tables:
-            raise Refused("duplicate_name", f"There's already a table called {new!r}.", e.at)
+        self.declarer.free_name(new, e.at)
 
         def now(name):
             return new if name == old else name
@@ -639,8 +638,7 @@ class Changer:
     def new_type_name(self, name, at):
         if name.lower() in t.TYPES:
             raise Refused("reserved_name", f"{name!r} is a type already, so it can't name another one.", at)
-        if name in self.schema.types:
-            raise Refused("duplicate_name", f"There's already a type called {name!r}.", at)
+        self.declarer.free_name(name, at)
 
     def known_type(self, name, at):
         if name not in self.schema.types:

@@ -86,8 +86,7 @@ class Declarer:
         self.schema, self.checker, self.waiting = schema, checker, []
 
     def declare(self, new):
-        if new.table in self.schema.tables:
-            raise Refused("duplicate_name", f"There's already a table called {new.table!r}.", new.table_at)
+        self.free_name(new.table, new.table_at)
         table = Table(new.table)
         for f in new.fields:
             if f.name == "id":
@@ -123,6 +122,12 @@ class Declarer:
         for name, at in new.named:
             self.name_by(table, name, at)
         return table
+
+    def free_name(self, name, at):
+        """Tables and enum types share their names, so one word never means two things."""
+        for what, there in (("a table", self.schema.tables), ("an enum type", self.schema.types)):
+            if name in there:
+                raise Refused("duplicate_name", f"There's already {what} called {name!r}.", at)
 
     def name_by(self, table, name, at):
         """The field a row goes by. Any type will do, because it's only for messages."""

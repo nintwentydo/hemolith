@@ -2309,6 +2309,43 @@ alter type Nothing add value 'x'
 alter table Item add column status Nothing optional
 --- refuse syntax
 
+=== A table and an enum type can't share a name
+why: Status is a type and Shop is a table, and each of these would give one name to both. Once a name is free, the other kind can have it, even in the same list.
+reading: shared-names
+--- schema
+create type Status as enum ('a');
+create table Shop (n int);
+create table Item (n int)
+--- ask
+create table Status (n int)
+--- refuse duplicate_name
+--- ask
+create type Shop as enum ('x')
+--- refuse duplicate_name
+--- ask
+alter table Shop rename to Status
+--- refuse duplicate_name
+--- ask
+alter type Status rename to Shop
+--- refuse duplicate_name
+--- ask
+create type Mood as enum ('x');
+create table Mood (n int)
+--- refuse duplicate_name
+--- ask
+create table Mood (n int);
+create type Mood as enum ('x')
+--- refuse duplicate_name
+--- ask
+drop type Status;
+create table Status (n int);
+alter table Shop rename to Store;
+create type Shop as enum ('x')
+--- changed 0
+--- after
++ table Status (n int)
+~ table Shop to Store
+
 === An enum keeps at least one choice
 why: Status has only one choice, and so has s. A read ends the list, so a new choice after it is too late.
 reading: last-one, structure-list
