@@ -90,9 +90,14 @@ priv struct Roots {
 @derive(Eq, Copy)
 priv enum Event { Open { bad: u8, worse: u8 }, Break { slot: u8 }, Mend, Forget { slot: u8 }, Flush, FlushFails { lands: u32 }, FirstRoot { new: bool }, Tidy, SaveAgain, Killed, PowerCut { lands: u32 } }
 
-/// With `old`, the database is from the first version of the store, and has failed to open this many times.
+/// The database is from the first version of the store, and has failed to open this many times. With `told`, the flush that failed before all
+/// of those was for something new about the log. Then the first version started counting one too late, because the log said that a root with
+/// the same mark was safe.
 @derive(Copy)
-priv struct RootDesign { flaw: RootFlaw, troubles: u8, states: u8, again: u8 = 0, old: Option<u8> = .None, unwritable: bool = true, unreadable: bool = true }
+priv struct FirstVersion { times: u8, told: bool }
+
+@derive(Copy)
+priv struct RootDesign { flaw: RootFlaw, troubles: u8, states: u8, again: u8 = 0, old: Option<FirstVersion> = .None, unwritable: bool = true, unreadable: bool = true }
 
 priv fn bit(i: u64) -> u8 { 1u8 << i.to_u8() }
 priv fn waiting(w: Roots) -> Vec<u64> { [i for i in 0u64..SLOTS if w.slots[i].wet] }
@@ -234,16 +239,17 @@ impl verify.Model<Roots, Event> for RootDesign {
             slots, stage: .Down, fault: .None, unreadable: 0, unwritable: 0, whole: 1, top: 0, troubles: m.troubles, states: m.states, again: m.again, root: empty, slot: 0, first: 0, tried: 0, left: 0, other: 0,
             opening: false, unlucky: false,
         }
-        let .Some(times) = m.old else { out.push(w); return }
+        let .Some(FirstVersion { times, told }) = m.old else { out.push(w); return }
+        let more = if told { times + 1 } else { times }
         // Seven good roots, and only the last one has its pages. Then a newer copy of that for each time, and nobody knows how those went.
         for turn in 2u8..9 { let r = RRoot { turn, state: if turn == 8 { 1 } else { 0 }, copy: 0, doubt: 0 }; w.slots[(turn.to_u64() - 1) % SLOTS] = RSlot { now: r, disk: r, wet: false } }
         w.whole = 2
         w.top = 1
-        for lands in 0u32..choices(times.to_u64()) {
+        for lands in 0u32..choices(more.to_u64()) {
             let x = w.clone()
             let rest = lands
-            for n in 0u8..times {
-                let r = RRoot { turn: 9 + n, state: 1, copy: n, doubt: 0 }
+            for n in 0u8..more {
+                let r = RRoot { turn: 9 + n, state: 1, copy: if told && n > 0 { n - 1 } else { n }, doubt: 0 }
                 let i = hemolith.pages.next_slot(seen(x))
                 x.slots[i] = RSlot { now: r, disk: match rest % 3 { 0 => x.slots[i].disk, 1 => r, _ => RRoot { turn: SPOILED, ..empty } }, wet: false }
                 rest = rest / 3
@@ -352,11 +358,19 @@ test "roots: one new state, with four troubles" { roots_hold(RootDesign { flaw: 
 test "roots: every slot works, but there are five kills, power cuts and failed flushes" { roots_hold(RootDesign { flaw: .Nothing, troubles: 5, states: 1, unreadable: false, unwritable: false }) }
 
 /// The first version of the store saved one copy of each root, and a newer one each time it failed to open.
-@timeout(ms: 120_000)
-test "roots: a database that the first version failed to open up to three times, with two troubles" { for times in 0u8..4 { roots_hold(RootDesign { flaw: .Nothing, troubles: 2, states: 1, old: .Some(times) }) } }
+priv fn old_ones_hold(least: u8, most: u8, told: bool, troubles: u8) needs { std.test.Asserts } { for n in least..most + 1 { roots_hold(RootDesign { flaw: .Nothing, troubles, states: 1, old: .Some(FirstVersion { times: n, told }) }) } }
 
 @timeout(ms: 120_000)
-test "roots: the same, up to six times, with one trouble" { for times in 4u8..7 { roots_hold(RootDesign { flaw: .Nothing, troubles: 1, states: 1, old: .Some(times) }) } }
+test "roots: a database that the first version failed to open up to three times, with two troubles" { old_ones_hold(0, 3, false, 2) }
+
+@timeout(ms: 120_000)
+test "roots: the same, up to six times, with one trouble" { old_ones_hold(4, 6, false, 1) }
+
+@timeout(ms: 120_000)
+test "roots: a database that the first version counted wrong, up to twice, with two troubles" { old_ones_hold(0, 2, true, 2) }
+
+@timeout(ms: 120_000)
+test "roots: the same as that, up to six times, with one trouble" { old_ones_hold(3, 6, true, 1) }
 
 /// What it takes to notice each planted mistake.
 @timeout(ms: 120_000)
@@ -365,7 +379,7 @@ test "roots: notices the planted mistakes" (seed: u64) {
         RootDesign { flaw: .OnePlace, troubles: 3, states: 2 }, RootDesign { flaw: .JumpInOnePlace, troubles: 4, states: 1 }, RootDesign { flaw: .OtherUnflushed, troubles: 4, states: 1 },
         RootDesign { flaw: .NewPlaceEachTime, troubles: 5, states: 1, unreadable: false, unwritable: false }, RootDesign { flaw: .LowestFirst, troubles: 4, states: 1 }, RootDesign { flaw: .NoDoubt, troubles: 5, states: 0, unwritable: false },
         RootDesign { flaw: .TwoUnreadable, troubles: 3, states: 1 }, RootDesign { flaw: .OneDamaged, troubles: 4, states: 1 }, RootDesign { flaw: .NoJump, troubles: 4, states: 2 },
-        RootDesign { flaw: .ForgetsTheOld, troubles: 2, states: 1, old: .Some(6) }, RootDesign { flaw: .NoMoves, troubles: 1, states: 1 },
+        RootDesign { flaw: .ForgetsTheOld, troubles: 2, states: 1, old: .Some(FirstVersion { times: 6, told: false }) }, RootDesign { flaw: .NoMoves, troubles: 1, states: 1 },
     ]
     for i in 0u64..11 {
         if i % 8 != seed % 8 { continue }

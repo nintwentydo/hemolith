@@ -368,15 +368,16 @@ priv fn place_safely(store: Core, root: hemolith.pages.SavedRoot, place: Option<
 /// Where another copy of the newest root can go before that root is certain. An empty or damaged slot if there is one, or else the oldest
 /// root that nothing needs. A slot in doubt only if there's no other.
 ///
-/// It can't be the root before, because that may be the last one that's really there. And there's one more. The first version of the store
+/// It can't be the root before, because that may be the last one that's really there. And there are two more. The first version of the store
 /// saved a newer root each time it opened after a flush that failed. The number that's now the copy's was how many of those there had been,
-/// so the last root that's sure to be on the disk is one more than that before the newest. If the root before has two copies, it isn't one of
-/// those, and it's sure.
+/// so the last root that's sure to be on the disk is one more than that before the newest. Or it's two more, if the flush that failed first
+/// was for something new about the log, because then the first version started counting one too late. If the root before has two copies, it
+/// isn't one of those, and it's sure.
 priv fn place_for_copy(slots: Vec<hemolith.pages.Slot>, newest: u64, first: u64, doubt: u64) -> Option<u64> {
     let before: u64 = 0
     for s in slots { if s is .Valid { root } && root.generation < newest { before = std.num.max(before, root.generation) } }
     let keep = copies_of(slots, before).good
-    if first > 0 && newest > first && keep.len() < 2 { for i in copies_of(slots, newest - first - 1).good { keep.push(i) } }
+    if keep.len() < 2 { for back in [first + 1, first + 2] { if newest > back { for i in copies_of(slots, newest - back).good { keep.push(i) } } } }
     let best: Option<u64> = .None
     let oldest = newest
     for i in 0u64..slots.len() {

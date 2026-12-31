@@ -112,7 +112,8 @@ MISTAKES = [
 
     ("opening only flushes the last root again", 'errors: a root', '', [(TIDY, SECURE, '    if slots.len() > 0 { store.flush()?; return }\n' + SECURE)]),
     ("opening writes over the last root in its own place", 'errors:', '', [(TIDY, WHERE, '.Some(last)')]),
-    ("opening writes over the last root that the first version was sure of", 'errors: a database', '', [(TIDY, 'if first > 0 && newest > first && keep', 'if first > 0 && newest == first && keep')]),
+    ("opening writes over the last root that the first version was sure of", 'errors: a database', '', [(TIDY, 'if keep.len() < 2 { for back', 'if keep.len() > 99 { for back')]),
+    ("the same, when the first version had started counting too late", 'errors: a database', '', [(TIDY, 'for back in [first + 1, first + 2]', 'for back in [first + 1]')]),
     ("opening only makes sure of the copy", 'errors:', '', [(TIDY, OTHER_COPY, '')]),
     ("opening writes the copy that was written first again", 'errors:', '', [(TIDY, FIRST_COPY, FIRST_COPY.replace('.Some(last)', '.Some(other)')), (TIDY, OTHER_COPY, OTHER_COPY.replace('.Some(other)', '.Some(last)'))]),
     ("opening gives both copies the same number", 'errors:', '', [(TIDY, OTHER_COPY, OTHER_COPY.replace('safe.number + 1', 'safe.number'))]),
