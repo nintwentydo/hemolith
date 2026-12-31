@@ -1,0 +1,228 @@
+/// What's left when someone else is busy in the same place, or when nothing can be removed. Only what was made here ever goes, and the
+/// message says what's left.
+namespace hemolith.export
+
+/// Something that happens once, just before one step on the disk.
+priv struct Moment {
+    /// The step, such as `flush /out`, `link /users.json` or `remove`.
+    step: str,
+    act: Act,
+    /// How that step fails, if it does.
+    fails: Option<std.sys.IoKind>,
+    /// A file that's there once it has happened.
+    done: str,
+    /// Which time that step comes, from 1.
+    nth: u64 = 1,
+}
+
+priv enum Act {
+    Nothing,
+    /// Moves what's there to `PATH.moved`, and puts someone else's folder in its place.
+    Swap(str),
+    /// Makes a folder with a file in it.
+    MakeFolder(str),
+    MakeFile(str),
+    /// Puts one text in place of another in a file.
+    Change { path: str, from: str, to: str },
+}
+
+priv fn Moment.happen(m: Moment, step: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if step != m.step || std.sys.Fs.exists(m.done)? { return }
+    if m.nth > 1 {
+        // One byte for each time so far.
+        let seen = "${m.done}.seen"
+        let all: Vec<u8> = if std.sys.Fs.exists(seen)? { std.sys.Fs.read(seen)? } else { [] }
+        all.push(1)
+        std.sys.Fs.write(seen, all)?
+        if all.len() < m.nth { return }
+    }
+    std.sys.Fs.write(m.done, [])?
+    match m.act {
+        .Nothing => {},
+        .Swap(path) => { std.sys.Fs.rename(path, "$path.moved")?; their_folder(path)? },
+        .MakeFolder(path) => their_folder(path)?,
+        .MakeFile(path) => std.sys.Fs.write(path, std.bytes.of_str("keep"))?,
+        .Change { path, from, to } => {
+            let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of())
+            assert text.contains(from)
+            std.sys.Fs.write(path, std.bytes.of_str(text.replace(from, to)))?
+        },
+    }
+    if m.fails is .Some(kind) { fail std.sys.IoError { kind, path: "" } }
+}
+
+priv fn their_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(path, 0o755)?
+    std.sys.Fs.write("$path/theirs", std.bytes.of_str("keep"))?
+}
+
+priv layer Interrupted(m: Moment): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { m.happen("flush ${plain(dir)}")?; std.sys.Fs.sync_dir_os(dir)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { m.happen("link ${to.to_str_lossy()}")?; std.sys.Fs.link_os(from, to)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { m.happen("rename $to")?; std.sys.Fs.rename(from, to)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { m.happen("open $path")?; std.sys.Fs.open(path, how)? }
+    ..
+}
+
+/// `/a` and `/a/` are the same folder.
+priv fn plain(dir: std.path.OsPath) -> str {
+    let path = dir.to_str_lossy()
+    if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
+}
+
+/// Nothing can be removed.
+priv layer Stuck(): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(_path: str) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Denied, path: "" } }
+    ..
+}
+
+priv const FAILED: std.sys.IoKind = .Other { code: 5 }
+
+priv fn has_theirs(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) { .Ok(bytes) => std.bytes.eq(bytes.view_of(), std.bytes.of_str("keep")), .Err(_) => false }
+}
+
+/// Fails unless the message has every one of these in it.
+priv fn must_say(message: str, parts: [str]) { for part in parts { if !message.contains(part) { let _ = dbg((message.clone(), part.clone())); assert false } } }
+
+priv fn message_of<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.message() } }
+
+/// Exports the database in a folder, and says what went wrong.
+priv fn export_said(from: str, to: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error } {
+    let db = hemolith.tables.open(from, small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    match (try export(m, "test", to)) { .Ok(_) => "ok", .Err(e) => e.message() }
+}
+
+priv fn full_check_said(folder: str, work: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    message_of(try full_check(folder, work, small(), MEMORY))
+}
+
+test "clean-up: an export never removes or replaces what someone else put in its place" {
+    // On a real disk, because this goes by what the disk calls each file.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let folder = temp.path().clone()
+        random_database("$folder/db", 3, 20)?
+
+        // Someone moves the unfinished folder away and makes one of their own, and then the disk fails.
+        let out = "$folder/one"
+        let said = provide { Interrupted(Moment { step: "flush $out.partial/rows", act: .Swap("$out.partial"), fails: .Some(FAILED), done: "$out.done" }) } { export_said("$folder/db", out)? }
+        must_say(said, ["The disk said", "What's at $out.partial now is something else"])
+        assert has_theirs("$out.partial/theirs") && !std.sys.Fs.exists(out)?
+
+        // The same, and nothing fails. The other folder mustn't get the name of an export.
+        out = "$folder/two"
+        said = provide { Interrupted(Moment { step: "flush $out.partial", act: .Swap("$out.partial"), fails: .None, done: "$out.done" }) } { export_said("$folder/db", out)? }
+        must_say(said, ["$out.partial was moved or replaced", "is something else"])
+        assert has_theirs("$out.partial/theirs") && !std.sys.Fs.exists(out)?
+
+        // The export has its name already, and the next one has begun.
+        out = "$folder/three"
+        said = provide { Interrupted(Moment { step: "flush $folder", act: .MakeFolder("$out.partial"), fails: .Some(FAILED), done: "$out.done" }) } { export_said("$folder/db", out)? }
+        must_say(said, ["All of it is at $out", "The disk said"])
+        assert has_theirs("$out.partial/theirs") && code_of(try quick_check(out)) == "ok"
+
+        // Someone's folder gets the name first.
+        out = "$folder/four"
+        said = provide { Interrupted(Moment { step: "rename $out", act: .MakeFolder(out.clone()), fails: .None, done: "$out.done" }) } { export_said("$folder/db", out)? }
+        assert said != "ok" && has_theirs("$out/theirs") && !std.sys.Fs.exists("$out.partial")?
+
+        // Someone's file is in the folder. Everything of ours goes, and theirs stays.
+        out = "$folder/five"
+        said = provide { Interrupted(Moment { step: "flush $out.partial/rows", act: .MakeFile("$out.partial/theirs"), fails: .Some(FAILED), done: "$out.done" }) } { export_said("$folder/db", out)? }
+        must_say(said, ["The disk said", "There's something in $out.partial that Hemolith didn't make"])
+        assert has_theirs("$out.partial/theirs") && std.sys.Fs.list("$out.partial")?.len() == 1
+
+        // Nothing can be removed. It still says what went wrong first, and then what's left.
+        out = "$folder/six"
+        said = provide { Stuck(), Interrupted(Moment { step: "flush $out.partial/rows", act: .Nothing, fails: .Some(FAILED), done: "$out.done" }) } { export_said("$folder/db", out)? }
+        must_say(said, ["The disk said", "What was written so far is in $out.partial, and it couldn't be removed."])
+        assert std.sys.Fs.exists("$out.partial/$STRUCTURE")?
+
+        // With nobody in the way, nothing is left of a failed one.
+        out = "$folder/seven"
+        said = provide { Interrupted(Moment { step: "flush $out.partial/rows", act: .Nothing, fails: .Some(FAILED), done: "$out.done" }) } { export_said("$folder/db", out)? }
+        must_say(said, ["The disk said"])
+        assert !std.sys.Fs.exists("$out.partial")? && !std.sys.Fs.exists(out)?
+    }
+}
+
+test "clean-up: a full check only removes the database that it made" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let folder = temp.path().clone()
+        random_database("$folder/db", 3, 20)?
+        let out = "$folder/out"
+        assert export_said("$folder/db", out)? == "ok"
+
+        let work = "$folder/one"
+        let said = provide { Interrupted(Moment { step: "flush $work", act: .Swap(work.clone()), fails: .Some(FAILED), done: "$work.done" }) } { full_check_said(out, work) }
+        must_say(said, ["disk", "What's at $work now is something else"])
+        assert has_theirs("$work/theirs")
+
+        // The path goes through a link that someone points somewhere else, where there's a folder with the same name.
+        std.sys.Fs.create_dir_mode("$folder/here", 0o755)?
+        std.sys.Fs.create_dir_mode("$folder/there", 0o755)?
+        their_folder("$folder/there/work")?
+        std.sys.Fs.symlink("$folder/here", "$folder/link")?
+        std.sys.Fs.symlink("$folder/there", "$folder/link.next")?
+        provide { Relinked("$folder/link") } { must_say(full_check_said(out, "$folder/link/work"), ["is something else"]) }
+        assert has_theirs("$folder/there/work/theirs")
+
+        work = "$folder/two"
+        said = provide { Interrupted(Moment { step: "flush $work", act: .MakeFile("$work/theirs"), fails: .None, done: "$work.done" }) } { full_check_said(out, work) }
+        must_say(said, ["There's nothing wrong with the export", "There's something in $work that Hemolith didn't make"])
+        assert has_theirs("$work/theirs") && std.sys.Fs.list(work)?.len() == 1
+
+        work = "$folder/three"
+        said = provide { Interrupted(Moment { step: "flush $work", act: .Nothing, fails: .Some(FAILED), done: "$work.done" }) } { full_check_said(out, work) }
+        assert said != "ok" && !std.sys.Fs.exists(work)?
+    }
+}
+
+/// Points a link at `LINK.next` when the first folder inside it is flushed.
+priv layer Relinked(link: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("$link.next")? && dir.to_str_lossy().starts_with(link) { std.sys.Fs.rename("$link.next", link)? }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "clean-up: an export of users never replaces or removes a file that isn't its own" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let folder = temp.path().clone()
+        let p = new_people()?
+
+        // Someone's file gets the name first, and it doesn't matter whether this disk can give a file two names.
+        for fails in [Option<std.sys.IoKind>.None, .Some(.NotPermitted)] {
+            let file = "$folder/one${fails.is_some()}"
+            let done = provide { Interrupted(Moment { step: "link $file", act: .MakeFile(file.clone()), fails, done: "$file.done" }) } { try write_people(p, file) }
+            assert code_of(done) == "export_exists" && has_theirs(file) && !std.sys.Fs.exists("$file.partial")?
+        }
+        let file = "$folder/two"
+        provide { Interrupted(Moment { step: "link $file", act: .Nothing, fails: .Some(.NotPermitted), done: "$file.done" }) } { write_people(p, file)? }
+        assert read_people(file)? == p && !std.sys.Fs.exists("$file.partial")?
+
+        // It has its name already, and someone's next one has begun.
+        file = "$folder/three"
+        let done = provide { Interrupted(Moment { step: "flush $folder", act: .MakeFile("$file.partial"), fails: .Some(FAILED), done: "$file.done" }) } { try write_people(p, file) }
+        must_say(message_of(done), ["All of it is at $file", "The disk said"])
+        assert read_people(file)? == p && has_theirs("$file.partial")
+
+        // The second name can't be removed.
+        file = "$folder/four"
+        done = provide { Stuck() } { try write_people(p, file) }
+        must_say(message_of(done), ["All of it is at $file", "the same password hashes", "$file.partial"])
+        assert read_people(file)? == p
+    }
+}

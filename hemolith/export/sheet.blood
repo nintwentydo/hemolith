@@ -1,0 +1,202 @@
+// The files of an export: writing them, reading them, and adding them up.
+namespace hemolith.export
+
+/// How much to read or write at once.
+priv const AT_ONCE: u64 = 1 << 20
+
+/// What a file should have in it. Two files with the same sums are the same, as far as an accident goes.
+@derive(Eq, Show)
+struct Sums { lines: u64, bytes: u64, sha256: str }
+
+/// Whether an export is being written, or compared with one that's there already.
+@derive(Copy, Eq)
+enum Mode { Write, Compare }
+
+/// A file that gets lines added to it. In [[Mode.Compare]] nothing is written, and it fails at the first line that isn't in the file.
+/// It ends with `finish` or `give_up`.
+linear struct Out {
+    file: str,
+    fd: std.os.Fd,
+    mode: Mode,
+    /// Lines that aren't in the file yet. Whoever adds one calls [[Out.end_line]] after it.
+    waiting: Vec<u8>,
+    priv at: u64,
+    priv lines: u64,
+    /// How many of those lines are in `waiting`.
+    priv new_lines: u64,
+    priv hash: std.crypto.Sha256,
+    priv there: std.bytes.Bytes,
+}
+
+fn open_out(folder: str, file: str, mode: Mode) -> Out needs { std.sys.Fs } fails { Error } { open_out_at("$folder/$file", file, mode)? }
+
+/// `file` is what to call it.
+priv fn open_out_at(path: str, file: str, mode: Mode) -> Out needs { std.sys.Fs } fails { Error } {
+    let fd = match mode {
+        // Only for its owner, because it can hold anything that the database does.
+        .Write => std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) catch { e => fail disk_trouble(file, e) },
+        .Compare => open_plain(path, file)?,
+    }
+    Out { file: file.clone(), fd: move fd, mode, waiting: [], at: 0, lines: 0, new_lines: 0, hash: std.crypto.Sha256.new(), there: std.bytes.Bytes.new() }
+}
+
+fn Out.end_line(mut o: Out) needs { std.sys.Fs } fails { Error } {
+    o.waiting.push('\n')
+    o.lines += 1
+    o.new_lines += 1
+    if o.waiting.len() >= AT_ONCE { o.flush()? }
+}
+
+priv fn Out.flush(mut o: Out) needs { std.sys.Fs } fails { Error } {
+    let size = o.waiting.len()
+    if size == 0 { return }
+    match o.mode {
+        .Write => { let _ = std.sys.Fs.write_at(o.fd, o.at, o.waiting) catch { e => fail disk_trouble(o.file, e) } },
+        .Compare => {
+            o.there.clear()
+            let got = std.sys.Fs.read_at(o.fd, o.at, size, mut o.there) catch { e => fail disk_trouble(o.file, e) }
+            let same = std.bytes.common_prefix_len(o.waiting, o.there.view_of())
+            if got != size || same != size {
+                let line = o.lines - o.new_lines + std.bytes.count_byte(o.waiting.view_of()[..same], '\n') + 1
+                fail trouble(.Different, o.file, line, "This line isn't what the database gives back.")
+            }
+        },
+    }
+    o.hash.update(o.waiting)
+    o.at += size
+    o.waiting.clear()
+    o.new_lines = 0
+}
+
+/// Makes sure that everything is on the disk, or that the file has nothing else in it.
+fn Out.finish(move o: Out) -> Sums needs { std.sys.Fs } fails { Error } {
+    let done = try o.complete()
+    let Out { fd, at, lines, hash, .. } = move o
+    std.sys.Fs.close_quiet(move fd)
+    done?
+    Sums { lines, bytes: at, sha256: std.enc.hex_32(hash.finish()) }
+}
+
+priv fn Out.complete(mut o: Out) needs { std.sys.Fs } fails { Error } {
+    o.flush()?
+    match o.mode {
+        .Write => std.sys.Fs.sync(o.fd, .Stable) catch { e => fail disk_trouble(o.file, e) },
+        .Compare => {
+            let size = std.sys.Fs.size(o.fd) catch { e => fail disk_trouble(o.file, e) }
+            if size != o.at { fail trouble(.Different, o.file, o.lines + 1, "The database doesn't give this line back.") }
+        },
+    }
+}
+
+fn Out.give_up(move o: Out) needs { std.sys.Fs } {
+    let Out { fd, .. } = move o
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Opens a file for reading. It has to be a file, and not a link to one, or something that would keep us waiting for ever.
+priv fn open_plain(path: str, file: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => { if e.kind is .NotFound { fail damaged(file, "It's missing.") }; fail disk_trouble(file, e) },
+    }
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => { std.sys.Fs.close_quiet(move fd); fail disk_trouble(file, e) } }
+    if stat.kind != .File { std.sys.Fs.close_quiet(move fd); fail damaged(file, "It isn't a file.") }
+    fd
+}
+
+/// A file that's read a line at a time. It has to turn out to be what `want` says. It ends with `finish` or `give_up`.
+linear struct In {
+    file: str,
+    priv fd: std.os.Fd,
+    priv want: Sums,
+    /// What's been read and not dealt with yet. The line is from `from` to `to`.
+    priv held: std.bytes.Bytes,
+    priv from: u64,
+    priv to: u64,
+    priv at: u64,
+    /// The number of the line, from 1.
+    line: u64,
+    priv hash: std.crypto.Sha256,
+}
+
+fn open_in(folder: str, file: str, want: Sums) -> In needs { std.sys.Fs } fails { Error } {
+    let fd = open_plain("$folder/$file", file)?
+    let size = std.sys.Fs.size(fd) catch { e => { std.sys.Fs.close_quiet(move fd); fail disk_trouble(file, e) } }
+    if size != want.bytes {
+        std.sys.Fs.close_quiet(move fd)
+        fail damaged(file, "It has $size bytes, and it was written with ${want.bytes}.")
+    }
+    In { file: file.clone(), fd: move fd, want: want.clone(), held: std.bytes.Bytes.new(), from: 0, to: 0, at: 0, line: 0, hash: std.crypto.Sha256.new() }
+}
+
+/// Moves on to the next line. False at the end of the file.
+fn In.next(mut i: In) -> bool needs { std.sys.Fs } fails { Error } {
+    if i.line > 0 { i.from = i.to + 1 }
+    let looked = i.from
+    loop {
+        let end = i.held.len()
+        let found = std.bytes.find_byte(i.held.view_of(), looked, end, '\n')
+        if found < end {
+            if found - i.from > MAX_LINE { fail too_long(i) }
+            i.to = found
+            i.line += 1
+            return true
+        }
+        let left = end - i.from
+        if i.at == i.want.bytes {
+            i.to = end
+            if left == 0 { return false }
+            fail trouble(.Damaged, i.file, i.line + 1, "The file ends in the middle of this line.")
+        }
+        if left > MAX_LINE { fail too_long(i) }
+        i.held.consume(i.from)
+        i.from = 0
+        looked = left
+        i.read_more()?
+    }
+}
+
+priv fn too_long(i: In) -> Error { trouble(.Damaged, i.file, i.line + 1, "This line is too long to be a row.") }
+
+priv fn In.read_more(mut i: In) needs { std.sys.Fs } fails { Error } {
+    let size = std.num.min(AT_ONCE, i.want.bytes - i.at)
+    let had = i.held.len()
+    let got = std.sys.Fs.read_at(i.fd, i.at, size, mut i.held) catch { e => fail disk_trouble(i.file, e) }
+    if got != size { fail damaged(i.file, "It got shorter while it was being read.") }
+    i.hash.update(i.held.view_range(had, had + size))
+    i.at += size
+}
+
+/// The line, without its end.
+fn In.text(i: In) -> [u8] from { i } { i.held.view_range(i.from, i.to) }
+
+/// Checks that the whole file was the one it should have been. Call it once `next` has said there's nothing left.
+fn In.finish(move i: In) needs { std.sys.Fs } fails { Error } {
+    let In { file, fd, want, at, line, hash, .. } = move i
+    std.sys.Fs.close_quiet(move fd)
+    if at != want.bytes || line != want.lines || std.enc.hex_32(hash.finish()) != want.sha256 { fail changed(file) }
+}
+
+fn In.give_up(move i: In) needs { std.sys.Fs } {
+    let In { fd, .. } = move i
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn changed(file: str) -> Error { damaged(file, "It isn't the way it was written. Its checksum doesn't match.") }
+
+/// Reads a whole file and checks it, without looking at what the lines say.
+fn check_file(folder: str, file: str, want: Sums) needs { std.sys.Fs } fails { Error } {
+    let i = open_in(folder, file, want)?
+    let done = try i.read_all()
+    if done is .Err(e) { i.give_up(); fail e }
+    i.finish()?
+}
+
+priv fn In.read_all(mut i: In) needs { std.sys.Fs } fails { Error } {
+    while i.at < i.want.bytes {
+        i.held.clear()
+        i.read_more()?
+        i.line += std.bytes.count_byte(i.held.view_of(), '\n')
+    }
+    let size = i.held.len()
+    if size > 0 && i.held.byte(size - 1) != '\n' { fail damaged(i.file, "Its last line doesn't end.") }
+}

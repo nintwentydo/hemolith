@@ -1,0 +1,243 @@
+// Making a database from an export.
+namespace hemolith.export
+
+/// Checks an export for damage, without a database: every file has to be there, and be the way it was written.
+///
+/// It finds any accident. It can't tell whether someone changed the files on purpose and wrote new checksums, or whether the rows make
+/// sense together. [[load]] and [[full_check]] look at that.
+pub fn quick_check(folder: str) -> Summary needs { std.sys.Fs } fails { Error } { check_all_files(folder)?.summary() }
+
+priv fn check_all_files(folder: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let m = open_manifest(folder)?
+    // A link would read well here, and then a copy of this folder wouldn't have the rows.
+    let rows = std.sys.Fs.stat("$folder/$ROWS") catch { e => { if e.kind is .NotFound { fail damaged(ROWS, "It's missing.") }; fail disk_trouble(ROWS, e) } }
+    if rows.kind != .Dir { fail damaged(ROWS, "It isn't a folder.") }
+    check_file(folder, STRUCTURE, m.structure.sums())?
+    for t in m.tables { check_file(folder, t.file, t.sums())? }
+    check_file(folder, USED_IDS, m.used_ids.sums())?
+    check_file(folder, USED_WRITE_IDS, m.used_write_ids.sums())?
+    m
+}
+
+/// Makes a database in `into` from an export. `into` can't have any files of a database in it yet.
+///
+/// It checks everything: that no file is damaged, that every value fits its field, that every reference points at a row, and that no row
+/// breaks a rule. **If anything is wrong, or the power goes, there's no database**, and [[hemolith.tables.open]] refuses what's left in
+/// `into`. Whoever called this removes it.
+///
+/// `memory` is about how many bytes to sort in memory at once.
+pub fn load(folder: str, into: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let m = check_all_files(folder)?
+    let schema = schema_in(folder, m)?
+    let new = hemolith.tables.NewDatabase.create(into, options) catch { e => fail database_trouble(e) }
+    let done = try fill(new, folder, m, schema, memory)
+    new.close()
+    done?
+    m.summary()
+}
+
+/// The structure, once it's certain that `export.json` says the same about it.
+fn schema_in(folder: str, m: Manifest) -> hemolith.schema.Schema needs { std.sys.Fs } fails { Error } {
+    if m.structure.bytes > hemolith.query.MAX_STRUCTURE_BYTES { fail refused(STRUCTURE, 0, "It's too long.") }
+    let bytes = read_small(folder, STRUCTURE, m.structure.sums())?
+    let text = bytes.into_str() catch { _ => fail refused(STRUCTURE, 0, "It isn't UTF-8 text.") }
+    let schema = read_structure(text, [hemolith.schema.TableNumber { table: t.table.clone(), number: t.number } for t in m.tables], m.next_number)?
+    let own = hemolith.schema.print(schema) catch { e => fail refused(STRUCTURE, 0, "$e") }
+    if own != text { fail refused(STRUCTURE, 0, "It isn't written the way Hemolith writes it.") }
+    if m.enums != list_enums(schema) { fail refused(MANIFEST, 0, "Its enums don't match the ones in $STRUCTURE.") }
+    for i in 0..m.tables.len() {
+        // `with_numbers` has made sure that both have the same tables, and both are in order of their numbers.
+        let .Some(t) = schema.table(m.tables[i].number) else { fail refused(MANIFEST, 0, "Its list of tables doesn't match $STRUCTURE.") }
+        if m.tables[i] != list_table(schema, t, m.tables[i].sums()) { fail refused(MANIFEST, 0, "What it says about ${t.name} doesn't match $STRUCTURE.") }
+    }
+    schema
+}
+
+priv fn read_small(folder: str, file: str, want: Sums) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let i = open_in(folder, file, want)?
+    let all: Vec<u8> = []
+    let done = try copy_lines(mut i, mut all)
+    if done is .Err(e) { i.give_up(); fail e }
+    i.finish()?
+    all
+}
+
+priv fn copy_lines(mut i: In, mut all: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    while i.next()? {
+        all.push_bytes(i.text())
+        all.push('\n')
+    }
+}
+
+priv fn past_in(m: Manifest) -> hemolith.tables.Past fails { Error } {
+    if m.id_keys.len() > hemolith.tables.MOST_PAST_KEYS { fail refused(MANIFEST, 0, "This database has been loaded from an export more than ${hemolith.tables.MOST_PAST_KEYS} times in a row, and it can't keep track of more.") }
+    let keys: Vec<hemolith.tables.PastKey> = []
+    let last = m.id_limit.saturating_sub(1)
+    for k in m.id_keys {
+        let bytes = std.enc.hex_decode_vec(k.key) catch { _ => fail bad_past() }
+        if bytes.len() != 16 { fail bad_past() }
+        let key: [u8; 16] = [0u8; 16]
+        for i in 0u64..16 { key[i] = bytes[i] }
+        // Only the first one is still in use. Each of the others stopped before the one that took its place.
+        if (k.stopped == 0) != keys.is_empty() || k.stopped > last { fail bad_past() }
+        if k.stopped > 0 { last = k.stopped }
+        keys.push(hemolith.tables.PastKey { key, stopped: k.stopped })
+    }
+    if keys.is_empty() || m.id_limit > hemolith.tables.MOST_ID_LIMIT { fail bad_past() }
+    hemolith.tables.Past { keys, id_limit: m.id_limit, floor: .Some(floor_in(m)?) }
+}
+
+priv fn bad_past() -> Error { refused(MANIFEST, 0, "What it says about old IDs makes no sense.") }
+
+fn floor_in(m: Manifest) -> std.Uuid fails { Error } {
+    let .Some(text) = m.write_id_floor else { fail bad_past() }
+    let id = hemolith.value.read_uuid(text) catch { _ => fail bad_past() }
+    if !hemolith.value.is_v7(id) || id.text() != text { fail bad_past() }
+    // One from before the export would let a write that's in it happen again.
+    let taken = read_time(m.taken) ?? fail bad_past()
+    if (id.hi >> 16).to_i64() < taken / 1_000 { fail bad_past() }
+    id
+}
+
+priv fn fill(new: hemolith.tables.NewDatabase, folder: str, m: Manifest, schema: hemolith.schema.Schema, memory: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let past = past_in(m)?
+    let into = new.start(schema.clone(), past, memory) catch { e => fail load_trouble(e, m, schema, "") }
+    let done = try add_everything(mut into, folder, m, schema)
+    if done is .Err(e) { into.give_up(); fail e }
+    into.finish() catch { e => fail load_trouble(e, m, schema, "") }
+}
+
+priv fn add_everything(mut into: hemolith.tables.Loading, folder: str, m: Manifest, schema: hemolith.schema.Schema) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    // A row can point at one that comes later, so the IDs of all of them go in first. That means reading the rows twice.
+    for t in m.tables {
+        let i = open_in(folder, t.file, t.sums())?
+        let done = try add_ids(mut into, mut i, t.number, m, schema)
+        if done is .Err(e) { i.give_up(); fail e }
+        i.finish()?
+    }
+    add_used(mut into, folder, m, schema)?
+    let known = hemolith.run.Structure { id: hemolith.run.Structure.unknown().id, schema: schema.clone() }
+    for t in m.tables {
+        let .Some(table) = schema.table(t.number) else { continue }
+        let rules = rules_of(known, table)?
+        let i = open_in(folder, t.file, t.sums())?
+        let done = try add_rows_from(mut into, mut i, table, rules, m, schema)
+        if done is .Err(e) { i.give_up(); fail e }
+        i.finish()?
+    }
+    let i = open_in(folder, USED_WRITE_IDS, m.used_write_ids.sums())?
+    let done = try add_writes(mut into, mut i, m, schema)
+    if done is .Err(e) { i.give_up(); fail e }
+    i.finish()?
+}
+
+priv fn add_ids(mut into: hemolith.tables.Loading, mut i: In, table: u32, m: Manifest, schema: hemolith.schema.Schema) needs { std.sys.Fs } fails { Error } {
+    while i.next()? {
+        let id = read_id(i.text()) catch { e => fail refused(i.file, i.line, e.text()) }
+        into.add_id(table, id) catch { e => fail load_trouble(e, m, schema, i.file) }
+    }
+}
+
+priv fn add_used(mut into: hemolith.tables.Loading, folder: str, m: Manifest, schema: hemolith.schema.Schema) needs { std.sys.Fs } fails { Error } {
+    let i = open_in(folder, USED_IDS, m.used_ids.sums())?
+    let done = try add_used_lines(mut into, mut i, m, schema)
+    if done is .Err(e) { i.give_up(); fail e }
+    i.finish()?
+}
+
+priv fn add_used_lines(mut into: hemolith.tables.Loading, mut i: In, m: Manifest, schema: hemolith.schema.Schema) needs { std.sys.Fs } fails { Error } {
+    let again: Vec<u8> = []
+    let last: Option<(u32, u64, u64)> = .None
+    while i.next()? {
+        let (name, id) = read_used_id(i.text()) catch { e => fail refused(i.file, i.line, e.text()) }
+        let .Some(t) = schema.table_named(name) else { fail refused(i.file, i.line, "There's no table called '$name'.") }
+        again.clear()
+        push_used_id(mut again, name, id)
+        if !std.bytes.eq(again, i.text()) { fail refused(i.file, i.line, "It isn't written the way Hemolith writes it.") }
+        let place = (t.number, id.hi, id.lo)
+        if last is .Some(before) { if place <= before { fail refused(i.file, i.line, "It isn't in order.") } }
+        last = .Some(place)
+        into.add_used_id(t.number, id) catch { e => fail load_trouble(e, m, schema, i.file) }
+    }
+}
+
+priv fn read_used_id(line: [u8]) -> (str, std.Uuid) fails { Bad } {
+    let at: u64 = 0
+    take(line, mut at, b"{\"table\":")?
+    let name = take_text(line, mut at)?
+    take(line, mut at, b",\"id\":")?
+    let id = take_uuid(line, mut at)?
+    (name, id)
+}
+
+priv fn add_writes(mut into: hemolith.tables.Loading, mut i: In, m: Manifest, schema: hemolith.schema.Schema) needs { std.sys.Fs } fails { Error } {
+    let again: Vec<u8> = []
+    while i.next()? {
+        let id = read_id(i.text()) catch { e => fail refused(i.file, i.line, e.text()) }
+        again.clear()
+        push_write_id(mut again, id)
+        if !std.bytes.eq(again, i.text()) { fail refused(i.file, i.line, "It isn't written the way Hemolith writes it.") }
+        into.add_write_id(id) catch {
+            hemolith.tables.LoadError.Refused { .. } => fail refused(i.file, i.line, "It isn't the ID of a write, or it isn't in order."),
+            e => fail load_trouble(e, m, schema, i.file),
+        }
+    }
+}
+
+priv fn add_rows_from(mut into: hemolith.tables.Loading, mut i: In, t: hemolith.schema.Table, rules: hemolith.run.TableRules, m: Manifest, schema: hemolith.schema.Schema) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let columns = Columns.of(t)
+    let r = Reading.new()
+    // Rows that have gone in, and still have to be checked against the rules.
+    let waiting = hemolith.run.RowBatch.new()
+    waiting.reset(ROWS_AT_ONCE, BYTES_AT_ONCE)
+    let first: u64 = 1
+    while i.next()? {
+        let id = columns.read(mut r, schema, i.text()) catch { e => fail refused(i.file, i.line, e.text()) }
+        into.add_row(t.number, id, r.row) catch { e => fail load_trouble(e, m, schema, i.file) }
+        if rules.is_empty() { continue }
+        if !waiting.has_room() {
+            check_rules(rules, waiting, i.file, first)?
+            waiting.reset(ROWS_AT_ONCE, BYTES_AT_ONCE)
+            first = i.line
+        }
+        waiting.add(i.line, id, r.row)
+    }
+    check_rules(rules, waiting, i.file, first)?
+}
+
+/// Puts what the database said in terms of the files. `file` is the one that was being read, if it's not about a row.
+priv fn load_trouble(e: hemolith.tables.LoadError, m: Manifest, schema: hemolith.schema.Schema, file: str) -> Error {
+    let why = match e { .Failed { error } => return database_trouble(error), .Refused { why } => why.clone() }
+    let at: str = file.clone()
+    for t in m.tables { if t.number == why.table && why.number > 0 { at = t.file.clone() } }
+    let field = field_name(schema, why.table, why.slot)
+    refused(at, why.number, match why.code {
+        "bad_row_id" => "This isn't the ID of a row.",
+        "used_id_is_ours" => "It has an ID that Hemolith made. Those are never in this list.",
+        "row_id_twice" => "This row has the same ID as another one, or one that was used before.",
+        "missing_value" => "$field has no value, and it has to have one.",
+        "points_at_nothing" => "$field points at a row that isn't in the export.",
+        "not_unique" => "This row has the same ${unique_names(schema, why.table, why.index)} as the one on line ${why.other}, and they have to be different.",
+        "key_too_long" => "What's in one of its indexes is too long.",
+        "row_too_long" => "The row is too long.",
+        "rows_changed" => "The file changed while it was being read.",
+        _ => "The database refused it: ${why.code}.",
+    })
+}
+
+priv fn field_name(schema: hemolith.schema.Schema, table: u32, slot: u16) -> str {
+    if schema.table(table) is .Some(t) { if t.field(slot) is .Some(f) { return "'${f.name}'" } }
+    "A field"
+}
+
+/// The fields of a unique rule.
+priv fn unique_names(schema: hemolith.schema.Schema, table: u32, index: u32) -> str {
+    let .Some(t) = schema.table(table) else { return "values" }
+    for u in t.uniques {
+        if u.number != index { continue }
+        let names: Vec<str> = []
+        for slot in u.fields { if t.field(slot) is .Some(f) { names.push(f.name.clone()) } }
+        return std.text.join(names, ", ")
+    }
+    "values"
+}

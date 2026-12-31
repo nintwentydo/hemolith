@@ -1,0 +1,44 @@
+// The structure as text, and text as a structure.
+namespace hemolith.export
+
+/// The commands that make the structure.
+///
+/// This also reads them back and compares, so a structure that wouldn't load is found while there's still a database to export.
+fn structure_text(s: hemolith.schema.Schema) -> str fails { Error } {
+    let text = hemolith.schema.print(s) catch { e => fail unprintable("$e") }
+    let back = read_back(s, text) catch { e => fail unprintable(e.why) }
+    let again = hemolith.schema.print(back) catch { e => fail unprintable("$e") }
+    if again != text { fail unprintable("It reads back as another one.") }
+    if what_differs(s, back) is .Some(place) { fail unprintable("What it says about $place reads back as something else.") }
+    // A load also has to be able to use every rule.
+    let known = hemolith.run.Structure { id: hemolith.run.Structure.unknown().id, schema: back.clone() }
+    for t in back.tables() { let _ = rules_of(known, t) catch { e => fail unprintable(e.why) } }
+    text
+}
+
+/// The structure that a load would make of this text, which is the one of `s`.
+priv fn read_back(s: hemolith.schema.Schema, text: str) -> hemolith.schema.Schema fails { Error } {
+    read_structure(text, [hemolith.schema.TableNumber { table: t.name.clone(), number: t.number } for t in s.tables()], s.next_free())?
+}
+
+priv fn unprintable(why: str) -> Error { trouble(.Database, "", 0, "The structure can't be written so that it loads again. $why") }
+
+/// Makes the structure that these commands do, with each table's old number. `next` is the first number that the old database never used.
+fn read_structure(text: str, numbers: [hemolith.schema.TableNumber], next: u32) -> hemolith.schema.Schema fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    let request = hemolith.query.parse_structure(bytes) catch { e => fail refused(STRUCTURE, e.line, e.message) }
+    let made = make_schema(request, bytes)?
+    hemolith.schema.with_numbers(made, numbers, next) catch { e => fail refused(MANIFEST, 0, "Its tables don't match the ones in $STRUCTURE. $e") }
+}
+
+priv fn make_schema(request: hemolith.query.Request, bytes: [u8]) -> hemolith.schema.Schema fails { Error } {
+    if request.statements.is_empty() { return hemolith.schema.Schema.new() }
+    let empty = hemolith.run.Structure.unknown()
+    let ready = hemolith.run.check_whole(request, bytes, empty) catch {
+        e => fail refused(STRUCTURE, if e.at is .Some(at) { line_at(bytes, at.start.to_u64()) } else { 0 }, e.message),
+    }
+    ready.schema().to_owned()
+}
+
+/// Which line a byte is on, from 1.
+priv fn line_at(text: [u8], at: u64) -> u64 { std.bytes.count_byte(text[..std.num.min(at, text.len)], '\n') + 1 }

@@ -1,0 +1,178 @@
+/// One row as a line, and back.
+namespace hemolith.export
+
+priv fn schema_of(text: str) -> hemolith.schema.Schema fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    let request = hemolith.query.parse_structure(bytes) catch { e => fail refused(STRUCTURE, e.line, e.message) }
+    make_schema(request, bytes)?
+}
+
+/// A value, and how it has to be written.
+priv struct Written { value: hemolith.value.Value, text: str }
+
+priv fn read_as(text: str, kind: hemolith.value.FieldType) -> hemolith.value.Value { hemolith.value.read_text(text, kind) ?? .Missing }
+
+/// One value in a table of one field: the line it makes, and whether the line gives back the very same row.
+priv fn line_with(kind: str, value: hemolith.value.Value) -> str fails { Error, Bad, hemolith.value.Error } {
+    let s = schema_of("create table Other (x int); create table T (v $kind optional)")?
+    let .Some(t) = s.table_named("T") else { return "no table" }
+    let columns = Columns.of(t)
+    let row: Vec<u8> = []
+    hemolith.value.push_row(mut row, t.version, t.slots(), [value.clone()])?
+    let line: Vec<u8> = []
+    columns.push_line(mut line, s, uid(7), row)?
+    let r = Reading.new()
+    assert columns.read(mut r, s, line)? == uid(7)
+    assert r.row == row
+    line.into_str() ?? "not text"
+}
+
+priv fn check_kind(kind: str, all: [Written]) fails { Error, Bad, hemolith.value.Error } {
+    for w in all {
+        let want = "{\"id\":\"00010000-0000-7000-8000-000000000007\",\"v\":${w.text}}"
+        let got = line_with(kind, w.value)?
+        if got != want { let _ = dbg((want, got)); assert false }
+    }
+}
+
+test "lines: the edges of every type are written in one way, and come back" {
+    check_kind("text", [
+        Written { value: .Missing, text: "null" },
+        Written { value: .Text(""), text: "\"\"" },
+        Written { value: .Text("null"), text: "\"null\"" },
+        Written { value: .Text("\"\\/"), text: "\"\\\"\\\\/\"" },
+        Written { value: .Text("\n\r\t\u{8}\u{c}"), text: "\"\\n\\r\\t\\b\\f\"" },
+        Written { value: .Text("\u{0}\u{1}\u{1f}\u{7f}"), text: "\"\\u0000\\u0001\\u001f\u{7f}\"" },
+        Written { value: .Text("é日😀\u{2028}"), text: "\"é日😀\u{2028}\"" },
+        Written { value: .Text("\\u0041"), text: "\"\\\\u0041\"" },
+    ])?
+    check_kind("boolean", [Written { value: .Bool(true), text: "true" }, Written { value: .Bool(false), text: "false" }])?
+    check_kind("bytes", [Written { value: .Bytes([]), text: "\"\"" }, Written { value: .Bytes([0, 255, 0x0a, 0xc3]), text: "\"00ff0ac3\"" }])?
+    check_kind("json", [
+        // Hemolith refuses to save JSON that's only a null, and reading one is refused too. Inside something else it's fine.
+        Written { value: read_as("[null]", .Json), text: "\"[null]\"" },
+        Written { value: read_as(" {\"a\": 1.50}", .Json), text: "\" {\\\"a\\\": 1.50}\"" },
+    ])?
+    check_kind("int", [
+        Written { value: .Int(0), text: "0" },
+        Written { value: .Int(9_007_199_254_740_991), text: "9007199254740991" },
+        Written { value: .Int(9_007_199_254_740_992), text: "\"9007199254740992\"" },
+        Written { value: .Int(-9_007_199_254_740_991), text: "-9007199254740991" },
+        Written { value: .Int(-9_007_199_254_740_992), text: "\"-9007199254740992\"" },
+        Written { value: .Int(std.i64.MAX), text: "\"9223372036854775807\"" },
+        Written { value: .Int(std.i64.MIN), text: "\"-9223372036854775808\"" },
+    ])?
+    check_kind("decimal(2)", [
+        Written { value: read_as("0.1", .Decimal(2)), text: "\"0.10\"" },
+        Written { value: read_as("-0.01", .Decimal(2)), text: "\"-0.01\"" },
+        Written { value: read_as("792281625142643375935439503.35", .Decimal(2)), text: "\"792281625142643375935439503.35\"" },
+    ])?
+    check_kind("decimal(0)", [Written { value: read_as("79228162514264337593543950335", .Decimal(0)), text: "\"79228162514264337593543950335\"" }])?
+    check_kind("float", [
+        Written { value: .Float(0.1), text: "0.1" },
+        Written { value: .Float(0.30000000000000004), text: "0.30000000000000004" },
+        // Hemolith has only one zero.
+        Written { value: .Float(-0.0), text: "0.0" },
+        Written { value: .Float(5e-324), text: "5e-324" },
+        Written { value: .Float(1.7976931348623157e308), text: "1.7976931348623157e308" },
+        Written { value: .Float(1.0), text: "1.0" },
+    ])?
+    check_kind("date", [Written { value: .Date(hemolith.value.MIN_DATE), text: "\"0001-01-01\"" }, Written { value: .Date(hemolith.value.MAX_DATE), text: "\"9999-12-31\"" }])?
+    check_kind("time", [Written { value: .Time(0), text: "\"00:00:00\"" }, Written { value: .Time(hemolith.value.DAY_MICROS - 1), text: "\"23:59:59.999999\"" }])?
+    check_kind("timestamp", [
+        Written { value: .Timestamp(0), text: "\"1970-01-01T00:00:00Z\"" },
+        Written { value: .Timestamp(-1), text: "\"1969-12-31T23:59:59.999999Z\"" },
+        Written { value: .Timestamp(hemolith.value.MAX_TIMESTAMP), text: "\"9999-12-31T23:59:59.999999Z\"" },
+    ])?
+    check_kind("enum ('', 'it''s \"x\"')", [
+        Written { value: .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 0 }), text: "\"\"" },
+        Written { value: .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 1 }), text: "\"it's \\\"x\\\"\"" },
+    ])?
+    check_kind("references T", [Written { value: .Reference(hemolith.value.RowRef { table: 2, id: uid(255) }), text: "\"00010000-0000-7000-8000-0000000000ff\"" }])?
+    check_kind("references T | Other", [Written { value: .Reference(hemolith.value.RowRef { table: 1, id: uid(1) }), text: "{\"table\":\"Other\",\"id\":\"00010000-0000-7000-8000-000000000001\"}" }])?
+}
+
+test "lines: the longest text and bytes there can be" {
+    let long = "\u{1}".repeat(hemolith.value.MAX_VALUE_BYTES)
+    assert line_with("text", .Text(long))?.len() > 6 * hemolith.value.MAX_VALUE_BYTES
+    assert line_with("bytes", .Bytes(Vec.filled<u8>(hemolith.value.MAX_VALUE_BYTES, 255)))?.len() > 2 * hemolith.value.MAX_VALUE_BYTES
+}
+
+test "lines: a row in any other form is refused" {
+    let s = schema_of("create table Other (x int); create table T (a int optional, b text, c references T | Other optional)")?
+    let .Some(t) = s.table_named("T") else { assert false; return }
+    let columns = Columns.of(t)
+    let r = Reading.new()
+    let id = "{\"id\":\"00010000-0000-7000-8000-000000000007\","
+    let good = "$id\"a\":1,\"b\":\"x\",\"c\":null}"
+    assert columns.read(mut r, s, std.bytes.of_str(good))? == uid(7)
+    let bad: Vec<str> = [
+        "", "{", "null", "[]", good[..good.len() - 1].clone(), "$good ", " $good", "$good}",
+        "{\"id\":\"00010000-0000-7000-8000-00000000000\",\"a\":1,\"b\":\"x\",\"c\":null}",
+        "{\"id\":\"00010000-0000-7000-8000-00000000000A\",\"a\":1,\"b\":\"x\",\"c\":null}",
+        "{\"id\":null,\"a\":1,\"b\":\"x\",\"c\":null}",
+        // Another order, a space, a field too many, and one too few.
+        "$id\"b\":\"x\",\"a\":1,\"c\":null}", "$id\"a\": 1,\"b\":\"x\",\"c\":null}", "$id\"a\":1,\"b\":\"x\",\"c\":null,\"d\":1}", "$id\"a\":1,\"b\":\"x\"}",
+        // The same numbers written in other ways, and ones that are too big.
+        "$id\"a\":01,\"b\":\"x\",\"c\":null}", "$id\"a\":1.0,\"b\":\"x\",\"c\":null}", "$id\"a\":\"1\",\"b\":\"x\",\"c\":null}", "$id\"a\":-0,\"b\":\"x\",\"c\":null}",
+        "$id\"a\":9007199254740992,\"b\":\"x\",\"c\":null}", "$id\"a\":\"9223372036854775808\",\"b\":\"x\",\"c\":null}", "$id\"a\":${"9".repeat(5000)},\"b\":\"x\",\"c\":null}",
+        // Text that has to be escaped and isn't, or is and doesn't have to be.
+        "$id\"a\":1,\"b\":\"\n\",\"c\":null}", "$id\"a\":1,\"b\":\"\\u0041\",\"c\":null}", "$id\"a\":1,\"b\":\"\\u000A\",\"c\":null}", "$id\"a\":1,\"b\":\"\\/\",\"c\":null}",
+        "$id\"a\":1,\"b\":\"\\ud800\",\"c\":null}", "$id\"a\":1,\"b\":\"\\", "$id\"a\":1,\"b\":\"\\u00", "$id\"a\":1,\"b\":\"x", "$id\"a\":1,\"b\":", "$id\"a\":1,\"b\":null,\"c\":null}",
+        // References that aren't to a row of one of the two tables.
+        "$id\"a\":1,\"b\":\"x\",\"c\":\"00010000-0000-7000-8000-000000000007\"}", "$id\"a\":1,\"b\":\"x\",\"c\":{\"table\":\"No\",\"id\":\"00010000-0000-7000-8000-000000000007\"}}",
+        "$id\"a\":1,\"b\":\"x\",\"c\":{\"id\":\"00010000-0000-7000-8000-000000000007\",\"table\":\"T\"}}", "$id\"a\":1,\"b\":\"x\",\"c\":{\"table\":\"T\"}}", "$id\"a\":1,\"b\":\"x\",\"c\":{\"table\":",
+    ]
+    for line in bad { if (try columns.read(mut r, s, std.bytes.of_str(line))).is_ok() { let _ = dbg(line.clone()); assert false } }
+    // A null that's JSON. No request can save one.
+    let j = schema_of("create table J (j json)")?
+    let .Some(of_j) = j.table_named("J") else { assert false; return }
+    let json = Columns.of(of_j)
+    assert (try json.read(mut r, j, std.bytes.of_str("$id\"j\":\"[null]\"}"))).is_ok()
+    for text in ["null", " null ", "\\nnull"] { assert (try json.read(mut r, j, std.bytes.of_str("$id\"j\":\"$text\"}"))) is .Err(e) && e.text() == "'j' is JSON that's only a null." }
+    // Bytes that aren't text.
+    let bytes = std.bytes.of_str(good)
+    for i in 0..bytes.len() { if bytes[i] == 'x' { bytes[i] = 0xff } }
+    assert (try columns.read(mut r, s, bytes)).is_err()
+}
+
+test "lines: random rows come back the same, and a line with anything changed never reads as the same row" (seed: u64) {
+    let s = schema_of(EVERYTHING)?
+    let d = Dice { state: seed }
+    let r = Reading.new()
+    let (refused, other): (u64, u64) = (0, 0)
+    for row in any_rows(mut d, s, 200) {
+        let .Some(t) = s.table_named(row.table) else { continue }
+        let columns = Columns.of(t)
+        let bytes: Vec<u8> = []
+        hemolith.value.push_row(mut bytes, t.version, t.slots(), by_slot(t, row.values))?
+        let line: Vec<u8> = []
+        columns.push_line(mut line, s, row.id ?? uid(0), bytes)?
+        assert columns.read(mut r, s, line)? == (row.id ?? uid(0))
+        assert r.row == bytes
+        for _ in 0u64..10 {
+            let bad = line.clone()
+            spoil(mut bad, mut d)
+            if bad == line { continue }
+            match (try columns.read(mut r, s, bad)) {
+                // A changed digit makes another good row. It can't make this one.
+                .Ok(id) => { other += 1; assert id != (row.id ?? uid(0)) || r.row != bytes },
+                .Err(_) => refused += 1,
+            }
+        }
+    }
+    assert refused > 500 && other > 10
+}
+
+/// Changes something small, anywhere.
+priv fn spoil(mut bytes: Vec<u8>, mut d: Dice) {
+    if bytes.is_empty() { bytes.push(d.pick(256).to_u8()); return }
+    let at = d.pick(bytes.len())
+    match d.pick(5) {
+        0 => bytes[at] = bytes[at] ^ (1u8 << d.pick(8).to_u8()),
+        1 => bytes[at] = "\"\\{}[],:09-+eE.nul\n\u{0}".byte(d.pick(20)),
+        2 => bytes.truncate(at),
+        3 => { let rest = bytes[at..].to_vec(); bytes.truncate(at); bytes.push(d.pick(256).to_u8()); bytes.push_bytes(rest) },
+        _ => { let rest = bytes[at + 1..].to_vec(); bytes.truncate(at); bytes.push_bytes(rest) },
+    }
+}
