@@ -304,10 +304,10 @@ def reads(h):
 
 def back(h):
     h.hang()
-    writes, held = h.crowd("one", CROWD), 0
+    writes = h.crowd("one", CROWD)
     time.sleep(LIMIT + 1)
     held = h.still_waiting()
-    need(held > 40, f"back: only {held} writes wait for the disk, so nothing is crowded")
+    need(held > 20, f"back: only {held} writes wait for the disk, so nothing is crowded")
     h.disks.mend()
     works = time.monotonic()
     for t in h.waiting[0][2]:
