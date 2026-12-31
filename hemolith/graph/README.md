@@ -37,6 +37,10 @@ provide { Links.Sorted(table) } {
 }
 ```
 
+If you only want what `Reachable` finds within a few steps, call `walk.go_no_further(3)`
+before the first `next`. The answers are the ones with that many steps or fewer, and
+the walk doesn't read the links after them. The other questions take no notice.
+
 An answer borrows from the walk, so read it before you ask for the next one.
 Costs are exact whole numbers up to 128 bits, in the cost field's smallest unit.
 
