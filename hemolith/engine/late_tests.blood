@@ -113,11 +113,11 @@ test "late: a new database and the list of them give up in time if their turn do
         let now = std.sys.Clock.now()
         let next = e.list.with { mut l => l.next }
         e.turn.acquire(1)
-        let is_over = std.sync.Atomic.new(false)
+        let is_over = std.sync.Semaphore.new(0)
         provide { std.tasks.PoolTasks } { scope {
             // One that never gave up would get the turn after ten seconds, and then it would go well.
             let other = fork {
-                for _ in 0..10_000 { if !is_over.load(.Acquire) { std.tasks.sleep(std.time.millis(1)) ?? {} } }
+                let _ = is_over.acquire_timeout(1, std.time.seconds(10))
                 e.turn.release(1)
             }
             for wait in [0u64, 20_000_000] {
@@ -132,7 +132,7 @@ test "late: a new database and the list of them give up in time if their turn do
             assert (try e.numbered()) is .Ok(_)
             e.is_unsure.store(true, .Release)
             assert (try e.numbered()) is .Err(.TurnTaken)
-            is_over.store(true, .Release)
+            is_over.release(1)
             other.join_ok()
             assert e.numbered()?.is_empty() && !e.is_unsure.load(.Acquire)
         } }
