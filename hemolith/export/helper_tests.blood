@@ -139,7 +139,7 @@ priv fn any_vector(mut d: Dice, length: u32) -> Vec<f32> {
     let all: [u32; 10] = [0, 0x3dcc_cccd, 0x7f7f_ffff, 0xff7f_ffff, 1, 0x8000_0001, 0x5000_0000, 0x15ae_43fd, 0x15ae_43fe, 0xbf80_0000]
     let numbers = [std.f32.from_bits(if d.chance(50) { all[d.pick(10)] } else { d.pick(1 << 32).to_u32() }) for _ in 0..length]
     for x in mut numbers { if !x.is_finite() || x == 0.0 { x = 0.0 } }
-    if numbers.all { x => x == 0.0 } { numbers[0] = 1.0 }
+    if numbers.all({ x => x == 0.0 }) { numbers[0] = 1.0 }
     numbers
 }
 
