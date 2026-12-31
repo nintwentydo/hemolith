@@ -22,6 +22,22 @@ test "odd: what isn't there can't be opened" {
     }
 }
 
+test "odd: making it again never takes a file that someone put there in the meantime" {
+    for name in ["data.new", "log0", "log1"] {
+        provide { std.sys.MemFs } {
+            // It ended when it had only just begun.
+            std.sys.Fs.make_dir_all("/db")?
+            std.sys.Fs.write("/db/data.new", [])?
+            let mine = std.bytes.of_str("Hemolith, a database for the shop. These are my notes from Monday, and I need them.")
+            std.sys.Fs.write("/db/$name", mine)?
+            assert (try create("/db", small())) == .Err(Error.Disk { kind: .Exists })
+            assert std.sys.Fs.read("/db/$name")? == mine
+            std.sys.Fs.remove("/db/$name")?
+            create("/db", small())?
+        }
+    }
+}
+
 test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u64) {
     provide { std.sys.MemFs } {
         let finished: u64 = 0

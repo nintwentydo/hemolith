@@ -327,6 +327,10 @@ priv fn open_number(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64
 priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Disk } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(Disk.open(path, how is .ReadWriteCreate | .ReadWriteCreateNew, how is .ReadWriteCreateNew)?) }
     fn exists(path: str) -> bool fails { std.sys.IoError } { Disk.find(path).is_some() }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let .Some(file) = Disk.find(path) else { fail std.sys.io(.NotFound, path) }
+        std.sys.Stat { kind: .File, len: Disk.size(file), modified: std.time.Timestamp { ns: 0 }, inode: file }
+    }
     fn remove(path: str) fails { std.sys.IoError } { Disk.change_folder(.Some(path.clone()), .None)? }
     fn rename(from: str, to: str) fails { std.sys.IoError } { Disk.change_folder(.Some(from.clone()), .Some(to.clone()))? }
     fn make_dir_all(_path: str) fails { std.sys.IoError } {}

@@ -7,7 +7,7 @@ namespace hemolith.pages
 /// The version of the file's layout. A new one means old files have to be exported and loaded again.
 pub const FORMAT: u32 = 1
 /// "Hemolith", as a number.
-pub const MAGIC: u64 = 0x6874_696C_6F6D_6548
+priv const MAGIC: u64 = 0x6874_696C_6F6D_6548
 /// The header is the magic bytes, the format, the page size, the 16-byte ID, and a checksum of all of those.
 priv const HEADER: u64 = 36
 
@@ -51,7 +51,11 @@ pub fn read_header(file: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { Erro
     b.view_of()[16..32].to_vec()
 }
 
-priv fn is_header(b: Vec<u8>) -> bool { std.bytes.load_u32_le(b, HEADER - 4) == checksum(b.view_of()[..HEADER - 4]) }
+priv fn is_header(b: [u8]) -> bool { std.bytes.load_u32_le(b, HEADER - 4) == checksum(b[..HEADER - 4]) }
+
+/// Whether a file that starts with these bytes is one that [[create_file]] made, whatever its format. The first word alone doesn't say
+/// so, because a person's own text can start with "Hemolith" too.
+pub fn starts_as_file(b: [u8]) -> bool { b.len >= HEADER && std.bytes.load_u64_le(b, 0) == MAGIC && is_header(b) }
 
 /// One saved state: all it takes to find everything in the file as it was after write `number`.
 pub struct SavedRoot {

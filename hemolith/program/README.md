@@ -303,5 +303,7 @@ If that disk fails just as you remove a database, the answer has `"maybe_done": 
 
 **Removing a database only deletes files that the server made.** Whatever else is in its folder stays, and so does the folder. The log says what's left and where, and you can delete it yourself. That's also what happens if:
 
-- you moved the database, part of it or all of `databases` to another disk, and left a link. Another server could be using the same files through a link of its own.
-- the removal was cut off, and what's there now doesn't look like the server's.
+- you moved the database, part of it, all of `databases` or `users` to another disk, and left a link. A copy of the server can have the same link, and still need the files.
+- a file is damaged at its start, so it doesn't look like the server's any more.
+
+**Never give two servers the same files.** If you attach one disk or folder to both, the server can't tell, and removing a database from one takes it from the other too.

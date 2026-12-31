@@ -108,7 +108,6 @@ priv fn sum_of(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of
 priv layer Stepping(): std.sys.Fs needs { std.sys.Fs } {
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)?; add_step("flush ${dir.to_str_lossy()}")? }
     fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)?; add_step("remove $path")? }
-    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)?; add_step("rename $from")? }
     ..
 }
 
