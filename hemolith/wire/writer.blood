@@ -43,8 +43,9 @@ pub struct AnswerWriter {
     priv scratch: Vec<u8>,
 }
 
+/// `Dropped` is once some of it is gone for good, so that only an error can end it.
 @derive(Copy, Eq)
-priv enum Stage { Empty, Rows, Ended }
+priv enum Stage { Empty, Rows, Dropped, Ended }
 
 /// `done` is how many values, or how many items of a list, are finished.
 @derive(Copy)
@@ -313,16 +314,18 @@ pub fn AnswerWriter.clear_ready(mut w: AnswerWriter) {
     w.started = true
 }
 
-/// Drops everything that hasn't been taken yet, and the memory it was in. Only [[AnswerWriter.finish_with_error]] can come after
-/// this, because rows are missing now.
+/// Drops everything that hasn't been taken yet, and the memory it was in. Rows are missing after this, so everything but
+/// [[AnswerWriter.finish_with_error]] is refused from then on. If the ending has been taken already, there's nothing left to drop.
 pub fn AnswerWriter.drop_rest(mut w: AnswerWriter) {
+    if w.ending_is_taken() { return }
     w.out = std.bytes.Bytes.new()
     w.open.clear()
     w.row_start = 0
     w.ending = 0
-    // An ending that nobody has seen is gone too.
-    if w.stage is .Ended { w.stage = .Rows }
+    w.stage = .Dropped
 }
+
+priv fn AnswerWriter.ending_is_taken(w: AnswerWriter) -> bool { w.stage is .Ended && w.started && w.out.is_empty() }
 
 /// Whether any of the answer has been taken with [[AnswerWriter.clear_ready]]. Until then an error can
 /// still replace all of it.
@@ -340,12 +343,15 @@ pub fn AnswerWriter.refusal(w: AnswerWriter) -> Option<view Refusal> from { w } 
 /// and then nothing should be saved. An error can still take its place.
 pub fn AnswerWriter.finish(mut w: AnswerWriter) fails { Error } {
     if !w.open.is_empty() { fail broken("a row was never finished") }
-    w.ending = w.out.len()
-    match w.stage {
-        .Empty => w.out.push_byte('{'),
-        .Rows => w.out.push_str("],"),
+    let start = match w.stage {
+        .Empty => "{",
+        .Rows => "],",
+        .Dropped => fail broken("part of it was dropped"),
         .Ended => fail broken("the answer had already ended"),
     }
+    // Only now, because an error that comes later goes where the ending starts.
+    w.ending = w.out.len()
+    w.out.push_str(start)
     w.out.push_str("\"changed\":")
     w.out.push_u64(w.changed)
     w.out.push_str(",\"complete\":true}")
@@ -359,8 +365,8 @@ pub fn AnswerWriter.finish(mut w: AnswerWriter) fails { Error } {
 /// then fail to save. That only works while the ending hasn't been taken. After that it does nothing, so
 /// never take an ending while the work can still fail.
 pub fn AnswerWriter.finish_with_error(mut w: AnswerWriter, e: Error) {
+    if w.ending_is_taken() { return }
     let ended = w.stage is .Ended
-    if ended && w.started && w.out.is_empty() { return }
     w.stage = .Ended
     w.refusal = .Some(e.refusal())
     if !w.started {
