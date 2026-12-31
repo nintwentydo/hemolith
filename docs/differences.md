@@ -2,7 +2,7 @@
 
 Hemolith is made for everyday reading and writing in apps, and for following links. This page says what isn't there, so you can find out before you start.
 
-> There's no release yet. A newer version doesn't have to open an older one's files, and there's no export yet to move the data with. Never keep your only copy of anything in Hemolith.
+> There's no release yet. A newer version doesn't have to open an older one's files, but it can load [an export](server.md#an-export) from it. Never keep your only copy of anything in Hemolith.
 
 <!-- data: shipments -->
 
@@ -12,7 +12,7 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 
 | What can go wrong | What to do |
 | --- | --- |
-| **A database can be lost for good if its disk keeps failing.** One can also refuse to open ever again if the server is killed again and again while it opens it. | After a disk error, [copy the folder](server.md#backups) to another disk before you start the server again. Keep your last good copy as well. |
+| **A database can be lost for good if its disk keeps failing.** One can also refuse to open ever again if the server is killed again and again while it opens it. | After a disk error, [copy the folder](server.md#a-copy-of-the-folder) to another disk before you start the server again. Keep your last good copy as well. |
 | **If the server is killed, and then the end of a database's log files is overwritten, the last changes can be gone and nothing says so.** After a normal stop, the server notices. | Never change the files in the data folder. |
 | **`hemolith setup` can replace files of yours,** if they're in a folder called `users` and have the names `data.new`, `log0` or `log1`. | Give it a new folder. If the first setup is stopped partway, start again with another new one. |
 | **Nobody has cut the power to a real computer yet.** Power cuts have only been tried with a pretend disk. | Don't count on it. |
@@ -29,7 +29,7 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 
 | What | What to do for now |
 | --- | --- |
-| Exports, and copying a database while the server runs | [Stop the server and copy its folder](server.md#backups). |
+| Exporting or copying a database while the server runs | Stop the server first. Then [export it, or copy its folder](server.md#backups). |
 | Adding an index or a rule to a table with rows, and most changes to a field's type there | [Plan them before you add data](structure.md). |
 | Printing the structure | Keep your structure commands in a file. |
 | Client libraries for other languages than Blood | [Use HTTP](http.md). |
