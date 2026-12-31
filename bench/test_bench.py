@@ -720,8 +720,9 @@ class Failures(unittest.TestCase):
 
     def test_a_load_that_was_cut_off_carries_on(self):
         b = self.bench(db="a", work_cores="0")
-        db = b.spec["databases"][0] | {"resumes": True, "image": "i"}
+        db = b.spec["databases"][0] | {"resumes": True, "image": "i", "start_clears_log": True}
         build, went = ["one"], []
+        b.clear_log = lambda db, data: {"start_seconds": 0.5}
         b.program_made = lambda db: {"id": build[0], "commit": ""}
         b.prepare = lambda db, data: went.append("prepare")
         waits = []  # whether the server may take longer to start
@@ -761,7 +762,7 @@ class Failures(unittest.TestCase):
         self.assertEqual(went, ["prepare", "from the start", "carry on", "carry on"])
         self.assertEqual((waits, noted), ([False, True, True], [True] * 3))
         found = b.marker("load", "a")["result"]
-        self.assertEqual((found["goes"], [p["id"] for p in found["programs"]], found["program"]["id"]), (3, ["one", "two"], "two"))
+        self.assertEqual((found["goes"], [p["id"] for p in found["programs"]], found["program"]["id"], found["start_seconds"]), (3, ["one", "two"], "two", 0.5))
         went.clear()
         b.load_one(db)  # nothing is left to carry on with
         self.assertEqual(went, ["prepare", "from the start"])
