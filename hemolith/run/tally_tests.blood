@@ -534,7 +534,7 @@ priv fn cut_every_run(watch: TablesWatch) needs { std.sys.Random } fails { ReadE
 }
 
 /// Each of those rows is looked up by itself, before the walk sets out. So a time limit mustn't have to wait for hundreds of them.
-test "shortcuts: looking up the rows that a walk leaves out ends soon after the time is up" {
+test "shortcuts: looking up the rows that a walk leaves out ends soon after the time is up or somebody stops it" {
     provide { std.sys.Random.Fixed } {
         let watch = new_watch()
         defer end_watch(move watch)
@@ -551,13 +551,16 @@ priv fn cut_the_looking_up(watch: TablesWatch) needs { std.sys.Random } fails { 
             reset_watch(watch)
             assert send_cut(store, watch, text, .None) == wanted
             assert calls_of(watch, .NumberOf) >= 300
-            for nth in 1..=230u64 {
-                reset_watch(watch)
-                cut_short_at(watch, .NumberOf, nth, .OutOfTime)
-                let said = send_cut(store, watch, text, .None)
-                let more = calls_of(watch, .NumberOf) - nth
-                if said != "nothing changed: time_limit" || more > 64 { dbg("$nth: $said, after $more more rows") }
-                assert said == "nothing changed: time_limit" && more <= 64
+            // Looking at the clock costs something, so that's only done now and then.
+            for (what, code, most) in [(CutShort.OutOfTime, "time_limit", 64u64), (.Stopped, "stopped", 1)] {
+                for nth in 1..=230u64 {
+                    reset_watch(watch)
+                    cut_short_at(watch, .NumberOf, nth, what)
+                    let said = send_cut(store, watch, text, .None)
+                    let more = calls_of(watch, .NumberOf) - nth
+                    if said != "nothing changed: $code" || more > most { dbg("$nth: $said, after $more more rows") }
+                    assert said == "nothing changed: $code" && more <= most
+                }
             }
         }
     }
