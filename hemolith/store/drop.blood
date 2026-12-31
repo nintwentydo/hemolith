@@ -67,36 +67,39 @@ fn Session.look_ahead(s: Session, most: u64) -> Option<hemolith.pages.Dropped> n
     let n = s.read()?
     let State { number, names, .. } = n.state
     let next: Option<hemolith.pages.Dropped> = .None
-    let is_unread = false
+    // Whether it left out a tree that the disk may be able to read later.
+    let left_out = false
     while true {
         next = .None
-        let skip = s.store.with_desk { mut d => let both = d.damaged.clone(); both.append_copy(d.unread); both }
+        let skip = s.store.with_desk { mut d => left_out = !d.unread.is_empty(); let both = d.damaged.clone(); both.append_copy(d.unread); both }
         let looked = try {
             next = hemolith.pages.next_to_go(n.reader, names, skip)?
             let w = hemolith.pages.Write.begin(n.reader, names, number + 1)
             if next is .Some(tree) { w.drop_some(tree.name, most)? }
         }
         let .Err(e) = looked else { break }
-        is_unread = e is .Disk { .. }
+        let is_disk = e is .Disk { .. }
         // Without a tree, the trouble is in the list of trees.
-        let .Some(tree) = next else { s.seat.start_afresh(); break }
+        let .Some(tree) = next else { s.seat.start_afresh(); left_out = left_out || is_disk; break }
         next = .None
         s.set_aside(tree, e)
         // One bad read can take a disk many seconds. So the next call looks at the other trees.
-        if is_unread { n.close(); return .None }
+        if is_disk { n.close(); return .None }
     }
     n.close()
-    if next.is_none() {
-        s.store.with_desk { mut d =>
-            // The disk may be able to read those later.
-            is_unread = is_unread || !d.unread.is_empty()
-            d.unread.clear()
-            // If another tree has been dropped since this state, that one doesn't have to wait. Trees that are damaged don't count. Nobody
-            // misses anything in them, and the full check says what's wrong.
-            if d.dropped is .Some(from) { if from <= number { if is_unread { d.rest = REST } else { d.dropped = .None } } }
-        }
-    }
+    if next.is_none() { s.store.end_round(number, left_out) }
     next
+}
+
+/// Nothing in the state called `number` can be done now. If the disk couldn't read a tree, all of them have another turn after a rest.
+///
+/// Trees that are damaged don't count. Nobody misses anything in them, and the full check says what's wrong. If another tree has been dropped
+/// since that state, it doesn't have to wait.
+fn Core.end_round(s: Core, number: u64, left_out: bool) {
+    s.with_desk { mut d =>
+        d.unread.clear()
+        if d.dropped is .Some(from) { if from <= number { if left_out { d.rest = REST } else { d.dropped = .None } } }
+    }
 }
 
 /// Lets go of the pages of a part of `tree`, which is what [[Session.look_ahead]] gave. It has the turn meanwhile.

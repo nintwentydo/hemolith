@@ -824,6 +824,27 @@ test "drop: a call to upkeep makes one bad read at most, however many trees the 
     }
 }
 
+/// Both leave out the same tree, because the disk couldn't read it. When the first one ends, that tree isn't on the list any more. So the
+/// second one has to know by itself that it left something out.
+test "drop: two looks at once don't forget a tree that the disk can't read" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.wait_for(hand_in_step(s, 1)?)?
+        let number = s.store.with_desk { mut d => d.newest.number }
+        let .Some(tree) = s.look_ahead(8)? else { assert false; return }
+        s.set_aside(tree, .Disk { page: 9, kind: .Denied })
+        for _ in 0u64..2 { s.store.end_round(number, true) }
+        assert may_be_left(s) && s.store.with_desk { mut d => d.rest == REST && d.unread.is_empty() }
+        for _ in 0u64..REST { s.upkeep()? }
+        assert clear_all(s)? > 1 && db.stats().live < 5
+        is_healthy(s)?
+    }
+}
+
 /// Once the last tree has gone, the next one that's dropped gets the same number.
 test "drop: a tree that went after all doesn't hold up the next one with its number" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
