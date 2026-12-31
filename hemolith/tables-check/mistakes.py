@@ -8,6 +8,7 @@ ROWS, SAVING = "rows", "saving"
 
 WRITES, FINISH, REPLIES, IDS = "writes.blood", "finish.blood", "replies.blood", "ids.blood"
 READS, LAYER, RECORD, STRUCTURE, ENTRIES, OPEN = "reads.blood", "layer.blood", "record.blood", "structure.blood", "entries.blood", "tables.blood"
+TIDY = "../store/tidy.blood"
 
 # Code that several mistakes change
 END_EARLY_AND_WAIT = """        // Nothing to save, but what it read still has to be safe before anyone hears about it.
@@ -29,6 +30,8 @@ TOO_FAR_AHEAD = "    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }
 CLOSED = """    w.earlier.append_copy(w.changed.keys())
     w.changed.clear()
 """
+PAGES_LENGTH = "    let pages = store.with_desk { mut d => d.length() }\n"
+NEXT_ROOT = "    let generation = saved.generation + 1\n"
 
 MISTAKES = [
     # Waiting until it's safe
@@ -43,6 +46,12 @@ MISTAKES = [
     ("a save that worked is reported as an error if something it waited for failed", SAVING, (FINISH, "    forget_waits(m, mut d)\n}", "    d.is_unsettled = true\n    settle_all(m, mut d)?\n}")),
     ("what writes share comes back after the next one has begun", SAVING,
      (FINISH, "    give_common(m, mut d)\n    let done = try w.finish(m.s.inner, now, record, room)\n", "    let done = try w.finish(m.s.inner, now, record, room)\n    give_common(m, mut d)\n")),
+
+    # The store's, about flushes that run beside something else. They only show if a flush saves nothing that came after it began.
+    ("a tidy-up trusts its flush after somebody else's failed", SAVING,
+     (TIDY, "    // Whoever flushed last may have lost some of this caller's pages.\n    if s.is_stopped() { fail Error.Stopped }\n", ""),
+     (TIDY, "    // It may have stopped since the last flush, and then nothing more is written.\n    if store.is_stopped() { fail Error.Stopped }\n", "")),
+    ("a root counts on a length that came after its flush began", SAVING, (TIDY, PAGES_LENGTH, ""), (TIDY, NEXT_ROOT, PAGES_LENGTH + NEXT_ROOT)),
 
     # The four faults that these checks found, with the code as it was
     ("after a structure change, only the references that restrict now are looked at", ROWS,
