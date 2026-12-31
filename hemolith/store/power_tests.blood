@@ -1,0 +1,71 @@
+/// Cuts the power at every write and flush in a made-up day, keeps some mix of what wasn't flushed, and checks what comes back.
+namespace hemolith.store
+
+/// The power goes at `at` on the first day, and again on the next two days, often while it's still opening. Says what went wrong.
+priv fn three_cuts(seed: u64, steps: u64, at: u64, mix: u64) -> Option<Wrong> needs { std.sys.Fs, Drive } {
+    try {
+        new_folder()?
+        let a = new_app()
+        Drive.set_faults(Faults { power: at })
+        let _ = live(mut a, small(), seed, steps)?
+        Drive.cut(mix)
+        for again in 1u64..3 {
+            let pick = stir(at * 613 + mix * 17 + again)
+            Drive.set_faults(Faults { power: 1 + pick % (if pick % 3 == 0 { 60 } else { 8 }) })
+            let _ = live(mut a, small(), seed + pick, 10)?
+            // Sometimes only the program dies, and what wasn't flushed is still there to read.
+            if pick % 5 == 0 { Drive.set_faults(Faults {}); Drive.all_let_go() } else { Drive.cut(pick / 5) }
+        }
+        // With nothing else going wrong it has to work, and still be right after that.
+        Drive.set_faults(Faults {})
+        if !live(mut a, small(), seed + mix, 6)? { fail Wrong.Unhealthy }
+        if !live(mut a, small(), seed + mix + 1, 0)? { fail Wrong.Unhealthy }
+        Option<Wrong>.None
+    } catch { e => .Some(e) }
+}
+
+/// How many writes and flushes this day has when nothing goes wrong, and how many steps it ends with.
+priv fn quiet_day(seed: u64, steps: u64) -> (Counts, u64, Option<Wrong>) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app()
+        let wrong = try { new_folder()?; Drive.set_faults(Faults {}); if live(mut a, small(), seed, steps)? { Option<Wrong>.None } else { Option<Wrong>.Some(Wrong.Unreadable) } } catch { e => .Some(e) }
+        (Drive.counts(), a.steps.len(), wrong)
+    }
+}
+
+/// Every `every`th place from `first` on, so that a test can take a share of them.
+priv fn cut_everywhere(seed: u64, steps: u64, mixes: u64, first: u64, every: u64) -> (u64, Option<(u64, u64, Wrong)>) needs { std.sys.Fs } {
+    let (counts, made, wrong) = quiet_day(seed, steps)
+    if wrong is .Some(w) { return (0, .Some((0, 0, w))) }
+    // A day that does nothing would pass anything.
+    if counts.edges < steps || made < steps / 3 { return (0, .Some((counts.edges, made, Wrong.Unhealthy))) }
+    let cuts: u64 = 0
+    let at = first
+    while at <= counts.edges {
+        for mix in 0u64..mixes {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                cuts += 1
+                if three_cuts(seed, steps, at, mix + at * 8) is .Some(w) { return (cuts, .Some((at, mix, w))) }
+            }
+        }
+        at += every
+    }
+    (cuts, .None)
+}
+
+test "power: a day with nothing going wrong is right" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for day in 0u64..20 {
+            let (counts, made, wrong) = quiet_day(seed * 100 + day, 40)
+            let _ = dbg("day $day: ${counts.edges} edges, $made steps, $wrong")
+            assert wrong is .None
+        }
+    }
+}
+
+test "power: any mix of unflushed pieces leaves every saved write" (seed: u64) {
+    let (cuts, bad) = provide { std.sys.MemFs } { cut_everywhere(1 + seed / 8, 30, 8, 1 + seed % 8, 8) }
+    let _ = dbg("day ${1 + seed / 8}: $cuts power cuts, first bad ${bad.is_some()}")
+    if bad is .Some(b) { let _ = dbg("bad at write or flush ${b.0}, mix ${b.1}: ${b.2}") }
+    assert bad.is_none()
+}

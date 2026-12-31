@@ -18,6 +18,8 @@ priv struct Runner {
     priv next_noted: u64,
     /// Answers of small tables that are the same for every row: one place for each of `Plan.smalls`.
     priv known: Vec<Option<Cell>>,
+    /// Which of those there are, in the order they came.
+    priv known_order: Vec<u32>,
     priv known_values: Held,
     /// The keys of every group, one group after the other.
     priv keys: Held,
@@ -46,8 +48,11 @@ priv struct Runner {
     /// Why it was refused. Every function passes back a [[Stop]], and this is what it means.
     priv problem: Option<Error>,
     priv work_left: u64,
-    /// What shortcuts can still waste, which `work_left` doesn't pay for. See `turns.blood`.
+    /// What shortcuts can still do, which `work_left` doesn't pay for. See `turns.blood`.
     priv spare: u64,
+    /// Whether a turn is under way. Then `work_left` is what's left of that, and `aside` is how much of it isn't for the request to pay.
+    priv in_turn: bool,
+    priv aside: u64,
     /// Bytes that haven't added up to a unit of work yet.
     priv unpaid: u64,
     /// The most bytes it may hold.
@@ -102,6 +107,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         noted: [],
         next_noted: 0,
         known: Vec.filled(r.plan.smalls.len(), Option<Cell>.None),
+        known_order: [],
         known_values: new_held(KNOWN),
         keys: new_held(GROUP_KEYS),
         key_width: 0,
@@ -120,6 +126,8 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         problem: .None,
         work_left: limits.work,
         spare: limits.work,
+        in_turn: false,
+        aside: 0,
         unpaid: 0,
         memory: std.num.min(limits.memory, MOST_MEMORY),
         other_bytes: 0,
@@ -573,10 +581,13 @@ priv fn Followed.place(mut f: Followed, i: u64) {
 /// Drops the rows after the first `len`, if there are too many to keep.
 @inline
 priv fn trim_followed(mut f: Followed, len: u64) {
-    if f.rows.len() > MOST_FOLLOWED || f.batch.bytes.len() > f.most_bytes {
-        f.rows.truncate(len)
-        cut(mut f.batch, len)
-    }
+    if f.rows.len() > MOST_FOLLOWED || f.batch.bytes.len() > f.most_bytes { drop_followed(mut f, len) }
+}
+
+/// Drops the rows after the first `len`.
+priv fn drop_followed(mut f: Followed, len: u64) {
+    f.rows.truncate(len)
+    cut(mut f.batch, len)
 }
 
 priv fn empty_followed(mut f: Followed) {
@@ -634,6 +645,7 @@ priv fn end_step(mut r: Runner) {
     end_walk(mut r.routes)
     drop_adders(mut r)
     for i in 0..r.known.len() { r.known[i] = .None }
+    r.known_order.clear()
     empty_held(mut r.known_values)
     empty_held(mut r.keys)
     empty_held(mut r.out)
@@ -653,6 +665,7 @@ priv fn forget(mut r: Runner) {
     empty_followed(mut r.followed)
     r.noted.clear()
     for i in 0..r.known.len() { r.known[i] = .None }
+    r.known_order.clear()
     r.known_values.items.clear()
     r.known_values.bytes.clear()
     release(mut r, Mark { items: 0, bytes: 0 })

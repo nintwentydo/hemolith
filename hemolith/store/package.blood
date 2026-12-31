@@ -1,0 +1,11 @@
+Package {
+    name: "hemolith.store"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Scheduler, .Env, .Stdio]
+    deps: [
+        Dep { name: "hemolith.pages", caps: [.Fs] },
+        Dep { name: "hemolith.log", caps: [.Fs] },
+        Dep { name: "hemolith.cache", caps: [.Fs, .Scheduler] },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

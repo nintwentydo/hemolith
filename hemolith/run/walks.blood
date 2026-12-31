@@ -111,7 +111,7 @@ priv fn pinned(p: Plan, mut r: Runner, loop_number: u32) -> hemolith.graph.Pin n
     if loop_number == NOTHING { return .Any }
     let turns = first_turn(p, mut r, loop_number)
     let result = try numbers_found(p, mut r, loop_number)
-    while another_turn(mut r, mut turns, result.is_err()) { result = try numbers_found(p, mut r, loop_number) }
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try numbers_found(p, mut r, loop_number) }
     let rows = result?
     // The walk sorts them too, but nothing can stop it. Once they're in order, that takes no time.
     let cutoff = r.cutoff

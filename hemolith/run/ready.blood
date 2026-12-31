@@ -68,6 +68,15 @@ pub fn check_warily(request: hemolith.query.Request, text: [u8], known: view Str
     ready
 }
 
+/// [[check]], for a request that sticks to every shortcut, however slow it turns out to be. Otherwise the plain way soon wins on a small
+/// table, and a test never sees what the shortcut would have said. The answers have to be the same.
+pub fn check_stubbornly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
+    let effort: u64 = 0
+    let ready = check_as(request, text, known, params, now, true, may, mut effort)?
+    ready.allowed = .OnlyByLead
+    ready
+}
+
 /// Allows everything, for when nobody's logged in, such as in a test.
 pub fn anything(_: Need) -> bool { true }
 
@@ -76,8 +85,8 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
     let may_restructure = may(Need { action: .Structure, table: 0 })
     // It's checked once, and only as this login sees it. Checking it any other way as well, even without using
     // what comes out, would take longer for a hidden table than for one that isn't there.
-    let hidden = if may_restructure { [] } else { hidden_tables(known.schema, may) }
     let c = new_checker(shortcuts)
+    let hidden = hidden_tables(known.schema, may_restructure, may, mut c.readable)
     let result = try statements(mut c, Asked { request, text, everything: known.schema, hidden, may_restructure, params, now })
     effort += MOST_EFFORT - c.effort_left
     let ready = make_ready(move c, move result, known, shortcuts)?

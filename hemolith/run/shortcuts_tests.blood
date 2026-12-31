@@ -47,21 +47,26 @@ priv fn crowd_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fai
     store_with(std.text.join(parts, "; "))?
 }
 
-/// What a request says with shortcuts, which has to be the same without them, and when it gives up on them as soon as it can.
+/// What a request says with shortcuts, which has to be the same without them, when it gives up on them as soon as it can, and when it never does.
 priv fn all_say(store: MemoryStore, text: str) -> str needs { std.sys.Clock, std.sys.Random } {
     let fast = both_say(store, text, Params.new())
     let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
     let known = Structure.unknown()
-    let wary = provide { Tables.InMemory(store) } {
+    provide { Tables.InMemory(store) } {
         Rows.structure(mut known) catch { e => return error_text(storage_error(e)) }
-        let ready = check_warily(request, text, known, Params.new(), 1_798_675_200_000_000, anything) catch { e => return error_text(e) }
-        match (try read(ready, PLENTY)) {
-            .Ok(a) => "changed 0 ${answer_text(a)}",
-            .Err(e) => error_text(e),
+        for warily in [true, false] {
+            let now: i64 = 1_798_675_200_000_000
+            let ready = if warily {
+                check_warily(request, text, known, Params.new(), now, anything) catch { e => return error_text(e) }
+            } else { check_stubbornly(request, text, known, Params.new(), now, anything) catch { e => return error_text(e) } }
+            let said = match (try read(ready, PLENTY)) {
+                .Ok(a) => "changed 0 ${answer_text(a)}",
+                .Err(e) => error_text(e),
+            }
+            if said != fast { dbg("$text\n$fast\n$said ${if warily { "warily" } else { "stubbornly" }}") }
+            assert said == fast
         }
     }
-    if wary != fast { dbg("$text\n$fast\n$wary") }
-    assert wary == fast
     if fast.starts_with("changed") {
         let quick = rows_looked_at(store, text) catch { e => { assert error_text(e) == fast; return fast } }
         let slow = rows_looked_at_plainly(store, text) catch { e => { assert error_text(e) == fast; return fast } }
@@ -266,6 +271,12 @@ test "shortcuts: a row that something else rules out can still refuse the reques
             if !refused.starts_with("divide_by_zero") || !answered.starts_with("changed 0 ") { dbg("$leads: $refused, then $answered") }
             assert refused.starts_with("divide_by_zero") && answered.starts_with("changed 0 ")
         }
+        // The hub has no boss, so nobody can say whether a friend is that person. It's not a no, so the next condition is asked about each friend.
+        for (who, wanted) in [(1u64, "divide_by_zero"), (160, "changed 0 e | false")] {
+            let said = all_say(store, "select exists(friends as f where f.id = p.boss.id and 0 / (f.n - 2) = 0) as e from Person as p where id = ${crowd_id(who)}")
+            if !said.starts_with(wanted) { dbg("$who: $said") }
+            assert said.starts_with(wanted)
+        }
     }
 }
 
@@ -390,7 +401,8 @@ test "shortcuts: turns that run out never take more than the request's own limit
             for limit in [0u64, 1, 63, 64, 65, 319, 320, 321, 1_000, 5_000, 100_000, 10_000_000, std.u64.MAX / 2] {
                 let r = new_runner(ready, Limits { work: limit, ..PLENTY }, .None)?
                 let t = first_turn(ready.plan, mut r, step.body)
-                assert t.has_choice || limit == 0
+                // With less than the first look takes, it couldn't be paid for if it was lost.
+                assert t.has_choice || limit < LEAD_LOOK
                 assert limit < LEAD_LOOK || (r.states[step.body.to_u64()].going is .ByLead) == likely
                 let (spent, turns, last): (u64, u64, u64) = (0, 0, 0)
                 while true {
@@ -399,7 +411,7 @@ test "shortcuts: turns that run out never take more than the request's own limit
                     turns += 1
                     // Each one uses all that it's given, and that isn't enough.
                     let _ = out_of_work(mut r)
-                    if !another_turn(mut r, mut t, true) { break }
+                    if !another_turn(ready.plan, mut r, mut t, true) { break }
                 }
                 if spent > limit * 2 || last != limit { dbg("$text with $limit: $spent in $turns turns, and $last in the last one") }
                 assert spent <= limit * 2 && last == limit && turns <= 60
@@ -425,6 +437,8 @@ test "shortcuts: what one tries and gives up on never gets a request refused" {
             "select count(*) as n, sum(score) as s from Post where author.town.name = 't0'",
             "select count(*) as n, sum(score) as s from Post where author.town.name = 't7'",
             "select name, list(at from Post where author.town.name = 't3' order by at desc limit 2) as few from Town order by name limit 3",
+            // Starting from the author wins each time, and costs more than reading every post.
+            "select count(*) as n from S as s where k >= 8 and k < 14 and exists(Post where author.name = 'p0' and score = s.k)",
         ] {
             let (whole, plain_rows) = going(store, watch, text, .OnlyPlainly, PLENTY)
             let work = enough_plainly(store, watch, text, 1_000_000, "work_limit", { work => Limits { work, ..PLENTY } })
