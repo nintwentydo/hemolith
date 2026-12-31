@@ -124,7 +124,7 @@ class Fields:
 
 class Disks:
     CONTROL = ("stop_at", "stop_after", "stop_both", "stop_disk", "stop_disk_at", "step", "stopped_kind", "stopped_disk")
-    DISK = ("fault", "start", "times", "room", "hangs", "steps", "flushes", "struck", "hits", "hanging", "log_writes", "last_hit")
+    DISK = ("fault", "start", "times", "room", "hangs", "only_root", "steps", "flushes", "struck", "hits", "hanging", "log_writes", "last_hit")
 
     def __init__(self, path, split):
         texts = 8 * (len(self.CONTROL) + 3 * len(self.DISK))
@@ -141,10 +141,10 @@ class Disks:
     def __getitem__(self, i):
         return self.disks[i]
 
-    def break_it(self, i, fault, start=0, times=1, room=0, hangs=0):
+    def break_it(self, i, fault, start=0, times=1, room=0, hangs=0, only_root=0):
         """From this step on. The kind of fault goes in last, because the server looks at that first."""
         d = self.disks[i]
-        d.start, d.times, d.room, d.hangs = start, times, room, hangs
+        d.start, d.times, d.room, d.hangs, d.only_root = start, times, room, hangs, only_root
         d.fault = fault
 
     def mend(self):
@@ -1156,6 +1156,9 @@ def case_hangs(kit, split, number, step, rng):
 def case_again(kit, split, number, step, rng):
     with ready(kit, split, "again", number, rng) as c:
         before = ("power", "flush", "full", "flush")[number % 4]
+        # Half the flushes that fail are the one after a new root. The next start then sees a root that never reached the disk, and it mustn't
+        # use anything that an older one needs before its own root is safe. So the first kill comes about then, and the power always goes.
+        is_root = number % 4 == 3
         c.start()
         if before == "power" and number % 8:
             c.disks.all.stop_at = c.disks.all.step + step
@@ -1163,7 +1166,10 @@ def case_again(kit, split, number, step, rng):
             c.disks.all.stop_both = c.disks.all.step + step // 2
         elif before == "flush":
             c.disks.all.stop_after = rng.choice((1, 2, 3, 5, 10))
-            c.break_after(step, 1 + number // 2 % 2, rng.choice((FAIL, LOSE)))
+            if is_root:
+                c.break_after(step, 2, FAIL, only_root=1)
+            else:
+                c.break_after(step, 1, rng.choice((FAIL, LOSE)))
         else:
             for i in (1, 2):
                 c.break_after(step, i, FULL)
@@ -1176,13 +1182,14 @@ def case_again(kit, split, number, step, rng):
             if before == "full":
                 for i in (1, 2):
                     c.disks.break_it(i, FULL, room=back[i])
-            for _ in range(rng.choice((1, 2, 2))):
+            for again in range(rng.choice((1, 2, 2))):
                 c.restarted(False)
                 # Any step at all, or one of the few that opening makes on one of the two disks.
-                disk = rng.choice((0, 1, 2, 2))
+                is_aimed = is_root and not again
+                disk = 2 if is_aimed else rng.choice((0, 1, 2, 2))
                 c.found["killed while it opened"] += c.start_and_stop_at(rng.randrange(1, 10 if disk else 31), disk)
-                if rng.random() < 0.7:
-                    c.cut((rng.choice(HOWS), rng.choice(HOWS), rng.choice(HOWS)))
+                if is_aimed or rng.random() < 0.7:
+                    c.cut((rng.choice(HOWS), rng.choice(HOWS), rng.choice(("all", "some") if is_aimed else HOWS)))
                     c.found["and the power went"] += 1
             c.restarted(False)
             need(c.look() == "all there", "it isn't all there")

@@ -56,11 +56,13 @@ struct head { uint32_t kind, path_len; uint64_t offset, len, number; };
 enum { NONE = 0, FAIL = 1, LOSE = 2, DEAD = 3, FULL = 4, HANG = 5 };
 enum { HANG_WRITE = 1, HANG_FLUSH = 2, HANG_OPEN = 4 };
 enum { DISKS = 3 };
+enum { NEW_ROOT = 2 };  // what `dirty` says when that was the last thing written to a file, instead of 1
 
 // Everything takes eight bytes, so that Python can read it without knowing C. both.py has the same names in the same order.
 struct disk {
     // Set by the check. The fault begins at step `from`, which counts changes and flushes on every disk.
-    volatile uint64_t fault, from, times, room, hangs;
+    // With `only_root`, a flush only fails if the last thing written to its file was a new root.
+    volatile uint64_t fault, from, times, room, hangs, only_root;
     // Set here. `struck` is the first step where the fault did something, and `log_writes` counts writes to a log file.
     volatile uint64_t steps, flushes, struck, hits, hanging, log_writes;
     volatile double last_hit;  // in seconds, on the clock of Python's time.monotonic()
@@ -255,6 +257,12 @@ static void note(uint32_t kind, const char *path, uint64_t offset, uint64_t len,
     journal_len += all;
 }
 
+// A data file starts with a page that says what it is, and then the eight places for roots.
+static int is_root(const char *path, uint64_t offset) {
+    const char *name = strrchr(path, '/');
+    return name && !strcmp(name, "/data") && offset >= 8192 && offset < 9 * 8192;
+}
+
 static int all_zeros(const char *bytes, size_t len) { return !len || (!bytes[0] && !memcmp(bytes, bytes + 1, len - 1)); }
 
 static int is_log(const char *path) {
@@ -299,6 +307,7 @@ ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
         uint64_t zeros = len;
         if (all_zeros(old, len)) note(ZEROS, path, offset, sizeof zeros, &zeros); else note(WRITE, path, offset, len, old);
         file_changed(&s, on);
+        if (is_root(path, offset)) *dirty(&s) = NEW_ROOT;
         done = REAL(pwrite)(fd, bytes, len, offset);
         if (done != (ssize_t)len) broken("a write on the real disk");
     }
@@ -519,7 +528,7 @@ static int flush(int fd, int (*real)(int)) {
     uint64_t before = journal_len;
     int fails = is_on(d, DEAD);
     uint64_t lost = 0;
-    if (had_some && d->times && (is_on(d, FAIL) || is_on(d, LOSE))) {
+    if (had_some && d->times && (!d->only_root || had_some == NEW_ROOT) && (is_on(d, FAIL) || is_on(d, LOSE))) {
         fails = 1;
         d->times--;
         if (d->fault == LOSE && !S_ISDIR(s.st_mode)) { lose(fd, path); lost = 1; }
