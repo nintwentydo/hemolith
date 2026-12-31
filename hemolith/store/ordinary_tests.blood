@@ -6,8 +6,14 @@ priv fn small() -> Options {
     Options {
         cache_bytes: 8_388_608, sessions: 8, write_bytes: 524_288, step: 32_768, kept_back: 65_536, log_limit: 65_536, burst: 49_152,
         log: hemolith.log.Options { first_size: 32_768, step: 12_288, kept_back: 8192, pending_limit: 20_480 },
+        // One page. The pretend disk makes a copy of a file now and then, and empty megabytes would only slow that down.
+        slot_gap: 1,
     }
 }
+
+/// The layout that gives, and the first page after the root slots.
+priv const LAYOUT: hemolith.pages.Layout = hemolith.pages.Layout { slots: 5, gap: 1 }
+priv const FIRST: u64 = hemolith.pages.PLACES
 
 /// `small`, with so little memory that new pages have to go to the file early. Each session takes 80 KB of it, which leaves room for
 /// about 50 pages.
@@ -54,7 +60,7 @@ priv fn value_of(s: Session, tree: u64, key: str) -> Option<str> needs { std.sys
 }
 
 test "ordinary: a change is there after opening again" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         {
             let db = open<Error>("/db", small(), again)?
@@ -78,7 +84,7 @@ test "ordinary: a change is there after opening again" {
 }
 
 test "ordinary: a snapshot stays the same while writes and tidy-ups go on" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -98,7 +104,7 @@ test "ordinary: a snapshot stays the same while writes and tidy-ups go on" {
 }
 
 test "ordinary: giving up leaves nothing behind, and its answer comes out" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -123,7 +129,7 @@ test "ordinary: giving up leaves nothing behind, and its answer comes out" {
 priv fn keys(out: hemolith.pages.Entries) -> Vec<str> { [str.from_utf8_lossy(out.key(i).to_vec()) for i in 0u64..out.len()] }
 
 test "ordinary: parts, lists of trees and values added to the end agree in a snapshot and a write" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -240,7 +246,7 @@ priv fn goes_wrong(s: Session, how: Miss, loads: bool) -> Result<(), Error> need
     }
     if made is .Err(e) { w.give_up(s, ()).wait(s) ?? {}; return .Err(e) }
     if how == .GaveUp || how == .LoadGaveUp { return try w.give_up(s, ()).wait(s) }
-    Drive.set_faults(Faults { room: Drive.size(1) + Drive.size(2) + Drive.size(3) })
+    Drive.set_faults(Faults { room: used() })
     let done = match how {
         .BadTime => try w.finish(s, NO_TIME, "r", .Ordinary),
         .NoRoom => try w.finish(s, 0, "r", .Ordinary),
@@ -255,7 +261,7 @@ priv fn goes_wrong(s: Session, how: Miss, loads: bool) -> Result<(), Error> need
 test "ordinary: after a write that was dropped or refused, the next one can change the same pages" {
     for loads in [false, true] {
         for how in [Miss.GaveUp, .BadTime, .NoRoom, .NoRoomInLog, .NoRoomForRoot, .LoadGaveUp] {
-            provide { std.sys.MemFs, DriveState, DiskFs } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
                 let options = Options { write_bytes: 2_097_152, ..small() }
                 create("/db", options)?
                 let db = open<Error>("/db", options, again)?
@@ -281,7 +287,7 @@ test "ordinary: after a write that was dropped or refused, the next one can chan
 
 test "ordinary: a big tidy-up or load flushes as it goes" {
     for loads in [false, true] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             let db = open<Error>("/db", Options { log_limit: 8_388_608, ..small() }, again)?
             defer db.close()
@@ -305,7 +311,7 @@ test "ordinary: a big tidy-up or load flushes as it goes" {
 }
 
 test "ordinary: looking after a quiet database writes one note, and then nothing" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -324,7 +330,7 @@ test "ordinary: looking after a quiet database writes one note, and then nothing
 }
 
 test "ordinary: a write that can't have its turn in time isn't started, and leaves nothing behind" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -363,7 +369,7 @@ test "ordinary: a write that can't have its turn in time isn't started, and leav
 
 /// A snapshot can keep pages in memory that nobody needs once it's closed. A tidy-up needn't write those.
 test "ordinary: a tidy-up doesn't write pages that nobody needs any more" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", Options { log_limit: 1 << 40, ..small() }, again)?
         defer db.close()
@@ -387,7 +393,7 @@ test "ordinary: a tidy-up doesn't write pages that nobody needs any more" {
 /// A save flushes the log and nothing else. The one exception is the first save after a tidy-up or after opening. Nobody hears about that
 /// one until the root says that there's something in the log's file, and that takes a flush of the data file.
 test "ordinary: saves don't flush the data file, apart from the first after each tidy-up" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         // Neither of the log's files has to grow, and no tidy-up starts by itself.
         let options = Options { log_limit: 1 << 40, log: hemolith.log.Options { first_size: 16_777_216, step: 12_288, kept_back: 8192, pending_limit: 20_480 }, ..small() }
         create("/db", options)?

@@ -61,7 +61,7 @@ pub fn main() fails { std.sys.IoError, hemolith.pages.Error, std.Malformed, std.
 
 priv fn run(n: u64, hot: bool, file: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.pages.Error } {
     let shelf = Shelf { pages: [] }
-    let space = hemolith.pages.Space.new()
+    let space = hemolith.pages.Space.new(hemolith.pages.Layout {})
     let key: Vec<u8> = []
     let val: Vec<u8> = []
     val.push_u64_le(7)
@@ -233,7 +233,7 @@ priv fn put_uneven_key(mut k: Vec<u8>, i: u64) { put_key(mut k, i); for j in 0u6
 /// Lookups in a tree of uneven entries.
 priv fn uneven(n: u64, file: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.pages.Error } {
     let shelf = Shelf { pages: [] }
-    let space = hemolith.pages.Space.new()
+    let space = hemolith.pages.Space.new(hemolith.pages.Layout {})
     let key: Vec<u8> = []
     let val: Vec<u8> = []
     let w = hemolith.pages.Write.begin(InMemory { pages: shelf.pages, file }, hemolith.pages.EMPTY, 1)

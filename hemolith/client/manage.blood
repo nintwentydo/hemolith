@@ -172,7 +172,7 @@ priv fn words_for(about: About, code: str, message: str) -> Option<str> {
         "maker_cannot_hand_out" => "A manager made $user, and can't hand out ${role ?? "that role"}. Whoever has that manager's login could use the role too. Let the manager hand it out first, or make another user. The list of users says who made this one.",
         "too_many_listed" => "It has more than ${hemolith.wire.MAX_LISTED} roles or permissions. Send them in parts.",
         "management_busy" => "Other changes to users, roles or databases are taking too long.",
-        "not_saved" => "The server's disk failed, or hasn't recovered from an earlier failure yet.",
+        "not_saved" => "The server's disk failed, or hasn't recovered from an earlier failure yet. If this was to make a database, it can also be a kind of disk that needs the server's setting allow_unproven_disk.",
         "disk_full" => "The server's disk is full. Someone has to make room on it first.",
         "ids_run_out" => "The server has used every number it has for users and roles.",
         "random_failed" => "The server's machine gave no random numbers to make a password from.",

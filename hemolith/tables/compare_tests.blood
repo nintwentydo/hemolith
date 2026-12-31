@@ -343,7 +343,7 @@ priv fn same(here: str, there: str) {
 }
 
 test "compare: random requests give the same answers as the tables in memory" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let store = hemolith.run.MemoryStore.new()?
         defer hemolith.run.MemoryStore.release(move store)

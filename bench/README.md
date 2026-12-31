@@ -4,7 +4,7 @@ This folder measures three databases people already use, on one machine, so that
 measured the same way. It isn't finished, so no results of its own are published here yet. When they are, that'll include where it loses.
 
 - [WORKLOADS.md](WORKLOADS.md) says what each workload asks, and what the right answer is.
-- [results](results/) has the numbers.
+- [results](results/) has the numbers. The ones from 31 December 2026 were made with an older version of these tools, which is in the history.
 - [TARGETS.md](TARGETS.md) suggests speed targets for Hemolith. Nobody has agreed to them yet.
 - [settings](settings/) has each database's schema, queries and settings, with a reason beside every setting that isn't the default.
 
@@ -13,26 +13,71 @@ are our own, and nobody has audited them.
 
 ## Run it
 
-You need Linux with cgroup v2, Docker, Python 3.11 or later, and about 150 GB free on a real disk that can clone files (XFS or Btrfs).
+You need Linux 6.9 or later with cgroup v2, Docker, Python 3.11 or later, Blood, and a real disk that can clone files (XFS or Btrfs), with about 40 GB free for the
+small data.
 
 ```sh
-python3 bench/bench.py all --preset final --no-lock     # everything, on both sizes, on a machine nothing else is using
-python3 bench/bench.py all --size small --preset first   # shorter runs, one size
-python3 bench/bench.py compare RESULTS_FOLDER ANOTHER_FOLDER
+python3 bench/bench.py COMMIT --out FOLDER                                 # that commit of Hemolith beside Postgres
+python3 bench/bench.py COMMIT --out FOLDER --before results.json           # what changed since an earlier run
+python3 bench/bench.py COMMIT --out FOLDER --db hemolith,postgres,neo4j,sqlite --preset final
 ```
 
-`all` builds the client, then starts with the tiny data, where it checks every answer and plants mistakes to prove that the checks work. Then for
-each size it makes the data, loads it, checks every answer, counts flushes and times everything. Last, it writes the results page.
+One run does everything, from nothing to one page:
 
-Each step also runs alone: `build`, `gen`, `answers`, `load`, `check`, `safety`, `clone-test`, `plant`, `time` and `report`. Finished steps are
-skipped, so an interrupted run picks up where it stopped. A step runs again if something it rests on has changed, such as the data, the settings
-or the preset, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
-`--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run. Don't time writes in two runs at once. One would be
-flushing to the disk while the other was being timed.
+1. It builds that commit's server, and the client.
+2. It makes the data, and works out the right answers.
+3. It loads each database, adds up every row, checks every answer and counts the flushes. The tiny data goes first, because only that has enough
+   awkward cases.
+4. It times them, one at a time.
 
-**How long it takes:** about 9.5 hours for `final` on both sizes, or 4 hours for small alone. For `first` it's about 6 hours, or 2 for small alone.
-Those are worked out from how long each step took on the machine in the results, which was busy. Two parts are guesses, because we haven't done
-them yet: timing the large data, and a whole `final` run. `all` prints its own estimate when it starts, and `steps.json` in the results keeps the real times.
+`FOLDER` has to be new. In the end it has the page (`page.md`) and all the figures (`results.json`). `--help` lists the options, such as the cores.
+
+**A run uses nothing that an earlier one left.** So if it's stopped, start it again with a new folder. The figures it had by then don't count.
+It works in `FOLDER/work`, with a copy of these tools, and removes that at the end. Leave that folder alone meanwhile.
+
+**With `--before`,** the page has the figures of an earlier run beside the new ones. The other databases then only do three things. They haven't
+changed, so if their figures have, the machine isn't as it was, and the page says so.
+
+- **A change only gets a word beside it if it's more than two equal runs were apart:** 20% for reads and 50% for writes.
+- **Only like is compared with like.** If the data, the questions, the time limit, the cores, or another database's version or settings differ, the run
+  doesn't start. If Hemolith's own settings or the client differ, the page says so, because those may be what's being tried. If the options of the two
+  runs differ, Hemolith can only be timed alone.
+- **A question that was asked in another way isn't compared.** The page says which one, and the run ends with 1. Each result says how it was asked, if
+  there has been more than one way. Older results don't, so Hemolith's `friend_feed` can't be compared with those. Everything else can.
+- **The timings are shorter than in `final`:** 3 repeats of 5 seconds for reads, and 3 of 10 for writes.
+
+**It ends with 0 only if every figure that was asked for is there and can be used,** also in the earlier run, and can be compared with it. The page lists what's
+missing first.
+
+**If other people need the machine,** add `--wait`. The run then builds, loads and checks everything, says `READY TO TIME`, and waits until there's a file
+called `go` in its folder. The machine only has to be quiet from then on.
+
+**To try a setting,** use `--opt log_mb=64`, in a run of its own. **To see that everything works,** use `--size tiny --preset try`. It takes minutes, and its page starts by saying that nobody should use its figures.
+The tiny data has so few orders that `mixed` can delete them all too early. Then the page says so, and the run ends with 1.
+
+### When something goes wrong
+
+The page says what happened: a database **never started**, **stopped by itself**, **stopped answering**, **gave a wrong answer**, **broke a rule** (it
+didn't refuse an order that it must refuse), **couldn't do everything**, **has the wrong rows**, **had another memory cap** or **didn't flush every commit**. The others go on.
+
+- **A database that isn't loaded, checked and counted without a mistake isn't timed at all.** If it only couldn't answer one kind of question, that one is
+  left out.
+- **If a timing fails,** what it was timing has no figure.
+- **A figure is void** if its own run had a wrong answer, a write that got lost, a write that nobody knows the outcome of, or a repeat without any answer,
+  or if it ran out of orders to delete before one whole repeat. Then the page says why, and shows no number. A mistake in our client can do that too.
+- **A slow request isn't a server that stopped answering.** While timing, a request that's still waiting 30 seconds after its repeat ended is given up
+  and counts as failed. The timing goes on if the server answers on another connection. If it doesn't, for another 15 seconds, there's no figure.
+- **Nothing can hang for ever,** and a run that ends or is told to stop leaves no container or program behind. If Docker can't remove one, the run says so and ends with 1.
+
+`trouble.py` proves all this. It makes real servers answer wrongly, lose writes, die, hang and never start, and stops whole runs at bad moments:
+
+```sh
+python3 bench/trouble.py COMMIT --out FOLDER
+```
+
+`--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run. Stay under 4,600. From port
+32768 on, Linux can give a client that waits for its server the very port that it's knocking on. The client is then connected to itself, and the server
+can't start. Runs that share a `--lock` file never time anything at once.
 
 Run the tests, which need no database:
 
@@ -50,8 +95,9 @@ bench/driver/build.sh CACHE_FOLDER OUTPUT_FOLDER test ./...
 | Neo4j Community 2026.11 | The same. Community doesn't include Enterprise's faster query runtimes, so this isn't Neo4j at its fastest |
 | Hemolith | The same. Each request goes over HTTP, as JSON, with a password |
 | SQLite 3.55 | Inside the client, in one container. **It skips the network completely**, so its short reads aren't a like-for-like comparison |
-| HTTP and JSON only | Not a database. A small server that answers from memory. It shows the most HTTP and JSON would let Hemolith do |
-| Harness only | Not a database. The client answers itself. It shows the most the client can do |
+
+The first results also have two stand-ins that aren't databases. `HTTP and JSON only` ([httpstub.go](driver/httpstub.go)) is a small server that answers from
+memory, and in `Harness only` ([noop.go](driver/noop.go)) the client answers itself. `bench.py` doesn't time them any more.
 
 Each client sends its next request as soon as it has the last answer. Real users don't wait for each other like that, so **these numbers hide the
 queueing that a busy app would see**. A slow moment also gets fewer requests, which flatters the slowest times.
@@ -62,18 +108,22 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
   3 GB. Both caps are read back from the kernel, and files are dropped from the cache before each start.
 - **Same rules, with one gap.** Unique emails and SKUs, references that must exist, no negative stock, and quantities above zero. Neo4j Community can
   only enforce the unique ones, so its queries check references and stock. Nothing there stops a quantity of zero or less. No workload sends one.
-- **Same safety.** Every database flushes every commit to disk. We count the flush calls with `strace` instead of trusting the settings.
+- **Same safety.** Every database has to flush every commit to disk. We count the flushes with `strace` instead of trusting the settings: there have to be at least as many that worked as commits.
 - **Same start.** Each write workload starts from a new copy of the same loaded database. On small it's a full copy. On large that would take too
-  long, so the data files are clones, and only the log files are really copied. The first write to a cloned block is slower. `clone-test` measures
-  how much that matters, and it has to run on a quiet disk before anyone relies on the large write figures.
+  long, so the data files are clones, and only the log files are really copied. The first write to a cloned block is slower, and nobody has measured
+  by how much. So don't rely on write figures for the large data yet.
+- **Cores of their own.** `--server-cores` and `--client-cores` are only used while something is timed, and one database runs at a time. Making
+  data, loading and marking use `--work-cores`, and warming up uses `--quiet-cores`. If the client has too few cores, the results say so.
 - **Tuned.** Each database is set up the way its own documentation advises. What we tried is below. Neo4j keeps the settings its image comes with,
-  and ours are added at the end. The settings and Java options in the results are read back from the running server.
+  and ours are added at the end. The settings and Java options in the results are read back from the running server. Hemolith can't tell us its own yet, so
+  there the results only have what we started it with.
 - **Warmed up.** Before any timing, each workload runs with 32 clients until requests stop getting cheaper. We compare the processor time and the disk
   reads for each request. Settling ends when none of the last three stretches beats the best one before them by more than 5%. Speed alone isn't enough: when other
   programs were using the cores, a cold Neo4j looked level too. A stretch is at least 5 seconds, and longer if the database isn't getting much
   processor time. It gets up to 4 minutes in all, and `delete_order` stops once a quarter of the orders are gone. If requests were still getting cheaper
   at the end, the result says so.
-- **Never more than three settling at once,** each on its own cores.
+- **Stops are shown.** When no client gets an answer for a second or more, the results say when, for how long, and how busy the disk was. An average
+  would hide it. With one client, a wait only counts if it's ten times the usual one, because a slow question takes as long every time.
 - **IDs are whole numbers**, because that's what an expert would pick for these three. Hemolith's IDs are UUIDv7, so its adapter makes one from each number.
 
 ### Differences you should know about
@@ -82,9 +132,10 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
   acts as if writes ran one at a time too, so it does more than the first two do here.
 - **Checksums:** Postgres checks every page it reads, which is its default. SQLite doesn't.
 - **SQLite's link questions** use many small queries from the client. That's normal for a database inside the app, and would be slow over a network.
-- **Hemolith's `friend_feed`** is one request for the newest posts of each friend, and the client picks the newest of them all. Asked for those
-  directly, Hemolith reads every post there is, and takes seconds. `--opt feed=plain` times it that way.
+- **Hemolith's `friend_feed`** is one request that gives the 10 posts. Until 31 December 2026 it asked for the 10 newest of each friend, and the
+  client picked from those. `--opt feed=client` still times it that way.
 - **Hemolith can't do `filtered_route` yet.** A search for the shortest route can't leave out some of the links, so the results say it wasn't asked.
+- **Hemolith clears its log at 256 MB** (`log_mb`), where the usual is 64. Postgres gets 8 GB here.
 - **SQLite's writers** queue on a lock in the client, in order. Without it they'd sleep and try again.
 
 ### What we tried
@@ -126,24 +177,29 @@ A database that's fast and wrong is no use, so nothing is timed until every answ
 5. Each database must refuse six orders that can't be right, such as one for a product that doesn't exist, and nothing may change.
 
 The tiny data holds the awkward cases: orders and posts that share a time, and friendships made exactly on the date asked about. They're too rare
-in the other two sizes to test anything, so `all` checks tiny first, and the oracle refuses to go on if tiny ever loses them.
+in the other two sizes to test anything, so a run checks tiny first, and the oracle refuses to go on if tiny ever loses them.
 
-`bench.py plant` makes mistakes on purpose and fails if a check misses one. The results folder has what each check caught.
+`trouble.py` makes mistakes on purpose and fails if a check misses one.
+
+The unit tests bring a stand-in for Docker, and don't start if they'd reach the real one. **If you break these tools on purpose to see whether a test
+notices, do it where they can't reach Docker, other programs or your files.** One such mistake once removed every container on a machine. Since then, the
+tools check for themselves that a program, container or folder is their own before they end or delete it, but a mistake can be in that check too.
 
 ## Reading the results
 
 - **Per second** is the median of the repeats. **Spread** is the highest repeat minus the lowest, over the median.
 - Speeds, spreads and percentiles all leave out repeats that were thrown away because the machine froze.
 - **`~`** in the first table means don't lean on that number. The reasons are listed under the table.
-- The 95th percentile needs at least 200 requests, and the 99th needs 1,000. Otherwise there's a dash.
-- **Timed out** requests are failures and are always shown.
-- **Client was the limit** means the client used over 80% of its cores, so the database could have gone faster.
-- **Void** means don't use the number.
+- `results.json` has more than the page, such as the 95th and 99th percentiles, the memory each server used, and its settings.
+- Requests that **failed** are always shown.
+- **The client's cores were full** means that over 80% of them were busy, with the client or with other programs. The database could have gone faster.
+- **Void** means don't use the number. The note says why.
 - **Still speeding up** means requests were still getting cheaper when timing began, so the real speed is probably higher. For writes, it can also
   mean the disk got faster or slower.
 - **Other programs took** some of the timing cores means the number may be too low.
-- **One flush** is how long the disk took to flush one small write just before that workload: the middle of 100. The disk is shared, so compare it
-  before you compare two write results.
+- **`flush_us`** in `results.json` is how long the disk took to flush one small write just before that workload. The disk is shared, so compare it before you
+  compare two write results.
+- **Ran out of orders** means the last repeat stopped early, so it was left out.
 - **Frozen** means the whole machine stopped for a moment during a repeat. If there's time, that repeat is thrown away and run again, but never more
   repeats than we keep. If counting them would move the median by more than a tenth, the result says what it would be. The JSON keeps them.
 
@@ -152,5 +208,5 @@ in the other two sizes to test anything, so `all` checks tiny first, and the ora
 Write one file in [driver](driver/). It describes the container, and implements the `DB` and `Client` interfaces in
 [adapter.go](driver/adapter.go). Nothing else changes. [httpstub.go](driver/httpstub.go) is the smallest example with a server.
 
-[hemolith.go](driver/hemolith.go) is the one for Hemolith. The `build` step builds the server too, or takes one that's built already with `--program`.
+[hemolith.go](driver/hemolith.go) is the one for Hemolith. In place of a commit, `bench.py` also takes the path of a server that's built already.
 Use `--db hemolith` to measure it alone.

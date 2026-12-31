@@ -3,6 +3,8 @@
 /// `compare.py` makes the list, gives the same one to SQLite, and compares.
 namespace hemolith.pagescheck
 
+const LAYOUT: hemolith.pages.Layout = hemolith.pages.Layout { slots: 5, gap: 1 }
+
 struct Shop {
     space: hemolith.pages.Space,
     names: hemolith.pages.Root,
@@ -57,7 +59,8 @@ priv fn save(mut shop: Shop, file: std.os.Fd) needs { std.sys.Fs } fails { hemol
     shop.space.publish_map(sealed)
     shop.map = sealed.names
     shop.generation += 1
-    hemolith.pages.write_slot(file, hemolith.pages.next_slot(hemolith.pages.read_slots(file)?), saved_root(shop))?
+    // The slots take turns, which is enough while nothing goes wrong.
+    hemolith.pages.write_slot(file, LAYOUT, shop.generation % LAYOUT.slots, saved_root(shop))?
     if shop.saved > 0 { let _ = shop.space.release(shop.saved) }
     shop.saved = shop.number
 }
@@ -69,7 +72,7 @@ priv fn saved_root(shop: Shop) -> hemolith.pages.SavedRoot {
 /// Forgets everything in memory and starts again from the file.
 priv fn reopen(file: std.os.Fd) -> Shop needs { std.sys.Fs } fails { hemolith.pages.Error } {
     let _ = hemolith.pages.read_header(file)?
-    let slots = hemolith.pages.read_slots(file)?
+    let slots = hemolith.pages.read_slots(file, LAYOUT)?
     let .Some(best) = hemolith.pages.newest_slot(slots) else { return empty_shop() }
     let older: Vec<hemolith.pages.SavedRoot> = []
     let chosen: Vec<hemolith.pages.SavedRoot> = []
@@ -79,13 +82,13 @@ priv fn reopen(file: std.os.Fd) -> Shop needs { std.sys.Fs } fails { hemolith.pa
             if i == best { chosen.push(r) } else { older.push(r) }
         }
     }
-    let (space, held) = hemolith.pages.Space.open(hemolith.pages.Uncached { file }, chosen[0], older)?
+    let (space, held) = hemolith.pages.Space.open(hemolith.pages.Uncached { file }, LAYOUT, chosen[0], older)?
     for i in 0u64..older.len() { if held[i] { let _ = space.release(older[i].number) } }
     Shop { space, names: chosen[0].names, map: chosen[0].map, number: chosen[0].number, generation: chosen[0].generation, saved: chosen[0].number, held: [] }
 }
 
 priv fn empty_shop() -> Shop {
-    Shop { space: hemolith.pages.Space.new(), names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, number: 0, generation: 0, saved: 0, held: [] }
+    Shop { space: hemolith.pages.Space.new(LAYOUT), names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, number: 0, generation: 0, saved: 0, held: [] }
 }
 
 /// Does everything up to the next `commit` or `drop`, and gives the line after it.
@@ -249,7 +252,7 @@ pub fn main() fails { std.sys.IoError, hemolith.pages.Error, std.Malformed, std.
         std.sys.Fs.write(a[1], Vec.new<u8>())?
         let file = std.sys.Fs.open(a[1], .ReadWrite)?
         defer std.sys.Fs.close_quiet(move file)
-        hemolith.pages.create_file(file, [1u8; 16])?
+        hemolith.pages.create_file(file, [1u8; 16], LAYOUT)?
         run(file, text)?
     }
 }
@@ -283,7 +286,7 @@ priv fn run(file: std.os.Fd, text: str) needs { std.sys.Fs, std.sys.Stdio } fail
         else if a[0] == "check" {
             save(mut shop, file)?
             let bad: u64 = 0
-            if shop.saved > 0 { for p in hemolith.pages.check_saved(s, saved_root(shop)) { bad += 1; std.sys.Stdio.eprintln("$p") } }
+            if shop.saved > 0 { for p in hemolith.pages.check_saved(s, LAYOUT, saved_root(shop)) { bad += 1; std.sys.Stdio.eprintln("$p") } }
             let held = [(h.1, h.2) for h in shop.held]
             for p in hemolith.pages.check_space(s, shop.space, shop.names, held) { bad += 1; std.sys.Stdio.eprintln("$p") }
             out.push_str("$bad problems\n")

@@ -1,0 +1,112 @@
+/// Two things that Blood's own file calls can't do: reading straight from the disk, and asking what kind of file system a folder is on.
+///
+/// Linux keeps what a program writes in memory first. If the disk then fails to save it, Linux goes on showing it as if it were there. After
+/// that only a read that goes past Linux's memory can say what the disk has.
+///
+/// This package does nothing else, because it's the one place where the store calls the C library itself.
+namespace hemolith.direct
+
+/// What the store needs of it. Tests with a pretend disk provide [[Disk.Plain]], or a layer of their own. Everyone else gets [[Disk.Linux]],
+/// and has to allow it in the manifest with `allow_ffi: true`.
+pub shareable service Disk default Disk.Linux {
+    /// Reads `len` bytes of a file from `at` on, straight from the disk. There are fewer if the file ends first. `at` and `len` have to be
+    /// whole numbers of [[BLOCK]]s.
+    ///
+    /// It fails with `Invalid` if this file system can't do that at all.
+    fn read(path: str, at: u64, len: u64) -> Vec<u8> fails { std.sys.IoError }
+    /// What kind of file system a file is on. It has to be in `folder`.
+    fn about(folder: str, name: str) -> About fails { std.sys.IoError }
+}
+
+/// The size that every read has to be a whole number of. Every disk that Linux knows about can do this one.
+pub const BLOCK: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub struct About {
+    /// The number that Linux gives for this kind. [[name_of]] has the names.
+    pub kind: u64,
+    /// Whether Linux says that it really reads this file straight from the disk. With some settings, ext4 takes such a read and quietly
+    /// does an ordinary one. Nothing if this Linux can't say, because it's older than 6.1.
+    pub reads_directly: Option<bool>,
+}
+
+pub layer Disk.Linux: Disk needs { std.os.Libc } {
+    fn read(path: str, at: u64, len: u64) -> Vec<u8> fails { std.sys.IoError } { read_directly(path, at, len) catch { e => fail std.sys.io_of(e.code, path) } }
+    fn about(folder: str, name: str) -> About fails { std.sys.IoError } { ask(folder, name) catch { e => fail std.sys.io_of(e.code, "$folder/$name") } }
+}
+
+/// For a disk that doesn't keep anything back, such as one in memory. **It reads the ordinary way, so it must never stand in for a real
+/// disk.** It says that it's ext4.
+pub layer Disk.Plain: Disk needs { std.sys.Fs } {
+    fn read(path: str, at: u64, len: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let b = std.bytes.Bytes.new()
+        while b.len() < len { if std.sys.Fs.read_at(file, at + b.len(), len - b.len(), mut b)? == 0 { break } }
+        std.bytes.Bytes.into_vec(move b)
+    }
+    fn about(folder: str, name: str) -> About fails { std.sys.IoError } { let _ = folder; let _ = name; About { kind: EXT4, reads_directly: .Some(true) } }
+}
+
+/// Linux's flag for a file that's read straight from the disk. It isn't the same number on every processor.
+priv fn direct_flag() -> i32 { match std.os.host_cpu() { .X86_64 => 0o40000, .Aarch64 => 0o200000 } }
+
+/// Memory for this has to start at a number that the disk likes, and Blood doesn't say where a `Vec` starts. So this has more than it needs,
+/// and tries every place in the first block until Linux takes one.
+priv const STEP: u64 = 8
+/// Nobody reads this much at once, and no file is this long. So the sums below can't overflow.
+priv const MOST: u64 = 1u64 << 48
+
+priv fn read_directly(path: str, at: u64, len: u64) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    if at > MOST || len > MOST { fail std.os.Errno { code: std.os.EINVAL } }
+    let file = std.os.open_bytes(path, std.os.O_RDONLY | direct_flag(), 0)?
+    defer std.os.close_quiet(move file)
+    let room = Vec.filled<u8>(len + BLOCK, 0)
+    let start: u64 = 0
+    while start < BLOCK {
+        match (try std.os.Libc.pread(file.borrow().raw_fd(), mut room[start..start + len], at.to_i64())) {
+            .Ok(n) => return room.slice(start, start + n.to_u64()),
+            .Err(e) => if e.code == std.os.EINTR { continue } else if e.code != std.os.EINVAL { fail e },
+        }
+        start += STEP
+    }
+    fail std.os.Errno { code: std.os.EINVAL }
+}
+
+/// Asks Linux to say how a file can be read straight from the disk.
+priv const STATX_DIOALIGN: u32 = 0x2000
+
+priv fn ask(folder: str, name: str) -> About needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir(folder)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let kind = dir.linux_fs_magic()?
+    let path = std.bytes.Bytes.new()
+    path.push_bytes(name)
+    path.push_byte(0)
+    let s = std.os.zero_statx()
+    let asked = try dir.statx_in(path, 0, name.len(), 0, STATX_DIOALIGN, mut s)
+    // Two numbers share this one. The lower half is what the memory has to be a whole number of, and it's 0 if Linux can't do it.
+    let reads_directly = if asked.is_ok() && s.mask & STATX_DIOALIGN != 0 { Option<bool>.Some(s.spare[1] & 0xFFFF_FFFF != 0) } else { Option<bool>.None }
+    About { kind, reads_directly }
+}
+
+/// ext2 and ext3 have this one too. Linux has used the ext4 driver for all three for years.
+pub const EXT4: u64 = 0xEF53
+pub const XFS: u64 = 0x5846_5342
+
+/// The name of a kind of file system, or its number if we don't know it. From Linux's `magic.h`, and from OpenZFS for ZFS.
+pub fn name_of(kind: u64) -> str {
+    match kind {
+        EXT4 => "ext4",
+        XFS => "xfs",
+        0x9123_683E => "btrfs",
+        0x2FC1_2FC1 => "zfs",
+        0xF2F5_2010 => "f2fs",
+        0xCA45_1A4E => "bcachefs",
+        0x0102_1994 => "tmpfs",
+        0x794C_7630 => "overlayfs",
+        0x6969 => "nfs",
+        0x6573_5546 => "fuse",
+        _ => "0x${std.text.fmt_hex_u64(kind, 1)}",
+    }
+}

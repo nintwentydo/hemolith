@@ -17,7 +17,7 @@ priv struct Past {
 
 /// `app_tidies` lets three saves in with this seed.
 priv const THREE: u64 = 13
-priv fn live_through(mut a: App, seed: u64, p: Past) needs { std.sys.Fs, Drive } fails { Wrong } {
+priv fn live_through(mut a: App, seed: u64, p: Past) needs { std.sys.Fs, Drive, hemolith.direct.Disk } fails { Wrong } {
     new_folder()?
     {
         let .Some(db) = come_back(mut a, Options { log_limit: 1 << 40, ..small() })? else { fail Wrong.Unreadable }
@@ -55,7 +55,7 @@ priv fn pasts() -> Vec<Past> {
 test "wiped: a log that's been wiped is noticed, or nothing's missing" (seed: u64) {
     provide { std.sys.MemFs } {
         for p in pasts() {
-            provide { std.sys.MemFs, DriveState, DiskFs } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
                 let a = new_app()
                 live_through(mut a, seed * 100, p)?
                 assert outcome_then_back(a) == .Right
@@ -86,7 +86,7 @@ test "wiped: after a clean stop, the end of the log going missing is noticed" (s
     provide { std.sys.MemFs } {
         for p in pasts() {
             if !p.closes { continue }
-            provide { std.sys.MemFs, DriveState, DiskFs } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
                 let a = new_app()
                 live_through(mut a, seed * 100 + 7, p)?
                 let files = [Drive.find(n) for n in NAMES]
@@ -111,9 +111,40 @@ test "wiped: after a clean stop, the end of the log going missing is noticed" (s
     }
 }
 
+/// If the disk fails just then, or failed before, the root can't say which save was the last, and a log that loses its end looks fine. So
+/// whoever closes it has to hear that.
+test "wiped: closing says whether the root knows the last save" {
+    // The disk fails while it's being closed, or a while before that.
+    for (fault, is_early, works) in [(Faults {}, false, true), (Faults { write: 1 }, false, false), (Faults { flush: 1 }, false, false), (Faults { flush: 1 }, true, false)] {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+            create("/db", small())?
+            {
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                for i in 0u64..3 { assert saves_one(db, "k$i", "v") }
+                Drive.set_faults(fault)
+                if is_early {
+                    assert !saves_one(db, "late", "v")
+                    // The disk works again, but this store has stopped for good.
+                    Drive.set_faults(Faults {})
+                }
+                assert db.tell_end() == works
+                Drive.set_faults(Faults {})
+                // Closing mustn't try once more, because what a flush lost can look as if it's there.
+                assert works || !saves_one(db, "later", "v")
+            }
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..3 { assert value_of(s, 1, "k$i")? == .Some("v") }
+        }
+    }
+}
+
 /// The error says what's gone, and it's the same one for an app as any other damage to the log.
 test "wiped: the error says which saves are missing" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         {
             let db = open<Error>("/db", small(), again)?
@@ -156,7 +187,7 @@ test "wiped: nobody sees a save until the root knows about its log file" {
         let hold: u64 = 0
         // The first time round nothing is held, and it counts the flushes.
         while hold <= flushes {
-            provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
                 let options = Options { log_limit: 1 << 40, ..small() }
                 create("/db", options)?
                 let db = open<Error>("/db", options, again)?
@@ -203,7 +234,7 @@ test "wiped: nobody sees a save until the root knows about its log file" {
 
 /// If the root named a save that only got as far as the log's memory, a power cut would make a healthy database refuse to open.
 test "wiped: closing only tells the root about saves that have been flushed" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         {
             let db = open<Error>("/db", small(), long_again)?

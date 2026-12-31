@@ -12,16 +12,15 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 
 | What can go wrong | What to do |
 | --- | --- |
-| **A database can be lost for good if its disk keeps failing.** One can also refuse to open ever again if the server is killed again and again while it opens it. | After a disk error, [copy the folder](server.md#backups) to another disk before you start the server again. Keep your last good copy as well. |
-| **If the server is killed, and then the end of a database's log files is overwritten, the last changes can be gone and nothing says so.** After a normal stop, the server notices. | Never change the files in the data folder. |
-| **`hemolith setup` can replace files of yours,** if they're in a folder called `users` and have the names `data.new`, `log0` or `log1`. | Give it a new folder. If the first setup is stopped partway, start again with another new one. |
+| **A database can be lost if its disk breaks in two places at the wrong moment:** one can't be read any more, the power goes while it's written over, and then its copy breaks too. | After a disk error, [copy the folder](server.md#backups) to another disk. Keep your last good copy as well. |
+| **If the server is killed, and then the end of a database's log files is overwritten, the last changes can be gone and nothing says so.** The same goes if a disk failed, and the server couldn't close a database properly. Then its last line says which one, and it ends with 1. If it ended with 0, this can't happen to any database that was open. | Never change the files in the data folder. |
+| **If somebody puts the log files of another database in a database's folder, nothing notices, and the two get mixed.** | Only ever copy [a whole folder](server.md#backups), and empty the place where it goes first. |
 | **Nobody has cut the power to a real computer yet.** Power cuts have only been tried with a pretend disk. | Don't count on it. |
-| If a disk stops answering and gives no error, requests that need it wait until it's back, whatever their time limit. If that happens while the server starts, no database can be used until then. | Check the disk. Then [find out what became of them](changes.md#if-you-dont-hear-back). |
+| If a disk stops answering and gives no error, requests that need it wait until it's back, whatever their time limit. If it's the disk with the server's own folder, and that happens while the server starts, no database can be used until then. If a disk stops answering just as a new database on it gets its name, nobody can make or remove databases or change users until it's back. | Check the disk. Then [find out what became of them](changes.md#if-you-dont-hear-back). |
 | While a lot is being saved, other changes can wait for minutes. | [Give each request more time](changes.md#adding-a-lot-of-rows), or try [a bigger log](server.md#a-bigger-log). |
 | If the server's clock was far ahead and is put right, new changes can get `write_id_too_old` until it catches up. | Check the clocks. Never leave out the `write_id` to get around it. |
 | Checking a very big request can take hundreds of MB that `memory_mb` doesn't count. | [Leave room for it](server.md#memory). |
 | A route can take many times longer to find if the same request changed something first. | Ask in a request of its own, if it doesn't matter that others can change something in between. |
-| The server only listens once it has tried to open every database. That can take a while, and not only after a crash. | Wait. The log says when it's listening. |
 | A long read goes on after its client has left. | Wait for its time limit, or [stop the server](server.md#the-commands). |
 | Two `enum` fields with the same choices can't always be compared, if one of them once had a choice taken out of the middle. You get `type_mismatch`. | [Give the choices a name](structure.md#enum-types-with-a-name), and use it for both fields. |
 

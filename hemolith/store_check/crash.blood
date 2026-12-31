@@ -13,7 +13,7 @@ priv const COPIED: [u8; 1] = [99]
 /// Small enough that memory fills up and tidy-ups come often.
 priv fn cramped(callers: u64) -> hemolith.store.Options {
     hemolith.store.Options {
-        cache_bytes: 90_000 * (callers + 5) + 2_000_000, sessions: callers + 4, write_bytes: 1_048_576, step: 1_048_576, kept_back: 262_144, log_limit: 1_048_576,
+        cache_bytes: 90_000 * (callers + 5) + 2_000_000, sessions: callers + 4, allow_unproven_disk: true, write_bytes: 1_048_576, step: 1_048_576, kept_back: 262_144, log_limit: 1_048_576,
         log: hemolith.log.Options { first_size: 262_144, step: 262_144, kept_back: 65_536, pending_limit: 4_194_304 },
     }
 }
@@ -53,7 +53,7 @@ priv fn next_again(mut w: hemolith.store.Write, s: hemolith.store.Session, r: he
     if n != std.bytes.load_u64_le(r.bytes, 0) { fail hemolith.store.Error.BadRoot }
 }
 
-priv fn open_cramped(folder: str, callers: u64) -> hemolith.store.Store needs { std.sys.Fs } fails { hemolith.store.Error } {
+priv fn open_cramped(folder: str, callers: u64) -> hemolith.store.Store needs { std.sys.Fs, hemolith.direct.Disk } fails { hemolith.store.Error } {
     hemolith.store.open<hemolith.store.Error>(folder, cramped(callers), next_again)?
 }
 
@@ -140,7 +140,7 @@ priv fn keep_going(db: hemolith.store.Store, who: u64, callers: u64) needs { std
 }
 
 /// Never stops by itself.
-priv fn run(folder: str, callers: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { hemolith.store.Error } {
+priv fn run(folder: str, callers: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hemolith.direct.Disk } fails { hemolith.store.Error } {
     let db = open_cramped(folder, callers)?
     defer db.close()
     {
@@ -170,7 +170,7 @@ priv fn dump(n: hemolith.store.Snapshot, mut out: Vec<u8>) needs { std.sys.Fs } 
 }
 
 /// Writes out everything in the database.
-priv fn show(folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { hemolith.store.Error, Broken, std.sys.IoError } {
+priv fn show(folder: str) needs { std.sys.Fs, std.sys.Stdio, hemolith.direct.Disk } fails { hemolith.store.Error, Broken, std.sys.IoError } {
     let db = open_cramped(folder, 1)?
     defer db.close()
     let s = db.open_session()?

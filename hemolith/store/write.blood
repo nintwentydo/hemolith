@@ -394,7 +394,7 @@ fn seal<S: hemolith.pages.PageReader + std.Copy>(store: Core, reader: S, move pa
     let w = parked.pick_up(reader)
     store.desk_turn.acquire(1)
     // Blood 0.0.27 won't let a block that's given to a `Mutex` use this reader, so the list comes out and goes back.
-    let space = store.desk.with { mut d => std.mem.replace(mut d.space, hemolith.pages.Space.new()) }
+    let space = store.desk.with { mut d => std.mem.replace(mut d.space, hemolith.pages.Space.new(store.layout)) }
     let done = try w.seal(mut space)
     store.desk.with { mut d => d.space = move space }
     store.desk_turn.release(1)

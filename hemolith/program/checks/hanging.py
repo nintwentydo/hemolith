@@ -40,12 +40,12 @@ from pathlib import Path
 
 import both
 from both import HANG, HANG_FLUSH, HANG_WRITE, Bad, Disks, need
-from real import Incomplete, Real, Refused, build, uuid7
+from real import ANY_DISK, Incomplete, Real, Refused, build, uuid7
 
 # What's on the disk that hangs.
 ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "back": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",),
          "logs": ("logs",)}
-CROWD = 90      # Writes that wait at once. More than the 64 that can run.
+CROWD = 90      # Writes that wait at once. More than the 86 that can run.
 LIMIT = 1.0     # Their time limit, in seconds.
 SLACK = 2.0     # Seconds past a time limit that an answer may come, because a busy machine can stand still for a moment.
 STOP = 1.0      # `stop_time_ms`, in seconds.
@@ -118,10 +118,10 @@ class Hanging:
             need(ran.returncode == 0, f"{words}: {ran.stderr}")
             return ran.stdout.strip()
         data = self.folder / "disks/data"
-        passwords = {"ann": command("setup", data, "ann")}
+        passwords = {"ann": command("setup", data, "ann", ANY_DISK)}
         self.names = ("one", "two", "three")
         for database in self.names:
-            command("create-database", data, database)
+            command("create-database", data, database, ANY_DISK)
         self.server = Real(program, there=(self.folder / "disks", passwords), cache_mb=8, log_mb=1, connections=230, stop_time_ms=int(STOP * 1000))
         self.server.env = env
         # This is where its log goes.
@@ -211,6 +211,8 @@ class Hanging:
         need(least - 0.1 < took < most, f"{self.name}: it took {took:.1f} s to end after SIGTERM, and that should be {least:.0f} to {most:.0f} s")
         for want in wants:
             need(want in log, f"{self.name}: the log doesn't say '{want}'. It ends with: {log[-600:]}")
+        # The last of them is what has to come last.
+        need(not wants or log.endswith("\n") and wants[-1] in log.splitlines()[-1], f"{self.name}: '{wants[-1:]}' isn't in the last line. The log ends with: {log[-600:]!r}")
         need("panic" not in log and "trap" not in log, f"{self.name}: {log[-600:]}")
         for database, writes, threads in self.waiting:
             for t in threads:

@@ -235,16 +235,18 @@ def judge(history, unit, found):
         # A server can't have done anything after it ended, even if its answer was read later.
         t.over = min(NEVER if t.answered is None else t.answered, history.ends.get(t.server, NEVER))
         end = min(t.over if t.went in ("whole", "settled") else history.ends.get(t.server, NEVER), over)
-        if t.went != "nothing" and t.sent <= end:
+        # A try that gave up on the structure did nothing. With an ID it still says "maybe", because of any copy that was sent before it.
+        if t.went != "nothing" and not gave_up(t) and t.sent <= end:
             windows.append((t.sent, end))
     unit.sent, unit.ended = min(t.sent for t in tries), max(t.answered or t.sent for t in tries)
     unit.set_windows(windows)
+    if unit.write_id and any(gave_up(t) and t.went == "nothing" for t in tries):
+        found.problem(WRONG, "a write with an ID was told that it didn't happen, and nobody had looked", evidence(history, unit))
     if went["broken"]:
         found.problem(WRONG, "an answer that the format doesn't allow", evidence(history, unit))
     for t in tries:
         # A write with an ID can always have run before, so there this is what the server has to say until it has looked for the ID.
-        is_restarted = t.error and t.error["code"] == "structure_changed" and unit.write_id
-        if t.went == "maybe" and t.error and not is_restarted and t.error["code"] not in SOON - {"structure_changed"}:
+        if t.went == "maybe" and t.error and not (gave_up(t) and unit.write_id) and t.error["code"] not in SOON - {"structure_changed"}:
             found.problem(WRONG, "an error says why it was refused, and also that it may have happened", evidence(history, unit))
             break
     if unit.write_id:
@@ -283,6 +285,10 @@ def judge(history, unit, found):
     if not windows and last:
         unit.is_final = True
         unit.set_windows([(last.sent, max(last.sent, last.over))])
+
+
+def gave_up(t):
+    return t.error is not None and t.error["code"] == "structure_changed"
 
 
 def was_reused(t):

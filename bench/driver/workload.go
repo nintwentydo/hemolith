@@ -22,6 +22,9 @@ const (
 	writerEvery = 5
 )
 
+// shortEvery is how many orders there are for each one that asks for too much. Only a planted mistake changes it.
+var shortEvery = 100
+
 var workloadNames = []string{
 	"order_by_id", "customer_by_email", "customer_orders", "insert_order", "place_order", "update_order", "delete_order",
 	"mixed", "products_by_category", "friends_of_friends", "reachable_3", "shortest_route", "filtered_route", "friend_feed",
@@ -293,7 +296,7 @@ next:
 		copy(items[at+1:], items[at:])
 		items[at] = Item{p, 1 + w.r.Int64N(4)}
 	}
-	if w.r.IntN(100) == 0 {
+	if w.r.IntN(shortEvery) == 0 {
 		items[w.r.IntN(n)].Quantity = maxStock * 10
 	}
 	return items
