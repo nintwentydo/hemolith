@@ -183,7 +183,8 @@ def damaged_files(program):
         server.passwords["max"] = "the password of max, long enough"
         c.manage("create_user", user="max", password=server.passwords["max"], kind="manager")
         roles = c.manage("list_roles")
-        check(server.stop() == 0, "it didn't stop")
+        # Killed, so that the rows are still in the log. A normal stop moves them to the data file, and then nobody needs the logs.
+        server.stop(signal.SIGKILL)
         folder = server.data / "databases/2"
         kept = server.folder / "kept"
         shutil.copytree(folder, kept)
@@ -192,6 +193,10 @@ def damaged_files(program):
         def all_roots():
             write_over(folder / "data", 0, 9 * 8192, rng)
 
+        def both_logs():
+            for i in (0, 1):
+                write_over(folder / f"log{i}", 0, 200_000, rng)
+
         ways = {
             "every root is written over": all_roots,
             "the whole data file is written over": lambda: write_over(folder / "data", 0, size, rng),
@@ -199,7 +204,7 @@ def damaged_files(program):
             "the data file is cut short": lambda: os.truncate(folder / "data", 100_000),
             "the data file is gone": lambda: (folder / "data").unlink(),
             "both logs are gone": lambda: [(folder / f"log{i}").unlink() for i in (0, 1)],
-            "both logs are written over": lambda: [write_over(folder / f"log{i}", 0, 200_000, rng) for i in (0, 1)],
+            "both logs are written over": both_logs,
             "the folder is gone": lambda: shutil.rmtree(folder),
             "nobody can read it": lambda: folder.chmod(0),
             "the data file is a folder": lambda: ((folder / "data").unlink(), (folder / "data").mkdir()),
@@ -243,6 +248,17 @@ def damaged_files(program):
         c = server.client()
         check(c.value("select count(*) as n from Order", database="bad") == 20, "it didn't come back with its files")
         check(c.manage("list_roles") == roles, "the roles changed")
+        c.ask("insert into Order set number = 50", database="bad")  # so that there's something in the log for the stop to move
+        check(server.stop() == 0, "it didn't stop")
+        both_logs()
+        server.start()
+        c = server.client()
+        try:
+            rows = c.value("select count(*) as n from Order", database="bad"), c.value("select count(*) as n from Order where number = 50", database="bad")
+            check(rows == (21, 1), f"both logs are written over after a normal stop: it opened without the last row, or others: {rows}")
+            print(f"  both logs are written over after a normal stop: it opened with {rows[0]} of 21 rows")
+        except Refused as e:
+            check(False, f"both logs are written over after a normal stop, when nobody needs them any more: {e}")
         c.manage("remove_database", database="bad")
         check(server.stop() == 0, "it didn't stop")
 
