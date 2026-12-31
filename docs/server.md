@@ -46,6 +46,10 @@ To choose `cache_mb`, take the memory you can spare and leave a good part of it 
 
 If all the caches together could take more than the computer or the container has, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. It doesn't notice a limit that's set on a systemd service, such as `MemoryMax`.
 
+## Open files
+
+Each connection needs a few open files, and Linux limits how many a program can have. If there isn't room for all the `connections` you allow, the server says how many files it needs, and doesn't start. Raise the limit with `ulimit -n`, or with `LimitNOFILE` in a systemd service. Or allow fewer connections.
+
 ## Disk space
 
 A new database takes about 50 MB, even when it's empty. Most of that is two log files and a data file, which start at 16 MB each. They all grow in steps of 16 MB when they need to.
@@ -100,6 +104,7 @@ shipping
 - Never copy the folder while the server is running. The files change while you copy them, and the copy may be no good.
 - **Copy all of it, and put all of it back.** The list of databases and the users are in `users`, and the rows are in `databases`. An older `users` doesn't know the databases that were made after it.
 - **Check the copy by starting a server on it,** on another port, and asking it something you know the answer to. `hemolith databases` only shows that the files open.
+- **Keep it as private as the server.** It has every row, and a hash of everybody's password.
 - Keep it on another computer or disk. A copy can only be opened by a version that uses the same files.
 
 ## Other computers

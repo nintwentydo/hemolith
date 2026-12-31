@@ -218,6 +218,8 @@ order by name
 | Perth | 0 | 0 | false | [] |
 | Sydney | 3 | 1700 | false | [1, 2, 3] |
 
+These all take related rows in their brackets:
+
 | Function | What it gives |
 | --- | --- |
 | `count(departures where …)` | How many |
