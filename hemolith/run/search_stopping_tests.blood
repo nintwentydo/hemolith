@@ -157,6 +157,34 @@ priv fn ask_looking(store: MemoryStore, text: str, params: Params, stop: std.syn
     }
 }
 
+/// What a request says within these limits, and how often it looks at the clock.
+priv fn looks_within(store: MemoryStore, text: str, limits: Limits) -> (str, u64) needs { std.sys.Random } {
+    let looks = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let said = limited_with_looks(store, text, limits, looks, stop)
+    (said, looks.load(.Relaxed))
+}
+
+priv fn limited_with_looks(store: MemoryStore, text: str, limits: Limits, looks: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Random } {
+    provide { CountedLooks(looks, std.u64.MAX, false, stop) } { limited(store, text, limits) }
+}
+
+/// Splitting a long text looks at the clock again and again, so a request that hardly looks hasn't split one.
+test "a text that a request can't pay for is never split" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (t text); create text index on T (t)")?
+        defer MemoryStore.release(move store)
+        assert say(store, "insert into T set t = $$p", with_param(.Text(filled_with("\u{6771}", 900_000))), anything) == "changed 1 "
+        for text in ["select matches(t, 'x') as a from T", "select matches_all(t, 'x') as a from T", "select score(t, 'x') as a from T"] {
+            let work = work_needed(store, text, Params.new())
+            let (whole, all) = looks_within(store, text, Limits { work, until: .Some(LOOKS_UP), ..PLENTY })
+            let (short, few) = looks_within(store, text, Limits { work: work / 2, until: .Some(LOOKS_UP), ..PLENTY })
+            if !whole.contains(" | ") || !short.starts_with("work_limit") || few * 10 > all { dbg("$text: $whole after $all looks, and $short after $few") }
+            assert whole.contains(" | ") && short.starts_with("work_limit") && all >= 30 && few * 10 <= all
+        }
+    }
+}
+
 /// Stops a request at each of its looks, one after the other, and then lets it finish. It has to look at least
 /// `least` times. That's close to how often it does now, so that losing the looks in any one loop shows.
 priv fn stop_at_every_look(setup: str, params: Params, text: str, least: u64) needs { std.sys.Random, std.sys.Clock } fails { ReadError, hemolith.search.Error } {

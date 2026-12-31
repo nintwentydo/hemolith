@@ -356,7 +356,8 @@ test "the room to split a text counts once, however many searches use it" {
 
 test "a vector to compare with counts once, with the room that it's padded to" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        for length in [1u64, 16, 17, 4_001, 16_000] {
+        // A full list grows to the next power of two. So adding zeros to one of 8,193 numbers would nearly double it.
+        for length in [1u64, 16, 17, 4_001, 8_193, 16_000] {
             let store = store_with("create table T (v vector($length) optional)")?
             defer MemoryStore.release(move store)
             let params = Params.new()
