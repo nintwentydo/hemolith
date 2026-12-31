@@ -535,14 +535,16 @@ test "a reference that waits means the first table that's made with the name" {
     // This is what it'd mean one change at a time. The table that has the name at the end is another one.
     let after = apply(shop()?, [bin.clone(), first.clone(), named.clone(), second.clone()], 0)?.schema
     assert print(after)?.contains("home references Old")
-    // One that only takes the name isn't the one that was meant, and neither is one that's gone again.
+    // Dropping what pointed at it doesn't hide a name that never came.
+    let never: Vec<Vec<Change>> = [[bin.clone()], [bin.clone(), .DropField { table: "Bin", field: "home" }], [bin.clone(), .DropTable("Bin")]]
+    for i in 0..never.len() { assert code_of(try apply(shop()?, never[i], 0)) == "unknown_table" }
+    // Another table can't take the name first, whether it's still waited for in this list or was expected in an earlier one.
     let taken: Change = .RenameTable { table: "Warehouse", to: "Yard" }
-    let never: Vec<Vec<Change>> = [[bin.clone()], [bin.clone(), taken.clone()], [bin.clone(), .DropField { table: "Bin", field: "home" }], [bin.clone(), .DropTable("Bin")]]
-    for i in 0..never.len() {
-        let .Err(e) = try apply(shop()?, never[i], 0) else { assert false; return }
-        assert e.code() == "unknown_table" && !e.message().contains("Did you mean Yard")
-    }
-    assert print(apply(shop()?, [bin.clone(), taken, named, second.clone()], 0)?.schema)?.contains("home references Yard")
+    assert code_of(try apply(shop()?, [bin.clone(), taken.clone(), named, second.clone()], 0)) == "table_taken"
+    let waits = apply(shop()?, [bin.clone(), .ExpectTable("Yard")], 0)?.schema
+    assert code_of(try apply(waits, [taken.clone()], 0)) == "table_taken"
+    // Once it's made and has another name, the old one is free.
+    assert apply(shop()?, [bin.clone(), first.clone(), .RenameTable { table: "Yard", to: "Old" }, taken], 0)?.schema.table_named("Yard").is_some()
     assert code_of(try apply(shop()?, [bin.clone(), first, .DropTable("Yard"), second], 0)) == "table_in_use"
     // Nothing prints a table that's still to be made, because no command could make it like that.
     assert (try print(apply(shop()?, [bin, .ExpectTable("Yard")], 0)?.schema)).is_err()

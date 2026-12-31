@@ -35,9 +35,9 @@ priv struct GoneEnum { change: u64, number: u32, name: str, choices: Vec<Choice>
 /// `default now()` was added all get this moment, so adding one doesn't have to rewrite them.
 ///
 /// A reference means the table that has that name when its change is made. If there's no such table
-/// yet, it means the first one that's made with that name after that. One that's renamed to it doesn't
-/// count. If none is made, the list is refused, even if the field is gone by then. Only a new field can
-/// wait like this, not one that changes its type.
+/// yet, it means the first one that's made with that name after that, and until then no other table can
+/// be renamed to it. If none is made, the list is refused, even if the field is gone by then. Only a new
+/// field can wait like this, not one that changes its type.
 ///
 /// ```blood
 /// let applied = apply(schema, [.RenameTable { table: "Depot", to: "Warehouse" }], now)?
@@ -72,7 +72,11 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
         },
         .RenameTable { table, to } => {
             let at = find_table(d.schema, table)?
-            if table != to { check_free(d.schema, to)? }
+            if table != to {
+                check_free(d.schema, to)?
+                // A reference is waiting for a new table with this name, so nothing else can take it first.
+                if d.waited_for.contains_str(to) { fail about(.TableTaken, "", to) }
+            }
             d.schema.tables[at].name = to.clone()
         },
         .DropTable(table) => drop_table(mut d, table)?,
@@ -897,11 +901,7 @@ priv fn find_waiting(mut d: Draft) fails { Error } {
         for j in 0..d.waiting[i].targets.len() {
             match d.waiting[i].targets[j] {
                 .Known(number) => numbers.push(number),
-                .Named(name) => {
-                    // Another table can have the name by now, and it's no use to suggest the same one.
-                    let names = table_names(d.schema)
-                    fail at_change(unknown(.UnknownTable, "", name, if names.contains(name) { [] } else { names }), d.waiting[i].change)
-                },
+                .Named(name) => fail at_change(unknown(.UnknownTable, "", name, table_names(d.schema)), d.waiting[i].change),
             }
         }
         let t = table_at(d.schema, d.waiting[i].table)
