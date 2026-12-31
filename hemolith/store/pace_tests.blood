@@ -50,25 +50,44 @@ test "pace: a write that finds memory full while somebody else has the file asks
     }
 }
 
-/// This many long values in one write.
-priv fn save_large(s: Session, count: u64) needs { std.sys.Fs } fails { Error } {
-    let w = s.begin()?
-    let made = try { for i in 0u64..count { w.put(s, 1, std.bytes.of_str("k$i").view_of(), std.bytes.of_str("x".repeat(3000)).view_of())? } }
-    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
-    w.finish(s, 0, change(1, "many", "x").view_of(), .Ordinary)?
+/// The record of a write with many long values: how many, and the letter that they're made of. `large_again` makes all of them again.
+priv fn large(count: u64, letter: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_le(count)
+    b.push_bytes(std.bytes.of_str(letter).view_of())
+    b
 }
+
+priv fn make_large(mut w: Write, s: Session, record: [u8]) needs { std.sys.Fs } fails { Error } {
+    let count = std.bytes.load_u64_le(record, 0)
+    let value = str.from_utf8_lossy(record[8..record.len].to_vec()).repeat(3000)
+    for i in 0u64..count { w.put(s, 1, std.bytes.of_str("k$i").view_of(), std.bytes.of_str(value).view_of())? }
+}
+
+priv fn large_again(mut w: Write, s: Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { Error } { make_large(mut w, s, r.bytes.view_of())? }
+
+/// This many long values in one write.
+priv fn save_large(s: Session, count: u64, letter: str) needs { std.sys.Fs } fails { Error } {
+    let record = large(count, letter)
+    let w = s.begin()?
+    let made = try make_large(mut w, s, record.view_of())
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish(s, 0, record.view_of(), .Ordinary)?
+}
+
+/// `tight`, with a log that never makes a tidy-up due.
+priv fn roomy_log() -> Options { Options { log_limit: 1 << 30, write_bytes: 8_388_608, ..tight() } }
 
 test "pace: a write that's bigger than memory writes itself out, a burst at a time" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         create("/db", small())?
         // Memory has room for about 50 new pages.
-        let options = Options { log_limit: 1 << 30, write_bytes: 8_388_608, ..tight() }
-        let db = open<Error>("/db", options, again)?
+        let db = open<Error>("/db", roomy_log(), large_again)?
         defer db.close()
         let s = db.open_session()?
         defer s.close()
         let before = db.stats()
-        save_large(s, 400)?
+        save_large(s, 400, "x")?
         let after = db.stats()
         let _ = dbg("$before, then $after")
         assert after.written - before.written > 2 * db.core.most_unwritten && after.squeezes > 5
@@ -83,11 +102,85 @@ test "pace: a write that's bigger than memory writes itself out, a burst at a ti
     }
 }
 
+/// What `large_day` did. It's filled in on the way, so it's right even if the power goes.
+priv struct LargeDay {
+    /// How many of the writes were answered.
+    priv saved: u64,
+    /// Where the power always has to go: right after each answer, and everywhere in the tidy-up. They're numbers of writes and flushes.
+    priv vital: Vec<u64>,
+}
+
+priv fn letter_of(n: u64) -> str { match n { 1 => "a", 2 => "b", _ => "c" } }
+
+/// Three writes that are bigger than memory, over the same keys. The second one replaces pages that are in the file, though no root has them
+/// yet. The third one replaces pages that the newest root has. The power goes at `at`, unless that's 0.
+priv fn large_day(mut day: LargeDay, at: u64) needs { std.sys.Fs, Drive } fails { Error } {
+    let db = open<Error>("/db", roomy_log(), large_again)?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    // Opening an empty database isn't what this is about, so it counts from here.
+    Drive.set_faults(Faults { power: at })
+    for n in 1u64..4 {
+        save_large(s, 400, letter_of(n))?
+        day.saved = n
+        let answered = Drive.counts().edges
+        day.vital.push(answered + 1)
+        if n == 2 {
+            s.tidy()?
+            let tidied = Drive.counts().edges
+            for edge in answered + 1..tidied + 1 { day.vital.push(edge + 1) }
+        }
+    }
+}
+
+/// Whether all 400 keys have the value from this write. With 0, none of them may be there.
+priv fn all_from(s: Session, n: u64) -> bool needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
+    let value: Option<str> = if n == 0 { .None } else { .Some(letter_of(n).repeat(3000)) }
+    for i in 0u64..400 { if value_of(s, 1, "k$i")? != value { return false } }
+    true
+}
+
+@timeout(ms: 120_000)
+test "pace: a large write comes back whole after a power cut, or not at all" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let cuts: Vec<u64> = []
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            let day = LargeDay { saved: 0, vital: [] }
+            large_day(mut day, 0)?
+            assert day.saved == 3
+            // It has to write itself out in many bursts, or there's nothing to cut between.
+            let edges = Drive.counts().edges
+            assert edges > 100
+            for at in 1u64..edges + 2 { if at % 8 == seed % 8 || day.vital.contains(at) { cuts.push(at) } }
+        }
+        for at in cuts {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                create("/db", small())?
+                let day = LargeDay { saved: 0, vital: [] }
+                let _ = try large_day(mut day, at)
+                Drive.cut(seed + at + at / 8)
+                let db = open<Error>("/db", roomy_log(), large_again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                // What was answered is there. The write after that may be there as well, but then all of it.
+                let is_right = all_from(s, day.saved)?
+                if !is_right && day.saved < 3 { is_right = all_from(s, day.saved + 1)? }
+                if !is_right { let _ = dbg("power $at, mix ${seed + at + at / 8}: ${day.saved} answered") }
+                assert is_right
+                is_healthy(s)?
+            }
+        }
+    }
+}
+
 /// Whether a write that's bigger than memory hears that the store stopped.
 priv fn hears_of_stop(db: Store) -> bool needs { std.sys.Fs } {
     let s = db.open_session() ?? { return false }
     defer s.close()
-    match (try save_large(s, 200)) { .Err(.Stopped) => true, _ => false }
+    match (try save_large(s, 200, "x")) { .Err(.Stopped) => true, _ => false }
 }
 
 test "pace: a write that waits for room in memory hears about it when the store stops" {
