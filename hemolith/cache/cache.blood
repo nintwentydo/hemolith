@@ -1,7 +1,7 @@
 /// Busy pages kept in memory and shared by many readers.
 ///
-/// A `Cache` holds pages of one file in a fixed amount of memory. Readers never wait for each other or for the writer:
-/// a page that's in memory is found and read without a lock.
+/// A `Cache` holds pages of one file, in no more memory than it was given. Readers never wait for each other or for the
+/// writer: a page that's in memory is found and read without a lock.
 ///
 /// - Each thread that reads opens a `Seat`, and makes a `Reader` from it for a file. `hemolith.pages.read` does the rest.
 /// - The writer hands each page of a sealed write to `put`, before anyone can ask for it. It stays in memory until the
@@ -129,7 +129,15 @@ priv fn frames_in(bytes: u64, seats: u64) -> u64 {
     low
 }
 
-/// Makes an empty cache, and all the memory it will ever use.
+/// Makes an empty cache, and asks for all the memory it will ever use.
+///
+/// Linux hands that memory over as each page's place in the cache is first used, and the cache keeps it until it's closed.
+/// Places that were used before are used again first. So a small file takes little memory, however high the limit is.
+///
+/// - If the computer doesn't have the memory, this can stop the process. More often that shows up later, when Linux stops
+///   the process as the cache fills. That's like a power cut: nothing saved is lost, and nobody reads a wrong page.
+/// - A cache of less than about 33 MB can take all of its memory at once if another was closed before it. The C library
+///   hands out the old memory again, and has to wipe it first.
 pub fn Cache.new(config: Config) -> Cache<NoSteps> fails { Error } { Cache.with_steps(NoSteps {}, config)? }
 
 /// The same, with something that can hold threads up. For checks.

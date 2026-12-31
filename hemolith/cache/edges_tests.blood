@@ -185,6 +185,70 @@ test "a retired frame that's still in use doesn't stop the next one from being u
     }
 }
 
+/// The same with no unused frames either, so the only way to make room is the second of the two retired frames.
+priv fn room_when_full(broken: Rule, pinned: bool, file: view std.os.Fd) -> Option<Error> fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(4, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let page = page_words(1, 1)?
+    for p in [1u32, 2] { let _ = c.written(c.put(at(p, 1), page.as_view())?) }
+    for p in [3u32, 4] { let _ = c.put(at(p, 1), page.as_view())? }
+    let words = [c.seats[0].announce(1000) for _ in 0u64..if pinned { WORDS_EACH } else { 0 }]
+    let got: Option<Error> = .None
+    let _ = seat.reader(file).look(at(1, 1)) { _ =>
+        c.forget(1)
+        c.forget(2)
+        got = (try c.put(at(5, 1), page.as_view())).err()
+    }
+    for i in words { c.seats[0].finish(i) }
+    if audit(c) != "" { return .Some(Error.NoSeats) }
+    got
+}
+
+test "with every frame used, a retired one that's still in use doesn't stop the next one either" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        for pinned in [false, true] { assert room_when_full(.None, pinned, file)? == .None }
+        assert room_when_full(.TryAgain, false, file)? == .Some(Error.Busy)
+        assert room_when_full(.PassRetired, true, file)? == .Some(Error.Busy)
+    }
+}
+
+test "looks open on every retired frame don't stop a put while there's an unused frame" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        // Up to 8 looks have a word in the seat. The rest are pinned.
+        for held in [1u32, 2, 3, 4, 5, 8, 12] {
+            let c = Cache.new(small(32, 1))?
+            defer Cache.close(move c)
+            let seat = c.open_seat()?
+            defer Seat.close(move seat)
+            let page = page_words(1, 1)?
+            for p in 1..held + 1 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+            let worked: u32 = 0
+            let last: Option<Error> = .None
+            hold_open(seat.reader(file), 1, held) { =>
+                for p in 1..held + 1 { c.forget(p) }
+                // None of these can be dropped, so each one needs a frame of its own.
+                for p in 100u32..200 {
+                    last = (try c.put(at(p, 1), page.as_view())).err()
+                    if last != .None { break }
+                    worked += 1
+                }
+            }
+            // Every frame that nobody is looking at gets used, up to the 24 pages that may be waiting for the file.
+            assert worked == std.num.min(32 - held, 24)
+            assert last == .Some(if held > 8 { Error.Busy } else { Error.Full })
+            assert audit(c) == ""
+        }
+    }
+}
+
 test "nobody can look for the last page number, whatever the checksum" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/data", Vec.new<u8>())?

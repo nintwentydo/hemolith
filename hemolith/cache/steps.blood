@@ -70,6 +70,10 @@ pub enum Rule {
     VacateSpare,
     ReturnSpare,
     EmptyIsNothing,
+    RetiredFirst,
+    TryRetired,
+    CheckRetired,
+    RetireRefused,
 }
 
 pub trait Steps {

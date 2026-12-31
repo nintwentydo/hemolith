@@ -1,0 +1,177 @@
+/// A cache takes memory only for frames that have been used, and uses those again before it takes more.
+///
+/// Two separate counts: how many frames have ever had a page copied into them, which is exact, and how much memory Linux
+/// says this process has. Each test has a process of its own, so nothing else is in Linux's count.
+namespace hemolith.cache
+
+/// How many frames have ever been written to. Memory starts as zeros, and no page in these checks is all zeros.
+priv fn touched<S>(c: Cache<S>) -> u64 {
+    let n: u64 = 0
+    for f in 0u64..c.frames.heads.len() {
+        let words = c.frames.words_of(f.to_u32())
+        for i in 0u64..hemolith.pages.WORDS { if words[i].load(.Relaxed) != 0 { n += 1; break } }
+    }
+    n
+}
+
+/// How many frames the cache thinks have never been used.
+priv fn unused<S>(c: Cache<S>) -> u64 { c.books.with { mut b => b.len(.Free) } }
+
+/// Bytes, from Linux. `huge` is the part of `all` that it handed over 2 MB at a time.
+@derive(Copy, Show)
+priv struct Taken { all: u64, huge: u64 }
+
+priv const HUGE: u64 = 2 * 1024 * 1024
+
+priv fn taken() -> Taken needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("/proc/self/smaps_rollup", mut text)?
+    let t = Taken { all: 0, huge: 0 }
+    for line in std.text.from_utf8_lossy(text.view_of()).lines() {
+        let all = line.starts_with("Anonymous:")
+        if !all && !line.starts_with("AnonHugePages:") { continue }
+        for word in line.split(" ") {
+            let kb: Option<u64> = try std.num.parse_u64(word)
+            if kb is .Some(n) { if all { t.all = n * 1024 } else { t.huge = n * 1024 } }
+        }
+    }
+    t
+}
+
+/// Checks that Linux handed over at least `least` bytes since `before`, and at most `most` and what it rounds up.
+///
+/// It rounds small blocks up to 4 KB each, and 64 KB is plenty for the few we make. With huge pages, each stretch of used
+/// memory can end partway through 2 MB. There are two stretches: the frames, and the lists that the cache makes first.
+/// Without huge pages none of that is allowed for.
+priv fn weigh(what: str, before: Taken, least: u64, most: u64) needs { std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+    let now = taken()?
+    let grew = now.all.saturating_sub(before.all)
+    let rounding = 64 * 1024 + std.num.min(now.huge, 2 * HUGE)
+    std.sys.Stdio.write_out("$what: Linux gave ${grew / 1024} KB, and ${least / 1024} to ${most / 1024} KB was expected, plus ${rounding / 1024} KB at most for rounding\n")?
+    assert grew >= least
+    assert grew <= most + rounding
+}
+
+test "a 64 MB cache takes memory as its frames are used, and never more than its limit" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let bytes: u64 = 64 * 1024 * 1024
+        let page = page_words(1, 1)?
+        // The first look at this file makes a buffer for it.
+        let _ = taken()?
+        let before = taken()?
+        let heap = std.perf.heap_bytes()
+        let c = Cache.new(Config { bytes, seats: 8 })?
+        defer Cache.close(move c)
+        // What the cache asked for besides the frames' words. This is exact, whatever Linux rounds up to.
+        let frames = c.stats().frames
+        let others = std.perf.heap_bytes() - heap - frames * hemolith.pages.PAGE
+        assert others <= 2 * 1024 * 1024
+        weigh("empty", before, others / 2, others)?
+        assert touched(c) == 0
+        for (what, want) in [("a quarter used", frames / 4), ("full", frames)] {
+            for p in c.stats().pages.to_u32()..want.to_u32() { assert c.written(c.put(at(p, 1), page.as_view())?) }
+            weigh(what, before, want * hemolith.pages.PAGE, others + want * hemolith.pages.PAGE)?
+            assert touched(c) == want && unused(c) == frames - want
+        }
+        // As many again, now that every one of them has to make room.
+        for p in 0u32..frames.to_u32() { assert c.written(c.put(at(100_000 + p, 1), page.as_view())?) }
+        assert c.stats().dropped == frames
+        weigh("full, and every page dropped once", before, frames * hemolith.pages.PAGE, bytes)?
+    }
+}
+
+/// How a few pages come to be written again and again.
+@derive(Copy, Eq, Show)
+priv enum Habit {
+    /// Each is replaced, then saved.
+    Save,
+    /// Each is freed, then put again.
+    Free,
+    /// Each is given up before it's saved.
+    GiveUp,
+    /// Each is read from the file, and freed before the cache could keep it.
+    LateRead,
+}
+
+priv const FEW: u32 = 10
+
+/// Goes over the same few pages in turn.
+priv fn go_over<S: Steps + std.Shareable>(habit: Habit, c: Cache<S>, r: Reader<S>, page: hemolith.pages.PageView, times: u32)
+    needs { std.test.Asserts } fails { Error } {
+    for n in 0u32..times {
+        let a = at(1 + n % FEW, 2 + n)
+        match habit {
+            .Save => assert c.written(c.put(a, page)?),
+            .Free => { c.forget(a.page); assert c.written(c.put(a, page)?) },
+            .GiveUp => { let _ = c.put(a, page)?; c.forget(a.page) },
+            .LateRead => {
+                assert !r.look(a) { _ => {} }
+                c.forget(a.page)
+                r.keep(a, page)
+            },
+        }
+    }
+}
+
+/// Goes over ten pages many more times than there are frames, with a look open on `held` other pages that have been
+/// forgotten. Returns how many frames were ever written to.
+priv fn frames_for(habit: Habit, broken: Rule, held: u32, file: view std.os.Fd) -> u64 needs { std.test.Asserts } fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(300, 2))?
+    defer Cache.close(move c)
+    let looking = c.open_seat()?
+    defer Seat.close(move looking)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let page = page_words(1, 1)?
+    for p in 1..held + 1 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+    let ended: Option<Error> = .None
+    hold_open(looking.reader(file), 1, held) { =>
+        for p in 1..held + 1 { c.forget(p) }
+        ended = (try go_over(habit, c, seat.reader(file), page.as_view(), 1000)).err()
+    }
+    assert ended == .None
+    if habit == .LateRead { assert c.stats().misses == 1000 && c.stats().kept == 0 }
+    assert c.stats().dropped == 0 || broken != .None
+    assert audit(c) == ""
+    assert touched(c) + unused(c) == 300 || broken == .RetireRefused
+    touched(c)
+}
+
+test "a few pages written over and over use only a few frames" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        // Replacing a page takes one more frame than there are pages, because the old one goes only once the new one is in.
+        // Each look that's still open holds on to one more.
+        for (habit, least) in [(Habit.Save, 11u64), (.Free, 10), (.GiveUp, 1), (.LateRead, 1)] {
+            for held in [0u32, 1, 2, 3] {
+                let used = frames_for(habit, .None, held, file)?
+                std.sys.Stdio.write_out("$habit with $held looks open: $used frames\n")?
+                assert used == least + held.to_u64()
+            }
+        }
+    }
+}
+
+test "a planted mistake is noticed: RetiredFirst" { provide { std.sys.MemFs } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    for habit in [Habit.Save, .Free, .GiveUp, .LateRead] { assert frames_for(habit, .RetiredFirst, 0, file)? == 300 }
+} }
+
+test "a planted mistake is noticed: RetireRefused" { provide { std.sys.MemFs } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    assert frames_for(.LateRead, .RetireRefused, 0, file)? == 300
+} }
+
+test "a planted mistake is noticed: TryRetired" { provide { std.sys.MemFs } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    // One look that stays open costs another frame each time its frame comes to the front of the list.
+    assert frames_for(.Save, .TryRetired, 1, file)? > 40
+} }

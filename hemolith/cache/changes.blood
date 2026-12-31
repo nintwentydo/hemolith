@@ -7,6 +7,10 @@ priv const MARKS: u64 = 128
 
 /// How many frames to try before giving up, when somebody is still looking at each.
 priv const GOES: u64 = 8
+/// How many of those can be retired frames while there are free ones left. A look that stays open for a long time keeps
+/// bringing its frame back to the front of the list. If that sent us to a free frame each time, the memory in use would
+/// keep growing.
+priv const RETIRED_GOES: u64 = 4
 
 /// Proof of which `put` a page came from. Give it to `written`, on the same cache, once that page is in the file.
 @derive(Copy, Eq, Show)
@@ -47,7 +51,7 @@ pub fn Cache.put<S: Steps + std.Shareable>(c: Cache<S>, at: hemolith.pages.PageR
             b.place(old, .Unwritten)
             b.frames[old.to_u64()].ticket = b.tickets
             c.abandon(f)
-            b.place(f, .Free)
+            b.place(f, .Retired)
         } else {
             c.retire(mut b, at.page)
             c.note_change(mut b, at.page)
@@ -116,7 +120,7 @@ fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pag
             b.kept += 1
         } else {
             c.abandon(f)
-            b.place(f, .Free)
+            b.place(f, if c.steps.skips(.RetireRefused) { .Free } else { .Retired })
         }
         kept
     }
@@ -157,18 +161,22 @@ priv const NO_CLAIM: Claim = Claim { frame: NONE, seats: 0, held: EMPTY }
 
 /// Picks a frame to refill. No frame if everything is pinned, unwritten or being filled.
 ///
-/// Tries the free frames, then the retired ones, then drops a page. After the first `go` it leaves the retired ones until
-/// last, because somebody was still looking at one. It considers each frame once, and passes at most `MARKS` more that
-/// were only marked as used.
+/// Tries the retired frames, then the free ones, then drops a page. Retired frames have memory already and free ones don't,
+/// so a small file that's always changing stays small in memory. With no free frames, after the first `go` it leaves the
+/// retired ones until last, because somebody was still looking at one. It considers each frame once, and passes at most
+/// `MARKS` more that were only marked as used.
 fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, go: u64) -> Claim {
     let free = b.first(.Free)
-    if free != NONE { b.place(free, .Filling); return Claim { frame: free, seats: 0, held: EMPTY } }
     let retired = b.first(.Retired)
     // A pin can't be added to a retired frame, because nobody can find it.
     while retired != NONE && c.is_pinned(b, retired, .MindRetiredPins) {
         retired = if c.steps.skips(.PassRetired) { NONE } else { b.frames[retired.to_u64()].after }
     }
-    if retired != NONE && go == 0 { b.place(retired, .Filling); return Claim { frame: retired, seats: b.ever_open, held: EMPTY } }
+    // A frame that was still in use has gone to the end of the list, so each go tries a different one.
+    let goes = if free == NONE || c.steps.skips(.TryRetired) { 1 } else { std.num.min(b.len(.Retired), RETIRED_GOES) }
+    if retired != NONE && go < goes && (free == NONE || !c.steps.skips(.RetiredFirst)) { return c.claim_retired(mut b, retired) }
+    // Nobody has ever looked at a free frame, so there are no seats to read.
+    if free != NONE { b.place(free, .Filling); return Claim { frame: free, seats: 0, held: EMPTY } }
     let new_first = b.len(.New) > b.most_new || b.len(.Main) == 0
     for from in if new_first { [Place.New, Place.Main] } else { [Place.Main, Place.New] } {
         let left = b.len(from)
@@ -192,9 +200,13 @@ fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, go: u64) -> 
             left -= 1
         }
     }
-    if retired == NONE { return NO_CLAIM }
-    b.place(retired, .Filling)
-    Claim { frame: retired, seats: b.ever_open, held: EMPTY }
+    if retired == NONE { NO_CLAIM } else { c.claim_retired(mut b, retired) }
+}
+
+/// Somebody may still be looking at a retired frame, so `vacate` has to read every seat before it's filled again.
+fn Cache.claim_retired<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, f: u32) -> Claim {
+    b.place(f, .Filling)
+    Claim { frame: f, seats: if c.steps.skips(.CheckRetired) { 0 } else { b.ever_open }, held: EMPTY }
 }
 
 /// Takes a page out of its frame, unless the frame is pinned.

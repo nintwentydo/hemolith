@@ -4,9 +4,10 @@ namespace hemolith.cache
 /// Where a frame is. Each one is in exactly one place.
 @derive(Copy, Eq, Show)
 enum Place {
-    /// Holds nothing, and nobody is looking.
+    /// Never used, so it takes no memory yet. A frame that leaves here doesn't come back.
     Free,
-    /// Its page was replaced or forgotten, or was dropped while somebody was looking. They may still be.
+    /// Used before, and holds nothing now. Its page was replaced or forgotten, was dropped while somebody was looking, or
+    /// wasn't kept after all. Somebody may still be looking.
     Retired,
     /// Arrived not long ago. First in, first out, however often it's looked at.
     New,
