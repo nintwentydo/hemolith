@@ -106,6 +106,9 @@ class StructureReadings:
         self.tries("check_failed", "create type S as enum ('a', 'b'); " + start.format("check (x > w)"), row, "update Pair set v = 'a' where true", named)
         # The rows are only asked if the answer could have changed. So this is about Pair, where the first change asked, or about Shop.
         for check, change, table in (("x > y", "alter column x drop value 'c', alter column y drop value 'c'", "Pair"), ("x > y", "alter column x add value 'd', alter column y add value 'd'", "Shop"),
+                                     ("x > y", "alter column x rename value 'c' to 'd', alter column y rename value 'c' to 'd'", "Pair"),
+                                     ("x > y", "alter column x type enum('a', 'b'), alter column y type enum('a', 'b')", "Pair"),
+                                     ("x > y", "alter column x type enum('a', 'b', 'c', 'd'), alter column y type enum('a', 'b', 'c', 'd')", "Shop"),
                                      ("x > y", "alter column v drop value 'c'", "Shop"), ("x > y and v > w", "alter column x drop value 'c', alter column y drop value 'c'", "Pair"),
                                      ("v > w", None, "Shop"), ("x > 'a'", "alter column x drop value 'c'", "Shop")):
             made = "create table Pair (x enum('a', 'b', 'c'), y enum('a', 'b', 'c'), v enum('a', 'b', 'c'), w enum('a', 'b', 'c'), {})".format(f"check ({check})")

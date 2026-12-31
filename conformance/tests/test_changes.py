@@ -259,13 +259,14 @@ class Comparing(unittest.TestCase):
 
     def test_only_a_check_can_come_right_like_that(self):
         """Anything else that's wrong with the change stays wrong, whatever becomes of the check."""
-        schema = "create table Item (n int, s enum('a', 'b'), check (n > 0), check (s = 'a')); alter table Item add constraint k check (n < 9)"
+        schema = "create table Item (n int, m int, s enum('a', 'b'), check (n > m), check (s = 'a')); alter table Item add constraint k check (n < 9)"
         first, rest = (tuple(t.parse(part)) for part in schema.split(";"))
         for change, fine in [("alter table Item add check (n = null)", True), ("alter table Item add constraint j check (n = null)", True), ("alter table Item add constraint k check (n = null)", False),
-                             ("alter table Item add column m int optional check (m = null)", True), ("alter table Item add column n int optional check (n = null)", False),
+                             ("alter table Item add column p int optional check (p = null)", True), ("alter table Item add column n int optional check (n = null)", False),
                              ("create table New (n int check (n = null), check (m > 1))", True), ("create table Item (n int check (n = null))", False),
                              ("alter table Item drop column n", False), ("alter table Item alter column s drop value 'a'", False), ("alter table Item drop constraint j", False),
-                             ("alter table Item alter column s type enum('b', 'a')", None), ("alter table Item alter column n type decimal(1)", None)]:
+                             ("alter table Item alter column s type enum('b', 'a')", None), ("alter table Item alter column n type decimal(1)", None),
+                             ("alter table Item alter column n type float", True)]:
             db = opened(Shape.of((*first, *rest)), {"Item": []})
             code = ask(db, t.parse(change), {}).code
             with self.subTest(change):
@@ -279,6 +280,8 @@ class Comparing(unittest.TestCase):
                 for named in ("", "constraint k "):
                     made = case(f"alter table Item add {named}check (size > {one})", f"alter table Item drop {'constraint k' if named else f'check (size > {two})'}", schema=schema, rows={})
                     self.assertEqual([one.code for one in Checks().check(made)[0]], [None, None], (one, two))
+        for keep, drop in (("-1.0", "1.0"), ("1.0", "-1.0")):       # The minus of any other number counts.
+            self.assertIsNone(Checks().check(case(f"alter table Item add check (size > {keep}), add check (size > {drop}), drop check (size > {drop})", schema=schema, rows={}))[0][0].code)
         apart = Checks().check(case("alter table Item add check (size > 1.0)", "alter table Item drop check (size > 1.00)", "alter table Item drop check (size > -1.0)", schema=schema, rows={}))[0]
         self.assertEqual([one.code for one in apart], [None, "unknown_rule", "unknown_rule"])
 
@@ -407,6 +410,10 @@ class WithPostgres(unittest.TestCase):
             with self.subTest(change):
                 self.assertEqual([one.skipped for one in side.compare(made, Checks().check(made)[0])], wanted)
                 self.assertEqual(any("rename" in sql for sql in sent), change.endswith("to m"))
+        side, sent = self.side({"select": []})
+        made = case("alter table Item add column N int optional", "select n from Item", schema="create table Item (n int)", rows={})
+        self.assertEqual([one.skipped for one in side.compare(made, Checks().check(made)[0])], [ALIKE, ALIKE])
+        self.assertFalse(any(sql.count('"n" bigint') > 1 for sql in sent), sent)
         side, sent = self.side()
         self.assertEqual({one.skipped for one in side.compare(case("create table Last (n int)", schema="create table Item (n int, N int)", rows={}), [None])}, {ALIKE})
         self.assertEqual(sent, [])

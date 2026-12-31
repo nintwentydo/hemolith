@@ -141,6 +141,11 @@ class After(unittest.TestCase):
         self.fails(change.format("") + "delete_blocked\nblocked by Item.at 1\n", "give it the type")
         self.assertEqual(outcome(START + change.format("") + "converted_twice\n"), "")
 
+    def test_a_new_table_can_block_a_delete(self):
+        """The reader follows the changes from one ask to the next, so it knows that New has a reference."""
+        made = "create table New (up references Shop); insert into New set up = one(Shop)\n--- changed 1\n--- after\n+ table New\n+ New {\"up\": \"@p\"}\n"
+        self.assertEqual(outcome(START + made + "--- ask\ndelete from Shop where true\n--- refuse delete_blocked\nblocked by Item.at 1\nblocked by New.up 1\n"), "")
+
     def test_lines_that_make_no_sense(self):
         for line in ("~ table Item", "- table Item to Other", "- table Item (n int)", "+ table New to Other", "~ table Item ()", "~ table Item (n int, n int)",
                      "~ table Item (n int unique)", "~ table Item (n int, check (n > 1))", "~ table Item (n int default 5)", "~ table Item (s Status)"):
@@ -160,7 +165,8 @@ class After(unittest.TestCase):
         self.fails(ask + "misfits Item 1 @nope", "no row with the label")
         self.fails(ask + "misfits 1 @y", "use mentions, blocked by or misfits")
         self.fails(ask + "misfits none", "No row is to blame")
-        self.fails(ask + "misfits none\nmisfits Item 1 @y", "use mentions, blocked by or misfits")
+        for lines in ("misfits none\nmisfits Item 1 @y", "misfits Item 1 @y\nmisfits none"):
+            self.fails(ask + lines, "use mentions, blocked by or misfits")
         default = START.replace("n int, c int", "n int, c decimal(1) default 0.5").replace(", 5, ", ', "5.0", ').replace(", 6, ", ', "6.0", ') + "alter table Item alter column c type int\n--- refuse does_not_fit\nmisfits none"
         self.assertEqual(outcome(default), "")
         found = {"table": "Item", "count": 1, "first": [START]}
