@@ -516,6 +516,15 @@ def a_reply_that_went_doesnt_come_back():
     return events + request(key="went", print=1) + request(key="went", print=2)
 
 
+@story("the clock went back", "write ID: expired", needs="expiry")
+def a_write_below_a_reply_that_went():
+    """A layer that forgets which replies went takes this write as new. It could be one that already ran."""
+    events = restructure(table("A", field("n", "int"))) + request(key="above", print=1) + [["clock", {"ms": 2 * DAY}]]
+    # This clears the reply away, and then the clock goes back to when it was saved.
+    events += request(key="later", print=1) + [["clock", {"ms": -2 * DAY}]] + request(key="below", print=1, at=-1) + [["clock", {"ms": 2 * DAY}]]
+    return events + request(key="above", print=1) + request(key="below", print=1)
+
+
 @story("the clock went back", "write ID: same", "write ID: different", needs="expiry")
 def a_write_saved_after_the_clock_went_back():
     """Its reply is new, whatever the clock said before."""

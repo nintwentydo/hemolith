@@ -249,7 +249,10 @@ class Runner:
         expiry, is_saved = self.layer["expiry"], id in self.replies
         # Without a reply, nobody can tell whether a write ran if one with a higher ID has gone.
         is_old = id in self.old or not is_saved and any(id <= old for old in self.old)
-        if is_old and (expiry == "saved" or id <= self.floor) or expiry == "made" and not is_saved and id_ms(id) < self.clock - DAY:
+        # On the disk, replies go in order. So no write at or below the floor can still have its reply. That goes for one that isn't known to be
+        # old too: only a layer that lost its floor could have taken it as new, and it may have run before.
+        is_gone = is_old if expiry == "saved" else id <= self.floor
+        if is_gone or expiry == "made" and not is_saved and id_ms(id) < self.clock - DAY:
             return {"expired"}
         right = {"new"}
         if is_saved:
