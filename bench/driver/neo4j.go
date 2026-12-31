@@ -394,7 +394,12 @@ func (c *neoClient) Reachable3(ctx context.Context, person int64) (int64, error)
 	if err != nil {
 		return 0, err
 	}
-	return rows[0].Values[0].(int64), nil
+	if len(rows) == 1 {
+		if n, ok := rows[0].Values[0].(int64); ok {
+			return n, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: expected one row with a number, got %d rows", errBadAnswer, len(rows))
 }
 
 func route(rows []*neo4j.Record, err error) ([]int64, error) {

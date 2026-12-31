@@ -332,7 +332,16 @@ func found(err error) (bool, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
-	return err == nil, err
+	return err == nil, orBad(err)
+}
+
+// orBad says so if an answer came and isn't one: too few rows or too many, or nothing in place of a number.
+func orBad(err error) error {
+	var column pgx.ScanArgError
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, pgx.ErrTooManyRows) || errors.As(err, &column) {
+		return fmt.Errorf("%w: %w", errBadAnswer, err)
+	}
+	return err
 }
 
 func (c *pgClient) OrderByID(ctx context.Context, id int64) (o Order, ok bool, err error) {
@@ -454,9 +463,10 @@ func (c *pgClient) FriendsOfFriends(ctx context.Context, person int64) (out []Su
 	return
 }
 
-func (c *pgClient) Reachable3(ctx context.Context, person int64) (n int64, err error) {
-	err = c.conn.QueryRow(ctx, "reachable_3", person).Scan(&n)
-	return
+func (c *pgClient) Reachable3(ctx context.Context, person int64) (int64, error) {
+	rows, _ := c.conn.Query(ctx, "reachable_3", person) // the next line gives this error too
+	n, err := pgx.CollectExactlyOneRow(rows, pgx.RowTo[int64])
+	return n, orBad(err)
 }
 
 func (c *pgClient) ShortestRoute(ctx context.Context, from, to int64) ([]int64, error) {

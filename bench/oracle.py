@@ -374,21 +374,6 @@ def job_feed(csv_dir, out_dir, n, q):
     write(out_dir, "friend_feed", (([p], feed(p)) for p in q["feed"]))
 
 
-def around(n):
-    """The same whole number as the client gets, which counts round and round in 64 bits."""
-    n &= (1 << 64) - 1
-    return n - (1 << 64) if n >> 63 else n
-
-
-def mark(*values):
-    """One number made of a few. Added up over all rows, it shows if any one of them is wrong. The client has the same function, and says more."""
-    h = 0
-    for v in values:
-        h = (h ^ v) * 0x9E3779B97F4A7C15 & (1 << 64) - 1
-        h ^= h >> 32
-    return around(h)
-
-
 def part_of_totals(job):
     csv_dir, name = job
     t = {}
@@ -438,7 +423,7 @@ def totals(csv_dir):
 
 
 def after(csv_dir, pool_dir, ledger_path, changes=False):
-    """What the totals must be once every write in the ledger has happened, and no other. And the marks: of each product's stock, and of each new line.
+    """What the totals must be once every write in the ledger has happened, and no other. Also what's left of each product, and the marks of the new lines.
 
     With changes, the totals are what the driver's quicker `changes` command reports.
     """
@@ -480,7 +465,8 @@ def after(csv_dir, pool_dir, ledger_path, changes=False):
     if changes:
         t = {k: v for k, v in t.items() if k in ("orders", "order_lines", "stock") or k.startswith(("orders ", "order_ids "))}
         t |= {"new_" + k: ledger[k] for k in sums}
-    t["stock_marks"] = around(sum(mark(int(row[0])) * int(row[5]) for row in rows(csv_dir, "products")) - ledger["stock_marks"])
+    taken = ledger["taken"] or {}
+    t |= {"stock of " + text(row[0]): int(row[5]) - taken.get(text(row[0]), 0) for row in rows(csv_dir, "products")}
     t["line_marks"] = ledger["line_marks"]
     return dict(sorted(t.items()))
 

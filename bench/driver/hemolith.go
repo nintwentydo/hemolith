@@ -154,7 +154,7 @@ type hemolithAnswer struct {
 type hemolithError struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
-	MaybeDone bool   `json:"maybe_done"`
+	MaybeDone *bool  `json:"maybe_done"` // if it isn't there, nobody knows either
 }
 
 func (e *hemolithError) Error() string { return "hemolith: " + e.Code + ": " + e.Message }
@@ -163,11 +163,14 @@ type hemolithRow []json.RawMessage
 
 func (r hemolithRow) read(into ...any) error {
 	if len(r) != len(into) {
-		return fmt.Errorf("expected %d columns, got %d", len(into), len(r))
+		return fmt.Errorf("%w: expected %d columns, got %d", errBadAnswer, len(into), len(r))
 	}
 	for i, v := range r {
+		if string(v) == "null" { // nothing we ask for can be missing, and Go would leave a 0 there
+			return fmt.Errorf("%w: column %d has nothing in it", errBadAnswer, i+1)
+		}
 		if err := json.Unmarshal(v, into[i]); err != nil {
-			return err
+			return fmt.Errorf("%w: column %d: %w", errBadAnswer, i+1, err)
 		}
 	}
 	return nil
@@ -281,7 +284,7 @@ func (c *hemolithClient) ask(ctx context.Context, r hemolithRequest) (hemolithAn
 		return a, fmt.Errorf("%w: status %d, %.300s: %w", errUnknown, resp.StatusCode, raw, err)
 	}
 	switch {
-	case a.Error != nil && a.Error.MaybeDone:
+	case a.Error != nil && (a.Error.MaybeDone == nil || *a.Error.MaybeDone):
 		return a, fmt.Errorf("%w: %w", errUnknown, a.Error)
 	case a.Error != nil:
 		return a, a.Error
@@ -642,7 +645,7 @@ func (a hemolithAnswer) one(into ...any) (bool, error) {
 	case 1:
 		return true, a.Rows[0].read(into...)
 	}
-	return false, fmt.Errorf("expected one row, got %d", len(a.Rows))
+	return false, fmt.Errorf("%w: expected one row, got %d", errBadAnswer, len(a.Rows))
 }
 
 func (c *hemolithClient) OrderByID(ctx context.Context, id int64) (Order, bool, error) {
@@ -760,10 +763,11 @@ func (c *hemolithClient) Reachable3(ctx context.Context, person int64) (n int64,
 	if err != nil {
 		return 0, err
 	}
-	if there, err := a.one(&n); there || err != nil {
-		return n, err
+	there, err := a.one(&n)
+	if err == nil && !there {
+		err = fmt.Errorf("%w: there's no row with the count in it", errBadAnswer)
 	}
-	return 0, errors.New("hemolith: there was no row with the count in it")
+	return n, err
 }
 
 func (c *hemolithClient) ShortestRoute(ctx context.Context, from, to int64) ([]int64, error) {

@@ -43,7 +43,7 @@ databases.** The others then only do three things. They haven't changed, so if t
 - **A change only gets a word beside it if one figure is more than 1.2 times the other for reads, or 1.5 times for writes.** That's a rule of thumb, and no proof.
   It comes from one pair of short, equal runs on 31 December 2026. They were up to 15% apart for `order_by_id`, and up to 47% for `insert_order`. Nobody has
   tried the other workloads twice.
-- **If a request failed, before or now, there's no verdict,** because a request that fails can be a quick one.
+- **If a request failed, before or now, there's no verdict,** also if that was while it warmed up, because a request that fails can be a quick one.
 - **Only like is compared with like.** If the data, the questions, the time limit, the cores, or another database's version or settings differ, the run
   doesn't start. If Hemolith's own settings or the client differ, the page says so, because those may be what's being tried. If the options of the two
   runs differ, Hemolith can only be timed alone.
@@ -69,7 +69,7 @@ didn't refuse an order that it must refuse), **couldn't do everything**, **has t
   left out.
 - **If a timing fails,** what it was timing has no figure.
 - **A figure is void** if its own run had a wrong answer, also while it warmed up, a write that got lost, a write that nobody knows the outcome of, or a repeat
-  without any answer. It's void too if more than one request in a thousand failed, or if it ran out of orders to delete before one whole repeat. Then the page
+  without any answer. It's void too if more than one request in a thousand failed, while it was timed or while it warmed up, or if it ran out of orders to delete before one whole repeat. Then the page
   says why, and shows no number. A mistake in our client can do that too.
 - **A slow request isn't a server that stopped answering.** While timing, a request that's still waiting 30 seconds after its repeat ended is given up
   and counts as failed. The timing goes on if the server answers on another connection. If it doesn't, for another 15 seconds, there's no figure.
@@ -117,9 +117,10 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 - **Same safety, as far as we can see.** Every database has to flush every commit to disk. We count the flushes with `strace` instead of trusting the settings:
   there have to be at least as many that worked as commits. That shows when a database skips saving. It doesn't show which flush belongs to which commit, so
   others could hide one that's missing. And it doesn't show that nothing is lost in a crash. For Hemolith, other tests in this repository try that.
-- **Same questions.** What a repeat asks depends only on the workload, the number of clients and which repeat it is, and not on how long the database took to
-  warm up. A quicker database gets further down the same list. For writes, one thing does depend on the warming up: how many orders there are by then. So
-  the page says that beside each write.
+- **Same questions for reads.** What a repeat asks depends only on the workload, the number of clients and which repeat it is, and not on how long the
+  database took to warm up. A quicker database gets further down the same list.
+- **Writes are drawn in the same way, but they aren't the same.** The IDs, times and statuses differ, and so does the number of orders that are already there.
+  That's because a faster database has always written more by the time a repeat starts. The page says how many orders there were when each timing began.
 - **Same start.** Each write workload starts from a new copy of the same loaded database. On small it's a full copy. On large that would take too
   long, so the data files are clones, and only the log files are really copied. The first write to a cloned block is slower, and nobody has measured
   by how much. So don't rely on write figures for the large data yet.
@@ -184,8 +185,8 @@ A database that's fast and wrong is no use, so nothing is timed until every answ
 3. Every timed answer is compared too, and those while warming up. One wrong answer voids that measurement. Of a shortest route, only the length and both ends
    are checked then. Step 2 checks every step.
 4. After every write run, counts and sums must equal the loaded data plus what the database said it saved. They cover every row, including how many orders
-   have each status. The stock of each product and each new order line, by its order and number, must be right too. For that we add up a mark of each row, which
-   changes if any of its values does. A sample is read back as well. On large, the sums over the order lines only cover the new ones, because adding up all 45
+   have each status. The stock of each product is compared too, one by one. So is each new order line, by its order and number: for that we add up a hash of
+   each line. A sample is read back as well. On large, the sums over the order lines only cover the new ones, because adding up all 45
    million takes Neo4j too long.
 5. Each database must refuse six orders that can't be right, such as one for a product that doesn't exist, and nothing may change.
 

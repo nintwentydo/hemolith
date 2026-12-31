@@ -22,6 +22,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestSameSeedSameBytes(t *testing.T) {
@@ -797,6 +799,7 @@ type asking struct {
 	mu    sync.Mutex
 	lists [][]int64
 	wrong int
+	fail  int
 }
 
 func (d *asking) Client(context.Context) (Client, error) { return &askingClient{db: d}, nil }
@@ -815,9 +818,14 @@ func (c *askingClient) OrderByID(_ context.Context, id int64) (Order, bool, erro
 	if n := len(c.db.lists); n > 0 {
 		c.db.lists[n-1] = append(c.db.lists[n-1], id)
 	}
+	if c.db.fail--; c.db.fail >= 0 {
+		return Order{}, false, errors.New("broken")
+	}
 	c.db.wrong--
 	return Order{}, c.db.wrong >= 0, nil
 }
+
+func (c *askingClient) Close() error { return nil }
 
 func manyQuestions() *Work {
 	w := &Work{pool: &Pool{}}
@@ -894,12 +902,12 @@ type writes struct{ Client }
 
 func (writes) InsertOrder(context.Context, Order) error { return nil }
 
-// A wrong answer before the timing says as much about a database as one during it.
-func TestWrongAnswersWhileWarmingUpCount(t *testing.T) {
+// A wrong answer or a failure before the timing says as much about a database as one during it.
+func TestWhatGoesWrongWhileWarmingUpCounts(t *testing.T) {
 	db := &asking{wrong: 1}
 	m, err := (&Bench{db: db, work: manyQuestions()}).measure(t.Context(), "order_by_id", 1, 1, 10*time.Millisecond, 10*time.Millisecond, 4)
-	if err != nil || m.Wrong != 1 || len(m.Examples) != 1 {
-		t.Errorf("one wrong answer just before the timing: %d counted, %q, %v", m.Wrong, m.Examples, err)
+	if err != nil || m.Warming.Wrong != 1 || len(m.Warming.Examples) != 1 || m.Warming.Requests < 2 || m.Wrong != 0 {
+		t.Errorf("one wrong answer just before the timing: %+v, %v", m.Warming, err)
 	}
 	defer func(f *os.File) { os.Stdin = f }(os.Stdin)
 	dir := t.TempDir()
@@ -907,7 +915,7 @@ func TestWrongAnswersWhileWarmingUpCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stdin, _ = os.Open(filepath.Join(dir, "go"))
-	if err := timeAll(t.Context(), &Bench{db: &asking{wrong: 1}, work: manyQuestions()}, []string{"order_by_id"}, []int{1, 2}, 1, 0, 0.01, 0, dir, "", 4); err != nil {
+	if err := timeAll(t.Context(), &Bench{db: &asking{wrong: 1, fail: 2}, work: manyQuestions()}, []string{"order_by_id"}, []int{1, 2}, 1, 0, 0.01, 0, dir, "", 4); err != nil {
 		t.Fatal(err)
 	}
 	var found []Measurement
@@ -916,8 +924,8 @@ func TestWrongAnswersWhileWarmingUpCount(t *testing.T) {
 		t.Fatal(len(found), err)
 	}
 	for _, m := range found {
-		if m.Wrong != 1 || len(m.Examples) != 1 {
-			t.Errorf("one wrong answer while settling: %d counted with %d clients, %q", m.Wrong, m.Clients, m.Examples)
+		if w := m.Warming; w.Wrong != 1 || w.Errors != 2 || w.Timeouts != 0 || len(w.Examples) != 3 || w.Requests < 3 || m.Wrong+m.Errors != 0 {
+			t.Errorf("one wrong answer and two failures while settling: %+v with %d clients", w, m.Clients)
 		}
 	}
 }
@@ -930,7 +938,9 @@ func TestHowManyOrdersThereWere(t *testing.T) {
 			t.Errorf("after warming up for %v: %d orders, %v", warm, m.Orders, err)
 		}
 	}
-	m, err := (&Bench{db: &asking{}, work: manyQuestions()}).measure(t.Context(), "order_by_id", 1, 1, 0, 10*time.Millisecond, 4)
+	work := manyQuestions()
+	work.orders = 9
+	m, err := (&Bench{db: &asking{}, work: work}).measure(t.Context(), "order_by_id", 1, 1, 0, 10*time.Millisecond, 4)
 	if err != nil || m.Orders != 0 {
 		t.Errorf("a read has %d orders beside it, %v", m.Orders, err)
 	}
@@ -950,10 +960,16 @@ func TestPostgresTakesNothingFromTheEnvironment(t *testing.T) {
 	}
 }
 
+// An answer that isn't one mustn't pass for "nobody is within three steps", and not for a request that failed either.
 func TestReachableNeedsItsRow(t *testing.T) {
-	rows := ""
+	var rows string
+	var first atomic.Bool // whether only the first answer is like that
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"rows": [%s], "complete": true}`, rows)
+		says := rows
+		if first.Load() {
+			rows = "[0]"
+		}
+		fmt.Fprintf(w, `{"rows": [%s], "complete": true}`, says)
 	}))
 	defer server.Close()
 	defer func(old string) { hemolithPort = old }(hemolithPort)
@@ -963,15 +979,55 @@ func TestReachableNeedsItsRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, _ := db.Client(t.Context())
+	work := &Work{pool: &Pool{Reach: []PoolRow[int64]{{Found: true}}}} // the right answer is 0
 	for _, x := range []struct {
-		rows  string
-		n     int64
-		fails bool
-	}{{"[0]", 0, false}, {"[7]", 7, false}, {"", 0, true}, {"[7], [7]", 0, true}} { // nobody within three steps is an answer of its own
+		rows string
+		n    int64
+		bad  bool
+	}{{"[0]", 0, false}, {"[7]", 7, false}, {"", 0, true}, {"[0], [0]", 0, true}, {"[null]", 0, true}, {`["0"]`, 0, true}, {"[0, 0]", 0, true}} {
 		rows = x.rows
-		if n, err := c.Reachable3(t.Context(), 1); (err != nil) != x.fails || !x.fails && n != x.n {
+		if n, err := c.Reachable3(t.Context(), 1); errors.Is(err, errBadAnswer) != x.bad || !x.bad && (err != nil || n != x.n) {
 			t.Errorf("for the rows %q it says %d, %v", rows, n, err)
 		}
+		if !x.bad {
+			continue
+		}
+		first.Store(true)
+		m, err := (&Bench{db: db, work: work, limit: time.Second}).measure(t.Context(), "reachable_3", 1, 1, 10*time.Millisecond, 10*time.Millisecond, 4)
+		if err != nil || m.Warming.Wrong != 1 || m.Warming.Errors+m.Errors+m.Wrong != 0 {
+			t.Errorf("one answer with the rows %q just before the timing: %+v, %v", x.rows, m, err)
+		}
+		first.Store(false)
+	}
+}
+
+func TestHemolithDoesntSayWhetherAWriteHappened(t *testing.T) {
+	var says string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, says) }))
+	defer server.Close()
+	defer func(old string) { hemolithPort = old }(hemolithPort)
+	hemolithPort = server.URL[strings.LastIndex(server.URL, ":")+1:]
+	db, err := openHemolith(t.Context(), Config{Settings: "../settings"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := db.Client(t.Context())
+	for more, unknown := range map[string]bool{"": true, `, "maybe_done": true`: true, `, "maybe_done": false`: false} {
+		says = `{"error": {"code": "broken", "message": "no"` + more + `}}`
+		if err := c.InsertOrder(t.Context(), Order{ID: 1}); err == nil || errors.Is(err, errUnknown) != unknown {
+			t.Errorf("after %s: %v", says, err)
+		}
+	}
+}
+
+func TestPostgresAnswersThatArentOnes(t *testing.T) {
+	for _, err := range []error{pgx.ErrNoRows, pgx.ErrTooManyRows, pgx.ScanArgError{Err: errors.New("cannot scan NULL into *int64")}} {
+		if wrong, left := orWrong("", orBad(fmt.Errorf("asking: %w", err))); wrong == "" || left != nil {
+			t.Errorf("%v isn't a wrong answer but %q, %v", err, wrong, left)
+		}
+	}
+	if gone := errors.New("the connection is closed"); orBad(gone) != gone || orBad(nil) != nil {
+		t.Error("a failure passes for a wrong answer")
 	}
 }
 
@@ -1011,15 +1067,13 @@ func (s *shop) Rows(_ context.Context, stock func(_, _ int64), line func(_, _, _
 }
 
 // Each of these mistakes leaves every count and every sum as it should be.
-func TestMarksNoticeWhatSumsCannot(t *testing.T) {
+func TestRowsNoticeWhatSumsCannot(t *testing.T) {
 	work := &Work{prices: []int64{0, 10, 10, 30, 40, 50, 60, 70}, customers: 9}
 	s := &shop{left: map[int64]int64{}, work: work}
+	want := map[string]int64{}
 	for p := range int64(7) {
 		s.left[p+1] = 1000 * (p + 1)
-	}
-	before, err := marksOf(t.Context(), s)
-	if err != nil {
-		t.Fatal(err)
+		want[fmt.Sprintf("stock of %d", p+1)] = 1000 * (p + 1)
 	}
 	w := newWorker(work, till{shop: s}, 0, 1, 3)
 	for range 300 {
@@ -1027,18 +1081,27 @@ func TestMarksNoticeWhatSumsCannot(t *testing.T) {
 			t.Fatal(wrong, err)
 		}
 	}
-	want := Marks{before.Stock - w.ledger.Stock, w.ledger.Lines}
-	compare := func(what string, stock, lines bool) {
+	for product, n := range w.ledger.Taken {
+		want[fmt.Sprintf("stock of %d", product)] -= n
+	}
+	want["line_marks"] = w.ledger.LineMarks
+	compare := func(what string, off ...string) {
 		t.Helper()
-		if got, _ := marksOf(t.Context(), s); (got.Stock == want.Stock) != stock || (got.Lines == want.Lines) != lines {
-			t.Errorf("%s: %v, expected %v", what, got, want)
+		got, err := rowsOf(t.Context(), s)
+		if err != nil || len(got) != len(want) {
+			t.Fatal(got, err)
+		}
+		for name, n := range want {
+			if (got[name] != n) != slices.Contains(off, name) {
+				t.Errorf("%s: %s is %d, expected %d", what, name, got[name], n)
+			}
 		}
 	}
-	compare("nothing wrong", true, true)
+	compare("nothing wrong")
 	slices.Reverse(s.lines)
-	compare("in another order", true, true)
+	compare("in another order")
 	s.left[3], s.left[4] = s.left[3]-1, s.left[4]+1
-	compare("the stock of another product", false, true)
+	compare("the stock of another product", "stock of 3", "stock of 4")
 	s.left[3], s.left[4] = s.left[3]+1, s.left[4]-1
 	for i := range 5 { // two lines swap one value: the order, the number, the product, the quantity or the price
 		a, b := &s.lines[0], &s.lines[0]
@@ -1048,12 +1111,14 @@ func TestMarksNoticeWhatSumsCannot(t *testing.T) {
 			}
 		}
 		a[i], b[i] = b[i], a[i]
-		compare(fmt.Sprintf("value %d of two lines", i), true, false)
+		compare(fmt.Sprintf("value %d of two lines", i), "line_marks")
 		a[i], b[i] = b[i], a[i]
 	}
-	compare("nothing wrong again", true, true)
-	// oracle.py has a test with the same two numbers.
-	if a, b := mark(7), mark(1_000_000_001, 2, 7, 3, 995); a != 6018027439040311425 || b != 5665077928866863648 {
-		t.Errorf("the marks are %d and %d", a, b)
+	compare("nothing wrong again")
+	// With a simple hash, these cancelled each other out.
+	for d := range int64(6) {
+		if mark(1, 1, 1, 1, 518)+mark(1, 2, 1, 1, 8483) == mark(1, 1, 1, 1, 518^1<<d)+mark(1, 2, 1, 1, 8483^1<<d) {
+			t.Errorf("two lines with a wrong bit %d in their price pass", d)
+		}
 	}
 }

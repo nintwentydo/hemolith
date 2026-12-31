@@ -173,15 +173,15 @@ class Ledger(unittest.TestCase):
             write_csv(d, "orders", "id,customer,placed_at,status,total,note", self.ORDERS)
             write_csv(d, "order_lines", "order,line,product,quantity,price", self.LINES)
             start = {"stock": 1000}
-            write_csv(d, "products", "id,sku,name,category,price,stock", [(1, "a", "A", "x", 10, 600), (4, "d", "D", "x", 10, 400)])
+            write_csv(d, "products", "id,sku,name,category,price,stock", [(i, "s", "N", "x", 10, 250) for i in (518, 519, 8482, 8483)])
             for name in ("orders", "order_lines"):
                 start |= oracle.part_of_totals((d, name))
-            nothing = dict.fromkeys(("orders", "order_total", "order_lines", "line_quantity", "line_value", "line_products", "order_ids", "stock_marks", "line_marks"), 0)
-            for name, value in (("totals.json", start), ("ledger.json", nothing | {"deleted": None, "updated": None} | ledger)):
+            nothing = dict.fromkeys(("orders", "order_total", "order_lines", "line_quantity", "line_value", "line_products", "order_ids", "line_marks"), 0)
+            for name, value in (("totals.json", start), ("ledger.json", nothing | {"deleted": None, "updated": None, "taken": None} | ledger)):
                 with open(os.path.join(d, name), "w") as f:
                     json.dump(value, f)
             got = oracle.after(d, d, os.path.join(d, "ledger.json"), changes)
-            self.marks = got.pop("stock_marks"), got.pop("line_marks")
+            self.marks, self.stock = got.pop("line_marks"), {k: got.pop(k) for k in list(got) if k.startswith("stock of ")}
             return got
 
     def test_totals_before_any_write(self):
@@ -202,15 +202,18 @@ class Ledger(unittest.TestCase):
         got = self.after(deleted=[3], updated={"3": "on hold"})
         self.assertEqual((got["orders"], got["orders paid"], got["order_ids paid"], got.get("orders on hold", 0)), (2, 1, 2, 0))
 
-    def test_marks(self):
-        # driver_test.go has the same two numbers
-        self.assertEqual((oracle.mark(7), oracle.mark(1_000_000_001, 2, 7, 3, 995)), (6018027439040311425, 5665077928866863648))
-        whole = lambda n: (n + (1 << 63)) % (1 << 64) - (1 << 63)
+    def test_each_product_has_a_stock_of_its_own(self):
         for changes in (False, True):
-            self.after(changes)
-            self.assertEqual(self.marks, (whole(600 * oracle.mark(1) + 400 * oracle.mark(4)), 0))
-            self.after(changes, stock_marks=whole(2 * oracle.mark(4)), line_marks=-5)  # two of product 4 were sold
-            self.assertEqual(self.marks, (whole(600 * oracle.mark(1) + 398 * oracle.mark(4)), -5))
+            self.after(changes, line_marks=-5)
+            self.assertEqual((self.marks, set(self.stock.values())), (-5, {250}))
+            self.after(changes, taken={"518": 1, "8483": 1}, line_quantity=2)
+            self.assertEqual(self.stock, {"stock of 518": 249, "stock of 519": 250, "stock of 8482": 250, "stock of 8483": 249})
+            # The right orders, and what they took came from other products. The sum of the stock is right, and so was the sum of a simple hash
+            wrong = {"stock of 518": 250, "stock of 519": 249, "stock of 8482": 249, "stock of 8483": 250}
+            self.assertEqual(sum(wrong.values()), sum(self.stock.values()))
+            off = bench.off_by(wrong, self.stock)
+            self.assertEqual(off, {"stock of 518": 1, "stock of 519": -1, "stock of 8482": -1, "stock of 8483": 1})
+            self.assertEqual(bench.why_void(measurement([1]), GOOD | {"off_by": off}), ["4 products have the wrong stock, such as number 518"])
 
     def test_quick_changes(self):
         got = self.after(changes=True, orders=1, order_total=20, order_lines=1, line_quantity=2, line_value=20, line_products=8, order_ids=9)
@@ -622,10 +625,14 @@ class Worth(unittest.TestCase):
         self.assertEqual((void(), void(None)), ("", ""))
         self.assertEqual(void(wrong=1), "1 wrong answers")
         self.assertEqual(void(repeats=[{"requests": 999, "per_second": 9}], errors=1), "")
-        self.assertIn("2 requests failed, which is more than one in a thousand", void(repeats=[{"requests": 999, "per_second": 9}], errors=2, timeouts=1))
+        self.assertEqual("2 requests failed, and 0 while it warmed up, which is more than one in a thousand", void(repeats=[{"requests": 999, "per_second": 9}], errors=2, timeouts=1))
         self.assertIn("2 requests failed", void(repeats=[{"requests": 999, "per_second": 9}], timeouts=2))
         self.assertEqual(void(repeats=[{"requests": 999, "per_second": 9}], thrown_away=[{"requests": 999, "per_second": 9}], errors=2), "")  # it's a share of all
-        self.assertEqual(void(GOOD | {"off_by": {"stock_marks": 12345}}), "some product doesn't have the stock that its orders left")
+        warm = {"requests": 1999, "errors": 0, "timeouts": 0, "wrong": 0}
+        self.assertEqual(void(warming=warm | {"errors": 1}), "")
+        self.assertEqual("0 requests failed, and 3 while it warmed up, which is more than one in a thousand", void(warming=warm | {"errors": 3}))
+        self.assertEqual("1 wrong answers while it warmed up", void(warming=warm | {"wrong": 1}))
+        self.assertEqual(void(GOOD | {"off_by": {"stock of 7": 1}}), "1 products have the wrong stock, such as number 7")
         self.assertEqual(void(GOOD | {"off_by": {"line_marks": 12345, "stock": 1}}), "some new order line isn't what was ordered; counts are off by {'stock': 1}")
         self.assertIn("counts are off by {'orders': -1}", void(GOOD | {"off_by": {"orders": -1}}))
         self.assertIn("2 rows were wrong", void(GOOD | {"wrong_rows": 2}))
@@ -639,6 +646,7 @@ class Worth(unittest.TestCase):
         busy = lambda **more: [{"requests": 5, "seconds": 10, "per_second": 100, "client_cores": 1.0} | more]
         self.assertEqual(notes(), "")
         self.assertEqual(notes(errors=3, timeouts=2), "3 requests failed, and 2 of them had no answer in time")
+        self.assertEqual(notes(warming={"requests": 9999, "errors": 1, "timeouts": 2, "wrong": 0}), "2 requests failed while it warmed up")
         self.assertIn("unsteady (50% spread)", notes([50, 100, 100]))
         self.assertIn("the client's cores were full", notes(repeats=busy(client_cores=3.3)))
         self.assertIn("the client's cores were full", notes(repeats=busy(client_cores_busy=3.3)))  # somebody else's work on its cores
@@ -668,7 +676,9 @@ class Worth(unittest.TestCase):
         for old, new, write, want in ((100, 119, False, ("+19%", "")), (100, 121, False, ("+21%", "faster")), (100, 82, False, ("-18%", "SLOWER")), (100, 84, False, ("-16%", "")),
                                       (100, 149, True, ("+49%", "")), (100, 151, True, ("+51%", "faster")), (100, 60, True, ("-40%", "SLOWER")), (100, 70, True, ("-30%", ""))):
             self.assertEqual(bench.change(m(old), m(new), write), want)
-        for old, new in ((None, m(1)), (m(1), None), (m(1, void=["x"]), m(1)), (m(1), m(1, void=["x"])), (m(0), m(1)), (m(1, errors=1), m(9)), (m(1), m(9, errors=1)), (m(1), m(9, timeouts=1))):
+        failed = {"requests": 9999, "errors": 1, "timeouts": 0, "wrong": 0}
+        for old, new in ((None, m(1)), (m(1), None), (m(1, void=["x"]), m(1)), (m(1), m(1, void=["x"])), (m(0), m(1)), (m(1, errors=1), m(9)), (m(1), m(9, errors=1)), (m(1), m(9, timeouts=1)),
+                         (m(1, warming=failed), m(9)), (m(1), m(9, warming=failed))):
             self.assertEqual(bench.change(old, new, False), ("–", ""))
 
     def test_waits(self):
@@ -1200,12 +1210,12 @@ class Steps(AStep):
         ledger = os.path.join(self.dir, "ledger.json")
         bench.write(ledger, '{"unknown": 2}')
         self.patch(bench, "capture", lambda command, **k: json.dumps({"orders": 5, "asked": "--changes" in command, "line_marks": 8}))
-        said = {"totals": {"orders": 4, "asked": False}, "changes": {"orders": 5, "asked": True}, "readback": {"wrong": 1, "checked": 7}, "marks": {"line_marks": 8}}
+        said = {"totals": {"orders": 4, "asked": False}, "changes": {"orders": 5, "asked": True}, "readback": {"wrong": 1, "checked": 7}, "rows": {"line_marks": 8}}
         self.b.ask = lambda db, command, *a, **k: said[command]
         self.assertEqual(self.b.balance(self.db, "", ledger), {"off_by": {"orders": -1}, "wrong_rows": 1, "read_back": 7, "unknown": 2})
         self.b.args.size = "large"
         self.assertEqual(self.b.balance(self.db, "", ledger)["off_by"], {})
-        said["marks"]["line_marks"] = 9
+        said["rows"]["line_marks"] = 9
         self.assertEqual(self.b.balance(self.db, "", ledger)["off_by"], {"line_marks": 1})
 
     def test_the_memory_cap_is_read_back_from_linux(self):

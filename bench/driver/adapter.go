@@ -183,6 +183,18 @@ func addStatus(out map[string]int64, status string, orders, ids int64) {
 // errUnknown marks a write that may or may not have been saved.
 var errUnknown = errors.New("the outcome of this write is unknown")
 
+// errBadAnswer marks an answer that came and isn't one, such as no row where there has to be one, or nothing in place of a number. That's a wrong answer,
+// and not a request that failed.
+var errBadAnswer = errors.New("the answer isn't one")
+
+// orWrong says what's wrong with such an answer.
+func orWrong(wrong string, err error) (string, error) {
+	if errors.Is(err, errBadAnswer) {
+		return err.Error(), nil
+	}
+	return wrong, err
+}
+
 // errNoCustomer is returned when an order names a customer that doesn't exist.
 var errNoCustomer = errors.New("no such customer")
 

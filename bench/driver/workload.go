@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -101,8 +103,9 @@ type Ledger struct {
 	LineQuantity int64            `json:"line_quantity"`
 	LineValue    int64            `json:"line_value"`
 	LineProducts int64            `json:"line_products"` // each line's product ID times its quantity
-	Marks                         // of what was taken from the stock, and of the new lines
-	OrderIDs     int64            `json:"order_ids"` // the new orders' IDs, added up
+	Taken        map[int64]int64  `json:"taken"`         // from the stock of each product
+	LineMarks    int64            `json:"line_marks"`    // of the new lines, added up
+	OrderIDs     int64            `json:"order_ids"`     // the new orders' IDs, added up
 	Refused      int64            `json:"refused"`
 	Unknown      int64            `json:"unknown"`
 	Deleted      []int64          `json:"deleted"`
@@ -111,32 +114,25 @@ type Ledger struct {
 	seen         int64
 }
 
-// Marks show whether each product's stock and each line of the new orders is what it should be. Plain sums can't: they stay right if two products swap what was
-// taken from them. A row's mark depends on all of its values, and marks can be added up in any order.
-type Marks struct {
-	Stock int64 `json:"stock_marks"`
-	Lines int64 `json:"line_marks"`
-}
-
-func (m *Marks) stock(product, n int64) { m.Stock += mark(product) * n }
-
-func (m *Marks) line(order, number, product, quantity, price int64) {
-	m.Lines += mark(order, number, product, quantity, price)
-}
-
-// mark makes one number of a few, the same one as in oracle.py. All of this goes round at 64 bits.
-func mark(values ...int64) int64 {
-	h := uint64(0)
-	for _, v := range values {
-		h = (h ^ uint64(v)) * 0x9e3779b97f4a7c15
-		h ^= h >> 32
+// mark makes one number of a line. Marks can be added up in any order, and if any value of any line is wrong, so is the sum. Plain sums can't show that: they
+// stay right if two lines swap their numbers. It needs a good hash. With a simple one, two wrong lines can cancel each other out.
+func mark(order, number, product, quantity, price int64) int64 {
+	var b [40]byte
+	for i, v := range [...]int64{order, number, product, quantity, price} {
+		binary.LittleEndian.PutUint64(b[8*i:], uint64(v))
 	}
-	return int64(h)
+	sum := sha256.Sum256(b[:])
+	return int64(binary.LittleEndian.Uint64(sum[:]))
 }
 
-func marksOf(ctx context.Context, d DB) (m Marks, err error) {
-	err = d.Rows(ctx, m.stock, m.line)
-	return m, err
+// rowsOf is what's left of each product, and the marks of the new lines, with the names that oracle.py gives them.
+func rowsOf(ctx context.Context, d DB) (map[string]int64, error) {
+	out := map[string]int64{"line_marks": 0}
+	err := d.Rows(ctx, func(product, left int64) { out[fmt.Sprintf("stock of %d", product)] = left },
+		func(order, number, product, quantity, price int64) {
+			out["line_marks"] += mark(order, number, product, quantity, price)
+		})
+	return out, err
 }
 
 // keep takes a sample. It has random numbers of its own, so that it doesn't change what a worker asks next.
@@ -156,8 +152,13 @@ func (l *Ledger) merge(o *Ledger) {
 	l.LineQuantity += o.LineQuantity
 	l.LineValue += o.LineValue
 	l.LineProducts += o.LineProducts
-	l.Stock += o.Stock
-	l.Lines += o.Lines
+	l.LineMarks += o.LineMarks
+	if l.Taken == nil {
+		l.Taken = map[int64]int64{}
+	}
+	for product, n := range o.Taken {
+		l.Taken[product] += n
+	}
 	l.OrderIDs += o.OrderIDs
 	l.Refused += o.Refused
 	l.Unknown += o.Unknown
@@ -184,7 +185,7 @@ type Worker struct {
 
 func newWorker(w *Work, c Client, index, of int, seed uint64) *Worker {
 	return &Worker{Work: w, c: c, index: int64(index), of: int64(of),
-		r: rand.New(rand.NewPCG(seed, uint64(index)+1)), ledger: Ledger{Updated: map[int64]string{}}}
+		r: rand.New(rand.NewPCG(seed, uint64(index)+1)), ledger: Ledger{Updated: map[int64]string{}, Taken: map[int64]int64{}}}
 }
 
 var errNoneLeft = errors.New("there are no more orders to delete")
@@ -200,7 +201,7 @@ func (p *Points[Q]) pick(w *Worker, mixed bool) Point[Q] {
 
 // do runs one request. wrong is a description of a wrong answer, or "".
 func (w *Worker) do(ctx context.Context, workload string) (wrong string, err error) {
-	return w.ask(ctx, workload, false)
+	return orWrong(w.ask(ctx, workload, false))
 }
 
 func (w *Worker) ask(ctx context.Context, workload string, mixed bool) (wrong string, err error) {
@@ -381,8 +382,8 @@ func (w *Worker) placeOrder(ctx context.Context, o Order, items []Item) (string,
 	w.ledger.LineValue += want
 	w.ledger.LineProducts += products
 	for i, it := range items {
-		w.ledger.stock(it.Product, it.Quantity)
-		w.ledger.line(o.ID, int64(i+1), it.Product, it.Quantity, w.prices[it.Product])
+		w.ledger.Taken[it.Product] += it.Quantity
+		w.ledger.LineMarks += mark(o.ID, int64(i+1), it.Product, it.Quantity, w.prices[it.Product])
 	}
 	w.ledger.keep(savedOrder{o, items})
 	if total != want {

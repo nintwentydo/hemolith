@@ -46,8 +46,6 @@ A_FEW = ["order_by_id", "insert_order", "friends_of_friends"]
 # Two figures that are closer than this say nothing. It's a rule of thumb, and the page says where it comes from.
 MEANS_NOTHING = {"reads": 0.20, "writes": 0.50}
 MOST_FAILED = 0.001  # if more of its requests failed than that, a figure is void
-# What it means if the marks after a write aren't what they should be. The numbers themselves say nothing.
-MARKS = {"stock_marks": "some product doesn't have the stock that its orders left", "line_marks": "some new order line isn't what was ordered"}
 # If any of these isn't the same before and now, no two figures can be compared.
 SAME = {"size": "size of the data", "data": "data", "questions": "questions", "limit": "time limit for a request", "server_cores": "server cores", "client_cores": "client cores"}
 LONGEST_TURN = 290  # seconds. The timing lock may be held for five minutes at most
@@ -701,7 +699,7 @@ class Bench:
     def balance(self, db, data, ledger):
         """After writing: do the counts, the sums, each product's stock and each new line match what the client was told, and can a sample be read back?"""
         quick = self.args.size == "large"  # adding up every loaded row again would take too long there, so only count those and add up the new ones
-        got = {k: v for what in ("changes" if quick else "totals", "marks") for k, v in self.ask(db, what, data=data, cores=self.args.work_cores).items()}
+        got = {k: v for what in ("changes" if quick else "totals", "rows") for k, v in self.ask(db, what, data=data, cores=self.args.work_cores).items()}
         want = json.loads(capture(["taskset", "-c", self.args.work_cores, "python3", os.path.join(self.tools, "oracle.py"), "after", "--csv", self.csv, "--pool", self.pool, "--ledger", ledger,
                                    *(["--changes"] if quick else [])], seconds=MOST_SECONDS[self.size]))
         back = self.ask(db, "readback", "-ledger", ledger, data=data)
@@ -775,20 +773,26 @@ def still_climbing(settling):
 
 
 def failures(m):
-    """How many requests failed, and their share of all."""
-    n = max(m["errors"], m["timeouts"])
-    return n, n / max(1, n + sum(r["requests"] for r in m["repeats"] + (m.get("thrown_away") or [])))
+    """How many requests failed while it was timed, and while it warmed up. And their share of all, in the worse of the two."""
+    warm = m.get("warming") or {"errors": 0, "timeouts": 0, "requests": 0}  # older results only have it in the client's output
+    timed, before = (max(x["errors"], x["timeouts"]) for x in (m, warm))
+    answered = sum(r["requests"] for r in m["repeats"] + (m.get("thrown_away") or []))
+    return timed, before, max(n / max(1, n + good) for n, good in ((timed, answered), (before, warm["requests"])))
 
 
 def why_void(m, balance):
     """Why nobody may use a figure. A mistake in our own client can do any of these too."""
     silent = sum(r["requests"] == 0 for r in m["repeats"] + (m.get("thrown_away") or []))
     out = [f"{m['wrong']} wrong answers"] if m["wrong"] else []
-    failed, share = failures(m)
-    out += [f"{failed} requests failed, which is more than one in a thousand"] if share > MOST_FAILED else []
+    out += [f"{wrong} wrong answers while it warmed up"] if (wrong := (m.get("warming") or {}).get("wrong")) else []
+    timed, before, share = failures(m)
+    out += [f"{timed} requests failed, and {before} while it warmed up, which is more than one in a thousand"] if share > MOST_FAILED else []
     if balance:
-        out += [words for k, words in MARKS.items() if k in balance["off_by"]]
-        off = {k: n for k, n in balance["off_by"].items() if k not in MARKS}
+        off = dict(balance["off_by"])
+        out += ["some new order line isn't what was ordered"] if off.pop("line_marks", 0) else []  # that number says nothing by itself
+        stock = [k.removeprefix("stock of ") for k in off if k.startswith("stock of ")]
+        out += [f"{len(stock)} products have the wrong stock, such as number {stock[0]}"] if stock else []
+        off = {k: n for k, n in off.items() if not k.startswith("stock of ")}
         out += [f"counts are off by {off}"] if off else []
         out += [f"{balance['wrong_rows']} rows were wrong when they were read back"] if balance["wrong_rows"] else []
         out += [f"nobody knows what became of {balance['unknown']} writes"] if balance["unknown"] else []
@@ -802,8 +806,11 @@ def notes_on(m):
         return []
     most = lambda *keys: max(sum(r.get(k) or 0 for k in keys) for r in m["repeats"])
     settled, out = m.get("settling") or [], []
-    if failed := failures(m)[0]:
-        out.append(f"{failed} requests failed, and {m['timeouts']} of them had no answer in time")
+    timed, before, _ = failures(m)
+    if timed:
+        out.append(f"{timed} requests failed, and {m['timeouts']} of them had no answer in time")
+    if before:
+        out.append(f"{before} requests failed while it warmed up")
     # Its cores can also be full of other programs' work. SQLite's own work is in the client's figure
     if m["client_cores_allowed"] and max(most("client_cores"), most("client_cores_busy")) > 0.8 * m["client_cores_allowed"] and m["database"] != "sqlite":
         out.append("the client's cores were full, so it may have been the limit")
@@ -898,7 +905,7 @@ def way(m):
 
 def change(old, new, write_):
     """How much faster or slower, and a word for it if that's enough to say something. A request that failed may have been a quick one, so then nobody can say."""
-    if not old or not new or old["void"] or new["void"] or not speed(old) or not speed(new) or way(old) != way(new) or failures(old)[0] or failures(new)[0]:
+    if not old or not new or old["void"] or new["void"] or not speed(old) or not speed(new) or way(old) != way(new) or any(failures(old) + failures(new)):
         return "–", ""
     x, y = speed(old), speed(new)
     word = "" if max(x, y) / min(x, y) - 1 <= MEANS_NOTHING["writes" if write_ else "reads"] else "faster" if y > x else "SLOWER"
@@ -961,7 +968,7 @@ def page(run, before=None):
                 by, word = change(o, x, w in writes)
                 rows[-1] += [cell(o), cell(x), by, word]
                 changes[db] += [(f"{db} {w} with {clients([n])} {by}", word)] if by != "–" else []
-                unsure += [f"{db} {w} with {clients([n])}"] if o and x and not o["void"] and not x["void"] and (failures(o)[0] or failures(x)[0]) else []
+                unsure += [f"{db} {w} with {clients([n])}"] if o and x and not o["void"] and not x["void"] and any(failures(o) + failures(x)) else []
     if before:
         theirs, mine = ((r["databases"].get(OURS) or {}) for r in (before, run))
         if other := [words for k, words in (("image", "base image"), ("settings_files", "settings or queries")) if theirs.get(k) != mine.get(k)] + (["options"] if before["options"] != run["options"] else []):
@@ -992,8 +999,8 @@ def page(run, before=None):
         if w in run["wanted"][db]:
             waits.append([f"{db} {w}, {n}", *(x for r in ([old, new] if before else [new]) for x in writing(r.get((db, w, n))))])
     if waits:
-        out += ["**The writes: how many orders there were when the timing began, and the longest waits.** Before that, each database had written for as long as it took to warm up, so they don't "
-                "all start with as many. A stop is a second or more in which no client got an answer. With one client, it only counts if it's ten times the usual wait.", "",
+        out += ["**The writes: how many orders there were when the timing began, and the longest waits.** Each database had already written for as long as it took to warm up, and a "
+                "faster one also writes more while it's timed. So the writes are drawn in the same way for all, but the IDs, times and statuses differ, and so does the number of orders. A stop is a second or more in which no client got an answer. With one client, it only counts if it's ten times the usual wait.", "",
                 *table(["", *(name + when for when in ((" before", " now") if before else ("",)) for name in ("orders", "slowest", "stops"))], waits)]
     loads = [(f"{db}{when}", r["databases"][db]["load"]) for db in dbs for when, r in ((" before", before), (" now" if before else "", run)) if r and (r["databases"].get(db) or {}).get("load")]
     if loads:

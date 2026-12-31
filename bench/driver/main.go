@@ -21,7 +21,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: driver spec|gen|wait|load|totals|changes|marks|settings|ask|rules|commits|time|readback|stub [flags]")
+		fmt.Fprintln(os.Stderr, "usage: driver spec|gen|wait|load|totals|changes|rows|settings|ask|rules|commits|time|readback|stub [flags]")
 		os.Exit(2)
 	}
 	debug.SetGCPercent(400)
@@ -159,12 +159,12 @@ func run(command string, args []string) error {
 			return err
 		}
 		return printJSON(t)
-	case "marks":
-		m, err := marksOf(ctx, d)
+	case "rows":
+		r, err := rowsOf(ctx, d)
 		if err != nil {
 			return err
 		}
-		return printJSON(m)
+		return printJSON(r)
 	case "settings":
 		s, err := d.Settings(ctx)
 		if err != nil {
@@ -311,7 +311,7 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 				return fmt.Errorf("%s with %d clients: %w", w, n, err)
 			}
 			m.Settling, m.SettlingStops, m.PoolBytes, m.Flush = warmed[w].stretches, warmed[w].stops, int64(mem.HeapAlloc), flush
-			m.blame(warmed[w].wrong) // a database that got something wrong while it warmed up isn't to be trusted afterwards
+			m.Warming.merge(warmed[w].warming)
 			results = append(results, m)
 			fmt.Printf("RESULT %s %d clients: %.0f/s, p50 %.0f us, p99 %.0f us, wrong %d, errors %d\n", w, n, median(m.Repeats), m.P50, m.P99, m.Wrong, m.Errors)
 			if m.StoppedEarly {
@@ -618,6 +618,7 @@ func askPool[R interface{ question(string) []any }](cs []Client, rows []R, out, 
 			wg.Go(func() {
 				for j := int(next.Add(1)) - 1; j < len(block); j = int(next.Add(1)) - 1 {
 					a, bad, err := ask(c, block[j])
+					bad, err = orWrong(bad, err)
 					heard.came()
 					if err != nil || bad != "" { // with an error there's no answer that could be wrong
 						mu.Lock()

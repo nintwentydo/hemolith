@@ -22,7 +22,7 @@ func plantMistake(ctx context.Context, d DB, name string) (DB, error) {
 	switch name {
 	case "wrong-answer", "lost-write", "half-order", "lost-update", "busy-client", "oversell", "slow-start", "swapped-lines":
 		return &plantedDB{DB: d, name: name, start: time.Now()}, nil
-	case "wrong-tie", "date-left-out", "day-too-early", "wrong-product", "wrong-stock":
+	case "wrong-tie", "date-left-out", "day-too-early", "wrong-product", "wrong-stock", "no-row":
 		return d, breakQueries(ctx, d, name)
 	}
 	return nil, fmt.Errorf("unknown mistake %q", name)
@@ -31,6 +31,19 @@ func plantMistake(ctx context.Context, d DB, name string) (DB, error) {
 // breakQueries makes a mistake inside the adapter's own queries, the way a person writing them might.
 func breakQueries(ctx context.Context, d DB, name string) error {
 	const lowestFirst, highestFirst = "id ASC", "id DESC"
+	if name == "no-row" { // an answer without the row that has to be there
+		switch d := d.(type) {
+		case *pgDB:
+			d.queries["reachable_3"] += " LIMIT 0"
+			return nil
+		case *neoDB:
+			d.queries["reachable_3"] += " LIMIT 0"
+			return nil
+		case *hemolithDB:
+			d.queries["reachable_3"] += " limit 0"
+			return nil
+		}
+	}
 	switch d := d.(type) {
 	case *pgDB:
 		switch name {
