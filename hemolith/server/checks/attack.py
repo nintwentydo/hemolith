@@ -2481,10 +2481,15 @@ class Hanging:
         expect(not wrong, f"these lines shouldn't be there: {wrong}")
 
     def is_next(self, line):
-        """Whether its time had come, going by what the line before it about the same thing says."""
-        about, waited = (lambda x: re.match(r"Request \d+|Upkeep", x[2])[0]), (lambda x: int(re.search(r" for (\d+) s\.", x[2])[1]))
-        before = [waited(x) for x in self.lines[:self.lines.index(line)] if about(x) == about(line)]
-        return bool(before) and waited(line) - before[-1] >= PAUSE - 1
+        """Whether it's the reminder that had to come after the lines before it about the same thing. That has the same words, and all its
+        times are longer by at least the pause, which doubles with each line."""
+        def split(x):
+            text = re.sub(LATE + "$", "", x[2])
+            return re.sub(r"\d+ s", "", text), [int(n) for n in re.findall(r"(\d+) s", text)]
+
+        words, times = split(line)
+        before = [t for w, t in map(split, self.lines[:self.lines.index(line)]) if w == words]
+        return bool(before) and all(now - then >= PAUSE * 2 ** (len(before) - 1) for now, then in zip(times, before[-1], strict=True))
 
     def finish(self):
         for t in self.threads:
