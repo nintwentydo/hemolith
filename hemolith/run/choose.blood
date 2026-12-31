@@ -31,19 +31,40 @@ priv fn any_order() -> Order { Order { keys: [], limited: false } }
 /// Works out whether an index could give this order. Every key has to be a field of the row itself.
 priv fn wanted_order(p: Plan, order: [SortKey], columns: [u32], level: u32, limited: bool) -> Order {
     let keys: Vec<OrderField> = []
+    let seen: std.Map<u32, bool> = std.Map.new()
     for i in 0..order.len() {
         let node = order[i].value
         if p.nodes[node.to_u64()].op is .Heading(at) { node = columns[at.to_u64()] }
         match p.nodes[node.to_u64()].op {
-            .Own { level: l, field } if l == level => keys.push(OrderField { field, descending: order[i].descending }),
+            // Sorting by a field again changes nothing. This list is gone through for every index.
+            .Own { level: l, field } if l == level => if !seen.contains(field) {
+                seen.insert(field, true)
+                keys.push(OrderField { field, descending: order[i].descending })
+            },
             _ => return any_order(),
         }
     }
     Order { keys, limited }
 }
 
+/// Counts going through the indexes of a table. It can have thousands, and so can a request have small tables. This doesn't
+/// depend on whether they're used, so that a request is never refused with shortcuts and answered without.
+priv fn count_indexes(mut c: Checker, q: Asked, source: Source) needs { std.sys.Clock } fails { Stop } {
+    let number = match source {
+        .Table(t) => t,
+        .Back { table: t, .. } => t,
+        .Pair { .. } | .Edges { .. } | .Nodes { .. } | .Routes(_) => return,
+    }
+    let .Some(t) = seen_table(q, number) else { return }
+    let fields: u64 = 0
+    for i in 0..t.uniques.len() { fields += t.uniques[i].fields.len() }
+    for i in 0..t.indexes.len() { fields += t.indexes[i].fields.len() }
+    take_effort(mut c, fields / NAMES_PER_EFFORT, NOWHERE)?
+}
+
 /// Adds a loop to the plan, with its filters in the order they'll be tried and a way to find its rows.
-priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move filters: Vec<u32>, wanted: Order, reads_rows: bool) -> u32 {
+priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move filters: Vec<u32>, wanted: Order, reads_rows: bool) -> u32 needs { std.sys.Clock } fails { Stop } {
+    count_indexes(mut c, q, source)?
     let safe: Vec<bool> = [is_safe(c.plan, f, c.changed) for f in filters]
     let all_safe = true
     for ok in safe { if !ok { all_safe = false } }
@@ -122,6 +143,7 @@ priv struct Clue {
 /// What the filters say about single fields, leaving out anything that isn't safe to use.
 priv fn clues(p: Plan, q: Asked, level: u32, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool) -> Vec<Clue> {
     let found: Vec<Clue> = []
+    let missing: std.Map<u32, bool> = std.Map.new()
     for i in 0..filters.len() {
         // Rows that this one drops would have gone through the filters before it, and been refused there.
         if !safe[i] { break }
@@ -130,9 +152,9 @@ priv fn clues(p: Plan, q: Asked, level: u32, filters: Vec<u32>, safe: Vec<bool>,
         if clue(p, level, op, left, right) is .Some(c) {
             // A row with nothing in the field is neither kept nor dropped here, so the next filters still
             // see it. Finding rows by the field would miss it.
-            if all_safe || c.field == NOTHING || !can_be_missing(p, q, c.field) { found.push(c) }
+            if all_safe || c.field == NOTHING || !can_be_missing(p, q, c.field, mut missing) { found.push(c) }
         } else if clue(p, level, flipped(op), right, left) is .Some(c) {
-            if all_safe || c.field == NOTHING || !can_be_missing(p, q, c.field) { found.push(c) }
+            if all_safe || c.field == NOTHING || !can_be_missing(p, q, c.field, mut missing) { found.push(c) }
         }
     }
     found
@@ -159,7 +181,15 @@ priv fn flipped(op: hemolith.query.CompareOp) -> hemolith.query.CompareOp {
     }
 }
 
-priv fn can_be_missing(p: Plan, q: Asked, field: u32) -> bool {
+/// `known` keeps the answers, because a request can have thousands of filters on a table with thousands of fields.
+priv fn can_be_missing(p: Plan, q: Asked, field: u32, mut known: std.Map<u32, bool>) -> bool {
+    if known.lookup(field) is .Some(before) { return before }
+    let found = is_optional(p, q, field)
+    known.insert(field, found)
+    found
+}
+
+priv fn is_optional(p: Plan, q: Asked, field: u32) -> bool {
     let f: view PlanField = p.fields[field.to_u64()]
     let .Some(t) = seen_table(q, f.table) else { return true }
     let .Some(found) = t.field(f.slot) else { return true }
@@ -180,20 +210,21 @@ priv fn choose(c: Checker, q: Asked, level: u32, source: Source, filters: Vec<u3
         }
     }
     let .Some(t) = seen_table(q, table) else { return .All }
+    let on = clues_by_slot(c.plan, known)
     let best: Option<IndexWay> = .None
     let best_score: u64 = 0
     for i in 0..t.uniques.len() {
         // Both ends of a two-way link are sorted before they go in a key, so its order means nothing here.
         if t.either_way(t.uniques[i]).is_some() { continue }
         let fields = [hemolith.schema.IndexField { slot, descending: false } for slot in t.uniques[i].fields]
-        let (score, way) = try_index(c.plan, t, t.uniques[i].number, fields, known, link, wanted)
+        let (score, way) = try_index(c.plan, t, t.uniques[i].number, fields, on, link, wanted)
         if score > best_score {
             best_score = score
             best = .Some(move way)
         }
     }
     for i in 0..t.indexes.len() {
-        let (score, way) = try_index(c.plan, t, t.indexes[i].number, t.indexes[i].fields, known, link, wanted)
+        let (score, way) = try_index(c.plan, t, t.indexes[i].number, t.indexes[i].fields, on, link, wanted)
         if score > best_score {
             best_score = score
             best = .Some(move way)
@@ -203,8 +234,10 @@ priv fn choose(c: Checker, q: Asked, level: u32, source: Source, filters: Vec<u3
     // more than that.
     if best_score <= ONE_FIELD {
         if link is .Some(_) { return .All }
+        let tried: std.Map<u32, bool> = std.Map.new()
         for i in 0..known.len() {
-            if known[i].op is .Equal && known[i].field != NOTHING {
+            if known[i].op is .Equal && known[i].field != NOTHING && !tried.contains(known[i].field) {
+                tried.insert(known[i].field, true)
                 if reference_index(c.plan, t, known[i].field) is .Some(index) { return .ByLink { index, target: known[i].value } }
             }
         }
@@ -234,7 +267,7 @@ priv fn reference_index(p: Plan, t: hemolith.schema.Table, field: u32) -> Option
 priv const ONE_FIELD: u64 = 4
 
 /// How much an index helps, and how to use it. 0 is not at all.
-priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemolith.schema.IndexField], known: Vec<Clue>, link: Option<Clue>, wanted: Order) -> (u64, IndexWay) {
+priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemolith.schema.IndexField], on: std.Map<u16, SlotClues>, link: Option<Clue>, wanted: Order) -> (u64, IndexWay) {
     let way = IndexWay { index: number, equal: [], above: .None, below: .None, next: NOTHING, next_descending: false, backwards: false, sorted: false }
     let has_link = false
     let at: u64 = 0
@@ -242,7 +275,7 @@ priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemol
         let found: Option<Clue> = .None
         if link is .Some(l) { if p.fields[l.field.to_u64()].slot == fields[at].slot { found = .Some(l) } }
         if found is .Some(_) { has_link = true }
-        if found is .None { found = clue_on(p, known, fields[at].slot, true) }
+        if found is .None { if on.lookup(fields[at].slot) is .Some(clues) { found = clues.equal } }
         let .Some(clue) = found else { break }
         way.equal.push(KeyPart { field: clue.field, value: clue.value, descending: fields[at].descending })
         at += 1
@@ -250,15 +283,10 @@ priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemol
     if link is .Some(_) && !has_link { return (0, way) }
     let score = at * ONE_FIELD
     if at < fields.len() {
-        for i in 0..known.len() {
-            if known[i].field == NOTHING || p.fields[known[i].field.to_u64()].slot != fields[at].slot { continue }
-            let edge = Edge { value: known[i].value, included: known[i].op is .LessEqual | .GreaterEqual }
-            match known[i].op {
-                .Greater | .GreaterEqual => if way.above is .None { way.above = .Some(edge) },
-                .Less | .LessEqual => if way.below is .None { way.below = .Some(edge) },
-                .Equal | .NotEqual => {},
-            }
-            way.next = known[i].field
+        if on.lookup(fields[at].slot) is .Some(clues) {
+            way.above = clues.above
+            way.below = clues.below
+            way.next = clues.field
         }
         way.next_descending = fields[at].descending
         if way.above.is_some() || way.below.is_some() { score += 2 }
@@ -274,12 +302,28 @@ priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemol
     (score, way)
 }
 
-priv fn clue_on(p: Plan, known: Vec<Clue>, slot: u16, equal: bool) -> Option<Clue> {
-    for i in 0..known.len() {
-        if known[i].field == NOTHING || (known[i].op is .Equal) != equal { continue }
-        if p.fields[known[i].field.to_u64()].slot == slot { return .Some(known[i]) }
+/// The first thing of each kind that the filters say about one field.
+@derive(Copy)
+priv struct SlotClues { priv field: u32, priv equal: Option<Clue>, priv above: Option<Edge>, priv below: Option<Edge> }
+
+/// What the filters say, by the field's slot. A table can have thousands of indexes and a request thousands of filters, so
+/// each index has to find what it needs without going through them all.
+priv fn clues_by_slot(p: Plan, known: Vec<Clue>) -> std.Map<u16, SlotClues> {
+    let on: std.Map<u16, SlotClues> = std.Map.new()
+    for clue in known {
+        if clue.field == NOTHING { continue }
+        let slot = p.fields[clue.field.to_u64()].slot
+        let own = on.lookup(slot) ?? SlotClues { field: clue.field, equal: .None, above: .None, below: .None }
+        let edge = Edge { value: clue.value, included: clue.op is .LessEqual | .GreaterEqual }
+        match clue.op {
+            .Equal => if own.equal is .None { own.equal = .Some(clue) },
+            .Greater | .GreaterEqual => if own.above is .None { own.above = .Some(edge) },
+            .Less | .LessEqual => if own.below is .None { own.below = .Some(edge) },
+            .NotEqual => {},
+        }
+        on.insert(slot, own)
     }
-    .None
+    on
 }
 
 /// Whether the fields after the first `from` give the order asked for, and if so whether that's by
@@ -313,47 +357,48 @@ priv fn gives_order(p: Plan, t: hemolith.schema.Table, fields: [hemolith.schema.
 
 /// Turns filters that only look at one end of a route into a search for the rows it can start or end at,
 /// so a walk only goes from there. The filters still look at every route it finds.
-priv fn pin_ends(mut c: Checker, q: Asked, move source: Source, filters: Vec<u32>) -> Source {
+priv fn pin_ends(mut c: Checker, q: Asked, move source: Source, filters: Vec<u32>) -> Source needs { std.sys.Clock } fails { Stop } {
     match move source {
         .Routes(found) => {
             let r = move found
             let all_safe = true
             for i in 0..filters.len() { if !is_safe(c.plan, filters[i], c.changed) { all_safe = false } }
-            r.starts = pin_one(mut c, q, .Start, r.start.table, filters, all_safe)
-            r.ends = pin_one(mut c, q, .End, r.end.table, filters, all_safe)
+            r.starts = pin_one(mut c, q, .Start, r.start.table, filters, all_safe)?
+            r.ends = pin_one(mut c, q, .End, r.end.table, filters, all_safe)?
             .Routes(move r)
         },
         other => move other,
     }
 }
 
-priv fn pin_one(mut c: Checker, q: Asked, part: RoutePart, table: u32, filters: Vec<u32>, all_safe: bool) -> u32 {
+priv fn pin_one(mut c: Checker, q: Asked, part: RoutePart, table: u32, filters: Vec<u32>, all_safe: bool) -> u32 needs { std.sys.Clock } fails { Stop } {
     let moved: Vec<u32> = []
+    let missing: std.Map<u32, bool> = std.Map.new()
     for i in 0..filters.len() {
         if !is_safe(c.plan, filters[i], c.changed) { break }
         if c.plan.nodes[filters[i].to_u64()].reads == NOTHING { continue }
         // A route it can't answer for isn't kept, but the filters after it still see it.
-        if !all_safe && !is_known(c.plan, q, filters[i]) { continue }
+        if !all_safe && !is_known(c.plan, q, filters[i], mut missing) { continue }
         if move_to_row(mut c, filters[i], part) is .Some(node) { moved.push(node) }
     }
     if moved.is_empty() { return NOTHING }
     // The walk hasn't begun when this runs, so level 0 is free for the row at this end.
-    add_loop(mut c, q, 0, .Table(table), move moved, any_order(), true)
+    add_loop(mut c, q, 0, .Table(table), move moved, any_order(), true)?
 }
 
 /// Whether an expression always has a value, whatever row it's asked about.
-priv fn is_known(p: Plan, q: Asked, id: u32) -> bool {
+priv fn is_known(p: Plan, q: Asked, id: u32, mut missing: std.Map<u32, bool>) -> bool {
     match p.nodes[id.to_u64()].op {
         .Constant(at) => return !(p.constants.items[at.to_u64()] is .Missing),
         .Row(_) | .OwnId(_) | .IsNull { .. } => return true,
         .Part { part, .. } => return part is .Start | .End,
-        .Own { field, .. } | .Through { field, .. } => if can_be_missing(p, q, field) { return false },
+        .Own { field, .. } | .Through { field, .. } => if can_be_missing(p, q, field, mut missing) { return false },
         .ThroughId(_) | .Compare { .. } | .Not(_) | .Every { .. } | .Either { .. } => {},
         _ => return false,
     }
     let inside: Vec<u32> = []
     parts(p, id, mut inside)
-    for i in 0..inside.len() { if !is_known(p, q, inside[i]) { return false } }
+    for i in 0..inside.len() { if !is_known(p, q, inside[i], mut missing) { return false } }
     true
 }
 

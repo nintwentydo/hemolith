@@ -145,12 +145,12 @@ priv fn literal(mut c: Checker, q: Asked, l: hemolith.query.Literal, at: hemolit
     }
 }
 
-priv fn check_id(mut c: Checker, id: std.Uuid, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
+priv fn check_id(mut c: Checker, id: std.Uuid, at: hemolith.query.Span) fails { Stop } {
     if !hemolith.value.is_v7(id) { fail refuse(mut c, .BadValue, at, "'${id.text()}' isn't a row's ID. An ID is a UUIDv7.") }
 }
 
 /// Which parameter has this name.
-priv fn sent_number(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.query.Span) -> u64 needs { std.sys.Clock } fails { Stop } {
+priv fn sent_number(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.query.Span) -> u64 fails { Stop } {
     let (_, place) = param_place(q.params, name.text)
     place ?? fail refuse(mut c, .UnknownParam, at, "There's no value for $$${name.text}. ${suggest(name.text, q.params.names)}")
 }
@@ -203,15 +203,20 @@ priv fn new_param(mut c: Checker, q: Asked, name: hemolith.query.Name, sent: Par
         .Exact(v) => exact_param(mut c, name.text, v, at)?,
         .Choice(text) => constant(mut c, .Text(text.clone()), .Enum(NOTHING), .Choice, at)?,
         .Row { table, id } => {
-            if table is .Some(wanted) { return named_param(mut c, q, name.text, wanted, id, at)? }
+            if table is .Some(wanted) {
+                let number = param_table(mut c, q, name.text, wanted, at)?
+                return named_param(mut c, number, id, at)?
+            }
             check_id(mut c, id, at)?
             constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)?
         },
         .RowOrJson { table, id: text, .. } => {
+            // If both are wrong, it's the table that's refused.
+            let number = param_table(mut c, q, name.text, table, at)?
             let id = hemolith.value.read_uuid(text) catch {
                 hemolith.value.Error { .. } => fail refuse(mut c, .BadValue, at, "'${shorten(text)}' isn't a row's ID. An ID is a UUIDv7.")
             }
-            named_param(mut c, q, name.text, table, id, at)?
+            named_param(mut c, number, id, at)?
         },
         .Unusable(why) => fail refuse(mut c, .BadValue, at, "The value of $$${name.text} $why."),
     }
@@ -219,17 +224,22 @@ priv fn new_param(mut c: Checker, q: Asked, name: hemolith.query.Name, sent: Par
 
 priv fn json_param(mut c: Checker, name: str, text: str, at: hemolith.query.Span) -> Found needs { std.sys.Clock } fails { Stop } {
     no_bare_null(mut c, text, at)?
-    let v = hemolith.value.read_json(text.clone()) catch { e => fail refuse(mut c, .BadValue, at, "$$$name doesn't work. ${e.message()}") }
+    let v = hemolith.value.read_json(text) catch { e => fail refuse(mut c, .BadValue, at, "$$$name doesn't work. ${e.message()}") }
     constant(mut c, v, .Json, .Param, at)?
 }
 
-/// A row's ID that came with its table's name.
-priv fn named_param(mut c: Checker, q: Asked, name: str, table: str, id: std.Uuid, at: hemolith.query.Span) -> Found needs { std.sys.Clock } fails { Stop } {
+/// The table that a parameter named.
+priv fn param_table(mut c: Checker, q: Asked, name: str, table: str, at: hemolith.query.Span) -> u32 fails { Stop } {
     let .Some(t) = seen_table_named(q, table) else {
         fail refuse(mut c, .UnknownTable, at, "$$$name is a row of '${shorten(table)}', and there's no table called that. ${suggest(table, seen_tables(q))}")
     }
+    t.number
+}
+
+/// A row's ID that came with its table's name.
+priv fn named_param(mut c: Checker, table: u32, id: std.Uuid, at: hemolith.query.Span) -> Found needs { std.sys.Clock } fails { Stop } {
     check_id(mut c, id, at)?
-    constant(mut c, .Reference(hemolith.value.RowRef { table: t.number, id }), .TableAndId([t.number]), .Named, at)?
+    constant(mut c, .Reference(hemolith.value.RowRef { table, id }), .TableAndId([table]), .Named, at)?
 }
 
 /// A parameter that came with its type. It acts like the same value written out in the request.
@@ -256,7 +266,7 @@ priv fn exact_param(mut c: Checker, name: str, v: hemolith.value.Value, at: hemo
 priv fn is_bare_null(text: str) -> bool { text.trim() == "null" }
 
 /// A missing field and a JSON null would look the same in an answer, so JSON can't be only a null.
-priv fn no_bare_null(mut c: Checker, text: str, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
+priv fn no_bare_null(mut c: Checker, text: str, at: hemolith.query.Span) fails { Stop } {
     if is_bare_null(text) {
         fail refuse(mut c, .BadValue, at, "JSON can't be a bare null here. Leave the field out if it's missing, or write null without quotes.")
     }
@@ -526,7 +536,7 @@ priv fn sign_of(op: hemolith.query.MathOp) -> str {
 }
 
 /// The type of one step of a sum. `+` and `-` keep the larger number of places, and `*` adds them.
-priv fn sum_type(mut c: Checker, q: Asked, op: hemolith.query.MathOp, a: Type, b: Type, at: hemolith.query.Span) -> Type needs { std.sys.Clock } fails { Stop } {
+priv fn sum_type(mut c: Checker, q: Asked, op: hemolith.query.MathOp, a: Type, b: Type, at: hemolith.query.Span) -> Type fails { Stop } {
     if a is .Float || b is .Float {
         if (a is .Float | .Null) && (b is .Float | .Null) { return .Float }
         let exact = if a is .Float { a_kind(q, b) } else { a_kind(q, a) }

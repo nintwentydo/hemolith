@@ -105,6 +105,7 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
         for i in 0..tables.len() { if hides(q, tables[i]) { fail out_of_sight(mut c, q, at) } }
     }
     if tables.len() != 1 && is_id && !c.in_rule {
+        count_tables(mut c, tables.len(), at)?
         for i in 0..tables.len() { might_name(mut c, tables[i]) }
         // It holds the table and the ID itself, so this reads as little as the ID of any other reference.
         let node = add_over(mut c, .ThroughId(base.node), at, base.node, c.changed)
@@ -189,7 +190,7 @@ priv fn end_table(p: Plan, field: u32) -> u32 {
     }
 }
 
-priv fn route_member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name, at: hemolith.query.Span) -> Named needs { std.sys.Clock } fails { Stop } {
+priv fn route_member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name, at: hemolith.query.Span) -> Named fails { Stop } {
     let level: u32 = if c.plan.nodes[base.node.to_u64()].op is .Row(l) { l } else { 0 }
     let .Route(r) = c.levels[level.to_u64()].row else { fail refuse(mut c, .UnknownField, at, "That isn't a route.") }
     if r.whole && name.text == "edges" {
@@ -253,7 +254,7 @@ priv const MOST_DEPTH: u32 = 1_128
 priv const NOWHERE: hemolith.query.Span = hemolith.query.Span { start: 0, end: 0 }
 
 /// Refuses a small table where a single value or row is needed. `then` is the name after the dot.
-priv fn one_value(mut c: Checker, q: Asked, move found: Named, then: Option<str>) -> Found needs { std.sys.Clock } fails { Stop } {
+priv fn one_value(mut c: Checker, q: Asked, move found: Named, then: Option<str>) -> Found fails { Stop } {
     match move found {
         .Value(f) => move f,
         .Rows(rows) => {
@@ -267,7 +268,7 @@ priv fn one_value(mut c: Checker, q: Asked, move found: Named, then: Option<str>
 }
 
 /// Refuses anything but a simple value.
-priv fn plain(mut c: Checker, q: Asked, f: Found, doing: str) needs { std.sys.Clock } fails { Stop } {
+priv fn plain(mut c: Checker, q: Asked, f: Found, doing: str) fails { Stop } {
     if !f.is_route && !(f.kind is .Row(_)) { return }
     let words = said(q, f.at)
     let example = if f.is_route { "hops" } else { example_field(q, f.kind) }
@@ -287,12 +288,12 @@ priv fn example_field(q: Asked, t: Type) -> str {
 }
 
 /// Refuses what only `distinct` or `group by` couldn't use.
-priv fn different(mut c: Checker, q: Asked, f: Found, doing: str) needs { std.sys.Clock } fails { Stop } {
+priv fn different(mut c: Checker, q: Asked, f: Found, doing: str) fails { Stop } {
     plain(mut c, q, f, doing)?
     if !can_differ(f.kind) { fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, and $doing can't use one.") }
 }
 
-priv fn sortable(mut c: Checker, q: Asked, f: Found, doing: str) needs { std.sys.Clock } fails { Stop } {
+priv fn sortable(mut c: Checker, q: Asked, f: Found, doing: str) fails { Stop } {
     different(mut c, q, f, doing)?
     if f.kind is .TableAndId(_) { fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}. Nothing says which table comes first, so $doing can't use one.") }
 }

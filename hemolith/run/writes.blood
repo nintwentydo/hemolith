@@ -34,7 +34,7 @@ priv fn update(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, s
     split(c.plan, node, mut filters)
     let (_, values, order) = assignments(mut c, q, t, sets, false)?
     let ones = early_ones(c.plan, first_node)
-    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)
+    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)?
     UpdateStep { ones, table: table_plan(mut c, q, t)?, one, body, values, order, at: name.span }
 }
 
@@ -47,7 +47,7 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
     let node = condition(mut c, q, filter)?
     split(c.plan, node, mut filters)
     let ones = early_ones(c.plan, first_node)
-    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)
+    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)?
     DeleteStep { ones, table: t.number, one, body, cleared: reach(mut c, q, t.number, name.span)?, at: name.span }
 }
 
@@ -244,6 +244,8 @@ priv fn new_table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> Ta
     might_name(mut c, t.number)
     for i in 0..t.fields.len() { if t.fields[i].kind is .Reference(targets) { for to in targets { might_name(mut c, to) } } }
     let slots = t.slots()
+    // It has a place for each slot, and a table can have thousands whose fields are gone.
+    take_effort(mut c, slots.len().saturating_mul(EFFORT_PER_KEPT), NOWHERE)?
     let before: Vec<hemolith.value.Value> = Vec.with_capacity(slots.len())
     for _ in 0..slots.len() { before.push(.Missing) }
     let starts: Vec<u32> = Vec.filled(slots.len(), NOTHING)

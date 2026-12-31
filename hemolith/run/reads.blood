@@ -60,8 +60,8 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
     let columns_safe = true
     for i in 0..columns.len() { if !is_safe(c.plan, columns[i], c.changed) { columns_safe = false } }
     let has_order = !order.is_empty()
-    if c.shortcuts { source = pin_ends(mut c, q, move source, filters) }
-    let body = add_loop(mut c, q, 0, move source, move filters, wanted, true)
+    if c.shortcuts { source = pin_ends(mut c, q, move source, filters)? }
+    let body = add_loop(mut c, q, 0, move source, move filters, wanted, true)?
     let done: view Loop = c.plan.loops[body.to_u64()]
     let in_order = !has_order || done.way is .ByIndex(IndexWay { sorted: true, .. })
     let stops_early = c.shortcuts && !gathers && limit.is_some() && in_order && done.all_safe && columns_safe
@@ -195,7 +195,7 @@ priv fn varies(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop {
 }
 
 /// A table by name, or a refusal that suggests one.
-priv fn table_at(mut c: Checker, q: Asked, name: hemolith.query.Name) -> view hemolith.schema.Table from { q } needs { std.sys.Clock } fails { Stop } {
+priv fn table_at(mut c: Checker, q: Asked, name: hemolith.query.Name) -> view hemolith.schema.Table from { q } fails { Stop } {
     if seen_table_named(q, name.text) is .Some(t) { return t }
     fail refuse(mut c, .UnknownTable, name.span, "There's no table called '${name.text}'. ${suggest(name.text, seen_tables(q))}")
 }
@@ -256,7 +256,11 @@ priv fn cost_at(mut c: Checker, q: Asked, t: hemolith.schema.Table, name: hemoli
     }
     let held = false
     if f.kind is .Int && !f.optional {
-        for i in 0..t.checks.len() { if keeps_positive(t.checks[i].text, f.name) { held = true } }
+        for i in 0..t.checks.len() {
+            if held { break }
+            take_effort(mut c, t.checks[i].text.len(), name.span)?
+            held = keeps_positive(t.checks[i].text, f.name)
+        }
     }
     if !held {
         fail refuse(mut c, .BadCost, name.span, "cheapest needs a cost that's always there and never negative. Make '${f.name}' a required int with check (${f.name} >= 0).")

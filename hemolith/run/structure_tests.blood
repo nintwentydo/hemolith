@@ -321,8 +321,14 @@ test "a table that's made later in the request is the same as one that's made st
             let table: str = if first.contains("Road") { "Road" } else if first.contains("Sign") { "Sign" } else { "Old" }
             let straight = structure_after(old, "$first; $city")?
             for between in ["insert into Old set n = 2", "select count(*) as n from $table", "create table Else (n int); select n from Else", "delete from $table where true", "update Old set n = 3 where true; alter table Old add column m int optional; select m from Old"] {
-                let wanted = if between.contains("Else") { structure_after(old, "$first; create table Else (n int); $city")? } else if between.contains("alter") { structure_after(old, "$first; $city; $between")? } else { straight.clone() }
-                assert structure_after(old, "$first; $between; $city")? == wanted
+                let got = structure_after(old, "$first; $between; $city")?
+                if between.contains("Else") {
+                    assert got == structure_after(old, "$first; create table Else (n int); $city")?
+                } else if between.contains("alter") {
+                    assert got == structure_after(old, "$first; $city; $between")?
+                } else {
+                    assert got == straight
+                }
             }
         }
         // Two tables that point at each other, with rows in between.
@@ -361,6 +367,19 @@ test "a table can't be used before the statement that makes it" {
             ("alter table Follow alter column whom type references Person | City; $city", "unknown_table"), ("alter table Follow alter column whom type references Person | City; select count(*) as n from Chat; $city", "unknown_table"),
             // One that's there is the one that it means, even if another takes its name later.
             ("create table Ask (chat references Chat optional, n int); select n from Ask; alter table Ask drop column chat with data; drop table Chat with data; create table Chat (n int)", "fine"),
+            // The first table that's made with the name is the one it means. This says so whether or not the name was free all along.
+            ("drop table Chat with data; create table Ask (chat references Chat optional, n int); insert into Ask set n = 1; create table Chat (n int)", "fine"),
+            ("alter table Chat rename to Old; create table Ask (chat references Chat optional, n int); insert into Ask set n = 1; create table Chat (n int)", "fine"),
+            ("$city; drop table City; $pin; insert into Pin set n = 1; $city", "fine"), ("$city; alter table City rename to Town; $pin; insert into Pin set n = 1; $city", "fine"),
+            // A field or a table that's gone again still named one that never comes.
+            ("$pin; alter table Pin drop column city, drop column any", "unknown_table"), ("$pin; alter table Pin drop column city, drop column any; insert into Pin set n = 1", "unknown_table"), ("$pin; drop table Pin", "unknown_table"),
+            ("$pin; alter table Pin drop column city, drop column any; insert into Pin set n = 1; $city", "fine"), ("$pin; alter table Pin drop column city, drop column any; $city", "fine"),
+            // A new field that waits for a table doesn't let another field's type change to it.
+            ("$pin; select n from Pin; alter table Follow alter column whom type references Person | City; select n from Pin; $city", "unknown_table"),
+            ("create table Ask (chat references Chat | City optional, n int); select n from Ask; alter table Ask alter column chat type references Chat | City | Person; $city", "unknown_table"),
+            // What a table has can't be dropped before there's a table.
+            ("$pin; select n from Pin; alter table City drop named by name; $city", "unknown_table"), ("$pin; select n from Pin; alter table City drop from a to b; $city", "unknown_table"),
+            ("alter table Nowhere drop named by name", "unknown_table"), ("drop table Chat with data; alter table Chat drop named by title", "unknown_table"),
             // The name can go again before the end.
             ("$pin; select n from Pin; $city; drop table Pin with data; drop table City with data", "fine"),
         ] {
@@ -368,6 +387,86 @@ test "a table can't be used before the statement that makes it" {
             if !said.starts_with(wanted) { dbg("$text: $said") }
             assert said.starts_with(wanted)
         }
+    }
+}
+
+/// A list of commands about three tables that keep being made, dropped and renamed. Most of the names are ones that suit
+/// the command, or nearly every list would be refused.
+priv fn any_commands(mut d: PlainDice) -> Vec<str> {
+    let names = ["A", "B", "C"]
+    let there: Vec<bool> = [false, false, false]
+    let list: Vec<str> = []
+    for i in 0..3 + pick(mut d, 5) {
+        let (a, b, c) = (pick(mut d, 3), pick(mut d, 3), pick(mut d, 3))
+        let what: str = if b == c { "${names[b]} optional" } else { "${names[b]} | ${names[c]} optional" }
+        let own = names[a].clone()
+        if !there[a] && pick(mut d, 10) > 0 {
+            there[a] = true
+            list.push(if pick(mut d, 3) == 0 { "create table $own (x$i int)" } else { "create table $own (x$i int, to$i references $what)" })
+            continue
+        }
+        list.push(match pick(mut d, 5) {
+            0 | 1 => {
+                there[a] = false
+                "drop table $own"
+            },
+            2 => {
+                there[a] = false
+                there[b] = true
+                "alter table $own rename to ${names[b]}"
+            },
+            3 => "alter table $own add column also$i references $what",
+            _ => "alter table $own drop column to${pick(mut d, i + 1)}",
+        })
+    }
+    // Whatever was pointed at has to come some time.
+    for a in 0..3u64 { if !there[a] && pick(mut d, 8) > 0 { list.push("create table ${names[a]} (last int)") } }
+    list
+}
+
+/// What a request leaves behind, or the code it's refused with. The tables are in order of name, because one that's
+/// expected gets its place early.
+priv fn left_by(text: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.schema.Error } {
+    let store = store_with("create table Old (n int)")?
+    defer MemoryStore.release(move store)
+    let said = say(store, text, Params.new(), anything)
+    if !said.starts_with("changed") { return .Err(said.split(" ")[0].clone()) }
+    let printed = hemolith.schema.print(store.schema())?
+    let tables: Vec<str> = [table.clone() for table in printed.split(";")]
+    tables.sort()
+    .Ok(std.text.join(tables, ";"))
+}
+
+test "a read between two commands never changes what they do" (seed: u64) {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let d = PlainDice { state: seed * 977 }
+        let (worked, refused) = (0u64, 0u64)
+        for _ in 0..400u64 {
+            let list = any_commands(mut d)
+            let apart: str = list[0].clone()
+            for i in 1..list.len() { apart.push(if pick(mut d, 2) == 0 { "; select n from Old; " } else { "; " }); apart.push(list[i]) }
+            match (left_by(std.text.join(list, "; "))?, left_by(apart)?) {
+                (.Ok(one), .Ok(two)) => {
+                    worked += 1
+                    if one != two { dbg("$apart
+$one
+$two") }
+                    assert one == two
+                },
+                (.Err(_), .Err(_)) => refused += 1,
+                // Together, a table can go before the last field that points at it does.
+                (.Ok(_), .Err(code)) => {
+                    if code != "table_in_use" { dbg("$apart: $code") }
+                    assert code == "table_in_use"
+                },
+                (.Err(code), .Ok(_)) => {
+                    dbg("$apart: only refused without the reads, with $code")
+                    assert false
+                },
+            }
+        }
+        if worked < 20 || refused < 20 { dbg("$worked worked, $refused refused") }
+        assert worked >= 20 && refused >= 20
     }
 }
 

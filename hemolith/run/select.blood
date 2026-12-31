@@ -86,17 +86,20 @@ priv fn too_many_rows(mut r: Runner, most: u64) -> Stop {
 /// Makes the answer out of what a read kept.
 /// `hidden` is the tables that the login can't see.
 priv fn make_answer(mut r: Runner, s: ReadStep, schema: hemolith.schema.Schema, hidden: [u32], move k: Keeper, rows: Vec<u32>) -> Answer fails { Stop } {
+    let size: u64 = 0
+    for i in 0..s.headings.len() { size += s.headings[i].heading.len() + type_bytes(s.headings[i].kind) }
+    hold_other(mut r, size)?
     let columns: Vec<Column> = s.headings.clone()
     let enums: Vec<hemolith.schema.EnumType> = []
-    let named: Vec<u32> = []
+    let named: std.Map<u32, bool> = std.Map.new()
     for i in 0..columns.len() {
         add_enums(schema, columns[i].kind, mut enums)
         add_tables(columns[i].kind, mut named)
     }
-    named.sort()
-    named.dedup()
+    let numbers = named.keys()
+    numbers.sort()
     let tables: Vec<TableName> = []
-    for number in named {
+    for number in numbers {
         if has_number(hidden, number) { continue }
         if schema.table(number) is .Some(t) { tables.push(TableName { number, name: t.name.clone() }) }
     }
@@ -129,11 +132,24 @@ priv fn add_enums(schema: hemolith.schema.Schema, kind: Type, mut out: Vec<hemol
 }
 
 /// Every table that a value of this type could name.
-priv fn add_tables(kind: Type, mut out: Vec<u32>) {
+priv fn add_tables(kind: Type, mut out: std.Map<u32, bool>) {
     match kind {
-        .TableAndId(tables) => for number in tables { out.push(number) },
+        .TableAndId(tables) => for number in tables { if !out.contains(number) { out.insert(number, true) } },
         .List(items) => for i in 0..items.len() { add_tables(items[i], mut out) },
         _ => {},
+    }
+}
+
+/// What a copy of a type takes, with the lists in it.
+priv fn type_bytes(kind: Type) -> u64 {
+    let own = std.mem.size_of<Type>()
+    match kind {
+        .Id(tables) | .TableAndId(tables) | .Row(tables) => own + tables.len() * std.mem.size_of<u32>(),
+        .List(items) => {
+            for i in 0..items.len() { own += type_bytes(items[i]) }
+            own
+        },
+        _ => own,
     }
 }
 

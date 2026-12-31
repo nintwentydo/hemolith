@@ -60,32 +60,45 @@ priv fn expected_tables(s: hemolith.schema.Schema) -> Vec<u32> { [t.number for t
 /// tables can point at each other, and a request can add rows to one before it makes the other.
 priv fn look_ahead(mut c: Checker, q: Asked, mut a: Asking, commands: [hemolith.query.Statement], later: [hemolith.query.Statement]) needs { std.sys.Clock } fails { Stop } {
     if later.is_empty() { return }
-    let wanted: Vec<hemolith.query.Name> = []
-    // What the commands here make themselves, and what's been asked for.
-    let made: std.Map<str, bool> = std.Map.new()
+    let wanted: Vec<Wanted> = []
+    // The names that the commands here give to a table, or take away from one.
+    let uses: std.Map<str, NameUse> = std.Map.new()
     for i in 0..commands.len() {
         match commands[i] {
             .CreateTable(t) => {
-                made.insert(t.name.text.clone(), true)
-                for j in 0..t.fields.len() { add_targets(t.fields[j].kind, mut wanted) }
+                give_name(mut uses, t.name.text)
+                for j in 0..t.fields.len() { add_wanted(t.fields[j].kind, uses, mut wanted) }
             },
-            .AlterTable { changes, .. } => for j in 0..changes.len() {
-                match changes[j] {
-                    .RenameTable(to) => made.insert(to.text.clone(), true),
-                    .AddColumn(f) => add_targets(f.kind, mut wanted),
-                    _ => {},
+            .AlterTable { table, changes } => {
+                let own: str = table.text.clone()
+                for j in 0..changes.len() {
+                    match changes[j] {
+                        .RenameTable(to) => {
+                            free_name(mut uses, own)
+                            give_name(mut uses, to.text)
+                            own = to.text.clone()
+                        },
+                        .AddColumn(f) => add_wanted(f.kind, uses, mut wanted),
+                        _ => {},
+                    }
                 }
             },
+            .DropTable { table, .. } => free_name(mut uses, table.text),
             _ => {},
         }
     }
+    let asked: std.Map<str, bool> = std.Map.new()
     // Whether the first statement to use a name for a table makes a new one. It's only worked out if it's needed.
     let coming: std.Map<str, bool> = std.Map.new()
     let has_looked = false
-    for name in wanted {
-        if made.contains_str(name.text) { continue }
+    for w in wanted {
+        let name: view hemolith.query.Name = w.name
+        if w.then.in_use is .Some(true) || asked.contains_str(name.text) { continue }
+        // The first table that's made with the name after that is the one it means, so `schema.apply` has it, or knows
+        // that a rename got there first.
+        if name_use(uses, name.text).given > w.then.given { continue }
         take_effort(mut c, 1 + q.everything.tables().len() / NAMES_PER_EFFORT, name.span)?
-        if q.everything.table_named(name.text).is_some() { continue }
+        if w.then.in_use is .None && q.everything.table_named(name.text).is_some() { continue }
         if !has_looked {
             take_effort(mut c, later.len(), name.span)?
             for i in 0..later.len() {
@@ -101,14 +114,32 @@ priv fn look_ahead(mut c: Checker, q: Asked, mut a: Asking, commands: [hemolith.
             has_looked = true
         }
         if coming.lookup_str(name.text) is .Some(true) {
-            made.insert(name.text.clone(), true)
+            asked.insert(name.text.clone(), true)
             add(mut a, .ExpectTable(name.text.clone()), name.span)
         }
     }
 }
 
-priv fn add_targets(kind: hemolith.query.FieldKind, mut out: Vec<hemolith.query.Name>) {
-    if kind is .Reference { tables, .. } { for name in tables { out.push(name.clone()) } }
+/// What the commands so far have done with a name.
+@derive(Copy)
+priv struct NameUse {
+    /// Whether a table has it now. `.None` if no command has touched it, so it's as it was before them.
+    priv in_use: Option<bool>,
+    /// How many times a table got it.
+    priv given: u64,
+}
+
+/// A table that a new field points at, and what had been done with its name by then.
+priv struct Wanted { priv name: hemolith.query.Name, priv then: NameUse }
+
+priv fn name_use(uses: std.Map<str, NameUse>, name: str) -> NameUse { uses.lookup_str(name) ?? NameUse { in_use: .None, given: 0 } }
+
+priv fn give_name(mut uses: std.Map<str, NameUse>, name: str) { uses.insert(name.clone(), NameUse { in_use: .Some(true), given: name_use(uses, name).given + 1 }) }
+
+priv fn free_name(mut uses: std.Map<str, NameUse>, name: str) { uses.insert(name.clone(), NameUse { in_use: .Some(false), given: name_use(uses, name).given }) }
+
+priv fn add_wanted(kind: hemolith.query.FieldKind, uses: std.Map<str, NameUse>, mut out: Vec<Wanted>) {
+    if kind is .Reference { tables, .. } { for name in tables { out.push(Wanted { name: name.clone(), then: name_use(uses, name.text) }) } }
 }
 
 /// `later` is the rest of the request.
@@ -582,8 +613,8 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
         .AddNamedBy(field) => add(mut a, .SetNamedBy { table: t, field: .Some(field.text.clone()) }, field.span),
         .DropNamedBy(field) => {
             look_back(mut c, a, field.span)?
-            let named_by = table_so_far(q, a, t).named_by
-            if named_by is .None || named_by is .Some(name) && name != field.text { fail refuse(mut c, .BadRule, field.span, "$t isn't named by '${field.text}'.") }
+            let now = table_so_far(q, a, t)
+            if now.is_there && now.named_by != .Some(field.text.clone()) { fail refuse(mut c, .BadRule, field.span, "$t isn't named by '${field.text}'.") }
             add(mut a, .SetNamedBy { table: t, field: .None }, field.span)
         },
     }
@@ -627,29 +658,31 @@ priv fn kind_so_far(q: Asked, a: Asking, table: str, field: str) -> Option<hemol
 
 priv fn field_name(t: hemolith.schema.Table, slot: u16) -> str { if t.field(slot) is .Some(f) { f.name.clone() } else { "" } }
 
-/// The names in a table that a command has to give to drop something: its ends, and what it's named by.
-priv struct SoFar { priv ends: Option<hemolith.schema.NewEnds>, priv named_by: Option<str> }
+/// The names in a table that a command has to give to drop something: its ends, and what it's named by. If the table
+/// isn't there, `schema.apply` says so.
+priv struct SoFar { priv is_there: bool, priv ends: Option<hemolith.schema.NewEnds>, priv named_by: Option<str> }
 
 /// What a table has by now, after every change in this list.
 priv fn table_so_far(q: Asked, a: Asking, table: str) -> SoFar {
     // First back to where the table comes from, and what it was called then.
     let name = table.clone()
     let next = a.changes.len()
-    let now = SoFar { ends: .None, named_by: .None }
+    let now = SoFar { is_there: false, ends: .None, named_by: .None }
     let is_new = false
     while next > 0 && !is_new {
         next -= 1
         match a.changes[next] {
             .RenameTable { table: was, to } if to == name => name = was.clone(),
             .CreateTable(t) if t.name == name => {
-                now = SoFar { ends: t.ends.clone(), named_by: t.named_by.clone() }
+                now = SoFar { is_there: true, ends: t.ends.clone(), named_by: t.named_by.clone() }
                 is_new = true
                 next += 1
             },
+            .DropTable(t) if t == name => return now,
             _ => {},
         }
     }
-    if !is_new { if q.everything.table_named(name) is .Some(t) { now = as_saved(t) } }
+    if !is_new { if q.everything.table_named(name) is .Some(t) { if t.version != 0 { now = as_saved(t) } } }
     // Then forward again, change by change.
     for i in next..a.changes.len() {
         match a.changes[i] {
@@ -670,7 +703,7 @@ priv fn as_saved(t: hemolith.schema.Table) -> SoFar {
         .None => .None,
     }
     let named_by: Option<str> = if t.named_by is .Some(slot) { .Some(field_name(t, slot)) } else { .None }
-    SoFar { ends, named_by }
+    SoFar { is_there: true, ends, named_by }
 }
 
 priv fn renamed(s: SoFar, from: str, to: str) -> SoFar {
@@ -680,14 +713,16 @@ priv fn renamed(s: SoFar, from: str, to: str) -> SoFar {
         .None => .None,
     }
     let named_by: Option<str> = if s.named_by is .Some(field) { .Some(new_name(field, from, to)) } else { .None }
-    SoFar { ends, named_by }
+    SoFar { is_there: s.is_there, ends, named_by }
 }
 
 priv fn new_name(name: str, from: str, to: str) -> str { if name == from { to.clone() } else { name.clone() } }
 
 /// Dropping ends says which ones, and they have to be the ones the table has.
-priv fn check_ends(mut c: Checker, q: Asked, a: Asking, table: str, ends: hemolith.query.Ends, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
-    let right = match (table_so_far(q, a, table).ends, new_ends(ends)) {
+priv fn check_ends(mut c: Checker, q: Asked, a: Asking, table: str, ends: hemolith.query.Ends, at: hemolith.query.Span) fails { Stop } {
+    let now = table_so_far(q, a, table)
+    if !now.is_there { return }
+    let right = match (now.ends, new_ends(ends)) {
         (.Some(.From { start, end }), .From { start: s, end: e }) => start == s && end == e,
         (.Some(.Between { a: x, b: y, .. }), .Between { a: s, b: e, .. }) => x == s && y == e || x == e && y == s,
         _ => false,

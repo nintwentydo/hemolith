@@ -83,7 +83,7 @@ priv fn aggregate(of: hemolith.query.TotalKind) -> hemolith.value.Aggregate {
 
 // --- Totals over the statement's rows ---
 
-priv fn total_allowed(mut c: Checker, q: Asked, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
+priv fn total_allowed(mut c: Checker, q: Asked, at: hemolith.query.Span) fails { Stop } {
     let why: str = match c.totals {
         .Fine => return,
         .InWhere => "Rows are chosen before they're added up. Use having to filter a total.",
@@ -326,7 +326,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     }
     if reads != NOTHING && reads >= level { reads = NOTHING }
     let wanted = if work is .List { wanted_order(c.plan, order, [], level, limit.is_some()) } else { any_order() }
-    let body = add_loop(mut c, q, level, move table.source, move filters, wanted, reads_rows)
+    let body = add_loop(mut c, q, level, move table.source, move filters, wanted, reads_rows)?
     let number = c.plan.smalls.len().to_u32()
     let words = if work is .One { said(q, at) } else { "" }
     c.plan.smalls.push(Small { work, distinct: ask.distinct, body, args: nodes, order, limit, offset, limit_at, offset_at, words })
@@ -353,7 +353,7 @@ priv fn split(p: Plan, id: u32, mut out: Vec<u32>) {
     }
 }
 
-priv fn add_alias(mut c: Checker, q: Asked, alias: hemolith.query.Name) needs { std.sys.Clock } fails { Stop } {
+priv fn add_alias(mut c: Checker, q: Asked, alias: hemolith.query.Name) fails { Stop } {
     let top = c.levels.len() - 1
     for i in 0..top {
         if c.levels[i].alias is .Some(used) {
@@ -410,7 +410,7 @@ priv fn selected_only(mut c: Checker, q: Asked, order: [SortKey], columns: [u32]
     }
 }
 
-priv fn page(mut c: Checker, q: Asked, limit: Option<hemolith.query.Whole>, offset: Option<hemolith.query.Whole>) -> (Option<u64>, u64) needs { std.sys.Clock } fails { Stop } {
+priv fn page(mut c: Checker, q: Asked, limit: Option<hemolith.query.Whole>, offset: Option<hemolith.query.Whole>) -> (Option<u64>, u64) fails { Stop } {
     let most: Option<u64> = if limit is .Some(w) { .Some(whole(mut c, q, w, "limit", 0)?) } else { .None }
     let skip: u64 = if offset is .Some(w) { whole(mut c, q, w, "offset", 0)? } else { 0 }
     (most, skip)
@@ -420,7 +420,7 @@ priv fn page(mut c: Checker, q: Asked, limit: Option<hemolith.query.Whole>, offs
 priv fn sent_at(w: Option<hemolith.query.Whole>) -> hemolith.query.Span { if w is .Some(.Parameter(name)) { name.span } else { NOWHERE } }
 
 /// A whole number that was written out or sent.
-priv fn whole(mut c: Checker, q: Asked, w: hemolith.query.Whole, what: str, least: u64) -> u64 needs { std.sys.Clock } fails { Stop } {
+priv fn whole(mut c: Checker, q: Asked, w: hemolith.query.Whole, what: str, least: u64) -> u64 fails { Stop } {
     let (found, at): (Option<i64>, hemolith.query.Span) = match w {
         .Number(n) => (if n <= std.i64.MAX.to_u64() { .Some(n.to_i64()) } else { .None }, NOWHERE),
         .Parameter(name) => {

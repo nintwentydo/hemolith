@@ -37,6 +37,8 @@ priv struct Checker {
     priv needs: Vec<Need>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
+    /// The same ones, to find one quickly.
+    priv is_named: std.Map<u32, bool>,
     /// Why it was refused. Nearly every function here can refuse, and this keeps what they pass back small.
     priv problem: Option<Error>,
     /// Off for tests, which compare every answer with and without shortcuts.
@@ -141,6 +143,7 @@ priv fn new_checker(shortcuts: bool, cutoff: Cutoff = Cutoff {}) -> Checker {
         changed: false,
         needs: [],
         named: [],
+        is_named: std.Map.new(),
         problem: .None,
         shortcuts,
         effort_left: MOST_EFFORT,
@@ -222,7 +225,18 @@ priv fn need(mut c: Checker, action: Action, table: u32) {
 }
 
 /// Notes that a refusal could name this table, or a row of it, once the request runs.
-priv fn might_name(mut c: Checker, table: u32) { if !c.named.contains(table) { c.named.push(table) } }
+priv fn might_name(mut c: Checker, table: u32) {
+    if c.is_named.contains(table) { return }
+    c.is_named.insert(table, true)
+    c.named.push(table)
+}
+
+/// Counts a list of tables that an expression keeps. It has 4 bytes for each, in the plan and in every copy of its type.
+priv fn count_tables(mut c: Checker, tables: u64, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } { take_effort(mut c, tables.saturating_mul(EFFORT_PER_KEPT), at)? }
+
+/// What keeping a few bytes in the plan counts as, for things that a request can ask for over and over. It keeps the plan
+/// of any request to a few hundred megabytes.
+priv const EFFORT_PER_KEPT: u64 = 4
 
 // --- Building the plan ---
 

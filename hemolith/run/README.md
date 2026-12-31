@@ -72,8 +72,9 @@ insert into Team set name = 'Reds';
 create table Player (name text, team references Team)
 ```
 
-If no later statement makes it, the request is refused with `unknown_table` and nothing is
-changed. In between, a layer is given a structure with `Player` in it, with version 0 and no
+It means the first table that's made with that name after it. A table that's renamed to it
+doesn't count. If no later statement makes it, the request is refused with `unknown_table`
+and nothing is changed, even if the field is gone again by then. In between, a layer is given a structure with `Player` in it, with version 0 and no
 fields. It keeps its number when it's made.
 
 ## Stop a request
@@ -109,7 +110,8 @@ looking at the clock.
 Looking for rows costs at least one, even if there are none.
 
 **Memory** is the bytes that this request holds at once. Rows that belong to the
-database don't count, and neither does anything another request holds.
+database don't count, and neither does anything another request holds. A delete needs
+room for 16 bytes for each row that it removes or clears.
 
 Set both to fixed numbers, never to what the server can spare just then. Otherwise a
 write could be refused for good because of what someone else was doing.

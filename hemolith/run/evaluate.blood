@@ -57,7 +57,11 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
         },
         .Small(s) => small_answer(p, mut r, s, node)?,
         .Total(t) => total_answer(p, mut r, t, node.at)?,
-        .Heading(i) => r.columns[i.to_u64()],
+        // Only an answer shows a row's ID with its table. Anything that compares one wants the row itself.
+        .Heading(i) => match r.columns[i.to_u64()] {
+            .Named(to) => .Ref(to),
+            other => other,
+        },
         .Key(i) => r.keys.items[r.group * r.key_width + i.to_u64()],
     }
 }
