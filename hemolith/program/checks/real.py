@@ -35,6 +35,31 @@ def uuid7(ms=None):
     return "-".join((text[:8], text[8:12], text[12:16], text[16:20], text[20:]))
 
 
+def threads(pid):
+    """What each thread of a process is doing: its state, how long it has run, and what in Linux it waits for."""
+    found = {}
+    for task in Path(f"/proc/{pid}/task").iterdir():
+        try:
+            after_name = (task / "stat").read_text().rpartition(")")[2].split()
+            found[task.name] = (after_name[0], int(after_name[11]) + int(after_name[12]), (task / "wchan").read_text())
+        except OSError:
+            pass  # It has just ended.
+    return found
+
+
+class Patient(Client):
+    """When a request runs out of time, this looks at what the server is doing before anyone stops it. On a busy machine it may only be
+    waiting for a processor. If every thread is asleep, it really hangs."""
+
+    server = None
+
+    def post(self, *given, **headers):
+        try:
+            return super().post(*given, **headers)
+        except TimeoutError:
+            raise TimeoutError(f"no answer after {self.http.timeout} s. {self.server.look()}") from None
+
+
 def build(source=WORKSPACE, into=None):
     into = Path(into or tempfile.mkdtemp(prefix="hemolith-built-", dir=os.environ.get("CHECK_FOLDER"))) / "server"
     made = subprocess.run(["blood", "--db", str(into.parent / "db"), "build", "hemolith.program.main", "--release", "-o", str(into)],
@@ -144,7 +169,26 @@ class Real:
         return self.process.poll() is None
 
     def client(self, name="ann", timeout=30):
-        return Client(self.port, name, self.passwords[name], timeout)
+        client = Patient(self.port, name, self.passwords[name], timeout)
+        client.server = self
+        return client
+
+    def look(self):
+        """Whether the server is doing anything, going by three looks at its threads. They're kept in a file."""
+        if not self.alive():
+            return f"The server has ended with {self.process.returncode}."
+        looks = []
+        for _ in range(3):
+            looks.append(threads(self.process.pid))
+            time.sleep(0.5)
+        kept = self.folder.parent / f"threads-{self.process.pid}.txt"
+        kept.write_text("\n\n".join("\n".join(f"{task} {state} {ran} {wait}" for task, (state, ran, wait) in look.items()) for look in looks) + f"\n\n{self.log()[-3000:]}")
+        # The threads that look after the databases wake up now and then, for no time at all. One that waits for a disk or a processor
+        # is the same in every look.
+        busy_ones = [task for task in looks[0] if all(look.get(task, "S")[0] != "S" for look in looks)]
+        is_asleep = not busy_ones and sum(ran for _, ran, _ in looks[2].values()) - sum(ran for _, ran, _ in looks[0].values()) <= 2
+        busy = os.getloadavg()[0] / os.cpu_count()
+        return f"{'EVERY THREAD IS ASLEEP, so it hangs' if is_asleep else 'Some of its threads are doing something'}. See {kept}. The machine has {busy:.1f} times the work it can do."
 
     def __enter__(self):
         return self
