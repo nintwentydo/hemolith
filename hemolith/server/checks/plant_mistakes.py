@@ -786,7 +786,7 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
     ("a name in JSON counts for as much as its place in the list, without what moving that takes", S + "room.blood",
      "priv const NAME_COST: u64 = 72", "priv const NAME_COST: u64 = 24", ("blood", "hemolith/server/room_tests.blood")),
     ("a body that's refused stays in memory while its client reads why", S + "connection.blood",
-     "            shrink(mut c)\n            note_freed(shared)\n", "            note_freed(shared)\n", ("blood", "hemolith/server/connection_tests.blood")),
+     "        shrink(mut c)\n        note_freed(shared)\n", "        note_freed(shared)\n", ("blood", "hemolith/server/connection_tests.blood")),
     ("a name that's written out isn't counted", S + "room.blood",
      "if has_escape { WRITTEN_OUT_COST } else { 0 }", "if has_escape { 0 } else { 0 }", ("blood", "hemolith/server/room_tests.blood")),
     ("a body whose names need more room than there is can never get in", S + "room.blood",

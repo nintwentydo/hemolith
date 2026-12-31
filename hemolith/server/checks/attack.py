@@ -463,13 +463,11 @@ def never_a_gap(server, ann):
 def here_before_its_time_was_up(server, ann):
     """The body arrives at once, but the server only gets to it after the time is up, because the login took so long. That isn't the
     client's fault. Twice on one connection, because what counted for one request mustn't change the next."""
-    idle, h = server.client(), Hanging(server)
+    h = Hanging(server)
     s = connect(server.port)
     in_one_chunk = b"%x\r\n%s\r\n0\r\n\r\n" % (len(GOOD_BODY), GOOD_BODY)
     for body, kind in ((GOOD_BODY, b"Content-Length: %d" % len(GOOD_BODY)), (in_one_chunk, b"Transfer-Encoding: chunked")):
-        for end in ("hangs", "go"):
-            h.file("log_in", end).unlink(missing_ok=True)
-        idle.value("hang log_in")
+        h.next_hangs("log_in")
         s.sendall(post(ann, b"", kind, length=False))
         h.wait_for("log_in")
         s.sendall(body)
@@ -1305,16 +1303,19 @@ def too_many_bodies(server, ann):
 def names_need_room(server, ann):
     """JSON with very many names takes far more memory than its own length, so the server makes room for that before it reads them.
     One that needs all the room there is gets in once it's alone."""
-    names = 70_000
+    names, h = 70_000, Hanging(server)
     many = {"j": {"json": {str(i): 1 for i in range(names)}}}
     plain = {"a": "x" * len(json.dumps(many))}
     for chunked in (False, True):
         for parameters, has_names in ((plain, False), (many, True)):
-            body = query("wait 1500", parameters=parameters)
+            body = query("who", parameters=parameters)
             s = connect(server.port, 20)
+            h.next_hangs("run")
             s.sendall(post(ann, b"", b"Transfer-Encoding: chunked", length=False) + in_chunks(body, 65_536) if chunked else post(ann, body))
-            wait_until_held(server, "running")
+            # It has all it needs by then, and keeps it until it's let go.
+            h.wait_for("run")
             held = server.held()["bodies"]
+            h.let_go("run")
             # 24 bytes for each, and twice that again while the list of them moves.
             least = 3 * len(body) + (names - 10_000) * 72
             expect((held >= least) == has_names, f"{len(body)} bytes with{'' if has_names else 'out'} {names} names hold {held}, chunked: {chunked}")
@@ -1452,16 +1453,18 @@ def bodies_cost_what_is_counted(server, ann):
     many = ["".join(name) for name in itertools.islice(itertools.product("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", repeat=3), 131_000)]
     for name, names in {"131,000 names": many, "one long name that's written out": ["\n" + "x" * (MB - 100)]}.items():
         value = json.dumps(dict.fromkeys(names, 1), separators=(",", ":")).encode()
-        body = query("wait 700", parameters={"a": {"json": "here"}}).replace(b'"here"', value)
+        body = query("who", parameters={"a": {"json": "here"}}).replace(b'"here"', value)
         with Server(server.program) as fresh:
-            c = fresh.client(timeout=30)
-            c.value("who")
+            c, h = fresh.client(timeout=30), Hanging(fresh)
+            h.next_hangs("run")
             before, got = fresh.memory_now(), []
             # From here on, the most is what it has now.
             Path(f"/proc/{fresh.process.pid}/clear_refs").write_text("5")
             t = threading.Thread(target=lambda: got.append(c.send(body)))
             t.start()
-            counted = wait_until_held(fresh, "running")["bodies"]
+            h.wait_for("run")
+            counted = fresh.held()["bodies"]
+            h.let_go("run")
             t.join()
             used = fresh.memory("VmHWM") - before
             expect(code_of(got[0][1]) == "ok" and used <= counted, f"JSON with {name}: got {got[0][0]}, used {used / MB:.1f} MB, and {counted / MB:.1f} MB was counted")
@@ -2477,6 +2480,12 @@ class Hanging:
 
     def file(self, place, end):
         return self.server.folder / f"users.{place}.{end}"
+
+    def next_hangs(self, place):
+        """The next call there hangs until it's let go, also if one has hung there before."""
+        for end in ("hangs", "go"):
+            self.file(place, end).unlink(missing_ok=True)
+        self.server.client().value(f"hang {place}")
 
     def wait_until(self, what, is_true):
         begun = self.now()

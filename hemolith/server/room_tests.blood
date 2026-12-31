@@ -27,7 +27,9 @@ test "names count for more than the parameters they could be, and never for more
     assert names_cost(b"") == 0 && names_cost(std.bytes.of_str(colons(10_000))) == 0
     assert names_cost(std.bytes.of_str(colons(10_001))) == 72
     assert names_cost(std.bytes.of_str(colons(110_000))) == 7_200_000
-    assert names_cost(std.bytes.of_str(colons(200_000))) == 174_762 * 72
+    assert names_cost(std.bytes.of_str(colons(300_000))) == 209_715 * 72
+    // The most that a body can have before anyone counts them.
+    assert FEW_NAMES_BYTES / 5 * NAME_COST <= body_cost(FEW_NAMES_BYTES) - 3 * FEW_NAMES_BYTES
     // One with a backslash can be a name that's written out without it.
     assert names_cost(b"\\n") == 524_288 && names_cost(std.bytes.of_str("\\${colons(10_001)}")) == 524_288 + 72
 }

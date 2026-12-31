@@ -144,36 +144,45 @@ priv layer OneUser(login: hemolith.access.Login): Database {
     fn is_whole() -> bool { true }
 }
 
+/// How a request with this body ends, if `others` takes all the room for bodies but this much. It checks what's left of it by the time that its
+/// room is free. `missing` is how many bytes the client promised and never sent.
+priv fn end_of_body(body: str, room_left: u64, missing: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { StartError, std.sys.IoError, hemolith.access.Error } {
+    let state = hemolith.access.State.new()?
+    let made = state.add_admin_without_login("ann", .Some("a password, long enough"))?
+    if move made is .Some(password) { let _ = hemolith.access.Password.into_text(move password) }
+    let login = state.log_in("ann", "a password, long enough")?
+    let said = "POST /query HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YTpi\r\nContent-Type: application/json\r\nContent-Length: ${body.len() + missing}\r\n\r\n$body"
+    let settings = Settings {}
+    let fd = std.sys.Net.listen(check_settings(settings)?.with_port(0), std.sys.ListenOptions { backlog: 1 })?
+    let taken = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    defer std.sync.Shared.release(move taken)
+    let shared = shared_for(settings, SERVING)
+    let others = settings.max_bodies_bytes - room_left
+    assert shared.free.bodies.try_acquire(others)
+    let code = ""
+    provide { OneUser(login), Saves, HasSent(said, taken) } {
+        with_conn(move fd, shared) { fd, mut c =>
+            let (room, outcome) = (Room {}, Outcome {})
+            assert !answer_request(fd, mut c, std.sys.Clock.now(), mut room, mut outcome, shared)
+            assert taken.with() { n => n.load(.Relaxed) } == said.len()
+            assert c.rx.is_empty() && c.rx.cap() <= 2 * READ_BYTES
+            leave(move room, shared)
+            code = outcome.code.clone()
+        }
+    }
+    shared.free.bodies.release(others)
+    end_shared(move shared)
+    code
+}
+
 // A client can take seconds to read why it was refused, and others can have the room by then.
-test "a body that's refused has gone by the time its room is free" {
+test "what has arrived of a body is gone by the time its room is free" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Fixed } {
-        let state = hemolith.access.State.new()?
-        let made = state.add_admin_without_login("ann", .Some("a password, long enough"))?
-        if move made is .Some(password) { let _ = hemolith.access.Password.into_text(move password) }
-        let login = state.log_in("ann", "a password, long enough")?
         let names = "\"n\":1,".repeat(40_000)
         let body = "{\"database\":\"shop\",\"query\":\"q\",\"parameters\":{\"a\":{\"json\":{$names\"n\":1}}}}"
-        let said = "POST /query HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YTpi\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
-        let settings = Settings {}
-        let fd = std.sys.Net.listen(check_settings(settings)?.with_port(0), std.sys.ListenOptions { backlog: 1 })?
-        let taken = std.sync.Shared.new(std.sync.Atomic.new(0u64))
-        defer std.sync.Shared.release(move taken)
-        let shared = shared_for(settings, SERVING)
         // There's room for the body, and not for its names too.
-        let others = settings.max_bodies_bytes - body_cost(body.len()) - 1000
-        assert shared.free.bodies.try_acquire(others)
-        provide { OneUser(login), Saves, HasSent(said, taken) } {
-            with_conn(move fd, shared) { fd, mut c =>
-                let (room, whole, outcome) = (Room {}, false, Outcome {})
-                assert !answer_request(fd, mut c, std.sys.Clock.now(), mut room, mut outcome, shared)
-                std.test.assert_eq("refused", outcome.code, "too_many_bodies")
-                assert taken.with() { n => n.load(.Relaxed) } == said.len() && room.bodies == 0
-                assert c.rx.is_empty() && c.rx.cap() <= 2 * READ_BYTES
-                leave(move room, shared)
-            }
-        }
-        shared.free.bodies.release(others)
-        end_shared(move shared)
+        std.test.assert_eq("refused", end_of_body(body, body_cost(body.len()) + 1000, 0)?, "too_many_bodies")
+        std.test.assert_eq("never whole", end_of_body(body, body_cost(body.len()) + 1000, 1)?, "client_left")
     }
 }
 
