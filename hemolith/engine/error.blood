@@ -29,6 +29,16 @@ pub enum Error {
     Users { why: hemolith.access.Error },
     /// The new database couldn't be made or opened.
     NotMade { why: hemolith.tables.Error },
+    /// It's there, but it can't be opened now.
+    CantBeUsed { name: str, why: str },
+    /// An export couldn't be made, read or loaded.
+    Export { why: hemolith.export.Error },
+    /// Users and roles only go in a server that has none, because two with the same name can't be told apart.
+    HasUsers,
+    /// A user or role in an export makes no sense.
+    BadPerson { name: str, why: str },
+    /// A role in an export is for a database that isn't here yet.
+    LoadFirst { role: str, database: str },
     Disk { kind: std.sys.IoKind },
     /// The disk failed while this was being saved, so nobody knows whether it was. It's settled once the server starts again.
     MaybeSaved,
@@ -52,6 +62,11 @@ pub fn Error.code(e: Error) -> str {
         .BadList => "bad_list",
         .Users { why } => why.code(),
         .NotMade { why } => why.code(),
+        .CantBeUsed { .. } => "database_not_ready",
+        .Export { why } => why.code(),
+        .HasUsers => "has_users",
+        .BadPerson { .. } => "bad_users",
+        .LoadFirst { .. } => "load_databases_first",
         .Disk { .. } => "disk_error",
         .MaybeSaved => "maybe_saved",
     }
@@ -75,6 +90,11 @@ impl Show for Error {
             .BadList => s.push("the server's own small database is damaged"),
             .Users { why } => s.push("the saved users can't be used: ${why.code()}"),
             .NotMade { why } => s.push("the database couldn't be made: $why"),
+            .CantBeUsed { name, why } => s.push("the database '$name' can't be used now. $why"),
+            .Export { why } => s.push(why.message()),
+            .HasUsers => s.push("this server has users or roles already. They can only go in one that has none"),
+            .BadPerson { name, why } => s.push("'$name' $why"),
+            .LoadFirst { role, database } => s.push("the role '$role' is for a database called '$database', and there isn't one. Load the databases first"),
             .Disk { kind } => s.push("the disk said: ${std.sys.IoKind.message(kind)}"),
             .MaybeSaved => s.push("the disk failed while this was being saved, so nobody knows whether it was. Start the server again to find out"),
         }

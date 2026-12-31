@@ -4,6 +4,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "hemolith.engine", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "hemolith.export", caps: [.Fs, .Clock, .Random, .Scheduler] },
         Dep { name: "hemolith.run", caps: [.Clock] },
         Dep { name: "hemolith.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true },
         Dep { name: "hemolith.store", caps: [.Fs, .Scheduler] },

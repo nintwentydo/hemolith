@@ -10,6 +10,9 @@ nothing half there:
   setting up   the password that was shown works. If none was shown, setting up again works, or it does with another name.
   making       the new database is there and works, or it isn't there at all. If the command said it was made, it's there.
   removing     the same, the other way round, and with every row if it's still there.
+  loading      the same for a database that's made from an export: every row, or no database.
+  exporting    a folder with the export's name has every row, or it isn't there. The database is as it was.
+  new users    users and roles from an export are all there, or there are none and loading them again works.
   serving      the same for databases that are made and removed over HTTP, one after another, until the power goes.
 
 Nothing else may change, and no files may be left over from a database that isn't on the list. Someone has also put a folder there by
@@ -76,6 +79,8 @@ def template(program, folder, names):
         c = server.client()
         for name in names:
             fill(c, name)
+        c.manage("create_role", role="reader")
+        c.manage("grant", role="reader", permissions=[{"allow": "read", "database": "old", "table": "T"}])
         need(server.stop() == 0, "the template didn't stop")
         copy(server.data, folder)
         put_there = folder / "databases" / str(max(numbers(folder)) + 1)
@@ -176,6 +181,29 @@ def with_databases(program, case, passwords, sure, maybe):
     return found[0]
 
 
+def exported(program, case, finished):
+    """Whether there's an export. If there is, it has to be whole."""
+    out = case / "out"
+    if not out.exists():
+        need(not finished, "it finished, and there's no export")
+        return "no export"
+    ran = subprocess.run([program, "full-check", out], capture_output=True, text=True, timeout=120)
+    need(ran.returncode == 0 and f"{ROWS} rows" in ran.stderr, f"the export isn't whole: {ran.stderr}")
+    return "whole export"
+
+
+def with_users(program, case, passwords, finished):
+    """Everyone is there, or nobody is. Then they can be loaded again."""
+    ran = subprocess.run([program, "load-users", case / "data", case / "users"], capture_output=True, text=True, timeout=120)
+    need(ran.returncode == 0 and not finished or "already" in ran.stderr, f"loading them again said: {ran.stderr}")
+    with Real(program, there=(case, passwords)) as server:
+        server.start()
+        found = server.client().manage("list_users")["users"], server.client().manage("list_roles")["roles"]
+        need([len(x) for x in found] == [1, 1], f"there are {found}")
+        need(server.stop() == 0, "the server didn't stop")
+    return "nobody was there" if ran.returncode == 0 else "everyone was there"
+
+
 def serve_until(program, library, case, passwords, stop, rng):
     """Makes and removes databases over HTTP until the server is stopped at this step. Gives back what's certain and what isn't."""
     with_plug = Real(program, there=(case, passwords))
@@ -212,6 +240,8 @@ def one(program, library, base, kind, given, stop, seed):
     case = Path(tempfile.mkdtemp(prefix=f"{kind}-{stop}-", dir=base))
     try:
         data, passwords = case / "data", {}
+        if kind == "new users":
+            shutil.copy(base / "users", case)
         if given:
             copy(given[0], data)
             passwords = given[1]
@@ -219,21 +249,40 @@ def one(program, library, base, kind, given, stop, seed):
         if kind == "serving":
             sure, maybe = serve_until(program, library, case, passwords, stop, rng)
         else:
-            words = {"setting up": ("setup", data, "ann"), "making": ("create-database", data, "new"), "removing": ("remove-database", data, "gone")}[kind]
+            words = {"setting up": ("setup", data, "ann"), "making": ("create-database", data, "new"), "removing": ("remove-database", data, "gone"),
+                     "loading": ("load", data, "new", base / "export"), "exporting": ("export", data, "old", case / "out"), "new users": ("load-users", data, case / "users")}[kind]
             first, finished = run_until(program, library, case, words, stop)
             sure = {"old": "full"} if given else {}
             if kind == "making" and finished:
                 sure["new"] = "new"
-            maybe = {} if finished else {"making": {"new": "new"}, "removing": {"gone": "full"}}.get(kind, {})
+            if kind == "loading" and finished:
+                sure["new"] = "full"
+            maybe = {} if finished else {"making": {"new": "new"}, "loading": {"new": "full"}, "removing": {"gone": "full"}}.get(kind, {})
         if data.exists():
             data.rename(case / "killed")
         left = []
+        if (case / "out").exists() or (case / "out.partial").exists():
+            (case / "outs").mkdir()
+            for name in ("out", "out.partial"):
+                if (case / name).exists():
+                    (case / name).rename(case / "outs" / name)
         for how in HOW:
             if (case / "killed").exists():
                 copy(case / "killed", data)
+            for name in ("out", "out.partial"):
+                shutil.rmtree(case / name, ignore_errors=True)
+                if (case / "outs" / name).exists():
+                    copy(case / "outs" / name, case / name)
             plug.pull(case / "journal", rng, how)
             try:
-                left.append(setting_up(program, case, first, finished) if kind == "setting up" else with_databases(program, case, passwords, sure, maybe))
+                if kind == "new users":
+                    left.append(with_users(program, case, passwords, finished))
+                    continue
+                if kind == "exporting":
+                    left.append(exported(program, case, finished))
+                now = setting_up(program, case, first, finished) if kind == "setting up" else with_databases(program, case, passwords, sure, maybe)
+                if kind != "exporting":
+                    left.append(now)
             except Bad as e:
                 raise Bad(f"{kind}, stopped at step {stop}, {HOW[how]}: {e}") from None
             except (Exception, SystemExit):
@@ -262,7 +311,11 @@ def main():
         library = plug.build(base)
         passwords = template(program, base / "old", ["old"])
         both = template(program, base / "both", ["old", "gone"])
-        for kind, start in (("setting up", None), ("making", (base / "old", passwords)), ("removing", (base / "both", both)), ("serving", (base / "both", both))):
+        # A server without users, and what goes in it.
+        for words in (("export", base / "old", "old", base / "export"), ("export-users", base / "old", base / "users"), ("load", base / "empty", "old", base / "export")):
+            subprocess.run([program, *words], check=True, capture_output=True)
+        for kind, start in (("setting up", None), ("making", (base / "old", passwords)), ("removing", (base / "both", both)), ("loading", (base / "old", passwords)),
+                            ("exporting", (base / "old", passwords)), ("new users", (base / "empty", passwords)), ("serving", (base / "both", both))):
             if given.only not in kind:
                 continue
             started, tried, counts, last = time.monotonic(), 0, {}, False

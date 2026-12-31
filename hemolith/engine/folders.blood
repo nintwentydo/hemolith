@@ -20,7 +20,7 @@ priv fn named_mark(id: std.Uuid) -> str { "database.$id" }
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } fails { Error } { std.sys.Fs.exists(path) catch { why => fail disk_error(why) } }
 
 /// Flushes the names in a folder.
-priv fn flush_names(folder: str) needs { std.sys.Fs } fails { Error } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { why => fail disk_error(why) } }
+fn flush_names(folder: str) needs { std.sys.Fs } fails { Error } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { why => fail disk_error(why) } }
 
 fn Engine.database_folder(e: Engine, number: u32) -> str { "${e.folder}/databases/$number" }
 
@@ -98,7 +98,10 @@ fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fai
         // Once a database has had a name, it has no `data.new` any more. So that one would be someone else's.
         let has_had_name = is_there("$folder/${named_mark(d.id)}")?
         // The mark goes last. Until then, the next start can see that it may go on with this.
-        for name in hemolith.store.FILES { if name != "data.new" || !has_had_name { delete_file("$folder/$name")? } }
+        for name in hemolith.tables.file_names() {
+            let is_only_for_making = name == "data.new" || name == hemolith.tables.SORT_FILE
+            if !is_only_for_making || !has_had_name { delete_file("$folder/$name")? }
+        }
         flush_names(folder)?
         delete_file("$folder/${new_mark(d.id)}")?
         delete_file("$folder/${named_mark(d.id)}")?

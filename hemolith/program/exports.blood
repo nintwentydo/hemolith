@@ -1,0 +1,206 @@
+// The commands for exports, and for checking the files of a database.
+namespace hemolith.program
+
+/// Room to sort in while a full check makes its throwaway database.
+priv const SORT_BYTES: u64 = 268_435_456
+
+/// Does one of these commands, if that's what `verb` is. `words` is what came after it.
+fn run_export_command(verb: str, words: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    run_it(verb, words) catch { why => fail Failed { text: harmless(why.text) } }
+}
+
+priv fn run_it(verb: str, words: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    match (verb, words.len()) {
+        ("export", 3) => export_one(words[0], words[1], words[2])?,
+        ("load", 3) => load_one(words[0], words[1], words[2])?,
+        ("quick-check", 1) => quick_check(words[0])?,
+        ("full-check", 1) => full_check(words[0], "${without_slash(words[0])}.full-check")?,
+        ("full-check", 2) => full_check(words[0], words[1])?,
+        ("check", 1) => check_files(words[0], .None)?,
+        ("check", 2) => check_files(words[0], .Some(words[1].clone()))?,
+        ("export-users", 2) => export_users(words[0], words[1])?,
+        ("load-users", 2) => load_users(words[0], words[1])?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(harmless(line)) }
+
+/// Names come out of files that anyone can have made, and some characters make a terminal do things or show something else. So those
+/// are written out, such as `\u{1b}`.
+priv fn harmless(text: str) -> str {
+    let out = ""
+    for n in text.chars() {
+        let is_control = n < 0x20 || n >= 0x7f && n < 0xa0
+        // These change the direction of the text around them, or break the line.
+        let is_hidden = n == 0x061c || n >= 0x200e && n <= 0x200f || n >= 0x2028 && n <= 0x202e || n >= 0x2066 && n <= 0x2069
+        if is_control || is_hidden { out.push("\\u{${in_hex(n)}}") } else { std.text.push_char(mut out, n) }
+    }
+    out
+}
+
+priv fn in_hex(n: u32) -> str { if n < 16 { std.text.from_utf8_lossy([std.enc.hex_digit_lower(n.to_u64())]) } else { "${in_hex(n / 16)}${in_hex(n % 16)}" } }
+
+/// So that `shop/` and `shop` are the same export.
+priv fn without_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+priv fn export_one(folder: str, name: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let e = open_folder(folder, hemolith.engine.Options {})?
+    defer e.close()
+    let all = e.export_database(name, without_slash(to)) catch { why => fail Failed { text: "'$name' wasn't exported: ${ended("$why")}" } }
+    say("Exported '$name' to $to, and read every file back. ${contents(all)}.")
+    warn_if_empty(all)
+}
+
+priv fn load_one(folder: str, name: str, from: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    // Looking at the export first means that a wrong path doesn't leave a new server behind.
+    let _ = hemolith.export.quick_check(from) catch { why => fail not_loaded(name, why.message()) }
+    let e = open_or_set_up(folder)?
+    defer e.close()
+    // An earlier load that was interrupted can have left as many files as this one is about to make.
+    e.finish_removals()
+    let all = e.load_database(name, from) catch {
+        why => {
+            say_trouble(e)
+            if why is .MaybeSaved { fail Failed { text: "'$name' may not have been loaded: ${ended("$why")}" } }
+            fail not_loaded(name, "$why")
+        },
+    }
+    say_trouble(e)
+    say("Loaded '$name'. ${contents(all)}.")
+    if all.database != name { say("It was called '${all.database}' when it was exported.") }
+    warn_if_empty(all)
+    warn_if_ahead(all)
+}
+
+priv fn not_loaded(name: str, why: str) -> Failed { Failed { text: "'$name' wasn't loaded: ${ended(why)}" } }
+
+/// Some reasons end with a full stop already.
+priv fn ended(why: str) -> str { if why.ends_with(".") { why.clone() } else { "$why." } }
+
+/// Makes a folder for a server if there isn't one, and says so in case the path is wrong.
+priv fn open_or_set_up(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    match move (try hemolith.engine.open(folder, hemolith.engine.Options {})) {
+        .Ok(e) => {
+            say_unknown(folder, e)
+            return move e
+        },
+        .Err(why) => if !(why is .NotSetUp) { fail Failed { text: "Can't open $folder: $why." } },
+    }
+    // Whatever is in there already is someone's, even if it looks like a part of a server.
+    if is_in_use(folder) catch { why => fail Failed { text: "Can't look in $folder: ${std.sys.IoKind.message(why.kind)}." } } {
+        fail Failed { text: "$folder isn't a server, and there's something in it already. Use a folder that's empty, or one that isn't there yet." }
+    }
+    hemolith.engine.set_up(folder) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
+    say("There was no server in $folder, so this made one. It has no users yet.")
+    open_folder(folder, hemolith.engine.Options {})?
+}
+
+/// Whether a folder has anything in it, apart from the lock that trying to open it leaves there.
+priv fn is_in_use(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = std.sys.Fs.list(folder) catch { e => { if e.kind == .NotFound { return false }; fail e } }
+    for f in there { if f.name != "lock" { return true } }
+    false
+}
+
+priv fn quick_check(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let is_there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !is_there { fail Failed { text: "There's nothing at $path." } }
+    // The export of a database is a folder, and one of users is a file.
+    let is_folder = std.sys.Fs.exists("$path/.") catch { std.sys.IoError { .. } => false }
+    if !is_folder {
+        let p = hemolith.export.read_people(path) catch { why => fail Failed { text: ended(why.message()) } }
+        say("Every byte is the way it was written on ${p.taken}. It has ${counted(p.users.len(), "user")} and ${counted(p.roles.len(), "role")}.")
+        return
+    }
+    let all = hemolith.export.quick_check(path) catch { why => fail Failed { text: ended(why.message()) } }
+    say("Every file is there, and is the way it was written. ${contents(all)}.")
+    say("This doesn't show that it can be loaded. For that, use: hemolith full-check $path")
+    warn_if_empty(all)
+}
+
+priv fn full_check(path: str, work: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let options = hemolith.engine.Options {}
+    let all = hemolith.export.full_check(path, work, options.database, SORT_BYTES) catch { why => fail Failed { text: ended(why.message()) } }
+    say("This export can be loaded, and gives back everything in it. ${contents(all)}.")
+    warn_if_empty(all)
+    warn_if_ahead(all)
+}
+
+priv fn check_files(folder: str, only: Option<str>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let e = open_folder(folder, hemolith.engine.Options {})?
+    defer e.close()
+    let found = e.check_databases(only) catch { why => fail Failed { text: "Can't check that: ${ended("$why")}" } }
+    let bad: u64 = 0
+    for c in found {
+        let what = if c.name.is_empty() { "The server's own records" } else { "'${c.name}'" }
+        if c.problems.is_empty() {
+            let tables = if c.name.is_empty() { "" } else if c.tables == 0 { " It has no tables. If it should have some, something is badly wrong." } else { " It has ${counted(c.tables, "table")}." }
+            say("$what: nothing wrong.$tables")
+            continue
+        }
+        bad += 1
+        say("$what: damaged.")
+        for p in c.problems { say("  $p") }
+    }
+    if bad > 0 { fail Failed { text: "Something is damaged. Copy the whole folder somewhere safe before you do anything else with it." } }
+}
+
+priv fn export_users(folder: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let e = open_folder(folder, hemolith.engine.Options {})?
+    defer e.close()
+    let n = e.export_users(to) catch { why => fail Failed { text: "The users weren't exported: ${ended("$why")}" } }
+    say("Exported ${counted(n.users, "user")} and ${counted(n.roles, "role")} to $to. It has password hashes in it, so keep it private.")
+    if n.left_out > 0 { say("Left out ${counted(n.left_out, "permission")} for databases or tables that are gone.") }
+    if n.users == 0 { say("Careful: this server has no users.") }
+}
+
+priv fn load_users(folder: str, from: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let _ = hemolith.export.read_people(from) catch { why => fail Failed { text: "The users weren't loaded: ${ended(why.message())}" } }
+    let e = open_or_set_up(folder)?
+    defer e.close()
+    let n = e.load_people(from) catch {
+        hemolith.engine.Error.MaybeSaved => fail Failed { text: "The users may not have been loaded: ${ended("${hemolith.engine.Error.MaybeSaved}")}" },
+        why => fail Failed { text: "The users weren't loaded: ${ended("$why")}" },
+    }
+    say("Loaded ${counted(n.users, "user")} and ${counted(n.roles, "role")}. Everyone's password is the one they had.")
+    if !n.lost.is_empty() {
+        say("Left out ${counted(n.lost.len(), "permission")}, because the table has gone, has another name, or was made again since:")
+        for l in n.lost { say("  '${l.role}' could ${l.allow} '${l.table}' in '${l.database}'") }
+    }
+    if !n.has_admin { say("CAREFUL: none of them is an admin, so nobody can manage this server. Make one with: hemolith setup $folder NAME") }
+}
+
+priv fn contents(all: hemolith.export.Summary) -> str {
+    "It has ${counted(all.tables, "table")} and ${counted(all.rows, "row")} as they were at ${all.taken}, in ${counted(all.bytes, "byte")}"
+}
+
+/// A new database has no tables yet, and one that lost everything would look the same. So this is never passed over in silence.
+priv fn warn_if_empty(all: hemolith.export.Summary) needs { std.sys.Stdio } {
+    if all.tables == 0 { say("It has no tables. If '${all.database}' should have some, this is NOT a good backup, and the database needs looking at.") }
+}
+
+/// Writes with an ID from before the export are refused. If the clock was ahead when it was made, that's every write for a while.
+priv fn warn_if_ahead(all: hemolith.export.Summary) needs { std.sys.Clock, std.sys.Stdio } {
+    let ahead = all.writes_from - std.sys.Clock.wall().ns / 1_000
+    if ahead < 60_000_000 { return }
+    say("CAREFUL: this export goes up to ${all.writes_from_text()}, and that's later than this computer's clock. One of the two clocks is wrong. Until that time, a database made from it refuses every write that has a write_id.")
+}
+
+/// `1 row`, or `12,345 rows`.
+priv fn counted(n: u64, what: str) -> str {
+    let digits = "$n"
+    let text = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { text.push(",") }
+        text.push(digits[i..i + 1])
+    }
+    if n == 1 { "$text $what" } else { "$text ${what}s" }
+}

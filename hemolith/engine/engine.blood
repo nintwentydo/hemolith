@@ -32,6 +32,7 @@
 /// | `list.blood` | the list of databases |
 /// | `folders.blood` | the folder of each database, and when it may be deleted |
 /// | `own.blood` | the small database |
+/// | `exports.blood` | exports, databases made from them, and checking a database's files |
 /// | `error.blood` | what can go wrong with the folder |
 namespace hemolith.engine
 
@@ -266,8 +267,8 @@ priv fn gone(mut p: Place) {
     p.next_look = 0
 }
 
-/// A new database that has everything but a name.
-linear struct Prepared { number: u32, id: std.Uuid, opened: Opened }
+/// A new database that has everything but a name. It isn't empty if it came from an export.
+linear struct Prepared { number: u32, id: std.Uuid, opened: Opened, is_empty: bool }
 
 /// The most databases that can be waiting for a name, with the ones still being made. Each is about 50 MB of files.
 priv const MOST_PREPARED: u64 = 4
@@ -293,7 +294,7 @@ priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Rando
     // Whether the number was saved makes no difference to anyone. Nothing has a name yet, so there's no database either way.
     let (number, id) = e.take_number() catch { Error.MaybeSaved => fail Error.Own { why: .Stopped }, why => fail why }
     match move (try e.make_files(number, id)) {
-        .Ok(opened) => Prepared { number, id, opened: move opened },
+        .Ok(opened) => Prepared { number, id, opened: move opened, is_empty: true },
         .Err(why) => {
             e.is_made(number)
             e.add_removed(number, "")
@@ -304,7 +305,7 @@ priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Rando
 
 /// Takes a number that no database had before, and a new ID. They're saved first, so after a power cut the server knows that it can
 /// delete the files.
-priv fn Engine.take_number(e: Engine) -> (u32, std.Uuid) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.take_number(e: Engine) -> (u32, std.Uuid) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?
@@ -322,7 +323,7 @@ priv fn Engine.take_number(e: Engine) -> (u32, std.Uuid) needs { std.sys.Fs, std
 }
 
 /// From now on, a database that's still being made as far as the list knows is one that nobody is making.
-priv fn Engine.is_made(e: Engine, number: u32) { e.making.with { mut m => m.retain { n => n != number } } }
+fn Engine.is_made(e: Engine, number: u32) { e.making.with { mut m => m.retain { n => n != number } } }
 
 /// Makes an empty database. Once this returns it's there, even if the power goes, and requests can use it. If it fails, it was never
 /// there, unless the error is `MaybeSaved`. It's quick if [[Engine.prepare_database]] has just run.
@@ -343,8 +344,8 @@ pub fn Engine.create_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
 }
 
 /// Gives a prepared database its name, which is the moment it comes to be.
-priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let Prepared { number, id, opened } = move p
+fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let Prepared { number, id, opened, is_empty } = move p
     e.turn.acquire(1)
     defer e.turn.release(1)
     let saved = try {
@@ -355,8 +356,9 @@ priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys
         e.save_list(list)?
     }
     if saved is .Err(why) {
-        if !(why is .MaybeSaved | .BadList) {
-            e.keep_prepared(Prepared { number, id, opened: move opened })
+        // If it has rows in it, it's no use to the next one, and whoever made it deletes it.
+        if !(why is .MaybeSaved | .BadList) && is_empty {
+            e.keep_prepared(Prepared { number, id, opened: move opened, is_empty })
             fail why
         }
         // `be_sure` finds out whether it's there. Then a keeper opens it or deletes its files, and until then it leaves them alone. If the
