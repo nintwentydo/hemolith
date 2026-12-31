@@ -246,6 +246,12 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("opens a data file from another database", 'odd: a data file', '', [(OPEN, 'if own != file_id {', 'if own != file_id && false {')]),
     ("a data file doesn't get its ID", 'odd: a data file', '', [(OPEN, 'id_bytes(options.id ?? std.Uuid.nil())', 'id_bytes(std.Uuid.nil())')]),
     ("the same, for the start of the data file", 'full: making', '', [(OPEN, 'std.Uuid.nil()), layout) catch { e => fail write_error(e) }', 'std.Uuid.nil()), layout) catch { e => fail page_error(e) }')]),
+    # Reading values a page at a time. The rest of that call's mistakes are in the pages package.
+    ("a tree takes how many and how much the other way round", 'ordinary: values read', '', [(SESSION, 't.root, from, most, full, mut into', 't.root, from, full, most, mut into')]),
+    ("a write takes how many and how much the other way round", 'ordinary: values read', '', [(WRITE, 'i.part_onto(tree, from, limit, full,', 'i.part_onto(tree, from, full, limit,')]),
+    ("a write reads values from the tree after the right one", 'ordinary: values read', '', [(WRITE, 'i.part_onto(tree, from,', 'i.part_onto(tree + 1, from,')]),
+    ("a write always reads values from the start", 'ordinary: values read', '', [(WRITE, 'i.part_onto(tree, from,', 'i.part_onto(tree, [],')]),
+    ("a write that refuses to read leaves what it read before", 'ordinary: values read', '', [(WRITE, '    out.clear()\n    check_reader(w, s)?\n', '    check_reader(w, s)?\n')]),
     # What the last review found.
     ("a root is written after the database has stopped", 'threads: nothing', '', [(ROOTS, STOPPED_IN_ROOT, '')]),
     ("a note is written after the database has stopped", 'threads: nothing', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    log.note()', '    log.note()')]),

@@ -13,6 +13,8 @@ linear struct Trees {
     mark: Vec<u8>,
     /// How many entries the last part could have.
     most: u64,
+    /// Where `part_onto` has put each row.
+    places: hemolith.pages.Places = hemolith.pages.Places.new(),
 }
 
 @derive(Copy)
@@ -106,7 +108,15 @@ priv fn Trees.copy_part(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8],
     tree.part(from, to, way, most, mut t.part) catch { e => fail page_fault(e) }
 }
 
-/// Loads a long value that `walk` found, before anything changes.
+/// Reads entries from `from` on and adds their values to the end of `into`, mostly a whole page at a time. `t.places` says where each one is.
+/// True means that there are more. [[hemolith.pages.part_onto]] says when it stops.
+fn Trees.part_onto(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8], most: u64, full: u64, mut into: Vec<u8>) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    if t.is_writing() { return t.write[0].part_onto(m.s.inner, name, from, most, full, mut into, mut t.places) catch { e => fail page_fault(e) } }
+    let tree = t.still(m, name, spot)?
+    tree.part_onto(from, most, full, mut into, mut t.places) catch { e => fail page_fault(e) }
+}
+
+/// Loads a long value that `walk` or `part_onto` found, before anything changes.
 fn Trees.load(mut t: Trees, m: Here, name: u64, spot: u64, value: hemolith.pages.LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     if t.is_writing() {
         t.write[0].load(m.s.inner, value, mut out) catch { e => fail page_fault(e) }

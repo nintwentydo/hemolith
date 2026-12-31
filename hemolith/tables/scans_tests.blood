@@ -1,0 +1,525 @@
+/// Scans, which copy a table's rows into the batch a whole page at a time. What comes back has to be what was saved, whatever the pages look
+/// like and however much the batch takes.
+namespace hemolith.tables
+
+/// A row as it has to come back.
+priv struct Kept { number: u64, id: std.Uuid, row: Vec<u8> }
+
+/// Text of just this length, which says whose it is.
+priv fn text_of(whose: u64, len: u64) -> str {
+    let long = "$whose,".repeat(len / 2 + 1)
+    long[0..len].clone()
+}
+
+/// A row of T, and how it's saved.
+priv fn row_for(schema: hemolith.schema.Schema, whose: u64, len: u64) -> Vec<u8> fails { hemolith.value.Error } {
+    row_of(schema, "T", [("n", .Int(whose.to_i64())), ("t", .Text(text_of(whose, len)))])?
+}
+
+/// How long a row's text is: all short, a few to a page, anything up to a page, either side of too long for a page, or mostly huge.
+priv fn some_length(mut t: std.rand.Rng, shape: u64) -> u64 {
+    match shape {
+        0 => t.below(30),
+        1 => 1200 + t.below(700),
+        2 => t.below(1900),
+        3 => [5u64, 100, 1960 + t.below(60), 2100, 9000][t.below(5)],
+        _ => [10u64, 40_000 + t.below(30_000), 120_000][t.below(3)],
+    }
+}
+
+/// Scans everything after `after`, with this much room in each batch, and compares it with a plain list. Says how many batches it took.
+/// What each batch says about itself has to be right too: whether there's more, and that it didn't take more than it may.
+priv fn scan_is(table: u32, all: Vec<Kept>, after: Option<u64>, room: u64, bytes: u64, mut rows: hemolith.run.RowBatch) -> u64 needs { hemolith.run.Rows, std.test.Asserts } fails { hemolith.run.ReadError } {
+    let at: u64 = 0
+    if after is .Some(n) { while at < all.len() && all[at].number <= n { at += 1 } }
+    let limit = std.num.max(room, 1)
+    let last = after
+    let batches: u64 = 0
+    loop {
+        rows.reset(room, bytes)
+        let more = hemolith.run.Rows.scan(table, last, mut rows)?
+        batches += 1
+        let left = all.len() - at
+        assert rows.len() <= std.num.min(limit, left) && (rows.len() > 0 || left == 0) && more == (rows.len() < left)
+        let longest: u64 = 0
+        for i in 0..rows.len() {
+            let want: view Kept = all[at + i]
+            assert rows.number(i) == want.number && rows.id(i) == want.id && rows.row(i) == want.row.view_of()
+            longest = std.num.max(longest, want.row.len())
+        }
+        // It only stops early if there's no room, and then it's past the limit by no more than a page and one long row.
+        if more { assert rows.len() == limit || rows.bytes.len() >= bytes }
+        assert rows.bytes.len() < std.num.max(bytes, 1) + hemolith.pages.PAGE + longest + TAIL
+        if !more { return batches }
+        at += rows.len()
+        last = .Some(rows.number(rows.len() - 1))
+    }
+}
+
+/// `scan_is`, from a few places and with a few limits.
+priv fn some_scans_are(mut t: std.rand.Rng, tries: u64, table: u32, all: Vec<Kept>) needs { hemolith.run.Rows, std.test.Asserts } fails { hemolith.run.ReadError } {
+    let rows = hemolith.run.RowBatch.new()
+    let end = if all.is_empty() { 1 } else { all[all.len() - 1].number }
+    for _ in 0..tries {
+        let after: Option<u64> = if t.below(3) == 0 { .None } else { .Some(t.below(end + 3)) }
+        let room = [0u64, 1, 2, 1 + t.below(100), 256, 4096][t.below(6)]
+        let bytes = [0u64, 1, 5000, 1 + t.below(100_000), 65_536, 10_000_000][t.below(6)]
+        let _ = scan_is(table, all, after, room, bytes, mut rows)?
+    }
+    let _ = scan_is(table, all, .None, 256, 65_536, mut rows)?
+}
+
+priv fn new_t() -> hemolith.schema.Change { new_table("T", [int_field("n"), text_field("t")], [], .None) }
+
+test "scans: any part of a table is what was saved, and so are a request's own changes" (seed: u64) {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = std.rand.seeded(seed + 8000)
+        let shape = seed % 5
+        let all: Vec<Kept> = []
+        {
+            let db = database_of([new_t()])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let whose: u64 = 0
+            let table: u32 = 0
+            for round in 0u64..5 {
+                {
+                    let m = s.start()?
+                    defer m.close()
+                    let schema = m.schema()
+                    table = number_of_table(schema, "T")
+                    provide { Tables.Stored(m) } {
+                        begin_now()?
+                        // Mostly new rows at first. Later most of them go, and leave pages with gaps in the middle, or nearly empty.
+                        for _ in 0..[250u64, 120, 200, 100, 10][shape] {
+                            whose += 1
+                            let what = t.below(10)
+                            if round > 0 && !all.is_empty() && what < (if round > 2 { 7 } else { 2 }) {
+                                let i = t.below(all.len())
+                                assert remove(schema, "T", [all[i].number], 1)?.is_empty()
+                                let _ = all.try_remove(i)
+                            } else if round > 0 && !all.is_empty() && what < 8 {
+                                let i = t.below(all.len())
+                                let row = row_for(schema, whose, some_length(mut t, shape))?
+                                hemolith.run.Changes.update(table, all[i].number, row)?
+                                all[i].row = row
+                            } else {
+                                let row = row_for(schema, whose, some_length(mut t, shape))?
+                                let made = hemolith.run.Changes.insert(table, .Some(uid(whose)), row)?
+                                all.push(Kept { number: made.number, id: uid(whose), row })
+                            }
+                        }
+                        // The request sees what it has just done, on pages that aren't in the file.
+                        some_scans_are(mut t, 6, table, all)?
+                        save_it()?
+                    }
+                }
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } { some_scans_are(mut t, 6, table, all)? }
+            }
+            check_database(db)?
+        }
+        // And from the file.
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } { some_scans_are(mut t, 20, number_of_table(m.schema(), "T"), all)? }
+    }
+}
+
+test "scans: a page can name far more long rows than a batch takes, and they come one by one, in order" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_t()])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let all: Vec<Kept> = []
+        for part in 0u64..6 {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in part * 10 + 1..=part * 10 + 10 {
+                    // The first and the last are long, and there's one short row after every two long ones. All 60 are in one leaf.
+                    let row = row_for(schema, i, if i % 3 == 2 { 10 } else { 50_000 })?
+                    let made = hemolith.run.Changes.insert(number_of_table(schema, "T"), .Some(uid(i)), row)?
+                    all.push(Kept { number: made.number, id: uid(i), row })
+                }
+                save_it()?
+            }
+        }
+        let m = s.start()?
+        defer m.close()
+        let table = number_of_table(m.schema(), "T")
+        provide { Tables.Stored(m) } {
+            assert m.snapshot.tree(rows_tree(table))?.root.height() == 1
+            let rows = hemolith.run.RowBatch.new()
+            // Two of the 40 long ones fill a batch of 64 KB, four fill one of 200,000 bytes, and with next to no room it's one at a time.
+            assert scan_is(table, all, .None, 256, 65_536, mut rows)? == 20
+            assert scan_is(table, all, .None, 256, 200_000, mut rows)? == 10
+            assert scan_is(table, all, .None, 256, 1, mut rows)? == 40
+            assert scan_is(table, all, .None, 1, 65_536, mut rows)? == 60
+            assert scan_is(table, all, .None, 256, 10_000_000, mut rows)? == 1
+        }
+    }
+}
+
+test "scans: a table of long rows doesn't have its pages copied again for every one of them" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_t()])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let all: Vec<Kept> = []
+        for part in 0u64..6 {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in part * 200 + 1..=part * 200 + 200 {
+                    let row = row_for(schema, i, 2100)?
+                    let made = hemolith.run.Changes.insert(number_of_table(schema, "T"), .Some(uid(i)), row)?
+                    all.push(Kept { number: made.number, id: uid(i), row })
+                }
+                save_it()?
+            }
+        }
+        let m = s.start()?
+        defer m.close()
+        let table = number_of_table(m.schema(), "T")
+        provide { Tables.Stored(m) } {
+            let rows = hemolith.run.RowBatch.new()
+            // 64 KB takes about 30 of these rows. One of the pages that name them can come on top, so it can be a few less.
+            assert scan_is(table, all, .None, 256, 65_536, mut rows)? <= 1200 / 25
+        }
+    }
+}
+
+// --- Damage -----------------------------------------------------------------------------------------
+
+/// Something wrong in T's tree: what's stored at `key`, and the row whose own key has gone, if one has. A scan has to give the `before` rows
+/// that come first, and then say that row `blamed` is damaged. That's 0 if the key isn't a row number.
+priv struct BadKey { key: Vec<u8>, value: Vec<u8>, gone: Option<u64>, before: u64, blamed: u64 }
+
+/// How often a batch ended just before the harm, so that only the next one could notice it: because it had all its rows, because the pages it
+/// copied were enough bytes, or because a long row made it enough.
+@derive(Copy)
+priv struct Ends { rows: u64, bytes: u64, long: u64 }
+
+/// The first key that can come after row `n`'s, but it isn't a row number.
+priv fn after_key(n: u64) -> Vec<u8> {
+    let key = number_key(n).to_vec()
+    key.push(0)
+    key
+}
+
+/// 120 rows in a few pages, and three of them are long.
+priv fn fill_t(mut s: Session) -> (u32, Vec<Kept>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.value.Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    let schema = m.schema()
+    let table = number_of_table(schema, "T")
+    let all: Vec<Kept> = []
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        for i in 1u64..=120 {
+            let row = row_for(schema, i, if i % 40 == 5 { 4000 } else { 60 + i })?
+            let made = hemolith.run.Changes.insert(table, .Some(uid(i)), row)?
+            all.push(Kept { number: made.number, id: uid(i), row })
+        }
+        save_it()?
+    }
+    (table, all)
+}
+
+/// Does this harm, and puts things right again. In between, a request has to fail, and so does every scan, whatever size its batches are.
+priv fn harm_is_noticed(mut s: Session, table: u32, all: Vec<Kept>, harm: BadKey, mut ends: Ends) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, hemolith.store.Error, hemolith.pages.Error } {
+    let tree = rows_tree(table)
+    if harm.gone is .Some(n) { meddle(s, tree, number_key(n), .None)? }
+    let was: Vec<u8> = []
+    let was_there = {
+        let n = s.inner.read()?
+        defer n.close()
+        n.tree(tree)?.get(harm.key, mut was)?
+    }
+    meddle(s, tree, harm.key, .Some(harm.value.clone()))?
+    {
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            assert sum_within(64_000_000) == "damaged_row"
+            let rows = hemolith.run.RowBatch.new()
+            for room in [1u64, 2, 50, 256] {
+                for bytes in [1u64, 5000, 10_000, 65_536] {
+                    let seen: u64 = 0
+                    loop {
+                        rows.reset(room, bytes)
+                        match (try hemolith.run.Rows.scan(table, if seen == 0 { .None } else { .Some(seen) }, mut rows)) {
+                            .Ok(more) => {
+                                assert more && rows.len() > 0 && seen + rows.len() <= harm.before
+                                let long: u64 = 0
+                                for i in 0..rows.len() {
+                                    assert rows.number(i) == all[seen].number && rows.row(i) == all[seen].row.view_of()
+                                    if rows.row(i).len() > 3000 { long += rows.row(i).len() + TAIL }
+                                    seen += 1
+                                }
+                                if seen < harm.before { continue }
+                                if rows.len() == room { ends.rows += 1 } else if rows.bytes.len() - long >= bytes { ends.bytes += 1 } else { ends.long += 1 }
+                            },
+                            .Err(e) => { assert e == fault("damaged_row", harm.blamed); break },
+                        }
+                    }
+                    // With room for one at a time, it gets to the last good one first.
+                    if room == 1 { assert seen == harm.before }
+                }
+            }
+        }
+    }
+    meddle(s, tree, harm.key, if was_there { .Some(was) } else { .None })?
+    if harm.gone is .Some(n) { meddle(s, tree, number_key(n), .Some(harm.value.clone()))? }
+}
+
+test "scans: a damaged row is an error, wherever it is and whatever is around it" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_t()])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (table, all) = fill_t(mut s)?
+        // Too short for a row, or with more pointers than it has bytes for, and the same in a long one.
+        let bad_tail = Vec.filled<u8>(200, 255)
+        let long_tail = Vec.filled<u8>(3000, 255)
+        let harms: Vec<BadKey> = []
+        for n in [1u64, 2, 5, 60, 119, 120] {
+            for value in [Vec.new<u8>(), [1, 2, 3], Vec.filled<u8>(TAIL - 1, 0), Vec.filled<u8>(TAIL, 0), bad_tail.clone(), long_tail.clone()] {
+                harms.push(BadKey { key: number_key(n).to_vec(), value: value.clone(), gone: .None, before: n - 1, blamed: n })
+            }
+        }
+        // Then a good row too many, at a key that isn't a row number.
+        let fine = saved_at(s, rows_tree(table), number_key(7))?
+        for n in [0u64, 1, 5, 60, 119, 120] { harms.push(BadKey { key: after_key(n), value: fine.clone(), gone: .None, before: n, blamed: 0 }) }
+        for key in [Vec.new<u8>(), [0], Vec.filled<u8>(7, 0), number_key(0).to_vec()] { harms.push(BadKey { key: key.clone(), value: fine.clone(), gone: .None, before: 0, blamed: 0 }) }
+        for n in [MOST_ROWS + 1, std.u64.MAX] { harms.push(BadKey { key: number_key(n).to_vec(), value: fine.clone(), gone: .None, before: all.len(), blamed: 0 }) }
+        let ends = Ends { rows: 0, bytes: 0, long: 0 }
+        for harm in harms { harm_is_noticed(mut s, table, all, harm, mut ends)? }
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } { let _ = scan_is(table, all, .None, 256, 65_536, mut hemolith.run.RowBatch.new())? }
+    }
+}
+
+test "scans: a row whose own key is damaged isn't left out, wherever the batch before it ended" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_t()])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (table, all) = fill_t(mut s)?
+        let ends = Ends { rows: 0, bytes: 0, long: 0 }
+        for n in 1..=all.len() {
+            // Each row in turn moves to just after the row before it, and then to just after where it was. All the others are fine.
+            let keys: Vec<Vec<u8>> = [after_key(n - 1), after_key(n)]
+            if n == 1 { for key in [Vec.new<u8>(), Vec.filled<u8>(7, 0), number_key(0).to_vec()] { keys.push(key.clone()) } }
+            if n == all.len() { keys.push(number_key(MOST_ROWS + 1).to_vec()) }
+            let value = saved_at(s, rows_tree(table), number_key(n))?
+            for key in keys { harm_is_noticed(mut s, table, all, BadKey { key: key.clone(), value: value.clone(), gone: .Some(n), before: n - 1, blamed: 0 }, mut ends)? }
+        }
+        // It did come right after a full batch of each kind.
+        assert ends.rows > 100 && ends.bytes > 0 && ends.long > 0
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } { let _ = scan_is(table, all, .None, 256, 65_536, mut hemolith.run.RowBatch.new())? }
+    }
+}
+
+// --- Memory -----------------------------------------------------------------------------------------
+
+/// Asks how many rows T has and what `n` adds up to, with this much memory. Gives the answer, or the code of the error.
+priv fn sum_within(memory: u64) -> str needs { hemolith.run.Rows, std.sys.Clock, std.sys.Random } {
+    let text = "select count(*) as rows, sum(n) as total from T where t != 'x'"
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = hemolith.run.Structure.unknown()
+    let q = hemolith.run.Question { request, text, params: hemolith.run.Params.new(), now: 0, limits: hemolith.run.Limits { work: 10_000_000, memory, rows: 10, until: .None } }
+    match (try hemolith.run.read_request(q, mut known) { _ => true }) {
+        .Ok(a) => if a.cell(0, 0) is .Int(rows) && a.cell(0, 1) is .Int(total) { "$rows rows, $total" } else { "something else" },
+        .Err(e) => "${e.code()}",
+    }
+}
+
+test "scans: a request at its memory limit answers right or is refused, and what counts is all that its buffer holds" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_t()])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let table: u32 = 0
+        // Every other row goes again, so the pages are about half empty.
+        for removes in [false, true] {
+            for part in 0u64..10 {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                table = number_of_table(schema, "T")
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    for i in part * 300 + 1..=part * 300 + 300 {
+                        if !removes { let _ = hemolith.run.Changes.insert(table, .Some(uid(i)), row_for(schema, i, 100)?)? }
+                        if removes && i % 2 == 0 { assert remove(schema, "T", [i], 1)?.is_empty() }
+                    }
+                    save_it()?
+                }
+            }
+        }
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            // The most that a batch holds, and how much of that is rows, when it's read the way a request does.
+            let rows = hemolith.run.RowBatch.new()
+            let (held, needed, room) = (0u64, 0u64, 16u64)
+            let last: Option<u64> = .None
+            loop {
+                rows.reset(room, 65_536)
+                let more = hemolith.run.Rows.scan(table, last, mut rows)?
+                let sum: u64 = 0
+                for i in 0..rows.len() { sum += rows.row(i).len() }
+                held = std.num.max(held, rows.bytes.len())
+                needed = std.num.max(needed, sum)
+                if !more { break }
+                last = .Some(rows.number(rows.len() - 1))
+                room = std.num.min(room * 4, 256)
+            }
+            assert held > needed * 3 / 2 && held < 65_536 + hemolith.pages.PAGE
+            let right = "1500 rows, ${1500u64 * 1500}"
+            assert sum_within(64_000_000) == right
+            let (low, high) = (1u64, 64_000_000u64)
+            while high - low > 1 {
+                let memory = (low + high) / 2
+                let said = sum_within(memory)
+                assert said == right || said == "memory_limit"
+                if said == right { high = memory } else { low = memory }
+            }
+            // The rest is small: 32 bytes for each of up to 256 rows, and what every request needs.
+            assert high >= held && high < held + 40_000
+            for memory in [1u64, needed, held - 1, high - 1] { assert sum_within(memory) == "memory_limit" }
+            for memory in [high, high + 1, held + 40_000] { assert sum_within(memory) == right }
+        }
+    }
+}
+
+// --- Beside writers ---------------------------------------------------------------------------------
+
+/// How many rows there are to begin with, and how many saves come after that.
+priv const HERD: u64 = 3000
+priv const SAVES: u64 = 40
+
+/// Which save row `i` is from, once `save` is done. Each save changes one stretch of 40 rows in every 15, and adds a row.
+priv fn save_of(i: u64, save: u64) -> u64 {
+    let made = i.saturating_sub(HERD)
+    let ago = (i / 40 + save) % 15
+    if ago > save { made } else { std.num.max(made, save - ago) }
+}
+
+/// Row `i` as this save left it. Its length changes each time, so rows move from page to page.
+priv fn herd_row(schema: hemolith.schema.Schema, i: u64, save: u64) -> Vec<u8> fails { hemolith.value.Error } {
+    let whose = i * 1000 + save_of(i, save)
+    if i == 1 { row_for(schema, save, 0)? } else { row_for(schema, whose, 200 + std.hash.mix64(whose) % 900)? }
+}
+
+/// Scans the whole table in one moment, again and again, until the writer is done. Row 1 says which save the moment is from, and then every
+/// other row has to be as that save left it. Gives how many scans were right, or nothing if one was wrong.
+priv fn watch_herd(db: Database, table: u32, seed: u64, is_done: std.sync.Atomic<bool>) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    let t = std.rand.seeded(seed)
+    let rows = hemolith.run.RowBatch.new()
+    let scans: u64 = 0
+    loop {
+        let was_done = is_done.load(.Acquire)
+        let m = s.start() ?? { return .None }
+        defer m.close()
+        let schema = m.schema()
+        let save: u64 = 0
+        let seen: u64 = 0
+        provide { Tables.Stored(m) } {
+            loop {
+                rows.reset([7u64, 100, 256][t.below(3)], [1u64, 20_000, 65_536][t.below(3)])
+                let more = hemolith.run.Rows.scan(table, if seen == 0 { .None } else { .Some(seen) }, mut rows) ?? { return .None }
+                if seen == 0 {
+                    while save <= SAVES && (herd_row(schema, 1, save) ?? { return .None }) != rows.row(0).to_vec() { save += 1 }
+                    if save > SAVES { return .None }
+                }
+                for i in 0..rows.len() {
+                    seen += 1
+                    let want = herd_row(schema, seen, save) ?? { return .None }
+                    if rows.number(i) != seen || rows.id(i) != uid(seen) || rows.row(i) != want.view_of() { return .None }
+                }
+                if !more { break }
+            }
+        }
+        if seen != HERD + save { return .None }
+        scans += 1
+        // The last one is from after the last save, so nobody is done before they've seen that too.
+        if was_done { return if save == SAVES { .Some(scans) } else { .None } }
+    }
+}
+
+test "scans: a long scan beside a writer gets every row as it was at its own moment, with far less memory than rows" (seed: u64) {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let o = small()
+        // Each session needs about 80 KB of the cache for itself, so this leaves room for some 25 pages.
+        o.store.sessions = 4
+        o.store.cache_bytes = 655_360
+        o.store.write_bytes = 1_048_576
+        create("/db", o)?
+        let db = open("/db", o)?
+        defer db.close()
+        let table: u32 = 0
+        {
+            let s = db.open_session()?
+            defer s.close()
+            restructure_now(mut s, [new_t()])?
+            for part in 0u64..30 {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                table = number_of_table(schema, "T")
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    for i in part * 100 + 1..=part * 100 + 100 { assert hemolith.run.Changes.insert(table, .Some(uid(i)), herd_row(schema, i, 0)?)?.number == i }
+                    save_it()?
+                }
+            }
+        }
+        assert db.stats().live * hemolith.pages.PAGE > 3 * o.store.cache_bytes
+        let is_done = std.sync.Atomic.new<bool>(false)
+        scope {
+            let watchers = fork { std.tasks.par_map([1u64, 2, 3]) { n => watch_herd(db, table, seed * 10 + n + 8100, is_done) } }
+            let done: Option<()> = try {
+                let s = db.open_session()?
+                defer s.close()
+                for save in 1..=SAVES {
+                    let m = s.start()?
+                    defer m.close()
+                    let schema = m.schema()
+                    provide { Tables.Stored(m) } {
+                        begin_now()?
+                        for i in 1..HERD + save { if i == 1 || save_of(i, save) == save { hemolith.run.Changes.update(table, i, herd_row(schema, i, save)?)? } }
+                        assert hemolith.run.Changes.insert(table, .Some(uid(HERD + save)), herd_row(schema, HERD + save, save)?)?.number == HERD + save
+                        save_it()?
+                    }
+                }
+            }
+            is_done.store(true, .Release)
+            let scans = std.tasks.Task.join_ok(move watchers)
+            assert done.is_some()
+            for n in scans { assert n is .Some(n) && n > 1 }
+        }
+    }
+}
