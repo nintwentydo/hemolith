@@ -1,0 +1,143 @@
+/// One page number that's used again while a tidy-up is writing: only what happens, and in what order. `verify` tries every order.
+///
+/// Whoever saves gives the number to a new page, puts that page in memory, and then puts it on the list of pages to write. Meanwhile
+/// two others can go through that list and write to the file, one at a time. Each version of the page has its own number here, so it's
+/// easy to tell which one is where. Memory can drop a page at any time, unless it still has to be written.
+namespace hemolith.store
+
+@derive(Eq, Copy, Show)
+priv enum Slip {
+    Nothing,
+    /// The older page stays on the list until the new one takes its place there. This was a real fault.
+    LeavesTheOlderPage,
+    /// After writing, it takes the page off the list without looking at whether it's still the same one.
+    TakesOffWhateverIsThere,
+    /// The page goes on the list before it's in memory.
+    ListsItFirst,
+    /// Two can write to the file at once.
+    TwoAtOnce,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Saving { Resting, Numbered, Cleared, InMemory, Listed }
+
+@derive(Eq, Hash, Copy)
+priv enum Writing { Waiting, Looked { found: u8 }, Copied { found: u8, bytes: u8 }, Wrote { found: u8 } }
+
+/// Versions count from 1, and 0 is none.
+@derive(Eq, Hash, Copy)
+priv struct OnePage {
+    memory: u8,
+    /// Whether the one in memory still has to be written, so it can't be dropped.
+    held: bool,
+    list: u8,
+    file: u8,
+    /// The version that readers need. While it's 0 nobody does, and the number can be given to a new page.
+    needed: u8,
+    newest: u8,
+    saving: Saving,
+    writers: [Writing; 2],
+    left: u8,
+    rounds: u8,
+    stopped: bool,
+}
+
+@derive(Eq, Copy)
+priv enum Move { Free, Number, Clear, Put, List, Show, Undo, Drop, Load, Look { who: u64 }, Copy { who: u64 }, Write { who: u64 }, Finish { who: u64 } }
+
+@derive(Copy)
+priv struct Reuse { slip: Slip, versions: u8, rounds: u8 }
+
+priv fn clear(mut p: OnePage) { if p.list != 0 { p.list = 0; p.memory = 0; p.held = false } }
+
+impl verify.Model<OnePage, Move> for Reuse {
+    fn init(m: Self, mut out: Vec<OnePage>) {
+        out.push(OnePage { memory: 0, held: false, list: 0, file: 0, needed: 0, newest: 0, saving: .Resting, writers: [.Waiting, .Waiting], left: m.versions, rounds: m.rounds, stopped: false })
+    }
+
+    fn actions(m: Self, p: OnePage, mut out: Vec<Move>) {
+        if p.stopped { return }
+        match p.saving {
+            .Resting => { if p.needed != 0 { out.push(.Free) } else if p.left > 0 { out.push(.Number) } },
+            .Numbered => out.push(.Clear),
+            .Cleared => out.push(if m.slip == .ListsItFirst { .List } else { .Put }),
+            .InMemory => { out.push(if m.slip == .ListsItFirst { .Show } else { .List }); out.push(.Undo) },
+            .Listed => { out.push(if m.slip == .ListsItFirst { .Put } else { .Show }); out.push(.Undo) },
+        }
+        if p.memory != 0 && !p.held { out.push(.Drop) }
+        if p.memory == 0 && p.needed != 0 { out.push(.Load) }
+        for who in 0u64..2 {
+            match p.writers[who] {
+                .Waiting => if p.rounds > 0 && (p.writers[1 - who] is .Waiting || m.slip == .TwoAtOnce) { out.push(.Look { who }) },
+                .Looked { .. } => out.push(.Copy { who }),
+                .Copied { .. } => out.push(.Write { who }),
+                .Wrote { .. } => out.push(.Finish { who }),
+            }
+        }
+    }
+
+    fn step(m: Self, p: OnePage, a: Move) -> Option<OnePage> {
+        let n = p
+        match a {
+            .Free => n.needed = 0,
+            .Number => { n.left -= 1; n.newest += 1; n.saving = .Numbered },
+            .Clear => { if m.slip != .LeavesTheOlderPage { clear(mut n) }; n.saving = .Cleared },
+            .Put => { n.memory = n.newest; n.held = true; n.saving = .InMemory },
+            .List => { n.list = n.newest; n.saving = .Listed },
+            .Show => { n.needed = n.newest; n.saving = .Resting },
+            .Undo => { clear(mut n); n.saving = .Resting },
+            .Drop => n.memory = 0,
+            .Load => { n.memory = n.file; n.held = false },
+            .Look { who } => {
+                // The number is free, so what's on the list is a page that nobody needs.
+                if n.saving == .Resting && n.needed == 0 { clear(mut n) }
+                n.rounds -= 1
+                if n.list != 0 { n.writers[who] = .Looked { found: n.list } }
+            },
+            .Copy { who } => if n.writers[who] is .Looked { found } {
+                if n.list == found && n.memory != found { n.stopped = true }
+                n.writers[who] = .Copied { found, bytes: if n.list == found { n.memory } else { 0 } }
+            },
+            .Write { who } => if n.writers[who] is .Copied { found, bytes } { n.file = bytes; n.writers[who] = .Wrote { found } },
+            .Finish { who } => if n.writers[who] is .Wrote { found } {
+                if m.slip == .TakesOffWhateverIsThere { n.held = false; n.list = 0 }
+                else if n.memory == found && n.held { n.held = false; n.list = 0 }
+                n.writers[who] = .Waiting
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, p: OnePage, mut out: Vec<verify.FailureId>) {
+        if p.stopped { out.push(verify.FailureId.invariant("stopped", .Custom("a page on the list wasn't in memory, so the database stopped"))) }
+        // What's needed is in memory for good, or it's in the file and nothing older is on its way there.
+        if p.needed != 0 && p.memory != p.needed && p.file != p.needed { out.push(verify.FailureId.invariant("lost", .Custom("a page that's needed is nowhere"))) }
+        if p.needed != 0 && p.memory != 0 && p.memory != p.needed { out.push(verify.FailureId.invariant("wrong", .Custom("memory has some other page"))) }
+    }
+}
+
+impl verify.Named<Move> for Reuse {
+    fn action_name(_m: Self, a: Move) -> str {
+        match a {
+            .Free => "nobody needs it", .Number => "its number is used again", .Clear => "clear the older one", .Put => "put in memory", .List => "put on the list", .Show => "saved", .Undo => "undone",
+            .Drop => "memory drops it", .Load => "somebody reads it", .Look { who } => "$who looks at the list", .Copy { who } => "$who copies it", .Write { who } => "$who writes it", .Finish { who } => "$who is done",
+        }
+    }
+}
+
+test "reuse: a page number that's used again while a tidy-up writes" {
+    let m = Reuse { slip: .Nothing, versions: 5, rounds: 6 }
+    let found = verify.spec<Reuse, OnePage, Move>(m).try_explore(.{ name: "reuse" })
+    let _ = dbg("${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Move, Reuse>(m, found.verdict)}")
+    found.verdict.assert_proved()
+}
+
+test "reuse: notices the planted mistakes" {
+    let all: [(Slip, str); 4] = [(.LeavesTheOlderPage, "stopped"), (.TakesOffWhateverIsThere, "lost"), (.ListsItFirst, "stopped"), (.TwoAtOnce, "lost")]
+    for (slip, breaks) in all {
+        let m = Reuse { slip, versions: 3, rounds: 3 }
+        let found = verify.spec<Reuse, OnePage, Move>(m).try_explore(.{ name: "reuse" })
+        let _ = dbg("$slip: ${told<Move, Reuse>(m, found.verdict)}")
+        verify.breaks("$slip", found.verdict, .{ op: .Some(breaks.clone()) }).assert_caught()
+    }
+}
