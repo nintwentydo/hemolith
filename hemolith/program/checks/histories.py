@@ -2,7 +2,7 @@
 """Acts like many clients at once, writes down everything they send and hear, and works out whether any order of transactions fits it.
 
     python3 hemolith/program/checks/histories.py [--program HEMOLITH] [--only lists|ledger] [--seconds 35] [--clients 16] [--seed N]
-                                                 [--kills N] [--plug] [--log-mb 1] [--cache-mb 8] [--rounds N] [--keep]
+                                                 [--kills N] [--plug] [--slow-ms N] [--log-mb 1] [--cache-mb 8] [--rounds N] [--keep]
     python3 hemolith/program/checks/histories.py check FILE
     python3 hemolith/program/checks/histories.py postgres [--level LEVEL] [--seconds 8]
 
@@ -13,7 +13,8 @@ say what the clients do and what's compared.
 
 About half the writes have a write ID. Some of those are sent twice at the same moment, or again after hanging up, after a whole answer or
 after a restart, or have their ID used for something else. Meanwhile the server is killed with SIGKILL, also while it's starting, and
-sometimes stopped with SIGTERM. With --plug, a kill also takes any part of what wasn't flushed.
+sometimes stopped with SIGTERM. With --plug, a kill also takes any part of what wasn't flushed. --slow-ms makes every flush slower, so
+that much more happens between a write and the moment it's safe.
 
 The server gets a small log and a small cache, so that it tidies up again and again beside the clients, and some rows are big, so that pages
 have to come back from the disk. The output says how often the log went on to its other file, going by when the two files changed.
@@ -51,6 +52,7 @@ from real import WORKSPACE, Incomplete, Real, build, uuid7  # noqa: F401  (the t
 WORKLOADS = {"lists": (history_lists.Lists, history_lists), "ledger": (history_ledger.Ledger, history_ledger)}
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
 INSIDE = "HEMOLITH_HISTORIES_INSIDE"
+SLOW = "databases/"  # Where a flush is slow, with --slow-ms.
 # How a write with an ID is sent, and how often.
 PLAYS = {"once": 30, "twice at once": 15, "hang up": 15, "again": 12, "again later": 13, "something else at once": 7, "something else after": 8}
 # How often a tidy-up started while the clients were busy, as far as anyone outside can tell.
@@ -69,6 +71,7 @@ class Recorder:
         self.path, self.lock, self.units, self.lines = Path(path), threading.Lock(), 0, 0
         self.tally = collections.Counter()  # What the run has so far, by the names in NEEDS. The check counts it all again.
         self.problems = 0  # Those that nobody could write down count too. A full disk mustn't hide anything.
+        self.extra, self.waited_for = 0, []  # How many seconds longer the clients went on, and what for.
         self.file = open(path, "w", encoding="utf-8")
         self.write(what="settings", at=time.monotonic_ns(), **settings)
 
@@ -111,9 +114,9 @@ class Recorder:
         except OSError as e:
             print(f"PROBLEM  {text}\n         It isn't in the history: {e}", flush=True)
 
-    def finish(self, extra=0, waited_for=()):
-        """The last line. Without it, or with fewer lines before it, a history has lost its end. `extra` is how many seconds longer it took."""
-        self.write(what="finished", at=time.monotonic_ns(), lines=self.lines, extra=extra, waited_for=waited_for)
+    def finish(self):
+        """The last line. Without it, or with fewer lines before it, a history has lost its end."""
+        self.write(what="finished", at=time.monotonic_ns(), lines=self.lines, extra=self.extra, waited_for=self.waited_for)
 
     def close(self):
         try:
@@ -430,7 +433,7 @@ def record(program, name, path, given, seed):
     make, module = WORKLOADS[name]
     rng = random.Random(f"{seed}/{name}")
     kills = given.kills if given.kills is not None else round(given.seconds / 3.5)
-    settings = {"workload": name, "seed": seed, "seconds": given.seconds, "clients": given.clients, "kills": kills, "plug": given.plug, "log_mb": given.log_mb, "cache_mb": given.cache_mb}
+    settings = {"workload": name, "seed": seed, "seconds": given.seconds, "clients": given.clients, "kills": kills, "plug": given.plug, "slow_ms": given.slow_ms, "log_mb": given.log_mb, "cache_mb": given.cache_mb}
     recorder = Recorder(path, **settings)
     try:
         with set_up(program, given) as server:
@@ -447,7 +450,7 @@ def record(program, name, path, given, seed):
             for c in clients:
                 c.start()
             try:
-                extra = break_now_and_then(place, recorder, rng, given, kills, needs_of(settings, module.NEEDS))
+                break_now_and_then(place, recorder, rng, given, kills, needs_of(settings, module.NEEDS))
             except BaseException:
                 place.lose()
                 raise
@@ -466,7 +469,7 @@ def record(program, name, path, given, seed):
                     recorder.problem(f"The last look at {wants} got no whole answer.")
             first.drop(0)
             place.end("stopped", rng)
-            recorder.finish(*extra)
+            recorder.finish()
     except (Exception, SystemExit):
         recorder.problem(f"The run broke: {traceback.format_exc()}")
     finally:
@@ -477,7 +480,10 @@ def record(program, name, path, given, seed):
 def set_up(program, given):
     for tries in range(4):
         try:
-            return Real(program, plug=given.plug, log_mb=given.log_mb, cache_mb=given.cache_mb)
+            server = Real(program, plug=given.plug, slow=(given.slow_ms, SLOW) if given.slow_ms and not given.plug else None, log_mb=given.log_mb, cache_mb=given.cache_mb)
+            if given.slow_ms and given.plug:  # Real only does one of the two by itself.
+                server.env["PLUG_SLOW"] = f"{given.slow_ms} {server.data}/{SLOW}"
+            return server
         except subprocess.TimeoutExpired:  # The disk stalls now and then, and this has only a minute.
             print("  setting up took more than a minute, so it's trying again", flush=True)
     raise SystemExit("Setting up a server took more than a minute, four times.")
@@ -485,7 +491,7 @@ def set_up(program, given):
 
 def break_now_and_then(place, recorder, rng, given, kills, needs):
     """Ends the server at random moments, and starts it again, until the time is up and the run has what it needs, as far as that can be
-    counted on the way. Gives back how many seconds longer that took, and what for."""
+    counted on the way. The recorder keeps how many seconds longer that took, and what for."""
     server, began, since = place.server, time.monotonic(), 0
     until, longest, now = began + given.seconds, began + given.seconds * LONGEST, began
     moments = sorted(began + rng.uniform(0.3, given.seconds) for _ in range(kills))
@@ -519,7 +525,8 @@ def break_now_and_then(place, recorder, rng, given, kills, needs):
             time.sleep(rng.random() * 0.25)
             place.end(hard, rng)
         place.start()
-    return (now - until, sorted(waited_for)) if waited_for else (0, [])
+    if waited_for:
+        recorder.extra, recorder.waited_for = now - until, sorted(waited_for)
 
 
 def judge(history):
@@ -621,7 +628,7 @@ def run(given, seed):
     """Records each workload in a process of its own, checks it, and gives back whether all was well."""
     names = [given.only] if given.only else list(WORKLOADS)
     if len(names) > 1:
-        words = [sys.executable, __file__, "--program", given.program, "--seconds", str(given.seconds), "--clients", str(given.clients), "--seed", str(seed), "--log-mb", str(given.log_mb), "--cache-mb", str(given.cache_mb)]
+        words = [sys.executable, __file__, "--program", given.program, "--seconds", str(given.seconds), "--clients", str(given.clients), "--seed", str(seed), "--log-mb", str(given.log_mb), "--cache-mb", str(given.cache_mb), "--slow-ms", str(given.slow_ms)]
         words += [*(["--kills", str(given.kills)] if given.kills is not None else []), *["--plug"] * given.plug, *["--keep"] * given.keep]
         parts = [subprocess.Popen([*words, "--only", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for name in names]
         good = True
@@ -671,6 +678,7 @@ def main():
     options.add_argument("--seed", type=int)
     options.add_argument("--kills", type=at_least(int, "0 or more", lambda n: n >= 0), help="how many times the server is ended. About one every 3.5 seconds unless you say.")
     options.add_argument("--plug", action="store_true", help="a kill also takes what wasn't flushed")
+    options.add_argument("--slow-ms", type=at_least(int, "0 or more", lambda n: n >= 0), default=0, help="how much longer each flush takes")
     options.add_argument("--log-mb", type=whole, default=1, help="how big the log gets before the server tidies up. 1, so that it often does.")
     options.add_argument("--cache-mb", type=whole, default=8, help="the memory for busy pages. 8 is about as little as works.")
     options.add_argument("--rounds", type=whole, default=1, help="do it this many times, each with the next seed")

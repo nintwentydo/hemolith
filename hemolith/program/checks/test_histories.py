@@ -1305,6 +1305,28 @@ class Recording(unittest.TestCase):
                     self.assertIn("isn't above 0", said.getvalue())
         self.assertEqual(histories.at_least(float, "above 0", lambda n: n > 0)("0.5"), 0.5)
 
+    def test_each_workload_gets_the_same_options(self):
+        words = ["--program", "x", "--seconds", "3.5", "--clients", "5", "--seed", "8", "--kills", "2", "--plug", "--slow-ms", "9", "--log-mb", "3", "--cache-mb", "11", "--keep"]
+        given = {}
+        for name, said in (("both", words), ("one", None)):
+            started = unittest.mock.Mock(return_value=types.SimpleNamespace(communicate=lambda: ("",), returncode=0))
+            with unittest.mock.patch.object(histories, "run", lambda options, seed: given.__setitem__(name, {**vars(options), "seed": seed}) or True), contextlib.redirect_stdout(io.StringIO()), \
+                    unittest.mock.patch.object(sys, "argv", ["histories.py", *(said or passed_on)]), unittest.mock.patch.dict(os.environ, {histories.INSIDE: "1"}):
+                histories.main()
+            if said:
+                with unittest.mock.patch.object(subprocess, "Popen", started):
+                    self.assertTrue(histories.run(types.SimpleNamespace(**given[name]), given[name]["seed"]))
+                self.assertEqual(started.call_count, 2)
+                passed_on = started.call_args.args[0][2:]
+        self.assertEqual(given["one"], {**given["both"], "only": "ledger"})
+
+    def test_a_slow_flush(self):
+        for plug, slow_ms, slow, env in ((False, 0, None, {}), (True, 0, None, {}), (False, 7, (7, "databases/"), {}), (True, 7, None, {"PLUG_SLOW": "7 /x/data/databases/"})):
+            with self.subTest(plug=plug, slow_ms=slow_ms), unittest.mock.patch.object(histories, "Real") as real:
+                real.return_value = types.SimpleNamespace(env={}, data=Path("/x/data"))
+                made = histories.set_up("p", types.SimpleNamespace(plug=plug, slow_ms=slow_ms, log_mb=1, cache_mb=8))
+                self.assertEqual((made.env, real.call_args.kwargs["plug"], real.call_args.kwargs["slow"]), (env, plug, slow))
+
     def test_how_a_server_ended(self):
         """Each ending has to be ours. This server is a small script, and `Real` and its log are the usual ones."""
         waits, gone, tough = 'trap "exit 0" TERM; echo; while :; do sleep 0.01; done', "echo; exit 42", 'trap "exit 9" TERM; echo; while :; do sleep 0.01; done'
@@ -1590,6 +1612,7 @@ class Recording(unittest.TestCase):
         was, and whether the log had filled. `fills` says whether it has, that many seconds after the start."""
         clock, ends, up_since = PretendClock(), [], [0]
         self.recorder.tally.clear()
+        self.recorder.extra, self.recorder.waited_for = 0, []
 
         def watch():
             if not self.place.moves and fills(clock.now - up_since[0]):
@@ -1607,20 +1630,33 @@ class Recording(unittest.TestCase):
         self.place.end = lambda how, _: ends.append((clock.now, self.place.moves)) if up_since[0] is not None else None
         self.place.server.alive, self.place.server.process, self.place.server.log = lambda: not died, types.SimpleNamespace(returncode=1), lambda: ""
         with unittest.mock.patch.object(histories, "time", clock):
-            extra, self.waited_for = histories.break_now_and_then(self.place, self.recorder, random.Random(3), types.SimpleNamespace(seconds=20, plug=False), kills, {histories.MOVES: 1} if needs is None else needs)
-        return clock.now, extra, ends
+            histories.break_now_and_then(self.place, self.recorder, random.Random(3), types.SimpleNamespace(seconds=20, plug=False), kills, {histories.MOVES: 1} if needs is None else needs)
+        return clock.now, self.recorder.extra, ends
 
     def test_a_slow_disk_makes_a_run_longer(self):
         for fills, wanted in ((lambda at: True, 20), (lambda at: at > 35, 35), (lambda at: False, 60)):
             took, extra, _ = self.pace(fills=fills)
             self.assertAlmostEqual(took, wanted, delta=0.05)
             self.assertAlmostEqual(extra, wanted - 20, delta=0.05)
-            self.assertEqual((extra > 0, self.waited_for), (wanted > 20, [histories.MOVES] if wanted > 20 else []))
+            self.assertEqual((extra > 0, self.recorder.waited_for), (wanted > 20, [histories.MOVES] if wanted > 20 else []))
         # What can't be counted on the way is nothing to wait for. Neither is a server that has gone.
         self.assertAlmostEqual(self.pace(needs={"units that overlapped an earlier one": 5})[0], 20, delta=0.05)
         self.assertAlmostEqual(self.pace(needs={"units that happened": 5})[0], 60, delta=0.05)
         self.assertLess(self.pace(needs={"units that happened": 5}, died=True)[0], 1)
         self.assertTrue(self.place.is_lost)
+
+    def test_a_longer_run_says_so(self):
+        for number, (fills, wanted) in enumerate(((lambda at: True, ""), (lambda at: at > 35, f"went on for 15 s after their 20 s, until the run had enough of these: {histories.MOVES}."))):
+            self.recorder = histories.Recorder(self.folder / f"{number}.jsonl", workload="lists", seed=0, seconds=20, clients=1)
+            self.addCleanup(self.recorder.close)
+            self.pace(fills=fills)
+            self.recorder.finish()
+            self.recorder.close()
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                histories.check_file(self.recorder.path)
+            self.assertEqual("The clients went on" in said.getvalue(), bool(wanted))
+            self.assertIn(wanted, said.getvalue())
 
     def test_a_server_can_fill_its_log_in_the_extra_time(self):
         """A log takes 6 s to fill, and there's an ending every 2 s. After the first 20 s, each server lives until its log has filled."""
