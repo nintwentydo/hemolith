@@ -520,3 +520,83 @@ test "a frame claimed on a later go is checked against the seats there are by th
         assert audit(c) == ""
     }
 }
+
+/// Whether some frame could have made room: its page is saved or gone, and nobody is looking at it.
+priv fn has_room<S: Steps + std.Shareable>(c: Cache<S>) -> bool {
+    c.books.with { mut b =>
+        let room = false
+        for f in 0u64..b.frames.len() {
+            let e = b.frames[f]
+            if e.place != .Unwritten && e.place != .Filling && e.pins == 0 && !c.is_looked_at(f.to_u32(), b.ever_open) { room = true }
+        }
+        room
+    }
+}
+
+/// A look that's open, the seat it's in, and the version of the page it began with.
+priv struct Open { hold: Hold, seat: u64, page: u32, version: u64 }
+
+priv fn is_whole<S: Steps + std.Shareable>(c: Cache<S>, o: Open) -> bool {
+    let .Some(p) = hemolith.pages.PageView.over(c.frames.words_of(o.hold.frame)) else { return false }
+    check(p, o.page, 37) == (Seen.Whole { version: o.version })
+}
+
+/// Puts, saves, forgets and reads pages at random, with up to 14 looks open at a time. Returns how many puts were turned
+/// away as `Busy`, how many of those had room, and how many looks saw their page change.
+priv fn turned_away(broken: Rule, frames: u64, seed: u64) -> (u64, u64, u64) fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(frames, 2))?
+    defer Cache.close(move c)
+    let one = c.open_seat()?
+    defer Seat.close(move one)
+    let two = c.open_seat()?
+    defer Seat.close(move two)
+    let pages = frames * 2
+    let versions = Vec.filled<u64>(pages, 0)
+    let tickets: std.VecDeque<Ticket> = std.VecDeque.new<Ticket>()
+    let open: Vec<Open> = []
+    let busy: u64 = 0
+    let with_room: u64 = 0
+    let changed: u64 = 0
+    for i in 1u64..400 {
+        let n = mix(seed * 1_000_003 + i)
+        let page = (n >> 8) % pages
+        let version = versions[page]
+        let kind = n % 10
+        if kind < 3 {
+            match try c.put(at(page.to_u32(), i.to_u32()), page_words(page.to_u32(), i)?.as_view()) {
+                .Ok(t) => { versions[page] = i; tickets.push_back(t) },
+                .Err(e) => if e == .Busy { busy += 1; if has_room(c) { with_room += 1 } },
+            }
+        } else if kind < 5 { if tickets.pop_front() is .Some(t) { let _ = c.written(t) } }
+        else if kind == 5 { c.forget(page.to_u32()); versions[page] = 0 }
+        else if kind < 9 && version > 0 && open.len() < 14 {
+            let want = at(page.to_u32(), version.to_u32())
+            let seat = n >> 40 & 1
+            let hold = c.grab(seat, pack(want))
+            // It was dropped, so it comes from the file. The look starts then, if there's room for the page.
+            if hold.frame == NONE { c.keep(seat, want, page_words(page.to_u32(), version)?.as_view()); hold = c.grab(seat, pack(want)) }
+            if hold.frame != NONE { open.push(Open { hold, seat, page: page.to_u32(), version }) }
+        } else if open.len() > 0 {
+            let o = open.swap_remove((n >> 20) % open.len())?
+            if !is_whole(c, o) { changed += 1 }
+            c.let_go(o.seat, o.hold)
+        }
+    }
+    for o in open { if !is_whole(c, o) { changed += 1 }; c.let_go(o.seat, o.hold) }
+    if audit(c) != "" { fail .NoSeats }
+    (busy, with_room, changed)
+}
+
+test "put only says Busy when every frame that could make room is in use" {
+    let sum = (0u64, 0u64, 0u64)
+    let missed: u64 = 0
+    for frames in [4u64, 9, 13] { for seed in 0u64..50 {
+        let (busy, with_room, changed) = turned_away(.None, frames, seed)?
+        sum = (sum.0 + busy, sum.1 + with_room, sum.2 + changed)
+        // The mistake: checking no others when the first retired frame is in use.
+        missed += turned_away(.TryRetired, frames, seed)?.1
+    } }
+    let _ = dbg("$sum busy, with room, changed. $missed with room when a mistake is planted")
+    assert sum.0 > 100 && sum.1 == 0 && sum.2 == 0
+    assert missed > 0
+}
