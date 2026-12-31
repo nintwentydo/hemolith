@@ -34,7 +34,7 @@ priv fn say(what: str, ns: u64, n: u64) needs { std.sys.Stdio } fails { std.sys.
     std.sys.Stdio.write_out("$what: ${tenths / 10}.${tenths % 10} us\n")?
 }
 
-priv fn options() -> hemolith.store.Options { hemolith.store.Options { cache_bytes: 2_147_483_648, log_limit: 536_870_912 } }
+priv fn options() -> hemolith.store.Options { hemolith.store.Options { cache_bytes: 2_147_483_648, log_limit: 536_870_912, allow_unproven_disk: true } }
 
 priv fn field(name: str, kind: hemolith.schema.NewType) -> hemolith.schema.NewField { hemolith.schema.NewField { name: name.clone(), kind: kind.clone() } }
 

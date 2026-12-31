@@ -36,6 +36,18 @@ UNTESTED = re.compile(r"^Warning: The folder .*, where Hemolith hasn't been test
 TESTED = {"ext2/ext3", "xfs"}   # as `stat` calls them. The first is ext4 too.
 
 
+def kind_of(folder):
+    """What file system a folder is on, as `stat` calls it."""
+    return subprocess.run(["stat", "--file-system", "--format=%T", folder], capture_output=True, text=True).stdout.strip()
+
+
+def need_tested_disk():
+    """For a check that runs a page's own commands. Those don't say `allow_unproven_disk`, so they only make a database where people would."""
+    folder = os.environ.get("CHECK_FOLDER") or tempfile.gettempdir()
+    if kind_of(folder) not in TESTED:
+        raise SystemExit(f"{folder} is on {kind_of(folder)}, and there the page's own commands refuse to make a database. Set CHECK_FOLDER to a folder on ext4 or XFS.")
+
+
 def uuid7(ms=None):
     ms = int(time.time() * 1000) if ms is None else ms
     n = ms << 80 | 7 << 76 | random.getrandbits(12) << 64 | 2 << 62 | random.getrandbits(62)
@@ -264,9 +276,8 @@ class Real:
 
     def odd_lines(self):
         """What the server said that it doesn't say on a good day."""
-        kind = subprocess.run(["stat", "--file-system", "--format=%T", self.data], capture_output=True, text=True).stdout.strip()
         # With `disk_mb`, only the server sees what it's really on.
-        warns = self.disk_mb is not None or kind not in TESTED
+        warns = self.disk_mb is not None or kind_of(self.data) not in TESTED
         return [line for line in self.log().split("\n")[:-1] if not USUAL.match(line) and not (warns and UNTESTED.match(line))]
 
     def alive(self):
