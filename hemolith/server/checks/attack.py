@@ -832,6 +832,30 @@ def too_busy(server, ann):
     expect(server.client().value("who") == "ann", "no turn came free")
 
 
+def one_database_has_most(server, ann):
+    """However many requests one database gets, there's a turn left for another one."""
+    got = []
+
+    def ask():
+        try:
+            server.client().ask("wait 3000")
+            got.append("ok")
+        except Refused as e:
+            got.append(e.code)
+    many = [threading.Thread(target=ask) for _ in range(8)]
+    for t in many:
+        t.start()
+    wait_until_held(server, "running", 3)
+    time.sleep(0.6)  # By now each of the others has waited as long as it may.
+    expect(server.held()["running"] == 3, f"one database has {server.held()['running']} of 4 turns")
+    expect(server.client().value("who", database="vault") == "ann", "another database got no turn")
+    for t in many:
+        t.join()
+    expect(sorted(got) == ["ok"] * 3 + ["too_busy"] * 5, f"8 requests to one database got {got}")
+    # Now that they've ended, any database can have three again.
+    expect(side_by_side([lambda: server.client().value("who", database="vault")] * 3, 3) == ["ann"] * 3, "the turns didn't come back")
+
+
 def too_many_bodies(server, ann):
     half = post(ann, b"", b"Content-Length: 900000", length=False)
     held = []
@@ -1348,7 +1372,8 @@ SLOW_ATTACKS = [
     ("asking before sending the body", expect_continue, {}, 0),
     ("600 connections, opened and dropped", dropped, {}, 0),
     ("half a request, then a reset", half_then_reset, {}, 0),
-    ("places are never shared", places, {"running": 8, "turn_wait_ms": 20_000, "idle_time_ms": 60_000}, 0),
+    # One database can have 8 of these 10.
+    ("places are never shared", places, {"running": 10, "turn_wait_ms": 20_000, "idle_time_ms": 60_000}, 0),
     ("upkeep beside requests", upkeep, {"idle_time_ms": 60_000}, 0),
     ("upkeep once more at the end", stop_after_upkeep, {"idle_time_ms": 60_000}, 1),
     ("a log that nobody reads", log_nobody_reads, {}, 0),
@@ -1366,6 +1391,7 @@ SLOW_ATTACKS = [
     ("an idle connection", idle_ends, {}, 0),
     ("too many connections", too_many_connections, {"connections": 20}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
+    ("too many requests to one database", one_database_has_most, {"running": 4, "turn_wait_ms": 300}, 0),
     ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),
     ("more memory than there is", more_memory_than_there_is, {**MEMORY, "structure_reading_bytes": 16 * MB}, 0),
     ("two structures at once", two_structures_at_once, {**MEMORY, "structure_reading_bytes": 16 * MB, "max_body_bytes": MB, "turn_wait_ms": 200}, 0),
