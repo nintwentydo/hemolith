@@ -27,9 +27,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import both
 import hanging
 from both import HANG_FLUSH, HANG_OPEN, HANG_WRITE, Bad, need
-from hanging import CLOSE, GIVE_UP, GONE, SLACK, STOP, Hanging
+from hanging import CLOSE, CLOSE_EACH, SLACK, Hanging
 from real import Real, Refused, build
 
 OPEN = 5.0            # How long the server waits for its databases. See program.blood.
@@ -107,7 +108,7 @@ def stuck(h):
 
 def stopping(h):
     took = start_on_hanging_disk(h)
-    ended = h.stop(("Ended without closing every database",), STOP + GIVE_UP + CLOSE)
+    ended = h.stop(("Ended without closing every database",), CLOSE + len(h.names) * CLOSE_EACH)
     return f"it listened after {took:.1f} s, and ended {ended:.1f} s after SIGTERM"
 
 
@@ -190,10 +191,9 @@ def main():
                 if what is stopping:
                     h.look()
                 return went
-            except GONE as e:
+            except (*both.GONE, Refused) as e:
                 raise Bad(f"{type(e).__name__} {e}\n         The server's log ends with: {h.server.log()[-600:]}") from None
             finally:
-                h.disks.mend()
                 h.close()
         jobs = [("stuck", lambda: on_disks(stuck)), ("stopping", lambda: on_disks(stopping))]
         with ThreadPoolExecutor(2) as pool:

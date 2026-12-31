@@ -233,7 +233,7 @@ One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the server's log says why. The server tries again after 1, 10 and 60 seconds, then leaves it until the next start.
 - **Its disk fails while it's running.** The server closes it and opens it again by itself. A write that was cut off gets an error with `"maybe_done": true`. Send it again with the same write ID to find out what happened. It won't happen twice.
-- **Its disk doesn't answer at all.** Linux can't tell a disk to give up, so a request that waits for it waits as long as the disk does, whatever its time limit. Those requests can hold 48 of the 64 places that requests run in, so the other databases carry on, as long as there are connections left for them. New requests to that database soon get `too_busy`.
+- **Its disk doesn't answer at all.** Linux can't tell a disk to give up, so a request that waits for it waits as long as the disk does, whatever its time limit. Those requests can hold 48 of the 64 places that requests run in, so the other databases carry on, as long as there are connections left for them. New requests to that database soon get `too_busy`. If the server starts while a disk is like that, it waits 5 seconds for it, then runs without that database. Requests to it are refused with `database_unavailable`, and the log says that it's still being opened. Once the disk answers, the database opens by itself.
 
 The users, the roles and the list of databases are in a small database of their own. If its disk fails, logins and queries carry on, and changes to users and databases are refused with `not_saved` until it works again. The server can't start without it.
 
