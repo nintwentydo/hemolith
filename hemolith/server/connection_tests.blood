@@ -88,7 +88,7 @@ priv layer NoLogins: Database {
     fn has_admin() -> bool { true }
     fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } { fail .BadLogin }
     fn allowed(by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> { .None }
-    fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { fail server_stopping() }
+    fn run(work: Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { fail server_stopping() }
     fn upkeep() fails { UpkeepError } { }
     fn is_whole() -> bool { true }
     fn if_it_cant_close() -> Option<str> { .None }

@@ -124,7 +124,7 @@ priv fn push_chunk_size(mut tx: std.bytes.Bytes, bytes: u64) {
 priv fn run_it(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut s: Sending, mut answer: hemolith.wire.AnswerWriter, mut room: Room, shared: Shared)
     -> Result<(), hemolith.wire.Error> needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let me = c.thread
-    inside(shared.progress[me], IN_RUN) { try Database.run(ready.work, mut answer) { mut a => step(fd, mut c, mut s, mut a, mut room, shared) } }
+    inside(shared.progress[me], IN_RUN) { try Database.run(ready.work, shared.progress[me].hint, mut answer) { mut a => step(fd, mut c, mut s, mut a, mut room, shared) } }
 }
 
 /// What `run` calls after each batch. It gives back an error once the request has to stop, and the same
@@ -140,13 +140,15 @@ priv fn step(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemolith.wire.An
 
 priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemolith.wire.AnswerWriter, mut room: Room, shared: Shared) -> Option<hemolith.wire.Error>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Before the looks, so that a hint that comes during them isn't lost.
+    let had = had_hint(shared.progress[c.thread])
     if phase(shared) >= STOPPING { return .Some(server_stopping()) }
     let now = std.sys.Clock.now()
     if now >= s.deadline { return .Some(out_of_time()) }
     if s.row_limit is .Some(most) && a.rows() > most {
         return .Some(hemolith.wire.Error.new(.Limit, "too_many_rows", "The answer has more than the $most rows that row_limit allows."))
     }
-    if !a.only_reads() || now >= s.next_look {
+    if had || !a.only_reads() || now >= s.next_look {
         s.next_look = now + CLIENT_LOOK_NS
         if has_left(fd, mut c) { s.cut = true; return .Some(client_left()) }
     }

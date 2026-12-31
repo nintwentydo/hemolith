@@ -41,7 +41,7 @@ priv fn work(who: Who, kind: hemolith.server.RequestKind, query: str, once: Opti
 /// Runs a request and gives what it's refused with.
 priv fn asked_for(o: Opened, w: hemolith.server.Work) -> Option<hemolith.wire.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let answer = hemolith.wire.AnswerWriter.new()
-    (try answer_request(o, Options {}, w, mut answer) { mut _ => .None }).err()
+    (try answer_request(o, Options {}, w, std.sync.Atomic.new(false), mut answer) { mut _ => .None }).err()
 }
 
 /// An ID for a write that's made now.
@@ -54,7 +54,7 @@ priv fn add_beside(o: Opened, who: Who, times: std.sync.Atomic<u64>, is_new: std
                    limit: u64, stays: u64) -> Option<hemolith.wire.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     provide { Meddler(o, who, times, is_new, clock, slept) } {
         let answer = hemolith.wire.AnswerWriter.new()
-        (try answer_request(o, Options {}, work(who, .Query, "insert into Thing set n = 1", once, limit), mut answer) { mut _ =>
+        (try answer_request(o, Options {}, work(who, .Query, "insert into Thing set n = 1", once, limit), std.sync.Atomic.new(false), mut answer) { mut _ =>
             if slept.with({ mut all => all.len() }) > stays { .Some(hemolith.wire.Error.new(.Limit, "client_left", "")) } else { .None }
         }).err()
     }
@@ -104,14 +104,6 @@ test "starting again: a write ends at its time limit if the structure never stop
     }
 }
 
-test "a refusal that can't be kept says what to do about an earlier copy" {
-    for (code, can_ask) in [("damaged_reply", false), ("damaged_page", true)] {
-        let e = not_kept(.Failed(hemolith.run.ReadError { code: code.clone(), at: 0 }))
-        assert e.code == code && e.maybe_done()
-        assert e.message.contains("with the same ID") == can_ask && e.message.contains("Look at the data before you try again.") != can_ask
-    }
-}
-
 test "starting again: a write whose client leaves during a wait ends at the next start, and changes nothing" {
     // Whether the structure would have gone on changing or not.
     for (stays, changes) in [(0u64, std.u64.MAX), (1, std.u64.MAX), (6, std.u64.MAX), (0, 1), (4, 5)] {
@@ -121,5 +113,13 @@ test "starting again: a write whose client leaves during a wait ends at the next
             let .Some(e) = refused else { assert false; return }
             assert e.code == "client_left" && waits.len() == stays + 1 && rows == 0
         }
+    }
+}
+
+test "a refusal that can't be kept says what to do about an earlier copy" {
+    for (code, can_ask) in [("damaged_reply", false), ("damaged_page", true)] {
+        let e = not_kept(.Failed(hemolith.run.ReadError { code: code.clone(), at: 0 }))
+        assert e.code == code && e.maybe_done()
+        assert e.message.contains("with the same ID") == can_ask && e.message.contains("Look at the data before you try again.") != can_ask
     }
 }
