@@ -102,8 +102,12 @@ to get wrong:
 - **A shortcut that turns out to be no help is given up.** Starting from another table is
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. The start
-  of an order takes no turns, but it's given up after a small part of the table. So is the
-  order of ID, once a filter has dropped many more rows than it kept.
+  of an order takes no turns, but it's given up after a small part of the table. The
+  order of ID is given up once a page looks like taking more than a quarter of the table,
+  and that can be before it reads anything. A range of IDs can end at any time, so that
+  one is only given up after a sixteenth of the table was read for nothing. If a range
+  covers the whole table and the page is never full, it takes about 1.25 times as long as
+  the plain way.
 - **What a shortcut wasted never gets a request refused.** If it leaves the request short of
   work or memory, the request starts over: without extras such as the order of ID, then
   without second plans, then the plain way. It skips whatever it didn't use. So a read can do

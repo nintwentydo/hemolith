@@ -48,7 +48,10 @@ priv struct LoopState {
     /// How many more rows it reads before it gives up, or before it finds out how many are too many.
     priv left: u64,
     priv room_known: bool,
-    /// How many rows it has read in order of ID, and how many of its rows a filter dropped. See [[drops_too_many]].
+    /// For a page in order of ID: how many rows it wants, whether it's only from a stretch of the IDs, how many it has read, and how many of those a
+    /// filter dropped. See [[is_too_long]].
+    priv page: u64,
+    priv in_stretch: bool,
     priv read: u64,
     priv dropped: u64,
     /// Whether it gave up on the order of ID. That lasts for the rest of the request, because it was no help for one row and most likely won't
@@ -113,6 +116,8 @@ priv fn new_state() -> LoopState {
         gave_up: false,
         left: 0,
         room_known: false,
+        page: 0,
+        in_stretch: false,
         read: 0,
         dropped: 0,
         not_by_id: false,
@@ -203,10 +208,10 @@ priv fn order_given(p: Plan, r: Runner, n: u32) -> (bool, u64) {
 /// Lets a loop give up on an index that only gives an order, once it has read a good part of the table without finding enough rows. Each of those is
 /// read on its own, which takes several times as long as going through them all.
 ///
-/// It can give up on the order of ID too. See [[drops_too_many]].
+/// It can give up on the order of ID too, and that can be before it reads anything. See [[is_too_long]]. `wanted` is how many rows would do.
 ///
 /// [[next]] says there are no more rows when that happens. Whoever calls this has to ask [[gave_up]] then, and start over.
-priv fn may_give_up(p: Plan, mut r: Runner, n: u32) {
+priv fn may_give_up(p: Plan, mut r: Runner, n: u32, wanted: u64) {
     let coming = r.states[n.to_u64()].coming
     match way_used(p, r, n) {
         .ByIndex(w) => if !w.equal.is_empty() || w.above.is_some() || w.below.is_some() || !(coming is .Range) { return },
@@ -214,16 +219,24 @@ priv fn may_give_up(p: Plan, mut r: Runner, n: u32) {
         .InOrder(_) => if !(coming is .InOrder) { return },
         _ => return,
     }
-    r.states[n.to_u64()].left = if r.wary { 1 } else if coming is .InOrder { DROP_LEAST } else { GIVE_UP_LEAST }
+    r.states[n.to_u64()].left = if r.wary { 1 } else { GIVE_UP_LEAST }
+    r.states[n.to_u64()].page = wanted
+    r.states[n.to_u64()].in_stretch = r.states[n.to_u64()].ids != EVERY_ID
     r.states[n.to_u64()].may_give_up = true
 }
 
-/// How many rows it reads through an index before it looks at how many there are.
+/// How many rows it can take, whatever the size of the table. It only looks at how many there are after that.
 priv const GIVE_UP_LEAST: u64 = 1_024
-/// The same for the rows that a filter drops in order of ID, on top of as many as it keeps.
-priv const DROP_LEAST: u64 = 256
-/// It gives up after one row in this many.
+/// One row in this many is one share of a table. It gives up on an index after a share.
 priv const GIVE_UP_SHARE: u64 = 16
+/// How many shares a page in order of ID can take: a quarter of the table. These are the times it takes with 500,000 rows of 280 bytes, if going through
+/// them all and sorting them takes 1, by how much of the table the page takes. In memory: 0.5 for a quarter, 0.7 to 0.8 for a half and 1.2 for all of
+/// it, or 0.2, 0.3 and 0.6 if the IDs are in another order than the rows. From a disk, with a cache for a thirtieth of the table and IDs in another
+/// order: 0.9 for an eighth, 1.0 for a quarter, 1.1 for two fifths and 2.0 for all of it.
+priv const SHARES_BY_ID: u64 = 4
+/// Nobody can tell how rare the rows are that pass a filter until a page has found some. So a page that wants fewer than this counts as this many, and
+/// gives up after a 64th of the table without any. After a 16th, a page of one row that wasn't there took 1.3 times as long as going through the table.
+priv const SHORT_PAGE: u64 = 16
 
 priv fn gave_up(r: Runner, n: u32) -> bool { r.states[n.to_u64()].gave_up }
 
@@ -248,19 +261,23 @@ priv fn count_down(mut r: Runner, n: u32, got: u64) -> bool needs { Rows } fails
     false
 }
 
-/// Gives up on the order of ID if a filter dropped too many of the rows so far.
+/// Gives up on the order of ID if a page takes too many rows. That's as many as it wants, and more if a filter drops some, because the rest most
+/// likely are like the ones so far.
 ///
-/// A row that's kept costs less than it would the plain way, because it doesn't have to be sorted. So a page can be as long as it likes, and as far into
-/// the table. Only a row that's dropped costs more. Each one that's kept makes up for one of those.
-priv fn drops_too_many(mut r: Runner, n: u32) -> bool needs { Rows } fails { Stop } {
+/// So if a filter is much the same all over the table, it gives up early or not at all. If it only counted what it had read for nothing, it could give up
+/// when the page was nearly full.
+priv fn is_too_long(mut r: Runner, n: u32) -> bool needs { Rows } fails { Stop } {
     let i = n.to_u64()
-    if r.wary { return r.states[i].read > 0 && leave_index(mut r.states[i]) }
-    let made_up = r.states[i].read.saturating_sub(r.states[i].dropped)
-    if r.states[i].dropped <= made_up + r.states[i].left { return false }
-    if r.states[i].room_known { return leave_index(mut r.states[i]) }
-    let share = share_of_table(mut r, n)?
-    r.states[i].left = std.num.max(share, DROP_LEAST)
-    r.states[i].dropped > made_up + r.states[i].left && leave_index(mut r.states[i])
+    let read = r.states[i].read
+    if r.wary { return read > 0 && leave_index(mut r.states[i]) }
+    let kept = read.saturating_sub(r.states[i].dropped)
+    let takes = if read == kept { r.states[i].page } else { std.num.max(r.states[i].page, SHORT_PAGE).saturating_mul(read) / std.num.max(kept, 1) }
+    if takes <= GIVE_UP_LEAST { return false }
+    if !r.states[i].room_known { r.states[i].left = share_of_table(mut r, n)? }
+    let share = r.states[i].left
+    // A stretch can end long before the page is full. So there it takes a share of the table for nothing, and not only a guess.
+    if r.states[i].in_stretch && r.states[i].dropped <= share { return false }
+    takes > share.saturating_mul(SHARES_BY_ID) && leave_index(mut r.states[i])
 }
 
 /// How many rows a loop may read for nothing, once it finds out how big its table is.
@@ -424,7 +441,8 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
 /// Points a loop at its rows in order of ID, or at the stretch of them that its filters leave. All of those are safe, so it reads nothing if one of
 /// them can't be true for any row.
 priv fn start_in_order(p: Plan, mut r: Runner, n: u32, w: OrderWay, table: u32) needs { Rows, std.sys.Clock } fails { Stop } {
-    take_extra(mut r)
+    // The plain way might never work out the ends of the stretch. Without any, this costs nothing until [[refill]] reads some rows.
+    if w.above.is_some() || w.below.is_some() { take_extra(mut r) }
     let ids = EVERY_ID
     if w.above is .Some(edge) {
         match eval(p, mut r, edge.value)? {
@@ -665,7 +683,8 @@ priv fn refill(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, st
     }
     if !r.states[n.to_u64()].more { return false }
     let counts = r.states[n.to_u64()].may_give_up
-    if counts && coming is .InOrder { if drops_too_many(mut r, n)? { return false } }
+    if counts && coming is .InOrder { if is_too_long(mut r, n)? { return false } }
+    if coming is .InOrder { take_extra(mut r) }
     let got = read_more(mut r.states[n.to_u64()]) catch { e => fail read_failed(mut r, e) }
     if got == 0 && r.states[n.to_u64()].more { fail broken_storage(mut r) }
     if coming is .PairLinks && r.states[n.to_u64()].numbers.others().len() != got { fail broken_storage(mut r) }

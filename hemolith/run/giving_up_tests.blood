@@ -10,7 +10,7 @@ priv fn ranked_store(rows: u64) -> MemoryStore needs { std.sys.Clock, std.sys.Ra
     let store = store_with("create table Flag (n int); insert into Flag set n = 0; create table Owner (name text, first int, last int, none int); create table Item (n int, k int, even int, third int, none int, owner references Owner, note text); create index on Item (k); create table Hook (item references Item)")?
     let parts: Vec<str> = ["insert into Owner set id = ${crowd_id(1 + i)}, name = 'o$i', first = ${if i == 0 { 9_999u64 } else { 0 }}, last = ${if i == OWNERS - 1 { 9_999u64 } else { 0 }}, none = ${9_000 + i}" for i in 0..OWNERS]
     for i in 0..rows {
-        let n = (i + 320) % rows
+        let n = (i + 70) % rows
         parts.push("insert into Item set id = ${crowd_id(1 + n)}, n = $n, k = $n, even = ${n % 2}, third = ${n % 3}, none = 1, owner = ${crowd_id(1 + n % OWNERS)}, note = '${if i < 12 { "x".repeat(6_000) } else { "y" }}'")
         if parts.len() < 800 && i + 1 < rows { continue }
         assert say(store, std.text.join(parts, "; "), Params.new(), anything).starts_with("changed")
@@ -29,8 +29,31 @@ priv fn both_ways(store: MemoryStore, text: str, allowed: Allowed) -> (u64, u64)
     (rows_of(watch, .InOrder), rows_of(watch, .Scan))
 }
 
-/// Every row up to the end of a page is wanted, however far into the table that is. So reading a lot of them is no reason to give up.
-test "shortcuts: a page further into a table is read in order of ID to its end" {
+/// Reading a row by its ID costs more than going past it, but the plain way goes past every row and sorts them. So it depends on how much of the
+/// table the page takes. In a small table, nobody looks.
+test "shortcuts: a page in order of ID can take up to a quarter of a table, and a longer one goes the plain way from the start" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (rows, longest) in [(4_800u64, 1_200u64), (1_500, GIVE_UP_LEAST)] {
+            let store = ranked_store(rows)?
+            defer MemoryStore.release(move store)
+            let all: Vec<u64> = [i for i in 0..rows]
+            for down in [false, true] {
+                if down { all.reverse() }
+                for (limit, offset) in [(10u64, 0u64), (longest, 0), (10, longest - 10), (longest / 2, longest / 2), (longest + 1, 0), (10, longest - 9), (100_000, 0)] {
+                    let text = "select n from Item order by id${if down { " desc" } else { "" }} limit $limit offset $offset"
+                    assert all_say(store, text) == "changed 0 ${page_of(all, limit, offset)}"
+                    let (by_id, plainly) = both_ways(store, text, .Both)
+                    let is_right = if limit + offset <= longest { by_id >= limit + offset && by_id <= limit + offset + MOST_ROWS && plainly == 0 } else { by_id == 0 && plainly == rows }
+                    if !is_right { dbg("$text read $by_id rows by ID and $plainly plainly, of $rows") }
+                    assert is_right
+                }
+            }
+        }
+    }
+}
+
+/// How long a stretch is only shows at its end, and going through the whole table instead of a short one could take hundreds of times as long.
+test "shortcuts: a stretch of IDs is read in order of ID however many rows are wanted" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let rows: u64 = 4_800
         let store = ranked_store(rows)?
@@ -38,18 +61,10 @@ test "shortcuts: a page further into a table is read in order of ID to its end" 
         let all: Vec<u64> = [i for i in 0..rows]
         for down in [false, true] {
             if down { all.reverse() }
-            let way = if down { " desc" } else { "" }
-            for (limit, offset) in [(10u64, 0u64), (10, 1_190), (600, 600), (1_200, 0), (10, 1_200), (10, 2_400), (10, 3_600), (1_000, 3_600), (100_000, 0)] {
-                let text = "select n from Item order by id$way limit $limit offset $offset"
-                assert all_say(store, text) == "changed 0 ${page_of(all, limit, offset)}"
-                let (by_id, plainly) = both_ways(store, text, .Both)
-                if plainly > 0 || by_id > limit + offset + MOST_ROWS { dbg("$text read $by_id rows by ID and $plainly plainly") }
-                assert plainly == 0 && by_id <= limit + offset + MOST_ROWS
-            }
             for quarter in 0..4u64 {
                 let from = quarter * rows / 4
-                for limit in [10u64, 300, 1_100] {
-                    let text = "select n from Item where id ${if down { "<=" } else { ">" }} ${crowd_id(if down { rows - from } else { from })} order by id$way limit $limit"
+                for limit in [10u64, 300, 1_300, 100_000] {
+                    let text = "select n from Item where id ${if down { "<=" } else { ">" }} ${crowd_id(if down { rows - from } else { from })} order by id${if down { " desc" } else { "" }} limit $limit"
                     assert all_say(store, text) == "changed 0 ${page_of(all, limit, from)}"
                     let (by_id, plainly) = both_ways(store, text, .Both)
                     if plainly > 0 || by_id > limit + MOST_ROWS { dbg("$text read $by_id rows by ID and $plainly plainly") }
@@ -57,22 +72,34 @@ test "shortcuts: a page further into a table is read in order of ID to its end" 
                 }
             }
         }
+        // Half of a short stretch isn't much to read for nothing, and half of the table is.
+        let short = "select n from Item where id > ${crowd_id(900)} and id <= ${crowd_id(1_400)} and even = 0 order by id limit 100000"
+        assert all_say(store, short) == "changed 0 ${page_of([900 + 2 * i for i in 0..250u64], 250, 0)}"
+        assert both_ways(store, short, .Both) == (500, 0)
+        let (by_id, plainly) = both_ways(store, "select n from Item where id > ${crowd_id(0)} and even = 0 order by id limit 100000", .Both)
+        if by_id > 600 + MOST_ROWS { dbg("It read $by_id rows by ID and $plainly plainly") }
+        assert by_id > 600 && by_id <= 600 + MOST_ROWS && plainly == rows
     }
 }
 
-/// A filter that keeps as many rows as it drops makes up for them. One that drops two of every three soon doesn't, unless the page is short.
-test "shortcuts: the order of ID is given up once a filter has dropped many more rows than it kept" {
+/// The table has 4,800 rows, so a page can take 1,200.
+test "shortcuts: the order of ID is given up once a filter drops so many rows that the page takes too much of the table" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let rows: u64 = 4_800
         let store = ranked_store(rows)?
         defer MemoryStore.release(move store)
         for (passes, limit, least, most, is_given_up) in [
             ("even = 0", 100u64, 200u64, 200 + MOST_ROWS, false),
-            ("even = 0", 2_000, 4_000, 4_000 + MOST_ROWS, false),
-            ("third = 0", 100, 300, 300 + MOST_ROWS, false),
-            // Three hundred more, which is a sixteenth of the table, and then the rest of that batch and one more.
-            ("third = 0", 1_000, 900, 900 + 2 * MOST_ROWS, true),
-            ("none = 0", 1, DROP_LEAST, DROP_LEAST + 2 * MOST_ROWS, true),
+            ("even = 0", 500, 1_000, 1_000 + MOST_ROWS, false),
+            ("third = 0", 300, 900, 900 + MOST_ROWS, false),
+            // These show after one batch.
+            ("even = 0", 700, 1, MOST_ROWS, true),
+            ("third = 0", 500, 1, MOST_ROWS, true),
+            ("none = 0", 100, 1, 100, true),
+            // A single row could be anywhere, so it goes on until it has gone past 75 without any.
+            ("none = 0", 1, 75, 75 + MOST_ROWS, true),
+            // It looked good for a while.
+            ("n < 600", 1_000, 600, 600 + 2 * MOST_ROWS, true),
         ] {
             let text = "select n from Item where $passes order by id limit $limit"
             assert all_say(store, text).starts_with("changed 0 n")
@@ -171,6 +198,8 @@ test "shortcuts: a request that can be answered without the order of ID is never
         defer end_watch(move watch)
         let by_id = "select n from Item where n = 9999 order by id limit 1"
         let by_index = "select n from Item order by k, id limit 1"
+        // It's an empty table, so the plain way never works out where to begin. By ID, that's the first thing to do, and it goes through every item.
+        let far = "select id from Hook where id > max(i.id from Item as i) order by id limit 1"
         let list_by_id = "list(i.n from Item as i where i.n = o.none order by i.id limit 1) as a"
         let list_by_index = "list(j.n from Item as j where j.n < o.none order by j.k, j.id limit 1) as b"
         let led = "list(i.n from Item as i where i.owner.name = o.name and i.n >= o.last order by i.id limit 2) as a"
@@ -179,10 +208,10 @@ test "shortcuts: a request that can be answered without the order of ID is never
         // How many show something about work and memory, by whether they change anything.
         let telling: [u64; 4] = [0; 4]
         for text in [
-            "$by_id; $by_index", "$by_index; $by_id", "$by_id; select n from Item order by k desc, id limit 200",
+            "$by_id; $by_index", "$by_index; $by_id", "$far; $by_index", "$by_id; select n from Item order by k desc, id limit 200",
             "select $list_by_id, $list_by_index from Owner as o", "select $list_by_index, $list_by_id from Owner as o",
             "select $led, $list_by_index from Owner as o",
-            "update Flag set n = 1 where true; $by_id; $by_index", "update Flag set n = 1 where true; $by_id; select n from Item order by k desc, id limit 200",
+            "update Flag set n = 1 where true; $by_id; $by_index", "update Flag set n = 1 where true; $far; $by_index", "update Flag set n = 1 where true; $by_id; select n from Item order by k desc, id limit 200",
             // These have second plans too.
             "$hook; $by_id; $by_index; $quicker; delete from Hook where true", "$hook; select $list_by_id, $list_by_index from Owner as o; $quicker; delete from Hook where true",
         ] {
@@ -215,7 +244,8 @@ test "shortcuts: a request that can be answered without the order of ID is never
 }
 
 /// Everything a request can try, and then be refused: a page in order of ID, the start of an order, and a second plan after a change. Anything new
-/// that a request can start over for goes in here, and the numbers have to stay.
+/// that a request can start over for goes in here, and the numbers have to stay. A page that's so long that it goes the plain way from the start
+/// didn't try anything.
 test "shortcuts: a read that falls short is tried at most three times, and a change four times" {
     provide { std.sys.Clock.Fixed } { count_tries(std.sync.Atomic.new(0u64))? }
 }
@@ -235,7 +265,7 @@ priv fn count_tries(asked: std.sync.Atomic<u64>) needs { std.sys.Clock } fails {
         let watch = new_watch()
         defer end_watch(move watch)
         let all = "select distinct n from Flag; select n from Item where owner.name = 'o1' and n < 20 order by n; select n from Item where none = 0 order by id limit 1; select n from Item order by k, id limit 1; select note from Item order by note, id"
-        for (text, changes, most) in [(all.clone(), false, 3u64), ("insert into Hook set item = ${crowd_id(5)}; $all; delete from Hook where true", true, 4)] {
+        for (text, changes, most) in [(all.clone(), false, 3u64), ("insert into Hook set item = ${crowd_id(5)}; $all; delete from Hook where true", true, 4), ("select distinct n from Flag; select n from Item order by id limit 100000", false, 1)] {
             let reached: u64 = 0
             for work in [0u64, 1, 5, 50, 200, 300, 500, 800, 1_000, 1_500, 1_800, 2_000, 2_500, 3_000, 4_000, 5_000, 6_000, 8_000, 12_000, 1_000_000] {
                 reset_watch(watch)

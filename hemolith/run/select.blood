@@ -36,7 +36,7 @@ priv fn select_once(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Kee
         if stops_early { expect(p, mut r, s.body, k.most) }
         // Only the row after the last one that's wanted can say that the rest aren't.
         if leading > 0 && s.lazy { expect(p, mut r, s.body, k.most.saturating_add(1)) }
-        may_give_up(p, mut r, s.body)
+        may_give_up(p, mut r, s.body, k.most)
     }
     let seen = new_seen()
     let refused: Phase = .Neither
