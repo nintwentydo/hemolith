@@ -9,6 +9,7 @@
 /// | `rights.blood` | what a login may do, and whose write it is |
 /// | `room.blood` | what requests share: memory, and how many run at once |
 /// | `connection.blood` | one connection, on one thread, from start to end |
+/// | `turns.blood` | whose turn it is to run, so that one database can't stop the others |
 /// | `run.blood` | running a request and sending its answer |
 /// | `management.blood` | managing users, roles and databases, and the service behind that |
 /// | `users.blood` | the users and roles that every request is checked against |
@@ -244,8 +245,9 @@ pub fn serve(settings: Settings)
     }
     std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
-    let Shared { log, .. } = move shared
+    let Shared { log, free, .. } = move shared
     end_log(move log)
+    end_free(move free)
     if !all_started {
         fail StartError { message: "This machine didn't start the ${settings.connections + OTHER_THREADS} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
     }

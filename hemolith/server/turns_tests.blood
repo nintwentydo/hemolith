@@ -1,0 +1,234 @@
+namespace hemolith.server
+
+/// Takes turns for one database until it can't have more, as one does when its disk hangs. Gives back how many it got.
+priv fn hog(t: Turns, database: u32) -> u64 needs { std.sys.Clock } {
+    let n: u64 = 0
+    while t.take(database, 0, { => SERVING }) { n += 1 }
+    n
+}
+
+test "however many databases hang, the next one still gets a turn, until there are none left" {
+    provide { std.sys.Clock.Live } {
+        // How many turns there are, and how many each database gets when it takes all it can. Worked out with a few lines of Python.
+        let cases: Vec<(u64, Vec<u64>)> = [(1, [1]), (2, [2]), (4, [3, 1]), (8, [6, 1, 1]), (16, [12, 1, 1, 1, 1]), (64, [48, 5, 4, 2, 2, 1, 1, 1])]
+        for (all, want) in cases {
+            let t = new_turns(all, 4)
+            for i in 0..want.len() { std.test.assert_eq("$all turns, database $i", hog(t, i.to_u32()), want[i]) }
+            assert hog(t, 99) == 0 && t.taken() == all
+            for i in 0..want.len() { for _ in 0..want[i] { t.give_back(i.to_u32()) } }
+            assert t.taken() == 0
+            // Nothing is left of any of that.
+            std.test.assert_eq("$all turns, afterwards", hog(t, 7), want[0])
+            t.end()
+        }
+    }
+}
+
+/// The rule once more, as slowly and plainly as it can be put.
+priv fn may(all: u64, holding: [u32], database: u32) -> bool {
+    let free = all - holding.len()
+    let mine = [d for d in holding if d == database].len()
+    free > 0 && (free > all / 4 || mine == 0 || 2 * mine < free - free % 2)
+}
+
+/// Someone who waits, as they see it themselves. They don't know that they've been given a turn until they look.
+@derive(Copy)
+priv struct Waits { priv database: u32, priv gate: u64, priv since: u64 }
+
+/// Everyone who asks for turns, for a test that does one thing at a time.
+priv struct Crowd {
+    priv all: u64,
+    priv line: Line,
+    priv now: u64 = 0,
+    /// The database of each turn that somebody has, including those who don't know it yet.
+    priv holding: Vec<u32> = [],
+    priv waits: Vec<Waits> = [],
+    priv open: Vec<u64> = [],
+}
+
+priv fn Crowd.is_in_line(c: Crowd, gate: u64) -> bool {
+    for w in c.line.waiting { if w.gate == gate { return true } }
+    false
+}
+
+/// Opens gates until there are none left to open, and checks each.
+priv fn Crowd.settle(mut c: Crowd, seed: u64) needs { std.test.Asserts } {
+    let before = [w.gate for w in c.line.waiting]
+    while c.line.next(c.all, c.now) is .Some(gate) {
+        assert !c.open.contains(gate)
+        c.open.push(gate)
+    }
+    // Whoever has gone from the line was given a turn. They were owed one: nobody who came earlier could have had it.
+    let given: Vec<u64> = [g for g in before if !c.is_in_line(g)]
+    for g in given {
+        let w = c.waits[c.waits.find_index({ w => w.gate == g }) ?? 0]
+        std.test.assert_eq("someone was given a turn too soon, seed $seed", c.now - w.since >= PATIENT_NS, true)
+        assert may(c.all, c.holding, w.database) && c.open.contains(g)
+        c.holding.push(w.database)
+    }
+    std.test.assert_eq("free turns, seed $seed", c.line.free, c.all - c.holding.len())
+    for w in c.line.waiting {
+        if !may(c.all, c.holding, w.database) { continue }
+        std.test.assert_eq("someone has waited too long and could have a turn, seed $seed", c.now - w.since >= PATIENT_NS, false)
+        let awake: u64 = 0
+        for x in c.line.waiting { if x.database == w.database && c.open.contains(x.gate) { awake += 1 } }
+        std.test.assert_eq("a turn is free, and nobody was woken for it, seed $seed", awake > 0, true)
+    }
+}
+
+/// The one at this place among those who wait looks whether it's their turn.
+priv fn Crowd.look(mut c: Crowd, at: u64, give_up: bool, seed: u64) needs { std.test.Asserts } {
+    let w = c.waits[at]
+    let was_given = !c.is_in_line(w.gate)
+    let could = may(c.all, c.holding, w.database)
+    let looked = c.line.look(c.all, w.gate, give_up)
+    std.test.assert_eq("whether the gate was open, seed $seed", looked.was_open, c.open.contains(w.gate))
+    c.open.retain { g => g != w.gate }
+    let want: Option<bool> = if was_given || could { .Some(true) } else if give_up { .Some(false) } else { .None }
+    std.test.assert_eq("whether they have a turn, seed $seed", looked.has_turn, want)
+    if want is .Some(yes) {
+        let _ = c.waits.remove(at) ?? w
+        if yes && !was_given { c.holding.push(w.database) }
+    }
+    c.settle(seed)
+}
+
+test "in any order of coming, looking, giving back and giving up, nobody is forgotten and nobody waits for ever" {
+    let (given, first) = (0u64, 0u64)
+    for seed in 0u64..400 {
+        let rng = std.rand.seeded(seed)
+        let all = 1 + rng.below(12)
+        let c = Crowd { all, line: new_line(all, 8) }
+        for _ in 0..200 {
+            match rng.below(7) {
+                0 | 1 | 2 => {
+                    let database = rng.below(4).to_u32()
+                    let could = may(all, c.holding, database)
+                    let (got, gate) = c.line.come(all, database, c.now)
+                    std.test.assert_eq("whether $database gets one at once, seed $seed", got, could)
+                    std.test.assert_eq("whether $database can wait, seed $seed", gate.is_some(), !could && c.waits.len() < 8)
+                    if got { c.holding.push(database); if c.waits.len() > 0 { first += 1 } }
+                    if gate is .Some(g) { c.waits.push(Waits { database, gate: g, since: c.now }) }
+                    c.settle(seed)
+                },
+                3 => {
+                    // Only someone who knows that they have a turn can give it back.
+                    let unaware = [w.database for w in c.waits if !c.is_in_line(w.gate)]
+                    let known = c.holding.clone()
+                    for d in unaware { let _ = known.swap_remove(known.find_index({ x => x == d }) ?? 0) ?? 0 }
+                    given += unaware.len()
+                    if known.len() > 0 {
+                        let database = known[rng.below(known.len())]
+                        let _ = c.holding.swap_remove(c.holding.find_index({ x => x == database }) ?? 0) ?? 0
+                        c.line.take_back(database)
+                        c.settle(seed)
+                        c.line.forget()
+                    }
+                },
+                4 => if c.open.len() > 0 {
+                    let gate = c.open[rng.below(c.open.len())]
+                    c.look(c.waits.find_index({ w => w.gate == gate }) ?? 0, false, seed)
+                },
+                5 => if c.waits.len() > 0 { c.look(rng.below(c.waits.len()), rng.below(2) == 0, seed) },
+                _ => c.now += rng.below(PATIENT_NS / 2),
+            }
+        }
+        // Everyone who was woken looks. After that, nobody waits for a turn that they may have.
+        while c.open.len() > 0 {
+            let gate = c.open[0]
+            c.look(c.waits.find_index({ w => w.gate == gate }) ?? 0, false, seed)
+        }
+        for w in c.waits { std.test.assert_eq("${w.database} waits for nothing, seed $seed", may(all, c.holding, w.database), false) }
+    }
+    // Both ways of getting a turn came up often.
+    assert given > 1_000 && first > 1_000
+}
+
+test "a request that's already running goes first, but not for long" {
+    let line = new_line(1, 4)
+    let ms: u64 = 1_000_000
+    assert line.come(1, 7, 0) == (true, .None)
+    let (_, first) = line.come(1, 8, 0)
+    let gate = first ?? 99
+    // The turn comes back after 10 ms, and someone else is quicker than the one who was woken.
+    line.take_back(7)
+    assert line.next(1, 10 * ms) == .Some(gate) && line.next(1, 10 * ms) == .None
+    assert line.come(1, 9, 11 * ms) == (true, .None)
+    let looked = line.look(1, gate, false)
+    assert looked.was_open && looked.has_turn.is_none()
+    // After 60 ms that can't happen again.
+    line.take_back(9)
+    assert line.next(1, 60 * ms) == .Some(gate)
+    assert !line.come(1, 9, 61 * ms).0
+    assert line.look(1, gate, false).has_turn == .Some(true)
+}
+
+test "threads that wait, run and give up leave every turn free and every gate shut" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let t = new_turns(5, 16)
+        let running = std.sync.Atomic.new(0u64)
+        let went = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for n in 0u64..16 {
+                tasks.push_linear(fork {
+                    let rng = std.rand.seeded(n)
+                    for _ in 0..400 {
+                        let database = rng.below(3).to_u32()
+                        // Some give up almost at once, just when they could be given a turn.
+                        if !t.take(database, std.sys.Clock.now() + rng.below(200_000), { => SERVING }) { continue }
+                        assert running.fetch_add(1, .AcqRel) < 5
+                        std.sys.Clock.sleep(std.time.nanos(rng.below(60_000)))
+                        running.fetch_sub(1, .AcqRel)
+                        went.fetch_add(1, .AcqRel)
+                        t.give_back(database)
+                    }
+                })
+            }
+            for task in move tasks { std.tasks.Task.join_ok(move task) }
+        }
+        assert went.load(.Acquire) > 400
+        assert t.taken() == 0
+        for i in 0..t.gates.len() { assert t.gates[i].available_permits() == 0 }
+        t.line.with { mut line => assert line.waiting.is_empty() && line.shares.is_empty() && line.spare_gates.len() == 16 }
+        t.end()
+    }
+}
+
+test "someone who waits is let go when the server is stopping, and doesn't keep a turn" {
+    provide { std.sys.Clock.Live } {
+        let t = new_turns(1, 2)
+        assert hog(t, 1) == 1
+        let began = std.sys.Clock.now()
+        assert !t.take(2, began + 60_000 * MS, { => FINISHING })
+        assert std.sys.Clock.now() - began < 30_000 * MS
+        t.give_back(1)
+        assert t.taken() == 0 && hog(t, 2) == 1
+        t.end()
+    }
+}
+
+test "someone who waits is woken when a turn comes back, and doesn't have to find it by looking" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let t = new_turns(1, 2)
+        // The quickest of a few, because a busy machine can hold up any one of them.
+        let quickest: u64 = LOOK_NS
+        for _ in 0..5 {
+            assert hog(t, 1) == 1
+            let took = std.sync.Atomic.new(0u64)
+            scope {
+                let waits = fork {
+                    if t.take(2, std.sys.Clock.now() + 60_000 * MS, { => SERVING }) { took.store(std.sys.Clock.now(), .Release); t.give_back(2) }
+                }
+                while (t.line.with { mut line => line.waiting.is_empty() }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                let back = std.sys.Clock.now()
+                t.give_back(1)
+                std.tasks.Task.join_ok(move waits)
+                assert took.load(.Acquire) >= back
+                quickest = std.num.min(quickest, took.load(.Acquire) - back)
+            }
+        }
+        std.test.assert_eq("woken within half the time between two looks", quickest < LOOK_NS / 2, true)
+        t.end()
+    }
+}

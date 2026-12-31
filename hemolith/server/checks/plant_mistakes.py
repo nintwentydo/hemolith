@@ -34,6 +34,7 @@ BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wir
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
+BLOOD_TURNS = ("blood", "hemolith/server/turns_tests.blood")
 
 
 def attack(words):
@@ -72,7 +73,14 @@ MISTAKES = [
     ("a connection's place is never given back", S + "connection.blood",
      "shared.open.fetch_sub(1, .AcqRel)", "shared.open.fetch_sub(0, .AcqRel)", attack("too many connections")),
     ("a request's turn is never given back", S + "room.blood",
-     "        shared.free.turns.release(1)\n", "", attack("too many requests")),
+     "        shared.free.turns.give_back(database)\n", "", attack("too many requests")),
+    ("one database can have every turn", S + "turns.blood",
+     "    if line.free > all / 4 { return line.free - all / 4 }\n", "    if line.free > 0 { return line.free }\n", attack("too many requests to one")),
+    ("nobody is woken when a turn comes back", S + "turns.blood",
+     "{ mut line => line.take_back(database); t.wake_next(mut line, now) }", "{ mut line => line.take_back(database) }", BLOOD_TURNS),
+    ("someone can be passed over for ever", S + "turns.blood", "now.saturating_sub(w.since) >= PATIENT_NS", "false", BLOOD_TURNS),
+    ("a gate can still be open for whoever uses it next", S + "turns.blood",
+     "            if looked.was_open && !woke { let _ = t.gates[mine].try_acquire(1) }\n", "", BLOOD_TURNS),
     ("a query goes on after its client has left", S + "run.blood",
      "if has_left(fd, mut c) {", "if false && has_left(fd, mut c) {", attack("a reader that leaves")),
     ("the time limit isn't looked at", S + "run.blood",

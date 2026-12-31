@@ -11,8 +11,8 @@ priv linear struct Room {
     priv bodies: u64 = 0,
     priv structure: bool = false,
     priv reading: u64 = 0,
-    /// The place it runs in. Having one is what lets it run.
-    priv place: Option<u64> = .None,
+    /// The place it runs in, and its database, which holds a turn for it. Having these is what lets it run.
+    priv place: Option<(u64, u32)> = .None,
 }
 
 /// What's free of each thing that requests share.
@@ -22,7 +22,7 @@ priv struct Free {
     priv structures: std.sync.Semaphore,
     /// Bytes for reading query text.
     priv reading: std.sync.Semaphore,
-    priv turns: std.sync.Semaphore,
+    priv turns: Turns,
     /// Which places are taken, a bit for each. There's one for each turn.
     priv places: Vec<std.sync.Atomic<u64>>,
 }
@@ -30,9 +30,14 @@ priv struct Free {
 priv fn all_free(s: Settings) -> Free {
     Free {
         bodies: std.sync.Semaphore.new(s.max_bodies_bytes), structures: std.sync.Semaphore.new(s.structures_running),
-        reading: std.sync.Semaphore.new(s.max_reading_bytes), turns: std.sync.Semaphore.new(s.running),
+        reading: std.sync.Semaphore.new(s.max_reading_bytes), turns: new_turns(s.running, s.connections),
         places: all_places(s.running),
     }
+}
+
+priv fn end_free(move free: Free) {
+    let Free { turns, .. } = move free
+    turns.end()
 }
 
 /// `n` free places. The bits that are left over at the end are always taken.
@@ -66,20 +71,20 @@ priv fn take_place(places: [std.sync.Atomic<u64>]) -> u64 {
 priv fn give_place(places: [std.sync.Atomic<u64>], place: u64) { let _ = places[place / 64].fetch_and(~(1u64 << (place % 64)), .AcqRel) }
 
 /// Gives back all that a request holds, and it can't be used again.
-priv fn leave(move room: Room, shared: Shared) {
+priv fn leave(move room: Room, shared: Shared) needs { std.sys.Clock } {
     give_back(mut room, shared)
     let Room { bodies: _, structure: _, reading: _, place: _ } = move room
 }
 
 /// Gives back all that a request holds now. It's fine to call it twice.
-priv fn give_back(mut room: Room, shared: Shared) {
+priv fn give_back(mut room: Room, shared: Shared) needs { std.sys.Clock } {
     shared.free.bodies.release(room.bodies)
     shared.free.structures.release(if room.structure { 1 } else { 0 })
     shared.free.reading.release(room.reading)
-    if room.place is .Some(place) {
+    if room.place is .Some((place, database)) {
         // The place first. Whoever gets the turn has to find one free.
         give_place(shared.free.places, place)
-        shared.free.turns.release(1)
+        shared.free.turns.give_back(database)
     }
     room.bodies = 0
     room.structure = false
@@ -121,7 +126,7 @@ priv fn reading_cost(kind: RequestKind, text: str, s: Settings) -> u64 {
 ///
 /// **They're always taken in this order.** Something that waits for a lot of memory then doesn't hold a
 /// turn that a small request could use, and two requests can't each wait for what the other has.
-priv fn take_room(mut room: Room, kind: RequestKind, text: str, deadline: u64, shared: Shared) -> Option<hemolith.wire.Error>
+priv fn take_room(mut room: Room, database: u32, kind: RequestKind, text: str, deadline: u64, shared: Shared) -> Option<hemolith.wire.Error>
     needs { std.sys.Clock } {
     let s = shared.settings
     let until = std.num.min(std.sys.Clock.now() + s.turn_wait_ms * MS, deadline)
@@ -139,10 +144,10 @@ priv fn take_room(mut room: Room, kind: RequestKind, text: str, deadline: u64, s
         }
         room.reading = cost
     }
-    if !take(shared.free.turns, 1, until, shared) {
-        return .Some(too_late(deadline, shared) ?? busy("too_busy", "This server runs ${s.running} requests at once, and none finished in time for this one."))
+    if !shared.free.turns.take(database, until, { => phase(shared) }) {
+        return .Some(too_late(deadline, shared) ?? busy("too_busy", "This server runs ${s.running} requests at once, one database can't have them all, and none finished in time for this one."))
     }
-    room.place = .Some(take_place(shared.free.places))
+    room.place = .Some((take_place(shared.free.places), database))
     too_late(deadline, shared)
 }
 
@@ -169,5 +174,5 @@ priv fn busy(code: str, why: str) -> hemolith.wire.Error { hemolith.wire.Error.n
 /// One line with what's held now. All of it but the connections is 0 when no request is running.
 priv fn held_line(shared: Shared) -> str {
     let s = shared.settings
-    "Held: connections=${shared.open.load(.Acquire)} bodies=${s.max_bodies_bytes - shared.free.bodies.available_permits()} structures=${s.structures_running - shared.free.structures.available_permits()} reading=${s.max_reading_bytes - shared.free.reading.available_permits()} running=${s.running - shared.free.turns.available_permits()}"
+    "Held: connections=${shared.open.load(.Acquire)} bodies=${s.max_bodies_bytes - shared.free.bodies.available_permits()} structures=${s.structures_running - shared.free.structures.available_permits()} reading=${s.max_reading_bytes - shared.free.reading.available_permits()} running=${shared.free.turns.taken()}"
 }

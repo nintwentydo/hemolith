@@ -44,8 +44,9 @@ priv fn shared_for(settings: Settings, phase: u32) -> Shared {
 }
 
 priv fn end_shared(move shared: Shared) {
-    let Shared { log, .. } = move shared
+    let Shared { log, free, .. } = move shared
     end_log(move log)
+    end_free(move free)
 }
 
 test "nothing that isn't running yet starts once the server is stopping, or its own time is up" {
@@ -58,7 +59,7 @@ test "nothing that isn't running yet starts once the server is stopping, or its 
                 let settings = Settings { small_reading_bytes: 0 }
                 let shared = shared_for(settings, at)
                 let room = Room {}
-                let got = match take_room(mut room, kind, "text", deadline, shared) { .Some(e) => e.code.clone(), .None => "" }
+                let got = match take_room(mut room, 1, kind, "text", deadline, shared) { .Some(e) => e.code.clone(), .None => "" }
                 leave(move room, shared)
                 let held = held_line(shared)
                 end_shared(move shared)
