@@ -293,19 +293,23 @@ def names_used_again(program):
             t.start()
         started, g = time.monotonic(), 0
         # On a disk that's very busy, one database can take several seconds.
-        while time.monotonic() < started + 15 or (g < 10 and time.monotonic() < started + 150):
-            g += 1
-            admin.manage("create_database", database="shop")
-            admin.ask("create table Order (number int)", database="shop")
-            admin.ask("insert into Order set number = $g", {"g": g}, database="shop")
-            if g % 2 == 0:
-                admin.manage("grant", role="reader", permissions=[{"allow": "read", "database": "shop", "table": "Order"}])
-            time.sleep(0.02)
-            check(admin.value("select number from Order", database="shop") == g, f"database {g} has something else in it")
-            admin.manage("remove_database", database="shop")
-        done.set()
-        for t in threads:
-            t.join(30)
+        try:
+            while time.monotonic() < started + 15 or (g < 10 and time.monotonic() < started + 150):
+                g += 1
+                admin.manage("create_database", database="shop")
+                admin.ask("create table Order (number int)", database="shop")
+                admin.ask("insert into Order set number = $g", {"g": g}, database="shop")
+                if g % 2 == 0:
+                    admin.manage("grant", role="reader", permissions=[{"allow": "read", "database": "shop", "table": "Order"}])
+                time.sleep(0.02)
+                check(admin.value("select number from Order", database="shop") == g, f"database {g} has something else in it")
+                admin.manage("remove_database", database="shop")
+        except Refused as e:
+            check(False, f"the admin was refused something in database {g}: {e}")
+        finally:
+            done.set()
+            for t in threads:
+                t.join(30)
         print(f"  {g} databases had the same name, one after the other. {dict(sorted(counts.items(), key=str))}")
         check(len(seen) >= 3, f"cat only ever read {seen}, so this tested nothing")
         cat.close()
@@ -433,8 +437,11 @@ def stuck_log(program):
                 break
             time.sleep(0.2)
         started = time.monotonic()
-        check(server.stop() == 0, "it didn't stop cleanly")
-        check(time.monotonic() - started < 15, "stopping waited for the log")
+        try:
+            check(server.stop() == 0, "it didn't stop cleanly")
+            check(time.monotonic() - started < 15, "stopping waited for the log")
+        except subprocess.TimeoutExpired:
+            check(False, "it doesn't stop while nobody reads its log")
         os.close(server.pipe)
 
 
@@ -444,7 +451,11 @@ def one_at_a_time(program):
         server.start()
         for words in (("serve", server.data, "port=0"), ("setup", server.data, "bob"), ("create-database", server.data, "b"),
                       ("remove-database", server.data, "shop"), ("databases", server.data)):
-            ran = server.command(*words, works=False)
+            try:
+                ran = server.command(*words, works=False)
+            except subprocess.TimeoutExpired:
+                check(False, f"{words[0]} beside a server went on running")
+                continue
             check(ran.returncode == 1 and "another server or command is using this folder" in ran.stderr, f"{words[0]} beside a server: {ran.returncode} {ran.stderr}")
         check(server.client().ask("create table T (n int)")["complete"], "the server minded")
         for folder in ("nothing here", "deeper/than/that"):
@@ -494,6 +505,68 @@ def odd_names(program):
         c = server.client()
         for i, name in enumerate(names):
             check(c.value("select n from T", database=name) == i, f"{name!r} has something else in it after a restart")
+        server.stop()
+        lines = server.command("databases", server.data).stdout.split("\n")[:-1]
+        check(len(lines) == len(names) and "new\\u{a}line" in lines, f"the {len(names)} databases take {len(lines)} lines: {lines}")
+        ran = subprocess.run([server.program, "setup", os.fsencode(server.folder) + b"/not utf-8 \xff", "ann"], capture_output=True)
+        check(ran.returncode == 1 and b"UTF-8" in ran.stderr, f"a folder whose name isn't UTF-8 got {ran.returncode}: {ran.stderr}")
+        # A byte that isn't UTF-8 reaches the program as U+FFFD, and that's a letter like any other in a name.
+        server.command("remove-database", server.data, names[0])
+        server.start()
+        server.client().manage("create_database", database="old\ufffd")
+        server.stop()
+        for verb in ("remove-database", "create-database", "setup"):
+            ran = subprocess.run([server.program, verb, server.data, b"old\xff"], capture_output=True)
+            check(ran.returncode == 1 and b"UTF-8" in ran.stderr, f"{verb} with a name that isn't UTF-8 got {ran.returncode}: {ran.stderr}")
+        check("old\ufffd" in server.command("databases", server.data).stdout.split("\n"), "a name that isn't UTF-8 removed another database")
+
+
+def what_stays(program):
+    """Someone has a file of their own in the folders of many databases, and all of those are removed. The log says about each folder that
+    it stays, and why, however many there are and whatever else is going on."""
+    names = [f"d{i}" for i in range(12)]
+    # Each change to the list takes a while. So the files are often gone before their folder can go off the list.
+    with Real(program, names, slow=(150, "users/"), cache_mb=8) as server:
+        folders = [server.data / "databases" / str(i + 1) for i in range(len(names))]
+        for folder in folders:
+            (folder / "notes.txt").write_text("mine")
+        server.start()
+        c = server.client()
+        for name in names:
+            c.manage("remove_database", database=name)
+        until = time.monotonic() + 60
+        while (missing := [f.name for f in folders if f"databases/{f.name} stays" not in server.log()]) and time.monotonic() < until:
+            time.sleep(0.05)
+        check(not missing, f"the log never said that these stay: {missing}")
+        check("can't be sure" not in server.log(), "the log says that it isn't sure whose folder it was, after it deleted the files in it")
+        check(all([p.name for p in f.iterdir()] == ["notes.txt"] for f in folders), "something else is in the folders now")
+        server.stop()
+        for folder in folders:
+            shutil.rmtree(folder)
+    # The same for databases that can't be opened. There's no room for them all, so the log counts the rest.
+    with Real(program, names, cache_mb=8) as server:
+        for i in range(len(names)):
+            shutil.rmtree(server.data / "databases" / str(i + 1))
+        server.start()
+        until = time.monotonic() + 30
+        while "can't be opened: " not in server.log().split("besides those")[-1] and time.monotonic() < until:
+            time.sleep(0.05)
+        said = server.log()
+        named, others = len(set(re.findall(r"Database (\d+) can't be opened", said))), re.search(r"besides those that can't be opened: (\d+)", said)
+        check(others is not None and named + int(others[1]) == len(names), f"{len(names)} databases can't be opened, and the log says: {said[:1500]}")
+    # `databases` can be a disk of its own, and many of those have this in them from the start.
+    with Real(program, ()) as server:
+        data = server.folder / "on a disk of its own"
+        (data / "databases/lost+found").mkdir(parents=True)
+        ran = server.command("setup", data, "ann", works=False)
+        check(ran.returncode == 0 and (data / "databases/lost+found").is_dir(), f"setup beside a lost+found ended with {ran.returncode}: {ran.stderr}")
+        # Someone mistypes the folder. Nothing in theirs changes.
+        theirs = server.folder / "someone's"
+        (theirs / "users").mkdir(parents=True)
+        (theirs / "users/names.txt").write_text("mine")
+        for words in (("databases", theirs), ("create-database", theirs, "a"), ("remove-database", theirs, "a"), ("serve", theirs, "port=0")):
+            ran = server.command(*words, works=False)
+            check(ran.returncode == 1 and sorted(p.name for p in theirs.rglob("*")) == ["names.txt", "users"], f"{words[0]} ended with {ran.returncode}, and in someone's own folder there's now {sorted(p.name for p in theirs.rglob('*'))}")
 
 
 def busy_disk(program):
@@ -749,6 +822,21 @@ def removal_in_doubt(program):
         time.sleep(2)
         check(" stays" not in server.log(), f"the files of a database that never came to be are still there: {server.odd_lines()[-3:]}")
         check(server.stop() == 0, "it didn't stop")
+    # Setup shows a password only once it's saved. If nobody knows whether it was, following the advice has to end with an admin.
+    unsure = 0
+    for works in range(20):
+        with Real(program, (), plug=True) as server:
+            data = server.folder / "new"
+            server.fail_flush("/users/", always=100, after=works)
+            env = {**os.environ, "LD_PRELOAD": str(server.plug), "PLUG_ROOT": str(server.folder), "PLUG_JOURNAL": str(server.folder / "journal"), "PLUG_FAIL": str(server.folder / "fail")}
+            ran = subprocess.run([server.program, "setup", data, "ann"], env=env, capture_output=True, text=True, timeout=60)
+            if ran.returncode == 0:
+                break
+            check(not ran.stdout, f"setup failed and showed a password: {ran.stderr}")
+            unsure += "nobody knows" in ran.stderr
+            again = server.command("setup", data, "bea" if "another name" in ran.stderr else "ann", works=False)
+            check(again.returncode == 0 and again.stdout.strip(), f"setup said {ran.stderr!r}, and then {again.stderr!r}")
+    check(ran.returncode == 0 and unsure > 0, f"setup was in doubt {unsure} times, and at last it ended with {ran.returncode}")
     # The commands have to say it too, wherever in their work the disk stops working.
     for action, name, done in (("remove-database", "shop", "Removed"), ("create-database", "new", "Made")):
         unsure = 0
@@ -840,6 +928,66 @@ def another_list(program):
         check((server.data / "databases/2/data").exists() or (server.data / "databases/2/data.new").exists(), "the files that the list doesn't know are gone")
 
 
+def log_limits(program):
+    """A log that was filled with one `log_mb` opens with any other, bigger or smaller. If the disk is too small for `log_mb`, the server
+    clears the log and goes on, so no write is refused."""
+    size, rng, rows = 250_000, random.Random(3), {}
+
+    def fill(c, mb):
+        for _ in range(mb * 1_000_000 // size):
+            n, text = rng.randrange(10), rng.randbytes(size // 2).hex()
+            c.ask("update T set body = $b where n = $n", {"b": text, "n": n})
+            rows[n] = text
+
+    def look(c, when):
+        wrong = [n for n, text in rows.items() if c.value("select body from T where n = $n", {"n": n}) != text]
+        check(not wrong and c.value("select count(*) from T") == 10, f"{when} these rows are wrong: {wrong}")
+
+    def make(c):
+        c.ask("create table T (n int unique, body text)")
+        rows.clear()
+        for n in range(10):
+            c.ask("insert into T set n = $n, body = ''", {"n": n})
+            rows[n] = ""
+
+    def logs(server):
+        return [(server.data / "databases/1" / name).stat().st_size for name in ("log0", "log1")]
+
+    with Real(program, log_mb=1) as server:
+        server.start()
+        make(server.client())
+        for before, after, mb in ((1, 64, 5), (64, 1024, 30), (1024, 1, 50), (1, 16_384, 5), (16_384, 64, 5)):
+            fill(server.client(timeout=60), mb)
+            server.stop(signal.SIGKILL)
+            sizes = logs(server)
+            server.settings["log_mb"] = after
+            server.start()
+            c = server.client(timeout=60)
+            look(c, f"after a kill with log_mb={before} and a start with {after},")
+            if before == 1024:
+                check(max(sizes) > 64_000_000, f"the log never got full, so this shows nothing: {sizes}")
+        check(server.stop() == 0 and not server.odd_lines(), f"it said {server.odd_lines()}")
+        server.settings["log_mb"] = 16_385
+        server.begin()
+        until = time.monotonic() + 60
+        while server.alive() and not server.find_port() and time.monotonic() < until:
+            time.sleep(0.02)
+        check(server.process.poll() == 1 and "log_mb" in server.log() and "16384" in server.log(), f"with log_mb=16385 it ended with {server.process.poll()} and said {server.log()}")
+    with Real(program, disk_mb=150, log_mb=1024) as server:
+        server.start()
+        c = server.client(timeout=60)
+        make(c)
+        for part in range(4):
+            code = refusal(fill, c, 100)
+            check(code is None, f"on a disk of 150 MB, after {part} times 100 MB of changes, a write was refused with {code}")
+            look(c, f"on a disk of 150 MB, after {part + 1} times 100 MB of changes,")
+            if code:
+                break
+        room = subprocess.run(["nsenter", "--preserve-credentials", "-U", "-m", "-t", str(server.process.pid), "df", "--output=pcent", str(server.data)], capture_output=True, text=True)
+        check(int(room.stdout.split()[-1].rstrip("%")) > 90, f"the disk never got full, so this shows nothing: {room}")
+        check(server.stop() == 0, "it didn't stop")
+
+
 def odd_settings(program):
     """Whatever a setting is, the server either works or says what's wrong with it. It never just crashes."""
     settings = ["port"] + re.findall(r'^        "(\w+)" => (?:s\.|o\.)', (WORKSPACE / "hemolith/program/settings.blood").read_text(), re.M)
@@ -867,7 +1015,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, log_limits, odd_settings]
 
 
 def main():

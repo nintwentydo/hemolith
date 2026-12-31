@@ -345,6 +345,7 @@ test "a refusal from the storage says no more than the login can see" {
             (missing_target(person, thing, payroll), "Person.thing points at a Payroll that isn't there.", "Person.thing points at a row that isn't there."),
             (missing_target(person, thing, shop), "Person.thing points at a Shop that isn't there.", "Person.thing points at a Shop that isn't there."),
             (.KeyTooLong { table: person, index: code_index, id: one }, "What's in code of a Person is too long to index.", "What's in code of a Person is too long to index."),
+            (.RowTooLong { table: person, id: two }, "clears a reference in a Person with the ID $two. That writes the whole row again", "clears a reference in a Person. That writes the whole row again"),
             (.DeleteBlocked(move blockers), "2 in Person, through shop and 7 in Payroll, through person", "Rows still point at what this deletes: some that this login can't see."),
         ] {
             assert hear_failure(store, error, anything).contains(all)
@@ -517,7 +518,7 @@ priv fn ends_by_work(store: MemoryStore, text: str, params: Params, most: u64, m
 /// neither does the work it takes to find that nothing points at it.
 test "a guess at a hidden row's ID takes the same work, right or wrong" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let store = store_with("create table Payroll (salary int); create table Shop (size int); create table Person (name text, badge references Payroll optional, spot references Payroll | Shop optional inverse here);
+        let store = store_with("create table Payroll (salary int); create table Shop (size int); create table Person (name text, badge references Payroll optional, spot references Payroll | Shop optional inverse here, boss references Person optional inverse team); create index on Person (boss, name);
             insert into Payroll set id = '${uid(5).text()}', salary = 1; insert into Shop set size = 1")?
         defer MemoryStore.release(move store)
         let fill: Vec<str> = ["insert into Person set name = 'p$i'" for i in 0..40u64]
@@ -527,7 +528,8 @@ test "a guess at a hidden row's ID takes the same work, right or wrong" {
         there.set("guess", .Row { table: .None, id: uid(5) })
         not_there.set("guess", .Row { table: .None, id: uid(6) })
         for before in ["", "update Person set name = name where name = 'p7'; ", "update Shop set size = 2 where true; "] {
-            for ask in ["select name from Person where badge = $$guess", "select count(Person where badge = $$guess) as n from Shop", "select exists(Person as p where p.badge = $$guess and p.name = 'p3') as x from Shop"] {
+            for ask in ["select name from Person where badge = $$guess", "select count(Person where badge = $$guess) as n from Shop", "select exists(Person as p where p.badge = $$guess and p.name = 'p3') as x from Shop",
+                "select name from Person where boss.badge = $$guess", "select name from Person where exists(team where badge = $$guess)", "select name from Person where boss.badge = $$guess order by name, id limit 2"] {
                 let text = "$before$ask"
                 let right = ends_by_work(store, text, there, 150, { need => sees_all_but(payroll, need) })
                 let wrong = ends_by_work(store, text, not_there, 150, { need => sees_all_but(payroll, need) })

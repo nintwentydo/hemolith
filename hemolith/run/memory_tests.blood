@@ -227,6 +227,45 @@ test "finish refuses for a clash, then a delete, then a missing row" {
     }
 }
 
+priv fn text_field(name: str) -> hemolith.schema.NewField { hemolith.schema.NewField { name: name.clone(), kind: .Text, optional: true } }
+
+/// Clearing a reference takes 16 bytes away. It puts back a byte that says what's missing, 4 for the new field's place, and its default.
+test "a row that would get too long when its reference is cleared stays, and the refusal names it" {
+    for (size, fits) in [(11u64, true), (12, false)] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let store = store_of([
+                new_table("P", [int_field("n")], [], .None),
+                new_table("T", [text_field("a"), text_field("b"), hemolith.schema.NewField { name: "p", kind: .Reference(["P"]), optional: true, on_delete: .SetNull }], [], .None),
+            ])?
+            defer MemoryStore.release(move store)
+            let s = store.schema()
+            let (p, t) = (number_of_table(s, "P"), number_of_table(s, "T"))
+            // The head takes 3 bytes, and each field's place 4.
+            let left = hemolith.value.MAX_ROW_BYTES - 1_000_000 - 3 - 3 * 4 - 16
+            let row = row_of(s, "T", [("a", .Text("a".repeat(1_000_000))), ("b", .Text("b".repeat(left))), ("p", ref_to(p, 1))])?
+            assert row.len() == hemolith.value.MAX_ROW_BYTES
+            provide { Tables.InMemory(store) } {
+                begin_now()?
+                let _ = Changes.insert(p, .Some(uid(1)), row_of(s, "P", [])?)?
+                let _ = Changes.insert(t, .Some(uid(2)), row)?
+                Changes.finish(.None, Cutoff {})?
+            }
+            restructure_now(store, [.AddField { table: "T", field: hemolith.schema.NewField { default: .Some(.Value(.Text("c".repeat(size)))), ..text_field("c") } }])?
+            provide { Tables.InMemory(store) } {
+                begin_now()?
+                let cleared: Vec<RowAt> = []
+                let done = try Changes.delete(p, [1], 9, Cutoff {}, mut cleared)
+                assert done == if fits { Result<u64, ChangeError>.Ok(1) } else { Result<u64, ChangeError>.Err(.RowTooLong { table: t, id: uid(2) }) }
+                Changes.undo()
+                let rows = RowBatch.new()
+                rows.reset(1, 1)
+                Rows.get(t, [1], mut rows)?
+                assert rows.len() == 1 && rows.row(0) == row
+            }
+        }
+    }
+}
+
 test "a cascade can go round, and each cleared row comes once" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_of([new_table("N", [

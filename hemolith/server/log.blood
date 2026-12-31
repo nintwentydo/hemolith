@@ -14,6 +14,8 @@ priv struct Log {
     priv wake: std.sync.Semaphore,
     /// Set once there are no more to come.
     priv ended: std.sync.Atomic<bool>,
+    /// Has one to give once the writer is done, whether the last lines are out or nobody took them.
+    priv written: std.sync.Semaphore,
 }
 
 priv struct Waiting {
@@ -37,7 +39,7 @@ priv const LOG_LAST_MS: u64 = 1_000
 priv const LOG_PIECE_BYTES: u64 = 4_096
 
 priv fn new_log() -> Log {
-    Log { waiting: std.sync.Mutex.new(Waiting { text: std.bytes.Bytes.with_capacity(LOG_SOON_BYTES) }), wake: std.sync.Semaphore.new(0), ended: std.sync.Atomic.new(false) }
+    Log { waiting: std.sync.Mutex.new(Waiting { text: std.bytes.Bytes.with_capacity(LOG_SOON_BYTES) }), wake: std.sync.Semaphore.new(0), ended: std.sync.Atomic.new(false), written: std.sync.Semaphore.new(0) }
 }
 
 priv fn end_log(move log: Log) {
@@ -79,8 +81,8 @@ priv fn write_lines(log: Log, started: std.sync.Atomic<u64>) needs { std.sys.Clo
         }
         if last { break }
     }
-    let .Some(poll) = std.mem.take(mut out.poll) else { return }
-    std.sys.Poll.close(mut poll) ?? ()
+    if std.mem.take(mut out.poll) is .Some(poll) { std.sys.Poll.close(mut poll) ?? () }
+    log.written.release(1)
 }
 
 /// Standard error, and what watches it.
@@ -144,13 +146,15 @@ priv fn wait_for_room(mut out: Out, log: Log) -> bool needs { std.sys.Clock, std
 priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs { std.sys.Clock, std.sys.Poll } {
     loop {
         // An error counts as ready, and the write finds out what it is.
-        if (std.sys.Poll.wait(mut poll, mut out.events, .Some(LOG_PAUSE_MS.to_u64() * MS)) ?? 1) > 0 { return true }
+        let is_ready = (std.sys.Poll.wait(mut poll, mut out.events, .Some(LOG_PAUSE_MS.to_u64() * MS)) ?? 1) > 0
+        // Also when it's ready. A slow reader of a full log could take many seconds otherwise.
         if log.ended.load(.Acquire) {
             let now = std.sys.Clock.now()
             let until = out.until ?? now + LOG_LAST_MS * MS
             out.until = .Some(until)
             if now >= until { return false }
         }
+        if is_ready { return true }
     }
 }
 

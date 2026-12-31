@@ -23,6 +23,8 @@ pub enum Step {
     TakenOut,
     /// Somebody was still looking at a frame that was claimed.
     StillUsed,
+    /// Between two seats, while noting which frames are in use.
+    Noting,
     /// Before a frame's first word changes, and halfway through.
     Filling,
     HalfFilled,
@@ -70,6 +72,19 @@ pub enum Rule {
     VacateSpare,
     ReturnSpare,
     EmptyIsNothing,
+    RetiredFirst,
+    TryRetired,
+    CheckRetired,
+    TryNewer,
+    NewerOnce,
+    CheckOthers,
+    LeaveNewer,
+    NoteThemAll,
+    PassInUse,
+    PassNoted,
+    CheckSpare,
+    RefusedFirst,
+    RefusedNotFree,
 }
 
 pub trait Steps {
