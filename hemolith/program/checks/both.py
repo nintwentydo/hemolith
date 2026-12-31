@@ -792,6 +792,8 @@ class Case:
             pass  # On a busy machine that takes no broken disk.
         elif not struck:
             self.problem(f"nothing had failed on any disk that {database or 'the users'} needs, and it said {error}")
+        elif code == "management_busy" and database is None and answer.went == "no":
+            pass  # The server itself can be waiting for that disk, such as when it opens its own small database again.
         elif code not in TROUBLE or code == "damaged_page" and LOSE not in struck:
             self.problem(f"a disk had failed, and it said {error}")
         if error["maybe_done"]:

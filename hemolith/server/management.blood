@@ -34,6 +34,9 @@ pub shareable service Management {
     /// **Fail if it isn't certain what a restart would find,** which is so after a save that failed with `maybe_done`. The
     /// list would look right, and someone who's finding out what became of their change would believe it. Give the kind
     /// `Broken` and the code `not_saved`, without `maybe_done`, because asking changes nothing.
+    ///
+    /// **If finding that out has to wait for something else, don't wait for more than about a second,** because a disk that hangs could hold that
+    /// up for good. Refuse it as `Busy` then, also without `maybe_done`.
     fn databases() -> Vec<Numbered> fails { hemolith.wire.Error }
 
     /// Every table of this database now, in any order, or nothing if the database isn't there any more. Permissions

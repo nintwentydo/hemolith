@@ -757,15 +757,16 @@ priv fn next_dropped_tree(s: Session) -> Option<hemolith.pages.Dropped> needs { 
 }
 
 /// The first time, a part like that is refused too, so this puts its record in the log by hand. Versions before this one could, and there's
-/// still a way: see `check_replaced` in the pages.
+/// still a way: see `check_replaced` in the pages. With page 0 nothing is damaged. Then the same record takes the whole tree.
 test "drop: a part in the log that can't let go of its pages doesn't keep the database from opening" {
     provide { std.sys.MemFs } {
         let options = Options { log_limit: 1 << 40, ..tight() }
         let tried: u64 = 0
-        for page in FIRST..FIRST + 200 {
+        for i in 0u64..=200 {
             provide { DriveState, DiskFs, DiskItself } {
+                let page = if i == 0 { 0 } else { FIRST + i - 1 }
                 with_big_tree(options)?
-                if !lead_twice(page, false) { continue }
+                if page > 0 && !lead_twice(page, false) { continue }
                 tried += 1
                 let before: Option<hemolith.pages.Dropped> = .None
                 {
@@ -790,11 +791,12 @@ test "drop: a part in the log that can't let go of its pages doesn't keep the da
                 let s = db.open_session()?
                 defer s.close()
                 assert step_now(s)? == 1
-                // It was left out, so all of the tree is still there.
-                assert next_dropped_tree(s)? == before
+                // It was left out if there was damage, and then all of the tree is still there.
+                let left = next_dropped_tree(s)?
+                if page > 0 { assert left == before } else { assert left.is_none() }
             }
         }
-        assert tried > 3
+        assert tried > 4
     }
 }
 
