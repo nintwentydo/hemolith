@@ -1,0 +1,377 @@
+/// Everything that can happen to the root slots, all in one model. `verify` tries every order there is.
+///
+/// The database can be killed at any point, the power can go, and a flush can fail. A slot can be one that the disk can't read this time, or
+/// one that it can't write until somebody mends it. After a flush that failed, Linux shows what it couldn't write until it forgets it. The
+/// disk can spoil whatever was being written.
+///
+/// This picks slots with the store's own functions. Only the order of the writes and flushes is written out again here.
+///
+/// Each state of the database is a number. Its pages are whole on the disk until something else may use them, and then the model takes it
+/// that something does.
+namespace hemolith.store
+
+priv const SLOTS: u64 = hemolith.pages.ROOT_SLOTS
+
+@derive(Eq, Copy, Show)
+priv enum RootFlaw {
+    Nothing,
+    /// A new root goes in one slot.
+    OnePlace,
+    /// The same, when that's because of a slot that can't be read.
+    JumpInOnePlace,
+    /// Opening makes sure of one copy of the last root, and only writes the other.
+    OtherUnflushed,
+    /// Opening writes a new copy of the last root each time it's tried. Then there's no room left for one.
+    NewPlaceEachTime,
+    /// Opening writes the copy that was written first again.
+    LowestFirst,
+    /// A copy doesn't say which slots are in doubt.
+    NoDoubt,
+    /// Opening goes on with two slots that can't be read.
+    TwoUnreadable,
+    /// It goes on with one that can't be read and one that's damaged.
+    OneDamaged,
+    /// It goes on from the last root that can be read, and the next one is only one newer.
+    NoJump,
+    /// It writes over the last root that the first version of the store was sure of.
+    ForgetsTheOld,
+    /// It gives up if a slot can't be written.
+    NoMoves,
+}
+
+/// `turn` is the generation. 0 is an empty slot, and SPOILED is a damaged one.
+@derive(Eq, Hash, Copy)
+priv struct RRoot { turn: u8, state: u8, copy: u8, doubt: u8 }
+
+priv const SPOILED: u8 = 255
+priv const NO_SLOT: u8 = 255
+
+/// What reads show, what's on the disk, and whether it's still waiting for a flush.
+@derive(Eq, Hash, Copy)
+priv struct RSlot { now: RRoot, disk: RRoot, wet: bool }
+
+/// Which root has just been written, and is waiting for its flush. First and Other: the two copies of the last root, while opening. Jump: a
+/// newer one, because of a slot that can't be read. New: a new root. Again: the last one, with something new about the log.
+@derive(Eq, Hash, Copy)
+priv enum Stage { Down, First, Other, Jump, JumpOther, Ready, New, NewOther, Running, Again }
+
+@derive(Eq, Hash, Copy)
+priv enum Fault { None, Gone, Refused, GaveUp }
+
+@derive(Eq, Hash)
+priv struct Roots {
+    slots: Vec<RSlot>,
+    stage: Stage,
+    fault: Fault,
+    /// A bit for each slot that can't be read this time, or can't be written.
+    unreadable: u8,
+    unwritable: u8,
+    /// A bit for each state whose pages are all on the disk.
+    whole: u32,
+    top: u8,
+    troubles: u8,
+    states: u8,
+    again: u8,
+    /// The root being written, where, and what `place_safely` keeps track of.
+    root: RRoot,
+    slot: u8,
+    first: u8,
+    tried: u8,
+    left: u8,
+    /// Where the other copy goes next, while opening.
+    other: u8,
+    opening: bool,
+    /// Whether anything else went wrong since it began to open, apart from one slot that can't be written: another flush failed, or there's a
+    /// slot that can't be read. Then it may give up. It loses nothing by that.
+    unlucky: bool,
+}
+
+/// `lands` has a digit from 0 to 2 for each slot that was waiting: it keeps the old bytes, gets the new ones, or is spoiled.
+@derive(Eq, Copy)
+priv enum Event { Open { bad: u8, worse: u8 }, Break { slot: u8 }, Mend, Forget { slot: u8 }, Flush, FlushFails { lands: u32 }, FirstRoot { new: bool }, Tidy, SaveAgain, Killed, PowerCut { lands: u32 } }
+
+/// With `old`, the database is from the first version of the store, and has failed to open this many times.
+@derive(Copy)
+priv struct RootDesign { flaw: RootFlaw, troubles: u8, states: u8, again: u8 = 0, old: Option<u8> = .None, unwritable: bool = true, unreadable: bool = true }
+
+priv fn bit(i: u64) -> u8 { 1u8 << i.to_u8() }
+priv fn waiting(w: Roots) -> Vec<u64> { [i for i in 0u64..SLOTS if w.slots[i].wet] }
+priv fn choices(n: u64) -> u32 { let all: u32 = 1; for _ in 0u64..n { all *= 3 }; all }
+
+/// What the store would read.
+priv fn seen(w: Roots) -> Vec<hemolith.pages.Slot> {
+    let out: Vec<hemolith.pages.Slot> = []
+    for i in 0u64..SLOTS {
+        let r = w.slots[i].now
+        out.push(if w.unreadable & bit(i) != 0 { .Unreadable } else if r.turn == 0 { .Empty } else if r.turn == SPOILED { .Damaged } else { .Valid { root: hemolith.pages.SavedRoot {
+            generation: r.turn.to_u64(), number: r.state.to_u64(), names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST,
+            extra: extra_bytes(Extra { copy: r.copy.to_u64(), doubt: r.doubt.to_u64(), mark: hemolith.log.Mark { generation: 0, number: 0 }, known: Known { sizes: (0, 0), reached: 0 } }),
+        } } })
+    }
+    out
+}
+
+priv fn go_down(mut w: Roots) {
+    w.stage = .Down
+    w.unreadable = 0
+    w.root = RRoot { turn: 0, state: 0, copy: 0, doubt: 0 }
+    w.slot = 0
+    w.first = 0
+    w.tried = 0
+    w.left = 0
+    w.other = 0
+    w.opening = false
+    w.unlucky = false
+}
+
+/// `place_safely`, as far as its next flush. With no slot, it picks one that nothing needs.
+priv fn put(mut w: Roots, slot: Option<u64>) {
+    let at = slot
+    if at.is_none() {
+        at = place_for_copy(seen(w), w.root.turn.to_u64(), w.first.to_u64(), w.root.doubt.to_u64())
+        w.root.copy += 1
+    }
+    let to = at ?? NO_SLOT.to_u64()
+    if at.is_none() || w.tried & bit(to) != 0 { if w.opening && !w.unlucky { w.fault = .GaveUp }; go_down(mut w); return }
+    w.tried = w.tried | bit(to)
+    w.root.doubt = w.root.doubt & ~bit(to)
+    w.slot = to.to_u8()
+    w.slots[to] = RSlot { now: w.root, wet: true, ..w.slots[to] }
+    w.unreadable = w.unreadable & ~bit(to)
+}
+
+priv fn start_put(mut w: Roots, stage: Stage, slot: Option<u64>, flaw: RootFlaw) {
+    w.stage = stage
+    w.tried = 0
+    w.left = if w.opening && flaw != .NoMoves { MOVES.to_u8() } else { 0 }
+    put(mut w, slot)
+}
+
+/// The start of opening, up to the first flush.
+priv fn try_open(mut w: Roots, m: RootDesign) {
+    let slots = seen(w)
+    let missing = w.unreadable != 0
+    let .Some(newest) = hemolith.pages.newest_slot(slots) else { if !missing { w.fault = .Refused }; go_down(mut w); return }
+    let bad = [i for i in 0u64..SLOTS if slots[i] is .Unreadable || (slots[i] is .Damaged && m.flaw != .OneDamaged)].len()
+    if missing && bad > 1 && m.flaw != .TwoUnreadable { go_down(mut w); return }
+    let root = w.slots[newest].now
+    if w.whole >> root.state & 1 == 0 {
+        // The first version only saved one copy, so only looking at every page can tell.
+        if missing && m.old.is_some() { go_down(mut w) } else { w.fault = .Gone }
+        return
+    }
+    w.opening = true
+    w.unlucky = missing
+    let c = copies_of(slots, root.turn.to_u64())
+    let last = c.good[c.good.len() - 1]
+    let alone = copy_number(slots, last) == copy_number(slots, c.good[0])
+    let other = if alone { last } else { c.good[c.good.len() - 2] }
+    let swapped = m.flaw == .LowestFirst && !alone
+    let place: Option<u64> = if alone || m.flaw == .NewPlaceEachTime { .None } else if swapped { .Some(other) } else { .Some(last) }
+    w.other = (if swapped { last } else { other }).to_u8()
+    w.first = if m.flaw == .ForgetsTheOld { 0 } else { c.first.to_u8() }
+    w.root = RRoot { copy: c.newest.number.to_u8(), doubt: c.newest.doubt.to_u8(), ..root }
+    start_put(mut w, .First, place, m.flaw)
+}
+
+/// Both copies of the last root are safe, so nothing needs any other state.
+priv fn secured(mut w: Roots) { w.whole = 1u32 << w.root.state; w.stage = .Ready }
+
+priv fn new_root(mut w: Roots, stage: Stage, new: bool, further: u8, flaw: RootFlaw) {
+    if new { w.top += 1; w.states -= 1; w.whole = w.whole | 1u32 << w.top }
+    w.root = RRoot { turn: w.root.turn + further, state: if new { w.top } else { w.root.state }, copy: 0, doubt: 0 }
+    w.first = 0
+    start_put(mut w, stage, .Some(hemolith.pages.next_slot(seen(w))), flaw)
+}
+
+/// The flush worked, so what's next?
+priv fn go_on(mut w: Roots, flaw: RootFlaw) {
+    match w.stage {
+        .First => {
+            w.root.copy += 1
+            start_put(mut w, .Other, .Some(w.other.to_u64()), flaw)
+            if flaw == .OtherUnflushed { go_on(mut w, flaw) }
+        },
+        .Other => if w.unreadable == 0 || flaw == .NoJump { secured(mut w) } else { new_root(mut w, .Jump, false, FURTHER.to_u8(), flaw) },
+        .Jump => if flaw == .JumpInOnePlace { secured(mut w) } else { start_put(mut w, .JumpOther, .None, flaw) },
+        .JumpOther => secured(mut w),
+        .New => if flaw == .OnePlace { is_running(mut w) } else { start_put(mut w, .NewOther, .None, flaw) },
+        .NewOther => is_running(mut w),
+        .Again => w.stage = .Running,
+        .Down | .Ready | .Running => {},
+    }
+}
+
+priv fn is_running(mut w: Roots) { w.whole = 1u32 << w.root.state; w.stage = .Running; w.opening = false; w.unlucky = false }
+
+/// What's on the disk in each slot that was waiting, after a flush that failed or a power cut.
+priv fn land(mut w: Roots, lands: u32) {
+    let rest = lands
+    for i in 0u64..SLOTS {
+        if !w.slots[i].wet { continue }
+        let how = rest % 3
+        rest = rest / 3
+        if how == 1 { w.slots[i].disk = w.slots[i].now }
+        if how == 2 { w.slots[i].disk = RRoot { turn: SPOILED, state: 0, copy: 0, doubt: 0 } }
+        w.slots[i].wet = false
+    }
+}
+
+/// Whether this could happen to those slots. Nothing new lands in one that can't be written.
+priv fn can_land(w: Roots, lands: u32) -> bool {
+    let rest = lands
+    for i in waiting(w) { if rest % 3 == 1 && w.unwritable & bit(i) != 0 { return false }; rest = rest / 3 }
+    true
+}
+
+impl verify.Model<Roots, Event> for RootDesign {
+    fn init(m: Self, mut out: Vec<Roots>) {
+        let empty = RRoot { turn: 0, state: 0, copy: 0, doubt: 0 }
+        let slots = [RSlot { now: empty, disk: empty, wet: false } for _ in 0u64..SLOTS]
+        let first = RRoot { turn: 1, ..empty }
+        slots[0] = RSlot { now: first, disk: first, wet: false }
+        let w = Roots {
+            slots, stage: .Down, fault: .None, unreadable: 0, unwritable: 0, whole: 1, top: 0, troubles: m.troubles, states: m.states, again: m.again, root: empty, slot: 0, first: 0, tried: 0, left: 0, other: 0,
+            opening: false, unlucky: false,
+        }
+        let .Some(times) = m.old else { out.push(w); return }
+        // Seven good roots, and only the last one has its pages. Then a newer copy of that for each time, and nobody knows how those went.
+        for turn in 2u8..9 { let r = RRoot { turn, state: if turn == 8 { 1 } else { 0 }, copy: 0, doubt: 0 }; w.slots[(turn.to_u64() - 1) % SLOTS] = RSlot { now: r, disk: r, wet: false } }
+        w.whole = 2
+        w.top = 1
+        for lands in 0u32..choices(times.to_u64()) {
+            let x = w.clone()
+            let rest = lands
+            for n in 0u8..times {
+                let r = RRoot { turn: 9 + n, state: 1, copy: n, doubt: 0 }
+                let i = hemolith.pages.next_slot(seen(x))
+                x.slots[i] = RSlot { now: r, disk: match rest % 3 { 0 => x.slots[i].disk, 1 => r, _ => RRoot { turn: SPOILED, ..empty } }, wet: false }
+                rest = rest / 3
+            }
+            out.push(move x)
+        }
+    }
+
+    fn actions(m: Self, s: Roots, mut out: Vec<Event>) {
+        if s.fault != .None { return }
+        let wet = waiting(s).len()
+        if s.stage == .Down {
+            out.push(.Open { bad: NO_SLOT, worse: NO_SLOT })
+            for i in 0u64..SLOTS {
+                if m.unreadable && s.troubles > 0 && !s.slots[i].wet {
+                    out.push(.Open { bad: i.to_u8(), worse: NO_SLOT })
+                    if s.troubles > 1 { for k in i + 1..SLOTS { if !s.slots[k].wet { out.push(.Open { bad: i.to_u8(), worse: k.to_u8() }) } } }
+                }
+                if m.unwritable && s.troubles > 0 && s.unwritable == 0 { out.push(.Break { slot: i.to_u8() }) }
+                if !s.slots[i].wet && s.slots[i].now != s.slots[i].disk { out.push(.Forget { slot: i.to_u8() }) }
+            }
+            if s.unwritable != 0 { out.push(.Mend) }
+        }
+        match s.stage {
+            .Down => {},
+            .Ready => { out.push(.FirstRoot { new: false }); if s.states > 0 { out.push(.FirstRoot { new: true }) } },
+            .Running => { if s.states > 0 { out.push(.Tidy) }; if s.again > 0 { out.push(.SaveAgain) } },
+            _ => {
+                let doomed = waiting(s).any({ i => s.unwritable & bit(i) != 0 })
+                if !doomed { out.push(.Flush) }
+                if doomed || s.troubles > 0 { for lands in 0u32..choices(wet) { if can_land(s, lands) { out.push(.FlushFails { lands }) } } }
+            },
+        }
+        if s.troubles == 0 { return }
+        if s.stage != .Down { out.push(.Killed) }
+        if s.stage != .Down || s.slots.any({ x => x.wet || x.now != x.disk }) { for lands in 0u32..choices(wet) { if can_land(s, lands) { out.push(.PowerCut { lands }) } } }
+    }
+
+    fn step(m: Self, s: Roots, a: Event) -> Option<Roots> {
+        let w = s.clone()
+        match a {
+            .Open { bad, worse } => {
+                for i in [bad, worse] {
+                    if i == NO_SLOT { continue }
+                    w.troubles -= 1
+                    w.unreadable = w.unreadable | bit(i.to_u64())
+                    // It isn't in memory, or it could be read.
+                    w.slots[i.to_u64()].now = w.slots[i.to_u64()].disk
+                }
+                try_open(mut w, m)
+            },
+            .Break { slot } => { w.troubles -= 1; w.unwritable = bit(slot.to_u64()) },
+            .Mend => w.unwritable = 0,
+            .Forget { slot } => w.slots[slot.to_u64()].now = w.slots[slot.to_u64()].disk,
+            .Flush => { for x in mut w.slots { if x.wet { x.disk = x.now; x.wet = false } }; go_on(mut w, m.flaw) },
+            .FlushFails { lands } => {
+                if !waiting(s).any({ i => s.unwritable & bit(i) != 0 }) { w.troubles -= 1; w.unlucky = true }
+                land(mut w, lands)
+                if m.flaw != .NoDoubt { w.root.doubt = w.root.doubt | bit(s.slot.to_u64()) }
+                if w.left == 0 { if w.opening && !w.unlucky { w.fault = .GaveUp }; go_down(mut w) } else { w.left -= 1; put(mut w, .None) }
+            },
+            .FirstRoot { new } => new_root(mut w, .New, new, 1, m.flaw),
+            .Tidy => new_root(mut w, .New, true, 1, m.flaw),
+            .SaveAgain => { w.again -= 1; new_root(mut w, .Again, false, 1, m.flaw) },
+            .Killed => { w.troubles -= 1; go_down(mut w) },
+            .PowerCut { lands } => { w.troubles -= 1; land(mut w, lands); for x in mut w.slots { x.now = x.disk }; go_down(mut w) },
+        }
+        .Some(w)
+    }
+
+    fn check(_m: Self, s: Roots, mut out: Vec<verify.FailureId>) {
+        match s.fault {
+            .None => {},
+            .Gone => out.push(verify.FailureId.invariant("gone", .Custom("it goes on from a root whose pages may be gone"))),
+            .Refused => out.push(verify.FailureId.invariant("refused", .Custom("it finds no root, though the disk can read every slot"))),
+            .GaveUp => out.push(verify.FailureId.invariant("gave up", .Custom("one bad slot keeps it from opening"))),
+        }
+    }
+}
+
+impl verify.Named<Event> for RootDesign {
+    fn action_name(_m: Self, a: Event) -> str {
+        match a {
+            .Open { bad, worse } => if bad == NO_SLOT { "open" } else if worse == NO_SLOT { "open, can't read $bad" } else { "open, can't read $bad or $worse" },
+            .Break { slot } => "$slot can't be written", .Mend => "mended", .Forget { slot } => "Linux forgets $slot", .Flush => "flush", .FlushFails { lands } => "flush fails ($lands)", .FirstRoot { new } => "first root (new $new)",
+            .Tidy => "tidy-up", .SaveAgain => "save it again", .Killed => "killed", .PowerCut { lands } => "power cut ($lands)",
+        }
+    }
+}
+
+priv fn roots_hold(m: RootDesign) needs { std.test.Asserts } {
+    let found = verify.spec<RootDesign, Roots, Event>(m).try_explore(.{ name: "roots" })
+    let _ = dbg("${m.troubles} troubles, ${m.states} new states, ${m.again} saved again: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Event, RootDesign>(m, found.verdict)}")
+    // This says how it went wrong, and the other one that it looked at everything.
+    assert told<Event, RootDesign>(m, found.verdict) == "nothing found"
+    found.verdict.assert_proved()
+}
+
+@timeout(ms: 120_000)
+test "roots: two new states, with three troubles" { roots_hold(RootDesign { flaw: .Nothing, troubles: 3, states: 2, again: 1 }) }
+
+@timeout(ms: 120_000)
+test "roots: one new state, with four troubles" { roots_hold(RootDesign { flaw: .Nothing, troubles: 4, states: 1 }) }
+
+@timeout(ms: 120_000)
+test "roots: every slot works, but there are five kills, power cuts and failed flushes" { roots_hold(RootDesign { flaw: .Nothing, troubles: 5, states: 1, unreadable: false, unwritable: false }) }
+
+/// The first version of the store saved one copy of each root, and a newer one each time it failed to open.
+@timeout(ms: 120_000)
+test "roots: a database that the first version failed to open up to three times, with two troubles" { for times in 0u8..4 { roots_hold(RootDesign { flaw: .Nothing, troubles: 2, states: 1, old: .Some(times) }) } }
+
+@timeout(ms: 120_000)
+test "roots: the same, up to six times, with one trouble" { for times in 4u8..7 { roots_hold(RootDesign { flaw: .Nothing, troubles: 1, states: 1, old: .Some(times) }) } }
+
+/// What it takes to notice each planted mistake.
+@timeout(ms: 120_000)
+test "roots: notices the planted mistakes" (seed: u64) {
+    let all: [RootDesign; 11] = [
+        RootDesign { flaw: .OnePlace, troubles: 3, states: 2 }, RootDesign { flaw: .JumpInOnePlace, troubles: 4, states: 1 }, RootDesign { flaw: .OtherUnflushed, troubles: 4, states: 1 },
+        RootDesign { flaw: .NewPlaceEachTime, troubles: 5, states: 1, unreadable: false, unwritable: false }, RootDesign { flaw: .LowestFirst, troubles: 4, states: 1 }, RootDesign { flaw: .NoDoubt, troubles: 4, states: 1 },
+        RootDesign { flaw: .TwoUnreadable, troubles: 3, states: 1 }, RootDesign { flaw: .OneDamaged, troubles: 4, states: 1 }, RootDesign { flaw: .NoJump, troubles: 4, states: 2 },
+        RootDesign { flaw: .ForgetsTheOld, troubles: 2, states: 1, old: .Some(6) }, RootDesign { flaw: .NoMoves, troubles: 1, states: 1 },
+    ]
+    for i in 0u64..11 {
+        if i % 8 != seed % 8 { continue }
+        let m = all[i]
+        let found = verify.spec<RootDesign, Roots, Event>(m).try_explore(.{ name: "roots" })
+        let _ = dbg("${m.flaw}: ${told<Event, RootDesign>(m, found.verdict)}")
+        verify.breaks("${m.flaw}", found.verdict, .{ op: .Some(if m.flaw is .NoMoves | .NewPlaceEachTime { "gave up" } else { "gone" }) }).assert_caught()
+    }
+}

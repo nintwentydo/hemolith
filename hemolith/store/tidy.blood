@@ -250,7 +250,7 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
     let (saved, known) = store.with_desk { mut d => (d.saved, Known { sizes: larger(d.known.sizes, log_sizes), reached: std.num.max(d.known.reached, mark.number) }) }
     let generation = saved.generation + 1
     let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(Extra { copy: 0, mark, known }) }
-    write_root(store, slots, root)?
+    write_twice(store, slots, root, s.log.is_none())?
     // Only now can the old root's pages be used again.
     store.with_desk { mut d =>
         let _ = d.space.release(saved.number)
@@ -263,10 +263,20 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
     }
 }
 
-/// Puts a root in the next slot, and flushes it. The caller has `flush_turn`, or nobody else is here.
-priv fn write_root(store: Core, slots: Vec<hemolith.pages.Slot>, root: hemolith.pages.SavedRoot) needs { std.sys.Fs } fails { Error } {
-    place_root(store, hemolith.pages.next_slot(slots), root)?
-    store.flush()?
+/// Puts a root in the next slot, and flushes it. Says how that copy went. The caller has `flush_turn`, or nobody else is here.
+///
+/// A flush that fails may have lost somebody else's pages too, so then the store stops. But while the database is `opening` there's nobody
+/// else, and everything before the root has been flushed. So then it's only this slot that's bad, and the root goes in another one.
+/// Otherwise a single bad place could keep the database from ever opening again.
+priv fn write_root(store: Core, slots: Vec<hemolith.pages.Slot>, root: hemolith.pages.SavedRoot, opening: bool) -> Copy needs { std.sys.Fs } fails { Error } {
+    place_safely(store, root, .Some(hemolith.pages.next_slot(slots)), Copy { number: 0, doubt: 0 }, 0, if opening { MOVES } else { 0 })?
+}
+
+/// The same, in two slots. **Until both are safe, nothing may use the pages of the root before, or its part of the log.** The disk may not be
+/// able to read one of them later. If there were only one, opening would go on from the root before, whose pages may have other things in them.
+priv fn write_twice(store: Core, slots: Vec<hemolith.pages.Slot>, root: hemolith.pages.SavedRoot, opening: bool) needs { std.sys.Fs } fails { Error } {
+    let first = write_root(store, slots, root, opening)?
+    let _ = place_safely(store, root, .None, first, 0, if opening { MOVES } else { 0 })?
 }
 
 priv fn place_root(store: Core, slot: u64, root: hemolith.pages.SavedRoot) needs { std.sys.Fs } fails { Error } {
@@ -275,62 +285,150 @@ priv fn place_root(store: Core, slot: u64, root: hemolith.pages.SavedRoot) needs
     hemolith.pages.write_slot(store.data, slot, root) catch { e => fail page_error(e) }
 }
 
-/// Makes sure that the newest root is really on the disk. Nothing may rely on that root before this has worked.
+/// Makes sure that the newest root is really on the disk, in two places. Nothing may rely on that root before this has worked.
 ///
 /// If a flush failed, or the program was killed before one, Linux shows a root that may never have reached the disk. Flushing again proves
 /// nothing, because Linux has forgotten what it couldn't write. Writing it again does. The pages that it needs were flushed before it was
 /// written the first time.
 ///
 /// The disk may spoil whatever is being written when the power goes or a flush fails, so this never writes over something that could be the
-/// only good root. It keeps two copies, and the one with the higher number was written last. **At any moment, either the lower one is on the
-/// disk, or the root before both of them is, with all its pages.** So:
+/// only good root. The copy with the higher number was written last. **At any moment, either the lower one is on the disk, or the root
+/// before both of them is, with all its pages.** So:
 ///
-/// 1. It writes the higher one again, in the same place however often this is tried, and flushes. If there's only one copy, the next slot
+/// 1. It writes the higher one again, in the same place however often this is tried, and flushes. If there's only one copy, another slot
 ///    gets a second one.
-/// 2. Now that one is safe, and the other place gets the next number. That says so, even if the program is killed right after. It needs no
-///    flush of its own.
-/// 3. A slot that the disk can't read may have a newer root in it, and the disk may be able to read it again one day. Its pages will have
-///    been used for other things by then. So if there is one, this root is saved again as a newer one than that could be.
+/// 2. Now that one is safe, and the other one gets the next number and another flush. The number says so, even if the program is killed
+///    before that flush.
+/// 3. If a flush fails, the disk may not be able to write there any more. So the copy goes in another slot, and says which slot is **in
+///    doubt**. After that, nothing goes by what's in the slot in doubt. This is tried twice, and then opening fails.
+///
+/// **If the disk can't read a slot, could the newest root be in there?** Not if it's a root that anything relies on, because then there's
+/// another copy. But that copy may have been spoiled since, and then its slot is damaged. So with one slot that can't be read and another
+/// that can't be read or is damaged, nothing says which root is the newest, and this refuses.
+///
+/// The first version of the store only saved one copy. So this also reads every page that the root needs, and refuses if one is wrong. That
+/// takes a while with a big database, but the disk is broken. And the disk may be able to read that slot again one day. So in the end this
+/// root is saved again, as a newer one than that could be.
 fn secure_root(store: Core) needs { std.sys.Fs } fails { Error } {
     let (slots, newest) = slots_now(store)?
-    let (first, last) = copies_of(slots, newest)
-    let .Valid { root } = slots[last] else { fail Error.BadRoot }
-    let (place, number) = if first == last { (hemolith.pages.next_slot(slots), copy_number(slots, last) + 1) } else { (last, copy_number(slots, last)) }
-    place_root(store, place, numbered(root, number)?)?
-    store.flush()?
-    place_root(store, first, numbered(root, number + 1)?)?
-    let unreadable = [i for i in 0u64..slots.len() if slots[i] is .Unreadable].len()
-    if unreadable > 0 { save_as(store, store.with_desk({ mut d => d.known }), root.generation + 1 + unreadable * PAST)? }
+    let .Valid { root } = slots[newest] else { fail Error.BadRoot }
+    let unreadable = slots.any({ s => s is .Unreadable })
+    if unreadable {
+        if [i for i in 0u64..slots.len() if slots[i] is .Unreadable | .Damaged].len() > 1 { fail Error.BadRoot }
+        if hemolith.pages.check_saved(hemolith.pages.Uncached { file: store.data }, root).len() > 0 { fail Error.BadRoot }
+    }
+    let c = copies_of(slots, root.generation)
+    let last = c.good[c.good.len() - 1]
+    // The first version could leave two with the same number, and then nothing says which of them was written first.
+    let alone = copy_number(slots, last) == copy_number(slots, c.good[0])
+    let other = if alone { last } else { c.good[c.good.len() - 2] }
+    let safe = place_safely(store, root, if alone { .None } else { .Some(last) }, c.newest, c.first, MOVES)?
+    let _ = place_safely(store, root, .Some(other), Copy { number: safe.number + 1, ..safe }, c.first, MOVES)?
+    if unreadable { save_as(store, store.with_desk({ mut d => d.known }), root.generation + FURTHER, true)? }
 }
 
-/// How far to go past a root that couldn't be read. One is nearly always enough, because each root's generation is one more than the last.
-/// But the one that couldn't be read may have gone past another one itself.
-priv const PAST: u64 = 16
+/// How often to try another slot while the database opens, if a copy can't be flushed. There's nearly always room for that many beside the
+/// root before this one.
+priv const MOVES: u64 = 2
+
+/// What a copy of a root says about the copies: its own number, and a bit for each slot that was in doubt when it was written.
+@derive(Copy)
+priv struct Copy { number: u64, doubt: u64 }
+
+/// Writes a root and flushes it, in `place` or in a slot that nothing needs. If that fails, it moves on to another slot up to `moves` times,
+/// and then the store stops. `c` is what to say in it, or what the copy before said if it needs a new place. Gives what it said in the end.
+priv fn place_safely(store: Core, root: hemolith.pages.SavedRoot, place: Option<u64>, c: Copy, first: u64, moves: u64) -> Copy needs { std.sys.Fs } fails { Error } {
+    let (at, number, doubt) = (place, c.number, c.doubt)
+    let tried: u64 = 0
+    let why = Error.BadRoot
+    for _ in 0u64..moves + 1 {
+        if at.is_none() {
+            let slots = hemolith.pages.read_slots(store.data) catch { e => fail page_error(e) }
+            at = place_for_copy(slots, root.generation, first, doubt)
+            number += 1
+        }
+        let .Some(slot) = at else { break }
+        let bit = 1u64 << slot
+        if tried & bit != 0 { break }
+        tried = tried | bit
+        doubt = doubt & ~bit
+        place_root(store, slot, numbered(root, number, doubt)?)?
+        // Not `flush`, because that would stop the store before this could move on.
+        match (try std.sys.Fs.sync(store.data, .Stable)) {
+            .Ok(_) => return Copy { number, doubt },
+            .Err(e) => why = Error.Disk { kind: e.kind },
+        }
+        doubt = doubt | bit
+        at = .None
+    }
+    store.stop()
+    fail why
+}
+
+/// Where another copy of the newest root can go before that root is certain. An empty or damaged slot if there is one, or else the oldest
+/// root that nothing needs. A slot in doubt only if there's no other.
+///
+/// It can't be the root before, because that may be the last one that's really there. And there's one more. The first version of the store
+/// saved a newer root each time it opened after a flush that failed. The number that's now the copy's was how many of those there had been,
+/// so the last root that's sure to be on the disk is one more than that before the newest. If the root before has two copies, it isn't one of
+/// those, and it's sure.
+priv fn place_for_copy(slots: Vec<hemolith.pages.Slot>, newest: u64, first: u64, doubt: u64) -> Option<u64> {
+    let before: u64 = 0
+    for s in slots { if s is .Valid { root } && root.generation < newest { before = std.num.max(before, root.generation) } }
+    let keep = copies_of(slots, before).good
+    if first > 0 && newest > first && keep.len() < 2 { for i in copies_of(slots, newest - first - 1).good { keep.push(i) } }
+    let best: Option<u64> = .None
+    let oldest = newest
+    for i in 0u64..slots.len() {
+        if doubt >> i & 1 == 1 { continue }
+        match slots[i] {
+            .Empty | .Damaged => return .Some(i),
+            .Valid { root } => if root.generation < oldest && !keep.any({ k => k == i }) { best = .Some(i); oldest = root.generation },
+            .Unreadable => {},
+        }
+    }
+    if best.is_some() { return best }
+    for i in 0u64..slots.len() { if doubt >> i & 1 == 1 && !(slots[i] is .Unreadable) && !keep.any({ k => k == i }) { return .Some(i) } }
+    .None
+}
+
+/// The slots that have the same root.
+priv struct Copies {
+    /// Those that aren't in doubt, with the lowest number first.
+    good: Vec<u64>,
+    /// The lowest number.
+    first: u64,
+    /// What the one with the highest number says. A slot in doubt is never its own.
+    newest: Copy,
+}
+
+/// The copies of the root with this generation.
+priv fn copies_of(slots: Vec<hemolith.pages.Slot>, generation: u64) -> Copies {
+    let all = [i for i in 0u64..slots.len() if slots[i] is .Valid { root } && root.generation == generation]
+    all.sort_by { a, b => copy_number(slots, a).cmp(copy_number(slots, b)) }
+    if all.is_empty() { return Copies { good: all, first: 0, newest: Copy { number: 0, doubt: 0 } } }
+    let last = all[all.len() - 1]
+    let doubt = extra_of(slots, last).doubt & ~(1u64 << last)
+    Copies { good: [i for i in all if doubt >> i & 1 == 0], first: copy_number(slots, all[0]), newest: Copy { number: copy_number(slots, last), doubt } }
+}
 
 /// The same root, as copy `number`.
-priv fn numbered(root: hemolith.pages.SavedRoot, number: u64) -> hemolith.pages.SavedRoot fails { Error } {
+priv fn numbered(root: hemolith.pages.SavedRoot, number: u64, doubt: u64) -> hemolith.pages.SavedRoot fails { Error } {
     let .Some(e) = read_extra(root.extra) else { fail Error.BadRoot }
-    hemolith.pages.SavedRoot { extra: extra_bytes(Extra { copy: number, ..e }), ..root }
+    if number > MOST_COPIES { fail Error.BadRoot }
+    hemolith.pages.SavedRoot { extra: extra_bytes(Extra { copy: number, doubt, ..e }), ..root }
 }
 
-/// Which slots with the newest root were written first and last. They're the same one if there's no copy.
-priv fn copies_of(slots: Vec<hemolith.pages.Slot>, newest: u64) -> (u64, u64) {
-    let (first, last) = (newest, newest)
-    for i in 0u64..slots.len() {
-        if !same_root(slots, i, newest) { continue }
-        if copy_number(slots, i) < copy_number(slots, first) { first = i }
-        if copy_number(slots, i) > copy_number(slots, last) { last = i }
-    }
-    (first, last)
+priv fn copy_number(slots: Vec<hemolith.pages.Slot>, i: u64) -> u64 { extra_of(slots, i).copy }
+
+priv fn extra_of(slots: Vec<hemolith.pages.Slot>, i: u64) -> Extra {
+    let none = Extra { copy: 0, mark: hemolith.log.Mark { generation: 0, number: 0 }, known: Known { sizes: (0, 0), reached: 0 } }
+    if slots[i] is .Valid { root } { read_extra(root.extra) ?? none } else { none }
 }
 
-priv fn same_root(slots: Vec<hemolith.pages.Slot>, i: u64, j: u64) -> bool {
-    if slots[i] is .Valid { root: a } && slots[j] is .Valid { root: b } { a.generation == b.generation } else { false }
-}
-
-priv fn copy_number(slots: Vec<hemolith.pages.Slot>, i: u64) -> u64 {
-    if slots[i] is .Valid { root } && read_extra(root.extra) is .Some(e) { e.copy } else { 0 }
-}
+/// How far to go past a root because of a slot that can't be read. A root in there is one newer than the last one that can be read, or this
+/// much newer if it was saved for the same reason. Then it's the same root, so it does no harm that this is no newer.
+priv const FURTHER: u64 = 17
 
 /// The root slots, and which one has the newest root. If that isn't the root we last saved, it has been damaged since. Going on from an
 /// older one would bring back pages that have been used for something else.
@@ -386,18 +484,6 @@ fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
     if log.used() >= (if s.store.shown.with({ mut v => v.looks > 0 }) { limit.saturating_mul(2) } else { limit }) { s.tidy()? }
 }
 
-/// Puts a second copy of the newest root in another slot.
-///
-/// If the newest root is damaged, opening goes back to the one before and makes the changes since then again from the log. After a
-/// change that isn't in the log, that would leave the change out and nobody could tell. With two copies, damage to one does no harm.
-priv fn Session.copy_root(s: Session) needs { std.sys.Fs } fails { Error } {
-    s.store.flush_turn.acquire(1)
-    defer s.store.flush_turn.release(1)
-    let (slots, newest) = slots_now(s.store)?
-    let .Valid { root } = slots[newest] else { fail Error.BadRoot }
-    write_root(s.store, slots, numbered(root, 1)?)?
-}
-
 /// What the newest root still has to say about the log before anyone can hear that record `logged` is safe. That record has been flushed.
 ///
 /// - How long the log's files are, once a save goes past the length that the root knows. Until then there's nothing in the new part to
@@ -420,25 +506,27 @@ fn Session.tell_root(s: Session, logged: u64) needs { std.sys.Fs } fails { Error
     if store.is_stopped() { fail Error.Stopped }
     // Somebody else may just have done it.
     let .Some(next) = store.with_desk { mut d => news(d, logged) } else { return }
-    save_again(store, next) catch { _ => { store.stop(); fail Error.Stopped } }
+    save_again(store, next, false) catch { _ => { store.stop(); fail Error.Stopped } }
 }
 
 /// For closing, unless the database has stopped. Nobody else is here any more, and everything that readers can see has been flushed.
 fn Core.tell_end(s: Core) needs { std.sys.Fs } fails { Error } {
     let logged = s.shown.with { mut v => v.state.logged }
     let known = s.with_desk { mut d => d.known }
-    if known.reached < logged { save_again(s, Known { reached: logged, ..known })? }
+    if known.reached < logged { save_again(s, Known { reached: logged, ..known }, false)? }
 }
 
 /// The same root again, with this about the log. It has to be certain. The caller has `flush_turn`, or nobody else is here.
-fn save_again(store: Core, known: Known) needs { std.sys.Fs } fails { Error } { save_as(store, known, store.with_desk({ mut d => d.saved.generation }) + 1)? }
+fn save_again(store: Core, known: Known, opening: bool) needs { std.sys.Fs } fails { Error } {
+    save_as(store, known, store.with_desk({ mut d => d.saved.generation }) + 1, opening)?
+}
 
-priv fn save_as(store: Core, known: Known, generation: u64) needs { std.sys.Fs } fails { Error } {
+priv fn save_as(store: Core, known: Known, generation: u64, opening: bool) needs { std.sys.Fs } fails { Error } {
     let (slots, newest) = slots_now(store)?
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
     let .Some(e) = read_extra(root.extra) else { fail Error.BadRoot }
     let next = hemolith.pages.SavedRoot { generation, extra: extra_bytes(Extra { copy: 0, mark: e.mark, known }), ..root }
-    write_root(store, slots, next)?
+    if opening { write_twice(store, slots, next, true)? } else { let _ = write_root(store, slots, next, false)? }
     store.with_desk { mut d => d.known = known; d.saved = Saved { generation, ..d.saved } }
 }
 
@@ -467,7 +555,7 @@ fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed)
         let _ = d.space.hold(state.number)
         d.space.map_changes()
     }
-    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)?; s.copy_root()? }
+    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)? }
     if done.is_none() { store.stop(); fail Error.Stopped }
     let marked = mark_root(store, log) catch { _ => { store.stop(); fail Error.Stopped } }
     let state = State { logged: marked, ..state }
@@ -488,9 +576,13 @@ priv fn mark_root(store: Core, log: hemolith.log.Log) -> u64 needs { std.sys.Fs 
     number
 }
 
-/// What the store keeps in a root. `copy` is 0 the first time a root is written, and one more each time it goes in another place.
+/// What the store keeps in a root. `copy` is 0 the first time a root is written, and one more each time it goes in another place. `doubt` has
+/// a bit for each slot with a copy that couldn't be flushed.
 @derive(Copy)
-struct Extra { copy: u64, mark: hemolith.log.Mark, known: Known }
+struct Extra { copy: u64, doubt: u64 = 0, mark: hemolith.log.Mark, known: Known }
+
+/// How many copies of one root there can ever be, one after another. It takes millions of kills in a row while opening.
+priv const MOST_COPIES: u64 = (1 << 23) - 1
 
 /// The version of this layout.
 priv const EXTRA: u32 = 1
@@ -498,17 +590,16 @@ priv const EXTRA: u32 = 1
 fn extra_bytes(e: Extra) -> Vec<u8> {
     let b: Vec<u8> = []
     b.push_u32_le(EXTRA)
-    b.push_u32_le(e.copy.to_u32())
+    b.push_u32_le((e.doubt << 23 | e.copy).to_u32())
     for n in [e.mark.generation, e.mark.number, e.known.sizes.0, e.known.sizes.1, e.known.reached] { b.push_u64_le(n) }
     b
 }
 
 fn read_extra(b: [u8]) -> Option<Extra> {
     if b.len() != 48 || std.bytes.load_u32_le(b, 0) != EXTRA { return .None }
-    let copy = std.bytes.load_u32_le(b, 4).to_u64()
-    // Far more than there can be. This keeps the next one from being too big.
-    if copy > 1 << 31 { return .None }
+    let both = std.bytes.load_u32_le(b, 4).to_u64()
+    if both >> 31 != 0 { return .None }
     let mark = hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 8), number: std.bytes.load_u64_le(b, 16) }
     let known = Known { sizes: (std.bytes.load_u64_le(b, 24), std.bytes.load_u64_le(b, 32)), reached: std.bytes.load_u64_le(b, 40) }
-    .Some(Extra { copy, mark, known })
+    .Some(Extra { copy: both & MOST_COPIES, doubt: both >> 23, mark, known })
 }

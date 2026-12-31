@@ -273,6 +273,40 @@ test "errors: when opening fails and spoils a root, the last root that's really 
     for times in 1u64..4 { opening_keeps_failing(seed, times, true) }
 }
 
+/// Flush `first` fails, so Linux may show a root that isn't on the disk. Then the program dies at write or flush `dies` while it opens. So it
+/// may have made sure of that root and used the older ones' pages, or not. After that, opening fails `times` times and spoils what it was
+/// writing, and the power goes.
+priv fn dies_then_spoils(first: u64, dies: u64, times: u64, mix: u64) -> Option<Wrong> needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        try {
+            new_folder()?
+            let a = new_app()
+            if !live(mut a, small(), 5, 12)? { fail Wrong.Unhealthy }
+            for i in 0u64..times + 2 {
+                Drive.set_faults(if i == 1 { Faults { power: dies } } else { Faults { flush: if i == 0 { first } else { 1 }, shows_lost: true, spoils: true } })
+                let _ = live(mut a, small(), 60 + i, 2)?
+                Drive.all_let_go()
+            }
+            Drive.cut(mix)
+            if !live(mut a, small(), 90, 4)? { fail Wrong.Unhealthy }
+            if !live(mut a, small(), 91, 0)? { fail Wrong.Unhealthy }
+            Option<Wrong>.None
+        } catch { e => .Some(e) }
+    }
+}
+
+test "errors: whatever opening got done before it died, later ones don't spoil the last root" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for dies in 1u64..26 {
+            for times in [1u64, 8] {
+                let wrong = dies_then_spoils(1 + seed % 8, dies, times, seed + dies * 8)
+                if wrong is .Some(w) { let _ = dbg("flush ${1 + seed % 8} failed, died at $dies, then failed $times times: $w") }
+                assert wrong is .None
+            }
+        }
+    }
+}
+
 /// The program dies at write or flush number `at` each time it opens. Nothing is wrong with the disk, so it still has to open after that.
 /// The power stays on, unless `cuts`. Gives how many times it died.
 priv fn dies_while_opening(at: u64, times: u64, cuts: bool) -> (u64, Option<Wrong>) needs { std.sys.Fs } {
@@ -355,6 +389,52 @@ test "errors: a root that the first version saved twice still opens, whatever ha
     }
 }
 
+/// Fills the other places with newer roots that never reached the disk, as the first version did each time opening failed, and with the
+/// count that it kept. After seven of them it refused to open.
+priv fn fail_as_before(times: u64, spoils: bool) needs { std.sys.Fs, Drive } fails { hemolith.pages.Error, std.sys.IoError, Wrong } {
+    let data = std.sys.Fs.open("/db/data", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move data)
+    for count in 0u64..times {
+        let slots = hemolith.pages.read_slots(data)?
+        let newest = hemolith.pages.newest_slot(slots) ?? { fail Wrong.Unhealthy }
+        let .Valid { root } = slots[newest] else { fail Wrong.Unhealthy }
+        let .Some(e) = read_extra(root.extra) else { fail Wrong.Unhealthy }
+        let next = hemolith.pages.SavedRoot { generation: root.generation + 1, extra: extra_bytes(Extra { copy: count, ..e }), ..root }
+        Drive.set_faults(Faults { flush: 1, shows_lost: true, spoils })
+        hemolith.pages.write_slot(data, hemolith.pages.next_slot(slots), next)?
+        if (try std.sys.Fs.sync(data, .Stable)).is_ok() { fail Wrong.Unhealthy }
+    }
+    Drive.set_faults(Faults {})
+}
+
+/// The disk goes on failing after an upgrade, and then the power goes. The last root that's really there may be the oldest one by now.
+test "errors: a database that the first version couldn't open still opens" {
+    provide { std.sys.MemFs } {
+        for times in 1u64..8 {
+            for flush in 1u64..4 {
+                for power in 0u64..10 {
+                    let wrong = provide { std.sys.MemFs, DriveState, DiskFs } {
+                        try {
+                            new_folder()?
+                            let a = new_app()
+                            if !live(mut a, small(), 5, 12)? { fail Wrong.Unhealthy }
+                            fail_as_before(times, true) catch { _ => fail Wrong.Unhealthy }
+                            Drive.set_faults(if power == 0 { Faults { flush, shows_lost: true, spoils: true } } else { Faults { power } })
+                            let _ = live(mut a, small(), 60, 2)?
+                            Drive.cut(power * 3 + flush * 40)
+                            if !live(mut a, small(), 90, 4)? { fail Wrong.Unhealthy }
+                            if !live(mut a, small(), 91, 0)? { fail Wrong.Unhealthy }
+                            Option<Wrong>.None
+                        } catch { e => .Some(e) }
+                    }
+                    if wrong is .Some(w) { let _ = dbg("it failed $times times, flush $flush, power $power: $w") }
+                    assert wrong is .None
+                }
+            }
+        }
+    }
+}
+
 /// Failed flushes, kills and power cuts in any order, mostly while it opens. Then a good day.
 priv fn all_kinds(seed: u64) -> Option<Wrong> needs { std.sys.Fs } {
     provide { std.sys.MemFs, DriveState, DiskFs } {
@@ -365,7 +445,7 @@ priv fn all_kinds(seed: u64) -> Option<Wrong> needs { std.sys.Fs } {
             for i in 0u64..16 {
                 let pick = stir(seed * 57 + i)
                 let kind = pick / 101 % 4
-                Drive.set_faults(if kind == 0 { Faults { power: 1 + pick % 16 } } else if kind == 1 { Faults { power: 1 + pick % 40 } } else { Faults { flush: 1 + pick % 8, shows_lost: true } })
+                Drive.set_faults(if kind == 0 { Faults { power: 1 + pick % 16 } } else if kind == 1 { Faults { power: 1 + pick % 40 } } else { Faults { flush: 1 + pick % 8, shows_lost: true, spoils: pick / 1009 % 2 == 0 } })
                 let _ = live(mut a, small(), seed + i, 3)?
                 Drive.set_faults(Faults {})
                 if kind == 1 { Drive.cut(pick / 7) } else { Drive.all_let_go() }
@@ -384,6 +464,128 @@ test "errors: failed flushes, kills and power cuts in any order lose nothing" (s
             let wrong = all_kinds(seed * 1000 + i)
             if wrong is .Some(w) { let _ = dbg("seed ${seed * 1000 + i}: $w") }
             assert wrong is .None
+        }
+    }
+}
+
+/// Whether it opened, with the first save after that. A root slot that can't be read may stop it, but then nothing has been written.
+priv fn lives(mut a: App, seed: u64, steps: u64, refuses: bool) -> bool needs { std.sys.Fs, Drive } fails { Wrong } {
+    match (try live(mut a, small(), seed, steps)) {
+        .Ok(went) => went,
+        .Err(e) => { if !refuses || !(e is .WontOpen { .. }) || Drive.counts().writes > 0 { fail e }; false },
+    }
+}
+
+/// Everything that can happen to the root slots, in any order: one or two that can't be read for a while, one that can't be written for a
+/// while, and pages that Linux drops after it couldn't save them. All of that with failed flushes, kills and power cuts. Then a good day.
+priv fn all_slots(seed: u64) -> Option<Wrong> needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        try {
+            new_folder()?
+            let a = new_app()
+            if !live(mut a, small(), seed, 10)? { fail Wrong.Unhealthy }
+            let unwritable: u64 = 0
+            for i in 0u64..16 {
+                let (pick, more) = (stir(seed * 57 + i), stir(seed * 91 + i))
+                if more % 3 == 0 { unwritable = if more / 3 % 3 == 0 { 0 } else { 2u64 << more / 9 % 8 } }
+                if more / 101 % 3 == 0 { Drive.drop_pages(more / 303 & 0x1FE) }
+                let (bad, worse) = if pick / 1013 % 3 != 0 { (0u64, 0u64) } else { (1 + pick / 3039 % 8, if pick / 24_312 % 4 == 0 { 1 + pick / 97_248 % 8 } else { 0 }) }
+                // What can't be read isn't in memory, unless it's still waiting to be saved.
+                Drive.drop_pages(1 << bad | 1 << worse)
+                let kind = pick / 101 % 4
+                let f = if kind < 2 { Faults { power: 1 + pick % (if kind == 0 { 16 } else { 40 }) } } else { Faults { flush: 1 + pick % 8, shows_lost: true, spoils: pick / 1009 % 2 == 0 } }
+                Drive.set_faults(Faults { bad_page: bad, worse_page: worse, unwritable, shows_lost: true, ..f })
+                let _ = lives(mut a, seed + i, 3, bad != 0)?
+                if kind == 1 { Drive.cut(pick / 7) } else { Drive.set_faults(Faults {}); Drive.all_let_go() }
+            }
+            Drive.cut(seed)
+            if !live(mut a, small(), seed + 77, 8)? { fail Wrong.Unhealthy }
+            if !live(mut a, small(), seed + 78, 0)? { fail Wrong.Unhealthy }
+            Option<Wrong>.None
+        } catch { e => .Some(e) }
+    }
+}
+
+test "errors: root slots that can't be read or written for a while, with everything else, lose nothing" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for i in 0u64..60 {
+            let wrong = all_slots(seed * 1000 + i)
+            if wrong is .Some(w) { let _ = dbg("seed ${seed * 1000 + i}: $w") }
+            assert wrong is .None
+        }
+    }
+}
+
+/// Whether a root slot has something in it that isn't a whole root.
+priv fn slot_is_damaged() -> bool needs { Drive } {
+    let b = Drive.bytes(1, false)
+    for i in 1u64..9 {
+        let page = b.view_of()[i * hemolith.pages.PAGE..(i + 1) * hemolith.pages.PAGE]
+        if page.any({ x => x != 0 }) && std.bytes.load_u32_le(page, hemolith.pages.PAGE - 4) != hemolith.pages.checksum(page[..hemolith.pages.PAGE - 4]) { return true }
+    }
+    false
+}
+
+/// The power goes at every moment, and then each slot in turn can't be read. If that was the newest root, there has to be another one, or
+/// nothing has used the pages of the root before. If a second slot was damaged by the power cut, the database may refuse instead. Then the
+/// power goes again, and it's another slot that can't be read.
+test "errors: whichever root slot can't be read after a power cut, nothing is lost" (seed: u64) {
+    let refused: u64 = 0
+    for power in 1u64..48 {
+        for bad in 1u64..9 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                let n = seed * 10_000 + power * 8 + bad
+                new_folder()?
+                let a = new_app()
+                assert live(mut a, small(), seed, 6)?
+                Drive.set_faults(Faults { power })
+                let _ = live(mut a, small(), seed + 1, 3)?
+                Drive.cut(n)
+                for (slot, power) in [(bad, 1 + stir(n) % 24), (1 + stir(n + 1) % 8, 0)] {
+                    let damaged = slot_is_damaged()
+                    Drive.set_faults(Faults { bad_page: slot, power })
+                    match (try live(mut a, small(), n, 3)) {
+                        .Ok(_) => {},
+                        .Err(e) => { assert e is .WontOpen { .. } && damaged && Drive.counts().writes == 0; refused += 1 },
+                    }
+                    Drive.cut(n + 1)
+                }
+                assert live(mut a, small(), n + 2, 3)?
+            }
+        }
+    }
+    // This disk spoils a lot of what it's writing, and it still opens most of the time.
+    assert refused < 47 * 8
+}
+
+/// The app starts and has a short day. False if the database didn't open.
+priv fn opens(mut a: App, seed: u64) -> bool needs { std.sys.Fs, Drive } fails { Wrong } {
+    let opened = come_back(mut a, small())?
+    let .Some(db) = move opened else { return false }
+    defer db.close()
+    let s = db.open_session() catch { _ => fail Wrong.Unhealthy }
+    defer s.close()
+    let went = try day(mut a, s, seed, 3)
+    if went is .Err(e) && !is_disks_fault(e, s.store.is_stopped()) { fail e }
+    true
+}
+
+/// Every flush fails after something was written in that slot. Linux may go on showing what it couldn't write, or forget it. A new root goes
+/// there now and then, and that stops the database. It has to open again every time after that, and go on saving.
+test "errors: one root slot that can't be written never keeps the database from opening" (seed: u64) {
+    for forgets in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            new_folder()?
+            let a = new_app()
+            assert live(mut a, small(), seed, 10)?
+            let said = a.said
+            for i in 0u64..40 {
+                if forgets { Drive.drop_pages(0x1FE) }
+                Drive.set_faults(Faults { unwritable: 2 << seed % 8, shows_lost: true })
+                assert opens(mut a, seed + i)?
+                if i % 9 == 8 { Drive.cut(seed + i) } else { Drive.all_let_go() }
+            }
+            assert a.said > said + 20
         }
     }
 }

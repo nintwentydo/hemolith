@@ -25,9 +25,6 @@ pub fn create_file(file: std.os.Fd, id: [u8; 16]) needs { std.sys.Fs } fails { E
     let _ = std.sys.Fs.write_at(file, 0, b) catch { e => fail disk_error(e, 0) }
 }
 
-/// Whether a file that starts with these 8 bytes is one of ours.
-pub fn is_ours(start: [u8]) -> bool { start.len == 8 && std.bytes.load_u64_le(start, 0) == MAGIC }
-
 /// Checks that this is a file we can read, and gives its ID.
 pub fn read_header(file: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let b = std.sys.Fs.read_exact_at(file, 0, HEADER) catch {

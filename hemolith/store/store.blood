@@ -24,7 +24,8 @@ pub struct Options {
 
 @derive(Copy, Eq)
 pub enum Error {
-    /// There's a database in this folder already, or part of one.
+    /// There's a database in this folder already, or a file with a name that it needs. A power cut in `create` can leave a `data.new` that
+    /// looks like somebody else's, and a person has to delete that.
     AlreadyThere,
     /// There's no database in this folder. If someone started making one, it was never finished.
     NotThere,
@@ -81,7 +82,7 @@ pub fn Error.code(e: Error) -> str {
 impl Show for Error {
     fn show(e: Self, mut s: str) {
         match e {
-            .AlreadyThere => s.push("this folder already has a database in it, or part of one"),
+            .AlreadyThere => s.push("this folder already has a database in it, or a file with a name that one needs (data, data.new, log0 or log1). If the power went while one was being made, data.new may be left from that, and you can delete it"),
             .NotThere => s.push("this folder doesn't have a finished database in it"),
             .InUse => s.push("this database is already open"),
             .BadRoot => s.push("the start of the data file is damaged"),

@@ -41,7 +41,7 @@ A **tidy-up** moves what's in memory to the data file, so that the log can start
 
 1. Flush the log, and send new records to the log's other file.
 2. Write the new pages to places that nothing uses, and flush.
-3. Write a **root**, which says where everything is, in the oldest of eight places, and flush.
+3. Write a **root**, which says where everything is, in the oldest of eight places, and flush. Then do that again in the next oldest.
 4. Only now can the old pages and the old log file be used again.
 
 A crash at any point leaves the last root and everything it needs.
@@ -60,11 +60,14 @@ After a crash, opening makes each change in the log again in a write of its own,
 | If saving the last root again fails, the database stops, though the save that needed it is safe in the log | That flush was of the data file, so pages from a tidy-up that's still running may be lost as well. The next flush would look fine, and a root could then point to pages that aren't there |
 | When a page number is used again, the older page goes off the list of pages to write first | Otherwise a tidy-up could look for the older page in memory, find the new one, and stop the database |
 | Opening flushes the folder first | Whoever made the database may have been killed before its name was safe. A power cut could then take the name away, and every save with it |
-| Before it relies on the last root, opening writes a copy of the newest root and flushes it. The older roots and their pages stay until that has worked | After a kill or a failed flush, Linux can show a root that never reached the disk. Flushing it again proves nothing, and writing it again does |
-| It never writes that copy over something that could be the only good root. The copies have numbers, and the highest was written last. That's the one to write again if this has to be tried again | The disk may spoil what it's writing when the power goes. A new place for each try would soon reach the last good root |
+| Every new root goes in two places, one after the other, each with a flush of its own. Until both are safe, nothing uses the old root's pages or its part of the log | The disk may not be able to read one of them later. If there were only one, opening would go on from the root before, whose pages may have other things in them by then |
+| Before it relies on the last root, opening writes both copies again and flushes each. The older roots and their pages stay until that has worked | After a kill or a failed flush, Linux can show a root that never reached the disk. Flushing it again proves nothing, and writing it again does |
+| Opening never writes over something that could be the only good root. The copies have numbers, and the highest was written last. That's the one to write again first, however often this is tried | The disk may spoil what it's writing when the power goes. A new place for each try would soon reach the last good root |
+| If a root can't be flushed while the database opens, it goes in another slot, up to twice. Its copies say which slots are in doubt | One bad place on the disk would otherwise keep the database from ever opening. What's in a slot in doubt may not be on the disk, so nothing goes by it |
 | A root slot that the disk can't read is passed over, and nothing goes there while three others are good | It may be broken for good, and then every tidy-up would fail |
-| If a root slot can't be read, opening checks the whole log first. Then it saves the root again, as a newer one than that slot could have | The disk may be able to read the slot again one day. If it had the newest root, that root's pages have been used for other things by then |
-| A structure change gets two copies of its root, and a mark in the log | It isn't in the log, so an older root would bring the database back without it. If both copies are damaged, the mark makes opening refuse |
+| If one root slot can't be read, and another can't be read either or is damaged, opening refuses | Those two could be the newest root. An older one might look fine, and saves would be missing without anyone knowing |
+| If one root slot can't be read, opening checks every page of the root it found, and saves that root again as a newer one than the slot could have | The first version of the store only saved one copy, so the slot could still have a newer root. And the disk may be able to read it again one day |
+| A structure change leaves a mark in the log | The change itself isn't in the log, so an older root would bring the database back without it. If both copies of its root are damaged, the mark makes opening refuse |
 | The root has the sizes of both log files | The log can't tell when the end of a file is missing |
 | The root has the number of a save that was certainly on the disk: the first after each tidy-up, and the last when the database is closed | If a log file has been wiped, what's left looks just like a new one. This way, opening knows that something's gone |
 | A load makes sure of its room before it takes any, and nobody else can count on that room | A tidy-up that's running needs a few pages as well, and two loads in one write mustn't share the last ones |
@@ -76,10 +79,10 @@ Locks are always taken in this order: the write's turn, the data file's turn, fl
 | Error | What to do |
 | --- | --- |
 | `database_stopped` | Close it and open it again. A write that got this may or may not be there. If the disk is still failing, opening fails with `disk_error`. Try as often as you like, because that does no harm |
-| `database_exists`, when you make one | There's a database in the folder, or a file with one of the names that it needs: `data`, `data.new`, `log0` or `log1`. Nothing has been made or changed. Use another folder, or move the file |
+| `database_exists`, when you make one | There's a database in the folder, or a file with one of the names that it needs: `data`, `data.new`, `log0` or `log1`. Nothing has been made or changed. Use another folder, or move the file. If there's only a `data.new` and maybe a `lock`, and the power went while you were making a database, then that's all it is, and you can delete it |
 | `disk_full` | Free some space, or delete something. Reading still works. Saving works again about a second after there's room, or straight after `Session.tidy`. If nobody calls `upkeep`, it takes 100 refusals |
 | `write_too_large` | Split the write, or raise `write_bytes` |
-| `log_damaged` or `bad_root` | Restore a backup. Opening would mean losing saves without saying so |
+| `log_damaged` or `bad_root` | Restore a backup. Opening would mean losing saves without saying so. If the disk had trouble reading, try again first, because that does no harm |
 | `not_enough_memory` | `cache_bytes` is more than the computer or container has |
 
 `Session.check` reads every page and checks that all of it makes sense together. It can run while the database is in use.
@@ -116,7 +119,7 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | Tests | What they do |
 | --- | --- |
 | `power:` | Cut the power at every write and flush of made-up days, keep any mix of the unflushed pieces, and cut it again while opening |
-| `errors:` | Fail each write, flush and read in turn, fail the same flush again and again, and kill the program again and again while it opens |
+| `errors:` | Fail each write, flush and read in turn, fail the same flush again and again, and kill the program again and again while it opens. Make root slots impossible to read or write for a while, on top of all that |
 | `full:` | Fill the disk at 96 different sizes. Reads and deletes have to carry on, and so does everything else once there's room. Whatever fitted has to open again too |
 | `damage:` | Damage every page and every block of the log, and cut the log's files short |
 | `wiped:` | Fill one or both of the log's files with zeros or rubbish, all of it or from any block on |

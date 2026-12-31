@@ -172,6 +172,12 @@ test "damage: a log file that's been cut short is noticed" (seed: u64) {
     }
 }
 
+/// Where the copies of the newest root are.
+priv fn newest_copies(b: Vec<u8>) -> Vec<u64> {
+    let all = newest_roots(b)
+    [start for start in all if std.bytes.load_u64_le(b, start + 8) == std.bytes.load_u64_le(b, all[0] + 8)]
+}
+
 /// Where every whole root of the newest state is, newest first. A root is saved again when there's more to say about the log, so they don't
 /// all have the same generation.
 priv fn newest_roots(b: Vec<u8>) -> Vec<u64> {
@@ -306,16 +312,109 @@ test "damage: a root that can't be read for a while doesn't get mixed up with a 
     }
 }
 
+/// A new root is saved, and a big write puts pages of its own where only the root before it had any. Then the power goes, before the log
+/// says anything about the new root. So only that root is any good, and nothing but the pages themselves can tell.
+priv fn root_that_nobody_mentions(mut a: App, seed: u64) needs { std.sys.Fs, Drive } fails { Wrong, Error, hemolith.log.Error } {
+    let opened = come_back(mut a, small())?
+    let .Some(db) = move opened else { fail Wrong.Unreadable }
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    for i in 0u64..12 { app_saves(mut a, s, 10 * stir(seed * 50 + i) + 3, false)?; if i % 4 == 2 { s.tidy()? } }
+    let .Some(log) = s.log else { fail Wrong.Unhealthy }
+    s.store.turn.acquire(1)
+    let started = try start_tidy(s, log)
+    s.store.turn.release(1)
+    let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+    let .Some(Tidy { switched, state, changes, log_sizes }) = move begun else { fail Wrong.Unhealthy }
+    let saved: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes)? }
+    s.store.file_turn.release(1)
+    if saved.is_none() { fail Wrong.Unhealthy }
+    let _ = hand_in_long(s, 1_000_000 + seed, 100_000)?
+    s.write_out()?
+    // From here on nothing works, and nothing has flushed the log.
+    Drive.set_faults(Faults { power: 1 })
+}
+
+/// Everything that uses pages of the root before is on the disk now. So there have to be two of the newest root, and either one is enough.
+test "damage: if a copy of the newest root can't be read, there's another one" (seed: u64) {
+    for which in 0u64..2 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            new_folder()?
+            let a = new_app()
+            root_that_nobody_mentions(mut a, seed)?
+            Drive.cut(1)
+            let newest = newest_copies(Drive.bytes(Drive.find("data"), false))
+            assert newest.len() == 2
+            Drive.set_faults(Faults { bad_page: newest[which] / hemolith.pages.PAGE })
+            assert outcome(a) == .Right
+        }
+    }
+}
+
+/// The first version of the store only saved one copy of a root. So this takes the other one away.
+test "damage: a root that can't be read isn't replaced by one that has lost its pages" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        new_folder()?
+        let a = new_app()
+        root_that_nobody_mentions(mut a, seed)?
+        // Everything that was written lands.
+        Drive.cut(1)
+        let data = Drive.find("data")
+        let b = Drive.bytes(data, false)
+        let newest = newest_copies(b)
+        harm(mut b, newest[1], hemolith.pages.PAGE, 9)
+        Drive.replace(data, b.view_of())
+        {
+            let file = std.sys.Fs.open("/db/data", .Read)?
+            defer std.sys.Fs.close_quiet(move file)
+            let slots = hemolith.pages.read_slots(file)?
+            // This is only a test if the one before it really has lost some.
+            slots[newest[0] / hemolith.pages.PAGE - 1] = .Unreadable
+            let before = hemolith.pages.newest_slot(slots) ?? { fail Wrong.Unhealthy }
+            let .Valid { root } = slots[before] else { fail Wrong.Unhealthy }
+            assert hemolith.pages.check_saved(hemolith.pages.Uncached { file }, root).len() > 0
+        }
+        for _ in 0u64..3 {
+            Drive.set_faults(Faults { bad_page: newest[0] / hemolith.pages.PAGE })
+            assert outcome(a) == .WontOpen
+            assert Drive.counts().writes == 0
+        }
+        // One day the disk can read it again.
+        Drive.set_faults(Faults {})
+        assert outcome(a) == .Right
+    }
+}
+
+/// There could be roots in both, each much newer than the last one, and nothing could say how much.
+test "damage: two root slots that can't be read stop the database from opening, and nothing is written" {
+    provide { std.sys.MemFs } {
+        for a_slot in 0u64..hemolith.pages.ROOT_SLOTS {
+            for other in a_slot + 1..hemolith.pages.ROOT_SLOTS {
+                provide { std.sys.MemFs, DriveState, DiskFs } {
+                    let a = new_app()
+                    history(mut a, 3, [])?
+                    Drive.set_faults(Faults { bad_page: 1 + a_slot, worse_page: 1 + other })
+                    assert outcome(a) == .WontOpen
+                    assert Drive.counts().writes == 0
+                    Drive.set_faults(Faults {})
+                    assert outcome(a) == .Right
+                }
+            }
+        }
+    }
+}
+
 /// What comes next after the newest root has been damaged.
 @derive(Copy, Eq, Show)
 priv enum Next { Save, Tidy, Load, Close }
 
-/// The newest root goes bad while the database is in use. Nothing needs it until a root is saved again, and that must not start from an
-/// older one: its pages have been used for other things since.
+/// The newest root goes bad while the database is in use. If that's only one of its copies, there's another. If it's all of them, nothing
+/// needs it until a root is saved again, and that must not start from an older one: its pages have been used for other things since.
 test "damage: to the newest root, while the database is in use" (seed: u64) {
     provide { std.sys.MemFs } {
         for next in [Next.Save, .Tidy, .Load, .Close] {
-            for how in 0u64..8 {
+            for (how, all) in [(0u64, true), (1, true), (2, true), (3, true), (4, true), (5, true), (6, true), (7, true), (seed % 8, false)] {
                 provide { std.sys.MemFs, DriveState, DiskFs } {
                     let a = new_app()
                     new_folder()?
@@ -329,21 +428,23 @@ test "damage: to the newest root, while the database is in use" (seed: u64) {
                         if next == .Tidy { app_saves(mut a, s, 10 * stir(seed * 50 + 20) + 3, false)? }
                         let data = Drive.find("data")
                         let b = Drive.bytes(data, false)
-                        harm(mut b, newest_roots(b)[0], hemolith.pages.PAGE, how)
+                        let copies = newest_copies(b)
+                        assert copies.len() == 2
+                        for start in copies.view_of()[..if all { 2 } else { 1 }] { harm(mut b, start, hemolith.pages.PAGE, how) }
                         Drive.replace(data, b.view_of())
                         ended = match next {
                             // The first save after a tidy-up has something to tell the root.
                             .Save => (try app_saves(mut a, s, 10 * stir(seed * 50 + 21) + 3, false)).is_err(),
                             .Tidy => (try s.tidy()).is_err(),
                             .Load => (try app_saves(mut a, s, 10 * stir(seed * 50 + 21) + 3, true)).is_err(),
-                            .Close => true,
+                            .Close => all,
                         }
                         if ended != s.store.is_stopped() && next != .Close { let _ = dbg("$next, harm $how: ended $ended"); assert false }
                     }
                     Drive.all_let_go()
                     let o = outcome(a)
-                    if !ended || (o != .Right && o != .WontOpen) { let _ = dbg("$next, harm $how: ended $ended, then $o") }
-                    assert ended && (o == .Right || o == .WontOpen)
+                    if ended != all || (o != .Right && (o != .WontOpen || !all)) { let _ = dbg("$next, harm $how, all $all: ended $ended, then $o") }
+                    assert ended == all && (o == .Right || (o == .WontOpen && all))
                 }
             }
         }

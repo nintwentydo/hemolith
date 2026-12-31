@@ -49,26 +49,29 @@ test "odd: a database that was only just made keeps its first save" (seed: u64) 
     provide { std.sys.MemFs } {
         let opened: u64 = 0
         for at in 1u64..40 {
-            provide { std.sys.MemFs, DriveState, DiskFs } {
-                Drive.set_faults(Faults { power: at })
-                let _ = try create("/db", small())
-                Drive.set_faults(Faults {})
-                Drive.all_let_go()
-                if !Drive.exists("/db/data") { continue }
-                opened += 1
-                {
+            // Only one or two of these are at the moment that matters, so each has to meet every kind of power cut.
+            for mix in 0u64..8 {
+                provide { std.sys.MemFs, DriveState, DiskFs } {
+                    Drive.set_faults(Faults { power: at })
+                    let _ = try create("/db", small())
+                    Drive.set_faults(Faults {})
+                    Drive.all_let_go()
+                    if !Drive.exists("/db/data") { continue }
+                    opened += 1
+                    {
+                        let db = open<Error>("/db", small(), again)?
+                        defer db.close()
+                        let s = db.open_session()?
+                        defer s.close()
+                        save(s, 1, "a", "first")?
+                    }
+                    Drive.cut((seed * 40 + at) * 8 + mix)
                     let db = open<Error>("/db", small(), again)?
                     defer db.close()
                     let s = db.open_session()?
                     defer s.close()
-                    save(s, 1, "a", "first")?
+                    assert value_of(s, 1, "a")? == .Some("first")
                 }
-                Drive.cut(seed * 40 + at)
-                let db = open<Error>("/db", small(), again)?
-                defer db.close()
-                let s = db.open_session()?
-                defer s.close()
-                assert value_of(s, 1, "a")? == .Some("first")
             }
         }
         assert opened > 0
@@ -77,9 +80,10 @@ test "odd: a database that was only just made keeps its first save" (seed: u64) 
 
 /// Somebody may have a file with one of our names in the folder. That's their file, even if there's an empty `data.new` beside it.
 test "odd: making a database never touches a file that isn't its own" {
-    for (name, beside) in [("data", false), ("data.new", false), ("log0", false), ("log1", false), ("log0", true), ("log1", true)] {
+    for (name, beside, zeros) in [("data", false, false), ("data.new", false, false), ("data.new", false, true), ("log0", false, false), ("log1", false, false), ("log0", true, false), ("log1", true, true)] {
         provide { std.sys.MemFs, DriveState, DiskFs } {
-            let theirs = std.bytes.of_str("somebody's notes")
+            let theirs = if zeros { Vec.filled<u8>(8, 0) } else { Vec.new<u8>() }
+            theirs.push_bytes(std.bytes.of_str("somebody's notes").view_of())
             if beside { std.sys.Fs.close_quiet(std.sys.Fs.open("/db/data.new", .ReadWriteCreate)?) }
             {
                 let file = std.sys.Fs.open("/db/$name", .ReadWriteCreate)?
@@ -89,6 +93,43 @@ test "odd: making a database never touches a file that isn't its own" {
             assert (try create("/db", small())) == .Err(Error.AlreadyThere)
             for other in ["data", "data.new", "log0", "log1", "lock"] { assert Drive.exists("/db/$other") == (other == name || (beside && other == "data.new")) }
             assert Drive.bytes(Drive.find(name), false).view_of() == theirs.view_of()
+        }
+    }
+}
+
+/// Somebody moved a database out of the way, and gave its file the one name that `create` replaces. Even one save makes it theirs.
+test "odd: making a database never replaces a real one that's called data.new" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        {
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "a", "first")?
+        }
+        std.sys.Fs.rename("/db/data", "/db/data.new")?
+        for _ in 0u64..2 {
+            let before = Drive.bytes(Drive.find("data.new"), false)
+            assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+            assert Drive.bytes(Drive.find("data.new"), false).view_of() == before.view_of() && Drive.exists("/db/log0") && Drive.exists("/db/log1")
+            // Without the rest of its pages, it's no longer than a new one. But the roots still say that something was saved.
+            let file = std.sys.Fs.open("/db/data.new", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.truncate(file, FIRST * hemolith.pages.PAGE)?
+        }
+    }
+    // One that's empty, or that only has zeros in it, is what a power cut leaves.
+    for len in [0u64, 100, FIRST * hemolith.pages.PAGE] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            {
+                let file = std.sys.Fs.open("/db/data.new", .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move file)
+                let _ = std.sys.Fs.write_at(file, 0, Vec.filled<u8>(len, 0).view_of())?
+            }
+            create("/db", small())?
+            let db = open<Error>("/db", small(), again)?
+            db.close()
         }
     }
 }
@@ -112,10 +153,13 @@ test "odd: the folders above a new database are flushed too" {
         create("/a/b/c", small())?
         for name in ["-", "-a", "-a-b", "-a-b-c"] { assert std.sys.Fs.exists("/flushed$name")? }
     }
-    // If this made the folder, its name has to be safe. One that was there already may be in a folder that we're not allowed to open.
-    provide { std.sys.MemFs, NotesFolders(["/a"], .Denied) } {
-        assert (try create("/a/b/c", small())) is .Err(.Disk { .. })
-        create("/a/b/c", small())?
+    // If this made the folder, its name has to be safe. One that was there already may be in a folder that we're not allowed to open, or that
+    // can't be flushed at all.
+    for kind in [std.sys.IoKind.Denied, .Invalid] {
+        provide { std.sys.MemFs, NotesFolders(["/a"], kind) } {
+            assert (try create("/a/b/c", small())) is .Err(.Disk { .. })
+            create("/a/b/c", small())?
+        }
     }
     // But a disk that fails is never fine.
     provide { std.sys.MemFs, NotesFolders(["/a"], .Other { code: 5 }) } {

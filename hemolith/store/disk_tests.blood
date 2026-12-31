@@ -29,8 +29,11 @@ priv struct Faults {
     priv dies: u64 = 0,
     /// The most bytes all the files can have together. 0 is no limit.
     priv room: u64 = 0,
-    /// This page of the data file is broken for good, so no read or write of it works. Page 1 is the first root slot.
+    /// This page of the data file is broken for good, so no read or write of it works. Page 1 is the first root slot. There can be two.
     priv bad_page: u64 = 0,
+    priv worse_page: u64 = 0,
+    /// Nothing can be saved in these pages of the data file. Writing there looks fine until the next flush, and that fails. A bit for each page.
+    priv unwritable: u64 = 0,
     /// After a flush fails, reads still show what it didn't save, as Linux does. Otherwise they show the old bytes.
     priv shows_lost: bool = false,
     /// A flush that fails spoils everything in the data file that it was saving. Otherwise some of it lands, and some of it may be spoiled.
@@ -112,6 +115,8 @@ priv shareable service Drive {
     /// Waits until the held flush, write or read has begun, then lets it finish. A test can only hold one.
     fn wait_for_hold()
     fn let_go()
+    /// Linux forgets what it couldn't save in these pages of the data file.
+    fn drop_pages(which: u64)
     fn replace(file: u64, bytes: [u8])
 }
 
@@ -234,7 +239,33 @@ priv fn edge(mut d: DiskState) -> bool {
     d.faults.power == 0 || d.counts.edges < d.faults.power
 }
 
-priv fn is_bad(d: DiskState, file: u64, at: u64) -> bool { file == 1 && d.faults.bad_page != 0 && at / hemolith.pages.PAGE == d.faults.bad_page }
+priv fn is_bad(d: DiskState, file: u64, at: u64) -> bool { file == 1 && at > 0 && (at / hemolith.pages.PAGE == d.faults.bad_page || at / hemolith.pages.PAGE == d.faults.worse_page) }
+
+/// Whether something is waiting to be saved in a page that can't be written.
+priv fn waits_for_bad(f: DiskFile, pages: u64) -> bool { pages != 0 && f.going.any({ g => g.at / hemolith.pages.PAGE < 64 && pages >> (g.at / hemolith.pages.PAGE) & 1 == 1 }) }
+
+/// What each page that can't be written has afterwards, if something was waiting to be saved there: the old bytes, or nonsense.
+priv fn before_bad(f: DiskFile, pages: u64, seed: u64) -> Vec<Going> {
+    let out: Vec<Going> = []
+    if pages == 0 { return out }
+    for page in 0u64..64 {
+        let (from, to) = (page * hemolith.pages.PAGE, (page + 1) * hemolith.pages.PAGE)
+        if pages >> page & 1 == 0 || to > f.safe.len() || !f.going.any({ g => g.at < to && g.at + g.bytes.len() > from }) { continue }
+        out.push(Going { at: from, bytes: if stir(seed * 5 + page) % 2 == 0 { f.safe.slice(from, to) } else { Vec.filled<u8>(hemolith.pages.PAGE, NONSENSE) } })
+    }
+    out
+}
+
+/// Linux forgets the first pages of the data file that it couldn't save, so reads show what's really on the disk. `which` has a bit for each.
+/// One that's still waiting to be saved stays.
+priv fn drop_pages_of(mut f: DiskFile, which: u64) {
+    for page in 0u64..64 {
+        let (from, to) = (page * hemolith.pages.PAGE, (page + 1) * hemolith.pages.PAGE)
+        if which >> page & 1 == 0 || to > f.now.len() || to > f.safe.len() || f.going.any({ g => g.at < to && g.at + g.bytes.len() > from }) { continue }
+        let there = f.safe.slice(from, to)
+        paste(mut f.now, from, there.view_of())
+    }
+}
 
 priv layer DriveState(): Drive {
     let disk: std.sync.Shared<std.sync.Mutex<DiskState>> = std.sync.Shared.new_mutex<DiskState>(blank_disk())
@@ -359,9 +390,11 @@ priv layer DriveState(): Drive {
             if file == 1 { d.counts.data += 1 }
             let f = d.faults
             if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
-            else if d.counts.flushes == f.flush || dying(d, file) {
+            else if d.counts.flushes == f.flush || dying(d, file) || (file == 1 && waits_for_bad(d.files[1], f.unwritable)) {
                 // Some of it may have landed all the same, and the rest is never saved, whatever reads show.
+                let was = before_bad(d.files[file], if file == 1 { f.unwritable } else { 0 }, d.counts.edges)
                 land_some(mut d.files[file], d.counts.edges * 7 + file, file == 1, f.spoils && file == 1)
+                for b in was { paste(mut d.files[file].safe, b.at, b.bytes.view_of()) }
                 if !f.shows_lost { d.files[file].now = d.files[file].safe.clone(); note_size(mut d.files[file]) }
                 d.files[file].going.clear()
                 .Some(chosen(f, "flush"))
@@ -383,7 +416,12 @@ priv layer DriveState(): Drive {
     fn counts() -> Counts { std.sync.Shared.with_mutex(disk) { mut d => d.counts } }
     fn cut(seed: u64) {
         std.sync.Shared.with_mutex(disk) { mut d =>
-            for i in 0u64..d.files.len() { cut_file(mut d.files[i], seed + i * 8 * 977, i == 1); d.files[i].locked = 0 }
+            for i in 0u64..d.files.len() {
+                let was = before_bad(d.files[i], if i == 1 { d.faults.unwritable } else { 0 }, seed)
+                cut_file(mut d.files[i], seed + i * 8 * 977, i == 1)
+                for b in was { if b.at + b.bytes.len() <= d.files[i].safe.len() { paste(mut d.files[i].safe, b.at, b.bytes.view_of()); paste(mut d.files[i].now, b.at, b.bytes.view_of()) } }
+                d.files[i].locked = 0
+            }
             let last = d.folders.swap_remove(match seed % 8 { 0 => 0, 1 => d.folders.len() - 1, _ => stir(seed * 13) % d.folders.len() }) ?? Vec.new<Name>()
             d.folders = [last]
             d.faults = Faults {}
@@ -394,6 +432,7 @@ priv layer DriveState(): Drive {
     fn flushed() -> Vec<Vec<u8>> { std.sync.Shared.with_mutex(disk) { mut d => [sure(f) for f in d.files] } }
     fn wait_for_hold() { begun.wait() }
     fn let_go() { gone.count_down() }
+    fn drop_pages(which: u64) { std.sync.Shared.with_mutex(disk) { mut d => drop_pages_of(mut d.files[1], which) } }
     fn replace(file: u64, bytes: [u8]) {
         std.sync.Shared.with_mutex(disk) { mut d => d.files[file] = DiskFile { locked: 0, now: bytes.to_vec(), safe: bytes.to_vec(), going: Vec.new<Going>(), sizes: [bytes.len] } }
     }

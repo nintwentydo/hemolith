@@ -10,7 +10,7 @@ namespace hemolith.store
 
 priv const M_PAGES: u64 = 6
 /// The real store has eight.
-priv const M_SLOTS: u64 = 3
+priv const M_SLOTS: u64 = 4
 /// Nothing is in this page or slot, or there's no such write.
 priv const NONE: u8 = 255
 
@@ -73,10 +73,10 @@ priv struct MSlot { now: MRoot, disk: MRoot, stuck: bool, wet: bool }
 @derive(Eq, Hash, Copy)
 priv enum Doing { Idle, Begun, Loading, Waiting { state: u8 }, Refusing { state: u8 } }
 
-/// Copied: opening has written a copy of the newest root, and not flushed it yet. CopySafe: it has. Picked: the log has switched. Written and Flushed: the new
-/// pages. RootWritten: the new root, but it isn't flushed. RootSafe and SecondWritten: it's a load's, and it gets a copy of its own.
+/// Copied: opening has written a copy of the newest root, and not flushed it yet. CopySafe: it has. OtherWritten: the same for the other copy.
+/// Picked: the log has switched. Written and Flushed: the new pages. RootWritten and RootSafe: the new root. SecondWritten: another copy of it.
 @derive(Eq, Hash, Copy)
-priv enum Tidying { No, Copied, CopySafe, Picked, Written, Flushed, RootWritten, RootSafe, SecondWritten }
+priv enum Tidying { No, Copied, CopySafe, OtherWritten, Picked, Written, Flushed, RootWritten, RootSafe, SecondWritten }
 
 @derive(Eq, Hash, Copy)
 priv enum Health { Running, Stopped, Down, Opening, Lost, Ghost, Broken, SeenTooSoon }
@@ -345,7 +345,7 @@ impl verify.Model<MStore, Act> for Design {
             let file_free = s.copied.is_none() || m.flaw == .TwoWriteTheFile
             match s.tidying {
                 .No => {},
-                .Copied => { out.push(.FlushCopy); if s.troubles > 0 { out.push(.CopyFails { spoils: false }); out.push(.CopyFails { spoils: true }) } },
+                .Copied | .OtherWritten => { out.push(.FlushCopy); if s.troubles > 0 { out.push(.CopyFails { spoils: false }); out.push(.CopyFails { spoils: true }) } },
                 .CopySafe => out.push(.WriteOther),
                 .Picked => if file_free { out.push(.WritePages) },
                 // Only one can flush at a time.
@@ -450,8 +450,8 @@ impl verify.Model<MStore, Act> for Design {
             .FlushRoot => {
                 flush_slots(mut w)
                 if flaw == .RootBeforePages { flush_pages(mut w) }
-                // Nobody hears about a load until its root is in two places.
-                if s.load != NONE && s.tidying == .RootWritten { w.saved = s.picked; w.tidying = .RootSafe } else { root_is_safe(mut w) }
+                // Nothing relies on a root until it's in two places.
+                if s.tidying == .RootWritten { w.tidying = .RootSafe } else { root_is_safe(mut w) }
             },
             .WriteSecond => {
                 let root = s.slots[newest_of(s)].now
@@ -498,13 +498,13 @@ impl verify.Model<MStore, Act> for Design {
                 down(mut w)
             },
             .Open => reopen(mut w, flaw),
-            .FlushCopy => { flush_pages(mut w); flush_slots(mut w); if flaw is .OnlyTheCopy | .OverTheNewest { replay_all(mut w, flaw) } else { w.tidying = .CopySafe } },
+            .FlushCopy => { flush_pages(mut w); flush_slots(mut w); if s.tidying == .OtherWritten || flaw is .OnlyTheCopy | .OverTheNewest { replay_all(mut w, flaw) } else { w.tidying = .CopySafe } },
             .CopyFails { spoils } => { flush_fails(mut w, spoils); down(mut w) },
             .WriteOther => {
                 let (first, last) = m_copies(s)
                 let root = s.slots[first].now
                 write_slot_m(mut w, first, if flaw == .SameNumber { root } else { MRoot { copy: s.slots[last].now.copy + 1, ..root } })
-                replay_all(mut w, flaw)
+                w.tidying = .OtherWritten
             },
         }
         .Some(w)

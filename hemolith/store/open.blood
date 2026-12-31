@@ -22,22 +22,28 @@ pub fn create(folder: str, options: Options) needs { std.sys.Fs } fails { Error 
 /// finished, and the log's files are from then. Otherwise they're somebody's.
 priv fn check_free(folder: str) needs { std.sys.Fs } fails { Error } {
     if exists("$folder/data")? { fail Error.AlreadyThere }
-    if exists("$folder/data.new")? {
-        let start = start_of("$folder/data.new")?
-        if hemolith.pages.is_ours(start) { return }
-        // The power may have gone before the first bytes got to the disk.
-        if start.any({ b => b != 0 }) { fail Error.AlreadyThere }
-    }
+    if exists("$folder/data.new")? && was_left(folder)? { return }
     for name in ["log0", "log1"] { if exists("$folder/$name")? { fail Error.AlreadyThere } }
 }
 
-/// The first 8 bytes of a file, or all of them if there are fewer.
-priv fn start_of(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    let file = std.sys.Fs.open(path, .Read) catch { e => fail disk_error(e) }
+/// Whether `data.new` says that it was left by a `create` that didn't finish. If it's empty, or only has zeros in it, the power went before
+/// its first bytes got to the disk. Then it's no use to anyone, but the log's files can't be from then. Anything else isn't ours to replace.
+///
+/// Somebody may have given a real database this name. One of those has saved something, or is longer.
+priv fn was_left(folder: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.Fs.open("$folder/data.new", .Read) catch { e => fail disk_error(e) }
     defer std.sys.Fs.close_quiet(move file)
     let size = std.sys.Fs.size(file) catch { e => fail disk_error(e) }
-    std.sys.Fs.read_exact_at(file, 0, std.num.min(size, 8)) catch { e => fail disk_error(e) }
+    if size > FIRST * hemolith.pages.PAGE { fail Error.AlreadyThere }
+    let all = std.sys.Fs.read_exact_at(file, 0, size) catch { e => fail disk_error(e) }
+    if !all.any({ b => b != 0 }) { return false }
+    let _ = hemolith.pages.read_header(file) catch { e => fail not_ours(e) }
+    let slots = hemolith.pages.read_slots(file) catch { e => fail not_ours(e) }
+    if slots.any({ s => s is .Valid { root } && (root.generation > 1 || root.number > 0) }) { fail Error.AlreadyThere }
+    true
 }
+
+priv fn not_ours(e: hemolith.pages.Error) -> Error { if e is .Disk { .. } { page_error(e) } else { .AlreadyThere } }
 
 /// Makes the folder, and any above it that aren't there. A folder's name is kept in the one above it, so that has to be flushed too, or a
 /// power cut could take the whole folder.
@@ -53,8 +59,8 @@ priv fn make_folder(folder: str) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.make_dir_all(folder) catch { e => fail disk_error(e) }
     for (up, there) in above {
         // One that was there already may have been made by a try that didn't get this far. But it may also be in a folder that we're not
-        // allowed to open, and then somebody else made it.
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up)) catch { e => if !there || e.kind != .Denied { fail disk_error(e) } }
+        // allowed to open, or a special one that can't be flushed, and then somebody else made it.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up)) catch { e => if !there || (e.kind != .Denied && e.kind != .Invalid) { fail disk_error(e) } }
     }
 }
 
@@ -263,7 +269,7 @@ priv fn settle_sizes(core: Core, used: u64) needs { std.sys.Fs } fails { Error }
     if seen.0 > known.0 { write_last_block("${core.folder}/log0", seen.0)? }
     if seen.1 > known.1 { write_last_block("${core.folder}/log1", seen.1)? }
     core.with_desk { mut d => d.log_sizes = seen }
-    save_again(core, core.with_desk({ mut d => Known { sizes: seen, ..d.known } }))?
+    save_again(core, core.with_desk({ mut d => Known { sizes: seen, ..d.known } }), true)?
 }
 
 priv fn write_last_block(path: str, size: u64) needs { std.sys.Fs } fails { Error } {
