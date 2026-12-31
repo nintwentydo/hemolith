@@ -36,7 +36,7 @@
 /// | `add N` | adds N to a total, and gives the total. This and the next three need `add` on table 1. |
 /// | `fill N MOST` | the same, but it's refused if the total would go over MOST. It works this out before it looks for an earlier reply. |
 /// | `refuse` | always refused |
-/// | `clash N` | finishes its answer, then can't save it |
+/// | `clash N` or `clash N BYTES` | finishes its answer, with that much text if it says so, and then can't save it |
 /// | `flush N MS HOW` | adds N, as slowly as a disk that takes MS to save it. If HOW is `fails`, nobody knows whether it was saved. It was. |
 /// | `full` | finds that the disk is full |
 /// | `unsure` | says that it's busy, and that nobody knows whether anything was changed |
@@ -169,6 +169,8 @@ priv fn read_settings() -> hemolith.server.Settings needs { std.sys.Env } fails 
         else if name == "max_bodies_bytes" { s.max_bodies_bytes = number }
         else if name == "max_structure_body_bytes" { s.max_structure_body_bytes = number }
         else if name == "max_manage_body_bytes" { s.max_manage_body_bytes = number }
+        else if name == "other_files" { s.other_files = number }
+        else if name == "max_answers_bytes" { s.max_answers_bytes = number }
         else if name == "structures_running" { s.structures_running = number }
         else if name == "max_reading_bytes" { s.max_reading_bytes = number }
         else if name == "reading_bytes_per_byte" { s.reading_bytes_per_byte = number }
@@ -410,7 +412,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
         let n = kept.with() { k => k.book.with() { mut book => look_after(mut book, database, words) } }
         one_text(mut answer, first, "$n")?
     }
-    else if first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "letters" || first == "shut" || first == "hold" || first == "files" { with_databases(kept, database, words, mut answer, send)? }
+    else if first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "letters" || first == "shut" || first == "hold" || first == "files" || first == "wide" { with_databases(kept, database, words, mut answer, send)? }
     else if first == "may" {
         let need = need_from(word(words, 1))?
         let before = work.allowed.may(need)
@@ -451,6 +453,18 @@ priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<st
         kept.with() { k => k.book.with() { mut book => add_total(mut book, database, more) } }
         let total = kept.with() { k => k.book.with() { mut book => total_of(book, database) } }
         one_text(mut answer, "total", "$total")?
+        return
+    }
+    if first == "wide" {
+        // Rows with one long text each, so many at a time, and a pause after each time.
+        answer.columns([hemolith.wire.Column { name: "wide", kind: .Text }])?
+        let text = std.text.repeat("x", number(words, 2)?)
+        for i in 1..number(words, 1)? + 1 {
+            answer.begin_row()?
+            answer.text(text)?
+            answer.end_row()?
+            if i % std.num.max(number(words, 3)?, 1u64) == 0 { tell(send(mut answer))?; pause(number(words, 4)?, mut answer, send)? }
+        }
         return
     }
     if first == "letters" {
@@ -512,7 +526,7 @@ priv fn write(mut book: Book, work: hemolith.server.Work, database: u32, words: 
         return
     }
     if earlier_reply(book, work.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
-    one_text(mut answer, "total", if first == "pad" { std.text.repeat("x", number(words, 2)?) } else { "$total" })?
+    one_text(mut answer, "total", if first == "pad" || (first == "clash" && words.len() > 2) { std.text.repeat("x", number(words, 2)?) } else { "$total" })?
     answer.changed(more)
     let reply = finish(mut answer, work.once)?
     // An error from this isn't saved. The write wasn't refused, it was only stopped.

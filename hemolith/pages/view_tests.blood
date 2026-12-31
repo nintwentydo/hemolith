@@ -78,6 +78,21 @@ test "copying gives the page's bytes from every place in a word, for every short
     }
 }
 
+test "copying half a page copies every word of that half, and touches nothing else" (seed: u64, mut t: std.Tape) {
+    let .Some(words) = PageWords.from_bytes(noise(mut t, PAGE)) else { std.test.fail_msg("a whole page wasn't accepted"); return }
+    let p = words.as_view()
+    for second in [false, true] {
+        // A longer run of words, with the page in the middle, so that a word written past either end shows.
+        let into = [std.sync.Atomic.new<u64>(i) for i in 0u64..WORDS * 3]
+        p.copy_half(second, into.view_of()[WORDS..WORDS * 2])
+        let from = if second { WORDS + WORDS / 2 } else { WORDS }
+        for i in 0u64..WORDS * 3 {
+            let copied = i >= from && i < from + WORDS / 2
+            assert into[i].load(.Relaxed) == (if copied { p.word(i - WORDS).get()? } else { i })
+        }
+    }
+}
+
 test "only a whole page makes a view" {
     let short = Vec.filled<u8>(PAGE - 1, 0)
     assert PageWords.from_bytes(short).is_none()
