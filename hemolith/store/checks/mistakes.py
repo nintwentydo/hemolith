@@ -390,7 +390,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("a look only goes by what's on the list when it ends", 'drop: two looks', '', [(DROP, '        d.unread.clear()\n        if d.dropped', '        let left_out = left_out && !d.unread.is_empty()\n        d.unread.clear()\n        if d.dropped')]),
     ("a tidy-up stays due when there's nothing to do", 'drop: a tidy-up', '', [(TIDY, '        if d.newest.number == d.saved.number { d.cleared = 0 }\n', '')]),
     ("after a failed read, parts read from the disk while others wait", 'drop: after a read', '', [(DROP, '    s.seat.start_afresh()\n', '')]),
-    ("a part is done to another tree when the database opens", 'drop: a power cut', '', [(DROP, 'do_part_again(s, base, std.bytes.load_u64_le(record, 9),', 'do_part_again(s, base, std.bytes.load_u64_le(record, 9) + 1,')]),
+    ("a part is done to another tree when the database opens", 'drop: opening needs', '', [(DROP, 'do_part_again(s, base, std.bytes.load_u64_le(record, 9),', 'do_part_again(s, base, std.bytes.load_u64_le(record, 9) + 1,')]),
     ("a load can use a dropped tree's number", "drop: a tree's number", '', [(LOAD, '    if tree >= hemolith.pages.DROPPED { l.give_up(s); fail Error.NotATree }\n', '')]),
     ("a page of a dropped tree goes while an older state still needs it", 'pages/a dropped tree goes', '', [(PAGES_DROP, '    let_go(mut w, at, born)\n', '    let_go(mut w, at, w.number)\n')]),
     ("the pages of a dropped tree's long values stay in use", 'pages/a dropped tree goes', '', [(PAGES_DROP, '    for v in longs { let_go_value(mut w, v)? }\n', '')]),

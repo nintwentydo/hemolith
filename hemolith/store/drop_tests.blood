@@ -283,6 +283,11 @@ test "drop: a tidy-up is due once a lot has gone since the last one" {
             assert (db.stats().tidied > tidied) == due
         }
         assert s.store.with_desk { mut d => d.cleared } == 0
+        // Every tidy-up starts the count again, also when it has something to save.
+        save_step(s, 4)?
+        s.store.with_desk { mut d => d.cleared = 5 }
+        s.tidy()?
+        assert s.store.with_desk { mut d => d.cleared } == 0
         // After a load, everything is saved already. So nothing is due either.
         load_big_tree(s, 3)?
         s.store.with_desk { mut d => d.cleared = MANY_CLEARED }
