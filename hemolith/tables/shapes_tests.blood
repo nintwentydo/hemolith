@@ -1,0 +1,110 @@
+/// Random changes to a structure, for requests that change rows and structure together.
+namespace hemolith.tables
+
+priv fn any_rule(mut d: Dice) -> hemolith.schema.OnDelete { match d.pick(3) { 0 => .Restrict, 1 => .Cascade, _ => .SetNull } }
+
+/// The references of a table that could be an end of a link: one table, and never missing.
+priv fn end_names(t: hemolith.schema.Table) -> Vec<str> { [f.name.clone() for f in t.fields if !f.optional && is_to_one(f)] }
+
+priv fn is_to_one(f: hemolith.schema.Field) -> bool { if f.kind is .Reference(targets) { targets.len() == 1 } else { false } }
+
+priv fn name_in(schema: hemolith.schema.Schema, number: u32) -> str { if schema.table(number) is .Some(t) { t.name.clone() } else { "gone" } }
+
+/// Some table's name, or now and then two different ones.
+priv fn any_tables(schema: hemolith.schema.Schema, mut d: Dice) -> Vec<str> {
+    let first = d.pick(schema.tables().len())
+    let names: Vec<str> = [schema.tables()[first].name.clone()]
+    let other = d.pick(schema.tables().len())
+    if other != first && d.chance(30) { names.push(schema.tables()[other].name.clone()) }
+    names
+}
+
+/// A new table, with links to ones that are there.
+priv fn any_table(schema: hemolith.schema.Schema, mut d: Dice, mut next_name: u64) -> hemolith.schema.Change {
+    next_name += 1
+    let name = "T$next_name"
+    let one = schema.tables()[d.pick(schema.tables().len())].name.clone()
+    match d.pick(4) {
+        0 => new_table(name, [int_field("k"), text_field("t")], [["k"]], .None),
+        1 => new_table(name, [int_field("k"), ref_field("r", any_tables(schema, mut d), any_rule(mut d)), ref_field("own", [name.clone()], any_rule(mut d))], [["r", "k"]], .None),
+        2 => new_table(name, [end_field("a", one, .Cascade), end_field("b", one, if d.chance(50) { .Restrict } else { .Cascade }), int_field("k")], [["a", "b"]], .Some(.Between { a: "a", b: "b" })),
+        _ => new_table(name, [end_field("a", one, .Restrict), end_field("b", schema.tables()[d.pick(schema.tables().len())].name, .Cascade), int_field("k")], [], .Some(.From { start: "a", end: "b" })),
+    }
+}
+
+/// Changes to one table, often ones that have to read every row. The schema package refuses some of what comes out of this.
+priv fn any_change_to(schema: hemolith.schema.Schema, t: hemolith.schema.Table, mut d: Dice, mut next_name: u64) -> Vec<hemolith.schema.Change> {
+    if t.fields.is_empty() { return [] }
+    let table = t.name.clone()
+    let f = t.fields[d.pick(t.fields.len())]
+    let field = f.name.clone()
+    let what = d.pick(12)
+    // Long text goes in this one, and the tables in memory take a key of any length.
+    if field == "body" && (what == 7 || what == 8) { return [] }
+    match what {
+        0 | 1 | 2 => {
+            let own = [x.name.clone() for x in t.fields if x.kind is .Reference(_)]
+            if own.is_empty() { return [] }
+            [.SetOnDelete { table, field: own[d.pick(own.len())].clone(), rule: any_rule(mut d) }]
+        },
+        3 => { next_name += 1; [.AddField { table, field: ref_field("f$next_name", any_tables(schema, mut d), any_rule(mut d)) }] },
+        4 => {
+            next_name += 1
+            let default: Option<hemolith.schema.NewDefault> = if d.chance(50) { .Some(.Value(.Int(d.pick(12).to_i64()))) } else { .None }
+            [.AddField { table, field: hemolith.schema.NewField { name: "f$next_name", kind: .Int, optional: true, default } }]
+        },
+        5 => {
+            // A rule or an index on the field has to go first.
+            let all: Vec<hemolith.schema.Change> = []
+            if !(t.ends is .None) && d.chance(80) { all.push(.SetEnds { table: table.clone(), ends: .None }) }
+            for u in t.uniques { if u.fields.any({ x => x == f.slot }) { all.push(.DropRule { table: table.clone(), rule: .Unique(names_of(t, u.fields)) }) } }
+            all.push(.DropField { table, field })
+            all
+        },
+        6 => [.SetOptional { table, field, optional: d.chance(60) }],
+        7 => if t.uniques.is_empty() { [.AddUnique { table, unique: hemolith.schema.NewUnique { fields: [field] } }] } else { [.DropRule { table, rule: .Unique(names_of(t, t.uniques[0].fields)) }] },
+        8 => [new_index(table, [if d.chance(50) { "-$field" } else { field }])],
+        9 => {
+            let ends = end_names(t)
+            if ends.len() < 2 { return [] }
+            match d.pick(3) {
+                0 => [.SetEnds { table, ends: .None }],
+                1 => [.SetEnds { table, ends: .Some(.From { start: ends[1].clone(), end: ends[0].clone() }) }],
+                _ => [.SetEnds { table, ends: .Some(.Between { a: ends[0].clone(), b: ends[1].clone() }) }],
+            }
+        },
+        10 => if f.kind is .Reference(_) { [.SetType { table, field, kind: .Reference(any_tables(schema, mut d)) }] } else { [.RenameField { table, field, to: field_to(t, mut next_name) }] },
+        _ => { next_name += 1; [.RenameTable { table, to: "R$next_name" }] },
+    }
+}
+
+priv fn field_to(t: hemolith.schema.Table, mut next_name: u64) -> str { next_name += 1; let _ = t.number; "g$next_name" }
+
+priv fn names_of(t: hemolith.schema.Table, slots: [u16]) -> Vec<str> { [f.name.clone() for slot in slots if t.field(slot) is .Some(f)] }
+
+/// Any change at all. The number of tables stays about the same.
+priv fn any_change(schema: hemolith.schema.Schema, mut d: Dice, mut next_name: u64) -> Vec<hemolith.schema.Change> {
+    let count = schema.tables().len()
+    let t = schema.tables()[d.pick(count)]
+    if d.chance(if count < 6 { 25 } else { 5 }) { return [any_table(schema, mut d, mut next_name)] }
+    if count > 1 && d.chance(if count > 4 { 15 } else { 3 }) {
+        // Everything that points at a table has to stop first. Its rows can still be waiting for one, or be in the way of one.
+        let all: Vec<hemolith.schema.Change> = []
+        for other in schema.tables() {
+            if other.number == t.number { continue }
+            for f in other.fields {
+                let .Reference(targets) = f.kind else { continue }
+                if !targets.contains(t.number) { continue }
+                if !(other.ends is .None) { all.push(.SetEnds { table: other.name.clone(), ends: .None }) }
+                for u in other.uniques { if u.fields.any({ x => x == f.slot }) { all.push(.DropRule { table: other.name.clone(), rule: .Unique(names_of(other, u.fields)) }) } }
+                all.push(.DropField { table: other.name.clone(), field: f.name.clone() })
+            }
+        }
+        all.push(.DropTable(t.name.clone()))
+        return all
+    }
+    let all = any_change_to(schema, t, mut d, mut next_name)
+    // Two at once, now and then.
+    if d.chance(20) { for c in any_change_to(schema, t, mut d, mut next_name) { all.push(c.clone()) } }
+    all
+}
