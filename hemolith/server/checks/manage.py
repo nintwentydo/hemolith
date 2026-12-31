@@ -752,13 +752,18 @@ def someone_else_with_the_same_login(server):
 def slow_body_with_an_old_password(server):
     """A request that was let in with a password can't change anything once that password has been replaced."""
     root = server.client()
-    for how in ("replace_password", "remove_user"):
-        old = root.manage("create_user", user="mgr", kind="manager")["password"]
+
+    def there_and_back(user):
+        root.manage("replace_password", user=user)
+        root.manage("replace_password", user=user, password="the-same-password-as-before")
+
+    for how in ("replace_password", "remove_user", "there_and_back"):
+        old = root.manage("create_user", user="mgr", kind="manager", password="the-same-password-as-before")["password"]
         body = json.dumps({"action": "create_user", "user": f"sneaked_in_{how}"}).encode()
         with socket.create_connection(server.address, 10) as s:
             s.sendall(f"POST /manage HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic('mgr', old)}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body[:5])
             time.sleep(0.1)
-            root.manage(how, user="mgr")
+            there_and_back("mgr") if how == "there_and_back" else root.manage(how, user="mgr")
             s.sendall(body[5:])
             got = s.recv(65536)
         expect(b" 401 " in got.split(b"\r\n")[0] and b"bad_login" in got, f"after {how} it got {got}")

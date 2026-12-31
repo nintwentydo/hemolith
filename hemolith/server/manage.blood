@@ -1,9 +1,9 @@
 // Doing what a request to /manage asks for, and sending the answer.
 namespace hemolith.server
 
-/// A request to `/manage` that has been read. It has the password it came with, so that the login can be checked
-/// again at the moment of the change. `number` is the login's when the request began.
-priv struct ReadyToManage { priv wanted: hemolith.wire.Manage, priv name: str, priv password: str, priv number: u64, priv keep: bool }
+/// A request to `/manage` that has been read, and who it's from. That was so when its head came, so it's checked again at the moment
+/// of the change.
+priv struct ReadyToManage { priv wanted: hemolith.wire.Manage, priv by: hemolith.access.Login, priv keep: bool }
 
 /// Does what a request to `/manage` asks for, and sends the answer. Says whether the connection can take another.
 priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
@@ -95,17 +95,15 @@ priv fn changes_databases(m: hemolith.wire.Manage) -> bool { m is .CreateDatabas
 
 // --- Who's asking ---------------------------------------------------------------------------------
 
-/// Logs in again, in the state that the work is done in, and refuses whoever may not ask for this. The body can take
+/// Checks the login again, in the state that the work is done in, and refuses whoever may not ask for this. The body can take
 /// 30 seconds to arrive, and an admin could have replaced a stolen password since the server first looked.
 ///
 /// This comes before anything that's named is looked up, so the refusal is the same whatever that was.
 priv fn enter(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.access.Login fails { Refusal } {
-    let by = s.log_in(ready.name, ready.password) catch { _ => fail bad_login() }
-    // Someone else can have the same name and password by now.
-    if by.number() != ready.number { fail bad_login() }
-    let kind = s.kind(by)
+    if !s.still_works(ready.by) { fail bad_login() }
+    let kind = s.kind(ready.by)
     if kind == .Some(.Ordinary) || (needs_admin(ready.wanted) && kind != .Some(.Admin)) { fail refusal_for(.NotAllowed) }
-    by
+    ready.by
 }
 
 /// Whether only an admin can ask for this. [[hemolith.access]] says so too, but it knows nothing about databases.

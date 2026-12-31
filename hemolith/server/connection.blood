@@ -157,7 +157,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
         .Work { path, name, password } => (path, name, password),
     }
     let login = Database.log_in(name, password) catch { _ => fail .Refused(bad_login()) }
-    outcome.user = .Some(name.clone())
+    outcome.user = .Some(name)
     c.rx.consume(end)
     let until = started + settings.request_time_ms * MS
     if head.expect_continue && (head.chunked || c.rx.len() < head.content_length) {
@@ -173,7 +173,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
         whole = head.keep_alive
         let wanted = match move read { .Ok(wanted) => wanted, .Err(e) => fail .Refused(Refusal { status: status_of(e.refusal()), error: e }) }
         outcome.action = wanted.action()
-        return .Manage(ReadyToManage { wanted, name, password, number: login.number(), keep: head.keep_alive })
+        return .Manage(ReadyToManage { wanted, by: login, keep: head.keep_alive })
     }
     let kind: RequestKind = if path == .Structure { .Structure } else { .Query }
     let read = if head.chunked { read_chunks(fd, mut c, path, mut room, until, shared) { body => try hemolith.wire.read_request(body) }? }
