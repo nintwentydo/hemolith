@@ -63,13 +63,14 @@ priv fn chains_for(frames: u64) -> u64 {
 
 fn Frames.new(count: u64) -> Frames {
     let heads = Vec.with_capacity<Head>(count)
-    let words = Vec.with_capacity<std.sync.Atomic<u64>>(count * hemolith.pages.WORDS)
+    // Asks for memory that's already zero, and doesn't write to it. So Linux only hands over a frame's memory once a page is
+    // copied into it.
+    let words = Vec.zeroed_atomic_u64(count * hemolith.pages.WORDS)
     for _ in 0u64..count {
         heads.push(Head {
             holds: std.sync.Atomic.new<u64>(EMPTY), next: std.sync.Atomic.new<u32>(NONE), used: std.sync.Atomic.new<u32>(0),
         })
     }
-    for _ in 0u64..count * hemolith.pages.WORDS { words.push(std.sync.Atomic.new<u64>(0)) }
     let n = chains_for(count)
     let chains = Vec.with_capacity<std.sync.Atomic<u32>>(n)
     let shift: u64 = 64
