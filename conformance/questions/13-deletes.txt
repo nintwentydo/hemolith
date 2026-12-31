@@ -1054,3 +1054,100 @@ insert into Person set id = $new, name = 'Di'
 --- params
 {"new": "019b0000-0000-7000-8000-00000000000a"}
 --- refuse divide_by_zero
+
+=== A deleted row is still found after a look inside exists
+why: Each ask looks at a person from inside exists, deletes that person, then changes Di. A program that remembers its place in Person could then look in the wrong one. In the first ask Ann is a friend of Bo's, so Bo's post is seen. Posts 1 and 3 are Ann's: 1 + 1 + 1 + 2 + 2 + 1 = 8. In the second, post 4 is Cy's, and without Cy Bo has no friends left: 1 + 1 + 1 + 1 + 1 + 1 + 2 = 8.
+reading: row-gone, blocked-at-end, count-changed
+--- schema
+create table Person (name text unique, age int);
+create table Post (n int unique, author references Person optional inverse posts, seen int optional);
+create table Knows (a references Person, b references Person, between a and b inverse friends)
+--- rows
+table Person name age
+A ["Ann", 40]
+B ["Bo", 30]
+C ["Cy", 20]
+D ["Di", 10]
+table Post n author seen
+p1 [1, "@A", null]
+p2 [2, "@B", null]
+p3 [3, "@A", null]
+p4 [4, "@C", null]
+table Knows a b
+k1 ["@A", "@B"]
+k2 ["@B", "@C"]
+k3 ["@C", "@D"]
+--- ask
+update Post set seen = 1 where exists(author.friends where name = 'Ann');
+delete one from Person where name = 'Ann';
+update one Person set age = 50 where name = 'Di';
+update Post set seen = 7 where author = $ann;
+update Post set author = null where author = $ann;
+delete from Knows where id = $k1
+--- params
+{"ann": "@A", "k1": "@k1"}
+--- changed 8
+--- after
+- A
+- k1
+~ D {"age": 50}
+~ p1 {"author": null, "seen": 7}
+~ p2 {"seen": 1}
+~ p3 {"author": null, "seen": 7}
+--- ask
+update Post set seen = 2 where n = 4 and exists(Person where name = 'Cy' and age = 20);
+delete one from Person where name = 'Cy';
+update one Person set age = 60 where name = 'Di';
+update Post set seen = seen + 1 where author = $cy;
+update one Person set age = 10 + count(friends) where name = 'Bo';
+update Post set author = null where author = $cy;
+delete from Knows where id = $k2 or id = $k3
+--- params
+{"cy": "@C", "k2": "@k2", "k3": "@k3"}
+--- changed 8
+--- after
+- C
+- k2
+- k3
+~ B {"age": 10}
+~ D {"age": 60}
+~ p4 {"author": null, "seen": 3}
+
+=== A row added and deleted in one request can still be pointed at
+why: Di is added and deleted before the post is written. The post points at a row that isn't there, so it has to be found by that ID and changed before the request ends. The second ask leaves it pointing at a deleted row, and the third reads through it.
+reading: row-gone, blocked-at-end, count-changed
+--- schema
+create table Person (name text unique);
+create table Post (n int unique, author references Person optional inverse posts)
+--- rows
+table Person name
+A ["Ann"]
+table Post n author
+p1 [1, "@A"]
+--- ask
+insert into Person set id = $new, name = 'Di';
+delete one from Person where name = 'Di';
+insert into Post set n = 9, author = $new;
+update Post set author = one(Person where name = 'Ann') where author = $new
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- changed 4
+--- after
++ Post {"n": 9, "author": "@A"}
+--- ask
+insert into Person set id = $new, name = 'Di';
+delete one from Person where name = 'Di';
+insert into Post set n = 10, author = $new
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000b"}
+--- refuse delete_blocked
+blocked by Post.author 1
+--- ask
+insert into Person set id = $new, name = 'Di';
+delete one from Person where name = 'Di';
+insert into Post set n = 11, author = $new;
+select author.name from Post where n = 11;
+delete one from Post where n = 11
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000c"}
+--- refuse missing_row
