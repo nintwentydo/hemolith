@@ -281,17 +281,25 @@ test "folders: nothing goes if the lock isn't a file, because another server can
     }
 }
 
-test "folders: someone's copy of a data file stays beside the server's own" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let _ = never_finished("/server", .AllFiles, [])?
-        let folder = "/server/databases/1"
-        // The server makes `data.new` and then renames it, so it never has both.
-        let mine = std.sys.Fs.read("$folder/data")?
-        std.sys.Fs.write("$folder/data.new", mine)?
-        let e = open("/server", small())?
-        defer e.close()
-        e.finish_removals()
-        assert has_just_theirs(folder, ["data.new"], mine)?
+test "folders: someone's copy of a data file stays, whether the server's own is beside it or gone" {
+    for is_removed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let folder = "/server/databases/1"
+            if is_removed {
+                let e = new_server("/server")?
+                defer e.close()
+                e.create_database("first")?
+                provide { Killed(std.sync.Atomic.new(0u64), 1) } { e.remove_database("first")?; e.finish_removals() }
+            } else { let _ = never_finished("/server", .AllFiles, [])? }
+            assert std.sys.Fs.exists("$folder/data")? != is_removed
+            // The server makes `data.new` and then renames it, so it never has both. And once a database has had a name, it has no `data.new`.
+            let mine = std.sys.Fs.read("/server/users/data")?
+            std.sys.Fs.write("$folder/data.new", mine)?
+            let e = open("/server", small())?
+            defer e.close()
+            e.finish_removals()
+            assert has_just_theirs(folder, ["data.new"], mine)?
+        }
     }
 }
 

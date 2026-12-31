@@ -66,7 +66,7 @@ pub fn Engine.load_database(e: Engine, name: str, from: str) -> hemolith.export.
         // doesn't know it, its files stay.
         if !(why is .MaybeSaved | .BadList) {
             // If the files can't go now, a keeper or the next start deletes them.
-            e.add_removed(number, "")
+            e.add_removed(number)
             e.delete_files(number)
         }
     }

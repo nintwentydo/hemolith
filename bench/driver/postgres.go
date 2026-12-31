@@ -25,7 +25,6 @@ func init() {
 		Entrypoint: "postgres", Args: []string{"-c", "config_file=/settings/postgres/postgresql.conf", "-c", "port=" + pgPort},
 		Env:        map[string]string{"PGDATA": "/data/pg"},
 		UnsafeArgs: []string{"-c", "fsync=off"},
-		LoadFiles:  []string{"schema.sql", "functions.sql", "indexes.sql"},
 		LogDirs:    []string{"pg/pg_wal"},
 		Isolation:  "read committed (its default)",
 	}, openPostgres)

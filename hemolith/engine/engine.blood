@@ -9,12 +9,13 @@
 /// Each database has its own files, so trouble in one leaves the others working.
 ///
 /// ```blood
-/// let e = open("/srv/hemolith", Options {})?
+/// let e = open_for_keepers("/srv/hemolith", Options {})?
 /// let shared = std.sync.Shared.new(move e)
 /// scope {
-///     let keeper = fork { shared.with { e => e.look_after() } }
-///     provide { Databases(shared) } { hemolith.server.serve(settings) }
-///     shared.with { e => e.stop() }
+///     let keeper = fork { shared.with { e => e.look_after(0) } }
+///     // It can wait here for a while, for as long as `e.is_opening()`.
+///     provide { Databases(shared) } { hemolith.server.serve_ready(settings, ready, end) }
+///     shared.with { e => e.stop(0) }
 ///     Task.join_ok(move keeper)
 /// }
 /// Shared.release_with(move shared) { move e => e.close() }
@@ -34,6 +35,7 @@
 /// | `own.blood` | the small database |
 /// | `exports.blood` | exports, databases made from them, and checking a database's files |
 /// | `error.blood` | what can go wrong with the folder |
+/// | `denied.blood` | naming the file that this program isn't allowed to use |
 namespace hemolith.engine
 
 pub struct Options {
@@ -65,6 +67,8 @@ pub struct Engine {
     /// Whether the list on the disk could be another one than `list`.
     priv is_unsure: std.sync.Atomic<bool>,
     priv is_stopping: std.sync.Atomic<bool>,
+    /// When it's too late to start clearing one more log.
+    priv clear_until: std.sync.Atomic<u64>,
     /// What went wrong lately, for [[Engine.trouble]].
     priv notes: std.sync.Mutex<Vec<Note>>,
     /// Whether there are more databases since [[Engine.warning]] last looked.
@@ -75,7 +79,12 @@ pub struct Engine {
 
 /// How the small database has been doing, and when it may be opened again if it isn't open. With `.None` that's never.
 @derive(Copy)
-struct OwnTries { tries: Tries, next: Option<u64> }
+struct OwnTries {
+    tries: Tries,
+    next: Option<u64>,
+    /// It stopped, and nothing has worked since.
+    is_down: bool = false,
+}
 
 /// Makes a folder that a server can use, or does nothing if there's one already.
 pub fn set_up(folder: str) needs { std.sys.Fs } fails { Error } {
@@ -105,8 +114,17 @@ priv fn is_beheaded(folder: str) -> bool needs { std.sys.Fs } fails { Error } {
 
 /// Opens everything in a folder. Only one program can have it open.
 ///
-/// A database that can't be opened doesn't stop this. Requests to it are told why, and [[Engine.trouble]] says it too.
+/// A database that can't be opened doesn't stop this. Requests to it are told why, and [[Engine.trouble]] says it too. But a disk that
+/// doesn't answer does, so a program that has keepers uses [[open_for_keepers]].
 pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let e = open_for_keepers(folder, options)?
+    e.open_all()
+    e
+}
+
+/// The same, but it leaves opening the databases to [[Engine.look_after]]. Then one whose disk doesn't answer holds nobody else up. Until a
+/// database is open, requests to it are told so. It can be removed meanwhile, and its name stays taken until then.
+pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     // Locking makes a file, and a folder that isn't a server's has to stay as it is.
     if !is_there("${own_folder(folder)}/data")? { if is_beheaded(folder)? { fail Error.UsersGone }; fail Error.NotSetUp }
     let lock = lock_folder(folder)?
@@ -127,20 +145,36 @@ pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys
         turn: std.sync.Semaphore.new(1), own: std.sync.Mutex.new(move owns),
         own_tries: std.sync.Mutex.new(OwnTries { tries: Tries { opened_at: std.sys.Clock.now() }, next: .Some(0) }), list: std.sync.Mutex.new(list),
         making: std.sync.Mutex.new([]), prepared: std.sync.Mutex.new(Vec.new_linear<Prepared>()), coming: std.sync.Mutex.new(0),
-        is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false),
+        is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false), clear_until: std.sync.Atomic.new(0),
         notes: std.sync.Mutex.new([]), has_more: std.sync.Atomic.new(true), own_trouble: std.sync.Mutex.new(.None),
     }
     e.fit_places()
-    e.open_all()
     e
 }
 
-/// Closes everything. Everyone who was using it has to be done.
-pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+/// Closes everything. Everyone who was using it has to be done. A server uses [[Engine.close_and_tell]].
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs } { let _ = e.close_and_tell() }
+
+/// The same, and gives what to tell whoever runs the server if a database couldn't be closed properly: its disk failed now, or earlier and it
+/// hasn't been opened again since. **After that, this wasn't a normal stop.** Nothing is lost, but nobody may change those files before the
+/// next start. See [[hemolith.store.Store.tell_end]].
+///
+/// A database that this program never opened isn't in there. Nobody has saved anything in it, and it's as the last program left it.
+pub fn Engine.close_and_tell(move e: Engine) -> Option<str> needs { std.sys.Fs } {
     let Engine { lock, users, places, own, own_tries, list, making, prepared, coming, notes, own_trouble, .. } = move e
     let Places { all } = move places
-    for p in move std.sync.Mutex.into_inner(move all) { drop_place(move p) }
-    for o in move std.sync.Mutex.into_inner(move own) { o.close() }
+    let unfinished: Vec<u32> = []
+    for p in move std.sync.Mutex.into_inner(move all) {
+        let Place { number, open, is_removed, is_unfinished, .. } = move p
+        let is_told = close_and_tell(move open)
+        if !is_removed && (is_unfinished || !is_told) { unfinished.push(number) }
+    }
+    unfinished.sort_by { a, b => a.cmp(b) }
+    let folders = ["databases/$n" for n in unfinished]
+    // The small database is closed as soon as its disk fails, and it isn't here until it has been opened again.
+    let is_own_told = false
+    for o in move std.sync.Mutex.into_inner(move own) { is_own_told = o.close_and_tell() }
+    if !is_own_told { folders.push("users") }
     for p in move std.sync.Mutex.into_inner(move prepared) {
         let Prepared { opened, .. } = move p
         close_opened(move opened)
@@ -153,6 +187,14 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     let _ = std.sync.Mutex.into_inner(move list)
     users.release()
     std.sys.Fs.close_quiet(move lock)
+    about_unfinished(folders)
+}
+
+/// `folders` are in the server's own folder.
+priv fn about_unfinished(folders: Vec<str>) -> Option<str> {
+    if folders.is_empty() { return .None }
+    let names = std.text.join(folders, ", ")
+    .Some("Not closed properly after trouble with the disk: $names. Everything that was answered as saved is safe, but some of the latest changes may only be in the log files there. Keep all the files there together, and don't change or remove any of them until the next start has read them. Otherwise the newest changes can be gone without a word.")
 }
 
 /// The name of every database, and why it can't be used if it can't.
@@ -183,12 +225,13 @@ fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { s
     if done is .Err(.MaybeSaved) {
         Vec.drain_with(move taken) { move o => o.close() }
         let now = std.sys.Clock.now()
-        e.own_tries.with { mut t => t.next = .Some(t.tries.stopped(now)) }
+        e.own_tries.with { mut t => t.next = .Some(t.tries.stopped(now)); t.is_down = true }
         e.note("The server's own small database stopped, because its disk failed. It'll be opened again.")
         fail Error.MaybeSaved
     }
     let old = e.own.with { mut o => std.mem.replace(mut o, move taken) }
     Vec.drain_with(move old) { move o => o.close() }
+    if done.is_ok() { e.own_tries.with { mut t => t.is_down = false } }
     done?
 }
 
@@ -306,7 +349,7 @@ priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Rando
         .Ok(opened) => Prepared { number, id, opened: move opened, is_empty: true },
         .Err(why) => {
             e.is_made(number)
-            e.add_removed(number, "")
+            e.add_removed(number)
             fail why
         },
     }
@@ -410,15 +453,19 @@ priv fn Engine.keep_prepared(e: Engine, move p: Prepared) needs { std.sys.Fs } {
         let Prepared { number, opened, .. } = move x
         close_opened(move opened)
         e.is_made(number)
-        e.add_removed(number, "")
+        e.add_removed(number)
     }
 }
 
-/// Leaves the files of a database that never came to be for a keeper to delete.
-fn Engine.add_removed(e: Engine, number: u32, name: str) {
-    let p = Place.new(number, name)
-    p.is_removed = true
-    e.places.all.with { mut all => all.push_linear(move p) }
+/// Leaves the files of a database that never came to be for a keeper to delete. [[Engine.fit_places]] can have done that already. Two places
+/// with one number would let two keepers into the same folder.
+fn Engine.add_removed(e: Engine, number: u32) {
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() { if all[i].number == number { gone(mut all[i]); return } }
+        let p = Place.new(number, "")
+        p.is_removed = true
+        all.push_linear(move p)
+    }
 }
 
 fn Engine.make_files(e: Engine, number: u32, id: std.Uuid) -> Opened needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {

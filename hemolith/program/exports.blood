@@ -57,7 +57,7 @@ priv fn without_slash(path: str) -> str {
 
 priv fn export_one(folder: str, name: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let e = open_here(folder)?
-    defer e.close()
+    defer close_after(move e)
     let all = e.export_database(name, without_slash(to)) catch { why => fail Failed { text: "'$name' wasn't exported: ${ended("$why")}" } }
     say("Exported '$name' to $to, and read every file back. ${contents(all)}.")
     warn_if_empty(all)
@@ -67,7 +67,7 @@ priv fn load_one(folder: str, name: str, from: str) needs { std.sys.Fs, std.sys.
     // Looking at the export first means that a wrong path doesn't leave a new server behind.
     let _ = hemolith.export.quick_check(from) catch { why => fail not_loaded(name, why.message()) }
     let e = open_or_set_up(folder)?
-    defer e.close()
+    defer close_after(move e)
     // An earlier load that was interrupted can have left as many files as this one is about to make.
     e.finish_removals()
     let all = e.load_database(name, from) catch {
@@ -90,7 +90,7 @@ priv fn not_loaded(name: str, why: str) -> Failed { Failed { text: "'$name' wasn
 priv fn ended(why: str) -> str { if why.ends_with(".") { why.clone() } else { "$why." } }
 
 priv fn open_here(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    let e = open_quietly(folder, hemolith.engine.Options {})?
+    let e = hemolith.engine.open(folder, hemolith.engine.Options {}) catch { why => fail cant_open(folder, why) }
     warn_of_unknown(folder, e)
     e
 }
@@ -104,7 +104,7 @@ priv fn open_or_set_up(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs
             warn_of_unknown(folder, e)
             return move e
         },
-        .Err(why) => if !(why is .NotSetUp) { fail Failed { text: "Can't open $folder: $why." } },
+        .Err(why) => if !(why is .NotSetUp) { fail cant_open(folder, why) },
     }
     // Whatever is in there already is someone's, even if it looks like a part of a server.
     if is_in_use(folder) catch { why => fail Failed { text: "Can't look in $folder: ${std.sys.IoKind.message(why.kind)}." } } {
@@ -165,7 +165,7 @@ priv fn full_check(path: str, work: str) needs { std.sys.Fs, std.sys.Clock, std.
 
 priv fn check_files(folder: str, only: Option<str>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let e = open_here(folder)?
-    defer e.close()
+    defer close_after(move e)
     let found = e.check_databases(only) catch { why => fail Failed { text: "Can't check that: ${ended("$why")}" } }
     let bad: u64 = 0
     for c in found {
@@ -184,7 +184,7 @@ priv fn check_files(folder: str, only: Option<str>) needs { std.sys.Fs, std.sys.
 
 priv fn export_users(folder: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let e = open_here(folder)?
-    defer e.close()
+    defer close_after(move e)
     let n = e.export_users(to) catch { why => fail Failed { text: "The users weren't exported: ${ended("$why")}" } }
     say("Exported ${counted(n.users, "user")} and ${counted(n.roles, "role")} to $to. It has password hashes in it, so keep it private.")
     if n.left_out > 0 { say("Left out ${counted(n.left_out, "permission")} for databases or tables that are gone.") }
@@ -194,7 +194,7 @@ priv fn export_users(folder: str, to: str) needs { std.sys.Fs, std.sys.Random, s
 priv fn load_users(folder: str, from: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let _ = hemolith.export.read_people(from) catch { why => fail Failed { text: "The users weren't loaded: ${ended(why.message())}" } }
     let e = open_or_set_up(folder)?
-    defer e.close()
+    defer close_after(move e)
     let n = e.load_people(from) catch {
         hemolith.engine.Error.MaybeSaved => fail Failed { text: "The users may not have been loaded: ${ended("${hemolith.engine.Error.MaybeSaved}")}" },
         why => fail Failed { text: "The users weren't loaded: ${ended("$why")}" },
