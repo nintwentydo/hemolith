@@ -15,6 +15,7 @@
 /// | `users.blood` | the users and roles that every request is checked against |
 /// | `upkeep.blood` | what the database needs done beside requests |
 /// | `heap.blood` | how much freed memory may stay with the server |
+/// | `stuck.blood` | saying so in the log when a request or upkeep hangs |
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
 /// | `log.blood` | the log, which nothing ever waits for |
@@ -147,7 +148,7 @@ pub shareable service Database {
     /// then [[serve]] returns. Nothing uses the database after that.
     ///
     /// **Requests go on while it runs, however long it takes.** Stopping waits for it, and so does giving back the
-    /// memory that requests have freed.
+    /// memory that requests have freed. Once a call has taken a minute, there's a line about it in the log.
     ///
     /// **When it fails, the server logs the message and calls it again.** The same failure is logged once a minute
     /// at most. People who may not see the data can read the log, so never quote any data in the message.
@@ -161,8 +162,8 @@ pub struct StartError { pub message: str }
 
 /// Threads that tell a connection there's no room for it.
 priv const TURNING_AWAY: u64 = 4
-/// Those, the one that calls `upkeep`, and the one that writes the log.
-priv const OTHER_THREADS: u64 = TURNING_AWAY + 2
+/// Those, the one that calls `upkeep`, the one that looks for what's stuck, and the one that writes the log.
+priv const OTHER_THREADS: u64 = TURNING_AWAY + 3
 
 /// What every connection shares.
 priv struct Shared {
@@ -175,6 +176,8 @@ priv struct Shared {
     priv started: std.sync.Atomic<u64>,
     /// Has one to give once the last request has ended.
     priv over: std.sync.Semaphore,
+    /// Set once upkeep has ended too, so there's nothing left that could hang.
+    priv nothing_left: std.sync.WaitFlag,
     priv log: Log,
     /// Whether new connections can be taken.
     priv taking: std.sync.Mutex<Trouble>,
@@ -189,6 +192,10 @@ priv struct Shared {
     priv asleep: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     /// How often it couldn't be told whether they all were.
     priv unsure: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    /// What each of those threads is doing.
+    priv progress: Vec<Progress>,
+    /// What the thread for upkeep is doing.
+    priv upkeep: Progress = Progress {},
 }
 
 // The phases, in order.
@@ -202,7 +209,10 @@ priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 
 /// Serves until SIGINT or SIGTERM, then lets running requests finish and returns. A second signal stops
 /// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use,
-/// and how often another thread had to be woken for a connection.
+/// how often another thread had to be woken for a connection, and how many requests take unusually long.
+///
+/// **A request that takes unusually long gets a line in the log.** A query gets it 17 seconds after its time limit, and a
+/// call of `upkeep` after a minute. The server can't stop before they end.
 ///
 /// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`. Call it once. If the program has
 /// threads of its own before this, use [[get_ready]] and [[serve_ready]] instead. It only uses
@@ -233,8 +243,8 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
     let shared = Shared {
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
-        over: std.sync.Semaphore.new(0), log: new_log(), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
-        takers: [new_taker() for _ in 0..settings.connections],
+        over: std.sync.Semaphore.new(0), nothing_left: std.sync.WaitFlag.new(), log: new_log(), taking: new_taking(), free: all_free(settings),
+        leftovers: std.sync.Atomic.new(false), takers: [new_taker() for _ in 0..settings.connections], progress: [Progress {} for _ in 0..settings.connections],
     }
     let waiting: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.new(line_length(settings.connections))
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
@@ -245,6 +255,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let writer = fork { write_lines(shared.log, shared.started) }
         let upkeep = fork { keep_up(shared) }
+        let watcher = fork { watch_for_stuck(shared) }
         for number in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, number, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
         // Blood starts a thread once a processor is free, and long queries can keep them all busy. After it has
@@ -269,6 +280,8 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         for t in move tasks { std.tasks.Task.join_ok(move t) }
         shared.over.release(1)
         std.tasks.Task.join_ok(move upkeep)
+        shared.nothing_left.notify_all()
+        std.tasks.Task.join_ok(move watcher)
         say(shared.log, "Stopped")
         shared.log.ended.store(true, .Release)
         std.tasks.Task.join_ok(move writer)
@@ -391,7 +404,7 @@ priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, w
 }
 
 /// Whether a signal means stop. The other one asks how much is in use.
-priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool {
+priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool needs { std.sys.Clock } {
     match signal {
         .Some(.Usr1) => { say(shared.log, held_line(shared)); false },
         .Some(_) => true,

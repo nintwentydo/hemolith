@@ -26,10 +26,14 @@ priv const CLIENT_LOOK_NS: u64 = 50_000_000
 priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let may_keep = ready.keep
+    let me = c.thread
     let refused: Option<Refusal> = match take_room(mut room, ready.work.kind, ready.work.request.query, ready.work.until, shared) {
         .Some(e) => .Some(Refusal { status: status_of(e.refusal()), error: e }),
         // What the login may do stays as it was, but its password could have been replaced during the wait.
-        .None => if room.waited && !still_works(ready.work.by) { .Some(bad_login()) } else { .None },
+        .None => {
+            let works = !room.waited || inside(shared.progress[me], IN_USERS) { still_works(ready.work.by) }
+            if works { .None } else { .Some(bad_login()) }
+        },
     }
     if refused is .Some(r) {
         give_back(mut room, shared)
@@ -106,7 +110,8 @@ priv fn push_chunk_size(mut tx: std.bytes.Bytes, bytes: u64) {
 
 priv fn run_it(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut s: Sending, mut answer: hemolith.wire.AnswerWriter, mut room: Room, shared: Shared)
     -> Result<(), hemolith.wire.Error> needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    try Database.run(ready.work, mut answer) { mut a => step(fd, mut c, mut s, mut a, mut room, shared) }
+    let me = c.thread
+    inside(shared.progress[me], IN_RUN) { try Database.run(ready.work, mut answer) { mut a => step(fd, mut c, mut s, mut a, mut room, shared) } }
 }
 
 /// What `run` calls after each batch. It gives back an error once the request has to stop, and the same

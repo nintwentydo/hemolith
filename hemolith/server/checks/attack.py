@@ -1993,12 +1993,226 @@ def stop_quietly(server):
         pass
 
 
+# --- Things that hang ----------------------------------------------------------------------------------------
+
+# How long the server waits before it says so, and between the first two lines.
+LAST_PIECE, LINGER, PAST, PAUSE = 5, 2, 10, 10
+
+
+# There can be this after any line, because the machine may be busy.
+LATE = r"(?: The looks for this should come every second, and were (\d+) s late in all\.)?"
+
+
+class Hanging:
+    """Has things hang in the server, and notes each line about that with when it came."""
+
+    def __init__(self, server):
+        self.server, self.lines, self.got, self.threads = server, [], {}, []
+        self.started = time.monotonic()
+
+    def now(self):
+        return time.monotonic() - self.started
+
+    def frozen(self, since):
+        """For how much of the time since then this script was stopped, and so maybe the server too."""
+        return FREEZES.between(self.started + since, time.monotonic())
+
+    def ask(self, name, act):
+        def run():
+            try:
+                self.got[name] = act()
+            except Refused as e:
+                self.got[name] = e.code
+
+        self.threads.append(threading.Thread(target=run))
+        self.threads[-1].start()
+
+    def file(self, place, end):
+        return self.server.folder / f"users.{place}.{end}"
+
+    def wait_until(self, what, is_true):
+        begun = self.now()
+        while not is_true():
+            expect(self.now() - begun - self.frozen(begun) < 15, what)
+            time.sleep(0.01)
+
+    def wait_for(self, place):
+        """Gives back when it was seen to hang there. It began to before that."""
+        self.wait_until(f"nothing hangs in {place}", self.file(place, "hangs").exists)
+        return self.now()
+
+    def let_go(self, *places):
+        for place in places:
+            self.file(place, "go").touch()
+
+    def watch(self, until, lines=0):
+        """Looks at the log until then, or a bit longer if the machine stood still or there aren't as many lines yet."""
+        begun = self.now()
+        while (now := self.now() - self.frozen(begun)) < until or len(self.lines) < lines and now < until + 8:
+            found = re.findall(r"^((?:Request \d+ |Upkeep has been ).*)$", self.server.log(), re.M)
+            self.lines += [(self.now(), self.frozen(0), line) for line in found[len(self.lines):]]
+            time.sleep(0.02)
+
+    def check(self, *wanted):
+        """Each is a line, and how long after something it had to come. That began between two times, just before it was
+        asked for and when it was seen. A number in brackets is the least it can be, if there was nothing between those.
+
+        A line is never early. It can be up to 5 seconds late, because a look can come almost 2 seconds after the last one
+        without saying so, and there can be two of those. It can be later still by as long as the machine stood still, or as the
+        line says that the looks were late."""
+        left = list(self.lines)
+        for (first, last), after, want in wanted:
+            least = [int(n) for n in re.findall(r"\((\d+)\)", want)]
+            pattern = re.sub(r"\\\(\d+\\\)", r"(\\d+)", re.escape(want))
+            here = []
+            for at, frozen, line in left:
+                if found := re.fullmatch(pattern + LATE, line):
+                    *numbers, late = (int(n or 0) for n in found.groups())
+                    more = frozen + late
+                    if first + after <= at <= last + after + 5 + more and all(n - (last - first) <= m <= n + 4 + more for n, m in zip(least, numbers)):
+                        here.append((at, frozen, line))
+            expect(here, f"no line like {want!r} {after} s after something between {first:.1f} and {last:.1f} s. These came: {self.lines}")
+            left.remove(here[0])
+        expect(not left, f"these lines shouldn't be there: {left}")
+
+    def finish(self):
+        for t in self.threads:
+            t.join(20)
+        expect(not any(t.is_alive() for t in self.threads), f"something still hangs. These ended: {self.got}")
+
+
+def read_slowly(server, ann, seconds):
+    """Reads an answer that's never done, so the server has to cut it off. Gives back how much came in that time."""
+    s = connect(server.port, 30, small_window=True)
+    s.sendall(post(ann, b'{"database":"shop","query":"rows 100000000","time_limit_ms":19000}'))
+    size, until = 0, time.monotonic() + seconds
+    while time.monotonic() < until and (piece := s.recv(2048)):
+        size += len(piece)
+        time.sleep(0.05)
+    s.close()
+    return size
+
+
+def requests_that_hang(server, ann):
+    """A request hangs in each place where it could. Each gets a line with its number once it's far past its time, and
+    another one 10 seconds later. Nothing that only takes long gets one."""
+    h = Hanging(server)
+    ask = lambda query, **more: server.client(timeout=60).value(query, **more)
+    idle = server.client(timeout=60)
+    idle.value("hang log_in allowed run save_users")
+    # The limit on sending a request, then on running it. A change to users can wait for 2 seconds twice.
+    limits = {"log_in": 1, "allowed": 1, "run": 2, "save_users": 2 * 2 + 1}
+    began = {}
+    for place, act in [("log_in", lambda: ask("who")), ("allowed", lambda: ask("who")), ("run", lambda: ask("who", time_limit_ms=2000)),
+                       ("save_users", lambda: server.client(timeout=60).manage("create_role", role="made late"))]:
+        before = h.now()
+        h.ask(place, act)
+        began[place] = (before, h.wait_for(place))
+    h.ask("all of its time", lambda: ask("wait 60000", time_limit_ms=20_000))
+    h.ask("a slow reader", lambda: read_slowly(server, ann, 28))
+    h.watch(5)
+    expect(server.held()["stuck"] == 0, "something counts as stuck already")
+    h.watch(began["save_users"][1] + limits["save_users"] + LAST_PIECE + LINGER + PAST + PAUSE + 2.5, 8)
+    names = {"log_in": ("/query", "Database.log_in"), "allowed": ("/query", "Database.allowed"), "run": ("/query", "Database.run"), "save_users": ("/manage", "Management.with_users")}
+    wanted = []
+    for number, (place, (path, name)) in enumerate(names.items(), 2):
+        wait = limits[place] + LAST_PIECE + LINGER + PAST
+        for more in (0, PAUSE):
+            # Only a query's own limit is known, and nothing else is said to be past one. It gets there a moment after it began.
+            time_is = f"is ({LAST_PIECE + LINGER + PAST + more}) s past its time limit" if place == "run" else f"has been going for ({wait + more}) s"
+            wanted.append((began[place], wait + more, f"Request {number} to {path} {time_is}. It has been in {name} for ({wait + more - 1}) s."))
+    h.check(*wanted)
+    expect(server.held()["stuck"] == 4, f"got {server.held()}")
+    still_right(server)
+    healthy(server)
+    h.let_go(*names)
+    h.finish()
+    size = h.got.pop("a slow reader")
+    expect(h.got == {"log_in": "ann", "allowed": "ann", "run": "out_of_time", "save_users": {}, "all of its time": "out_of_time"}, f"got {h.got}")
+    expect(idle.value("who") == "ann" and size > 100_000, f"the slow reader got {size} bytes")
+    expect(server.held()["stuck"] == 0, f"got {server.held()}")
+    # Each one's own line has the same number, and nothing about it comes after that.
+    for number in range(2, 6):
+        ends = server.log().index(f" request={number} status=")
+        expect(f"Request {number} " not in server.log()[ends:], f"there's a line about request {number} after its own")
+
+
+def upkeep_hangs(server, ann):
+    """Upkeep hangs, and so does a request that's far past its time at the same moment. Both get a line. Others take as
+    long as they may, and the whole server is stopped for 3 seconds."""
+    h = Hanging(server)
+    ask = lambda query, **more: server.client(timeout=80).value(query, **more)
+    before = h.now()
+    ask("hang run upkeep")
+    hung = (before, h.wait_for("upkeep"))
+    before = h.now()
+    h.ask("run", lambda: ask("who", time_limit_ms=43_000))
+    began = (before, h.wait_for("run"))
+    # This takes the last place, so the next one waits for its turn for longer than all of a request can take to arrive.
+    h.ask("all of its time", lambda: ask("wait 90000", time_limit_ms=55_000))
+    h.wait_until("the last place wasn't taken", lambda: server.held()["running"] == 2)
+    h.ask("its turn", lambda: ask("who", time_limit_ms=60_000))
+    h.ask("a slow sender", lambda: send_slowly(server, ann, 22))
+    h.watch(30)
+    server.process.send_signal(signal.SIGSTOP)
+    time.sleep(3)
+    server.process.send_signal(signal.SIGCONT)
+    h.watch(began[1] + 62.5, 2)
+    h.check((began, 43 + LAST_PIECE + LINGER + PAST, "Request 2 to /query is (17) s past its time limit. It has been in Database.run for (59) s."),
+            (hung, 60, "Upkeep has been in Database.upkeep for (60) s."))
+    late = [int(n) for n in re.findall(r"were (\d+) s late", server.log())]
+    expect(len(late) == 2 and min(late) >= 2, f"it was stopped for 3 seconds, and the lines are {h.lines}")
+    expect(server.held()["stuck"] == 1, f"got {server.held()}")
+    h.let_go("run", "upkeep")
+    h.finish()
+    expect(h.got == {"run": "out_of_time", "all of its time": "out_of_time", "its turn": "too_busy", "a slow sender": 400}, f"got {h.got}")
+
+
+def send_slowly(server, ann, seconds):
+    """Sends a body at a few bytes a second, and gives back the status of its answer."""
+    s = connect(server.port, 60)
+    started = time.monotonic()
+    s.sendall(post(ann, b"x" * 100)[:-100])
+    for i in range(1, 101):
+        time.sleep(max(0, started + seconds * i / 100 - time.monotonic()))
+        s.sendall(b"x")
+    return int(s.recv(1000).split()[1])
+
+
+def stop_while_things_hang(server, ann):
+    """There's a line about a request that keeps the server from stopping, and one about upkeep long after the last request
+    has ended. Here it hangs before its own call, while it looks at the users."""
+    h = Hanging(server)
+    before = h.now()
+    server.client().value("hang run with_users")
+    hung = (before, h.wait_for("with_users"))
+    before = h.now()
+    h.ask("run", lambda: server.client(timeout=60).value("who", time_limit_ms=1000))
+    began = (before, h.wait_for("run"))
+    h.watch(1)
+    server.process.send_signal(signal.SIGTERM)
+    h.watch(began[1] + 20.5, 1)
+    h.let_go("run")
+    h.watch(hung[1] + 62.5, 2)
+    h.check((began, 1 + LAST_PIECE + LINGER + PAST, "Request 2 to /query is (17) s past its time limit. It has been in Database.run for (17) s."),
+            (hung, 60, "Upkeep has been in Management.with_users for (60) s."))
+    h.finish()
+    h.let_go("with_users")
+    code, _ = server.stop()
+    expect(code == 0 and server.log().endswith("\nStopped\n") and h.got == {"run": "stopping"}, f"exit {code}, {h.got}, {server.log()[-300:]}")
+
+
 # --- Running them ---------------------------------------------------------------------------------------------
 
 # What, the attack, the settings it needs, and whether the server is stopped by it.
 # 16 MB for each big request, and 64 MB between them.
 MEMORY = {"reading_bytes_per_byte": 4096, "query_reading_bytes": 16 * MB, "max_reading_bytes": 64 * MB, "small_reading_bytes": MB}
+HANGS = {"head_time_ms": 1000, "request_time_ms": 1000, "time_limit_ms": 1000, "turn_wait_ms": 2000, "idle_time_ms": 90_000}
 SLOW_ATTACKS = [
+    # These wait for a minute, so they're first.
+    ("upkeep hangs", upkeep_hangs, {"running": 2, "request_time_ms": 25_000, "turn_wait_ms": 45_000, "idle_time_ms": 90_000}, 0),
+    ("stopping while things hang", stop_while_things_hang, {**HANGS, "stop_time_ms": 500}, 1),
+    ("requests that hang", requests_that_hang, HANGS, 0),
     ("a head at one byte a time", slow_head, {}, 0),
     ("a body at one byte a time", slow_body, {}, 0),
     ("a body that never comes", body_never_comes, {}, 0),

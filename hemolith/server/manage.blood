@@ -12,11 +12,14 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
     let body = std.bytes.Bytes.new()
     // These share the limit on how many requests run at once.
     let refused: Option<Refusal> = if take_room(mut room, .Query, "", std.u64.MAX, shared) is .Some(e) { .Some(Refusal { status: status_of(e.refusal()), error: e }) } else {
-        let done = manage(ready, shared.settings.turn_wait_ms * MS, { =>
-            if phase(shared) >= STOPPING { .Some(Refusal { status: 503, error: server_stopping() }) }
-            else if !still_waits(fd, mut c) { left = true; .Some(Refusal { status: 0, error: client_left() }) }
-            else { .None }
-        }, { managed => write_answer(managed, mut body, mut room, shared) })
+        let me = c.thread
+        let done = inside(shared.progress[me], IN_USERS) {
+            manage(ready, shared.settings.turn_wait_ms * MS, { =>
+                if phase(shared) >= STOPPING { .Some(Refusal { status: 503, error: server_stopping() }) }
+                else if !still_waits(fd, mut c) { left = true; .Some(Refusal { status: 0, error: client_left() }) }
+                else { .None }
+            }, { managed => write_answer(managed, mut body, mut room, shared) })
+        }
         match move done {
             // A list, or a change of databases. That change has been made by now, but its answer is always short, so there's room for it.
             .Ok(managed) => if body.is_empty() { write_answer(managed, mut body, mut room, shared) } else { .None },

@@ -39,8 +39,8 @@ priv fn shared_for(settings: Settings, phase: u32) -> Shared {
     Shared {
         settings: settings.clone(), phase: std.sync.Atomic.new(phase), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
-        over: std.sync.Semaphore.new(0), log: new_log(), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
-        takers: [new_taker() for _ in 0..settings.connections],
+        over: std.sync.Semaphore.new(0), nothing_left: std.sync.WaitFlag.new(), log: new_log(), taking: new_taking(), free: all_free(settings),
+        leftovers: std.sync.Atomic.new(false), takers: [new_taker() for _ in 0..settings.connections], progress: [Progress {} for _ in 0..settings.connections],
     }
 }
 
@@ -51,27 +51,32 @@ priv fn end_shared(move shared: Shared) {
 }
 
 /// How much of the room for answers is taken, as the log says it.
-priv fn answers_held(shared: Shared) -> str { held_line(shared).split(" ")[2].clone() }
+priv fn answers_held(shared: Shared) -> str needs { std.sys.Clock } {
+    for part in held_line(shared).split(" ") { if part.starts_with("answers=") { return part.clone() } }
+    ""
+}
 
 test "an answer only takes room past its first 1 MiB, and gives back what it no longer needs" {
-    let shared = shared_for(Settings { max_answers_bytes: 20_000_000 }, SERVING)
-    let (a, b) = (Room {}, Room {})
-    assert hold_answer(mut a, UNCOUNTED_BYTES, shared) && answers_held(shared) == "answers=0"
-    assert hold_answer(mut a, UNCOUNTED_BYTES + 12_000_000, shared) && answers_held(shared) == "answers=12000000"
-    // One that doesn't fit takes nothing, and keeps what it had.
-    assert hold_answer(mut b, UNCOUNTED_BYTES + 5_000_000, shared) && !hold_answer(mut b, UNCOUNTED_BYTES + 8_000_001, shared)
-    assert answers_held(shared) == "answers=17000000"
-    // Others can use its turn while it's read, so the rest goes back first and this stays.
-    give_back(mut a, shared)
-    assert answers_held(shared) == "answers=17000000"
-    assert hold_answer(mut a, UNCOUNTED_BYTES + 1, shared) && answers_held(shared) == "answers=5000001"
-    assert hold_answer(mut b, UNCOUNTED_BYTES + 19_999_999, shared)
-    leave(move a, shared)
-    leave(move b, shared)
-    let left = answers_held(shared)
-    let codes = [no_room_for_answer(UNCOUNTED_BYTES + n, shared.settings).code.clone() for n in [20_000_000u64, 20_000_001]]
-    end_shared(move shared)
-    assert left == "answers=0" && codes == ["answers_busy", "answer_too_big"]
+    provide { std.sys.Clock.Live } {
+        let shared = shared_for(Settings { max_answers_bytes: 20_000_000 }, SERVING)
+        let (a, b) = (Room {}, Room {})
+        assert hold_answer(mut a, UNCOUNTED_BYTES, shared) && answers_held(shared) == "answers=0"
+        assert hold_answer(mut a, UNCOUNTED_BYTES + 12_000_000, shared) && answers_held(shared) == "answers=12000000"
+        // One that doesn't fit takes nothing, and keeps what it had.
+        assert hold_answer(mut b, UNCOUNTED_BYTES + 5_000_000, shared) && !hold_answer(mut b, UNCOUNTED_BYTES + 8_000_001, shared)
+        assert answers_held(shared) == "answers=17000000"
+        // Others can use its turn while it's read, so the rest goes back first and this stays.
+        give_back(mut a, shared)
+        assert answers_held(shared) == "answers=17000000"
+        assert hold_answer(mut a, UNCOUNTED_BYTES + 1, shared) && answers_held(shared) == "answers=5000001"
+        assert hold_answer(mut b, UNCOUNTED_BYTES + 19_999_999, shared)
+        leave(move a, shared)
+        leave(move b, shared)
+        let left = answers_held(shared)
+        let codes = [no_room_for_answer(UNCOUNTED_BYTES + n, shared.settings).code.clone() for n in [20_000_000u64, 20_000_001]]
+        end_shared(move shared)
+        assert left == "answers=0" && codes == ["answers_busy", "answer_too_big"]
+    }
 }
 
 test "nothing that isn't running yet starts once the server is stopping, or its own time is up" {
