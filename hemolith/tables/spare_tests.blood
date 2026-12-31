@@ -298,12 +298,12 @@ test "layer: the structure for new sessions is only ever replaced by a newer one
         assert newest_number(db) == new
         // Two sessions that worked out the new one at the same time end up with the same one.
         {
-            let same = db.share_plan(Plan { number: new, ..Plan.nothing() })
+            let same = share_plan(db, Plan { number: new, ..Plan.nothing() })
             defer std.sync.Shared.release(move same)
             assert holders(db) == 2 && same.with { p => p.schema.table_named("U").is_some() }
         }
         {
-            let newer = db.share_plan(Plan { number: new + 1, ..Plan.nothing() })
+            let newer = share_plan(db, Plan { number: new + 1, ..Plan.nothing() })
             defer std.sync.Shared.release(move newer)
             assert holders(db) == 2 && newest_number(db) == new + 1
         }

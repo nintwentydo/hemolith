@@ -273,14 +273,14 @@ priv fn newer_plan(db: Database, n: hemolith.store.Snapshot, known: u64) -> Opti
     if newest.with({ p => p.number }) == number { return .Some(move newest) }
     std.sync.Shared.release(move newest)
     let newer = load_plan({ key, mut out => try meta.get(key, mut out) }) catch { e => fail read_error(e) }
-    .Some(db.share_plan(newer))
+    .Some(share_plan(db, newer))
 }
 
 /// Shares a structure that was read from a moment, if it's newer than the one we have. It gives back the one to use, which is another
 /// session's if that one has worked out the same structure meanwhile.
 ///
 /// **It has to come from a moment**, because then it was saved. What a request is changing the structure to never gets here.
-fn Database.share_plan(db: Database, move plan: Plan) -> std.sync.Shared<Plan> {
+priv fn share_plan(db: Database, move plan: Plan) -> std.sync.Shared<Plan> {
     let number = plan.number
     let own = std.sync.Shared.new(plan)
     let other = db.newest.with { mut newest =>
