@@ -1658,7 +1658,10 @@ def known_kills(kit, number, data, log, what):
         except Bad as e:
             why = f"{e} {c.server.log()}"
             need(kills >= 6 and "changes keep failing to reach the disk" in why, f"killed {kills} times at step {step} of opening: {e}")
-            if not data.startswith("data/users"):
+            if data.startswith("data/users"):
+                # A server that runs without another database isn't this fault.
+                need(re.search(r"^Can't open .*: the server's own small database can't be used: .*changes keep failing to reach the disk", c.server.log(), re.M), f"only the users were hit, and: {why}")
+            else:
                 # Everyone else still has a server.
                 need(str(e).startswith("shop: "), f"only `shop` was hit, and: {e}")
                 c.kill()
