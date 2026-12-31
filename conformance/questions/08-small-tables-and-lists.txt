@@ -187,6 +187,34 @@ select sum(cost from departures order by cost desc limit 2) from Warehouse
 select name from Warehouse where exists(departures limit 1)
 --- refuse syntax
 
+=== exists can't stop before a failure
+why: Shipment 7 costs 0, and it leaves B. Shipment 4 leaves B too and costs 1100, so exists could stop there. If it did, the answer would depend on which came first. Nothing that leaves A costs 0.
+reading: errors-before-limit
+--- ask
+select name from Warehouse where name = 'A' and exists(departures where 0 / cost = 0)
+--- answer
+{"name": "text"}
+["A"]
+--- ask
+select name from Warehouse where name = 'B' and exists(departures where 0 / cost = 0)
+--- refuse divide_by_zero
+--- ask
+select exists(Shipment where 0 / cost = 0) as x from Warehouse where name = 'A'
+--- refuse divide_by_zero
+
+=== A list's limit can't hide a failure
+why: Shipment 7 costs 0. Every row of the list is still asked about, and every value worked out, even for rows the limit cuts.
+reading: errors-before-limit
+--- ask
+select list(number from Shipment where 0 / cost = 0 limit 0) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(100 / cost from Shipment where number = 1 or number = 7 order by number limit 1) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(100 / cost from Shipment where cost < 600 order by cost limit 2 offset 1) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+
 === A list needs somewhere to come from
 why: list(name) alone doesn't say which rows.
 --- ask

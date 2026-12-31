@@ -337,6 +337,70 @@ reading: errors-before-limit
 select 100 / cost as x from Shipment where number = 1 or number = 7 limit 1
 --- refuse divide_by_zero
 
+=== A limit of 0 can't hide a failure
+why: Shipment 7 costs 0. Every row is still asked about, even though none are wanted.
+reading: errors-before-limit
+--- ask
+select number from Shipment where 0 / cost = 0 limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where 0 / cost = 0 order by number limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where 0 / cost = 0 order by number desc limit 0
+--- refuse divide_by_zero
+
+=== An index that gives the start of the order can't hide a failure
+why: The index is only in order of day, so rows with the same day still have to be sorted. The last day is the one that fails, and no request wants it.
+reading: errors-before-limit
+--- schema
+create table Visit (day int, number int);
+create index on Visit (day)
+--- rows
+table Visit day number
+a [1, 1]
+b [1, 2]
+c [2, 3]
+d [3, 4]
+e [4, 5]
+f [5, 6]
+--- ask
+select number from Visit where 0 / (day - 5) = 0 order by day, number limit 1
+--- refuse divide_by_zero
+--- ask
+select number from Visit where day < 5 and 0 / (day - 5) = 0 order by day, number limit 1
+--- answer
+{"number": "int"}
+[1]
+
+=== A limit of 0 can't hide a failure from an index
+why: The index is only in order of day, so rows with the same day still have to be sorted. The last day is the one that fails, and nothing is wanted at all.
+reading: errors-before-limit
+--- schema
+create table Visit (day int, number int);
+create index on Visit (day)
+--- rows
+table Visit day number
+a [1, 1]
+b [1, 2]
+c [2, 3]
+d [3, 4]
+e [4, 5]
+f [5, 6]
+--- ask
+select number from Visit where 0 / (day - 5) = 0 order by day, number limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Visit where 0 / (day - 1) = 0 order by day desc, number limit 0
+--- refuse divide_by_zero
+
+=== Rows that offset skips can still fail
+why: Shipment 7 costs 0, so it comes first and offset skips it. Its column is still worked out.
+reading: errors-before-limit
+--- ask
+select 100 / cost as x from Shipment where cost < 600 order by cost limit 2 offset 1
+--- refuse divide_by_zero
+
 === Rows that where drops can't fail
 why: Shipment 7 is gone before the division. 1100 / 1100 is 1.
 --- ask

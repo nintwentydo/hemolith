@@ -39,6 +39,10 @@ MISTAKES = [
     ("nesting stops at 127 levels", "text.py", "MOST_LEVELS = 128", "MOST_LEVELS = 127"),
     ("a long sum is one level", "text.py", "found = max(found, depth(value)) + 1\n            return found", "found = max(found, depth(value))\n            return found + 1"),
     ("each and is a level", "text.py", "            inside = tree.parts\n", "            return len(tree.parts) + max(map(depth, tree.parts))\n"),
+    ("a dot can follow anything", "text.py", "            if not (isinstance(value, (Name, Dot)) or isinstance(value, Call) and value.name == \"one\"):", "            if False:"),
+    ("a dot can follow a number", "text.py", "            if not (isinstance(value, (Name, Dot)) or", "            if not (isinstance(value, (Name, Dot)) or isinstance(value, Literal) and value.kind == \"number\" or"),
+    ("a dot can follow any function", "text.py", "isinstance(value, Call) and value.name == \"one\"):", "isinstance(value, Call)):"),
+    ("a dot can't follow brackets", "text.py", "        at, value = self.now.at, self.simple()\n", "        at, value = self.now.at, self.simple()\n        if self.now.word == \".\" and self.tokens[self.pos - 1].word == \")\" and not isinstance(value, Call):\n            self.fail(\"A dot can't follow brackets.\")\n"),
     ("a dot is a level", "text.py", "                tree = tree.base\n            return depth(tree)", "                return 1 + depth(tree.base)\n            return depth(tree)"),
     ("a comparison isn't a level", "text.py", "            inside = [tree.left, tree.right]", "            return max(depth(tree.left), depth(tree.right))"),
     ("a function isn't a level", "text.py", "            inside = [*tree.args, *([tree.small] if tree.small else [])]", "            return max(map(depth, [*tree.args, *([tree.small] if tree.small else [])]), default=1)"),
@@ -212,6 +216,29 @@ MISTAKES = [
     ("offset does nothing", "evaluate.py", "- max(at, offset)", "- at"),
     ("limit stops columns being worked out", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
      "        if plan.limit is not None and not plan.order and not plan.distinct:\n            frames = frames[:plan.offset + plan.limit]\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
+    ("a limit of 0 looks at no rows", "evaluate.py", "        source = self.routes(plan.source) if", "        if plan.limit == 0:\n"
+     "            return Answer(plan.headings, tuple(c.type for c in plan.columns), cut([], 0, 0))\n        source = self.routes(plan.source) if"),
+    ("where stops at the limit when an index gives the start of the order", "evaluate.py",
+     "            frames = [f for f in frames if self.value(plan.where, f) is True]\n        if plan.total:",
+     "            if plan.limit and len(plan.order) > 1 and isinstance(plan.order[0][0], Get) and not plan.total and not plan.distinct:\n"
+     "                found = []\n                for tied in rank(frames, self.keys(plan.order[:1])):\n"
+     "                    if len(found) < plan.offset + plan.limit:\n"
+     "                        found += [f for f in tied if self.value(plan.where, f) is True]\n                frames = found\n"
+     "            else:\n                frames = [f for f in frames if self.value(plan.where, f) is True]\n        if plan.total:"),
+    ("columns aren't worked out for rows that offset skips", "evaluate.py", "            f.out = [self.value(c, f) for c in plan.columns]",
+     "            f.out = None\n        at, plain = 0, plan.offset and not plan.distinct and all(isinstance(n, Get) for n, _ in plan.order)\n"
+     "        for tied in rank(frames, self.keys(plan.order)) if plain else [frames]:\n            at += len(tied)\n"
+     "            for f in tied:\n                f.out = [None if plain and at <= plan.offset else self.value(c, f) for c in plan.columns]"),
+    ("exists stops at the first row", "evaluate.py", "        if node.where:\n            frames = [f for f in frames if self.value(node.where, f) is True]\n        match",
+     "        if node.where and node.function == \"exists\":\n            return any(self.value(node.where, f) is True for f in frames)\n"
+     "        if node.where:\n            frames = [f for f in frames if self.value(node.where, f) is True]\n        match"),
+    ("a list with a limit of 0 looks at no rows", "evaluate.py", "        frames = [frame.inside(node.level, row) for row in self.rows(node.source, frame)]\n",
+     "        if node.limit == 0:\n            return cut([], 0, 0)\n        frames = [frame.inside(node.level, row) for row in self.rows(node.source, frame)]\n"),
+    ("a list's limit stops values being worked out", "evaluate.py", "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]",
+     "        if node.limit is not None and not node.how:\n            at, kept = 0, []\n"
+     "            for tied in rank(frames, self.keys(node.order)):\n                kept += tied if at < node.offset + node.limit else []\n"
+     "                at += len(tied)\n            frames = [f for f in frames if f in kept]\n"
+     "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
     ("distinct keeps every missing value", "evaluate.py", "seen.setdefault(tuple(f.out), f)", "seen.setdefault(tuple(f.out) if None not in f.out else id(f), f)"),
     ("select distinct keeps repeats", "evaluate.py", "if plan.distinct:", "if False:"),
     ("list(distinct …) keeps repeats", "evaluate.py", "        if node.how:\n            frames = self.different(frames)", "        pass"),

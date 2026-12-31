@@ -437,6 +437,8 @@ class Parser:
     def dots(self):
         at, value = self.now.at, self.simple()
         while self.now.word == ".":
+            if not (isinstance(value, (Name, Dot)) or isinstance(value, Call) and value.name == "one"):
+                self.fail("A dot follows one row, so it can only come after a field or one(…).")
             self.take()
             value = Dot(at, self.now.end, value, self.name("a field name").text)
         return value
