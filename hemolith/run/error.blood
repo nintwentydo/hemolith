@@ -60,6 +60,8 @@ pub enum Error.Kind {
     MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, DistinctTotal, MisplacedOrder, BadSort, BadCount,
     // Links and structure.
     BadEnds, BadCost, BadRule, LosesData,
+    // Searching text.
+    NoTextIndex, NoWords, TooManyWords,
     /// The structure can't change like that. This is the code from `hemolith.schema`.
     Structure(str),
     // Only once it runs.
@@ -108,6 +110,9 @@ pub fn Error.code(e: Error) -> str {
         .BadCost => "bad_cost",
         .BadRule => "bad_rule",
         .LosesData => "loses_data",
+        .NoTextIndex => "no_text_index",
+        .NoWords => "no_words",
+        .TooManyWords => "too_many_words",
         .Structure(code) => code.clone(),
         .NeedsValue => "needs_value",
         .IdTaken => "id_taken",

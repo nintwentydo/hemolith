@@ -1,8 +1,9 @@
 namespace hemolith.query
 
-/// `create table`, `create index` or `create type`.
+/// `create table`, `create index`, `create text index` or `create type`.
 priv fn create(mut p: Parser) -> Statement fails { Stop } {
     p.at += 1
+    if at_word(p, .Text) { return create_text_index(mut p)? }
     if eat_word(mut p, .Index) { return create_index(mut p)? }
     if eat_word(mut p, .Type) { return create_type(mut p)? }
     if !at_word(p, .Table) { fail bad_create(mut p) }
@@ -202,6 +203,7 @@ priv fn value_type(mut p: Parser) -> ValueType fails { Stop } {
             return .Enum(enum_values(mut p)?)
         },
         _ => {
+            if is_vector(p, token) { return vector_type(mut p)? }
             if !at_name(p) || !can_name_type(p, token) { fail bad_type(mut p) }
             let own = table_name(mut p, "a type")?
             if at_kind(p, .Open) { fail named_type_takes_nothing(mut p) }
@@ -216,7 +218,7 @@ priv fn value_type(mut p: Parser) -> ValueType fails { Stop } {
 /// Whether this can be the name of a type somebody makes. See [[is_type_word]]. The schema package
 /// refuses the same names.
 priv fn can_name_type(p: Parser, token: Token) -> bool {
-    !is_type_word(token.word) && !is_other_type(token_text(p, token))
+    !is_type_word(token.word) && !is_vector(p, token) && !is_other_type(token_text(p, token))
 }
 
 /// The name of a type that's about to be made, or a new name for one.
@@ -377,10 +379,11 @@ priv fn create_type(mut p: Parser) -> Statement fails { Stop } {
     .CreateType { name: own_name, values }
 }
 
-/// `drop table`, `drop index` or `drop type`.
+/// `drop table`, `drop index`, `drop text index` or `drop type`.
 priv fn drop_statement(mut p: Parser) -> Statement fails { Stop } {
     p.at += 1
     let kind = peek(p).word
+    if kind == .Text { return drop_text_index(mut p)? }
     if !(kind is .Table | .Index | .Type) { fail bad_drop(mut p) }
     p.at += 1
     if starts_if_exists(p) { fail no_if_exists(mut p) }

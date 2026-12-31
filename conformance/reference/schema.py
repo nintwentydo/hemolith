@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 
 from .errors import Refused
 from .text import no_type
-from .values import MOST_PLACES, SIMPLE, SORTABLE, Type, decimal, read_int
+from .values import MOST_LENGTH, MOST_PLACES, SIMPLE, SORTABLE, Type, decimal, read_int
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,7 @@ class Table:
     ends: Ends | None = None
     back: str | None = None     # the name of the way back that a pair of ends has
     indexes: list = field(default_factory=list)     # (name or None, field names, the ones that are desc)
+    searched: list = field(default_factory=list)    # (name or None, the text field), for each text index
     rule_names: dict = field(default_factory=dict)  # a rule's name to when it was made
     named_by: str | None = None
     made: int = field(default_factory=itertools.count().__next__)      # goes up with each new table, and stays when it's renamed
@@ -74,7 +75,7 @@ class Schema:
     def copy(self):
         """A copy that can change without touching this one."""
         return Schema((replace(t, fields=dict(t.fields), uniques=list(t.uniques), checks=list(t.checks), rule_names=dict(t.rule_names),
-                               ways=dict(t.ways), indexes=list(t.indexes)) for t in self.tables.values()), self.types)
+                               ways=dict(t.ways), indexes=list(t.indexes), searched=list(t.searched)) for t in self.tables.values()), self.types)
 
     def references(self):
         """Every reference in the database, as (table, field)."""
@@ -144,15 +145,28 @@ class Declarer:
         table.named_by = name
 
     def index(self, new):
-        """An index only makes a query quicker, so nothing here reads one. It still has to make sense."""
+        """An index only makes a query quicker, so nothing here reads one. It still has to make sense.
+        A text index is what lets a field be searched."""
         table = self.checker.table(new.table, new.table_at)
-        self.rule_fields(table, new.fields, new.table_at, "An index")
+        if new.text:
+            self.text_field(table, new.fields[0], new.table_at)
+        else:
+            self.rule_fields(table, new.fields, new.table_at, "An index")
         self.places["index", table.made] = new.table_at
-        others = [i for t in self.schema.tables.values() for i in t.indexes]
-        if new.name and any(name == new.name for name, _, _ in others):
+        others = [i for t in self.schema.tables.values() for i in (*t.indexes, *t.searched)]
+        if new.name and any(name == new.name for name, *_ in others):
             raise Refused("duplicate_name", f"There's already an index called {new.name!r}.", new.name_at)
-        table.indexes.append((new.name, new.fields, new.down))
+        if new.text:
+            table.searched.append((new.name, new.fields[0]))
+        else:
+            table.indexes.append((new.name, new.fields, new.down))
         return table
+
+    def text_field(self, table, name, at):
+        if name != "id" and name not in table.fields:
+            raise self.checker.no_field(table.name, name, table.fields, at)
+        if name == "id" or table.fields[name].type.name != "text":
+            raise Refused("bad_rule", f"A text index needs a text field, and {name!r} isn't one.", at)
 
     def enum_name(self, f):
         return f.details[0][0] if f.type == "named" else None
@@ -167,6 +181,12 @@ class Declarer:
             if places is None or places > MOST_PLACES:
                 raise Refused("bad_rule", f"A decimal can have 0 to {MOST_PLACES} places.", at)
             return decimal(places)
+        if f.type == "vector":
+            digits, at, measure = f.details
+            length = read_int(digits)
+            if length is None or not 1 <= length <= MOST_LENGTH:
+                raise Refused("bad_rule", f"A vector can have 1 to {MOST_LENGTH:,} numbers.", at)
+            return Type("vector", length=length, measure=measure)
         if f.type == "named":
             name, at = f.details[0]
             if name not in self.schema.types:
@@ -279,6 +299,10 @@ class Declarer:
             if index in found:
                 raise Refused("bad_rule", f"{table.name} has the same index on {', '.join(index[0])} twice.", at)
             found.append(index)
+        searched = [name for _, name in table.searched]
+        for name in searched:
+            if searched.count(name) > 1:
+                raise Refused("bad_rule", f"{table.name}.{name} has two text indexes.", at)
 
     @staticmethod
     def can_compare(table, names, what, at):

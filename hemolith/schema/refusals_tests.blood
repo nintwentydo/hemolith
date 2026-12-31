@@ -133,7 +133,9 @@ test "a type or an index can't have a name the query language reads as something
     }
     for word in ["concurrently", "Concurrently"] {
         let index = NewIndex { name: .Some(word.clone()), fields: [NewIndexField { name: "number" }] }
-        assert refusal([.CreateIndex { table: "Shipment", index }])? == "reserved_name all: The query language reads $word as something else there, so an index can't be called that."
+        let refused = "reserved_name all: The query language reads $word as something else there, so an index can't be called that."
+        assert refusal([.CreateIndex { table: "Shipment", index }])? == refused
+        assert refusal([.CreateTextIndex { table: "Warehouse", name: .Some(word.clone()), field: "name" }])? == refused
         assert refusal([table(word, [field(word, .Int)])])? == "allowed"
     }
 }
@@ -594,6 +596,7 @@ priv fn work_name(work: Work) -> str {
     match work {
         .LosesData => "loses data",
         .BuildIndex { .. } => "build index",
+        .BuildText { .. } => "build text",
         .CheckRows { .. } => "check rows",
         .BuildUnique { .. } => "build unique",
         .NeedsNoRows => "needs no rows",

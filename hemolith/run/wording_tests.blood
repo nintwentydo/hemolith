@@ -240,6 +240,34 @@ test "a clash in a unique rule shows what's already taken, and only IDs that can
     }
 }
 
+test "text in a refused search has one pair of quotes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        each_says("create table Doc (body text optional, n int, spot vector(2) optional); create text index on Doc (body)", [
+            ("select score('cat', 'dog') as s from Doc", "has to be a text field, and 'cat' isn't a field. []"),
+            ("select distance('[1, 2]', '[1, 2]') as d from Doc", "has to be a vector field, and '[1, 2]' isn't a field. []"),
+            ("select distance(spot, '[1, x]') as d from Doc", ": '[1, x]' isn't a vector(2). "),
+            ("insert into Doc set n = 1, spot = '[1, x]'", ": '[1, x]' isn't a vector(2). "),
+            // Anything but text gets quotes, because it has none of its own.
+            ("select id from Doc where matches(n, 'dog')", "has to be a text field, and 'n' is an int. []"),
+            // This one is found while the request runs, so it shows the text itself and has to write it out again.
+            ("select id from Doc where matches(body, '''')", ": '''' has no letters or numbers in it, so there's nothing to look for. []"),
+            ("select id from Doc where matches(body, '!?')", ": '!?' has no letters or numbers in it, so there's nothing to look for. []"),
+            ("select id from Doc where matches(body, null)", ": 'null' is missing, so there are no words to look for. []"),
+        ])?
+    }
+}
+
+/// A vector can have 16,000 numbers, and nobody would know a row by them.
+test "a refused delete never writes out a vector" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); create table Spot (at vector(3), of references T, named by at); insert into T set n = 1; insert into Spot set at = '[1.5, 2.5, 3.5]', of = one(T)")?
+        defer MemoryStore.release(move store)
+        let said = say(store, "delete from T where n = 1", Params.new(), anything)
+        if !said.contains("deletes: 1 in Spot, through of. [") { dbg(said.clone()) }
+        assert said.contains("deletes: 1 in Spot, through of. [") && !said.contains("2.5")
+    }
+}
+
 test "rows in the way of a delete are given by name, if their table says what that is" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table T (n int); create table Named (name text optional, of references T, other references T optional, named by name); create table Plain (of references T); create table Kind (kind enum ('a', 'b'), of references T, named by kind);

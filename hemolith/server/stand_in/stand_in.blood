@@ -19,6 +19,7 @@
 /// | Query | Answer |
 /// | --- | --- |
 /// | `echo` | one row, with a column for each parameter, in its own type |
+/// | `vectors` | the same, for parameters that are all vectors written as text. A real server knows from the field it meets. |
 /// | `parameters` | a row for each parameter: its name, and `text to match` if it was plain text, or its type |
 /// | `who` | the name of the user who's asking |
 /// | `rows N` | N rows of six fields |
@@ -343,6 +344,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     if request.read_only && is_change && (work.once.is_none() || !has_replies(first)) { fail hemolith.wire.not_read_only() }
     if !is_change { answer.set_only_reads() }
     if first == "echo" { echo(request.parameters, mut answer)? }
+    else if first == "vectors" { echo([read_as_vector(p)? for p in request.parameters], mut answer)? }
     else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
     else if first == "who" {
         let name = kept.with() { k => k.names.with() { mut known => name_of(known, work.by) } }
@@ -717,6 +719,8 @@ priv fn type_of(g: hemolith.wire.Given) -> hemolith.wire.ColumnType {
             .Time(_) => .Time,
             .Timestamp(_) => .Timestamp,
             .Reference(_) => .Id,
+            // `Vec.len` is a u64, and a value never has more than 16,000.
+            .Vector(numbers) => .Vector(numbers.len().to_u32()),
         },
     }
 }
@@ -734,6 +738,17 @@ priv fn echo(given: Vec<hemolith.wire.Parameter>, mut a: hemolith.wire.AnswerWri
     }
     a.end_row()?
 }
+
+/// What a vector field of the right length would make of it.
+priv fn read_as_vector(p: hemolith.wire.Parameter) -> hemolith.wire.Parameter fails { hemolith.wire.Error } {
+    let .Plain(text) = p.value else { fail no_vector(p.name, "It isn't text.") }
+    let length: u32 = 1
+    for c in text.chars() { if c == ',' && length < 20_000 { length += 1 } }
+    let vector = hemolith.value.read_vector(std.bytes.of_str(text), length, .Dot) catch { e => fail no_vector(p.name, e.message()) }
+    hemolith.wire.Parameter { name: p.name.clone(), value: .Value(.Vector(vector)) }
+}
+
+priv fn no_vector(name: str, why: str) -> hemolith.wire.Error { hemolith.wire.Error.new(.BadRequest, "bad_value", "'$name' isn't a vector. $why").with_detail("parameter", name) }
 
 priv fn list_parameters(given: Vec<hemolith.wire.Parameter>, mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
     a.columns([hemolith.wire.Column { name: "name", kind: .Text }, hemolith.wire.Column { name: "type", kind: .Text }])?

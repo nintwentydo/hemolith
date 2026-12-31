@@ -123,6 +123,7 @@ select number from Parcel where not exists(scans) order by number
 - **Work the answer out yourself.** Write how in `why:`. Don't paste what a program printed, even this one.
 - If the answer depends on something in [readings.md](readings.md), name it, as in `reading: own-names-first`.
 - Add `--- sql` if SQL can answer the same question. Then `check_sql.py` checks your answer too.
+- If a number comes from `score` or `distance`, make its column `float~`. Then a program can be a hair out in the last digits. [format.md](format.md) has the limit. Give the number to 17 digits, and say in `why:` how you got it.
 - After a change, `--- after` lists every row that's different. The runner fails if anything else moved.
 
 [format.md](format.md) has the rest. A question from `generate.py` has an empty `why:`, and the runner refuses it until you fill that in.
@@ -131,7 +132,11 @@ select number from Parcel where not exists(scans) order by number
 
 - **Whether the design is right.** It checks one reading of it. [readings.md](readings.md) lists the choices nobody has decided yet.
 - **Anything about saving, crashes, or two requests at once.** The reference runs one request at a time and keeps everything in memory.
-- **Anything about speed.** The reference tries every route one by one, and stops with `work_limit` after a million steps. A better engine will answer some of those.
+- **Anything about speed.** The reference tries every route one by one, and stops with `work_limit` after a million steps. A better engine will answer some of those, and `generate.py` counts them on a line of their own.
 - **That random changes are right.** SQL only checks reads. In `generate.py`, a random insert, update or delete is checked against another program, and against itself with its rows stored in another order. `changes.py` compares every row with Postgres, but it takes the new values of an insert or update from the reference. Only the defaults are Postgres's own. The written questions cover the rules.
 - **Everything SQL does differently.** SQLite has no exact decimals and Postgres can't hold a NUL. `generate.py` and `changes.py` skip those cases and print how many.
+- **How SQL would split text into words.** It has its own rules, so only the written questions and another program check `matches`, `matches_all` and `score`. SQL does check distances. It has no rule about which of two tied rows comes first, so it can't check that part. `generate.py` prints how many answers had such rows.
+- **Which of two scores is bigger, if they're only just apart.** Two right programs can put those rows in different orders. `generate.py` works out every order that some last digits would give, accepts only those, and prints how many answers had more than one. It checks each list in an answer by itself, so it would miss two lists that put the same two rows in opposite orders.
+- **Ties between numbers that have to be rounded.** If the reference works out exactly the same score for two rows, `generate.py` expects every program to find a tie. That only works because it puts small numbers such as 1.5 in its vectors, so their sums are exact. With a number such as 2⁻⁵⁴, one right program could find a tie where another doesn't.
+- **An extra check that couldn't run.** `generate.py` also asks each request with its rows stored in another order, and with its `where` split in three. If the reference refuses those, it prints how many answers went without.
 - **Which code is right for a change that's refused for its words.** `changes.py` only checks that its own two models agree on the structure, and that your program gives a code with the same meaning. The written questions check the exact code, and `mutants.py` checks the questions.

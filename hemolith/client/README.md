@@ -126,7 +126,7 @@ print("${done.answer.changed} rows changed")
 Never build a query by pasting values into its text. Put `$name` in the text and send the value beside it, without the `$`.
 
 - `.Plain("…")` is text that takes the type of whatever it meets, so it works for a date, an enum's choice or an ID.
-- `.Value(…)` has a settled type.
+- `.Value(…)` has a settled type. Only a `.Vector(…)` goes as text, so it has to meet a vector field.
 
 ```blood
 let parameters: Vec<hemolith.wire.Parameter> = [

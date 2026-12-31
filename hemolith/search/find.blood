@@ -112,6 +112,32 @@ pub fn find_rows(search: Search, kind: Match, passes: ([u64], mut Vec<bool>) -> 
     }
 }
 
+/// What [[find_rows]] would take, worked out from the index's counts alone.
+@derive(Copy, Eq, Show)
+pub struct Effort {
+    /// It never reads more entries than this about which rows have a word.
+    pub entries: u64
+    /// Rows whose text isn't missing, matching or not.
+    pub rows: u64
+}
+
+pub fn effort_to_find(search: Search, kind: Match) -> Effort needs { TextIndex } fails { Error, ReadFailed } {
+    let words = look_up_words(search)?
+    let entries: u64 = 0
+    match kind {
+        .AnyWord => for w in words.words { entries = entries.saturating_add(w.rows) },
+        .EveryWord => {
+            let first = cost_of(search.groups[by_cost(search, words)[0]], words)
+            // It reads the first group's rows. For each other word, it reads the whole list if that's short enough,
+            // which [[read_for]] decides, or else looks up those rows.
+            let short_enough = first.saturating_mul(LOOK_COST).saturating_add(LOOK_COST - 1)
+            entries = first
+            for w in words.words { entries = entries.saturating_add(std.num.min(w.rows, short_enough)) }
+        },
+    }
+    Effort { entries, rows: words.totals.rows }
+}
+
 /// The score of each of these rows, in the order given, for when something else has already picked
 /// them. `.None` means the row doesn't match.
 pub fn score_rows(search: Search, kind: Match, rows: [u64]) -> Vec<Option<f64>> needs { TextIndex } fails { Error, ReadFailed } {

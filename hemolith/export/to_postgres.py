@@ -20,6 +20,8 @@ TYPES = {"text": "text", "enum": "text", "boolean": "boolean", "int": "bigint", 
          "json": "json", "date": "date", "time": "time", "timestamp": "timestamptz", "reference": "uuid"}
 # `decimal(2)` always has 2 places, and Hemolith keeps up to 28 digits.
 DECIMAL = re.compile(r"decimal\((\d|1\d|2[0-8])\)")
+# Postgres has no type for vectors of its own, so one is a list of 32-bit floats there. Nothing in it says how they're compared.
+VECTOR = re.compile(r"vector\([1-9]\d{0,4}(, (euclidean|dot))?\)")
 # What a table or a field can be called. Anything else could end the quotes around it.
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 
@@ -37,6 +39,8 @@ def name_in(given):
 def type_in(kind):
     if found := DECIMAL.fullmatch(str(kind)):
         return f"numeric(38, {found[1]})"
+    if VECTOR.fullmatch(str(kind)):
+        return "real[]"
     if kind not in TYPES:
         raise Refused(f"export.json has a type that there isn't: {json.dumps(kind)[:100]}")
     return TYPES[kind]
@@ -57,6 +61,9 @@ def columns(field, taken):
     found = f"row->>'{name}'"
     if kind == "bytea":
         return [(name, kind, f"decode({found}, 'hex')")]
+    if kind == "real[]":
+        # Hemolith reads each number as a 64-bit float first, and then rounds it. For a few numbers it isn't the same without that.
+        return [(name, kind, f"translate({found}, '[]', '{{}}')::float8[]::real[]")]
     if field["type"] == "reference" and len(field["to"]) > 1:
         return [(name, kind, f"(row->'{name}'->>'id')::uuid"), (table_column(name, taken), "text", f"row->'{name}'->>'table'")]
     return [(name, kind, f"({found})::{kind}")]

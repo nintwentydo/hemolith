@@ -12,6 +12,7 @@
 /// | `exact.blood`, `arithmetic.blood` | `+ - * /` that never round without saying so |
 /// | `total.blood` | count, sum, min, max and average |
 /// | `dates.blood`, `text.blood`, `json.blood`, `uuid.blood` | reading and printing |
+/// | `vector.blood` | lists of 32-bit floats, for finding what's nearest |
 /// | `key.blood` | key form: bytes that sort the way the values do |
 /// | `row.blood` | row form: a compact row that can lend one field |
 namespace hemolith.value
@@ -40,12 +41,14 @@ pub enum FieldType {
     Timestamp,
     /// The numbers of the tables it can point to. One or more.
     Reference(Vec<u32>),
+    /// How many numbers, 1 to [[MAX_VECTOR]], and how two of them are compared.
+    Vector { length: u32, measure: Measure },
 }
 
 /// A field type without its details. Expressions have a kind too, so a query can be checked
 /// before it reads any rows.
 @derive(Copy, Eq, Show)
-pub enum Kind { Text, Bool, Bytes, Json, Enum, Int, Decimal, Float, Date, Time, Timestamp, Reference }
+pub enum Kind { Text, Bool, Bytes, Json, Enum, Int, Decimal, Float, Date, Time, Timestamp, Reference, Vector }
 
 /// Points at one row. The ID alone says which row, but the table says where to look.
 @derive(Copy, Eq, Show)
@@ -89,6 +92,8 @@ pub enum Value {
     /// Microseconds since 1970-01-01T00:00:00Z.
     Timestamp(i64),
     Reference(RowRef),
+    /// Every number is finite, and none is minus zero. Make one with [[read_vector]] or [[fit]].
+    Vector(Vec<f32>),
 }
 
 pub fn FieldType.kind(t: FieldType) -> Kind {
@@ -105,6 +110,7 @@ pub fn FieldType.kind(t: FieldType) -> Kind {
         .Time => .Time,
         .Timestamp => .Timestamp,
         .Reference(_) => .Reference,
+        .Vector { .. } => .Vector,
     }
 }
 
@@ -124,6 +130,7 @@ pub fn Value.kind(v: Value) -> Option<Kind> {
         .Time(_) => .Some(.Time),
         .Timestamp(_) => .Some(.Timestamp),
         .Reference(_) => .Some(.Reference),
+        .Vector(_) => .Some(.Vector),
     }
 }
 
@@ -147,8 +154,15 @@ pub fn Value.is_same(a: Value, b: Value) -> bool {
         (.Time(x), .Time(y)) => x == y,
         (.Timestamp(x), .Timestamp(y)) => x == y,
         (.Reference(x), .Reference(y)) => x == y,
+        (.Vector(x), .Vector(y)) => same_bits(x, y),
         _ => false,
     }
+}
+
+priv fn same_bits(x: Vec<f32>, y: Vec<f32>) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i].to_bits() != y[i].to_bits() { return false } }
+    true
 }
 
 /// A float as Hemolith keeps it: NaN and infinity are refused, and `-0.0` becomes `0.0`.
@@ -196,6 +210,7 @@ pub fn fit(v: Value, t: FieldType) -> Value fails { Error } {
             if !targets.contains(x.table) { fail bad(.WrongTable) }
             .Reference(x)
         },
+        (.Vector(x), .Vector { length, measure }) => .Vector(fit_vector(x, length, measure)?),
         _ => fail bad(.WrongType),
     }
 }

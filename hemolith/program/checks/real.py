@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 
 import plug as plug_c  # noqa: E402
-from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
+from client import Client, Digits, Incomplete, Refused  # noqa: E402  (this is where they live)
 
 __all__ = ["BadEnd", "Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
 

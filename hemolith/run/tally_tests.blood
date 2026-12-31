@@ -351,8 +351,8 @@ priv fn cut_a_long_tally(watch: TablesWatch) needs { std.sys.Clock, std.sys.Rand
     provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
     let ready = check(request, text, known, Params.new(), 0, anything)?
     let cutoff = Cutoff { until: .Some(1_000_000), stop: .Some(watch.stop) }
-    // The clock is looked at after 1,024 rows and after 2,048. Whoever stops it at one of those looks is noticed at the next.
-    for (what, nth, taken) in [(CutShort.OutOfTime, 1u64, 1_023u64), (.OutOfTime, 2, 2_047), (.Stopped, 1, 2_047), (.Stopped, 2, 3_000)] {
+    // The clock is looked at after 1,024 rows and after 2,048. Whoever stops it at one of those looks is noticed right after it.
+    for (what, nth, taken) in [(CutShort.OutOfTime, 1u64, 1_023u64), (.OutOfTime, 2, 2_047), (.Stopped, 1, 1_023), (.Stopped, 2, 2_047)] {
         reset_watch(watch)
         cut_at_a_look(watch, std.sync.Atomic.new(0u64), ready, cutoff, nth, what, taken)?
     }
@@ -380,8 +380,8 @@ priv fn cut_at_a_look(watch: TablesWatch, looks: std.sync.Atomic<u64>, ready: Re
         let why = if r.problem is .Some(e) { e.code() } else { "" }
         if why != code || r.counts.len() != taken { dbg("$what at look $nth: '$why' after ${r.counts.len()} groups") }
         assert result.is_err() && why == code && r.counts.len() == taken && looks.load(.Relaxed) == nth
-        // That one was stopped when there was nothing left to do but one last look, and making a tally bigger doesn't end with one.
-        if taken == 3_000 { return }
+        // Making a tally bigger only notices at its next look, and it has none after the second.
+        if what is .Stopped && nth == 2 { return }
         reset_watch(watch)
         looks.store(0, .Relaxed)
         let as_wanted = match (try fit_more(mut t, 3_000, cutoff)) { .Err(.OutOfTime) => what is .OutOfTime, .Err(.Stopped) => what is .Stopped, _ => false }

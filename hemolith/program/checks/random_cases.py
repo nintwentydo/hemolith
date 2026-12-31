@@ -20,6 +20,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from over_http import WithoutTextIndexes
 from questions import OVER_HTTP
 from real import WORKSPACE, build
 
@@ -150,7 +151,7 @@ def in_order(dump, two_way):
 
 def ask_here(program, straight, seed, count):
     """One seed, in this process."""
-    generate.Checks, OverHttp.straight = OverHttp, straight
+    generate.Checks, generate.Maker, OverHttp.straight = OverHttp, WithoutTextIndexes, straight
     target = shlex.join([sys.executable, str(HERE / "over_http.py"), "--program", program])
     codes = json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text()) | OVER_HTTP
     with tempfile.NamedTemporaryFile("w", suffix=".json", dir=os.environ.get("CHECK_FOLDER")) as f:
