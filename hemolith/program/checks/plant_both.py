@@ -60,7 +60,7 @@ MISTAKES = [
      look("lied", "users", "--every", "30"), r"databases/\d+ stays with \['log0'(, 'log1')?\], and only"),
     ("a full disk is only found out after the write is in the log",
      [(S + "write.blood", "    s.room_for(pages + FEW, room)?\n", "    let _ = pages\n    let _ = room\n"),
-      (S + "write.blood", "        store.make_room(highest(sealed), store.spare_after(room))?\n        put_pages(s, sealed)?\n        append(", "        put_pages(s, sealed)?\n        append(")],
+      (S + "write.blood", "        store.make_room(highest(sealed), store.spare_after(room))?\n        put_pages(s, sealed, bytes)?\n        append(", "        put_pages(s, sealed, bytes)?\n        append(")],
      look("full", "log", "--every", "2"), f"{BACK}|was only full|can't be opened just now: the disk is full"),
     ("a write that waits for its turn behind a hanging disk forgets its time limit",
      [(T + "layer.blood", "        cutoff.check()?\n        match move (try m.s.inner.begin_within(", "        match move (try m.s.inner.begin_within(")], look("hangs", "log", "--every", "2"), r"with a limit of \d+ ms took"),
