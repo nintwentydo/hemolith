@@ -1371,11 +1371,12 @@ def files_are_closed(server, ann):
 
 
 ANSWERS = {"max_answers_bytes": 64 * MB, "idle_time_ms": 60_000}
-# Linux's C library keeps freed memory for each thread. With this it gives long pieces straight back, so that what the server still takes
-# is what it holds.
-NOTHING_KEPT = {"before": ["env", "MALLOC_MMAP_THRESHOLD_=131072", "MALLOC_TRIM_THRESHOLD_=131072"]}
 # This answer takes a buffer of 8 MB, and 7 MB of that is counted.
 LONG = 8 * MB - 4096
+# How many of those are held in the check of how much memory they take, and how many more are refused. The server keeps up to MOST_KEPT_MB
+# of freed memory as well, and may need 1 MB for each connection. A second copy of each answer has to be more than that, or it could hide
+# there: 36 times 8 MB is 288 MB, and the rest comes to 195 MB.
+UNREAD, REFUSED = 36, 9
 
 
 def ask_and_leave_unread(server, ann, text, path=b"/query", **more):
@@ -1423,18 +1424,20 @@ def answers_nobody_reads(server, ann):
     for s in small:
         s.close()
     total, before = int(c.value("total")), server.memory_now()
-    waiting = [ask_and_leave_unread(server, ann, f"pad 1 {LONG}") for _ in range(30)]
-    until = time.monotonic() + 20
-    while server.held()["running"] or server.log().count("code=answers_busy") < 21:
-        expect(time.monotonic() < until, f"30 long answers with room for 9 hold {server.held()}, and {server.log().count('code=answers_busy')} were refused")
+    waiting = [ask_and_leave_unread(server, ann, f"pad 1 {LONG}") for _ in range(UNREAD + REFUSED)]
+    until = time.monotonic() + 30
+    while server.held()["running"] or server.log().count("code=answers_busy") < REFUSED:
+        expect(time.monotonic() < until, f"{len(waiting)} long answers with room for {UNREAD} hold {server.held()}, and {server.log().count('code=answers_busy')} were refused")
         time.sleep(0.05)
     took, counted = server.memory_now() - before, server.held()["answers"]
-    expect(counted == 9 * 7 * MB, f"9 answers that take 7 MB each past the first count as {counted}")
-    # They're 72 MB. The rest is far less than a second copy of them, and more than 30 connections need.
-    while took > 72 * MB + 30 * MB and time.monotonic() < until:
+    expect(counted == UNREAD * 7 * MB, f"{UNREAD} answers that take 7 MB each past the first count as {counted}")
+    most = (UNREAD * 8 + MOST_KEPT_MB + len(waiting)) * MB
+    while took > most and time.monotonic() < until:
+        # Freed memory goes back after a request.
+        c.value("who")
         time.sleep(0.1)
         took = server.memory_now() - before
-    expect(took <= 72 * MB + 30 * MB, f"9 answers of 8 MB took {took / MB:.0f} MB")
+    expect(took <= most, f"{UNREAD} answers of 8 MB took {took / MB:.0f} MB, and {most / MB:.0f} MB is the most they can with what the server keeps")
     # Nobody waits for them.
     slowest = 0
     for i in range(40):
@@ -1455,9 +1458,9 @@ def answers_nobody_reads(server, ann):
             error = json.loads(body)["error"]
             expect(status == 503 and error["code"] == "answers_busy" and not error["maybe_done"] and "retry-after" in headers, f"got {status} {headers} {error}")
     now = int(c.value("total"))
-    expect(statuses.count(200) == 9 == now - total, f"{statuses.count(200)} writes worked, and {now - total} were saved")
+    expect(statuses.count(200) == UNREAD == now - total, f"{statuses.count(200)} writes worked, and {now - total} were saved")
     all_room_is_free(server)
-    print(f"      9 of 30 answers of 8 MB were held in {took / MB:.0f} MB, and the slowest small request beside them took {slowest * 1000:.0f} ms")
+    print(f"      {UNREAD} of {len(waiting)} answers of 8 MB were held in {took / MB:.0f} MB, and the slowest small request beside them took {slowest * 1000:.0f} ms")
 
 
 def answers_give_room_back(server, ann):
@@ -1961,7 +1964,7 @@ SLOW_ATTACKS = [
     ("every way out gives memory back", leaving_gives_memory_back, {**MEMORY, "structure_reading_bytes": 16 * MB}, 0),
     ("memory comes back", memory_comes_back, {"idle_time_ms": 60_000, "request_time_ms": 20_000, "first_piece_bytes": 8 * MB}, 0),
     ("memory is used again", memory_is_used_again, {}, 0),
-    ("answers that nobody reads", answers_nobody_reads, {**ANSWERS, **NOTHING_KEPT}, 0),
+    ("answers that nobody reads", answers_nobody_reads, {**ANSWERS, "max_answers_bytes": UNREAD * 7 * MB + MB}, 0),
     ("answers give their room back", answers_give_room_back, ANSWERS, 0),
     ("no room for answers", no_room_for_answers, ANSWERS, 0),
     ("lists that nobody reads", lists_nobody_reads, {**ANSWERS, "max_answers_bytes": 64 * MB - MB // 2}, 0),
