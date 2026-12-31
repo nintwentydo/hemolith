@@ -10,7 +10,6 @@ never start, and whole runs are told to stop at bad moments. With --db for one d
 import contextlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -244,7 +243,8 @@ def main():
     finally:
         bench.TOLD.append("done")
         bad += [] if bench.leave_nothing() else ["clearing up"]
-        shutil.rmtree(os.path.join(args.out, "work"), ignore_errors=True)
+        for folder in bench.MINE:
+            bench.delete(folder)
     print(f"WRONG: {', '.join(bad)}" if bad else "Everything was noticed")
     sys.exit(1 if bad else 0)
 

@@ -13,7 +13,7 @@ are our own, and nobody has audited them.
 
 ## Run it
 
-You need Linux with cgroup v2, Docker, Python 3.11 or later, Blood, and a real disk that can clone files (XFS or Btrfs), with about 40 GB free for the
+You need Linux 6.9 or later with cgroup v2, Docker, Python 3.11 or later, Blood, and a real disk that can clone files (XFS or Btrfs), with about 40 GB free for the
 small data.
 
 ```sh
@@ -173,6 +173,10 @@ The tiny data holds the awkward cases: orders and posts that share a time, and f
 in the other two sizes to test anything, so a run checks tiny first, and the oracle refuses to go on if tiny ever loses them.
 
 `trouble.py` makes mistakes on purpose and fails if a check misses one.
+
+The unit tests bring a stand-in for Docker, and don't start if they'd reach the real one. **If you break these tools on purpose to see whether a test
+notices, do it where they can't reach Docker, other programs or your files.** One such mistake once removed every container on a machine. Since then, the
+tools check for themselves that a program, container or folder is their own before they end or delete it, but a mistake can be in that check too.
 
 ## Reading the results
 

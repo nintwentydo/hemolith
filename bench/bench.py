@@ -69,7 +69,12 @@ class Trouble(Exception):
 
 # ---------------------------------------------------------------- programs, and leaving none behind
 
-STARTED = {}  # every program we started, with the name of the container it asked Docker for
+# These tools share a machine with other people's programs, containers and files, and a wrong line here could end or delete those. So the three functions
+# that do it, `kill_group`, `remove` and `delete`, each check for themselves that it's ours, whatever they're asked. Nothing else may do any of it.
+
+STARTED = {}  # every program we started, with a handle that stays its own, and the name of the container it asked Docker for
+RUN = os.urandom(8).hex()  # what our containers are labelled with. Our process number won't do, because Linux gives those out again
+MINE = []  # the working folders that this run made
 TOLD = []  # the signals that told us to stop
 BUSY = []  # while this has something in it, stopping has to wait: a program is being started and we don't know which yet, or results are being saved
 
@@ -85,7 +90,7 @@ def begin(command, **kw):
     BUSY.append(True)
     try:
         p = subprocess.Popen(command, text=True, start_new_session=True, **kw)
-        STARTED[p] = command[command.index("--name") + 1] if command[:2] == ["docker", "run"] else f"baselines-build-{p.pid}" if command[0].endswith("build.sh") else None
+        STARTED[p] = os.pidfd_open(p.pid), command[command.index("--name") + 1] if command[:2] == ["docker", "run"] else f"baselines-build-{p.pid}" if command[0].endswith("build.sh") else None
     finally:
         BUSY.pop()
     if TOLD:
@@ -95,7 +100,7 @@ def begin(command, **kw):
 
 def end(p):
     """Stop a program, and remove the container it asked for. Docker goes on making one when nobody waits for it any more, so we wait until it's there."""
-    name, until = STARTED[p], time.time() + 60
+    name, until = STARTED[p][1], time.time() + 60
     try:
         while name and p.poll() is None and time.time() < until and not containers(name):
             time.sleep(0.2)
@@ -106,13 +111,14 @@ def end(p):
 
 
 def kill_group(p):
+    """End a program and whatever it started, also if it has ended itself. Linux soon gives its number to somebody else's program, but never this handle."""
     with contextlib.suppress(ProcessLookupError):
-        os.killpg(p.pid, signal.SIGKILL)
+        signal.pidfd_send_signal(STARTED[p][0], signal.SIGKILL, None, 4)  # 4 is for its whole group, from Linux 6.9 on
 
 
 def containers(name=""):
     """Our own containers, or the one with this name. Another run's are never in here."""
-    mine = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=baselines.run={os.getpid()}", *(["--filter", f"name=^{name}$"] if name else [])],
+    mine = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=baselines.run={RUN}", *(["--filter", f"name=^{name}$"] if name else [])],
                           capture_output=True, text=True, timeout=STUCK_SECONDS)
     if mine.returncode:
         raise Trouble("failed", f"Docker couldn't say which containers are ours: {mine.stderr.strip()[-200:]}")
@@ -120,16 +126,35 @@ def containers(name=""):
 
 
 def remove(ids):
-    if ids:
-        subprocess.run(["docker", "rm", "-f", "-v", *ids], stdout=subprocess.DEVNULL, timeout=STUCK_SECONDS)
+    """Remove containers of this run. Each one is asked for its own label first, because whatever listed them may be wrong."""
+    others = []
+    for i in ids:
+        asked = subprocess.run(["docker", "container", "inspect", "-f", '{{.Id}} {{index .Config.Labels "baselines.run"}}', i], capture_output=True, text=True, timeout=STUCK_SECONDS)
+        whole, _, run_ = asked.stdout.strip().partition(" ")
+        if asked.returncode == 0 and run_ == RUN:
+            subprocess.run(["docker", "rm", "-f", "-v", whole], stdout=subprocess.DEVNULL, timeout=STUCK_SECONDS)
+        elif asked.returncode == 0:
+            others.append(i)
+    if others:
+        raise Trouble("failed", f"something asked to remove {', '.join(others)}, which this run didn't make. Nothing happened to it, but there's a mistake in these tools")
+
+
+def delete(path):
+    """Delete a folder that this run made, or something in it."""
+    real = os.path.realpath(path)
+    if not any(real == mine or real.startswith(mine + os.sep) for mine in MINE):
+        raise Trouble("failed", f"something asked to delete {path}, which this run didn't make. Nothing happened to it, but there's a mistake in these tools")
+    if os.path.isdir(real):
+        shutil.rmtree(real, ignore_errors=True)
+    elif os.path.exists(real):
+        os.unlink(real)
 
 
 def leave_nothing():
     """End every program and remove every container of this run. Returns whether that worked."""
     for p in STARTED:
-        if p.returncode is None:  # also one that has ended without what it started. Linux keeps its number until we ask how it ended, so nobody else's group can have it
-            with contextlib.suppress(Exception):
-                end(p)
+        with contextlib.suppress(Exception):  # also for one that has ended, because it may not have ended what it started
+            end(p)
     for _ in range(10):  # Docker may still be removing one
         try:
             if not (left := containers()):
@@ -150,8 +175,8 @@ def run(command, seconds=STUCK_SECONDS, check=True, **kw):
     except subprocess.TimeoutExpired:  # and don't wait for it, because a program that waits for the disk can't be killed
         end(p)
         raise Trouble("stopped answering", f"`{' '.join(os.path.basename(w) for w in command[:2])}` wasn't done after {seconds / 60:.0f} minutes") from None
-    if p.returncode:  # it may not have ended what it started
-        kill_group(p)
+    kill_group(p)  # it may not have ended what it started
+    os.close(STARTED.pop(p)[0])
     if check and p.returncode:
         raise Trouble("stopped answering" if p.returncode == HUNG and "driver" in map(os.path.basename, command) else "failed",
                       f"exit code {p.returncode} from {' '.join(os.path.basename(w) for w in command[-6:])}. {(err or '').strip()[-300:]}")
@@ -267,8 +292,11 @@ class Server:
 
     def group(self):
         """Its cgroup, where Linux says what it uses."""
-        pid = capture(["docker", "inspect", "-f", "{{.State.Pid}}", self.name]).strip()
-        return "/sys/fs/cgroup" + text_of(f"/proc/{pid}/cgroup").strip().split("::", 1)[1]
+        pid, whole = capture(["docker", "container", "inspect", "-f", "{{.State.Pid}} {{.Id}}", self.name]).split()
+        path = text_of(f"/proc/{pid}/cgroup").strip().split("::", 1)[1]
+        if whole not in path:  # it has just ended, and somebody else's program has its number
+            raise Trouble("stopped by itself", "its container has gone")
+        return "/sys/fs/cgroup" + path
 
     def move(self, cores):
         run(["docker", "update", "--cpuset-cpus", cores, self.name], stdout=subprocess.DEVNULL)
@@ -361,14 +389,15 @@ class Bench:
     # ------------------------------------------------------------ what's timed, and what it runs on
 
     def build(self):
-        os.makedirs(self.work)
+        os.makedirs(self.work)  # this fails if it's there already, so it's ours
+        MINE.append(os.path.realpath(self.work))
         write(os.path.join(self.work, "passwd"), f"root:x:0:0::/root:/bin/sh\nbench:x:{os.getuid()}:{os.getgid()}::/tmp:/bin/sh\n")  # some servers want to know who they are
         shutil.copytree(HERE, self.tools, ignore=shutil.ignore_patterns("results", "__pycache__"))  # or somebody could change a setting between a check and a timing
         client, image = os.path.join(self.tools, "driver"), ["docker", "images", "-q", "--no-trunc", TOOLS]
         if not capture(image).strip():
             say("building the tools image")
             run(["docker", "build", "-q", "-t", TOOLS, client], MOST_SECONDS["small"], stdout=subprocess.DEVNULL)
-        run([os.path.join(client, "build.sh"), self.args.cache, self.work], MOST_SECONDS["small"], env=os.environ | {"CORES": self.args.work_cores})
+        run([os.path.join(client, "build.sh"), self.args.cache, self.work], MOST_SECONDS["small"], env=os.environ | {"CORES": self.args.work_cores, "RUN": RUN})
         self.run["client"] = folder_id(client, lambda name: not name.endswith("_test.go"))
         self.spec = json.loads(capture([self.driver, "spec"]))
         known, chosen = {d["name"]: d for d in self.spec["databases"] if d["is_database"]}, self.args.db.split(",")
@@ -446,7 +475,7 @@ class Bench:
     def docker(self, db, name, data, cores, memory=MEMORY, more=()):
         """The start of the command for any container of this database."""
         n = str(len(core_list(self.args.server_cores)))
-        a = ["docker", "run", "--name", name, "--label", f"baselines.run={os.getpid()}", "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}", "--memory", str(memory),
+        a = ["docker", "run", "--name", name, "--label", f"baselines.run={RUN}", "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}", "--memory", str(memory),
              "--memory-swap", str(memory), "--shm-size", "1g", "--cpuset-cpus", cores, "--ulimit", "nofile=65536:65536", "--stop-timeout", "120", "-e", f"CORES={n}", "-e", f"GOMAXPROCS={n}",
              "-v", f"{self.tools}/settings:/settings:ro", "-v", f"{self.work}/passwd:/etc/passwd:ro", "-v", f"{data}:/data", *more]
         if db.get("program"):
@@ -514,7 +543,7 @@ class Bench:
                 raise Trouble("failed", f"it has no log at {log}, so its writes would be timed on a clone")
             for path in found:
                 clone = os.path.join(target, os.path.relpath(path, source))
-                run(["rm", "-r", clone])
+                delete(clone)
                 run(["cp", "-a", "--reflink=never", path, clone])
         run(["sync", "-f", target])
         for path in (os.path.join(root, n) for root, _, names in os.walk(target) for n in names):
@@ -523,7 +552,7 @@ class Bench:
         try:
             yield target
         finally:
-            shutil.rmtree(target, ignore_errors=True)
+            delete(target)
 
     def loaded(self, db):
         return os.path.join(self.work, f"{self.size}-{db['name']}")
@@ -601,7 +630,7 @@ class Bench:
             expect(p, "BEGIN", STUCK_SECONDS)
             pids = text_of(os.path.join((server or Server(name)).group(), "cgroup.procs")).split()
             trace = Server(self.name(db, "strace"))
-            tracer = begin(["docker", "run", "--name", trace.name, "--label", f"baselines.run={os.getpid()}", "--pid", "host", "--cap-add", "SYS_PTRACE", "--security-opt", "seccomp=unconfined",
+            tracer = begin(["docker", "run", "--name", trace.name, "--label", f"baselines.run={RUN}", "--pid", "host", "--cap-add", "SYS_PTRACE", "--security-opt", "seccomp=unconfined",
                             "-v", f"{self.work}:/out", TOOLS, "strace", "-f", "-qq", "-e", "trace=fsync,fdatasync",
                             "-o", "/out/flushes.txt", *(x for pid in pids for x in ("-p", pid))], stderr=subprocess.DEVNULL)
             wait_for_trace(pids, tracer)
@@ -979,7 +1008,8 @@ def main(argv=None):
     finally:
         TOLD.append("done")  # from here on, being told to stop mustn't cut off the clearing up
         clean = leave_nothing()
-        shutil.rmtree(os.path.join(args.out, "work"), ignore_errors=True)
+        for folder in MINE:
+            delete(folder)
         with contextlib.suppress(OSError):  # only if there's nothing in it
             os.rmdir(args.out)
     page_ = os.path.join(args.out, "page.md")

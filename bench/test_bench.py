@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,6 +22,26 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench  # noqa: E402
 import oracle  # noqa: E402
 import trouble  # noqa: E402
+
+# No test may reach the real Docker. The runner removes containers, so a mistake in it could remove everybody's. That has happened: a planted mistake took out
+# one filter, and a test that only used the real Docker to find nothing then removed every container on the machine.
+NO_DOCKER = "This is the stand-in for Docker"
+STAND_IN = tempfile.TemporaryDirectory()
+with open(os.path.join(STAND_IN.name, "docker"), "w") as f:  # it has no containers, and can't do anything
+    f.write(f"""#!/bin/sh
+case "$1" in ps) exit 0;; stand-in) echo "{NO_DOCKER}"; exit 0;; esac
+echo "a test asked Docker for: $*" >&2
+exit 97
+""")
+os.chmod(f.name, 0o755)
+os.environ["PATH"] = STAND_IN.name + os.pathsep + os.environ["PATH"]
+os.environ["DOCKER_HOST"] = "unix:///nowhere"  # so the real one couldn't do anything either
+
+
+def setUpModule():
+    found = shutil.which("docker")
+    if found != os.path.join(STAND_IN.name, "docker") or subprocess.run([found, "stand-in"], capture_output=True, text=True).stdout.strip() != NO_DOCKER or os.environ["DOCKER_HOST"] != "unix:///nowhere":
+        raise SystemExit(f"NOT STARTED: these tests would use {found}, which may be the real Docker")
 
 
 def write_csv(folder, name, header, rows):
@@ -224,7 +245,9 @@ class Quiet(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.dir, self.said = folder.name, io.StringIO()
+        self.dir, self.said = os.path.realpath(folder.name), io.StringIO()
+        self.patch(bench, "STARTED", {})
+        self.patch(bench, "MINE", [])
         out = contextlib.redirect_stdout(self.said)
         out.__enter__()
         self.addCleanup(out.__exit__, None, None, None)
@@ -253,11 +276,10 @@ class Programs(Quiet):
 
     def setUp(self):
         super().setUp()
-        self.patch(bench, "STARTED", {})
         self.patch(bench, "TOLD", [])
 
     def docker(self, script):
-        """Put a stand-in for `docker` first in the path."""
+        """Put another stand-in for `docker` first in the path."""
         path = os.path.join(self.dir, "docker")
         with open(path, "w") as f:
             f.write(f"#!{sys.executable}\nimport os, sys, time\n{script}")
@@ -265,6 +287,90 @@ class Programs(Quiet):
         p = patch.dict(os.environ, {"PATH": self.dir + os.pathsep + os.environ["PATH"]})
         p.start()
         self.addCleanup(p.stop)
+
+    def shared_docker(self):
+        """A stand-in with a container of this run between two of other people. It really removes what it's told to. Returns a function that lists what's there."""
+        folder = os.path.join(self.dir, "containers")
+        shutil.rmtree(folder, ignore_errors=True)
+        os.mkdir(folder)
+        for name, run in (("a-theirs", str(os.getpid())), ("b-ours", bench.RUN), ("c-nobodys", "")):  # theirs had our process number before us
+            bench.write(os.path.join(folder, name), run)
+        self.docker(f"""
+asked = sys.argv[1:]
+os.chdir({folder!r})
+if asked[0] == "ps":
+    labels = [a.removeprefix("label=baselines.run=") for a in asked if a.startswith("label=")]
+    print(*[n for n in sorted(os.listdir()) if not labels or open(n).read() in labels], sep="\\n")
+elif asked[:2] == ["container", "inspect"]:
+    print(asked[-1], open(asked[-1]).read())
+elif asked[0] == "rm":
+    for name in asked[3:]:
+        os.unlink(name)
+""")
+        return lambda: sorted(os.listdir(folder))
+
+    def test_somebody_elses_container_stays_even_if_the_filter_is_missing(self):
+        self.patch(bench.time, "sleep")
+        there = self.shared_docker()
+        self.assertTrue(bench.leave_nothing())
+        self.assertEqual(there(), ["a-theirs", "c-nobodys"])
+        there, real = self.shared_docker(), subprocess.run
+        self.patch(bench.subprocess, "run", lambda command, **k: real([w for w in command if w != "--filter" and not w.startswith("label=")], **k))
+        self.assertEqual(bench.containers(), ["a-theirs", "b-ours", "c-nobodys"])  # so it would remove them all
+        self.assertFalse(bench.leave_nothing())
+        self.assertEqual(there(), ["a-theirs", "c-nobodys"])
+        self.assertIn("something asked to remove a-theirs, c-nobodys, which this run didn't make", self.said.getvalue())
+        self.fails("failed", bench.remove, ["a-theirs"])
+        self.assertEqual(there(), ["a-theirs", "c-nobodys"])
+
+    def test_only_folders_that_this_run_made_are_deleted(self):
+        for name in ("work/copy", "work-of-others", "other"):
+            os.makedirs(os.path.join(self.dir, name))
+        bench.write(os.path.join(self.dir, "work", "file"), "x")
+        os.symlink(os.path.join(self.dir, "other"), os.path.join(self.dir, "work", "link"))
+        self.fails("failed", bench.delete, os.path.join(self.dir, "work"))  # nobody has said yet that it's ours
+        bench.MINE.append(os.path.join(self.dir, "work"))
+        for name in ("", "other", "work-of-others", "work/../other", "work/link"):
+            self.fails("failed", bench.delete, os.path.join(self.dir, name))
+        for name in ("work/copy", "work/file", "work"):
+            bench.delete(os.path.join(self.dir, name))
+            self.assertFalse(os.path.exists(os.path.join(self.dir, name)))
+        self.assertEqual(sorted(os.listdir(self.dir)), ["other", "work-of-others"])
+
+    def test_every_container_says_whose_it_is(self):
+        b = bench.Bench(bench.options().parse_args(["HEAD", "--out", self.dir]))
+        self.assertIn(f"--label baselines.run={bench.RUN} ", " ".join(b.docker(SPEC["databases"][0], "n", "d", "0")))
+        self.docker("print(*sys.argv)")
+        build = [os.path.join(bench.HERE, "driver", "build.sh"), self.dir + "/cache", self.dir + "/out"]
+        self.assertIn("--label baselines.run=77 ", bench.capture(build, env=os.environ | {"RUN": "77"}))
+
+    def test_somebody_elses_program_goes_on(self):
+        other = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            mine = bench.begin(["sleep", "60"])
+            gone = bench.begin(["true"])
+            gone.wait()
+            gone.pid = other.pid  # as if Linux had given its number to another program since
+            bench.leave_nothing()
+            self.assertEqual(mine.wait(5), -9)
+            self.assertEqual(other.communicate("still here", timeout=5)[0], "still here")  # one that's being ended can look alive for a moment, but it can't answer
+        finally:
+            other.kill()
+            other.wait()
+
+    def test_a_group_that_isnt_the_containers_is_refused(self):
+        self.docker("print('77 abc')")
+        for path, right in (("/system.slice/docker-abc.scope", True), ("/user.slice/somebody-else.scope", False)):
+            self.patch(bench, "text_of", lambda p: {"/proc/77/cgroup": f"0::{path}\n"}[p])
+            if right:
+                self.assertEqual(bench.Server("x").group(), "/sys/fs/cgroup" + path)
+            else:
+                self.fails("stopped by itself", bench.Server("x").group)
+
+    def test_the_tests_refuse_another_docker(self):
+        self.docker("print('Docker version 99')")
+        with self.assertRaisesRegex(SystemExit, "NOT STARTED: these tests would use .*, which may be the real Docker"):
+            setUpModule()
 
     def test_one_that_takes_too_long_ends_with_all_it_started(self):
         child = "import os, time; pid = os.fork(); print(pid or '', end='', flush=True); time.sleep(60)"
@@ -297,10 +403,9 @@ class Programs(Quiet):
                 else:
                     p = bench.begin([sys.executable, "-c", child], stdout=f)
                     time.sleep(0.5)
-                    self.docker("")
                     self.assertTrue(going(bench.text_of(path)))
-                    bench.leave_nothing()
                     p.wait(5)
+                    bench.leave_nothing()
             time.sleep(0.1)
             self.assertFalse(going(bench.text_of(path)), how)
 
@@ -345,6 +450,8 @@ if sys.argv[1] == "run":
     time.sleep(60)
 elif sys.argv[1] == "ps" and os.path.exists(made):
     print("abc")
+elif sys.argv[1] == "container":
+    print("abc", {bench.RUN!r})
 elif sys.argv[1] == "rm" and sys.argv[-1] == "abc":
     os.unlink(made)
 """)
@@ -362,7 +469,8 @@ elif sys.argv[1] == "rm" and sys.argv[-1] == "abc":
 
     def test_only_our_own_containers_are_removed(self):
         self.patch(bench.time, "sleep")
-        asked, mine = os.path.join(self.dir, "asked"), f"ps -aq --filter label=baselines.run={os.getpid()}"
+        asked, mine = os.path.join(self.dir, "asked"), f"ps -aq --filter label=baselines.run={bench.RUN}"
+        look = 'container inspect -f {{.Id}} {{index .Config.Labels "baselines.run"}} abc'
         for works in (True, False):
             bench.write(asked, "")
             self.docker(f"""
@@ -371,10 +479,12 @@ with open({asked!r}, "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\\n")
 if sys.argv[1] == "ps" and not ({works} and "rm" in said):
     print("abc")
+if sys.argv[1] == "container":
+    print("abcdef", {bench.RUN!r})
 sys.exit(sys.argv[1] == "rm" and not {works})
 """)
             self.assertEqual(bench.leave_nothing(), works)
-            self.assertEqual(bench.text_of(asked).splitlines()[:3], [mine, "rm -f -v abc", mine])
+            self.assertEqual(bench.text_of(asked).splitlines()[:4], [mine, look, "rm -f -v abcdef", mine])
             self.assertEqual("LEFT BEHIND: abc" in self.said.getvalue(), not works)
         self.docker("sys.exit('no such service')")  # so nobody knows
         self.assertFalse(bench.leave_nothing())
@@ -658,7 +768,6 @@ class Runs(Quiet):
         super().setUp()
         self.did = []
         self.patch(bench, "TOLD", [])
-        self.patch(bench, "STARTED", {})
         self.patch(bench, "containers", lambda name="": [])
         self.patch(bench, "machine", lambda folder: a_run()["machine"])
         self.patch(bench.signal, "signal")
@@ -666,6 +775,8 @@ class Runs(Quiet):
 
     def no_program(self, command, *a, **k):
         self.did.append(command)
+        if command[0].endswith("build.sh"):
+            self.assertEqual(k["env"]["RUN"], bench.RUN)
         said = json.dumps(SPEC) if command[-1] == "spec" else "0123456789abcdef\n" if "rev-parse" in command else "image\n"
         if "-o" in command and "build" in command:
             bench.write(command[-1], "program")
@@ -997,6 +1108,7 @@ class Steps(AStep):
         self.assertEqual([c for c in started if c[0] == "docker"], [])
 
     def test_a_copy_has_logs_of_its_own_and_goes_away(self):
+        bench.MINE.append(self.b.work)
         source = self.b.loaded({"name": "a"})
         os.makedirs(source + "/wal")
         for name in ("rows", "log1", "log2", "wal/x"):
@@ -1026,7 +1138,6 @@ class Conversations(AStep):
 
     def setUp(self):
         super().setUp()
-        self.patch(bench, "STARTED", {})
         self.patch(bench, "move_process")
         for name, text in (("memory.max", str(bench.MEMORY)), ("memory.swap.max", "0"), ("memory.peak", "77"), ("cgroup.procs", "1")):
             bench.write(os.path.join(self.dir, name), text)
@@ -1051,6 +1162,7 @@ class Conversations(AStep):
         for flush, code, kind in (("fsync(3) = 0", 0, None), ("fsync(3) = -1 EIO (Input/output error)", 0, "didn't flush every commit"), ("fsync(3) = 0", 1, "failed")):
             def begin(command, flush=flush, **k):
                 if command[0] == "docker":
+                    self.assertIn(f"baselines.run={bench.RUN}", command)
                     bench.write(os.path.join(self.b.work, "flushes.txt"), f"7 {flush}\n" * 5)
                     return real(["true"], **k)
                 return real(command, **k)
