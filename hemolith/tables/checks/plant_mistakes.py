@@ -390,6 +390,31 @@ MISTAKES = [
      "        width *= 2\n", "        width *= 4\n"),
     ("a big sort never looks", "finish.blood",
      "                if sorted.len() % SORTED_AT_ONCE == 0 { cutoff.check()? }\n", ""),
+    # What the third review found that no test noticed
+    ("`finish` never looks between one reference and the next", "finish.blood",
+     "    for i in 0..plan.indexes.len() {\n        cutoff.check()?\n        let .Points(points)", "    for i in 0..plan.indexes.len() {\n        let .Points(points)"),
+    ("`delete` never looks while it reads the rows it was given", "writes.blood",
+     "    for number in numbers {\n        cutoff.check()?\n        let row = RowKey", "    for number in numbers {\n        let row = RowKey"),
+    ("after a save that nobody knows about, reads come from before it", "layer.blood",
+     "        if done is .Ok(_) | .Err(.MaybeSaved(_)) {\n            d[0].phase = .Idle\n            d[0].is_over = true\n        } else { d[0].plan = own }",
+     "        if done is .Ok(_) {\n            d[0].phase = .Idle\n            d[0].is_over = true\n        } else if done is .Err(.MaybeSaved(_)) { d[0].phase = .Idle } else { d[0].plan = own }"),
+    ("a refusal that's kept while a request is open waits for that request's turn", "replies.blood",
+     "    if d.phase is .Open | .Failed { fail refused(\"already_begun\", 0) }\n", ""),
+    ("the full check takes any 16 bytes as a write ID", "check.blood",
+     "value.len() < FINGERPRINT || !hemolith.value.is_v7(id_at(key, 0)) {", "value.len() < FINGERPRINT {"),
+    ("the full check doesn't look at which version of its table a row is from", "check.blood",
+     "    if row.version > t.version || form.is_err() {", "    if form.is_err() {"),
+    ("the full check doesn't look at the form of a row's values", "check.blood",
+     "    if row.version > t.version || form.is_err() {", "    if row.version > t.version {"),
+    ("the full check doesn't look at what's kept with an ID that's been used up", "check.blood",
+     "if key.len() != 16 || !is_empty { c.report(\"bad_used_id\"", "if key.len() != 16 { c.report(\"bad_used_id\""),
+    ("a damaged link is read as a link to nothing", "reads.blood",
+     "        let .Some(across) = across_in(bytes) else { is_bad = true; return false }\n        batch.add_link(",
+     "        let across = across_in(bytes) ?? Across { other: 0, side: 1 }\n        batch.add_link("),
+    # The saving test used to let this one through. Saves would save the root again for nothing, and if that failed, an app would hear that
+    # nobody knows about a write that was safe.
+    ("the store forgets that a tidy-up has told the root how long the log's files are", "../store/tidy.blood",
+     "        d.unsure = 0\n        d.known = known\n", "        d.unsure = 0\n        d.known = Known { sizes: d.known.sizes, reached: known.reached }\n"),
 ]
 
 

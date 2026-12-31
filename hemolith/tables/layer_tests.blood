@@ -370,6 +370,57 @@ test "layer: after a change that failed, nothing can be read until it's undone" 
     }
 }
 
+/// What `structure` gives after a change that failed, when no row can be read.
+priv fn still_answers(m: view Moment, p: u32) needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    assert (try hemolith.run.Rows.highest(p)) == Result<Option<u64>, hemolith.run.ReadError>.Err(fault("must_undo", 0))
+    let known = hemolith.run.Structure.unknown()
+    hemolith.run.Rows.structure(mut known)?
+    assert known.id.number == m.structure().number && [t.name.clone() for t in known.schema.tables()] == ["P", "A", "B"]
+}
+
+priv fn ask_for_the_structure(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.schema.Error, hemolith.run.ChangeError, hemolith.run.ReadError } {
+    let db = database_of([new_table("P", [int_field("n")], [["n"]], .None), new_table("A", [int_field("n")], [], .None), new_table("B", [int_field("n")], [], .None)])?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    {
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let p = number_of_table(schema, "P")
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            let _ = put_row(schema, "A", 1, [])?
+            assert (try hemolith.run.Changes.delete(99, [1], 9, hemolith.run.Cutoff {}, mut [])).is_err()
+            still_answers(m, p)?
+            hemolith.run.Changes.undo()
+            begin_now()?
+            for i in 1u64..=2 { let _ = put_row(schema, "P", i, [("n", .Int(5))])? }
+            assert (try save_it()) is .Err(.UniqueClash { .. })
+            still_answers(m, p)?
+            hemolith.run.Changes.undo()
+            begin_now()?
+            let applied = hemolith.schema.apply(schema, [.DropTable("A"), .DropTable("B")], 777)?
+            // It looks before it starts and before each tree, so by now the first tree has gone.
+            cut_at_look(w, 3, false)
+            assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps, cutoff_of(w))) == Result<(), hemolith.run.ChangeError>.Err(.Stopped)
+            still_answers(m, p)?
+            hemolith.run.Changes.undo()
+            // It really was all undone.
+            begin_now()?
+            let _ = put_row(schema, "A", 1, [])?
+            save_it()?
+        }
+    }
+    check_all_is_well(mut s)?
+}
+
+priv fn with_ask_for_the_structure(w: Watch) needs { std.sys.Random } fails { Error, hemolith.schema.Error, hemolith.run.ChangeError, hemolith.run.ReadError } { provide { std.sys.MemFs, Watching(w) } { ask_for_the_structure(w)? } }
+
+test "layer: after a change that failed, the structure is still the one from before it" {
+    provide { std.sys.Random.Fixed } { with_ask_for_the_structure(new_watch())? }
+}
+
 /// Fields with this much text make a row that takes exactly as many bytes as one can, once its ID is on the end.
 priv fn fullest(schema: hemolith.schema.Schema, given: [(str, hemolith.value.Value)], pointers: [Pointer]) -> Vec<(str, hemolith.value.Value)> fails { hemolith.value.Error } {
     let out = given.to_vec()

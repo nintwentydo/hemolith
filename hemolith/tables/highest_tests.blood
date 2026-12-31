@@ -219,3 +219,39 @@ test "reads: a row or an index entry whose number is damaged is an error" {
         top_now(mut s, .Some(last))?
     }
 }
+
+test "reads: a link whose other end is damaged is an error, and not a link to nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("L", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.Between { a: "a", b: "b" }))])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (p, link, one, tree) = {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            let one: u64 = 0
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                one = put_row(schema, "P", 1, [])?
+                let _ = put_row(schema, "P", 2, [])?
+                let _ = put_row(schema, "L", 11, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))])?
+                save_it()?
+            }
+            (p, index_of(schema, "L", "a"), one, links_tree(std.num.min(index_of(schema, "L", "a"), index_of(schema, "L", "b"))))
+        }
+        // The row at the other end, and which end this one is. Nothing at all can't say that.
+        for (value, is_damaged) in [([0u8; 8].to_vec(), true), ([1u8, 2, 3].to_vec(), true), ([9u8, 0, 0, 0, 0, 0, 0, 0].to_vec(), false)] {
+            meddle(s, tree, both(number_key(one), number_key(1)), .Some(value.clone()))?
+            let m = s.start()?
+            defer m.close()
+            let numbers = hemolith.run.NumberBatch.new()
+            numbers.reset(5)
+            provide { Tables.Stored(m) } {
+                let got = try hemolith.run.Rows.links(link, hemolith.run.RowAt { table: p, number: one }, .None, mut numbers)
+                assert got == (if is_damaged { Result<bool, hemolith.run.ReadError>.Err(fault("damaged_entry", tree)) } else { .Ok(false) })
+            }
+        }
+    }
+}

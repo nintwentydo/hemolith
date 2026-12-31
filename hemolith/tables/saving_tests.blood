@@ -1,19 +1,47 @@
 /// Saving when the disk fails: what an app is told has to match what's there when the database is next opened.
 namespace hemolith.tables
 
-/// What the pretend disk does next. `wrote` has what was there before each write since the last flush that worked.
-priv struct Shaken { flushes: u64, fails_at: u64, keeps: bool, is_full: bool, wrote: Vec<Wrote>, holds: bool, files: Vec<Opened>, steps: Vec<Step> }
-/// `told` is how long the file was when the store last had a reason to look. `grew` is about the time since its last flush.
+/// What the pretend disk does next, and what it knows about the store's files.
+priv struct Shaken {
+    flushes: u64, fails_at: u64, keeps: bool, is_full: bool, holds: bool, steps: Vec<Step>, files: Vec<Opened>,
+    /// What was there before each write since the last flush that worked.
+    wrote: Vec<Wrote>,
+    /// How long a root that was flushed has said that each of the log's files is. They never get shorter, so a later root that says less
+    /// doesn't count. If it did, a store that forgot what it had told the root would have a reason to tell it again.
+    told: (u64, u64),
+    /// Why the store has to save its root again after the next save, if it does.
+    owes: Option<Again>,
+    /// Whether anything has been saved since the database was opened, and whether the last flush was a save's own.
+    has_saved: bool, just_saved: bool,
+}
+/// Since the file was last flushed: whether its length changed, and whether a root was written in it.
 @derive(Copy)
-priv struct Opened { fd: i32, is_log: bool, size: u64, told: u64, grew: bool }
+priv struct Opened { fd: i32, what: What, is_resized: bool, has_root: bool }
+@derive(Copy, Eq)
+priv enum What { Data, Log0, Log1, Other }
 priv struct Wrote { fd: i32, at: u64, was: Vec<u8> }
 
-/// What the pretend disk was asked to do, apart from plain writes.
-///
-/// When one of the log's files gets longer, `FlushGrown` makes that safe before anything goes there. That can be a few saves before
-/// there's something to put there, and `NewPart` is when that happens.
+/// Why the store saves its root again after a save that's safe already.
 @derive(Copy, Eq, Show)
-priv enum Step { FlushLog, FlushGrown, FlushData, NewPart }
+priv enum Again { Opened, TidiedUp, NewPart }
+
+/// What the pretend disk was asked to do, apart from plain writes.
+@derive(Copy, Eq, Show)
+priv enum Step {
+    /// The flush that makes saves safe.
+    FlushLog,
+    /// One of the log's files got longer, which happens before anything goes there. Or it couldn't, and was cut back.
+    FlushGrown,
+    /// The data file, with no root in it. That's the first half of a tidy-up, or a save that has too many pages waiting.
+    FlushPages,
+    /// The data file, with a tidy-up's root in it.
+    FlushRoot,
+    /// The data file, with a root that was written straight after a save's own flush. `why` is `.None` if there was no need for it.
+    FlushAgain { why: Option<Again> },
+    /// Not a flush. A save goes in a part of the log's file that no root has told about. That can be a few saves after the file got
+    /// longer.
+    NewPart,
+}
 
 /// Which flush fails, and what becomes of what it should have saved.
 priv shareable service Shaker {
@@ -30,15 +58,26 @@ priv shareable service Shaker {
     /// `.None` if the flush works. If it fails, this has what to put back.
     fn flush(fd: i32) -> Option<Vec<Wrote>>
     fn flushes() -> u64
-    fn opened(fd: i32, path: str, size: u64)
-    /// A write that ends here, in a file of this size.
-    fn wrote(fd: i32, end: u64, size: u64)
+    fn opened(fd: i32, path: str)
+    /// A write from `at` to `end`, in a file of this size.
+    fn wrote(fd: i32, at: u64, end: u64, size: u64)
+    fn cut(fd: i32)
+    /// Whether a root has been written in this file since its last flush.
+    fn has_root(fd: i32) -> bool
+    /// What a root that has just been flushed says about the log's files.
+    fn tell(sizes: (u64, u64))
     /// Everything since the last plan, in order.
     fn steps() -> Vec<Step>
 }
 
+priv fn new_shaken() -> std.sync.Shared<std.sync.Mutex<Shaken>> {
+    std.sync.Shared.new_mutex<Shaken>(Shaken {
+        flushes: 0, fails_at: 0, keeps: false, is_full: false, holds: false, steps: [], files: [], wrote: [], told: (0, 0), owes: .None, has_saved: false, just_saved: false,
+    })
+}
+
 priv layer Shaking: Shaker {
-    let state: std.sync.Shared<std.sync.Mutex<Shaken>> = std.sync.Shared.new_mutex<Shaken>(Shaken { flushes: 0, fails_at: 0, keeps: false, is_full: false, wrote: [], holds: false, files: [], steps: [] })
+    let state: std.sync.Shared<std.sync.Mutex<Shaken>> = new_shaken()
     let begun: std.sync.Latch = std.sync.Latch.new(1)
     let gone: std.sync.Latch = std.sync.Latch.new(1)
 
@@ -58,46 +97,89 @@ priv layer Shaking: Shaker {
             let rest: Vec<Wrote> = []
             for w in move std.mem.take(mut s.wrote) { if w.fd == fd { own.push(move w) } else { rest.push(move w) } }
             s.wrote = rest
-            for f in mut s.files {
-                if f.fd != fd { continue }
-                s.steps.push(if !f.is_log { .FlushData } else if f.grew { .FlushGrown } else { .FlushLog })
-                f.grew = false
-            }
+            note_flush(mut s, fd)
             if s.flushes != s.fails_at { Option<Vec<Wrote>>.None } else if s.keeps { .Some([]) } else { .Some(own) }
         }
     }
     fn flushes() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.flushes } }
-    fn opened(fd: i32, path: str, size: u64) {
+    fn opened(fd: i32, path: str) {
         std.sync.Shared.with_mutex(state) { mut s =>
+            let what: What = if path.ends_with("/log0") { .Log0 } else if path.ends_with("/log1") { .Log1 } else if path.ends_with("/data") || path.ends_with("/data.new") { .Data } else { .Other }
             s.files.retain { f => f.fd != fd }
-            s.files.push(Opened { fd, is_log: path.contains("/log"), size, told: size, grew: false })
+            s.files.push(Opened { fd, what, is_resized: false, has_root: false })
+            if path.ends_with("/data.new") { s.told = (0, 0) }
+            if what == .Data { s.owes = .Some(.Opened); s.has_saved = false; s.just_saved = false }
         }
     }
-    fn wrote(fd: i32, end: u64, size: u64) {
+    fn wrote(fd: i32, at: u64, end: u64, size: u64) {
         std.sync.Shared.with_mutex(state) { mut s =>
             let is_new = false
             for f in mut s.files {
-                if f.fd != fd || !f.is_log { continue }
-                if end > size { f.size = end; f.grew = true } else if end > f.told { is_new = true }
+                if f.fd != fd { continue }
+                match f.what {
+                    // The page before the roots says what kind of file it is.
+                    .Data => if at >= hemolith.pages.PAGE && at < (1 + hemolith.pages.ROOT_SLOTS) * hemolith.pages.PAGE { f.has_root = true },
+                    .Log0 | .Log1 => if end > size { f.is_resized = true } else { is_new = end > (if f.what == .Log0 { s.told.0 } else { s.told.1 }) },
+                    .Other => {},
+                }
             }
-            if is_new { s.steps.push(.NewPart); for f in mut s.files { f.told = f.size } }
+            if is_new {
+                s.steps.push(.NewPart)
+                if s.owes.is_none() { s.owes = .Some(.NewPart) }
+            }
         }
     }
+    fn cut(fd: i32) { std.sync.Shared.with_mutex(state) { mut s => for f in mut s.files { if f.fd == fd { f.is_resized = true } } } }
+    fn has_root(fd: i32) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.files.any({ f => f.fd == fd && f.has_root }) } }
+    fn tell(sizes: (u64, u64)) { std.sync.Shared.with_mutex(state) { mut s => s.told = (std.num.max(s.told.0, sizes.0), std.num.max(s.told.1, sizes.1)) } }
     fn steps() -> Vec<Step> { std.sync.Shared.with_mutex(state) { mut s => s.steps.clone() } }
+}
+
+/// Works out what this flush is for.
+priv fn note_flush(mut s: Shaken, fd: i32) {
+    for f in mut s.files {
+        if f.fd != fd { continue }
+        let step: Step = match f.what {
+            .Log0 | .Log1 => if f.is_resized { .FlushGrown } else { .FlushLog },
+            .Data => if !f.has_root { .FlushPages } else if s.just_saved { .FlushAgain { why: s.owes } } else { .FlushRoot },
+            // The folder, when a file in it gets its name.
+            .Other => return,
+        }
+        f.is_resized = false
+        f.has_root = false
+        s.steps.push(step)
+        s.just_saved = step == .FlushLog
+        match step {
+            .FlushLog => { s.has_saved = true },
+            .FlushAgain { .. } => { s.owes = .None },
+            // Opening can tidy up too.
+            .FlushRoot => { s.owes = .Some(if s.has_saved { .TidiedUp } else { .Opened }) },
+            .FlushGrown | .FlushPages | .NewPart => {},
+        }
+    }
+}
+
+/// How long the newest root says that the log's files are. The store keeps that among its own bytes in the root.
+priv fn sizes_in_root(data: std.os.Fd) -> (u64, u64) needs { std.sys.Fs } {
+    let slots = hemolith.pages.read_slots(data) catch { _ => { assert false; return (0, 0) } }
+    let .Some(newest) = hemolith.pages.newest_slot(slots) else { return (0, 0) }
+    let .Valid { root } = slots[newest] else { return (0, 0) }
+    // If the store changes what it keeps there, this has to change with it.
+    assert root.extra.len() == 48 && std.bytes.load_u32_le(root.extra, 0) == 1
+    (std.bytes.load_u64_le(root.extra, 24), std.bytes.load_u64_le(root.extra, 32))
 }
 
 /// Files in memory whose flushes can fail.
 priv layer ShakyFs: std.sys.Fs needs { std.sys.Fs, Shaker } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         let fd = std.sys.Fs.open(path, how)?
-        let size = std.sys.Fs.size(fd) catch { e => { std.sys.Fs.close(move fd) ?? {}; fail e } }
-        Shaker.opened(fd.borrow().raw_fd(), path, size)
+        Shaker.opened(fd.borrow().raw_fd(), path)
         fd
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         let size = std.sys.Fs.size(fd)?
         if at + bytes.len > size && Shaker.is_full() { fail std.sys.io(.Other { code: std.os.ENOSPC }, "write") }
-        Shaker.wrote(fd.borrow().raw_fd(), at + bytes.len, size)
+        Shaker.wrote(fd.borrow().raw_fd(), at, at + bytes.len, size)
         let was = std.bytes.Bytes.new()
         let _ = std.sys.Fs.read_at(fd, at, bytes.len, mut was)?
         let old = was.view_of().to_vec()
@@ -105,9 +187,15 @@ priv layer ShakyFs: std.sys.Fs needs { std.sys.Fs, Shaker } {
         Shaker.note(fd.borrow().raw_fd(), at, old)
         std.sys.Fs.write_at(fd, at, bytes)?
     }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        Shaker.cut(fd.borrow().raw_fd())
+        std.sys.Fs.truncate(fd, len)?
+    }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let has_root = Shaker.has_root(fd.borrow().raw_fd())
         let .Some(back) = Shaker.flush(fd.borrow().raw_fd()) else {
             std.sys.Fs.sync(fd, how)?
+            if has_root { Shaker.tell(sizes_in_root(fd)) }
             return
         }
         for i in 0..back.len() {
@@ -125,45 +213,48 @@ priv enum Told { Saved, NotSaved, Maybe }
 
 priv fn told<T>(r: Result<T, hemolith.run.ChangeError>) -> Told { match r { .Ok(_) => .Saved, .Err(.MaybeSaved(_)) => .Maybe, .Err(_) => .NotSaved } }
 
-/// Why the store saves its root again after a save that's safe already.
-@derive(Copy, Eq, Show)
-priv enum Again { Opened, TidiedUp, NewPart }
-
-/// If the flush that failed was for a root like that, this says why there was one. `at` is that flush's number, from 1, and `why` is what
-/// the root already had to say when the plan was made.
-///
-/// Only the data flush straight after the save's own flush counts. Any other is a tidy-up's, and an app never hears about those.
-priv fn saved_again(at: u64, why: Again) -> Option<Again> needs { Shaker } {
-    let next: Option<Again> = .Some(why)
-    // What a data flush would be for if it came now.
-    let now: Option<Again> = .None
-    let (flushes, in_a_row): (u64, u64) = (0, 0)
-    for step in Shaker.steps() {
-        if step == .NewPart { if next.is_none() { next = .Some(.NewPart) }; continue }
-        flushes += 1
-        if flushes == at { return if step == .FlushData { now } else { .None } }
-        match step {
-            .FlushLog => { now = next; next = .None; in_a_row = 0 },
-            .FlushData => {
-                // A tidy-up flushes the data file twice, and nothing else does.
-                in_a_row = if now.is_some() { 0 } else { in_a_row + 1 }
-                now = .None
-                if in_a_row == 2 { next = .Some(.TidiedUp) }
-            },
-            .FlushGrown | .NewPart => {},
-        }
-    }
-    .None
+/// The flush with this number since the last plan, from 1. `.None` if there weren't that many.
+priv fn flush_at(at: u64) -> Option<Step> needs { Shaker } {
+    let flushes = [x for x in Shaker.steps() if x != .NewPart]
+    if at == 0 || at > flushes.len() { .None } else { .Some(flushes[at - 1]) }
 }
 
 /// Requests that a small log can't all hold, so it has to be tidied on the way.
 priv const REQUESTS: u64 = 14
 
+/// How the requests go.
+@derive(Copy, Eq, Show)
+priv enum Course {
+    /// Every third one is more than the log's limit by itself, so that a tidy-up is due as soon as it's saved.
+    Plain,
+    /// The same, but each one first tries to save something big while the disk is full. That leaves its wait to the save that comes
+    /// next. It also tidies up to make room, so then every save is the first after a tidy-up.
+    Fills,
+    /// The log's file gets longer before anything goes in the new part, and a tidy-up tells the root. Later on, saves go in that part.
+    /// The root has nothing new to say about them.
+    GrowsAhead,
+    /// So many pages are waiting that a save has to flush some before it goes in the log.
+    Hurries,
+}
+
+priv fn Course.size(c: Course, n: u64) -> u64 {
+    let thousands: [u64; 14] = [10, 40, 10, 0, 40, 10, 60, 0, 10, 60, 10, 0, 60, 10]
+    if c == .GrowsAhead { thousands[n - 1] * 1000 } else if n % 3 == 0 { 300_000 } else { 40_000 }
+}
+
+priv fn Course.options(c: Course, grows: bool) -> Options {
+    let options = small()
+    if !grows { options.store.log.first_size = 2_097_152 }
+    match c {
+        .Plain | .Fills => {},
+        .GrowsAhead => { options.store.log_limit = 49_152 },
+        .Hurries => { options.store.sessions = 2; options.store.cache_bytes = 524_288; options.store.burst = 65_536; options.store.log_limit = 4_194_304 },
+    }
+    options
+}
+
 /// Runs them all in one layer. Each keeps a reply. Every fourth one is refused, and keeps nothing else.
-///
-/// If `fills`, each one first tries to save something big while the disk is full. That leaves its wait to the save that comes next. It
-/// also tidies up, so then every save is the first after a tidy-up.
-priv fn run_them(schema: hemolith.schema.Schema, fills: bool) -> Vec<Told> needs { hemolith.run.Rows, hemolith.run.Changes, Shaker } fails { hemolith.run.ChangeError } {
+priv fn run_them(schema: hemolith.schema.Schema, course: Course) -> Vec<Told> needs { hemolith.run.Rows, hemolith.run.Changes, Shaker } fails { hemolith.run.ChangeError } {
     let all: Vec<Told> = []
     for n in 1..=REQUESTS {
         let reply = hemolith.run.SavedReply { write: write_key(0, n, 1), reply: [7] }
@@ -173,7 +264,7 @@ priv fn run_them(schema: hemolith.schema.Schema, fills: bool) -> Vec<Told> needs
             all.push(.NotSaved)
             continue
         }
-        if fills {
+        if course == .Fills {
             let _ = put_row(schema, "T", n, [("body", .Text("x".repeat(400_000)))])?
             Shaker.fill(true)
             let big = try hemolith.run.Changes.finish(.Some(reply.clone()), hemolith.run.Cutoff {})
@@ -186,8 +277,7 @@ priv fn run_them(schema: hemolith.schema.Schema, fills: bool) -> Vec<Told> needs
         hemolith.run.Changes.undo()
         if n % 4 == 0 { all.push(told(try hemolith.run.Changes.keep_refusal(reply))); continue }
         if (try begin_now()).is_err() { all.push(.NotSaved); continue }
-        // Some are more than the log's limit by themselves, so that a tidy-up is due as soon as they're saved.
-        let _ = put_row(schema, "T", n, [("body", .Text("y".repeat(if n % 3 == 0 { 300_000 } else { 40_000 })))])?
+        let _ = put_row(schema, "T", n, [("body", .Text("y".repeat(course.size(n))))])?
         let answer = told(try hemolith.run.Changes.finish(.Some(reply), hemolith.run.Cutoff {}))
         if answer == .NotSaved { hemolith.run.Changes.undo() }
         all.push(answer)
@@ -201,9 +291,11 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
     let saved: u64 = 0
     // How often the disk failed while the root was being saved again, for each reason.
     let (opened, tidied_up, new_part): (u64, u64, u64) = (0, 0, 0)
-    for (keeps, grows, fills) in [(false, false, true), (false, true, true), (true, true, true), (false, false, false), (false, true, false)] {
-        let options = small()
-        if !grows { options.store.log.first_size = 2_097_152 }
+    // How often it failed on the data file before the save went in the log: because too many pages were waiting, or in a tidy-up to make
+    // room on a full disk.
+    let (hurried, made_room): (u64, u64) = (0, 0)
+    for (keeps, grows, course) in [(false, false, Course.Fills), (false, true, .Fills), (true, true, .Fills), (false, false, .Plain), (false, true, .Plain), (false, true, .GrowsAhead), (false, false, .Hurries)] {
+        let options = course.options(grows)
         let at: u64 = 1
         while true {
             let ran_out = false
@@ -212,7 +304,7 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
                 {
                     create("/db", options)?
                     let table = new_table("T", [text_field("body")], [], .None)
-                    if !fills {
+                    if course != .Fills {
                         let db = open("/db", options)?
                         defer db.close()
                         let s = db.open_session()?
@@ -223,15 +315,14 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
                     defer db.close()
                     let s = db.open_session()?
                     defer s.close()
-                    if fills { restructure_now(mut s, [table])? }
+                    if course == .Fills { restructure_now(mut s, [table])? }
                     let m = s.start()?
                     defer m.close()
                     Shaker.plan(at, keeps)
-                    all = provide { Tables.Stored(m) } { run_them(m.schema(), fills)? }
+                    all = provide { Tables.Stored(m) } { run_them(m.schema(), course)? }
                     ran_out = Shaker.flushes() < at
                 }
-                // A structure change ends with a tidy-up.
-                let again = saved_again(at, if fills { .TidiedUp } else { .Opened })
+                let failed = flush_at(at)
                 Shaker.plan(0, false)
                 if !ran_out { trouble += 1 }
                 let db = open("/db", options)?
@@ -253,6 +344,11 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
                             .NotSaved => { assert !has_reply },
                             .Maybe => {
                                 maybe += 1
+                                // A save that hasn't gone in the log yet is never there, so this needs no exception.
+                                if failed is .Some(.FlushPages | .FlushRoot) {
+                                    assert !has_reply
+                                    if course == .Hurries { hurried += 1 } else { made_room += 1 }
+                                }
                                 // This disk forgets everything that the failed flush was for. So if the write is there, it was safe
                                 // before that, and the answer should have been yes.
                                 //
@@ -261,9 +357,16 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
                                 // can tell that the log has been wiped or has lost its end, and the store's README has the rule. By then
                                 // the write is safe. But if that flush fails, the store stops, and the app hears that nobody knows. That's
                                 // always a true answer.
-                                assert keeps || !has_reply || again.is_some()
                                 if !keeps && has_reply {
-                                    match again { .Some(.Opened) => { opened += 1 }, .Some(.TidiedUp) => { tidied_up += 1 }, .Some(.NewPart) => { new_part += 1 }, .None => {} }
+                                    match failed {
+                                        .Some(.FlushAgain { why: .Some(.Opened) }) => { opened += 1 },
+                                        .Some(.FlushAgain { why: .Some(.TidiedUp) }) => { tidied_up += 1 },
+                                        .Some(.FlushAgain { why: .Some(.NewPart) }) => { new_part += 1 },
+                                        _ => {
+                                            let _ = dbg("$course, grows $grows: request $n is there, but nobody knew after flush $at, which was $failed")
+                                            assert false
+                                        },
+                                    }
                                 }
                             },
                         }
@@ -275,7 +378,7 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
         }
     }
     assert trouble > 20 && maybe > 10 && saved > 100
-    assert opened > 0 && tidied_up > 0 && new_part > 0
+    assert opened > 0 && tidied_up > 0 && new_part > 0 && hurried > 0 && made_room > 0
 }
 
 /// How the tidy-up in the middle of twenty saves comes about, and whether the log's files have to grow on the way.
@@ -311,7 +414,7 @@ test "saving: a save flushes the log once, and the data file only if the root ha
             let new_parts: u64 = 0
             for n in 1u64..=20 {
                 let sets_it_off = n == 10 && middle == .SetOffByASave
-                let size: u64 = if sets_it_off { 300_000 } else if middle == .AskedAndTheLogGrows { 9000 } else { 100 }
+                let size: u64 = if sets_it_off { 300_000 } else if middle == .AskedAndTheLogGrows { 20_000 } else { 100 }
                 Shaker.plan(0, false)
                 provide { Tables.Stored(m) } {
                     let reply = hemolith.run.SavedReply { write: write_key(0, n, 1), reply: [7] }
@@ -326,16 +429,17 @@ test "saving: a save flushes the log once, and the data file only if the root ha
                 let want: Vec<Step> = []
                 if Shaker.steps().contains(.FlushGrown) { want.push(.FlushGrown) }
                 want.push(.FlushLog)
-                if n == 1 || n == 11 || is_new { want.push(.FlushData) }
+                if n == 1 || n == 11 || n == 16 || is_new { want.push(.FlushAgain { why: .Some(if n == 1 { .Opened } else if n == 11 || n == 16 { .TidiedUp } else { .NewPart }) }) }
                 // That's what a tidy-up flushes.
-                if sets_it_off { want.push(.FlushData); want.push(.FlushData) }
+                if sets_it_off { want.push(.FlushPages); want.push(.FlushRoot) }
                 let flushes = [x for x in Shaker.steps() if x != .NewPart]
                 if flushes != want { let _ = dbg("$middle, save $n: $flushes, and it should be $want") }
                 assert flushes == want
-                if n == 10 && !sets_it_off {
+                // After the second tidy-up, the log goes back to a file that the root knows about.
+                if n == 15 || (n == 10 && !sets_it_off) {
                     Shaker.plan(0, false)
                     other.tidy()?
-                    assert Shaker.steps() == [Step.FlushData, .FlushData]
+                    assert Shaker.steps() == [Step.FlushPages, .FlushRoot]
                 }
             }
             assert (new_parts > 2) == (middle == .AskedAndTheLogGrows)
@@ -344,6 +448,70 @@ test "saving: a save flushes the log once, and the data file only if the root ha
             provide { Tables.Stored(m) } { begin_now()?; save_it()? }
             assert Shaker.steps().is_empty()
         }
+    }
+}
+
+/// Saves one row, and gives what was flushed on the way.
+priv fn save_a_row(m: Moment, id: u64, size: u64) -> Vec<Step> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Shaker } fails { hemolith.run.ChangeError } {
+    Shaker.plan(0, false)
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let _ = put_row(m.schema(), "T", id, [("body", .Text("x".repeat(size)))])?
+        save_it()?
+    }
+    Shaker.steps()
+}
+
+// Were the tidy-up's root not to count as telling anything, saves would save the root again for nothing. And if that failed, an app
+// would hear that nobody knows about a write that was safe.
+test "saving: once a tidy-up has told the root how long the log's files are, saves in them don't save it again" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        // The file gets longer, so that some is kept back, but nothing goes in the new part.
+        assert save_a_row(m, 1, 52_000)? == [Step.FlushGrown, .FlushLog]
+        for id in [2u64, 3] {
+            Shaker.plan(0, false)
+            s.tidy()?
+            assert Shaker.steps() == [Step.FlushPages, .FlushRoot]
+            // The second time, that's in the first file again.
+            assert save_a_row(m, id, if id == 2 { 100 } else { 40_000 })? == [Step.FlushLog, .FlushAgain { why: .Some(.TidiedUp) }]
+        }
+        // This one goes past where the first file used to end.
+        assert save_a_row(m, 4, 30_000)? == [Step.FlushLog]
+        Shaker.plan(0, false)
+        s.tidy()?
+        assert Shaker.steps() == [Step.FlushPages, .FlushRoot]
+    }
+}
+
+test "saving: a log file that can't grow on a full disk is cut back, and that saves nothing" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let options = small()
+        // The data file has room to spare, so only the log has to grow.
+        options.store.step = 524_288
+        create("/db", options)?
+        let db = open("/db", options)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        restructure_now(mut s, [new_table("T", [text_field("body")], [], .None)])?
+        let m = s.start()?
+        defer m.close()
+        let _ = save_a_row(m, 1, 20_000)?
+        // So there's nothing left to tidy up to make room.
+        s.tidy()?
+        Shaker.fill(true)
+        let big = try save_a_row(m, 2, 60_000)
+        Shaker.fill(false)
+        assert big is .Err(.Failed(e)) && e.code == "disk_full"
+        assert Shaker.steps() == [Step.FlushGrown]
+        provide { Tables.Stored(m) } { hemolith.run.Changes.undo() }
+        assert save_a_row(m, 3, 100)? == [Step.FlushLog, .FlushAgain { why: .Some(.TidiedUp) }]
     }
 }
 
@@ -436,6 +604,26 @@ test "saving: when the disk fails, everyone who was waiting hears it, and nobody
         let m = s.start()?
         defer m.close()
         provide { Tables.Stored(m) } { assert rows_text(m.schema(), "T")?.is_empty() }
+    }
+}
+
+test "saving: once nobody knows whether a request was saved, nothing reads from before it" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            let _ = put_row(m.schema(), "T", 1, [("n", .Int(1))])?
+            Shaker.plan(1, false)
+            assert (try save_it()) is .Err(.MaybeSaved(_))
+            // The table is empty in the moment, which would look like an answer.
+            assert (try rows_text(m.schema(), "T")) == Result<Vec<str>, hemolith.run.ReadError>.Err(fault("request_over", 0))
+            assert (try hemolith.run.Rows.highest(number_of_table(m.schema(), "T"))) == Result<Option<u64>, hemolith.run.ReadError>.Err(fault("request_over", 0))
+        }
     }
 }
 
