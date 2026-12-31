@@ -8,6 +8,8 @@ With a WORD it only plants the mistakes with that in their name.
 The pages with examples are the ones in docs/checks/example/. The pages of facts are made here from the source, so they're right until a
 mistake goes in. Nothing here depends on how the guide itself is worded.
 
+Some pages are changed in a way that's fine too, and guide.py mustn't complain about those.
+
 A mistake is only noticed if guide.py makes the right complaint about the right line. What it repeats from the page or from an answer
 doesn't count, because that could have the same words in it. A mistake that can't be planted is a failure too.
 """
@@ -19,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +34,7 @@ sys.path[:0] = [str(CHECKS), str(WORKSPACE / "hemolith/program/checks")]
 import facts  # noqa: E402
 import guide  # noqa: E402
 import refusals  # noqa: E402
+import shell  # noqa: E402
 from real import build  # noqa: E402
 
 PRIVATE = "a-private-name"
@@ -45,6 +49,7 @@ class Mistake:
     new: str
     notice: str  # a pattern for what guide.py has to say
     at: str = ""  # where it has to say so: at the first line of this text. Without it, that's any line that changed.
+    by_reference: bool = False  # whether only the second opinion can notice it
 
 
 SYDNEY = "| number | name | cost | weight |"
@@ -89,6 +94,11 @@ QUERIES = [
     ("no rows after a table", LAST, LAST + "\n*No rows.*\n", r"this answer doesn't belong to a block"),
     ("a number of changes after a table", LAST, LAST + "\n*90 rows changed.*\n", r"this answer doesn't belong to a block"),
     ("a table after no rows", "*No rows.*\n", "*No rows.*\n\n| number |\n| --- |\n| 90 |\n", r"this table isn't the answer to a block"),
+    ("a row that doesn't start with a bar", LAST, LAST + "4 | Brisbane | 700 | 12 |\n", r"this line is part of the table above it"),
+    ("a line of words right after a table", LAST, LAST + "Those are all.\n", r"this line is part of the table above it"),
+    ("another mark after the end of a block", "= $from\norder by number\n```\n", "= $from\norder by number\n```~\n", r"this block takes in the marks on line 17", FROM),
+    ("a list in one row with no order", PERTH, example("select list(number from departures) as v from Warehouse where name = 'Sydney'", "[1, 2, 3]"),
+     r"a list in here has no `order by` inside its brackets", "", True),
     ("too many dashes", SYDNEY + "\n| ---", SYDNEY + "\n| --- | ---", r"there are dashes for 5 columns, and headings for 4"),
     ("a comma too many", "*3 rows changed.*", "*3, rows changed.*", r"this looks like an answer"),
     ("a skip comment away from its block", PERTH, "<!-- not run: a sketch -->\n<!-- data: shipments -->\n\n" + PERTH, r"there's no block on the next line for this comment"),
@@ -101,6 +111,16 @@ QUERIES = [
 
 ASK = "```sh\nask() {"
 APP = '<!-- to: /manage -->\n```json\n{"action"'
+LISTS = """<!-- to: /query -->
+```json
+{"database": "shipping", "query": "select list(number from departures) as v from Warehouse where name = 'Sydney'"}
+```
+
+```json
+{"columns": [{"name": "v", "type": "list(int)"}], "rows": [[[1, 2, 3]]], "changed": 0, "complete": true}
+```
+
+"""
 SKIPPED = "<!-- not run: it never ends -->\n```sh\nwhile true; do sleep 1; done\n"
 
 REQUESTS = [
@@ -116,6 +136,9 @@ REQUESTS = [
     ("a place that isn't there", APP, "<!-- to: /wrong -->\n" + APP, r"<!-- to: /wrong --> needs a json block"),
     ("two places for one request", APP, "<!-- to: /query -->\n" + APP, r"this block has two comments that say <!-- to:", APP),
     ("no order in a JSON request", "select id, cost from Shipment where number = 1", "select id, cost from Shipment", r"no `order by`", '```json\n{"database": "shipping", "query": "select id'),
+    ("a list with no order in a JSON request", "That ID can be used", LISTS + "That ID can be used", r"a list in here has no `order by` inside its brackets", "", True),
+    ("a block for another shell before one for sh", APP, "```bash\nTRIAL=$(mktemp -d)\n```\n\n" + APP, r"no sh block from here on was run, because the block on line 60 wasn't", ASK),
+    ("a sh block that ends with another mark", '"select number from Shipment"}\'\n```\n', '"select number from Shipment"}\'\n```~\n', r"this block takes in the marks on line 74", ASK),
 ]
 
 STOP = "```sh\nkill $!"
@@ -125,10 +148,17 @@ SHELL = [
     ("a pipe that fails in the middle", LOOK, "false | " + LOOK, r"this command failed with 1: hemolith databases data  \(the parts of its pipe gave 1, 0\)", STOP),
     ("a function that fails", LOOK, "show() { false; hemolith databases data; }\nshow\n", r"this command failed with 1: false", STOP),
     ("a chain that fails", LOOK, "hemolith databases nowhere && true\n" + LOOK, r"this command failed with 1: hemolith databases nowhere", STOP),
+    ("a chain that fails before something else", LOOK, "hemolith databases nowhere && true; " + LOOK, r"none of this block was run: it hides it when the first part of this fails: hemolith databases nowhere", STOP),
+    ("a chain that fails inside a function", LOOK, "show() {\n  hemolith databases nowhere && true\n  hemolith databases data\n}\nshow\n", r"none of this block was run: it hides it when", STOP),
+    ("waiting for whatever is there", LOOK, "cp -a nothing copy &\nwait\n" + LOOK, r"none of this block was run: `wait` by itself hides it", STOP),
+    ("job control", LOOK, "set -m\n" + LOOK, r"none of this block was run: what it starts could go on after the check", STOP),
+    ("a block after one that failed", "hemolith create-database data shipping\n", "hemolith create-database data shipping\nfalse\n", r"no sh block from here on was run, because the one on line 5 failed", "```sh\ncurl"),
+    ("a variable that only the caller has", LOOK, 'echo "$ONLY_THE_CALLERS" > two\n' + LOOK, r"the shell ended before its block did", STOP),
     ("a chain with quotes over two lines", LOOK, "false 'one\ntwo' &&\ncat <<'END'\nit's\nEND\n" + LOOK, r"this command failed with 1: false 'one", STOP),
     ("a server that never started", LOOK, "hemolith serve nowhere &\n" + LOOK, r"this command failed with 1: hemolith serve nowhere port=\d+  \(in the background\)", STOP),
-    ("a block that bash can't read", LOOK, LOOK + "if then\nfi\n", r"Bash can't read it, so none of it ran", STOP),
+    ("a block that bash can't read", LOOK, LOOK + "if then\nfi\n", r"none of this block was run: Bash can't read it", STOP),
     ("a port that can't exist", "7654/health", "99999/health", r"there's no port 99999", "```sh\nmkdir"),
+    ("port 0", "serve data &\ncurl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:7654/", "serve data port=0 &\ncurl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:0/", r"there's no port 0\.", "```sh\nmkdir"),
     ("PASSWORD for anything a shell prints", LOOK + "```\n\n```text\nshipping\n", "echo ABCDEFGHIJKLMNOPQRSTUVWXYZ123456\n```\n\n```text\nPASSWORD\n", r"it printed something else", "```text\nPASSWORD"),
 ]
 
@@ -137,9 +167,20 @@ def row(*cells):
     return "| " + " | ".join(cells) + " |\n"
 
 
+# Changes that leave a page right.
+FINE = [
+    Mistake("a block that stops at any trouble", "own-server.md", "mkdir -p ~/trial && cd", "set -eu\nmkdir -p ~/trial && cd", ""),
+    Mistake("words in quotes that the check would refuse", "own-server.md", LOOK, "echo 'a && b; set -m; wait' > two  # a && b; wait\ncat > two <<END\nwait\nEND\n" + LOOK, ""),
+    Mistake("waiting for one thing in the background", "own-server.md", LOOK, "sleep 0.01 &\nwait $!\n" + LOOK, ""),
+    Mistake("a list in one row, in order", "queries.md", PERTH, example("select list(number from departures order by number) as v from Warehouse where name = 'Sydney'", "[1, 2, 3]"), ""),
+]
+
 SETTINGS = row("Setting", "If you leave it out", "What it is")
 LIMITS = row("Limit", "Value", "Name")
 IN_TABLE = ["port", "cache_mb", "time_limit_ms", "connections", "host_name"]
+
+
+ADDRESSES = {"max_body_bytes": "/query", "max_structure_body_bytes": "/structure", "max_manage_body_bytes": "/manage", "hemolith.query.MAX_STRUCTURE_BYTES": "/structure"}
 
 
 def setting_rows():
@@ -152,7 +193,7 @@ def limit_rows():
     names = [name for name in facts.settings() if facts.LIMIT_SETTING.fullmatch(name)]
     names += [f"hemolith.{p}.{name}" for p in facts.LIMITED for name in facts.constants(p) if re.match("MAX_|MIN_", name) and facts.is_public(p, name)]
     amounts = {"hemolith.access.MAX_NAME_BYTES": "128 bytes", "hemolith.schema.MAX_NAME_BYTES": "63 letters"}
-    return "".join(row("x", amounts.get(name) or facts.as_amount(name, *facts.named_values(name).values()), f"`{name}`") for name in names if name not in facts.LEFT_OUT)
+    return "".join(row(f"For `{ADDRESSES[name]}`" if name in ADDRESSES else "x", amounts.get(name) or facts.as_amount(name, *facts.named_values(name).values()), f"`{name}`") for name in names if name not in facts.LEFT_OUT)
 
 
 def fact_pages():
@@ -169,7 +210,8 @@ def fact_pages():
     words = facts.word_lists()
     page = "# Words and more\n\n<!-- list: reserved-words -->\nNot these: " + ", ".join(f"`{w}`" for w in words["reserved-words"]) + ".\n\n<!-- list: types -->\n"
     page += row("Type", "What it holds") + row("---", "---") + "".join(row(f"`{w}(2)`" if w == "decimal" else f"`{w}`", "x") for w in words["types"])
-    page += "\n<!-- list: functions -->\nThese: " + ", ".join(f"`{w}`" for w in words["functions"]) + ".\n\n"
+    page += "\n<!-- list: functions -->\nThese: " + ", ".join(f"`{w}`" for w in words["functions"]) + ".\n\n<!-- list: routes -->\n"
+    page += row("Source", "One row for each") + row("---", "---") + "".join(row(f"`{w}(Shipment, 2)`" if w == "paths" else f"`{w}(Shipment)`", "x") for w in words["routes"]) + "\n"
     page += "See [codes](errors.md), [settings](server.md#settings), [this page](#words-and-more) and [the rules](../AGENTS.md). An AI agent can read this too.\n\nThe end.\n"
     return {"server.md": server, "http.md": http, "errors.md": errors, "words.md": page}
 
@@ -187,12 +229,13 @@ FACTS = [
     ("a setting with a hyphen", "server.md", "`log_mb`, ", "`log_mb`, `extra-setting`, ", r"no setting called extra-setting"),
     ("no table of settings", "server.md", "## Settings", "## The settings", r"one table under ## Settings", "# Settings"),
     ("a table of settings with no rows", "server.md", setting_rows(), "", r"this table has no rows", SETTINGS),
-    ("a wrong limit", "http.md", "| x | 8 MB | `max_body_bytes` |", "| x | 9 MB | `max_body_bytes` |", r"max_body_bytes is something else"),
+    ("a wrong limit", "http.md", "| For `/query` | 8 MB | `max_body_bytes` |", "| For `/query` | 9 MB | `max_body_bytes` |", r"max_body_bytes is something else"),
     ("a wrong constant", "http.md", "| x | 10,000 | `hemolith.wire.MAX_PARAMETERS` |", "| x | 1,000 | `hemolith.wire.MAX_PARAMETERS` |", r"MAX_PARAMETERS is something else"),
+    ("a limit for another address", "http.md", "| For `/structure` | 16 MB |", "| For `/query` | 16 MB |", r"max_structure_body_bytes is for /structure, and this row says: For `/query`"),
     ("bytes as characters", "http.md", "| 128 bytes |", "| 128 characters |", r"hemolith.access.MAX_NAME_BYTES is something else"),
     ("a limit that isn't there", "http.md", "`hemolith.wire.MAX_PARAMETERS`", "`hemolith.wire.MAX_PARAMS`", r"no setting or constant called hemolith.wire.MAX_PARAMS"),
     ("a name that means two limits", "http.md", "`hemolith.wire.MAX_ROW_BYTES`", "`MAX_ROW_BYTES`", r"name of several constants"),
-    ("a setting left out of the limits", "http.md", "| x | 8 MB | `max_body_bytes` |\n", "", r"the limits leave out max_body_bytes", LIMITS),
+    ("a setting left out of the limits", "http.md", "| For `/query` | 8 MB | `max_body_bytes` |\n", "", r"the limits leave out max_body_bytes", LIMITS),
     ("a constant left out of the limits", "http.md", "| x | 10,000 | `hemolith.wire.MAX_PARAMETERS` |\n", "", r"the limits leave out hemolith.wire.MAX_PARAMETERS", LIMITS),
     ("a table of limits with no rows", "http.md", limit_rows(), "", r"this table has no rows", LIMITS),
     ("a code left out", "errors.md", "| `check_failed` | x |\n", "", r"leave out check_failed", "# Codes"),
@@ -206,6 +249,7 @@ FACTS = [
     ("a reserved word with something after it", "words.md", "`select`, ", "`select!`, ", r"it leaves out select and also has select!$"),
     ("a type left out", "words.md", "| `date` | x |\n", "", r"it leaves out date$", "| Type |"),
     ("a decimal that can't be", "words.md", "`decimal(2)`", "`decimal(700)`", r"a decimal can't have that many places", "| Type |"),
+    ("a route with no links", "words.md", "`paths(Shipment, 2)`", "`paths(Shipment, 0)`", r"paths needs a table and a number of links from 1 up", "| Source |"),
     ("a function that isn't there", "words.md", "`avg`", "`avg`, `median`", r"it also has median$"),
     ("a list nobody knows", "words.md", "<!-- list: types -->", "<!-- list: kinds -->", r"no list called kinds"),
     ("a link to a page that isn't there", "words.md", "(errors.md)", "(error.md)", r"leads nowhere: \(error.md\)"),
@@ -254,9 +298,9 @@ def lines_of(text, mistake):
     return range(line_of(changed, start + same), line_of(changed, start + len(mistake.new) - after) + 1)
 
 
-def run(script, program, *words):
+def run(script, program, *words, **more):
     """guide.py's exit code and what it said."""
-    ran = subprocess.run([sys.executable, script, "--program", program, *map(str, words)], capture_output=True, text=True, env={**os.environ, "PRIVATE_WORDS": PRIVATE})
+    ran = subprocess.run([sys.executable, script, "--program", program, *map(str, words)], capture_output=True, text=True, env={**os.environ, "PRIVATE_WORDS": PRIVATE, "ONLY_THE_CALLERS": "x", **more})
     return ran.returncode, ran.stdout + ran.stderr
 
 
@@ -301,11 +345,14 @@ def on_pages(program, folder, mistakes, tally):
             paths[mistake.name] = own / mistake.page
         else:
             whole = {name: own / name for name in shown}
+    for fine in FINE:
+        whole[fine.name] = folder / (re.sub(r"\W+", "-", fine.name) + ".md")
+        whole[fine.name].write_text(plant(shown[fine.page], fine))
     code, said = run(CHECKS / "guide.py", program, *whole.values(), *paths.values())
     for name, path in whole.items():
         tally.right(name, problems_of(said, path), said)
     for mistake in mistakes:
-        tally.look(mistake.name, problems_of(said, paths[mistake.name]), mistake.notice, said, lines_of(shown[mistake.page], mistake))
+        tally.look(mistake.name, problems_of(said, paths[mistake.name]), mistake.notice, said, lines_of(shown[mistake.page], mistake), mistake.by_reference)
     if not re.search(rf"^{len(whole) + len(paths)} pages, .*, [1-9]\d* problems$", said, re.M) or code != 1:
         tally.missed += 1
         print(f"WRONG    guide.py didn't finish, or gave {code}:\n{said[-3000:]}")
@@ -322,6 +369,31 @@ def on_reference(program, folder, tally):
     for page, value in (("1", True), ("[1]", [True]), ('{"a": 2, "a": 1}', {"a": 1})):
         got = guide.second_cell("json", value, page)
         tally.look(f"{page} for {got} in the second opinion", [] if got == page else [f"PROBLEM  guide.py:1  {REFERENCE}: {got}"], re.escape(got), by_reference=True)
+
+
+def on_shell(program, folder, tally):
+    """What a page's shell could do to whoever runs the check, and what it says too late."""
+    theirs = folder / "theirs"
+    theirs.mkdir()
+    (theirs / "marker").write_text("The check mustn't touch this.\n")
+    page = folder / "cleanup.md"
+    page.write_text('# Cleaning up\n\n```sh\nTRIAL=$(mktemp -d)\ncd "$TRIAL\n```\n\n```sh\ncd\nrm -- "$TRIAL/marker"\n```\n')
+    code, said = run(CHECKS / "guide.py", program, page, TRIAL=str(theirs))
+    tally.look("cleaning up after a block that bash can't read", problems_of(said, page), r"no sh block from here on was run, because the one on line 3 failed", said, [8])
+    tally.look("a folder of the caller's", ["PROBLEM  theirs:1  it's still there"] if (theirs / "marker").exists() else [], "still there", "The page removed the caller's file")
+
+    # Something in the background can fail just after its block, so that both come in one piece.
+    (folder / "data").mkdir()
+    own, shell.PATIENCE = shell.Shell(folder / "data", program, shell.free_port()), 2
+    try:
+        own.say("printf 'done\\0failed\\t1\\t1\\tcp\\0done\\0' >&9")
+        time.sleep(0.2)
+        heard = [own.read_until_done(), own.read_until_done()]
+    except TimeoutError as e:
+        heard = [str(e)]
+    finally:
+        own.close()
+    tally.look("a failure just after a block", [f"PROBLEM  shell.py:1  {heard}"], re.escape("[[], [['failed', '1', '1', 'cp']]]"))
 
 
 def on_codes(program, folder, tally):
@@ -357,7 +429,7 @@ def main():
         sys.exit(f"PROBLEM  no mistake has {' or '.join(given.words)} in its name")
     with tempfile.TemporaryDirectory(prefix="hemolith-plant-", dir=os.environ.get("CHECK_FOLDER")) as folder, ThreadPoolExecutor(2) as pool:
         jobs, tallies = [], []
-        for job, *some in [(on_pages, chosen)] if given.words else [(on_pages, chosen), (on_reference,), (on_codes,)]:
+        for job, *some in [(on_pages, chosen)] if given.words else [(on_pages, chosen), (on_reference,), (on_shell,), (on_codes,)]:
             own = Path(folder).resolve() / job.__name__
             own.mkdir()
             tallies.append(Tally())

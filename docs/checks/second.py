@@ -98,7 +98,8 @@ class Second:
     def ask(self, query, parameters):
         """(code, message) of a refusal, or (columns, rows, changed).
 
-        The rows come in groups that tie, as (members, how many of them there are in the answer, whether their order is up to luck)."""
+        The rows come in groups that tie, as (members, how many of them there are in the answer, whether their order is up to luck, whether
+        the order inside one of their lists is)."""
         _, errors, evaluate, _ = self.parts
         why = why_beyond(query)
         if why:
@@ -116,8 +117,8 @@ class Second:
         groups = []
         for members, take in answer.rows.groups:
             rows = [[evaluate.show(v, kind) for v, kind in zip(row, answer.types)] for row in members]
-            is_loose = any(row != rows[0] for row in rows) or any(self.is_loose(v, kind) for row in members for v, kind in zip(row, answer.types))
-            groups.append((rows, take, is_loose))
+            has_loose_list = any(self.is_loose(v, kind) for row in members for v, kind in zip(row, answer.types))
+            groups.append((rows, take, any(row != rows[0] for row in rows), has_loose_list))
         return columns, groups, changed
 
     def is_loose(self, value, kind):

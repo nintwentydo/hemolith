@@ -265,6 +265,8 @@ LIMITED = ("wire", "query", "schema", "value", "access")
 # The settings that a request can run into. The others with a limit are about how busy the server is.
 LIMIT_SETTING = re.compile(r"max_(body|structure_body|manage_body)_bytes|(max_)?time_limit_ms|rows")
 SAYS_SO = "the refusal says what the most is"
+# The limits that are for one address, which their row has to name. No other row can name one.
+ADDRESSES = {"max_body_bytes": "/query", "max_structure_body_bytes": "/structure", "max_manage_body_bytes": "/manage", "hemolith.query.MAX_STRUCTURE_BYTES": "/structure"}
 # The limits that the table can leave out, and why.
 LEFT_OUT = {
     "hemolith.wire.MAX_LISTED": SAYS_SO,
@@ -304,7 +306,7 @@ def check_limits(page, report):
     if rows is None:
         return
     seen = {}
-    for line, (_, shown, cell) in rows:
+    for line, (what, shown, cell) in rows:
         name = re.fullmatch(CODE, cell)
         values = named_values(name[1]) if name else {}
         if not name:
@@ -317,6 +319,8 @@ def check_limits(page, report):
             (full, value), = values.items()
             if not amount_fits(full, value, shown):
                 report.problem(line, f"{name[1]} is something else", shown, as_amount(name[1], value))
+            if set(re.findall(r"/\w+", what)) != ({ADDRESSES[full]} if full in ADDRESSES else set()):
+                report.problem(line, f"{full} is for {ADDRESSES.get(full, 'every address, or for something else')}, and this row says: {what}")
             if full in seen:
                 report.problem(line, f"{full} is on line {seen[full]} too")
             seen.setdefault(full, line)
@@ -430,6 +434,8 @@ def check_lists(page, report):
             here.append(word[1] if word else code)
             if word and word[1] == "decimal" and not (word[2] and word[2].isdecimal() and int(word[2]) <= constant("query", "MAX_DECIMAL_PLACES")):
                 report.problem(after.line, f"a decimal can't have that many places: {code}")
+            if word and word[1] == "paths" and not re.fullmatch(r"\w+, [1-9]\d*", word[2] or ""):
+                report.problem(after.line, f"paths needs a table and a number of links from 1 up: {code}")
         # The table of types can have two rows for one type, such as an enum with a name and one without.
         if after.kind == "prose" and len(set(here)) < len(here):
             report.problem(after.line, f"these are in the list twice: {', '.join(sorted({w for w in here if here.count(w) > 1}))}")
@@ -455,8 +461,8 @@ def without_code(text, with_inline=False):
     """The same text with nothing in its blocks, so every line keeps its number."""
     kept, fence = [], None
     for line in text.split("\n"):
-        mark = re.match(r"^ *(`{3,}|~{3,})", line)
-        if mark and (fence is None or mark[1].startswith(fence)):
+        mark = re.match(r"^ *(`{3,}|~{3,})(.*)", line)
+        if mark and (fence is None or mark[1].startswith(fence) and not mark[2].strip()):
             fence = mark[1] if fence is None else None
             kept.append("")
         else:

@@ -11,7 +11,10 @@ sh blocks start a server, those blocks use that one.
 
 Whatever the check can't place is a problem, so that nobody takes it for checked. A block has to be in ``` marks, less than four spaces
 in, and not in a quote or in HTML. Its answer comes right after it. A comment such as `<!-- not run: it never ends -->` is about the block
-on the next line. If a comment can't be understood, no sh block under the same heading is run.
+on the next line. If a comment can't be understood, no sh block under the same heading is run, and none after that.
+
+If an sh block fails or can't be run, none of the page's later ones are. They could need what it was going to make. The shell only gets a
+few of the caller's variables, and stops at a variable that nothing has set. See shell.py for what a block can't have in it.
 
 Every query is also given to the reference in conformance/, which shares nothing with Hemolith. See second.py.
 
@@ -348,6 +351,8 @@ class Session:
         self.second_made_up, self.write_ids = MadeUp(), set()
         sh = [step.body for step in page.steps if step.kind == "sh"]
         self.has_own_server = shell.runs_a_server(sh)
+        self.broken = None  # the line of the first sh block that failed
+        self.skipped = False  # whether that has kept another from being run
         self.shell = shell.Shell(folder, server.program, shell.free_port() if self.has_own_server else str(server.port)) if sh else None
 
     def ask(self, query, parameters=None):
@@ -430,10 +435,10 @@ class Session:
         if shown.columns is not None and shown.columns != [name for name, _ in columns]:
             return [f"its headings are {as_row([name for name, _ in columns])}"]
         kinds, page_rows = [kind for _, kind in columns], [row for _, row in shown.rows]
-        if len(page_rows) != sum(take for _, take, _ in groups):
-            return [f"it gives {sum(take for _, take, _ in groups)} rows"]
+        if len(page_rows) != sum(take for _, take, *_ in groups):
+            return [f"it gives {sum(take for _, take, *_ in groups)} rows"]
         at = 0
-        for members, take, is_loose in groups:
+        for members, take, is_loose, has_loose_list in groups:
             for row in page_rows[at : at + take]:
                 cells = [tidy_cell(kind, cell) for kind, cell in zip(kinds, row)]
                 hit = next((m for m in members if len(row) == len(m) and all(self.second_made_up.fits(c, second_cell(k, v, c), ids=has_ids(k)) for k, v, c in zip(kinds, m, cells))), None)
@@ -442,7 +447,9 @@ class Session:
                 members = [m for m in members if m is not hit]
             at += take
             if is_loose and not any_order:
-                return ["it says that some of these rows tie, or that a list has no order by, so they could come in another order"]
+                return ["it says that some of these rows tie, so they could come in another order"]
+            if has_loose_list:
+                return ["it says that a list in here has no `order by` inside its brackets, so its values could come in another order"]
         return []
 
     # --- Requests in JSON ---
@@ -482,9 +489,21 @@ class Session:
     # --- Shell blocks ---
 
     def sh(self, step):
+        if self.broken:
+            # It could need a variable or a folder that isn't there now, and nobody knows what it does without.
+            if not self.skipped:
+                self.report.problem(step.line, f"no sh block from here on was run, because the one on line {self.broken} failed")
+            self.skipped = True
+            return
         self.report.count("sh blocks")
         ran = self.shell.run(self.shell.fill_in(self.fill_in_passwords(self.made_up.fill_in(step.body))))
+        if ran.refused:
+            self.report.problem(step.line, f"none of this block was run: {ran.refused}", None, ran.complained or None)
         self.say_failed(step.line, ran.failed, ran.complained)
+        if ran.refused or ran.failed:
+            self.broken = step.line
+        if ran.refused:
+            return
         if step.shown is None:
             if ran.printed.strip():
                 self.report.note(step.line, f"it printed something that the page doesn't show:\n{indented(ran.printed)}")

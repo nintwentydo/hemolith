@@ -21,6 +21,7 @@ class Item:
     text: str = ""
     name: str = ""  # a fence's language, or the word before a comment's colon
     rows: list = field(default_factory=list)  # a table's rows, headings first, as (line, cells)
+    is_unclear: bool = False  # a fence that has no end, or takes in another one
 
 
 @dataclass
@@ -108,16 +109,19 @@ def read_items(page):
     while i < len(lines):
         line, at = lines[i], i + 1
         if re.match(r" {4}| {0,3}\t", line) and line.strip() and not (in_list and LIST_ITEM.match(line)):
-            page.problems.append((at, "this looks like a block, because it's four or more spaces in, and nothing checks those. Put a block between ``` marks, less than four spaces in"))
+            hidden(at, "this looks like a block, because it's four or more spaces in, and nothing checks those. Put a block between ``` marks, less than four spaces in")
         fence = re.match(r"^( *)(`{3,}|~{3,})(.*)$", line)
         if fence:
             indent, end = len(fence[1]), i + 1
-            while end < len(lines) and not re.fullmatch(rf" *{re.escape(fence[2])}[`~]*\s*", lines[end]):
+            while end < len(lines) and not re.fullmatch(rf" *{fence[2]}{fence[2][0]}*\s*", lines[end]):
                 end += 1
+            other = next((n + 1 for n in range(i + 1, end) if re.match(r" *(`{3,}|~{3,})", lines[n])), None)
             if end == len(lines):
                 page.problems.append((at, "this block has no end"))
+            elif other:
+                page.problems.append((at, f"this block takes in the marks on line {other}. If it should end there, that line can only have the same marks as this one"))
             body = "".join(re.sub(rf"^ {{0,{indent}}}", "", x) + "\n" for x in lines[i + 1 : end])
-            page.items.append(Item("fence", at, body, fence[3].strip()))
+            page.items.append(Item("fence", at, body, fence[3].strip(), is_unclear=bool(end == len(lines) or other)))
             i = end + 1
             continue
         plain = line.strip()
@@ -150,6 +154,8 @@ def read_items(page):
                 if len(row) != len(table.rows[0][1]):
                     page.problems.append((n, f"this row has {len(row)} cells, and the table has {len(table.rows[0][1])} columns"))
             page.items.append(table)
+            if i < len(lines) and lines[i].strip() and not re.match(r"^ *(`{3,}|~{3,}|<!--|>)|^#{1,6} ", lines[i]):
+                page.problems.append((i + 1, "this line is part of the table above it. Start it with |, or put an empty line in front of it"))
             continue
         if re.match(r"#{1,6} ", line):
             page.items.append(Item("heading", at, plain))
@@ -261,10 +267,10 @@ def read_comments(page):
     """What the comments say about each block, as {the block's place in page.items: {"to": …, "not run": …}}, and the blocks not to run.
 
     A comment is about the block right under it, with nothing in between but other comments. If one can't be understood, or isn't above
-    a block, it could have been meant to stop something. So no sh block under the same heading is run then.
+    a block, it could have been meant to stop something. So no sh block under the same heading is run then, and none after that.
     """
     items, said, stopped, i = page.items, {}, {}, 0
-    doubts, section, sections = {}, 0, []
+    doubt, section, sections = None, 0, []
     for item in items:
         section += item.kind == "heading"
         sections.append(section)
@@ -297,12 +303,12 @@ def read_comments(page):
         if block is not None:
             said[block] = about
         if unclear:
-            doubts.setdefault(sections[start], unclear[0])
+            doubt = doubt or (sections[start], unclear[0])
             if block is not None:
                 stopped[block] = unclear[0]
     for at, item in enumerate(items):
-        if item.kind == "fence" and item.name == "sh" and sections[at] in doubts and "not run" not in said.get(at, {}):
-            stopped.setdefault(at, doubts[sections[at]])
+        if item.kind == "fence" and item.name == "sh" and doubt and sections[at] >= doubt[0] and "not run" not in said.get(at, {}):
+            stopped.setdefault(at, doubt[1])
     return said, stopped
 
 
@@ -311,6 +317,7 @@ def read(name, text):
     read_items(page)
     said, stopped = read_comments(page)
     items, i, answered = page.items, 0, None  # `answered` is the place after the last answer to an sql block.
+    skipped = None  # the line of the first block that could have been for a shell, and that nobody can run. Later ones could need it.
     while i < len(items):
         item, at = items[i], i
         i += 1
@@ -321,8 +328,15 @@ def read(name, text):
         if item.kind != "fence":
             continue
         about = said.get(at, {})
+        if item.name == "sh" and skipped and "not run" not in about:
+            continue
+        if item.is_unclear:
+            skipped = skipped or item.line
+            continue
         if at in stopped:
             page.problems.append((item.line, f"this block wasn't run, because of the comment on line {stopped[at]}"))
+            if item.name == "sh":
+                skipped = item.line
             if item.name == "sql":
                 i = read_sql_answer(page, i)[1]
             continue
@@ -352,4 +366,9 @@ def read(name, text):
             page.steps.append(Step("json", item.line, item.text, shown, to=about["to"]))
         else:
             page.problems.append((item.line, f"nothing checks this {item.name or 'plain'} block. If it can't be run, put <!-- not run: REASON --> on the line above"))
+            if item.name not in ("json", "text"):
+                skipped = skipped or item.line
+    left = [item.line for at, item in enumerate(items) if skipped and item.kind == "fence" and item.name == "sh" and item.line > skipped and "not run" not in said.get(at, {})]
+    if left:
+        page.problems.append((left[0], f"no sh block from here on was run, because the block on line {skipped} wasn't"))
     return page
