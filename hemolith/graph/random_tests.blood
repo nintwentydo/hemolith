@@ -247,3 +247,52 @@ test "a total that's too big is an error exactly when its pair is wanted" (seed:
     }
     assert too_big > 20 && fine > 500
 }
+
+/// Every start, end and number of steps that `Reachable` gives, and how much work it took.
+priv fn reached_within(source: SortedLinks, p: Pins, most: Option<u64>) -> (Vec<(u64, u64, u64)>, u64) fails { Error } {
+    let walk = Walk.new(.Reachable, pin_of(p.starts), pin_of(p.ends), PLENTY)?
+    if most is .Some(hops) { walk.go_no_further(hops) }
+    let found: Vec<(u64, u64, u64)> = []
+    provide { Links.Sorted(source) } {
+        while walk.next()? {
+            let .Some(a) = walk.answer() else { break }
+            found.push((a.start, a.end, a.hops))
+        }
+    }
+    (found, PLENTY.work - walk.left().work)
+}
+
+test "going no further than some steps gives the answers with that many or fewer, and never takes more work" (seed: u64) {
+    let dropped: u64 = 0
+    for two_way in [false, true] {
+        let d = Dice { state: seed + 4_000 }
+        // Few enough links that some rows are a long way apart, and some have no way back.
+        let made = random_links(mut d, 30, 20 + roll(mut d, 40), seed % 2 == 1, 8)
+        let source = SortedLinks.new(made, two_way)
+        for p in ways_to_pin(rows_of(made)) {
+            let (whole, all_work) = reached_within(source, p, .None)?
+            for most in 0u64..8 {
+                let (found, work) = reached_within(source, p, .Some(most))?
+                let wanted = [x for x in whole if x.2 <= most]
+                if found != wanted { dbg("two_way $two_way, most $most, starts ${p.starts.len()}, ends ${p.ends.len()}: found ${found.len()} of ${wanted.len()}") }
+                assert found == wanted
+                assert work <= all_work
+                dropped += whole.len() - found.len()
+            }
+        }
+    }
+    assert dropped > 100
+}
+
+test "going no further than some steps doesn't read past them" {
+    // A long line, whose way back to its start would take reading all of it.
+    let line = [Link { link: i, start: i, end: i + 1, cost: 1 } for i in 1u64..5_000]
+    for two_way in [false, true] {
+        let source = SortedLinks.new(line, two_way)
+        let (found, work) = reached_within(source, Pins { starts: [1], ends: [] }, .Some(3))?
+        assert found == [(1u64, 2u64, 1u64), (1, 3, 2), (1, 4, 3)]
+        assert work < 40
+        let (none, little) = reached_within(source, Pins { starts: [1], ends: [4_000] }, .Some(3))?
+        assert none.is_empty() && little < 40
+    }
+}

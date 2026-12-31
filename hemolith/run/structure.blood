@@ -540,7 +540,7 @@ priv fn new_default(mut c: Checker, q: Asked, field: str, id: hemolith.query.Exp
 /// a value.
 priv fn value_of(h: Held, cell: Cell) -> Option<hemolith.value.Value> {
     .Some(match cell {
-        .Missing | .List(_) | .Named(_) => return .None,
+        .Missing | .List(_) | .At(_) | .Named(_) => return .None,
         .Bool(x) => .Bool(x),
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),

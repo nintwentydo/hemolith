@@ -55,17 +55,19 @@ priv fn audit<S: Steps + std.Shareable>(c: Cache<S>) -> str {
     let wrong = c.books.with { mut b =>
         let wrong = ""
         let listed: u64 = 0
-        for p in [Place.Free, .Retired, .New, .Main, .Unwritten] {
+        for p in [Place.Free, .Vacant, .Retired, .New, .Main, .Unwritten] {
             let f = b.first(p)
             let n: u64 = 0
             while f != NONE && n <= b.frames.len() {
                 if b.frames[f.to_u64()].place != p { wrong = "a frame is on the wrong list" }
                 let holds = c.frames.head(f).holds(.SeqCst)
-                if p == .Free || p == .Retired {
+                if p == .Free || p == .Vacant || p == .Retired {
                     if holds != EMPTY { wrong = "an unused frame can still be found" }
                 } else if holds == EMPTY || c.frames.find(page_of(holds)) != f { wrong = "a page can't be found, or is there twice" }
                 if b.frames[f.to_u64()].pins > 0 || c.is_looked_at(f, b.ever_open) { wrong = "a frame is in use, and nobody is looking" }
-                f = b.frames[f.to_u64()].after
+                let next = b.frames[f.to_u64()].after
+                if p == .Retired && next != NONE && b.frames[next.to_u64()].ticket <= b.frames[f.to_u64()].ticket { wrong = "the retired frames are out of order" }
+                f = next
                 n += 1
             }
             if n != b.len(p) { wrong = "a list has the wrong length" }

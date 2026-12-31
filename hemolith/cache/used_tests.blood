@@ -1,0 +1,482 @@
+/// A cache takes memory only for frames that have been used, and uses those again before it takes more.
+///
+/// Two separate counts: how many frames have ever had a page copied into them, which is exact, and how much memory Linux
+/// says this process has. Each test has a process of its own, so nothing else is in Linux's count.
+///
+/// The checks of Linux's count fail with `--guard` or a sanitiser. Blood then writes the zeros itself, which takes all the
+/// memory at once.
+namespace hemolith.cache
+
+/// How many frames have ever been written to. Memory starts as zeros, and no page in these checks is all zeros.
+priv fn touched<S>(c: Cache<S>) -> u64 {
+    let n: u64 = 0
+    for f in 0u64..c.frames.heads.len() {
+        let words = c.frames.words_of(f.to_u32())
+        for i in 0u64..hemolith.pages.WORDS { if words[i].load(.Relaxed) != 0 { n += 1; break } }
+    }
+    n
+}
+
+/// How many frames the cache thinks have never been used.
+priv fn unused<S>(c: Cache<S>) -> u64 { c.books.with { mut b => b.len(.Free) } }
+
+/// Bytes, from Linux. `huge` is the part of `all` that it handed over 2 MB at a time.
+@derive(Copy, Show)
+priv struct Taken { all: u64, huge: u64 }
+
+priv const HUGE: u64 = 2 * 1024 * 1024
+
+priv fn taken() -> Taken needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("/proc/self/smaps_rollup", mut text)?
+    let t = Taken { all: 0, huge: 0 }
+    for line in std.text.from_utf8_lossy(text.view_of()).lines() {
+        let all = line.starts_with("Anonymous:")
+        if !all && !line.starts_with("AnonHugePages:") { continue }
+        for word in line.split(" ") {
+            let kb: Option<u64> = try std.num.parse_u64(word)
+            if kb is .Some(n) { if all { t.all = n * 1024 } else { t.huge = n * 1024 } }
+        }
+    }
+    t
+}
+
+/// Checks that Linux handed over at least `least` bytes since `before`, and at most `most` and what it rounds up.
+///
+/// It rounds small blocks up to 4 KB each, and 64 KB is plenty for the few we make. With huge pages, each stretch of used
+/// memory can end partway through 2 MB. There are two stretches: the frames, and the lists that the cache makes first.
+/// Without huge pages none of that is allowed for.
+priv fn weigh(what: str, before: Taken, least: u64, most: u64) needs { std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+    let now = taken()?
+    let grew = now.all.saturating_sub(before.all)
+    let rounding = 64 * 1024 + std.num.min(now.huge, 2 * HUGE)
+    std.sys.Stdio.write_out("$what: Linux gave ${grew / 1024} KB, and ${least / 1024} to ${most / 1024} KB was expected, plus ${rounding / 1024} KB at most for rounding\n")?
+    assert grew >= least
+    assert grew <= most + rounding
+}
+
+test "a 64 MB cache takes memory as its frames are used, and never more than its limit" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let bytes: u64 = 64 * 1024 * 1024
+        let page = page_words(1, 1)?
+        // The first look at this file makes a buffer for it.
+        let _ = taken()?
+        let before = taken()?
+        let heap = std.perf.heap_bytes()
+        let c = Cache.new(Config { bytes, seats: 8 })?
+        defer Cache.close(move c)
+        // What the cache asked for besides the frames' words. This is exact, whatever Linux rounds up to.
+        let frames = c.stats().frames
+        let others = std.perf.heap_bytes() - heap - frames * hemolith.pages.PAGE
+        assert others <= 2 * 1024 * 1024
+        // Counting the frames that were written to would read them all, and then Linux gives no huge pages. So that waits.
+        weigh("empty", before, others / 2, others)?
+        assert unused(c) == frames
+        for (what, want) in [("a quarter used", frames / 4), ("full", frames)] {
+            for p in c.stats().pages.to_u32()..want.to_u32() { assert c.written(c.put(at(p, 1), page.as_view())?) }
+            weigh(what, before, want * hemolith.pages.PAGE, others + want * hemolith.pages.PAGE)?
+            assert unused(c) == frames - want
+        }
+        // As many again, now that every one of them has to make room.
+        for p in 0u32..frames.to_u32() { assert c.written(c.put(at(100_000 + p, 1), page.as_view())?) }
+        assert c.stats().dropped == frames
+        weigh("full, and every page dropped once", before, frames * hemolith.pages.PAGE, bytes)?
+        assert touched(c) == frames
+    }
+}
+
+test "a 64 MB cache stays small while ten pages are written 10,000 times" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let page = page_words(1, 1)?
+        let _ = taken()?
+        let before = taken()?
+        let heap = std.perf.heap_bytes()
+        let c = Cache.new(Config { bytes: 64 * 1024 * 1024, seats: 8 })?
+        defer Cache.close(move c)
+        let others = std.perf.heap_bytes() - heap - c.stats().frames * hemolith.pages.PAGE
+        for n in 0u32..10_000 { assert c.written(c.put(at(n % 10, n), page.as_view())?) }
+        weigh("ten pages written 10,000 times", before, 11 * hemolith.pages.PAGE, others + 11 * hemolith.pages.PAGE)?
+        assert touched(c) == 11
+    }
+}
+
+/// How a few pages come to be written again and again.
+@derive(Copy, Eq, Show)
+priv enum Habit {
+    /// Each is replaced, then saved.
+    Save,
+    /// Each is freed, then put again.
+    Free,
+    /// Each is given up before it's saved.
+    GiveUp,
+    /// Each is read from the file, and freed before the cache could keep it.
+    LateRead,
+}
+
+priv const FEW: u32 = 10
+
+/// Goes over the same few pages in turn.
+priv fn go_over<S: Steps + std.Shareable>(habit: Habit, c: Cache<S>, r: Reader<S>, page: hemolith.pages.PageView, times: u32)
+    needs { std.test.Asserts } fails { Error } {
+    for n in 0u32..times {
+        let a = at(1 + n % FEW, 2 + n)
+        match habit {
+            .Save => assert c.written(c.put(a, page)?),
+            .Free => { c.forget(a.page); assert c.written(c.put(a, page)?) },
+            .GiveUp => { let _ = c.put(a, page)?; c.forget(a.page) },
+            .LateRead => {
+                assert !r.look(a) { _ => {} }
+                c.forget(a.page)
+                r.keep(a, page)
+            },
+        }
+    }
+}
+
+/// Goes over ten pages many more times than there are frames, with a look open on `held` other pages that have been
+/// forgotten. Returns how many frames were ever written to.
+priv fn frames_for(habit: Habit, broken: Rule, held: u32, file: view std.os.Fd) -> u64 needs { std.test.Asserts } fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(300, 2))?
+    defer Cache.close(move c)
+    let looking = c.open_seat()?
+    defer Seat.close(move looking)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let page = page_words(1, 1)?
+    for p in 1..held + 1 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+    let ended: Option<Error> = .None
+    hold_open(looking.reader(file), 1, held) { =>
+        for p in 1..held + 1 { c.forget(p) }
+        ended = (try go_over(habit, c, seat.reader(file), page.as_view(), 1000)).err()
+    }
+    assert ended == .None
+    if habit == .LateRead { assert c.stats().misses == 1000 && c.stats().kept == 0 }
+    assert c.stats().dropped == 0 || broken != .None
+    assert audit(c) == ""
+    assert touched(c) + unused(c) == 300 || broken == .RefusedNotFree
+    touched(c)
+}
+
+test "a few pages written over and over use only a few frames" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        // Replacing a page takes one more frame than there are pages, because the old one goes only once the new one is in.
+        // Each look that's still open holds on to one more.
+        for (habit, least) in [(Habit.Save, 11u64), (.Free, 10), (.GiveUp, 1), (.LateRead, 1)] {
+            for held in [0u32, 1, 2, 3] {
+                let used = frames_for(habit, .None, held, file)?
+                std.sys.Stdio.write_out("$habit with $held looks open: $used frames\n")?
+                assert used == least + held.to_u64()
+            }
+        }
+    }
+}
+
+/// Looks at pages `page` to `last`, each inside the last, and calls `inside` in the middle of them all. Takes a seat for
+/// every eight, so that none is pinned.
+priv fn hold_many<S: Steps + std.Shareable>(c: Cache<S>, file: view std.os.Fd, page: u32, last: u32, inside: () -> ()) {
+    if page > last { inside(); return }
+    let .Ok(seat) = try c.open_seat() else { return }
+    hold_open(seat.reader(file), page, std.num.min(page + 7, last)) { => hold_many(c, file, page + 8, last, inside) }
+    Seat.close(move seat)
+}
+
+/// Writes ten pages in turn, `writes` times in all, with looks open. `held` of them stay open throughout, on pages that have
+/// been forgotten. Another starts on each page just before it's replaced, and lets go `lasts` writes later. Returns how
+/// many frames were ever written to, and how many of the looks that stayed open saw their page change.
+priv fn frames_with_looks(broken: Rule, frames: u64, held: u32, lasts: u64, writes: u64, file: view std.os.Fd) -> (u64, u64)
+    needs { std.test.Asserts } fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(frames, 1 + (held.to_u64() + 7) / 8))?
+    defer Cache.close(move c)
+    let short = c.open_seat()?
+    defer Seat.close(move short)
+    let old = page_words(1, 1)?
+    let page = page_words(2, 2)?
+    for p in 1..held + 1 { assert c.written(c.put(at(p, 1), old.as_view())?) }
+    let looked_at = [c.frames.find(p) for p in 1..held + 1]
+    let ended: Option<Error> = .None
+    let done: u64 = 0
+    let missed = false
+    let changed: u64 = 0
+    hold_many(c, file, 1, held) { =>
+        for p in 1..held + 1 { c.forget(p) }
+        let open: std.VecDeque<Hold> = std.VecDeque.new<Hold>()
+        for w in 0u64..writes {
+            // One starts with each write, so the oldest is over once there are this many.
+            if open.len() == lasts { if open.pop_front() is .Some(hold) { c.let_go(short.n, hold) } }
+            let p = 1000 + (w % 10).to_u32()
+            if w >= 10 && lasts > 0 {
+                let hold = c.grab(short.n, pack(at(p, (w - 10).to_u32())))
+                if hold.frame == NONE { missed = true }
+                open.push_back(hold)
+            }
+            match try c.put(at(p, w.to_u32()), page.as_view()) { .Ok(t) => { let _ = c.written(t); done += 1 }, .Err(e) => ended = .Some(e) }
+        }
+        while open.pop_front() is .Some(hold) { c.let_go(short.n, hold) }
+        for f in looked_at {
+            let seen = if hemolith.pages.PageView.over(c.frames.words_of(f)) is .Some(p) { check(p, 1, 37) } else { Seen.Nothing }
+            if seen != (Seen.Whole { version: 1 }) { changed += 1 }
+        }
+    }
+    assert ended == .None && done == writes && !missed
+    assert audit(c) == ""
+    assert touched(c) + unused(c) == frames
+    (touched(c), changed)
+}
+
+/// A frame for each page, one for each look on a page that has gone, and one to write the next page to. When a page is
+/// replaced, the last short look is on the page that's still there, so it doesn't count.
+priv fn frames_needed(held: u32, lasts: u64) -> u64 { 10 + held.to_u64() + lasts.saturating_sub(1) + 1 }
+
+/// Tries every number of looks that stay open from 0 to 40. `check/looks.py` gets the same answers from the queues alone.
+priv fn stays_small(lasts: u64) needs { std.test.Asserts } fails { Error, std.NotFound, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let used: Vec<u64> = []
+        for held in 0u32..41 {
+            let (n, changed) = frames_with_looks(.None, 300, held, lasts, 10_000, file)?
+            used.push(n)
+            assert n == frames_needed(held, lasts)
+            assert changed == 0
+        }
+        let _ = dbg("0 to 40 looks stay open, others last $lasts writes: $used frames")
+    }
+}
+
+test "however many looks stay open, a small file doesn't grow in memory" { stays_small(0)? }
+
+test "however many looks stay open, a small file doesn't grow in memory: with looks that last 2 writes too" { stays_small(2)? }
+
+test "however many looks stay open, a small file doesn't grow in memory: with looks that last 5 writes too" { stays_small(5)? }
+
+test "with more looks open than there's room to note, the cache takes more memory and nobody sees a page change" { provide { std.sys.MemFs } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    // This many just fit.
+    assert frames_with_looks(.None, 600, 256, 0, 5000, file)? == (frames_needed(256, 0), 0)
+    // These don't, so no frame can be called unused, and free frames get taken instead. That stops at the limit.
+    for held in [257u32, 264, 300] {
+        let (used, changed) = frames_with_looks(.None, 600, held, 0, 5000, file)?
+        let _ = dbg("$held looks open: $used of 600 frames")
+        assert used > frames_needed(held, 0) && changed == 0
+    }
+    // The mistake: trusting the list all the same.
+    assert frames_with_looks(.NoteThemAll, 600, 264, 0, 5000, file)?.1 > 0
+} }
+
+/// Holds up a `put` each time it's armed and has just found a frame in use. `early` is before it goes through the seats. If
+/// not, it's once it has been through the first two.
+struct Overtaken {
+    broken: Rule,
+    early: bool,
+    armed: std.sync.Atomic<bool>,
+    /// How many more steps to let it take.
+    left: std.sync.Atomic<u64>,
+    held_up: std.sync.Semaphore,
+    go_on: std.sync.Semaphore,
+}
+
+fn Overtaken.new(broken: Rule, early: bool) -> Overtaken {
+    Overtaken {
+        broken, early, armed: std.sync.Atomic.new<bool>(false), left: std.sync.Atomic.new<u64>(0),
+        held_up: std.sync.Semaphore.new(0), go_on: std.sync.Semaphore.new(0),
+    }
+}
+
+impl Steps for Overtaken {
+    fn at(s: Self, step: Step) {
+        if step == .StillUsed && s.armed.swap(false, .SeqCst) { s.left.store(if s.early { 1 } else { 3 }, .SeqCst) }
+        // Only the thread that was armed gets here with steps left, because the other waits for it.
+        if step == (if s.early { Step.LetGo } else { .Noting }) && s.left.load(.SeqCst) > 0 && s.left.fetch_sub(1, .SeqCst) == 1 {
+            release(s.held_up)
+            acquire(s.go_on)
+        }
+    }
+    fn skips(s: Self, rule: Rule) -> bool { s.broken == rule }
+}
+
+priv fn put_saved<S: Steps + std.Shareable>(c: Cache<S>, p: u32, sum: u32, page: hemolith.pages.PageView) {
+    if (try c.put(at(p, sum), page)) is .Ok(ticket) { let _ = c.written(ticket) }
+}
+
+/// Writes ten pages in turn, one each time it's called. `n` counts them.
+priv fn write_next<S: Steps + std.Shareable>(c: Cache<S>, mut n: u32, page: hemolith.pages.PageView) {
+    put_saved(c, 100 + n % 10, n, page)
+    n += 1
+}
+
+/// Starts a look at the page that's next to be replaced, and replaces it.
+priv fn look_and_write<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, mut n: u32, page: hemolith.pages.PageView) -> Hold {
+    let hold = c.grab(seat, pack(at(100 + n % 10, n - 10)))
+    write_next(c, mut n, page)
+    hold
+}
+
+/// Writes pages until the next `put` is sure to try a frame that was retired after the count `since`, or `only` that one if
+/// it isn't `NONE`. Returns whether it got there.
+priv fn write_until<S: Steps + std.Shareable>(c: Cache<S>, mut n: u32, page: hemolith.pages.PageView, since: u64, only: u32) -> bool {
+    for _ in 0u32..1000 {
+        let there = c.books.with { mut b =>
+            let f = c.first_retired(b, 0, true)
+            b.first(.Vacant) == NONE && f != NONE && b.frames[f.to_u64()].ticket > since && (only == NONE || f == only)
+        }
+        if there { return true }
+        write_next(c, mut n, page)
+    }
+    false
+}
+
+/// Two threads write a few pages between them. A hundred times, one of them finds a frame in use, and is held up before it
+/// checks the others, for so long that the other thread goes right through the retired ones. Returns how many frames were
+/// ever written to.
+priv fn frames_when_overtaken(broken: Rule) -> u64 needs { std.tasks.Tasks, std.test.Asserts } fails { std.NotFound, Error } {
+    let c = Cache.with_steps(Overtaken.new(broken, true), small(300, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let page = page_words(1, 1)?
+    let n: u32 = 0
+    for _ in 0u32..10 { write_next(c, mut n, page.as_view()) }
+    let times: u64 = 0
+    for round in 0u32..100 {
+        let hold = look_and_write(c, seat.n, mut n, page.as_view())
+        assert hold.frame != NONE
+        // The other thread has to find that frame first.
+        assert write_until(c, mut n, page.as_view(), 0, hold.frame)
+        c.steps.armed.store(true, .SeqCst)
+        let ready = false
+        scope {
+            let other = fork {
+                put_saved(c, 50, round, page.as_view())
+                // It found no frame in use, so nobody has told this thread.
+                if c.steps.armed.swap(false, .SeqCst) { release(c.steps.held_up) }
+            }
+            acquire(c.steps.held_up)
+            if !c.steps.armed.load(.SeqCst) { times += 1 }
+            ready = write_until(c, mut n, page.as_view(), c.books.with { mut b => b.retirements }, NONE)
+            release(c.steps.go_on)
+            other.join_ok()
+        }
+        assert ready
+        c.let_go(seat.n, hold)
+    }
+    assert times == 100
+    assert audit(c) == ""
+    touched(c)
+}
+
+/// The same two threads, but one `put` is overtaken every time it checks. It has already been through the seats of the looks
+/// that start meanwhile, so each time, the next frame it tries is newer and in use. There are plenty of free frames.
+/// Returns whether that `put` worked, and how many times it was overtaken.
+priv fn put_when_always_overtaken(broken: Rule) -> (bool, u64) needs { std.tasks.Tasks, std.test.Asserts } fails { std.NotFound, Error } {
+    let c = Cache.with_steps(Overtaken.new(broken, false), small(300, 3))?
+    defer Cache.close(move c)
+    // Looks go in the first two, which have words for 16. The third is there to hold the `put` up at.
+    let one = c.open_seat()?
+    defer Seat.close(move one)
+    let two = c.open_seat()?
+    defer Seat.close(move two)
+    let three = c.open_seat()?
+    defer Seat.close(move three)
+    let page = page_words(1, 1)?
+    let n: u32 = 0
+    for _ in 0u32..10 { write_next(c, mut n, page.as_view()) }
+    let open: Vec<Hold> = [look_and_write(c, 0, mut n, page.as_view())]
+    assert write_until(c, mut n, page.as_view(), 0, open[0].frame)
+    let times: u64 = 0
+    let ready = true
+    let over = std.sync.Atomic.new<bool>(false)
+    c.steps.armed.store(true, .SeqCst)
+    scope {
+        let other = fork {
+            put_saved(c, 50, 1, page.as_view())
+            c.steps.armed.store(false, .SeqCst)
+            over.store(true, .SeqCst)
+            release(c.steps.held_up)
+        }
+        while true {
+            acquire(c.steps.held_up)
+            if over.load(.SeqCst) { break }
+            times += 1
+            if !write_until(c, mut n, page.as_view(), c.books.with { mut b => b.retirements }, NONE) { ready = false }
+            let hold = look_and_write(c, open.len() / 8, mut n, page.as_view())
+            if hold.frame == NONE || !write_until(c, mut n, page.as_view(), 0, hold.frame) { ready = false }
+            open.push(hold)
+            c.steps.armed.store(true, .SeqCst)
+            release(c.steps.go_on)
+        }
+        other.join_ok()
+    }
+    for i in 0u64..open.len() { c.let_go(i / 8, open[i]) }
+    assert ready
+    assert audit(c) == "" && unused(c) > 200
+    (c.frames.find(50) != NONE, times)
+}
+
+test "other threads can't use up a put's goes while there's a free frame" { provide { std.tasks.PoolTasks } {
+    assert put_when_always_overtaken(.None)? == (true, 2)
+    assert put_when_always_overtaken(.NewerOnce)? == (false, 8)
+} }
+
+test "a put that's overtaken while it checks doesn't take a free frame each time" { provide { std.tasks.PoolTasks } {
+    let used = frames_when_overtaken(.None)?
+    // Without that rule, each time takes one more frame.
+    let more = frames_when_overtaken(.TryNewer)?
+    let _ = dbg("$used frames, and $more when a mistake is planted")
+    // Eleven pages, one look and two puts.
+    assert used <= 14
+    assert more > 100
+} }
+
+test "a planted mistake is noticed: RetiredFirst" { provide { std.sys.MemFs } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    for habit in [Habit.Save, .Free, .GiveUp, .LateRead] { assert frames_for(habit, .RetiredFirst, 0, file)? == 300 }
+} }
+
+test "a planted mistake is noticed: RefusedNotFree" { provide { std.sys.MemFs } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    assert frames_for(.LateRead, .RefusedNotFree, 0, file)? == 300
+} }
+
+/// Writes ten pages in turn. A hundred times, a look starts at a page as it's replaced, and lasts until a write has found its
+/// frame in use. Returns how many frames were ever written to.
+priv fn frames_with_new_looks(broken: Rule) -> u64 needs { std.test.Asserts } fails { std.NotFound, Error } {
+    let c = Cache.with_steps(Tries.new(broken), small(300, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let page = page_words(1, 1)?
+    let n: u32 = 0
+    for _ in 0u32..10 { write_next(c, mut n, page.as_view()) }
+    for round in 0u64..100 {
+        let hold = look_and_write(c, seat.n, mut n, page.as_view())
+        assert hold.frame != NONE && write_until(c, mut n, page.as_view(), 0, hold.frame)
+        write_next(c, mut n, page.as_view())
+        assert c.steps.used.load(.Relaxed) == round + 1
+        c.let_go(seat.n, hold)
+    }
+    assert audit(c) == ""
+    touched(c)
+}
+
+test "a frame that's in use doesn't cost another while there's a retired one that isn't" {
+    // Ten pages, one look, and one to write to.
+    assert frames_with_new_looks(.None)? == 12
+    // The mistake: not going through the other retired frames.
+    assert frames_with_new_looks(.TryRetired)? > 100
+}
+
+test "what a miss writes shares no line of memory with what a hit reads" {
+    // Nothing else notices if this goes wrong, except that hits get slower while other threads put pages.
+    assert std.mem.align_of<Books>() == 128
+    assert std.mem.size_of<std.sync.Mutex<Books>>() % 128 == 0
+}

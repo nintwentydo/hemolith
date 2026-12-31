@@ -984,8 +984,8 @@ test "copying, comparing or hashing something long costs work by its length" {
             ("select count(*) as c from T where one(X).words = one(X).more", 3_000, 3_000),
             ("select max(one(X).words) = '' as c from T", 2_000, 2_000),
             ("select one(X).words as w from T", 2_000, 2_000),
-            // It also compares the first 18 before it drops any, and they're all the same.
-            ("select n from T order by one(X).words limit 1", 2_150, 2_400),
+            // From the second row on, it's compared with the best one so far. They're all the same, so only the first is ever kept.
+            ("select n from T order by one(X).words limit 1", 2_000, 2_020),
             // A copy while it makes the list, one to use again for the next row, and one for the answer.
             ("select list(one(X).words from T) as c from X", 3_990, 4_000),
             // It's hashed for every row, and copied for the only group.
@@ -1037,6 +1037,31 @@ test "a sort stops soon after there's no work left for what it reads" {
         if whole < 60 { dbg("$whole looks for one long comparison") }
         assert whole >= 60
         assert refused_code(try send(store, short, sort_by_text(2), params, Limits { until: .Some(std.sys.Clock.now() + 20), ..PLENTY }, anything)) == "time_limit"
+    }
+}
+
+test "shortcuts: finding the last of the rows that are wanted stops as soon as a sort does" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); ${std.text.join(["insert into T set n = $i" for i in 0..64u64], ";")}")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("p", .Text("z".repeat(64 * 1_024)))
+        // As in the test above, but with a limit it looks for the last of the wanted rows long before it sorts them.
+        let first = "${sort_by_text(64)} limit 63"
+        let .Ok(request) = try hemolith.query.parse(first) else { assert false; return }
+        let before = std.sys.Clock.now()
+        let said = refused_code(try send(store, request, first, params, Limits { until: .Some(std.u64.MAX), work: 8_000, ..PLENTY }, anything))
+        let looks = std.sys.Clock.now() - before
+        if said != "work_limit" || looks > 80 { dbg("$said after $looks looks") }
+        assert said == "work_limit" && looks <= 80
+        // With two rows it's one long comparison to find the last one, and one more to sort them.
+        let two = "${sort_by_text(2)} limit 2"
+        let .Ok(short) = try hemolith.query.parse(two) else { assert false; return }
+        let start = std.sys.Clock.now()
+        assert (try send(store, short, two, params, Limits { until: .Some(std.u64.MAX), ..PLENTY }, anything)).is_ok()
+        let whole = std.sys.Clock.now() - start
+        if whole < 120 { dbg("$whole looks for two long comparisons") }
+        assert whole >= 120
     }
 }
 
@@ -1098,8 +1123,8 @@ test "sorting long values costs work for every comparison" {
             assert more >= least + plain
         }
         // Lists that are packed together when rows are dropped count as well. Each of these 64 holds 64 numbers.
-        // It drops some after 56 rows if it only wants 20, and never if it wants 40.
-        let (drops, keeps) = (least_work(store, "select list(n from T) as l from T order by n limit 20"), least_work(store, "select list(n from T) as l from T order by n limit 40"))
+        // It drops some after 56 rows if it only wants 20, and never if it wants 40. Each row is better than all before it, or it wouldn't be kept.
+        let (drops, keeps) = (least_work(store, "select list(n from T) as l from T order by n desc limit 20"), least_work(store, "select list(n from T) as l from T order by n desc limit 40"))
         let size = 20 * 64 * std.mem.size_of<Cell>() / BYTES_PER_UNIT
         if drops < keeps + size * 3 / 4 { dbg("$drops units if it drops rows, and $keeps if it doesn't. The lists are $size.") }
         assert drops >= keeps + size * 3 / 4
