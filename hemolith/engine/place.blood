@@ -25,6 +25,28 @@ priv const FILES_FOR_NEW: u64 = 48
 /// while it makes more. If far more databases are made than this allows for, that can happen once, and the next start counts them.
 pub fn Engine.files(e: Engine) -> u64 { FILES_BESIDES + FILES_EACH * (e.places.all.with({ mut all => all.len_linear() }) + FILES_FOR_NEW) }
 
+/// Whether the caches of all the databases could take more memory than there is. It's said after the start and after each new database,
+/// and only a program that serves asks for it. The commands don't know which `cache_mb` the server will get.
+fn Engine.warning(e: Engine) -> Option<str> needs { std.sys.Fs } {
+    if !e.has_more.swap(false, .AcqRel) { return .None }
+    let .Some(memory) = hemolith.store.memory_here() else { return .None }
+    let count: u64 = e.places.all.with { mut all =>
+        let n: u64 = 0
+        for i in 0..all.len_linear() { if !all[i].is_removed { n += 1 } }
+        n
+    }
+    too_much_cache(count, e.options.database.store.cache_bytes, memory)
+}
+
+fn too_much_cache(count: u64, each: u64, memory: u64) -> Option<str> {
+    let most = count.saturating_mul(each)
+    if most <= memory { return .None }
+    let databases = if count == 1 { "1 database" } else { "$count databases" }
+    .Some("$databases with cache_mb=${each / MB} can take ${most / MB} MB of memory for busy pages, and there's ${memory / MB} MB here. Start the server with a lower cache_mb, or Linux may stop it once they're busy.")
+}
+
+priv const MB: u64 = 1_048_576
+
 /// In order of number.
 struct Tables { all: Vec<hemolith.server.Numbered> }
 

@@ -72,15 +72,17 @@ def build(source=WORKSPACE, into=None, entry="hemolith.program.main"):
 class Real:
     """A server with a folder of its own, that can be stopped, killed and started again. Use it in a `with`."""
 
-    def __init__(self, program, databases=("shop",), plug=False, slow=None, there=None, **settings):
-        """`there` is a folder that a server has been set up in already, as (the folder it's in, everyone's passwords)."""
+    def __init__(self, program, databases=("shop",), plug=False, slow=None, there=None, pretend_mb=None, **settings):
+        """`there` is a folder that a server has been set up in already, as (the folder it's in, everyone's passwords).
+
+        With `pretend_mb`, the server is told that the computer has that much memory. It can still use more."""
         self.program, self.settings = Path(program).resolve(), settings
         self.folder = there[0] if there else Path(tempfile.mkdtemp(prefix="hemolith-real-", dir=os.environ.get("CHECK_FOLDER"))).resolve()
         self.data, self.process, self.starts = self.folder / "data", None, 0
         # With this, a kill can also take away what wasn't flushed, and `fail_flush` works. See plug.c.
         self.plug, self.sectors_lost = plug_c.build(self.folder) if plug or slow else None, 0
         self.slow = slow  # such as (2000, "databases/"), and then each flush in there takes 2 seconds longer
-        self.env, self.is_mine = {}, not there
+        self.env, self.is_mine, self.pretend_mb = {}, not there, pretend_mb
         # Set `pipe` before a start, and what the server says comes through a pipe. Nobody reads it any more once `is_stuck` is set.
         self.pipe, self.is_stuck = None, False
         if there:
@@ -111,8 +113,13 @@ class Real:
             if self.pipe is not None:
                 self.pipe, out = os.pipe()
                 threading.Thread(target=self.follow, args=(self.pipe, self.log_path), daemon=True).start()
+            before = []
+            if self.pretend_mb is not None:
+                (self.folder / "meminfo").write_text(f"MemTotal: {self.pretend_mb * 1024} kB\n")
+                # Only this server sees it, because it gets its own view of what's mounted where.
+                before = ["unshare", "--map-root-user", "--mount", "sh", "-c", 'mount --bind "$0" /proc/meminfo && exec "$@"', str(self.folder / "meminfo")]
             # If this script is killed, its server goes too. Only the server gets these variables, because `setpriv` can't run with the plug.
-            self.process = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", "env", *(f"{k}={v}" for k, v in env.items()), self.program, "serve", self.data, "port=0",
+            self.process = subprocess.Popen([*before, "setpriv", "--pdeathsig", "KILL", "env", *(f"{k}={v}" for k, v in env.items()), self.program, "serve", self.data, "port=0",
                                              *(f"{k}={v}" for k, v in self.settings.items())], stdout=out, stderr=out)
             if out is not log:
                 os.close(out)

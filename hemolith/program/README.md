@@ -206,10 +206,16 @@ Everything in the folder can only be read by the user who ran `setup`. One progr
 | Setting | If you leave it out | What it is |
 | --- | --- | --- |
 | `port` | `7654` | Where it listens |
-| `cache_mb` | `64` | Memory for each database's busy pages |
+| `cache_mb` | `64` | Memory for each database's busy pages, in MB. See below if you have many databases. |
 | `time_limit_ms` | `30000` | How long a request gets if it doesn't say |
 
 [hemolith/wire/README.md](../wire/README.md) has everything about requests and answers.
+
+**With many databases, lower `cache_mb`.** Every database gets a cache of its own, and they don't share. So 100 databases with the default 64 can take 6,400 MB for their caches alone, and Linux stops a program that takes more memory than there is.
+
+To choose a number, take the memory you can spare, leave a good part of it for the requests, and divide the rest by the number of databases. With a smaller cache, a database that's bigger than it has to read from the disk more often.
+
+If the caches of all the databases could take more than the computer or the container has, the server warns about it in its log, with both figures. It does that when it starts and when a database is made, and it goes on working.
 
 ## If something goes wrong with a database
 

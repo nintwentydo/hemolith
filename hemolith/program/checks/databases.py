@@ -571,6 +571,42 @@ def room_for_files(program):
             check(rooms[there] >= need, f"with {there} databases there's room for {rooms[there]} files, and it can need {need}")
 
 
+def little_memory(program):
+    """If the caches of all the databases could take more memory than there is, the log says so, with both figures. The server works anyway."""
+
+    def warnings(server):
+        time.sleep(1)  # it's said a tenth of a second later at most, and this machine can be busy
+        check(not [line for line in server.odd_lines() if not line.startswith("Warning: ")], f"it said something went wrong: {server.odd_lines()}")
+        return [tuple(map(int, re.search(r"(\d+) databases? with cache_mb=(\d+) can take (\d+) MB .* there's (\d+) MB here.* lower cache_mb", line).groups())) for line in server.odd_lines()]
+
+    with Real(program, ("a", "b"), pretend_mb=64, cache_mb=16) as server:
+        server.start()
+        c = server.client()
+        for name in ("c", "d"):
+            c.manage("create_database", database=name)
+        check(warnings(server) == [], f"four caches of 16 MB fit in 64 MB, and it said {warnings(server)}")
+        c.manage("create_database", database="e")
+        check(warnings(server) == [(5, 16, 80, 64)], f"with a fifth it said {warnings(server)}")
+        c.manage("remove_database", database="a")
+        c.manage("create_database", database="f")
+        c.manage("create_database", database="g")
+        told = warnings(server)
+        # The two were made so soon after each other that there can be one warning for both.
+        check(told[0] == (5, 16, 80, 64) and told[-1] == (6, 16, 96, 64) and len(told) in (2, 3), f"after one more was removed and two were made it said {told}")
+        c.ask("create table T (n int)", database="g")
+        check(server.stop() == 0, "it didn't stop cleanly")
+        made = server.command("create-database", server.data, "h")
+        check("cache_mb" not in made.stderr, f"a command can't know which cache_mb the server gets, and it said {made.stderr}")
+        server.start()
+        check(warnings(server) == [(7, 16, 112, 64)], f"after a new start it said {warnings(server)}")
+        check(server.client().ask("select n from T", database="g")["complete"], "it warned, and then it didn't work")
+        server.stop()
+        server.settings["cache_mb"] = 8
+        server.start()
+        check(warnings(server) == [], f"with a lower cache_mb it still said {warnings(server)}")
+        print("  7 databases and 64 MB of memory: a warning with cache_mb=16, and none with 8")
+
+
 def odd_settings(program):
     """Whatever a setting is, the server either works or says what's wrong with it. It never just crashes."""
     settings = ["port"] + re.findall(r'^        "(\w+)" => (?:s\.|o\.)', (WORKSPACE / "hemolith/program/settings.blood").read_text(), re.M)
@@ -598,7 +634,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, room_for_files, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, room_for_files, little_memory, odd_settings]
 
 
 def main():

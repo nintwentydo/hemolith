@@ -66,6 +66,8 @@ pub struct Engine {
     priv is_stopping: std.sync.Atomic<bool>,
     /// What went wrong lately, for [[Engine.trouble]].
     priv notes: std.sync.Mutex<Vec<Note>>,
+    /// Whether there are more databases since [[Engine.warning]] last looked.
+    priv has_more: std.sync.Atomic<bool>,
     /// Why the small database can't be opened, until it is.
     priv own_trouble: std.sync.Mutex<Option<str>>,
 }
@@ -115,7 +117,7 @@ pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys
         own_tries: std.sync.Mutex.new(OwnTries { tries: Tries { opened_at: std.sys.Clock.now() }, next: .Some(0) }), list: std.sync.Mutex.new(list),
         making: std.sync.Mutex.new([]), prepared: std.sync.Mutex.new(Vec.new_linear<Prepared>()), coming: std.sync.Mutex.new(0),
         is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false),
-        notes: std.sync.Mutex.new([]), own_trouble: std.sync.Mutex.new(.None),
+        notes: std.sync.Mutex.new([]), has_more: std.sync.Atomic.new(true), own_trouble: std.sync.Mutex.new(.None),
     }
     e.fit_places()
     e.open_all()
@@ -248,6 +250,7 @@ fn Engine.fit_places(e: Engine) {
                 let p = Place.new(d.number, d.name)
                 p.is_removed = d.stage != .Ready
                 all.push_linear(move p)
+                e.has_more.store(true, .Release)
             }
         }
         for i in 0..all.len_linear() { if !list.all.any({ d => d.number == all[i].number }) { all[i].is_removed = true } }
@@ -364,6 +367,7 @@ priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys
     place.tries.opened(std.sys.Clock.now())
     place.open.push_linear(std.sync.Shared.new(move opened))
     e.places.all.with { mut all => all.push_linear(move place) }
+    e.has_more.store(true, .Release)
     e.is_made(number)
 }
 

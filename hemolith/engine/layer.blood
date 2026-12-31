@@ -22,10 +22,13 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
     /// Looks after the small database, and says what's wrong with any of them. The others are looked after by the keepers of
     /// [[Engine.look_after]], on several threads. With one thread, a slow disk would hold up every database.
     fn upkeep() fails { hemolith.server.UpkeepError } {
-        let wrong = shared.with { e =>
+        let warning = shared.with { e =>
             e.look_after_own()
-            e.trouble()
+            e.warning()
         }
+        // One call can only tell one thing. Whatever else is wrong is still wrong at the next one, a moment later.
+        if warning is .Some(message) { fail hemolith.server.UpkeepError { message: message.clone(), is_warning: true } }
+        let wrong = shared.with { e => e.trouble() }
         if wrong is .Some(message) { fail hemolith.server.UpkeepError { message: message.clone() } }
     }
 
