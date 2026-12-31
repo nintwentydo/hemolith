@@ -143,7 +143,7 @@ priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Ve
             for k in 0..t.fields.len() { names.push(t.fields[k].name.clone()) }
             fail refuse(mut c, .UnknownField, name.span, "${t.name} has no '${name.text}'. ${suggest(name.text, names)}")
         }
-        let found = loose_expression(mut c, q, sets[i].value)?
+        let found = if f.kind is .Json { for_json(mut c, q, sets[i].value)? } else { loose_expression(mut c, q, sets[i].value)? }
         values[f.slot.to_u64()] = fit(mut c, q, move found, type_of(f.kind), "${t.name}.${f.name}")?
         order.push(f.slot.to_u32())
     }
@@ -181,7 +181,7 @@ priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -
             // An ID already says which table it's from.
             let own: Vec<u32> = match found.kind {
                 .Row(ts) => ts.clone(),
-                .Id(ts) => ts.clone(),
+                .Id(ts) | .TableAndId(ts) => ts.clone(),
                 _ => [],
             }
             if !own.is_empty() && is_subset(own, targets) { return found.node }

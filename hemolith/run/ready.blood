@@ -21,6 +21,8 @@ pub struct Ready {
     priv named: Vec<u32>,
     /// The ones of those whose rows the login can't read.
     priv unseen: Vec<u32>,
+    /// Every table that the login can't see at all, in order of their numbers.
+    priv hidden: Vec<u32>,
     priv known: view Structure,
     /// The enum types and tables that messages and answers need, once the structure has changed.
     priv next: Option<hemolith.schema.Schema>,
@@ -76,6 +78,7 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
     if seen.len() != ready.needs.len() {
         fail refusal(.MissingPermission, .None, "This delete also reaches rows in a table that this login can't use, so it isn't allowed. Nothing was changed.")
     }
+    ready.hidden = move hidden
     allowed(move ready, may)
 }
 
@@ -96,7 +99,7 @@ priv fn make_ready(move c: Checker, move result: Result<(Vec<Step>, Option<hemol
             let levels: u64 = 1
             for i in 0..plan.loops.len() { levels = std.num.max(levels, plan.loops[i].level.to_u64() + 1) }
             let has_sets = uses_sets(plan, steps)
-            Ready { plan, steps, needs, named, unseen: [], known, next, changes, shortcuts, levels, has_sets }
+            Ready { plan, steps, needs, named, unseen: [], hidden: [], known, next, changes, shortcuts, levels, has_sets }
         },
         .Err(_) => {
             let Checker { problem, .. } = move c

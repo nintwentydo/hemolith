@@ -129,7 +129,7 @@ priv fn run_reads(ready: Ready, mut r: Runner, limits: Limits) -> Answer needs {
         let .Read(s) = ready.steps[i] else { break }
         check_time(mut r, 1)?
         let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
-        if i + 1 == last { return make_answer(mut r, s, ready.known.schema, move k, rows)? }
+        if i + 1 == last { return make_answer(mut r, s, ready.known.schema, ready.hidden, move k, rows)? }
         let_go(mut r, keeper_weight(k))
         end_step(mut r)
     }

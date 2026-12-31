@@ -25,9 +25,9 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
     for i in 0..s.columns.len() {
         let f = expression(mut c, q, s.columns[i].value)?
         plain(mut c, q, f, "a column")?
-        if s.distinct { sortable(mut c, q, f, "distinct")? }
+        if s.distinct { different(mut c, q, f, "distinct")? }
         let heading = q.request.heading(s.columns[i])
-        columns.push(f.node)
+        columns.push(shown_node(mut c, f))
         names.push(Heading { name: heading.clone(), kind: f.kind.clone() })
         headings.push(Column { heading, kind: f.kind.clone() })
     }
@@ -83,6 +83,9 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
     }
 }
 
+/// What to work out for something that's going to be shown.
+priv fn shown_node(mut c: Checker, f: Found) -> u32 { if f.kind is .TableAndId(_) { add_over(mut c, .WithTable(f.node), f.at, f.node, false) } else { f.node } }
+
 /// Every `one` made since `from` that reads no row but its own. Inner ones were made first.
 priv fn early_ones(p: Plan, from: u64) -> Vec<u32> {
     let ones: Vec<u32> = []
@@ -97,7 +100,7 @@ priv fn early_ones(p: Plan, from: u64) -> Vec<u32> {
 priv fn group_key(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 needs { std.sys.Clock } fails { Stop } {
     let f = expression(mut c, q, id)?
     if f.is_route { fail refuse(mut c, .WholeRow, f.at, "Every route is different, so a group would hold one. Pick a field.") }
-    if !(f.kind is .Row(_)) { sortable(mut c, q, f, "group by")? }
+    if !(f.kind is .Row(_)) { different(mut c, q, f, "group by")? }
     if is_constant(c.plan, f.node) {
         fail refuse(mut c, .BadSort, f.at, "'${said(q, f.at)}' is the same for every row, so it can't make groups. Use a field.")
     }

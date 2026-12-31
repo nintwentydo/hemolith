@@ -4,11 +4,7 @@ namespace hemolith.run
 /// Checks an expression that has to be one value or one row.
 priv fn expression(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found needs { std.sys.Clock } fails { Stop } {
     let found = loose_expression(mut c, q, id)?
-    match found.soft {
-        .Choice => fail refuse(mut c, .TypeMismatch, found.at, "${said(q, found.at)} is an enum's choice, and nothing here says which enum. Compare it with a field, or save it in one."),
-        .Named => fail refuse(mut c, .TypeMismatch, found.at, "${said(q, found.at)} is a row's ID with its table. It can only be compared with a reference or an ID, or saved in one."),
-        _ => {},
-    }
+    if found.soft is .Choice { fail refuse(mut c, .TypeMismatch, found.at, "${said(q, found.at)} is an enum's choice, and nothing here says which enum. Compare it with a field, or save it in one.") }
     found
 }
 
@@ -153,11 +149,26 @@ priv fn check_id(mut c: Checker, id: std.Uuid, at: hemolith.query.Span) needs { 
     if !hemolith.value.is_v7(id) { fail refuse(mut c, .BadValue, at, "'${id.text()}' isn't a row's ID. An ID is a UUIDv7.") }
 }
 
-priv fn param(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.query.Span) -> Found needs { std.sys.Clock } fails { Stop } {
+/// Which parameter has this name.
+priv fn sent_number(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.query.Span) -> u64 needs { std.sys.Clock } fails { Stop } {
     let (_, place) = param_place(q.params, name.text)
-    let .Some(number) = place else {
-        fail refuse(mut c, .UnknownParam, at, "There's no value for $$${name.text}. ${suggest(name.text, q.params.names)}")
-    }
+    place ?? fail refuse(mut c, .UnknownParam, at, "There's no value for $$${name.text}. ${suggest(name.text, q.params.names)}")
+}
+
+/// What a JSON field is set to. An object that could be a row or JSON is JSON here, whatever is in it.
+priv fn for_json(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found needs { std.sys.Clock } fails { Stop } {
+    let .Parameter(name) = q.request.expr(id) else { return loose_expression(mut c, q, id)? }
+    let at = q.request.span(id)
+    let number = sent_number(mut c, q, name, at)?
+    let .RowOrJson { json, .. } = q.params.values[number] else { return loose_expression(mut c, q, id)? }
+    if made_before(mut c, number.to_u32(), .Param, .Json, .Param, at) is .Some(known) { return known }
+    let found = json_param(mut c, name.text, json, at)?
+    note_copy(mut c, number.to_u32(), .Param, found.node)
+    found
+}
+
+priv fn param(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.query.Span) -> Found needs { std.sys.Clock } fails { Stop } {
+    let number = sent_number(mut c, q, name, at)?
     let sent: view Param = q.params.values[number]
     // Only the ones that can be long are remembered.
     let long: Option<(Type, Soft)> = match sent {
@@ -188,32 +199,37 @@ priv fn new_param(mut c: Checker, q: Asked, name: hemolith.query.Name, sent: Par
             constant(mut c, .Float(y), .Float, .Number, at)?
         },
         .Text(text) => constant(mut c, .Text(text.clone()), .Text, .Param, at)?,
-        .Json(text) => {
-            no_bare_null(mut c, text, at)?
-            let owned = text.clone()
-            let read = try hemolith.value.read_json(owned)
-            match move read {
-                .Ok(v) => constant(mut c, v, .Json, .Param, at)?,
-                .Err(e) => fail refuse(mut c, .BadValue, at, "$$${name.text} doesn't work. ${e.message()}"),
-            }
-        },
+        .Json(text) => json_param(mut c, name.text, text, at)?,
         .Exact(v) => exact_param(mut c, name.text, v, at)?,
         .Choice(text) => constant(mut c, .Text(text.clone()), .Enum(NOTHING), .Choice, at)?,
         .Row { table, id } => {
-            if table is .Some(sent_name) {
-                let wanted = sent_name.clone()
-                let .Some(t) = seen_table_named(q, wanted) else {
-                    fail refuse(mut c, .UnknownTable, at, "$$${name.text} is a row of '${shorten(wanted)}', and there's no table called that. ${suggest(wanted, seen_tables(q))}")
-                }
-                check_id(mut c, id, at)?
-                constant(mut c, .Reference(hemolith.value.RowRef { table: t.number, id }), .Id([t.number]), .Named, at)?
-            } else {
-                check_id(mut c, id, at)?
-                constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)?
+            if table is .Some(wanted) { return named_param(mut c, q, name.text, wanted, id, at)? }
+            check_id(mut c, id, at)?
+            constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)?
+        },
+        .RowOrJson { table, id: text, .. } => {
+            let id = hemolith.value.read_uuid(text) catch {
+                hemolith.value.Error { .. } => fail refuse(mut c, .BadValue, at, "'${shorten(text)}' isn't a row's ID. An ID is a UUIDv7.")
             }
+            named_param(mut c, q, name.text, table, id, at)?
         },
         .Unusable(why) => fail refuse(mut c, .BadValue, at, "The value of $$${name.text} $why."),
     }
+}
+
+priv fn json_param(mut c: Checker, name: str, text: str, at: hemolith.query.Span) -> Found needs { std.sys.Clock } fails { Stop } {
+    no_bare_null(mut c, text, at)?
+    let v = hemolith.value.read_json(text.clone()) catch { e => fail refuse(mut c, .BadValue, at, "$$$name doesn't work. ${e.message()}") }
+    constant(mut c, v, .Json, .Param, at)?
+}
+
+/// A row's ID that came with its table's name.
+priv fn named_param(mut c: Checker, q: Asked, name: str, table: str, id: std.Uuid, at: hemolith.query.Span) -> Found needs { std.sys.Clock } fails { Stop } {
+    let .Some(t) = seen_table_named(q, table) else {
+        fail refuse(mut c, .UnknownTable, at, "$$$name is a row of '${shorten(table)}', and there's no table called that. ${suggest(table, seen_tables(q))}")
+    }
+    check_id(mut c, id, at)?
+    constant(mut c, .Reference(hemolith.value.RowRef { table: t.number, id }), .TableAndId([t.number]), .Named, at)?
 }
 
 /// A parameter that came with its type. It acts like the same value written out in the request.
@@ -284,11 +300,11 @@ priv fn meet(mut c: Checker, q: Asked, move f: Found, other: Type) -> Found need
         return read_constant(mut c, q, f.node, other, f.at)?
     }
     if f.soft is .Named {
-        let .Id(own) = f.kind else { return f }
+        let .TableAndId(own) = f.kind else { return f }
         // It keeps its one table, whatever else the reference can name.
         let kind: Type = match other {
             .Row(ts) if share_one(own, ts) => .Row(own.clone()),
-            .Id(ts) if share_one(own, ts) => .Id(own.clone()),
+            .Id(ts) | .TableAndId(ts) if share_one(own, ts) => .TableAndId(own.clone()),
             _ => return f,
         }
         return Found { node: f.node, kind, is_route: false, soft: .No, at: f.at }
@@ -545,12 +561,11 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
     if is_place && same(c.plan, q.text, one.node, two.node) {
         fail refuse(mut c, .SameBothSides, at, "Both sides are the same '${said(q, one.at)}'. To mean a row further out, name it with as and say which one.")
     }
-    if !(op is .Equal | .NotEqual) && (one.soft is .Named || two.soft is .Named) {
-        fail refuse(mut c, .TypeMismatch, at, "A row's ID with its table can be equal to something or not. It has no order.")
+    if one.soft is .Named && two.soft is .Named {
+        fail refuse(mut c, .TypeMismatch, at, "'${said(q, one.at)}' and '${said(q, two.at)}' are both a row's ID with its table, sent with the request. Compare one with a reference or an ID.")
     }
-    // Text never turns into an ID to meet a named row, because the two don't go together anyway.
-    let one_kind: Type = if one.soft is .Named && two.kind is .Text { .Null } else { one.kind.clone() }
-    let two_kind: Type = if two.soft is .Named && one.kind is .Text { .Null } else { two.kind.clone() }
+    let one_kind = one.kind.clone()
+    let two_kind = two.kind.clone()
     let left = meet(mut c, q, move one, two_kind)?
     let right = meet(mut c, q, move two, one_kind)?
     if left.is_route || left.kind is .List(_) | .Json { fail cannot_compare(mut c, q, left) }
@@ -561,8 +576,8 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
         fail refuse(mut c, .TypeMismatch, at, "Can't compare '${said(q, left.at)}', which is ${a_type(q, left)}, with '${said(q, right.at)}', which is ${a_type(q, right)}.")
     }
     if !(op is .Equal | .NotEqual) {
-        plain(mut c, q, left, "a comparison like this")?
-        plain(mut c, q, right, "a comparison like this")?
+        sortable(mut c, q, left, "a comparison like this")?
+        sortable(mut c, q, right, "a comparison like this")?
     }
     let node = add_pair(mut c, .Compare { op, left: left.node, right: right.node }, at, left.node, right.node, false)
     truth(node, at)
@@ -581,6 +596,7 @@ priv fn comparable(s: hemolith.schema.Schema, a: Type, b: Type) -> bool {
         (.Row(x), .Row(y)) => share_one(x, y),
         // An ID with its type in front, such as `uuid '...'`, could be from any table.
         (.Id(x), .Id(y)) => x.is_empty() && y.is_empty() || share_one(x, y),
+        (.Id(x), .TableAndId(y)) | (.TableAndId(x), .Id(y)) | (.TableAndId(x), .TableAndId(y)) => share_one(x, y),
         (.Enum(x), .Enum(y)) => same_choices(s, x, y),
         (.Text, .Text) | (.Bool, .Bool) | (.Bytes, .Bytes) | (.Float, .Float) | (.Date, .Date) | (.Time, .Time) | (.Timestamp, .Timestamp) => true,
         _ => false,

@@ -80,7 +80,8 @@ priv fn read_param(c: std.json.Cursor) -> hemolith.run.Param fails { Refusal } {
     }
 }
 
-/// An object with a table's name, an ID and nothing else is a row. `.None` for any other, which is JSON.
+/// An object with a `table` and an `id`, both text, and nothing else could be a row or JSON, and only the request can
+/// say which. `.None` for any other, which is JSON.
 priv fn read_row_param(c: std.json.Cursor) -> Option<hemolith.run.Param> fails { Refusal } {
     let table: Option<str> = .None
     let id: Option<str> = .None
@@ -93,10 +94,7 @@ priv fn read_row_param(c: std.json.Cursor) -> Option<hemolith.run.Param> fails {
         if name == "table" { table = whole_text(entry.value)? } else if name == "id" { id = whole_text(entry.value)? }
     }
     let (.Some(wanted), .Some(text)) = (table, id) else { return .None }
-    match (try hemolith.value.read_uuid(text)) {
-        .Ok(uuid) => .Some(.Row { table: .Some(wanted), id: uuid }),
-        .Err(_) => .Some(.Unusable("has an ID that isn't a UUIDv7")),
-    }
+    .Some(.RowOrJson { table: wanted, id: text, json: raw_text(c)? })
 }
 
 /// A number with no fraction or exponent is an int, and any other is a float.

@@ -13,7 +13,7 @@ priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { R
         match ready.steps[i] {
             .Read(s) => {
                 let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
-                if i + 1 == ready.steps.len() { answer = .Some(make_answer(mut r, s, schema, move k, rows)?) } else { let_go(mut r, keeper_weight(k)) }
+                if i + 1 == ready.steps.len() { answer = .Some(make_answer(mut r, s, schema, ready.hidden, move k, rows)?) } else { let_go(mut r, keeper_weight(k)) }
             },
             .Insert(s) => {
                 run_insert(ready.plan, mut r, s, schema)?

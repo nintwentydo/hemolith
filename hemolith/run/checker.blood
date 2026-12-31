@@ -370,6 +370,7 @@ priv fn a_kind(q: Asked, t: Type) -> str {
         .Enum(_) => "an enum",
         .Row(tables) => "a ${table_list(q, tables)} row",
         .Id(tables) => if tables.is_empty() { "an ID" } else { "the ID of a ${table_list(q, tables)}" },
+        .TableAndId(tables) => "the ID of a ${table_list(q, tables)}, with its table",
         .Json => "json",
         .Bytes => "bytes",
         .Text => "text",
@@ -389,8 +390,12 @@ priv fn table_name(s: hemolith.schema.Schema, number: u32) -> str {
 /// Whether it's a number of any kind.
 priv fn is_number(t: Type) -> bool { t is .Int | .Decimal(_) | .Float }
 
-/// Whether `order by`, `distinct`, `min` and `max` can use it.
-priv fn is_sortable(t: Type) -> bool { !(t is .Json | .Row(_) | .List(_)) }
+/// Whether `order by`, `min` and `max` can use it. Nothing says which table comes first, so an ID with its table
+/// can only be equal to another or not.
+priv fn is_sortable(t: Type) -> bool { can_differ(t) && !(t is .TableAndId(_)) }
+
+/// Whether `distinct` and `group by` can tell two of them apart.
+priv fn can_differ(t: Type) -> bool { !(t is .Json | .Row(_) | .List(_)) }
 
 priv fn kind_of(t: Type) -> hemolith.value.Kind {
     match t {
@@ -404,7 +409,7 @@ priv fn kind_of(t: Type) -> hemolith.value.Kind {
         .Date => .Date,
         .Time => .Time,
         .Timestamp => .Timestamp,
-        .Id(_) | .Row(_) => .Reference,
+        .Id(_) | .TableAndId(_) | .Row(_) => .Reference,
         // A total of nothing but missing values never looks at one, so any kind will do.
         .Text | .Null | .List(_) => .Text,
     }

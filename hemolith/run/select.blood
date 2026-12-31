@@ -84,10 +84,22 @@ priv fn too_many_rows(mut r: Runner, most: u64) -> Stop {
 }
 
 /// Makes the answer out of what a read kept.
-priv fn make_answer(mut r: Runner, s: ReadStep, schema: hemolith.schema.Schema, move k: Keeper, rows: Vec<u32>) -> Answer fails { Stop } {
+/// `hidden` is the tables that the login can't see.
+priv fn make_answer(mut r: Runner, s: ReadStep, schema: hemolith.schema.Schema, hidden: [u32], move k: Keeper, rows: Vec<u32>) -> Answer fails { Stop } {
     let columns: Vec<Column> = s.headings.clone()
     let enums: Vec<hemolith.schema.EnumType> = []
-    for i in 0..columns.len() { add_enums(schema, columns[i].kind, mut enums) }
+    let named: Vec<u32> = []
+    for i in 0..columns.len() {
+        add_enums(schema, columns[i].kind, mut enums)
+        add_tables(columns[i].kind, mut named)
+    }
+    named.sort()
+    named.dedup()
+    let tables: Vec<TableName> = []
+    for number in named {
+        if has_number(hidden, number) { continue }
+        if schema.table(number) is .Some(t) { tables.push(TableName { number, name: t.name.clone() }) }
+    }
     let count = rows.len().saturating_sub(s.offset)
     let cells: Vec<Cell> = if s.order.is_empty() && s.offset == 0 && k.count == count {
         move k.cells
@@ -100,7 +112,7 @@ priv fn make_answer(mut r: Runner, s: ReadStep, schema: hemolith.schema.Schema, 
         picked
     }
     let held = take_held(mut r, .Out)
-    let a = Answer { columns, cells, held, enums, rows: count }
+    let a = Answer { columns, cells, held, enums, tables, rows: count }
     if !choices_exist(a) { fail damaged(mut r) }
     a
 }
@@ -112,6 +124,15 @@ priv fn add_enums(schema: hemolith.schema.Schema, kind: Type, mut out: Vec<hemol
             if schema.enum_type(number) is .Some(e) { out.push(e.to_owned()) }
         },
         .List(items) => for i in 0..items.len() { add_enums(schema, items[i], mut out) },
+        _ => {},
+    }
+}
+
+/// Every table that a value of this type could name.
+priv fn add_tables(kind: Type, mut out: Vec<u32>) {
+    match kind {
+        .TableAndId(tables) => for number in tables { out.push(number) },
+        .List(items) => for i in 0..items.len() { add_tables(items[i], mut out) },
         _ => {},
     }
 }
