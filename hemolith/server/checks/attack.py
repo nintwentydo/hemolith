@@ -696,6 +696,32 @@ def reader_leaves(server, ann):
         soon(f"{query} went on after its reader left", lambda: server.log().count("code=client_left") > before, 2)
 
 
+def deaf_work_ends(server, ann):
+    """Work that can't look for its client itself ends soon after its client has left, however it went. What others asked for goes on, and
+    nothing ever says to it that its client may have gone, even if the client has sent more."""
+    leave = (lambda s: s.close(), reset, lambda s: s.shutdown(socket.SHUT_WR))
+
+    def ask(ms, more):
+        s = connect(server.port, timeout=60)
+        s.sendall(post(ann, query(f"deaf {ms}", time_limit_ms=60_000)) + more)
+        return s
+
+    gone = [ask(60_000, b"X" * n) for n in (0, 1, 70_000) for _ in leave]
+    stays = [ask(4_000, more) for more in (b"", post(ann, query("echo", parameters={"n": 7}))) for _ in range(6)]
+    wait_until_held(server, "running", len(gone) + len(stays))
+    time.sleep(0.2)
+    before = server.log().count(" code=client_left ")
+    for i, s in enumerate(gone):
+        leave[i % len(leave)](s)
+    soon("deaf work went on after its client had left", lambda: server.log().count(" code=client_left ") == before + len(gone), 2)
+    for i, s in enumerate(stays):
+        want = [0, 7] if i >= 6 else [0]
+        got, _ = take_answers(s, b"", len(want))
+        expect(got == want, f"a client that stayed got {got}, and not {want}")
+    for s in gone + stays:
+        s.close()
+
+
 def gone_holds_nothing(server, ann):
     """A client that has gone gives up its turn, however it went and whatever it sent before that.
 
@@ -1532,7 +1558,7 @@ def few_files(server, ann):
         with Server(server.program, before=["prlimit", "--nofile=64"]):
             expect(False, "it started with room for 64 open files")
     except SystemExit as e:
-        expect("200 connections need 856 open files" in str(e), f"it said {e}")
+        expect("200 connections need 858 open files" in str(e), f"it said {e}")
     subprocess.run(["prlimit", "--nofile=64", "--pid", str(server.process.pid)], check=True)
     held = []
     try:
@@ -2320,6 +2346,28 @@ def stop_ends_a_long_request(server, ann, how=signal.SIGTERM):
     in_time(took < 15, f"it took {took:.1f} s to stop")
 
 
+def stop_ends_deaf_work(server, ann):
+    """Work that can't look for itself hears that the server is stopping, and ends. Without that, the server would have to end with 1. What's
+    over in time gets its answer."""
+    asked = []
+    for ms in (20_000, 1_500, 20_000, 1_500, 20_000):
+        s = connect(server.port, timeout=30)
+        s.sendall(post(ann, query(f"deaf {ms}", time_limit_ms=60_000)))
+        asked.append((ms, s))
+    wait_until_held(server, "running", len(asked))
+    code, took = server.stop()
+    for ms, s in asked:
+        got, _ = read_all(s)
+        expect(got, f"work for {ms} ms got no answer at all")
+        ((status, _, body),) = answers_in(got)
+        answer = json.loads(body)
+        right = answer.get("rows") == [["0"]] if ms < 2_000 else (status, answer.get("error", {}).get("code")) == (503, "stopping")
+        expect(right, f"work for {ms} ms got {status} {body[:200]!r}")
+        s.close()
+    expect(code == 0 and took > 1.5, f"exit {code} after {took:.1f} s")
+    in_time(took < 8, f"it took {took:.1f} s to stop")
+
+
 def stop_twice(server, ann):
     t = threading.Thread(target=lambda: stop_quietly(server))
     t.start()
@@ -2618,6 +2666,7 @@ SLOW_ATTACKS = [
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
+    ("a client that leaves deaf work", deaf_work_ends, {}, 0),
     ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
     ("a client that leaves before the save", leaves_before_the_save, {"idle_time_ms": 60_000}, 0),
     ("requests sent early", sent_early, {"idle_time_ms": 60_000}, 0),
@@ -2656,6 +2705,7 @@ SLOW_ATTACKS = [
     ("stopping while idle", stop_when_idle, {"idle_time_ms": 60_000}, 1),
     ("stopping lets a request finish", stop_lets_a_request_finish, {}, 1),
     ("stopping ends a long request", stop_ends_a_long_request, {"stop_time_ms": 2000}, 1),
+    ("stopping ends deaf work", stop_ends_deaf_work, {"stop_time_ms": 4000}, 1),
     ("a second signal stops it now", stop_twice, {}, 1),
 ]
 

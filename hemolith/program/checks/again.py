@@ -89,7 +89,8 @@ def before_it_ran(server):
         got = c.send(body(query, id, time_limit_ms=1))
         if got != first:
             error = json.loads(got[1])["error"]
-            need(error["code"] == "out_of_time" and error["maybe_done"] and not error["settled"], f"a copy of a saved write got {got[0]} {error}")
+            need(error["code"] == "out_of_time" and not error["maybe_done"] and not error["settled"], f"a copy of a saved write got {got[0]} {error}")
+            need("If you sent this write before, that one may have worked" in error["message"], f"it says nothing about the first copy: {error}")
             cut += 1
         need(c.send(body(query, id, time_limit_ms=100_000)) == first, "with more time, it got another answer than the first copy")
         need(c.value(f"select count(*) as n from Many where n = {n}") == 3000, "it didn't happen exactly once")

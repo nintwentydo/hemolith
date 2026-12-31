@@ -109,7 +109,7 @@ priv fn expected(a: App, count: u64) -> Expected {
 
 /// Everything that can be wrong with what the store says.
 @derive(Copy, Eq, Show)
-priv enum Wrong { Lost { said: u64, there: u64 }, NeverMade, Differs { tree: u64, key: u64 }, Entries { tree: u64 }, WrongNumber, Damaged, WontOpen { error: Error }, Ended { error: Error }, Unhealthy, Leaked, Unreadable }
+priv enum Wrong { Lost { said: u64, there: u64 }, NeverMade, Differs { tree: u64, key: u64 }, Entries { tree: u64 }, WrongNumber, Damaged, WontOpen { error: Error }, Ended { error: Error }, Unhealthy, Leaked, Hoards, Unreadable }
 
 /// Turns the store's own error into one that ends the day.
 priv fn ok<T: ?Discard>(move r: Result<T, Error>) -> T fails { Wrong } { match move r { .Ok(x) => x, .Err(e) => fail Wrong.Ended { error: e } } }
@@ -136,8 +136,12 @@ priv fn compare_all(a: App, n: Snapshot) -> u64 needs { std.sys.Fs } fails { Wro
     let count = steps_in(n)?
     if count > a.steps.len() { fail Wrong.NeverMade }
     let logged = if count == 0 { 0 } else { a.steps[count - 1].logged }
-    // If the power went between a load's root and its mark in the log, only the mark is missing.
-    if n.logged() != logged && !(count > 0 && a.steps[count - 1].loads && n.logged() + 1 == logged) { fail Wrong.WrongNumber }
+    // If the power went between a load's root and its mark in the log, only the mark is missing. And the store has records of its own, for
+    // the pages of dropped trees. Those come after a step and before the next, once some step has dropped a tree or put another in its place.
+    let is_unmarked = count > 0 && a.steps[count - 1].loads && n.logged() + 1 == logged
+    if n.logged() < logged && !is_unmarked { fail Wrong.WrongNumber }
+    if n.logged() > logged && !a.steps[0..count].any({ st => ops_of(st).any({ op => op is .Drop { .. } | .Load { .. } }) }) { fail Wrong.WrongNumber }
+    if count < a.steps.len() && n.logged() >= a.steps[count].logged { fail Wrong.WrongNumber }
     let e = expected(a, count)
     let out: Vec<u8> = []
     for tree in 1u64..TREES + 1 {
@@ -195,21 +199,22 @@ priv fn look_with(a: App, s: Session) -> u64 needs { std.sys.Fs } fails { Wrong 
 
 /// Starts a write, and makes the next step's changes. If that fails, gives up and says so.
 priv fn begin_step(a: App, s: Session, st: Step) -> Write needs { std.sys.Fs } fails { Error } {
+    spoil(s, st.seed)
     let w = s.begin()?
     let made = try do_step(mut w, s, st, a.steps.len() + 1)
     if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
     w
 }
 
-priv fn next_step(a: App, seed: u64, loads: bool) -> Step {
-    let last = if a.steps.len() == 0 { 0 } else { a.steps[a.steps.len() - 1].logged }
+priv fn next_step(a: App, s: Session, seed: u64, loads: bool) -> Step {
+    let last = s.store.with_desk { mut d => d.newest.logged }
     // A load isn't in the log, but it leaves a mark there.
     Step { seed, salt: a.salt, logged: last + 1, loads }
 }
 
 /// Puts a step in the log without waiting for it.
 priv fn app_hands_in(mut a: App, s: Session, seed: u64) needs { std.sys.Fs } fails { Wrong } {
-    let st = next_step(a, seed, false)
+    let st = next_step(a, s, seed, false)
     let w = ok(try begin_step(a, s, st))?
     let Write { inner, base, .. } = move w
     let done = try hand_in(s, move inner, base, 0, record_of(st, a.steps.len() + 1).view_of(), if seed % 5 == 0 { .Frees } else { .Ordinary })
@@ -228,7 +233,7 @@ priv fn app_waits(mut a: App, s: Session, count: u64) needs { std.sys.Fs } fails
 
 /// Saves the way everyone else does.
 priv fn app_saves(mut a: App, s: Session, seed: u64, loads: bool) needs { std.sys.Fs } fails { Wrong } {
-    let st = next_step(a, seed, loads)
+    let st = next_step(a, s, seed, loads)
     let w = ok(try begin_step(a, s, st))?
     let done = if loads { try w.finish_without_log(s) } else { try w.finish(s, 0, record_of(st, a.steps.len() + 1).view_of(), .Ordinary) }
     if done is .Err(e) { if e == Error.Stopped { a.steps.push(st) }; fail Wrong.Ended { error: e } }
@@ -238,8 +243,9 @@ priv fn app_saves(mut a: App, s: Session, seed: u64, loads: bool) needs { std.sy
 
 /// Starts a write, learns how many steps there are, and gives up. The answer counts as a promise.
 priv fn app_asks(mut a: App, s: Session, seed: u64) needs { std.sys.Fs } fails { Wrong } {
+    spoil(s, seed)
     let w = ok(try s.begin())?
-    let st = next_step(a, seed, seed % 3 == 0)
+    let st = next_step(a, s, seed, seed % 3 == 0)
     let out: Vec<u8> = []
     let got = try w.get(s, STEPS, std.bytes.of_str("steps").view_of(), mut out)
     // What it changed must never be seen by anyone.
@@ -300,6 +306,7 @@ priv fn day(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys.Fs, D
         else if what < 23 { ok(try s.write_out())? }
         else if what < 24 { ok(try s.upkeep())? }
         else { app_reads(mut a, s, more, steps - n - 1)?; return }
+        if !keeps_little(s.store) { fail Wrong.Hoards }
     }
 }
 

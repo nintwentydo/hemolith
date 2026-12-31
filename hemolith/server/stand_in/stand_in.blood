@@ -31,7 +31,8 @@
 /// | `change N` | no rows, and N changed |
 /// | `work MS` | keeps a processor busy, then one row |
 /// | `wait MS` | waits, then one row |
-/// | `outlast MS` | the same. If something stops it, it only ends once upkeep has been called 10 more times, or after 5 seconds without that |
+/// | `deaf MS` | works for MS and doesn't call `send`, unless it gets a hint. If there was no reason for that, it goes on. Says how often that happened. |
+/// | `outlast MS` | waits, then one row. If something stops it, it only ends once upkeep has been called 10 more times, or after 5 seconds without that |
 /// | `late MS N` | waits without looking at the time limit, then N rows |
 /// | `read MS PADDING` | really uses the memory that was set aside for its text, and waits, then says which path it came to and how much that was |
 /// | `add N` | adds N to a total, and gives the total. This and the next four need `add` on table 1. |
@@ -250,6 +251,7 @@ priv struct SavedReply { priv fingerprint: [u8; 32], priv bytes: Vec<u8> }
 priv layer StandIn(kept: std.sync.Shared<Kept>):
     hemolith.server.Database needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn has_admin() -> bool { kept.with() { k => k.users.has_admin() } }
+    fn if_it_cant_close() -> Option<str> { .None }
     fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
         hang_if_told(kept, "log_in")
         let tried = kept.with() { k => try k.users.log_in(name, password) }
@@ -262,12 +264,12 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
         let .Some((number, tables)) = kept.with() { k => k.registry.with() { mut r => find_database(r, database) } } else { return .None }
         .Some(kept.with() { k => k.users.allowed(by, number, { table: u32 => tables.contains(table) }) })
     }
-    fn run(work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+    fn run(work: hemolith.server.Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter,
            send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
         let place = work.place
         hang_if_told(kept, "run")
         kept.with() { k => take_place(k, place) }
-        let done = try answer_query(kept, work, mut answer, send)
+        let done = try answer_query(kept, work, hint, mut answer, send)
         kept.with() { k => leave_place(k, place) }
         done?
     }
@@ -327,7 +329,7 @@ priv fn wait_for_upkeep(kept: std.sync.Shared<Kept>, more: u64) needs { std.sys.
     while upkeep_calls(kept) < enough && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
 }
 
-priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter,
                      send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
     let request = work.request
@@ -416,6 +418,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     else if first == "flush" { return flush(kept, work, database, words, mut answer, send)? }
     else if first == "full" { one_text(mut answer, "done", "yes")?; fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
     else if first == "unsure" { fail hemolith.wire.Error.new(.Busy, "unsure", "The stand-in is too busy to know whether this happened.").with_maybe_done() }
+    else if first == "deaf" { one_text(mut answer, "asked", "${work_deaf(number(words, 1)?, hint, mut answer, send)?}")? }
     else if first == "outlast" {
         pause(number(words, 1)?, mut answer, send) catch { e => { wait_for_upkeep(kept, 10); fail e } }
         one_text(mut answer, "done", "yes")?
@@ -684,6 +687,18 @@ priv fn pause(ms: u64, mut answer: hemolith.wire.AnswerWriter, send: |mut hemoli
         if now >= until { return }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 10 * MS)))
     }
+}
+
+/// Works for `ms`, and only asks whether to stop when it gets a hint. Gives how often there was no reason to.
+priv fn work_deaf(ms: u64, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) -> u64
+    needs { std.sys.Clock } fails { hemolith.wire.Error } {
+    let until = std.sys.Clock.now() + ms * MS
+    let asked: u64 = 0
+    while std.sys.Clock.now() < until {
+        if hint.load(.Acquire) { tell(send(mut answer))?; asked += 1 }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    asked
 }
 
 priv fn name_of(known: Vec<(hemolith.access.Login, str)>, by: hemolith.access.Login) -> str {

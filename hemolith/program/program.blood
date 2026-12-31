@@ -217,15 +217,15 @@ priv fn say_notes(end: hemolith.server.LogEnd, shared: std.sync.Shared<hemolith.
 }
 
 /// Ends the program, because a disk keeps it from closing something. This line is the last one.
-priv fn give_up(end: hemolith.server.LogEnd) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
-    end.say_last("Ended without closing every database, because a disk doesn't answer or is very slow. Everything that was answered as saved is saved. Until the next start has read it, don't change or remove any of the server's files.")
+priv fn give_up(end: hemolith.server.LogEnd, advice: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    end.say_last("Ended without closing every database, because a disk doesn't answer or is very slow. $advice")
     std.sys.Process.exit(1)
 }
 
 /// Ends the program if closing isn't done by then. The server does the same for requests.
-priv fn see_it_close(end: hemolith.server.LogEnd, go: std.sync.Semaphore, closed: std.sync.Semaphore, until: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+priv fn see_it_close(end: hemolith.server.LogEnd, advice: str, go: std.sync.Semaphore, closed: std.sync.Semaphore, until: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     if !is_on_its_own(go) { return }
-    if !closed.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now()))) { give_up(end) }
+    if !closed.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now()))) { give_up(end, advice) }
 }
 
 /// Closes everything, but doesn't wait for ever. Gives what to say if that wasn't a normal stop. See [[hemolith.engine.Engine.close_and_tell]].
@@ -233,8 +233,9 @@ priv fn close_all(end: hemolith.server.LogEnd, move shared: std.sync.Shared<hemo
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let (go, closed) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     let unfinished: Option<str> = .None
+    let advice = shared.with { e => e.if_it_cant_close() }
     scope {
-        let watcher = fork { see_it_close(end, go, closed, until) }
+        let watcher = fork { see_it_close(end, advice, go, closed, until) }
         go.release(1)
         std.sync.Shared.release_with(move shared) { move e => unfinished = e.close_and_tell() }
         closed.release(1)
@@ -313,7 +314,7 @@ priv fn serve(folder: str)
             if over.try_acquire(1) { still_busy -= 1; continue }
             if std.sys.Clock.now() >= until {
                 say_notes(end, shared)
-                give_up(end)
+                give_up(end, shared.with { e => e.if_it_cant_close() })
             }
             if ready.is_told_to_stop(1_000_000) { shared.with { e => e.stop_clearing() } }
         }

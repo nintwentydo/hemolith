@@ -1,0 +1,151 @@
+/// Which requests get a hint that nobody may wait for them any more, and what `send` makes of one.
+namespace hemolith.server
+
+/// What a client has done.
+@derive(Copy, Eq, Show)
+priv enum Client { Stays, SentMore, Closed, ClosedItsSide }
+
+/// A connection to a client that has done that. `body` gets the server's end of it.
+priv fn with_client(did: Client, body: |std.os.Fd| -> ()) needs { std.sys.Net } fails { std.sys.IoError, StartError } {
+    let listener = std.sys.Net.listen(check_settings(Settings {})?.with_port(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(check_settings(Settings {})?.with_port(std.sys.Net.local_port(listener)?), .None)?
+    if did is .Closed { std.sys.Net.close_quiet(move client); with_next(listener, body)?; return }
+    defer std.sys.Net.close_quiet(move client)
+    if did is .SentMore { let _ = std.sys.Net.send(client, "and another thing")? }
+    if did is .ClosedItsSide { std.sys.Net.shutdown_write(client)? }
+    with_next(listener, body)?
+}
+
+priv fn with_next(listener: std.os.Fd, body: |std.os.Fd| -> ()) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    body(fd)
+}
+
+priv const ALL_CLIENTS: [Client; 4] = [.Stays, .SentMore, .Closed, .ClosedItsSide]
+
+/// One thread's notes, with a request that's in this place since the start of the clock.
+priv fn working(place: u32, fd: std.os.Fd) -> Vec<Progress> {
+    let all = [Progress {} for _ in 0..3]
+    begin(all[1], 7, A_QUERY, place, 0, 100 * SECOND)
+    note_socket(all[1], fd)
+    all
+}
+
+/// Which of the threads have a hint. This takes them.
+priv fn hinted(all: Vec<Progress>) -> Vec<u64> { [i for i in 0..all.len() if had_hint(all[i])] }
+
+test "leavers: a request gets a hint once it has run for a while and its client has gone" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        for did in ALL_CLIENTS {
+            let has_gone = did is .Closed | .ClosedItsSide
+            with_client(did) { fd =>
+                let all = working(IN_RUN, fd)
+                look_for_leavers(all, false, LEAVERS_LOOK_NS - 1)
+                assert hinted(all).is_empty()
+                look_for_leavers(all, false, LEAVERS_LOOK_NS)
+                std.test.assert_eq("$did", hinted(all), if has_gone { [1u64] } else { [] })
+                // It hears again if it didn't stop.
+                look_for_leavers(all, false, 2 * LEAVERS_LOOK_NS)
+                std.test.assert_eq("$did, again", hinted(all), if has_gone { [1u64] } else { [] })
+                // A request that begins in the meantime has nothing to do with it.
+                look_for_leavers(all, false, 3 * LEAVERS_LOOK_NS)
+                begin_request(all[1], 8, 0, Settings {})
+                assert hinted(all).is_empty()
+                // Anywhere else it looks for itself.
+                for place in [IN_SERVER, IN_LOG_IN, IN_ALLOWED, IN_USERS] {
+                    let all = working(place, fd)
+                    for is_stopping in [false, true] { look_for_leavers(all, is_stopping, 100 * SECOND) }
+                    assert hinted(all).is_empty()
+                }
+            }?
+        }
+    }
+}
+
+// Clients that send more are there to be told of at each look, and Linux only tells of so many at once.
+test "leavers: one that has gone is found behind any number that have sent more" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener = std.sys.Net.listen(check_settings(Settings {})?.with_port(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = check_settings(Settings {})?.with_port(std.sys.Net.local_port(listener)?)
+        // Both ends of a connection can stand for a client here, so that this needs fewer open files.
+        let pairs = std.sys.Poll.batch_capacity() / 2 + 10
+        let all: Vec<Progress> = []
+        let ends: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer close_all(move ends)
+        for _ in 0..pairs {
+            ends.push_linear(std.sys.Net.connect(address, .None)?)
+            ends.push_linear(std.sys.Net.accept_nonblocking(listener)?)
+        }
+        for i in 0..ends.len_linear() {
+            let _ = std.sys.Net.send(ends[i], "more")?
+            all.push(Progress {})
+            begin(all[i], i, A_QUERY, IN_RUN, 0, 100 * SECOND)
+            note_socket(all[i], ends[i])
+        }
+        std.sys.Net.shutdown_write(ends[2 * pairs - 1])?
+        look_for_leavers(all, false, SECOND)
+        assert hinted(all) == [2 * pairs - 2].to_vec()
+    }
+}
+
+priv fn close_all(move fds: Vec<std.os.Fd>) needs { std.sys.Net } { for fd in move fds { std.sys.Net.close_quiet(move fd) } }
+
+test "leavers: every running request gets a hint once the server stops, however short it has run" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        with_client(.Stays) { fd =>
+            let all = working(IN_RUN, fd)
+            begin(all[2], 9, A_STRUCTURE, IN_RUN, 5 * SECOND, 100 * SECOND)
+            look_for_leavers(all, true, 5 * SECOND)
+            assert hinted(all) == [1u64, 2].to_vec()
+        }?
+    }
+}
+
+test "leavers: a connection that isn't there any more hurts nobody" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        with_client(.Closed) { fd =>
+            // The first has none, the last has a number that Linux never gave out, and the one between has a client that left.
+            let all = working(IN_RUN, fd)
+            for i in [0u64, 2] { begin(all[i], i + 1, A_QUERY, IN_RUN, 0, 100 * SECOND) }
+            put_socket(all[2], 1_000_000)
+            look_for_leavers(all, false, SECOND)
+            assert hinted(all) == [1u64].to_vec()
+        }?
+    }
+}
+
+priv fn put_socket(p: Progress, socket: i32) { p.socket.store(socket, .Relaxed) }
+
+test "leavers: a hint has `send` look at the client at once, and only the client decides" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        for did in ALL_CLIENTS {
+            let has_gone = did is .Closed | .ClosedItsSide
+            for has_hint in [false, true] {
+                with_client(did) { fd => assert says_stop(fd, has_hint) == (has_gone && has_hint) }?
+            }
+        }
+    }
+}
+
+/// Whether `send` stops a read that won't look at its client by itself for a long time.
+priv fn says_stop(fd: std.os.Fd, has_hint: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return !has_hint }
+    let shared = shared_for(Settings {}, SERVING)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    let c = Conn { poll, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+    let far = std.sys.Clock.now() + 1_000 * SECOND
+    let s = Sending { deadline: far, row_limit: .None, held: false, keep: true, next_look: far }
+    let (answer, room) = (hemolith.wire.AnswerWriter.new(), Room {})
+    answer.set_only_reads()
+    if has_hint { give_hint(shared.progress[0]) }
+    let why = step(fd, mut c, mut s, mut answer, mut room, shared)
+    let is_taken = !had_hint(shared.progress[0])
+    std.sys.Poll.close(mut c.poll) ?? ()
+    leave(move room, shared)
+    end_shared(move shared)
+    assert is_taken && (why is .None) == !s.cut
+    why is .Some(_)
+}

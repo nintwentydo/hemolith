@@ -13,6 +13,7 @@
 //                       disk that's broken, and that includes the one after a flush that failed. With "after 3" as well, the
 //                       first 3 that have something to write still work, counted once for each run of the program.
 //   PLUG_QUIET=1        Says nothing when it makes a flush fail. For when nobody reads what the server says.
+//   PLUG_KIND=NUMBER    The kind of file system that everything says it's on, as in Linux's magic.h. Without this it's ext4, wherever it runs.
 //   PLUG_SLOW=MS PATH   Each flush of a file whose path contains PATH takes this much longer, as on a disk that's busy.
 //
 // A record in the journal has five numbers and two texts: kind (u32), length of the path (u32), offset (u64), length of the rest
@@ -29,8 +30,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <linux/magic.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 enum {
@@ -49,6 +52,7 @@ struct head { uint32_t kind, path_len; uint64_t offset, len, number; };
 
 static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;
 static int journal = -1, stopping_at_all;
+static long kind = EXT4_SUPER_MAGIC;
 static uint64_t journal_len, number, stop_at;
 static const char *fail_file, *slow_path, *root, *journal_path;
 static long slow_ms;
@@ -69,6 +73,7 @@ __attribute__((constructor)) static void begin(void) {
     root_len = strlen(root);
     srand(getenv("PLUG_SEED") ? atoi(getenv("PLUG_SEED")) : 1);
     fail_file = getenv("PLUG_FAIL");
+    if (getenv("PLUG_KIND")) kind = strtol(getenv("PLUG_KIND"), NULL, 0);
     const char *slow = getenv("PLUG_SLOW"), *stop = getenv("PLUG_STOP");
     if (slow && (slow_path = strchr(slow, ' '))) { slow_ms = atol(slow); slow_path++; }
     if (stop) { stop_at = strtoull(stop, NULL, 10); stopping_at_all = 1; }
@@ -299,7 +304,10 @@ long syscall(long what, ...) {
         errno = ENOSYS;
         broken(text);
     }
-    return REAL(syscall)(what, a[0], a[1], a[2], a[3], a[4], a[5]);
+    long r = REAL(syscall)(what, a[0], a[1], a[2], a[3], a[4], a[5]);
+    // The checks mostly run in memory. The server hasn't been tested on a disk like that, so it wouldn't open a database again after a failure.
+    if (what == SYS_fstatfs && !r) ((struct statfs *)a[1])->f_type = kind;
+    return r;
 }
 
 // Puts back what was in this file before every write since its last good flush, as Linux does when it drops pages that it couldn't write.

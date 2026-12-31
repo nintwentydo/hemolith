@@ -1,0 +1,217 @@
+namespace hemolith.pages
+
+/// The trees that were dropped and aren't gone yet, lowest name first.
+priv fn dropped_in(s: OnShelf, names: Root) -> Vec<Root> needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let found: Vec<Root> = []
+    let c = Cursor.open(s, names, name_key(DROPPED), .None, .Forwards)
+    while c.next()? {
+        assert std.bytes.load_u64_be(c.key(), 0) >= DROPPED
+        found.push(find_tree(s, names, std.bytes.load_u64_be(c.key(), 0))?)
+    }
+    found
+}
+
+/// Whether what's left of a tree is the start of `all`, on pages that are as they should be, and gives how many entries that is.
+priv fn starts_it(s: OnShelf, root: Root, all: [Pair]) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    assert root.entries > 0 && root.entries <= all.len()
+    let c = Cursor.open(s, root, [], .None, .Forwards)
+    range_is(mut c, all[..root.entries], false)?
+    if root.level > 0 {
+        let under: u64 = 0
+        read(s, root.at) { p => if only_child(p, root.level) is .Some(o) { under = o.count } }?
+        assert under > 1
+    }
+    root.entries
+}
+
+priv fn some_pairs(mut t: std.rand.Rng, shape: u64, n: u64) -> Vec<Pair> needs { std.test.Asserts } {
+    let all: Vec<Pair> = []
+    if shape == 4 {
+        // Few entries on a page, so that the tree is tall.
+        for i in 0u64..n { all.push(Pair { key: tall_key(i), val: [1u8], long: false }) }
+        return all
+    }
+    let vshape = t.below(4)
+    for _ in 0u64..n {
+        let key = key_of(mut t, shape)
+        let spot = place_in(all, key)
+        if spot.exact { continue }
+        let val = val_of(mut t, vshape)
+        if (try all.insert(spot.at, Pair { key, val, long: false })).is_err() { std.test.fail_msg("no room in the list") }
+    }
+    all
+}
+
+/// Makes a tree of these, one at a time or all at once.
+priv fn Toy.fill(mut toy: Toy, file: std.os.Fd, tree: u64, all: [Pair], at_once: bool) needs { std.sys.Fs } fails { Error } {
+    let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+    let pages: Vec<NewPage> = []
+    if at_once {
+        let l = w.loader(100)
+        for p in all { l.add(mut toy.space, p.key, p.val, mut pages)? }
+        w.adopt(tree, l.finish(mut toy.space, mut pages)?)?
+    } else {
+        for p in all { w.put(tree, p.key, p.val)? }
+    }
+    let sealed = w.seal(mut toy.space)?
+    toy.shelve(move pages)
+    toy.accept(move sealed)
+}
+
+test "a dropped tree goes a part at a time, and it's right after each of them" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 1200)
+        let shape = seed % 5
+        let toy = Toy.new()
+        let all = some_pairs(mut t, shape, if t.below(4) == 0 { 1 + t.below(5) } else if shape == 4 { 1000 + t.below(3000) } else { t.below(900) + 1 })
+        let kept = some_pairs(mut t, t.below(4), 50)
+        let again = some_pairs(mut t, t.below(4), 50)
+        toy.fill(file, 5, all, t.below(2) == 0)?
+        toy.fill(file, 6, kept, false)?
+        let (old, old_number) = (toy.names, toy.number)
+        assert toy.space.hold(old_number)
+        let live = toy.space.live()
+
+        // The drop itself writes a page of names and nothing else, however big the tree is.
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+        w.drop_tree(5)?
+        assert w.entries(5)? == 0
+        // It isn't there yet for `drop_some`. That leaves trees which are still in use alone, too.
+        assert !w.drop_newest(9)?
+        for name in [DROPPED, 6, DROPPED + 5] { w.drop_some(name, 9)? }
+        let sealed = w.seal(mut toy.space)?
+        assert sealed.pages.len() == 1 && sealed.replaced.len() == 1
+        toy.accept(move sealed)
+        assert toy.space.live() == live
+
+        let most = [1u64, 2, 7, 60, std.u64.MAX][t.below(5)]
+        let left = all.len()
+        let is_there_again = false
+        while true {
+            let s = OnShelf { shelf: toy.shelf, file }
+            let w = Write.begin(s, toy.names, toy.number + 1)
+            let more = w.drop_newest(most)?
+            assert more == (left > 0)
+            if !more { break }
+            // A new tree can have the old one's name long before that one has gone.
+            if !is_there_again && t.below(3) == 0 {
+                is_there_again = true
+                for p in again { w.put(5, p.key, p.val)? }
+            }
+            let went = w.replaced.len()
+            let sealed = w.seal(mut toy.space)?
+            toy.accept(move sealed)
+            let s = OnShelf { shelf: toy.shelf, file }
+            no_problems(check_space(s, toy.space, toy.names, [(old, old_number)]))
+            let now = dropped_in(s, toy.names)?
+            assert now.len() <= 1
+            let still: u64 = if now.len() == 0 { 0 } else { starts_it(s, now[0], all)? }
+            assert still < left && (still == 0 || went >= most)
+            left = still
+        }
+        let s = OnShelf { shelf: toy.shelf, file }
+        let c = Cursor.open(s, find_tree(s, toy.names, 6)?, [], .None, .Forwards)
+        range_is(mut c, kept, false)?
+        let c = Cursor.open(s, find_tree(s, toy.names, 5)?, [], .None, .Forwards)
+        if !is_there_again { again.clear() }
+        range_is(mut c, again, false)?
+        // Whoever was still reading has all of the old tree.
+        let c = Cursor.open(s, find_tree(s, old, 5)?, [], .None, .Forwards)
+        range_is(mut c, all, false)?
+        assert toy.space.release(old_number)
+        assert toy.space.free() == toy.space.pages() - FIRST_FREE - toy.space.live()
+        no_problems(check_space(s, toy.space, toy.names, []))
+    }
+}
+
+test "trees that are dropped while others are still going never get in each other's way" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 1300)
+        let toy = Toy.new()
+        // What was dropped, in order of its name.
+        let gone: Vec<Vec<Pair>> = []
+        for round in 0u64..40 {
+            let n: u64 = 0
+            if round < 25 {
+                let made: Vec<Vec<Pair>> = [some_pairs(mut t, t.below(4), 1 + t.below(120)) for _ in 0u64..1 + t.below(3)]
+                for i in 0u64..made.len() { toy.fill(file, i + 1, made[i], t.below(2) == 0)? }
+                n = made.len()
+                // Several in one write, and each gets a name of its own.
+                let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+                for i in 0u64..n {
+                    w.drop_tree(i + 1)?
+                    // One that's empty already isn't dropped again.
+                    w.drop_tree(i + 1)?
+                    if t.below(3) == 0 { let p = w.put_down(); assert p.has_dropped(); w = p.pick_up(OnShelf { shelf: toy.shelf, file }) }
+                }
+                let sealed = w.seal(mut toy.space)?
+                toy.accept(move sealed)
+                gone.append_move(move made)
+            }
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+            assert w.drop_newest(1 + t.below(30))? == (gone.len() > 0)
+            assert !w.put_down().has_dropped()
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+            let _ = w.drop_newest(1 + t.below(if round < 25 { 30 } else { 200 }))?
+            let sealed = w.seal(mut toy.space)?
+            toy.accept(move sealed)
+            let s = OnShelf { shelf: toy.shelf, file }
+            no_problems(check_space(s, toy.space, toy.names, []))
+            // The newest go first, so what's left is the start of the list.
+            let now = dropped_in(s, toy.names)?
+            assert now.len() <= gone.len()
+            gone.truncate(now.len())
+            for i in 0u64..now.len() {
+                let left = starts_it(s, now[i], gone[i])?
+                assert i + 1 == now.len() || left == gone[i].len()
+                gone[i].truncate(left)
+            }
+        }
+        toy.drop_all(file, 1, std.u64.MAX)?
+        assert toy.names == EMPTY && toy.space.live() == 0
+    }
+}
+
+test "a name past the last one there can be is damage, and drops nothing" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for last in [std.u64.MAX, std.u64.MAX - 1, std.u64.MAX - 2] {
+            let toy = Toy.new()
+            let one = Root { at: toy.place(20, leaf(5, [1])), level: 0, entries: 1 }
+            let two = Root { at: toy.place(21, leaf(5, [1])), level: 0, entries: 1 }
+            let far = Root { at: toy.place(22, leaf(5, [1])), level: 0, entries: 1 }
+            toy.names = Root { at: toy.place(31, names_page(5, [(1, one), (2, two), (last, far)])), level: 0, entries: 3 }
+            toy.number = 5
+            toy.space.newest = 5
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            let first = try w.drop_tree(1)
+            assert first == (if last == std.u64.MAX - 2 { .Ok(()) } else { .Err(damaged(31)) })
+            if first.is_ok() { assert (try w.drop_tree(2)) == .Err(damaged(31)) }
+            assert (try w.drop_tree(1)) == .Err(Error.WriteStopped) && (try w.drop_newest(1)) == .Err(Error.WriteStopped)
+        }
+    }
+}
+
+test "a dropped tree with another number of entries than its root says is damage" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // The leaves have four entries between them.
+        for says in [1u64, 2, 3, 4, 5, 9] {
+            // Leaf by leaf, it can also come out right at the end of one, and then the other leaf would be forgotten.
+            for (level, most) in [(0u8, std.u64.MAX), (1, std.u64.MAX), (1, 1u64)] {
+                let toy = Toy.new()
+                let a = toy.place(20, if level == 0 { leaf(5, [1, 2, 3, 4]) } else { leaf(5, [1, 2]) })
+                let root = if level == 0 { Root { at: a, level, entries: says } } else { let b = toy.place(21, leaf(5, [5, 6])); over(mut toy, 30, [a, b], says) }
+                toy.name_it(31, root)
+                let got = try toy.drop_all(file, 1, most)
+                if says == 4 { assert got.is_ok() } else { assert got is .Err(.Damaged { what: .Contents, .. }) }
+            }
+        }
+    }
+}

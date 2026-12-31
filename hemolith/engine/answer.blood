@@ -10,6 +10,7 @@ priv const LONGEST_WAIT: u64 = 64 * MS
 struct Asked {
     number: u32,
     work: view hemolith.server.Work,
+    hint: view std.sync.Atomic<bool>,
     /// `.None` if it's refused before anything runs.
     request: Option<hemolith.query.Request>,
     refusal: Option<hemolith.wire.Error>,
@@ -21,7 +22,12 @@ struct Asked {
 }
 
 /// How one try went.
-enum Try { Answered, StartAgain(hemolith.wire.Error) }
+enum Try {
+    Answered,
+    StartAgain(hemolith.wire.Error),
+    /// `run` left off because of a hint. It has undone everything, and none of the answer has gone.
+    LeftOff(hemolith.run.Error),
+}
 
 /// Runs a request on an open database. See `hemolith.server.Database.run` for the rules.
 ///
@@ -38,10 +44,10 @@ enum Try { Answered, StartAgain(hemolith.wire.Error) }
 ///   again as another `Opened`, while requests may still be using the old one.
 /// - **There are only so many sessions:** `sessions` in the store's options. The program sets it to the most requests that run at once
 ///   for one database, and 8 more, which the keepers need. `work.place` is a number that no other running request has.
-priv fn answer_request(o: Opened, options: Options, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+priv fn answer_request(o: Opened, options: Options, work: hemolith.server.Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter,
                        send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
-    let asked = read_work(o.number, options, work)
+    let asked = read_work(o.number, options, work, hint)
     let s = o.db.open_session() catch { e => fail not_begun(e) }
     defer s.close()
     let known = o.spare.with { mut spare => spare.pop() ?? hemolith.run.Structure.unknown() }
@@ -53,7 +59,7 @@ priv fn answer_request(o: Opened, options: Options, work: hemolith.server.Work, 
 /// How many structures to keep. There's no use for more than there are requests at once.
 priv const MOST_SPARE: u64 = 64
 
-priv fn read_work(number: u32, options: Options, work: hemolith.server.Work) -> Asked from { work } needs { std.sys.Clock } {
+priv fn read_work(number: u32, options: Options, work: hemolith.server.Work, hint: std.sync.Atomic<bool>) -> Asked from { work, hint } needs { std.sys.Clock } {
     let sent = work.request
     let read = match work.kind { .Query => try hemolith.query.parse(sent.query), .Structure => try hemolith.query.parse_structure(sent.query) }
     let refusal: Option<hemolith.wire.Error> = .None
@@ -70,7 +76,7 @@ priv fn read_work(number: u32, options: Options, work: hemolith.server.Work) -> 
     }
     let rows = std.num.min(options.limits.rows, sent.row_limit ?? std.u64.MAX)
     Asked {
-        number, work, request, refusal, params: read_params(sent.parameters), now: std.sys.Clock.wall().ns / 1_000,
+        number, work, hint, request, refusal, params: read_params(sent.parameters), now: std.sys.Clock.wall().ns / 1_000,
         limits: hemolith.run.Limits { rows, until: .Some(work.until), ..options.limits }, changes, restructures,
     }
 }
@@ -91,20 +97,31 @@ priv fn try_until_done(o: Opened, mut s: hemolith.tables.Session, asked: Asked, 
             o.learn(m)
             try_once(m, asked, mut known, mut answer, send)?
         }
-        match move went {
+        let why = match move went {
             .Answered => {
                 if asked.restructures { learn_now(o, mut s) }
                 return
             },
-            // A moment never gets a newer structure, so this needs a new one. It goes on until there's no time for another start.
-            .StartAgain(e) => {
-                if asked.work.until.saturating_sub(std.sys.Clock.now()) <= wait { fail e }
-                std.sys.Clock.sleep(std.time.nanos(wait))
-                wait = std.num.min(wait * 2, LONGEST_WAIT)
-            },
+            // A moment never gets a newer structure, so this needs a new one.
+            .StartAgain(e) => e,
+            .LeftOff(e) => without_reason(e, send(mut answer))?,
         }
+        // It goes on until there's no time for another start.
+        if asked.work.until.saturating_sub(std.sys.Clock.now()) <= wait { fail why }
+        std.sys.Clock.sleep(std.time.nanos(wait))
+        wait = std.num.min(wait * 2, LONGEST_WAIT)
     }
 }
+
+/// Fails if there really was a reason to leave off, which is what `send` says right after it. If there was none, the hint was for an earlier
+/// request, and this one has to start again. This gives what to say if there's no time left for that.
+priv fn without_reason(e: hemolith.run.Error, move reason: Option<hemolith.wire.Error>) -> hemolith.wire.Error fails { hemolith.wire.Error } {
+    if move reason is .Some(why) { fail why }
+    hemolith.wire.Error.new(.Limit, "out_of_time", e.message)
+}
+
+/// Whether `run` only left off, and surely changed nothing. If it can't tell, starting again could make a write twice.
+priv fn left_off(e: hemolith.run.Error) -> bool { e.kind is .Stopped && !e.maybe_done }
 
 /// After a change to the structure is saved, and before anyone hears about it. If this can't read it, the next request does it.
 priv fn learn_now(o: Opened, mut s: hemolith.tables.Session) needs { std.sys.Fs } {
@@ -128,7 +145,7 @@ priv fn try_once(m: hemolith.tables.Moment, asked: Asked, mut known: hemolith.ru
         answer.set_only_reads()
         // The whole read runs before `send` is called again, so one whose client has already gone mustn't begin.
         give_up_if_nobody_waits(mut answer, send)?
-        let found = hemolith.run.read_request(q, mut known, { need => may(asked, need) }) catch { e => fail refuse(asked, e) }
+        let found = hemolith.run.read_request(q, mut known, { need => may(asked, need) }) catch { e => if left_off(e) { return .LeftOff(e) } else { fail refuse(asked, e) } }
         write_rows(found, mut answer, send)?
         answer.finish()?
         tell(send(mut answer))?
@@ -137,7 +154,7 @@ priv fn try_once(m: hemolith.tables.Moment, asked: Asked, mut known: hemolith.ru
 }
 
 priv fn question(asked: Asked, request: view hemolith.query.Request) -> hemolith.run.Question from { asked, request } {
-    hemolith.run.Question { request, text: asked.work.request.query, params: asked.params, now: asked.now, limits: asked.limits }
+    hemolith.run.Question { request, text: asked.work.request.query, params: asked.params, now: asked.now, limits: asked.limits, stop: .Some(asked.hint) }
 }
 
 priv fn refuse(asked: Asked, e: hemolith.run.Error) -> hemolith.wire.Error { refused(e, asked.work.request.query, asked.work.request.row_limit) }
@@ -166,6 +183,8 @@ priv fn give_up_if_nobody_waits(mut answer: hemolith.wire.AnswerWriter, send: |m
     if send(mut answer) is .Some(why) { if why.code == "client_left" { fail why } }
 }
 
+priv fn leave_off(hint: std.sync.Atomic<bool>) { hint.store(true, .Release) }
+
 /// A request that changes something and has no ID. Its whole answer is made before anything is saved, so if there can't be one, nothing
 /// is changed. None of it leaves before `run` says that it's saved.
 priv fn write(asked: Asked, q: hemolith.run.Question, mut known: hemolith.run.Structure, mut answer: hemolith.wire.AnswerWriter,
@@ -182,14 +201,18 @@ priv fn write(asked: Asked, q: hemolith.run.Question, mut known: hemolith.run.St
             .None
         } else { .Some(()) }
     }
-    if done is .Err(e) {
-        // An answer to something that wasn't saved.
-        answer = hemolith.wire.AnswerWriter.new()
-        if e.kind is .Stopped { if why_not is .Some(why) { fail why.clone() } }
-        if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }
-        fail refuse(asked, e)
+    match move done {
+        .Ok(_) => .Answered,
+        .Err(e) => {
+            // An answer to something that wasn't saved.
+            answer = hemolith.wire.AnswerWriter.new()
+            match e.kind {
+                .Stopped if left_off(e) => match move why_not { .Some(why) => fail why, .None => .LeftOff(e) },
+                .SchemaChanged => .StartAgain(refuse(asked, e)),
+                _ => fail refuse(asked, e),
+            }
+        },
     }
-    .Answered
 }
 
 priv fn write_done(done: hemolith.run.Done, mut answer: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
@@ -209,26 +232,19 @@ priv fn write_once(asked: Asked, key: hemolith.run.WriteKey, mut known: hemolith
     let bytes = match asked.request {
         .None => keep_refusal(key, asked.refusal.clone() ?? never())?,
         .Some(request) => {
-            // `run` looks at this once more after the reply is made, just before it saves.
-            let is_over = std.sync.Atomic.new(false)
-            let why_over: Option<hemolith.wire.Error> = .None
-            let q = hemolith.run.Question { stop: .Some(is_over), ..question(asked, request) }
-            let made = try hemolith.run.change_request_once(q, key, mut known, { need => may(asked, need) }) { r =>
+            let made = try hemolith.run.change_request_once(question(asked, request), key, mut known, { need => may(asked, need) }) { r =>
                 let bytes = reply_bytes(asked, r)
                 if r.is_ok() {
                     // The last chance to hear that the time is up or that the client has gone. This sends nothing, because there's
-                    // nothing in `answer` yet.
-                    if send(mut answer) is .Some(why) {
-                        why_over = .Some(why.clone())
-                        is_over.store(true, .Release)
-                    }
+                    // nothing in `answer` yet. `run` looks at the hint once more after the reply is made, just before it saves.
+                    if send(mut answer).is_some() { leave_off(asked.hint) }
                 }
                 bytes
             }
             match move made {
                 .Ok(bytes) => bytes,
                 .Err(e) => {
-                    if e.kind is .Stopped { if why_over is .Some(why) { fail why.clone() } }
+                    if left_off(e) { return .LeftOff(e) }
                     if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }
                     fail refuse(asked, e)
                 },
@@ -265,6 +281,8 @@ priv fn refusal_bytes(e: hemolith.wire.Error) -> Vec<u8> {
 
 /// Saves a refusal from before anything ran, and gives what to send. An earlier copy of the write could have been told something
 /// else, and then that's what this one gets.
+///
+/// It waits for its turn behind other writes, and nothing stops that wait: not `hint`, and not the request's time limit.
 priv fn keep_refusal(key: hemolith.run.WriteKey, e: hemolith.wire.Error) -> Vec<u8> needs { hemolith.run.Changes } fails { hemolith.wire.Error } {
     let bytes = refusal_bytes(e)
     let kept = hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: key, reply: bytes.clone() }) catch { why => fail not_kept(why) }

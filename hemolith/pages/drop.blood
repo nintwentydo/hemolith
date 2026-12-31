@@ -1,0 +1,150 @@
+/// Dropping a tree at once, and letting go of its pages a few at a time afterwards.
+namespace hemolith.pages
+
+/// Trees with a name from here on have been dropped, and wait for `drop_some`. Don't use such a name for anything else.
+pub const DROPPED: u64 = 1 << 63
+
+/// Drops a tree without reading it, so a big one takes no longer than a small one. From now on it's empty.
+///
+/// Its pages stay in use, under a name from `DROPPED` on, until later writes have been through them with `drop_some`.
+pub fn Write.drop_tree<S: PageReader + std.Copy>(mut w: Write<S>, tree: u64) needs { std.sys.Fs } fails { Error } {
+    if w.stopped { fail Error.WriteStopped }
+    w.stopped = true
+    let from = open_tree(mut w, tree)?
+    let root = w.trees[from].now
+    if root.entries > 0 {
+        let name = if w.next_dropped > 0 { w.next_dropped } else if next_to_go(w.s, w.trees[0].now, [])? is .Some(last) { name_after(w, last.name)? } else { DROPPED }
+        w.next_dropped = name_after(w, name)?
+        let to = open_tree(mut w, name)?
+        w.trees[to].now = root
+        w.trees[from].now = EMPTY
+    }
+    w.stopped = false
+}
+
+/// Nothing but damage ever gets this to the highest number there is.
+priv fn name_after<S>(w: Write<S>, name: u64) -> u64 fails { Error } { name.checked_add(1) catch { _ => fail damaged(w.trees[0].now.at.page) } }
+
+/// Lets go of about `most` pages of the tree called `name`, or a few more. Call it in one write after another, until [[next_to_go]] doesn't
+/// give that name any more.
+///
+/// It takes whole leaves off the tree's end, and what's left is a tree like any other. So nobody has to remember how far it got. It does
+/// nothing to a tree that isn't there, or that hadn't been dropped before this write began.
+pub fn Write.drop_some<S: PageReader + std.Copy>(mut w: Write<S>, name: u64, most: u64) needs { std.sys.Fs } fails { Error } {
+    if w.stopped { fail Error.WriteStopped }
+    if name < DROPPED { return }
+    w.stopped = true
+    let t = open_tree(mut w, name)?
+    let enough = w.replaced.len().saturating_add(most)
+    if w.trees[t].was.entries > 0 { drop_end(mut w, t, enough)? }
+    w.stopped = false
+}
+
+/// A tree that was dropped and still has pages. Nothing but `Write.drop_some` ever changes it.
+@derive(Copy, Eq, Show)
+pub struct Dropped { pub name: u64, pub root: Root }
+
+/// The tree that was dropped last, as it is in the state that `names` leads to. It leaves out those in `skip`, unless they have changed since.
+pub fn next_to_go<S: PageReader + std.Copy>(s: S, names: Root, skip: Vec<Dropped>) -> Option<Dropped> needs { std.sys.Fs } fails { Error } {
+    let c = Cursor.open(s, names, name_key(DROPPED), .None, .Backwards)
+    while c.next()? {
+        if c.key().len != 8 { fail damaged(names.at.page) }
+        let name = std.bytes.load_u64_be(c.key(), 0)
+        let tree = Dropped { name, root: find_tree(s, names, name)? }
+        if !skip.contains(tree) { return .Some(tree) }
+    }
+    .None
+}
+
+/// Takes leaves off the end of a tree, until the write has replaced `enough` pages or nothing is left of the tree.
+priv fn drop_end<S: PageReader + std.Copy>(mut w: Write<S>, t: u64, enough: u64) needs { std.sys.Fs } fails { Error } {
+    while w.trees[t].now.entries > 0 && w.replaced.len() < enough {
+        let top = w.trees[t].now
+        if top.level == 0 {
+            let_go_leaf(mut w, t, top.at)?
+            if w.trees[t].now.entries > 0 { fail damaged(top.at.page) }
+            w.trees[t].now = EMPTY
+            return
+        }
+        go_to_end(mut w, t)?
+        own_path(mut w, t)?
+        let d = w.path[w.path.len() - 1].at.sum
+        let more = true
+        while more {
+            let h = draft_head(w, d)?
+            let .Some(leaf) = child_of(Plain { bytes: w.drafts[d.to_u64()].bytes }, h, h.count - 1) else { fail damaged(w.drafts[d.to_u64()].was) }
+            let_go_leaf(mut w, t, leaf)?
+            take_off_end(mut w, t)?
+            more = h.count > 1 && w.replaced.len() < enough
+        }
+    }
+    // With no entries there's nothing left to find the other pages by.
+    let left = w.trees[t].now
+    if left.entries == 0 && left != EMPTY { fail damaged(source_of(w).name(left.at)) }
+    shorten(mut w, t)?
+}
+
+/// Fills `path` with the last page at each level, from the top of the tree to the one above the leaves.
+priv fn go_to_end<S: PageReader + std.Copy>(mut w: Write<S>, t: u64) needs { std.sys.Fs } fails { Error } {
+    let path = std.mem.take(mut w.path)
+    path.clear()
+    let at = w.trees[t].now.at
+    let level = w.trees[t].now.level
+    while level > 0 {
+        let got: Option<(u64, PageRef)> = .None
+        if at.page == 0 {
+            if source_of(w).draft(at) is .Some(p) { got = last_child(p, level) }
+        } else {
+            read(w.s, at) { p => got = last_child(p, level) }?
+        }
+        let .Some((count, to)) = got else { fail damaged(source_of(w).name(at)) }
+        path.push(Step { at, index: count - 1, count, exact: false, below: false })
+        at = to
+        level -= 1
+    }
+    w.path = path
+}
+
+/// How many entries a branch has, and the page that the last one leads to.
+priv fn last_child<P: Raw>(p: P, level: u8) -> Option<(u64, PageRef)> {
+    let .Some(h) = head_of(p) else { return .None }
+    if h.level != level || h.count == 0 { return .None }
+    let .Some(to) = child_of(p, h, h.count - 1) else { return .None }
+    .Some((h.count, to))
+}
+
+/// Lets go of a leaf that's in the file, and of its long values.
+priv fn let_go_leaf<S: PageReader + std.Copy>(mut w: Write<S>, t: u64, at: PageRef) needs { std.sys.Fs } fails { Error } {
+    let none: Vec<PageRef> = []
+    let longs: Vec<LongValue> = []
+    let ok = false
+    let born: u64 = 0
+    let count: u64 = 0
+    read(w.s, at) { p =>
+        longs.clear()
+        ok = pointers_in(p, 0, mut none, mut longs)
+        born = p.u64(8) ?? std.u64.MAX
+        if head_of(p) is .Some(h) { count = h.count }
+    }?
+    if !ok || born > w.number || count > w.trees[t].now.entries { fail damaged(at.page) }
+    let_go(mut w, at, born)
+    for v in longs { let_go_value(mut w, v)? }
+    w.trees[t].now.entries -= count
+}
+
+/// Takes the last entry out of the page at the end of `path`. A page that has no other goes too, and then so does its entry further up.
+priv fn take_off_end<S>(mut w: Write<S>, t: u64) fails { Error } {
+    let k = w.path.len()
+    while k > 0 {
+        k -= 1
+        let d = w.path[k].at.sum
+        let h = draft_head(w, d)?
+        if h.count > 1 {
+            if !remove_from(mut w.drafts[d.to_u64()].bytes, h, h.count - 1) { fail damaged(w.drafts[d.to_u64()].was) }
+            return
+        }
+        let_go(mut w, private(d), 0)
+    }
+    if w.trees[t].now.entries > 0 { fail damaged(w.drafts[w.path[0].at.sum.to_u64()].was) }
+    w.trees[t].now = EMPTY
+}
