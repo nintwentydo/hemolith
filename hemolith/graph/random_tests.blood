@@ -160,7 +160,7 @@ priv fn ends_within(source: SortedLinks, steps: u64, work: u64) -> (EndPoints, b
     let found = EndPoints.new()
     provide { Links.Sorted(source) } {
         loop {
-            let more = walk.next_ends(7, mut found) catch { .WorkLimit => return (move found, false), e => fail e }
+            let more = walk.next_ends(7, mut found) catch { Error.WorkLimit => return (move found, false), e => fail e }
             if !more { return (move found, true) }
         }
     }
