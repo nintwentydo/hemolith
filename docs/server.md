@@ -11,7 +11,7 @@ One program, one folder. Everything the server keeps is in the folder you give i
 | `hemolith setup FOLDER NAME` | Makes the folder if there isn't one, and an admin. Shows the password once. |
 | `hemolith create-database FOLDER NAME` | Makes an empty database |
 | `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
-| `hemolith databases FOLDER` | Lists the databases, one on each line, and says why if one can't be used |
+| `hemolith databases FOLDER` | Lists the databases, one on each line. If one can't be used, it says why and ends with 1 |
 | `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
 
 **Only give `setup` a new folder, or one that Hemolith made.** Anywhere else it can replace files of yours that are called `data.new`, `log0` or `log1`, in a folder called `users`. If the first setup was stopped partway, start again with a new folder.
