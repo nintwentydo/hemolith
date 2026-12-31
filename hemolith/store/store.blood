@@ -164,6 +164,7 @@ struct Desk {
     /// How many pages went to the data file since `keep_pace` last flushed it.
     unflushed: u64,
     /// For `Stats`.
+    squeezes: u64,
     tidied: u64,
     written: u64,
 }
@@ -210,6 +211,10 @@ struct Core {
     priv desk_turn: std.sync.Semaphore,
     priv desk: std.sync.Mutex<Desk>,
     priv shown: std.sync.Mutex<Shown>,
+    /// How many pages that aren't in the file yet fit in memory.
+    priv most_unwritten: u64,
+    /// Nobody ever lets go of this, so waiting for it is a short sleep.
+    priv never: std.sync.Semaphore,
 }
 
 fn page_error(e: hemolith.pages.Error) -> Error { Error.Page { error: e } }
@@ -308,6 +313,8 @@ pub struct Stats {
     /// the data file.
     pub tidied: u64,
     pub written: u64,
+    /// How many times a write found memory full while it had the turn, so that everyone else had to wait. That should hardly ever happen.
+    pub squeezes: u64,
 }
 
 /// How long the data file is, in pages. A write that was refused late can have had numbers past the end, but never a page there.
@@ -317,7 +324,7 @@ pub fn Store.stats(s: Store) -> Stats {
     let states_read = s.core.shown.with { mut v => v.readers.len() }
     let log_bytes = s.log.used()
     s.core.with_desk { mut d =>
-        Stats { pages: d.length(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written }
+        Stats { pages: d.length(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written, squeezes: d.squeezes }
     }
 }
 

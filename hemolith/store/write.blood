@@ -349,11 +349,12 @@ priv const TRIES: u64 = 10_000
 
 priv fn put_page(s: Session, p: hemolith.pages.NewPage) -> hemolith.cache.Ticket needs { std.sys.Fs } fails { Error } {
     let last = hemolith.cache.Error.Busy
-    for _ in 0u64..TRIES {
+    let tries: u64 = 0
+    while tries < TRIES {
         match (try s.store.cache.put(p.at, p.words.as_view())) {
             .Ok(ticket) => return ticket,
-            .Err(.Busy) => {},
-            .Err(.Full) => s.write_out()?,
+            .Err(.Busy) => { tries += 1 },
+            .Err(.Full) => if !(s.squeeze()?) { tries += 1 },
             .Err(e) => fail Error.Cache { error: e },
         }
     }
