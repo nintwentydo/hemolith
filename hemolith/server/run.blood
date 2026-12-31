@@ -21,7 +21,8 @@ priv struct Sending {
 }
 
 /// How often `step` looks at whether the client is still there, for a request that only reads. The first look is this long after the
-/// request began, because most are over by then, and each look is a call to Linux.
+/// server began on the request, because most are over by then, and each look is a call to Linux. Waiting for a turn counts. Waiting
+/// behind an earlier request on the same connection doesn't.
 ///
 /// **One that may change something looks at every `step`.** The last of those comes just before it's saved, and nobody should have to
 /// wonder about a write whose client had already gone by then.

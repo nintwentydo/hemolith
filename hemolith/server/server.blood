@@ -61,7 +61,7 @@ pub shareable service Database {
     /// roles again, not even for a new try, or one request could mix old permissions with new ones.
     ///
     /// **If the request surely changes nothing, call `answer.set_only_reads()` before the first `send`.** Then `send` first looks
-    /// whether the client has left 50 ms after the request began, and every 50 ms from there. Otherwise it looks each time it's
+    /// whether the client has left 50 ms after the server began on the request, and every 50 ms from there. Otherwise it looks each time it's
     /// called, so a write whose client has gone by the last `send` isn't saved. Each look is a call to Linux.
     ///
     /// **Call `send` after each batch of rows, and at least every 100 ms while there are no rows.** It
