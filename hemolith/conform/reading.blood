@@ -205,6 +205,7 @@ priv fn read_reference(schema: hemolith.schema.Schema, targets: Vec<u32>, c: std
     let count: u64 = 0
     while next_field(mut left)? is .Some(_) { count += 1 }
     let (2, .Some(table), .Some(id)) = (count, member(c, "table")?, member(c, "id")?) else { fail refusal("bad_value", "$what needs a table and an ID, and nothing else.") }
+    if !(kind_of(table)? is .Str) || !(kind_of(id)? is .Str) { fail refusal("bad_value", "$what needs a table and an ID that are both text.") }
     let name = read_str(table)?
     let .Some(t) = schema.table_named(name) else { fail refusal("bad_value", "$what points to $name, which isn't a table.") }
     if !targets.contains(t.number) { fail refusal("bad_value", "$what can't point to $name.") }
