@@ -724,26 +724,30 @@ test "a hidden table's name doesn't change how much memory a request takes" {
         let known = Structure.unknown()
         provide { Tables.InMemory(short) } { Rows.structure(mut known)? }
         for (text, way) in [
-            ("select badge, spot from Person", "every row"),
-            ("select badge, spot from Person order by name limit 1", ", in order"),
-            ("select badge, spot from Person order by name, age limit 1", ", partly in order"),
-            ("select badge, spot from Person order by age", ""),
-            ("select distinct spot from Person", ""),
-            ("select badge, count(*) as n from Person group by badge", ""),
-            ("select list(badge, spot from staff) as x from Shop", ""),
-            ("select one(Person where name = 'Ann').spot as x, name from Person", ""),
+            ("select badge.id as b, spot.id as s from Person", "every row"),
+            ("select badge.id as b, spot.id as s from Person order by name limit 1", ", in order"),
+            ("select badge.id as b, spot.id as s from Person order by name, age limit 1", ", partly in order"),
+            ("select badge.id as b, spot.id as s from Person order by age", ""),
+            ("select distinct spot.id as s from Person", ""),
+            ("select badge.id as b, count(*) as n from Person group by badge.id", ""),
+            ("select list(badge.id, spot.id from staff) as x from Shop", ""),
+            ("select one(Person where name = 'Ann').spot.id as x, name from Person", ""),
             // From the other side.
-            ("select badge, spot from Person where exists(team where name = 'Bo')", "the rows that this leads to"),
-            ("select badge, spot from Person where exists(friends where id = '${uid(1).text()}')", "the rows that this leads to"),
-            ("select badge, spot from Person where exists(team where badge = '${uid(9).text()}' and name = 'Bo')", "the rows that this leads to"),
-            ("select badge, spot from Person where shop.name = 'North'", "for each row that this finds"),
-            ("select badge, spot from Person where shop.name = 'North' order by age limit 1", "for each row that this finds"),
+            ("select badge.id as b, spot.id as s from Person where exists(team where name = 'Bo')", "the rows that this leads to"),
+            ("select badge.id as b, spot.id as s from Person where exists(friends where id = '${uid(1).text()}')", "the rows that this leads to"),
+            ("select badge.id as b, spot.id as s from Person where exists(team where badge = '${uid(9).text()}' and name = 'Bo')", "the rows that this leads to"),
+            ("select badge.id as b, spot.id as s from Person where shop.name = 'North'", "for each row that this finds"),
+            ("select badge.id as b, spot.id as s from Person where shop.name = 'North' order by age limit 1", "for each row that this finds"),
             // Between two rows.
-            ("select badge, exists(friends where id = '${uid(1).text()}') as x from Person", "the links between"),
-            ("select end.badge as b, end.spot as s, hops from paths(Knows, 2) where start.id = '${uid(1).text()}'", ""),
+            ("select badge.id as b, exists(friends where id = '${uid(1).text()}') as x from Person", "the links between"),
+            ("select end.badge.id as b, end.spot.id as s, hops from paths(Knows, 2) where start.id = '${uid(1).text()}'", ""),
         ] {
             let request = hemolith.query.parse(text)?
-            let ready = check(request, text, known, Params.new(), 0, { need => sees_all_but(hidden, need) })?
+            let ready = check(request, text, known, Params.new(), 0, { need => sees_all_but(hidden, need) }) catch { e => {
+                dbg("$text: ${error_text(e)}")
+                assert false
+                return
+            } }
             let steps = ready.explain(text)
             if !steps.contains(way) { dbg("$text\n$steps") }
             assert steps.contains(way)
@@ -751,7 +755,7 @@ test "a hidden table's name doesn't change how much memory a request takes" {
             same_at_the_edge(short, long, text, .None, .Memory, "changed 0", { need => sees_all_but(hidden, need) })
             same_at_the_edge(short, long, text, .None, .Work, "changed 0", { need => sees_all_but(hidden, need) })
         }
-        let change = "update Person set name = name where true; select badge, spot from Person"
+        let change = "update Person set name = name where true; select badge.id as b, spot.id as s from Person"
         same_at_the_edge(short, long, change, .None, .Memory, "changed 2", { need => sees_all_but(hidden, need) })
         same_at_the_edge(short, long, change, .None, .Work, "changed 2", { need => sees_all_but(hidden, need) })
     }
