@@ -94,7 +94,7 @@ test "reads: one call can go through hundreds of entries, and a delete finds eve
 priv fn last_copied(m: Moment) -> u64 { m.s.desk.with { mut d => if d.len_linear() > 0 { d[0].trees.part.len() } else { 0 } } }
 
 /// One more than fits in a part.
-priv const PLENTY: u64 = MOST_COPIED + 1
+priv const PAST_A_PART: u64 = MOST_COPIED + 1
 
 test "reads: no more is copied out of a tree than the rows or numbers that a batch still takes, and one to see if there's more" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
@@ -109,7 +109,7 @@ test "reads: no more is copied out of a tree than the rows or numbers that a bat
             provide { Tables.Stored(m) } {
                 begin_now()?
                 let _ = put_row(schema, "P", 1, [])?
-                for i in 1..=PLENTY { let _ = put_row(schema, "C", 1000 + i, [("n", .Int((i * 97 % 1031).to_i64())), ("p", ref_to(number_of_table(schema, "P"), 1))])? }
+                for i in 1..=PAST_A_PART { let _ = put_row(schema, "C", 1000 + i, [("n", .Int((i * 97 % 1031).to_i64())), ("p", ref_to(number_of_table(schema, "P"), 1))])? }
                 save_it()?
             }
         }
@@ -120,23 +120,23 @@ test "reads: no more is copied out of a tree than the rows or numbers that a bat
         let .Some(t) = schema.table_named("C") else { assert false; return }
         let rows = hemolith.run.RowBatch.new()
         let numbers = hemolith.run.NumberBatch.new()
-        for most in [1u64, 4, 16, 63, 64, 65, 256, 700, PLENTY - 2, PLENTY - 1, PLENTY, PLENTY + 1] {
+        for most in [1u64, 4, 16, 63, 64, 65, 256, 700, PAST_A_PART - 2, PAST_A_PART - 1, PAST_A_PART, PAST_A_PART + 1] {
             // As many links as a part can have, and only a few of the others to begin with.
-            let looks = std.num.min(most + 1, PLENTY)
+            let looks = std.num.min(most + 1, PAST_A_PART)
             let links = if looks > MOST_COPIED { looks - MOST_COPIED } else { looks }
             let after_first = if looks > A_FEW { looks - A_FEW } else { looks }
             let after_two = if after_first > 4 * A_FEW { after_first - 4 * A_FEW } else { after_first }
             numbers.reset(most)
-            provide { Tables.Stored(m) } { assert hemolith.run.Rows.links(index_of(schema, "C", "p"), hemolith.run.RowAt { table: p, number: 1 }, .None, mut numbers)? == (most < PLENTY) }
-            assert numbers.len() == std.num.min(most, PLENTY) && last_copied(m) == links
+            provide { Tables.Stored(m) } { assert hemolith.run.Rows.links(index_of(schema, "C", "p"), hemolith.run.RowAt { table: p, number: 1 }, .None, mut numbers)? == (most < PAST_A_PART) }
+            assert numbers.len() == std.num.min(most, PAST_A_PART) && last_copied(m) == links
             rows.reset(most, 10_000_000)
-            provide { Tables.Stored(m) } { assert hemolith.run.Rows.scan(c, .None, mut rows)? == (most < PLENTY) }
-            assert rows.len() == std.num.min(most, PLENTY) && last_copied(m) == after_two
+            provide { Tables.Stored(m) } { assert hemolith.run.Rows.scan(c, .None, mut rows)? == (most < PAST_A_PART) }
+            assert rows.len() == std.num.min(most, PAST_A_PART) && last_copied(m) == after_two
             for backwards in [false, true] {
                 let place = hemolith.run.Place {}
                 numbers.reset(most)
-                provide { Tables.Stored(m) } { assert hemolith.run.Rows.range(t.indexes[0].number, everything(), backwards, mut place, mut numbers)? == (most < PLENTY) }
-                assert numbers.len() == std.num.min(most, PLENTY) && last_copied(m) == after_two
+                provide { Tables.Stored(m) } { assert hemolith.run.Rows.range(t.indexes[0].number, everything(), backwards, mut place, mut numbers)? == (most < PAST_A_PART) }
+                assert numbers.len() == std.num.min(most, PAST_A_PART) && last_copied(m) == after_two
             }
         }
     }
