@@ -36,7 +36,7 @@ pub fn write_cell(mut w: hemolith.wire.AnswerWriter, kind: hemolith.wire.ColumnT
 
 /// A row that's cut to fit would look whole.
 priv fn uneven(values: u64, places: u64) -> hemolith.wire.Error {
-    hemolith.wire.Error.new(.Broken, "broken_answer", "There are $values values for $places columns, so this row can't be written.")
+    hemolith.wire.Error.new(.Broken, "broken_answer", "This row can't be written, because the number of values in it, or in one of its lists, doesn't fit: $values, where the columns need $places.")
 }
 
 /// Writes a whole answer the way the server would.

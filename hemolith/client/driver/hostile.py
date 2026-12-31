@@ -12,6 +12,7 @@ import argparse
 import base64
 import json
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -34,8 +35,8 @@ BAD_LOGIN = b'{"error":{"code":"bad_login","message":"Wrong password."' + MARKS
 class Peer:
     """One connection from the client, and the requests that came on it."""
 
-    def __init__(self, sock, seen, number):
-        self.sock, self.seen, self.number, self.held = sock, seen, number, b""
+    def __init__(self, sock, seen, number, client=None):
+        self.sock, self.seen, self.number, self.client, self.held = sock, seen, number, client, b""
 
     def head(self):
         while b"\r\n\r\n" not in self.held:
@@ -72,7 +73,7 @@ class Server:
 
     def __init__(self, *steps, whole=True, host="127.0.0.1"):
         self.steps, self.whole, self.seen, self.began, self.lock = steps, whole, [], 0, threading.Lock()
-        self.accepted = 0
+        self.accepted, self.client = 0, None       # The client is its process, once there is one.
         self.listener = socket.create_server((host, 0), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
         self.port = self.listener.getsockname()[1]
         self.address = f"[{host}]:{self.port}" if ":" in host else f"{host}:{self.port}"
@@ -89,7 +90,7 @@ class Server:
 
     def serve(self, sock, number):
         with sock:
-            peer = Peer(sock, self.seen, number)
+            peer = Peer(sock, self.seen, number, self.client)
             try:
                 while True:
                     peer.request() if self.whole else peer.head()
@@ -130,9 +131,40 @@ def drip(p):
         time.sleep(0.05)
 
 
+def slow_whole(slow_head):
+    """A reply that's whole 9.2 seconds after the request. It comes in five pieces, and is cut in its headers or its body."""
+    def step(p):
+        began, head = time.monotonic(), b"HTTP/1.1 200 OK\r\nHemolith-Request: " + p.id + b"\r\nContent-Length: %d\r\n\r\n" % len(DONE)
+        whole, first = head + DONE, 8 if slow_head else len(head) + 2
+        for i in range(5):
+            time.sleep(max(0, began + 2.3 * i - time.monotonic()))
+            p.send(whole[first + i - 1:first + i] if 0 < i < 4 else whole[:first] if i == 0 else whole[first + 3:])
+    return step
+
+
+def held_up(first, rest):
+    """Stops the client while it waits, sends the rest, and lets it go on once even a late reply is over."""
+    def step(p):
+        p.send(first.replace(b"NAME", p.id))
+        time.sleep(0.5)
+        p.client.send_signal(signal.SIGSTOP)
+        p.send(rest)
+        time.sleep(5)
+        p.client.send_signal(signal.SIGCONT)
+        time.sleep(1)
+    return step
+
+
 def early_refusal(p):
     p.reply(BAD_LOGIN, 401)
     time.sleep(1)
+
+
+def refuse_and_stop(p):
+    """Refuses while the request is still coming, and then neither reads nor closes."""
+    time.sleep(0.5)
+    p.reply(BAD_LOGIN, 401)
+    time.sleep(30)
 
 
 def nameless(status, body, extra=b""):
@@ -342,6 +374,7 @@ SLOW_ROWS = b'{"columns":[{"name":"t","type":"text"}],"rows":[' + b",".join([b'[
 SIZED_SLOW = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: %d\r\n\r\n" % len(SLOW_ROWS)
 LONG_TYPE = b'"list(' + b", ".join([b"text"] * 60) + b', newtype)"'
 OK, OK_ROWS, FULL = reply(DONE), reply(ROWS), error(False, False, "too_many_connections")
+SIZED_DONE = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: %d\r\n\r\n" % len(DONE) + DONE[:9]
 CHUNKED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nTransfer-Encoding: chunked\r\n\r\n"
 
 # What the case is, what the server does, what's asked, the settings, and what has to be true.
@@ -400,6 +433,7 @@ CASES = [
     ("a server that keeps a connection open", Server(OK), [write(), write()], [ONE], both(ends("worked"), connections(1))),
     ("a reply to another request", Server(raw(b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nHemolith-Request: x-1\r\n\r\n" + DONE), OK), [write()], [], both(ends("worked", tries=2), connections(2), same_bytes)),
     ("a refusal before the whole request went", Server(early_refusal, whole=False), [big_write()], [], ends("refused", "bad_login", 1)),
+    ("a refusal while the request is stuck", Server(refuse_and_stop, whole=False), [write("add 1", parameters={"a": "x" * 8_000_000}, time_limit_ms=12_000)], [], both(ends("refused", "bad_login", 1), within(0.4, 9))),
     ("a cut before the whole request went", Server(hang_up, whole=False), [big_write()], ["tries=2"], ends("no_answer", "lost_connection", 2)),
     ("a proxy's error page, then the answer", Server(reply(b"<html>Bad gateway</html>", 502), OK), [write()], [], both(ends("worked", tries=2), same_bytes)),
     ("a 502 that looks like a refusal", Server(reply(BUSY, 502)), [write()], [ONE], ends("unknown")),
@@ -418,8 +452,10 @@ CASES = [
     ("busy for a second", Server(reply(BUSY, 503, b"Retry-After: 1\r\n"), OK), [write()], [], both(ends("worked", tries=2), gap(1.0, 10))),
     ("a kept connection that dies", Server(OK, hang_up, OK), [write(), write()], ["first_wait_ms=20000", "longest_wait_ms=20000"], both(ends("worked"), gap(0, 9, 1))),
     ("nothing ever comes", Server(silent), [write(time_limit_ms=200)], ["extra_wait_ms=100", "total_ms=1000", "time_limit_ms=200", "tries=1000"], both(ends("unknown", "no_reply_in_time"), within(0.7, 15))),
-    # The time to reply is up after 5.2 seconds. A reply that's still coming is only stopped after 10.2.
-    ("one byte at a time", Server(drip), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=5000"], both(ends("unknown", "no_reply_in_time"), within(5, 9))),
+    ("one byte at a time", Server(drip), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=300"], both(ends("unknown", "no_reply_in_time"), within(0.4, 15))),
+    # The time to reply is up after 6.2 seconds, and these are whole after 9.2. Only a reply that never stops is cut off at 12.2.
+    ("headers that come too slowly", Server(slow_whole(True)), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=6000"], ends("unknown", "no_reply_in_time")),
+    ("a body that comes too slowly", Server(slow_whole(False)), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=6000"], ends("unknown", "no_reply_in_time")),
     ("a read that nobody answers", Server(hang_up), [read()], ["tries=3"], ends("no_answer", "lost_connection", 3)),
     # The end is already here, so nothing may come out before it's been looked at.
     ("an end that was never said, and came with the rows", Server(in_two(SIZED, NO_END, 60_000), reply(ROWS)), [read("read_each")], [], both(ends("worked", tries=2), rows(1), connections(2))),
@@ -442,6 +478,8 @@ CASES = [
     ("rows that never stop", Server(endless(CHUNKED + b"%x\r\n" % len(FIRST_ROW) + FIRST_ROW + b"\r\n", b"10000\r\n" + (b"," + b" " * 1020 + b"[1]") * 64 + b"\r\n")),
      [read("read_each", time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("no_answer", "no_reply_in_time"), within(0.3, 10))),
     ("an answer to a write that never stops", Server(endless(CHUNKED, b"1\r\n \r\n" * 10_000)), [write(time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("unknown", "no_reply_in_time"), within(0.3, 10))),
+    # The same without a race: all of it is there to read, but the last moment for that, 3.2 seconds, has gone by.
+    ("the rest of an answer after the last moment", Server(held_up(SIZED_DONE, DONE[9:])), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=1500"], ends("unknown", "no_reply_in_time")),
     # The rest arrives while the app is busy with the first rows, and that lasts until long after the time is up.
     ("an app that's slow over its rows", Server(in_two(SIZED_SLOW, SLOW_ROWS, 72_000)), [read("read_each", {"pause_ms": 150}, time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("worked"), rows(11), within(1, 15))),
     ("a cut after some rows", Server(cut_rows), [read("read_each")], [], both(ends("no_answer", "incomplete_answer", 1), rows_before(1, 20_000))),
@@ -451,11 +489,13 @@ CASES = [
 def watch(process, seconds):
     """Waits for a program to end, and gives back the most memory it had, in MB. It's killed when the time is up."""
     # What `wait4` says is no good for this, because it counts what this script had when it started the program.
-    most, until = 0, time.monotonic() + seconds
+    # For a moment `/proc` does too, until the new program has taken this one's place.
+    most, until, mine = 0, time.monotonic() + seconds, Path("/proc/self/exe").readlink()
     while process.poll() is None:
         try:
-            found = re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{process.pid}/status").read_text())
-            most = max(most, int(found[1]) if found else 0)
+            if Path(f"/proc/{process.pid}/exe").readlink() != mine:
+                found = re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{process.pid}/status").read_text())
+                most = max(most, int(found[1]) if found else 0)
         except OSError:
             pass
         if time.monotonic() > until:
@@ -474,6 +514,7 @@ class Run:
         started = time.monotonic()
         process = subprocess.Popen([driver, self.server.address, "ann", str(password), "first_wait_ms=20", *settings],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.server.client = process
         self.lines, wrong = [], {}
         readers = [threading.Thread(target=lambda: self.lines.extend(process.stdout)), threading.Thread(target=lambda: wrong.update(x=process.stderr.read()))]
         for r in readers:

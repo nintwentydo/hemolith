@@ -7,6 +7,9 @@ priv const MAX_ERROR_BYTES: u64 = 4_194_304
 priv const MAX_INTERIM: u64 = 8
 /// How much of an answer has to arrive before the app gets any of its rows. A short answer is checked right
 /// to its end first, so it can still be tried again.
+///
+/// The columns are read again with each piece. So a piece also has to be a few times longer than they are, or
+/// an answer with very many columns would spend most of its time on them.
 priv const PIECE_BYTES: u64 = 65_536
 /// How long to look for a reply after a request couldn't be sent in full.
 priv const EARLY_REPLY_MS: u64 = 250
@@ -112,7 +115,7 @@ priv fn try_rows(c: Client, work: Work, id: str, until: u64, mut given: u64, mut
                 if ended.is_ok() && read is .Err(.NotValid { .. }) && unknown_type(start_of(rows)) is .Some(name) { break cant_read(name) }
                 let judged = judge_answer(ended, move read, false, mut last)
                 if !(judged.outcome is .Worked) { break judged }
-            } else if rows.held.len() < PIECE_BYTES { continue }
+            } else if rows.held.len() < std.num.max(PIECE_BYTES, rows.columns.len().saturating_mul(4)) { continue }
             let taken = try take_rows(mut rows)
             match move taken {
                 .Err(_) => break if unknown_type(start_of(rows)) is .Some(name) { cant_read(name) } else { bad_answer("What came back isn't an answer from Hemolith.") },

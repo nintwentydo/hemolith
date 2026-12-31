@@ -311,6 +311,46 @@ def a_big_answer_streams(b):
 
 
 @check
+def big_values_in_many_columns_do_not_add_up(b):
+    """Each row has 256 KiB in a column of its own. Only one row at a time has to be held."""
+    n, value = 128, b'"' + b"aa" * 262_144 + b'"'
+
+    def rows(p):
+        p.send(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nHemolith-Request: " + p.id + b"\r\n\r\n")
+        push = lambda data: p.send(b"%x\r\n" % len(data) + data + b"\r\n")
+        push(b'{"columns":[' + b",".join([b'{"name":"b","type":"bytes"}'] * n) + b'],"rows":[')
+        for i in range(n):
+            push((b"," if i else b"") + b"[" + b"null," * i + value + b",null" * (n - i - 1) + b"]")
+        push(b'],"changed":0,"complete":true}')
+        p.send(b"0\r\n\r\n")
+
+    for form in ("csv", "table", "json"):
+        p = subprocess.Popen([b.tool, "run", "select b", "--format", form, "--password-file", b.other], env=b.env(hostile.Server(rows).port), stdout=subprocess.DEVNULL)
+        most = hostile.watch(p, 60)
+        assert p.returncode == 0 and most < 30, f"{form} ended with {p.returncode}, and took {most:.0f} MB"
+
+
+@check
+def a_long_heading_does_not_slow_the_rows(b):
+    """The same rows, under a short heading and then a very long one. It may take longer to read, but only once or so."""
+
+    def seconds(name):
+        body = b'{"columns":[{"name":"%s","type":"text"}],"rows":[' % name + b",".join([b'["' + b"a" * 1000 + b'"]'] * 20_000) + b'],"changed":0,"complete":true}'
+        port, took = hostile.Server(hostile.reply(body)).port, []
+        for _ in range(3):
+            p = subprocess.Popen([b.tool, "run", "select a", "--format", "json", "--password-file", b.other], env=b.env(port), stdout=subprocess.DEVNULL)
+            _, status, used = os.wait4(p.pid, 0)
+            p.returncode = os.waitstatus_to_exitcode(status)
+            assert p.returncode == 0
+            took.append(used.ru_utime)          # Its own work, so that a busy machine doesn't count.
+        return min(took)
+
+    # It's 1.5 times as much when this is right, and 6 or 7 times when it's wrong.
+    short, long = seconds(b"a"), seconds(b"a" * 8_000_000)
+    assert long < 3 * short, f"it worked for {long:.2f} seconds, and {short:.2f} with a short heading"
+
+
+@check
 def each_ending_has_its_code(b):
     ends(b.run("run", "select rows 1"), 0)
     ends(b.run("run", "refuse"), 1, "Refused. Nothing changed.", "Code: refused")
@@ -322,12 +362,14 @@ def each_ending_has_its_code(b):
     server = shop()
     ends(b.run("shell", "--time-limit", "600", stdin=b"select 1;\nadd 1;\n", port=server.port), 0)
     assert [a["time_limit_ms"] for a in server.asked] == [600_000] * 2
-    with hostile.socket.create_server(("127.0.0.1", 0)) as s:
+    # Nothing listens here, and while this has the port, no other program can.
+    with hostile.socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    for query in ("select rows 1", "add 1"):
-        ends(b.run("run", query, port=port), 3, "No answer. Nothing changed.", "Code: no_connection", "Check that the server is running")
-    # An earlier copy may have gone with this ID, so here nobody knows.
-    got = ends(b.run("run", "add 1", "--write-id", new_id(), port=port), 4, "may or may not have happened", "run exactly the same command again")
+        for query in ("select rows 1", "add 1"):
+            ends(b.run("run", query, port=port), 3, "No answer. Nothing changed.", "Code: no_connection", "Check that the server is running")
+        # An earlier copy may have gone with this ID, so here nobody knows.
+        got = ends(b.run("run", "add 1", "--write-id", new_id(), port=port), 4, "may or may not have happened", "run exactly the same command again")
     assert "Nothing changed" not in got[2] and "add: " not in got[2], got[2]
     assert b.run("run", "change 1")[1] == "1 row changed.\n" and b.run("run", "change 0")[1] == "0 rows changed.\n"
     code, out, said = b.run("run", "change 3", "--format", "csv")
