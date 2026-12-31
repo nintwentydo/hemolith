@@ -148,8 +148,11 @@ class Known:
                   f"these logins work: {sorted(u for u in works if works[u])}")
 
 
-def a_day(server, known, rng):
-    """Changes, with a disk that fails for a while. Then an ending, a new start, and a look at what's there."""
+ENDINGS = ("kill", "plug", "stop")
+
+
+def a_day(server, known, rng, how):
+    """A new start, a look at what's there, and changes with a disk that fails for a while. It ends with `how`."""
     server.start()
     client = server.client()
     known.look(client, surely=True)
@@ -173,7 +176,6 @@ def a_day(server, known, rng):
             time.sleep(rng.random() * 0.7)
         known.change(client, rng) if rng.random() < 0.85 else known.look(client)
         known.write_in_shop(client, where == "databases" and i >= breaks)
-    how = rng.choice(["kill", "plug", "stop"])
     if how != "stop" and rng.random() < 0.5:
         # So that a disk that works again only by now makes no difference to what the server said before.
         server.mend()
@@ -192,15 +194,17 @@ def answers(program, seconds, at_once, seed):
     until, counts = time.monotonic() + seconds, collections.Counter()
 
     def one(number):
-        rng, known, days = random.Random(seed * 1000 + number), Known(), 0
+        rng, known, days, endings = random.Random(seed * 1000 + number), Known(), 0, []
         with Real(program, plug=True) as server:
             server.env["PLUG_SEED"] = str(seed * 1000 + number)
             server.start()
             server.client().ask("create table T (n int)")
             server.stop()
             try:
-                while time.monotonic() < until:
-                    a_day(server, known, rng)
+                # Every kind of ending comes up, however slow the computer is.
+                while time.monotonic() < until or endings or days == 0:
+                    endings = endings or rng.sample(ENDINGS, len(ENDINGS))
+                    a_day(server, known, rng, endings.pop())
                     days += 1
             except (Bad, SystemExit, OSError, http.client.HTTPException) as e:
                 gone = "" if server.alive() else f" The server ended with {server.process.returncode}."
