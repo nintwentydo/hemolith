@@ -43,6 +43,7 @@ PUBLISH = '    s.store.publish(logged)\n'
 STOPPED_IN_WAIT = '    if s.store.is_stopped() { fail Error.Stopped }\n    if (try log.wait'
 STOPPED_IN_ROOM = '    // The database may have stopped while this write was making room.\n    if s.store.is_stopped() { fail Error.Stopped }\n'
 STOPPED_IN_BATCH = "        // Somebody else's flush may have failed since the last batch.\n        if s.store.is_stopped() { fail Error.Stopped }\n"
+STOPPED_IN_ROOT = '    // It may have stopped since the last flush, and then nothing more is written.\n    if store.is_stopped() { fail Error.Stopped }\n'
 LOOK_AHEAD = '    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }\n'
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
 
@@ -126,7 +127,7 @@ MISTAKES = [
     # Being shared.
     ("two can open it at once", 'odd: only', '', [(OPEN, '    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch', '    if false { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch')]),
     ("uses another database's write", 'odd: a write', '', [(WRITE, '    if store != s.store.id { fail Error.OtherDatabase }\n    if time', '    let _ = store\n    if time')]),
-    ('two at once can write to the data file', 'threads: many', '', [(TIDY, '    s.store.file_turn.acquire(1)\n    defer s.store.file_turn.release(1)\n    let _ = s.write_waiting()?\n', '    let _ = s.write_waiting()?\n')]),
+    ('two at once can write to the data file', 'threads: whoever runs', '', [(TIDY, '    s.store.file_turn.acquire(1)\n    defer s.store.file_turn.release(1)\n    let _ = s.write_waiting()?\n', '    let _ = s.write_waiting()?\n')]),
     ("never waits for a tidy-up that can't keep up", 'threads: writes', '0:4', [(TIDY, '{ limit.saturating_mul(2) } else { limit }) { s.tidy()? }', '{ std.u64.MAX } else { limit }) { s.tidy()? }')]),
     ("the full check doesn't hold what it reads", 'threads: a full check', '', [
         ('hemolith/store/check.blood', '        let _ = d.space.hold(d.saved.number)\n', ''), ('hemolith/store/check.blood', '    store.with_desk { mut d => let _ = d.space.release(root.number) }\n', '')]),
@@ -158,7 +159,8 @@ MISTAKES = [
     ("saves a write after the database has stopped", 'errors: nothing', '', [
         (WRITE, 'if s.store.is_stopped() || s.log.is_none() {', 'if s.log.is_none() {'), (WRITE, STOPPED_IN_ROOM, ''), (WRITE, STOPPED_IN_WAIT, '    if (try log.wait')]),
     ("saves the size that a log file has now, even if it's still growing", 'damage: a log file that is still', '', [(TIDY, 'save_again(store, next) catch', 'save_again(store, Known { sizes: log_sizes(store.folder)?, ..next }) catch')]),
-    ("a flush doesn't notice that the one before it failed", 'threads: a tidy-up doesn', '', [(TIDY, "    // Whoever flushed last may have lost some of this caller's pages.\n    if s.is_stopped() { fail Error.Stopped }\n", '')]),
+    ("a flush doesn't notice that the one before it failed", 'threads: a tidy-up doesn', '', [
+        (TIDY, "    // Whoever flushed last may have lost some of this caller's pages.\n    if s.is_stopped() { fail Error.Stopped }\n", ''), (TIDY, STOPPED_IN_ROOT, '')]),
     ("a tidy-up puts the old size of a log file back", 'damage: a log file that has', '', [(TIDY, 'sizes: larger(d.known.sizes, log_sizes)', 'sizes: log_sizes')]),
     ("a tidy-up's root has the same number as one with new sizes", 'damage: a log file that grows', '', [
         (TIDY, '    if mark.number != state.logged { fail Error.BadRoot }\n', '    if mark.number != state.logged { fail Error.BadRoot }\n    let before = store.with_desk { mut d => d.saved.generation }\n'), (TIDY, '    let generation = saved.generation + 1\n', '    let generation = before + 1\n')]),
@@ -189,7 +191,7 @@ MISTAKES = [
     ("a load writes after the database has stopped", 'errors: whatever', '', [(LOAD, '    if store.is_stopped() { fail Error.Stopped }\n', '')]),
     ("pages go to the file after the database has stopped", 'errors: whatever', '', [
         (TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    let waiting', '    let waiting'), (TIDY, STOPPED_IN_BATCH, '')]),
-    ("a root is saved again after the database has stopped", 'errors: whatever', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    // Somebody', '    // Somebody')]),
+    ("a root is saved again after the database has stopped", 'errors: whatever', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    // Somebody', '    // Somebody'), (TIDY, STOPPED_IN_ROOT, '')]),
     ("the data file grows after the database has stopped", 'errors: whatever', '', [(TIDY, '        if s.is_stopped() { fail Error.Stopped }\n        let .Err(e) = (try write_zeros', '        let .Err(e) = (try write_zeros')]),
     ("makes several changes again in one write", 'full: whatever', '', [
         (OPEN, '    let Write { inner, .. } = apply_one<E>(s, record, base, apply)?\n', """    let w = apply_one<E>(s, record, base, apply)?
@@ -242,7 +244,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("saves the last root again without a new number", 'wiped:', '', [(TIDY, 'generation: root.generation + 1, extra: extra_bytes', 'generation: root.generation, extra: extra_bytes')]),
     ("the same, for the start of the data file", 'full: making', '', [(OPEN, '[0u8; 16]) catch { e => fail new_file_error(e) }', '[0u8; 16]) catch { e => fail page_error(e) }')]),
     # What the last review found.
-    ("a root is written after the database has stopped", 'threads: nothing', '', [(TIDY, "    // It may have stopped since the last flush, and then nothing more is written.\n    if store.is_stopped() { fail Error.Stopped }\n", '')]),
+    ("a root is written after the database has stopped", 'threads: nothing', '', [(TIDY, STOPPED_IN_ROOT, '')]),
     ("a note is written after the database has stopped", 'threads: nothing', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    log.note()', '    log.note()')]),
     ("a structure change writes to the log after the database has stopped", 'threads: nothing', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    let number = log', '    let number = log')]),
     ("a tidy-up flushes a burst while somebody else is flushing", 'threads: nobody', '', [

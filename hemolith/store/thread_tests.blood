@@ -510,6 +510,42 @@ test "threads: a load waits to write while a tidy-up is flushing" {
     }
 }
 
+/// Writes out whatever is only in memory, as a write does when memory is full.
+priv fn writes_out(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    (try s.write_out()).is_ok()
+}
+
+/// If two threads wrote pages at once, the slower one could put an old page back over a new one.
+test "threads: whoever runs out of memory waits to write while a tidy-up is writing" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..5 { save(s, 1, "k$i", "$i ".repeat(3000))? }
+        assert db.stats().unwritten > 5
+        // The tidy-up's first write is a page.
+        Drive.set_faults(Faults { hold_write: 1 })
+        let (tidied, wrote, early) = (false, false, 1u64)
+        scope {
+            let tidier = fork { tidies(db) }
+            Drive.wait_for_hold()
+            let other = fork { writes_out(db) }
+            a_moment()
+            early = Drive.counts().writes
+            Drive.let_go()
+            tidied = std.tasks.Task.join_ok(move tidier)
+            wrote = std.tasks.Task.join_ok(move other)
+        }
+        if early != 0 { let _ = dbg("$early writes while the tidy-up was in the middle of one") }
+        assert early == 0 && tidied && wrote
+        is_healthy(s)?
+    }
+}
+
 /// Starts a write on top of one that isn't safe, and reads what it started from. That's the count, or nothing if it went wrong.
 priv fn settles(db: Store) -> Option<u64> needs { std.sys.Fs } {
     let s = db.open_session() ?? { return .None }
@@ -831,6 +867,8 @@ test "threads: nothing more is written once the database has stopped, whichever 
             }
             hold += 1
         }
+        // So it held every one of them.
+        assert flushes >= 2 && hold > flushes
     }
 }
 
@@ -873,4 +911,5 @@ test "threads: nobody hears that a save worked while a failed flush hasn't said 
         }
         hold += 1
     }
+    assert flushes > 4 && hold > flushes
 }
