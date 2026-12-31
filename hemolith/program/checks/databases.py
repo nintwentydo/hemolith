@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 
 from real import TROUBLE, WORKSPACE, Real, Refused, build, uuid7
 
@@ -540,6 +541,36 @@ def number_not_saved(program):
         check(admin.manage("list_databases")["databases"] == ["new"], "no database can be made after that")
 
 
+def room_for_files(program):
+    """Linux can hold every thread up while it makes room for more open files. So the server makes that room before it starts."""
+    connections, new = 5, 48  # so few connections that it's the databases that need the room
+
+    def room(server):
+        return int(re.search(r"^FDSize:\s*(\d+)", Path(f"/proc/{server.process.pid}/status").read_text(), re.M)[1])
+
+    def open_files(server):
+        return len(list(Path(f"/proc/{server.process.pid}/fd").iterdir()))
+
+    with Real(program, ("a",), connections=connections, running=connections) as server:
+        rooms = {}
+        for there in (1, 5):
+            server.start()
+            c = server.client()
+            c.manage("list_databases")
+            rooms[there], before = room(server), open_files(server)
+            if there == 1:
+                for i in range(4):
+                    c.manage("create_database", database=f"b{i}")
+                each = (open_files(server) - before) / 4
+                check(room(server) == rooms[1], f"making 4 databases took more room for files: {rooms[1]} became {room(server)}")
+            server.stop()
+        print(f"  a database keeps {each:g} files open, and with 1 and 5 of them there's room for {rooms[1]} and {rooms[5]}")
+        check(each == 4, "place.blood says that it's 4")
+        for there in rooms:
+            need = 2 * connections + 40 + int(each) * (there + new)
+            check(rooms[there] >= need, f"with {there} databases there's room for {rooms[there]} files, and it can need {need}")
+
+
 def odd_settings(program):
     """Whatever a setting is, the server either works or says what's wrong with it. It never just crashes."""
     settings = ["port"] + re.findall(r'^        "(\w+)" => (?:s\.|o\.)', (WORKSPACE / "hemolith/program/settings.blood").read_text(), re.M)
@@ -567,7 +598,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, room_for_files, odd_settings]
 
 
 def main():

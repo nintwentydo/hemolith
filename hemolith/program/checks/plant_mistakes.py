@@ -98,6 +98,8 @@ MISTAKES = [
      "    q.everything.table_named(name)", ("params.py",)),
     ("a list with more than two things in it loses the rest", E + "words.blood",
      "for at in 0..place.count {", "for at in 0..std.num.min(place.count, 2) {", ("random_cases.py", "--seeds", "2", "--count", "100")),
+    ("the server doesn't know how many files its databases need", P + "program.blood", "    settings.other_files = e.files()\n", "    settings.other_files = 1\n",
+     databases("room_for")),
     ("settings are used before they're checked", "hemolith/server/server.blood",
      "    let _ = check_settings(settings)?\n    make_room_for_files", "    make_room_for_files", databases("odd_settings")),
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",

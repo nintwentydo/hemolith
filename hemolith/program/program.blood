@@ -108,7 +108,9 @@ priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.
 priv fn serve(folder: str)
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
     let (settings, options) = read_settings(folder)?
-    let shared = std.sync.Shared.new(open_folder(folder, options)?)
+    let e = open_folder(folder, options)?
+    settings.other_files = e.files()
+    let shared = std.sync.Shared.new(move e)
     // This has to come before the keepers start.
     let ready = try hemolith.server.get_ready(settings)
     let signals = match move ready {
