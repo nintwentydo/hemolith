@@ -304,6 +304,10 @@ priv fn match_login(s: State, name: str, hash: [u8; 32]) -> Login fails { Error 
 
 /// Whether this login would still get in with the password it came with. It wouldn't once the password has been replaced by
 /// another one, or the user is gone. This only compares two numbers, so it costs far less than logging in again.
+///
+/// **Only this and [[State.allowed]] look at whether the password was replaced.** Everything else in here that takes a [[Login]] only
+/// looks at whether the user is still there, and what it may do now: [[State.check]], [[State.kind]], both lists and every change. So before
+/// one of those, ask this or log in again, in the same state.
 pub fn State.still_works(s: State, by: Login) -> bool {
     match find_user(s, by.user) { .Some(u) => u.replaced == by.replaced, .None => false }
 }
@@ -574,8 +578,8 @@ pub fn State.remove_user(mut s: State, by: Login, name: str) -> Vec<str> fails {
     gone
 }
 
-/// Replaces a user's password. The old one stops working straight away, for logins that came in with it too: see
-/// [[State.still_works]]. With the same password as before, nothing changes.
+/// Replaces a user's password. Nobody can log in with the old one from then on. What that means for a login that came in with it
+/// before is up to whoever has it: see [[State.still_works]]. With the same password as before, nothing changes.
 /// `password` and the answer work as in [[State.create_user]].
 pub fn State.replace_password(mut s: State, by: Login, name: str, password: Option<str>) -> Option<Password>
     needs { std.sys.Random } fails { Error } {
