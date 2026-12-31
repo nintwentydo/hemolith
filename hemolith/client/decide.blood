@@ -102,6 +102,13 @@ priv fn asking_tells(code: str) -> bool {
         && code != "unknown_column_type"
 }
 
+/// Whether a write with this code surely happened, and only its answer is missing. Its message has to start with
+/// that, because someone who only reads the start could make the change twice.
+priv fn surely_happened(code: str) -> bool {
+    // The library only finds a new type in a whole answer with status 200, and that comes once a write is saved.
+    code == "saved_without_answer" || code == "unknown_column_type"
+}
+
 // --- Waiting between tries ----------------------------------------------------------------------------
 
 /// How long to wait after `made` tries. Each wait doubles, up to `longest_ms`, and then takes a random point

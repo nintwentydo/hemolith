@@ -603,7 +603,7 @@ CASES = [
     # Any 500 on a write means that nobody knows, whatever else it says.
     ("a 500 that says nothing happened", Server(reply(error(False, False), 500)), [write()], [], ends("unknown", "odd", 1)),
     ("a 500 that says it's settled", Server(reply(error(True, False), 500)), [write()], [], ends("unknown", "odd", 1)),
-    ("a code that never means nothing happened", Server(reply(error(False, False, "saved_without_answer"), 409)), [write()], [], ends("unknown", "saved_without_answer", 1)),
+    ("a code that never means nothing happened", Server(reply(error(False, False, "saved_without_answer"), 409)), [write()], [], both(ends("unknown", "saved_without_answer", 1), says("This write happened."), never_says("may or may not"))),
     ("settled after nobody knows", Server(hang_up, reply(SETTLED, 409)), [write()], [], ends("refused", "taken", 2)),
     ("busy after nobody knows", Server(hang_up, reply(BUSY, 503)), [write()], ["tries=2"], ends("unknown", "too_busy", 2)),
     ("busy every time", Server(reply(BUSY, 503)), [write()], ["tries=3"], ends("refused", "too_busy", 3)),
@@ -626,8 +626,8 @@ CASES = [
     ("a read that says it changed something", Server(reply(ROWS.replace(b'"changed":0', b'"changed":3'))), [read(), read("read_each")], [], ends("no_answer", "bad_answer", 1)),
     ("a type from a later version", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("money(2)"))),
     ("a long type from a later version", Server(reply(ROWS.replace(b'"text"', LONG_TYPE))), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("list(text, text"), never_says("newtype"))),
-    ("a long type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', LONG_TYPE))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("list(text, text"))),
-    ("a type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("money(2)"))),
+    ("a long type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', LONG_TYPE))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("This write happened.", "list(text, text"), never_says("may or may not"))),
+    ("a type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("This write happened.", "money(2)"), never_says("may or may not"))),
     ("a read with a write ID", Server(reply(ROWS)), [read(write_id=OLD_ID), read("read_each", write_id=OLD_ID)], [], both(ends("refused", "not_a_read", 0), nothing_sent)),
     # Kept connections
     ("a connection that's been kept too long", Server(OK), [write(), answered(1), pause(0.5), write()], ["idle_ms=100"], both(ends("worked"), connections(2))),
