@@ -5,7 +5,7 @@
 
 It reads `open`, `ask` and `dump` lines, as conformance/format.md describes, and sends what they need with the client
 in typed.py. The user has to be an admin, because each `open` gets a database of its own, and the one before it is
-removed. It uses conformance's parser to learn which tables and fields there are, and nothing else from there.
+removed. It uses conformance's reference to follow which tables and fields there are, and nothing else from there.
 Set CONFORMANCE to the folder that holds conformance/ if it isn't the top of this repo.
 
 Values go on to the runner in the server's own digits, because writing one again could tidy up a mistake.
@@ -15,7 +15,8 @@ Three things can't be seen from outside:
 - Which end of a two-way link was saved as `a`. It gives the order the link was loaded with while both ends are the
   same, and otherwise the row with the smaller ID first. conformance_check.py compares those two as a pair.
 - A row that a reference names, if it can be in several tables. It asks each table about each of its rows instead.
-- Which tables there are. It asks about each one that a request tried to make, even if the request was refused.
+- Which tables and fields there are. It asks about each one that a request tried to make, even if the request was refused,
+  and about each one that should be gone.
 """
 
 import contextlib
@@ -32,8 +33,11 @@ import typed
 
 sys.path.insert(0, os.environ.get("CONFORMANCE") or str(Path(__file__).resolve().parents[3]))
 
+from conformance.reader import BadQuestion, add_tables  # noqa: E402
 from conformance.reference import text as language  # noqa: E402
 from conformance.reference.errors import Refused as CantParse  # noqa: E402
+from conformance.reference.schema import Schema  # noqa: E402
+from conformance.reference.structure_text import Alter  # noqa: E402
 
 
 class NotOverHttp(Exception):
@@ -125,7 +129,7 @@ def params_in(tree, tables):
         for part in dataclasses.fields(tree):
             value = getattr(tree, part.name)
             if part.name == "sets":
-                types = {f.name: f.type for f in tables[tree.table].fields} if tree.table in tables else {}
+                types = {f.name: f.type.name for f in tables[tree.table].fields.values()} if tree.table in tables else {}
                 for name, _, given in value:
                     if isinstance(given, language.Param):
                         yield given.name, types.get(name) if types.get(name) in ("json", "vector") else ""
@@ -137,7 +141,16 @@ def params_in(tree, tables):
 
 class Target:
     def __init__(self, client):
-        self.client, self.made, self.tables, self.pairs, self.tried = client, [], {}, {}, set()
+        self.client, self.made = client, []
+        self.forget()
+
+    def forget(self):
+        """`tried` and `tried_fields` hold every name that a table or a field had, or that a request tried to give one."""
+        self.schema, self.pairs, self.tried, self.tried_fields = Schema(), {}, set(), set()
+
+    @property
+    def tables(self):
+        return self.schema.tables
 
     def answer(self, line):
         parts = typed.members_of(line, halves=True)     # Half of a character is for the server to refuse.
@@ -173,9 +186,11 @@ class Target:
                          f"{json.dumps(e.error.get('maybe_done'))}, so it may have happened. It was {e.code}: {e.message}")
         found = {"code": e.code, "message": e.message}
         found |= {k: v for k, v in e.error.get("position", {}).items() if k in ("line", "column")}
-        blockers = e.error.get("details", {}).get("blockers")
-        if blockers:        # The server says more about each than a question asks.
-            found["blockers"] = [{k: b.get(k) for k in ("table", "field", "count")} for b in blockers]
+        details = e.error.get("details", {})
+        if details.get("blockers"):      # The server says more about each than a question asks.
+            found["blockers"] = [{k: b.get(k) for k in ("table", "field", "count")} for b in details["blockers"]]
+        if "misfits" in details:
+            found["misfits"] = details["misfits"]
         return json.dumps({"error": found})
 
     def send(self, query, parameters=None, path="/query", writes=None):
@@ -207,16 +222,35 @@ class Target:
         return found
 
     def learn(self, text):
-        """Remembers the tables that a request made."""
-        if re.search(r"\bcreate\b", text, re.I):
-            self.tables |= {s.table: s for s in language.parse(text) if isinstance(s, language.Create)}
+        """Follows what a request did to the structure. A name that's gone after it mustn't be there any more."""
+        old, self.schema = self.tables, self.after(text)
+        self.tried |= set(old) - set(self.tables)
+        for name, table in old.items():
+            self.tried_fields |= set(table.fields) - set(self.tables[name].fields if name in self.tables else ())
+
+    def after(self, text):
+        """The structure as this request leaves it, or as it is if conformance's reference doesn't take the request."""
+        try:
+            return add_tables(self.schema.copy(), text, changes=True)
+        except BadQuestion:
+            return self.schema
 
     def remember(self, text):
-        """The names of the tables that a request tried to make. It may not have made them, or not even be a good request."""
-        if not re.search(r"\bcreate\b", text, re.I):
+        """The names a request tried to give tables and fields. It may not have done it, or not even be a good request."""
+        if not re.search(r"\b(create|alter)\b", text, re.I):
             return
         try:
-            self.tried |= {s.table for s in language.parse(text) if isinstance(s, language.Create)}
+            for s in language.parse(text):
+                if isinstance(s, language.Create):
+                    self.tried.add(s.table)
+                for e in s.edits if isinstance(s, Alter) else ():
+                    match e.what:
+                        case "rename to":
+                            self.tried.add(e.to)
+                        case "rename column":
+                            self.tried_fields.add(e.to)
+                        case "add column":
+                            self.tried_fields.add(e.value.name)
         except CantParse:
             for name in re.findall(r"\bcreate\s+table\s+(\w+)", text, re.I):
                 try:
@@ -232,13 +266,13 @@ class Target:
         except CantParse:
             return None
         found = {}
-        for name, kind in params_in(statements, self.tables | {s.table: s for s in statements if isinstance(s, language.Create)}):
+        for name, kind in params_in(statements, self.after(text).tables):
             found.setdefault(name, set()).add(kind)
         return found
 
     def open(self, given):
         make_empty_database(self.client, self.made)
-        self.tables, self.pairs, self.tried = {}, {}, set()
+        self.forget()
         schema, rows = json.loads(given.get("schema", '""')), typed.members_of(given.get("rows", "{}"))
         if schema.strip():
             self.send(schema, path="/structure")
@@ -265,9 +299,9 @@ class Target:
                 there.add(json.loads(row["id"]))
                 sets = [f"id = {named(row['id'])}"]
                 # Every field is set, because one that's left out would get its starting value.
-                for f in self.tables[table].fields if table in self.tables else ():
+                for f in self.fields(table):
                     sets.append(f"{f.name} = " + self.value(f, row.get(f.name, "null"), named))
-                if table not in self.tables or set(row) - {"id"} - {f.name for f in self.tables[table].fields}:
+                if table not in self.tables or set(row) - {"id"} - set(self.tables[table].fields):
                     raise NotOverHttp(f"{table} has a row that doesn't fit it.")
                 going.append(f"insert into {table} set " + ", ".join(sets))
                 ends = self.two_ways(table)
@@ -278,9 +312,11 @@ class Target:
             if changed != len(going):
                 raise WrongAnswer(f"{len(going)} rows went in, and the answer says {changed}")
 
+    def fields(self, table):
+        return tuple(self.tables[table].fields.values()) if table in self.tables else ()
+
     def needs(self, table, row):
-        fields = self.tables[table].fields if table in self.tables else ()
-        return {json.loads(row[f.name])["id"] for f in fields if several(f) and row.get(f.name, "null") != "null"}
+        return {json.loads(row[f.name])["id"] for f in self.fields(table) if several(f) and row.get(f.name, "null") != "null"}
 
     def value(self, f, raw, named):
         if raw == "null":
@@ -288,13 +324,13 @@ class Target:
         if several(f):
             row = json.loads(raw)
             return f"one({row['table']} where id = {named(json.dumps(row['id']))})"
-        if f.type == "vector":
+        if f.type.name == "vector":
             return named(json.dumps(raw))
-        return named(f'{{"json":{raw}}}' if f.type == "json" else f'{{"float":{raw}}}' if f.type == "float" else raw)
+        return named(f'{{"json":{raw}}}' if f.type.name == "json" else f'{{"float":{raw}}}' if f.type.name == "float" else raw)
 
     def two_ways(self, table):
         ends = self.tables[table].ends
-        return (ends[0].a, ends[0].b) if ends and ends[0].both_ways else None
+        return (ends.a, ends.b) if ends and ends.both_ways else None
 
     def ask(self, text, parameters):
         self.remember(text)
@@ -308,6 +344,9 @@ class Target:
     def dump(self):
         """Every field of every row."""
         tables = {name: self.rows_of(name) for name in self.tables}
+        for name, table in self.tables.items():
+            for field in sorted(self.tried_fields - set(table.fields) - {"id"}):       # Every table has an `id`.
+                self.no_field(name, field)
         for name in sorted(self.tried - set(tables)):
             try:
                 tables[name] = [f'{{"id":"{id}"}}' for id in self.ids(name)]
@@ -316,11 +355,20 @@ class Target:
                     raise
         return '{"tables":{' + ",".join(f"{json.dumps(name)}:[{','.join(rows)}]" for name, rows in tables.items()) + "}}"
 
+    def no_field(self, table, field):
+        try:
+            self.saved([field], table)
+        except typed.Refused as e:
+            if e.code not in ("unknown_field", "many_rows"):    # A way back can have the name, and it can be many rows.
+                raise
+        else:
+            raise WrongAnswer(f"{table} has a field called {field} that shouldn't be there.")
+
     def rows_of(self, name):
         """Each row that the server gave, even if two have the same ID. The runner has to see that."""
-        fields, ends = self.tables[name].fields, self.two_ways(name) or ()
+        fields, ends = self.fields(name), self.two_ways(name) or ()
         plain = [f for f in fields if not several(f) and f.name not in ends]
-        rows, texts = self.saved(["id", *(f.name + (".id" if f.type == "references" else "") for f in plain)], name)
+        rows, texts = self.saved(["id", *(f.name + (".id" if f.type.name == "row" else "") for f in plain)], name)
         known, more = {row[0].id for row in rows}, {}
         for f in filter(several, fields):
             for id, target in self.targets(name, f, known).items():
@@ -340,7 +388,7 @@ class Target:
         """The row that each row names, by asking each table about each of its rows."""
         left = set(self.ids(name, f" where {f.name} is not null")) if known else set()
         found = {}
-        for table, _ in f.details:
+        for table in f.type.tables:
             for row in self.ids(table) if left - set(found) else ():
                 for id in self.ids(name, f" where {f.name} = one({table} where id = $row)", {"row": json.dumps(row)}):
                     if id in found or id not in left:
@@ -370,7 +418,7 @@ def error(code, message):
 
 
 def several(f):
-    return f.type == "references" and len(f.details) > 1
+    return f.type.name == "row" and len(f.type.tables) > 1
 
 
 def list_of(raw):

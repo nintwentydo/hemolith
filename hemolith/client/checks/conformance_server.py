@@ -12,6 +12,7 @@ and the only things it can manage are databases. It keeps everything in memory a
 """
 
 import base64
+import copy
 import json
 import re
 import sys
@@ -27,6 +28,7 @@ from conformance.reference import text as language
 from conformance.reference.check import Checker
 from conformance.reference.errors import Refused as CantParse
 from conformance.reference.serve import Server as Reference
+from conformance.reference.structure_text import Alter
 
 STATUS = {"unknown_table": 404, "work_limit": 422, "check_failed": 409, "unique_clash": 409, "missing_row": 409, "delete_blocked": 409, "id_taken": 409, "not_one": 409,
           "needs_value": 409}
@@ -44,6 +46,8 @@ MISTAKES = {
     "failed": "refuses with the status for a fault of its own",
     "one_way": "gives a two-way link from one of its ends only",
     "not_empty": "gives a new database what was in the one before it",
+    "old_values": "says that a field is empty in every row of a table that has been changed, when it's asked what's saved",
+    "field_left": "does nothing when it's told to drop a field, and says that it did",
 }
 FIELDS = ("database", "query", "parameters", "write_id", "time_limit_ms", "row_limit", "read_only")
 
@@ -85,6 +89,14 @@ def vector(self, tree, type):
 
 
 Checker.names_a_row, Checker.new_value, Checker.vector = names_a_row, new_value, vector
+
+
+def altered_in(query):
+    """The tables that a request changes, under the names they have after it."""
+    if not re.search(r"\balter\s+table\b", query, re.I):
+        return set()
+    changes = [s for s in language.parse(query) if isinstance(s, Alter)]
+    return {name for s in changes for name in (s.table, *(e.to for e in s.edits if e.what == "rename to"))}
 
 
 class Refusal(Exception):
@@ -151,12 +163,17 @@ class Handler(BaseHTTPRequestHandler):
             if database not in server.databases:
                 raise Refusal(404, "unknown_database", "There's no database of that name.")
             reference = server.databases[database]
+            before = copy.deepcopy(reference.db) if server.mistake == "field_left" and " drop column " in query else None
             found = reference.answer(f'{{"ask":{json.dumps(query)},"params":{{{given}}}}}'.encode())
             if "error" in found and server.mistake == "table_left":
                 self.leave_a_table(reference, query)
+            if "error" not in found and before:
+                reference.db = before
+                server.made += 1
         if "error" in found:
             raise self.refusal(found["error"], query)
-        self.spoil(query, found)
+        server.altered |= {(database, name) for name in altered_in(query)}
+        self.spoil(database, query, found)
         text = ""
         if "columns" in found:
             rows = json.dumps(found["rows"], ensure_ascii=False)
@@ -186,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
                 server.made += left_over
         return '{"complete":true}'
 
-    def spoil(self, query, found):
+    def spoil(self, database, query, found):
         """Makes the mistake that this server was started with, wherever it fits, and counts it."""
         rows, before = found.get("rows", []), json.dumps(found)
         whats_saved = query.startswith("select id as c")        # That's how conformance_target.py asks.
@@ -204,6 +221,9 @@ class Handler(BaseHTTPRequestHandler):
                 found["rows"] = [[*row, 1] for row in rows]
             case "read_changes" if whats_saved:
                 found["changed"] = 99
+            case "old_values" if whats_saved and (database, query.split(" from ")[-1]) in self.server.altered:
+                for row in rows:
+                    row[1:] = [None] * len(row[1:])
             case "one_way" if " from paths(" in query and rows:
                 found["rows"] = [row for i, row in enumerate(rows) if row[0] not in [r[0] for r in rows[:i]]]
         self.server.made += json.dumps(found) != before
@@ -238,8 +258,8 @@ class Handler(BaseHTTPRequestHandler):
             before[-1] = before[-1][:error["column"] - 1]
             start = len("\n".join(before).encode())
             made.error["position"] = {"start": start, "end": start, "line": error["line"], "column": error["column"]}
-        if "blockers" in error:
-            made.error["details"] = {"blockers": error["blockers"]}
+        if details := {k: error[k] for k in ("blockers", "misfits") if k in error}:
+            made.error["details"] = details
         if mistake in ("maybe_done", "failed"):
             self.server.made += 1
             made.status, made.error["maybe_done"] = (500, False) if mistake == "failed" else (made.status, True)
@@ -269,6 +289,7 @@ class ConformanceServer(ThreadingHTTPServer):
             raise SystemExit(f"There's no mistake called {mistake!r}. They are: {', '.join(MISTAKES)}")
         super().__init__(("127.0.0.1", 0), Handler)
         self.mistake, self.made = mistake, 0        # What to get wrong, and how often it has.
+        self.altered = set()                        # Each table that was changed, with its database.
         self.password, self.databases, self.last, self.lock = password, {}, None, threading.Lock()
 
 
