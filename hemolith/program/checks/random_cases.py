@@ -4,7 +4,7 @@ conformance/generate.py. Each seed has a server of its own.
 
     python3 hemolith/program/checks/random_cases.py [--program HEMOLITH] [--straight CONFORM] [--seed 1] [--seeds 4] [--count 250]
 
-Every difference from the reference fails this, apart from the few in KNOWN. The last line says how many there were of each. A request that
+Every difference from the reference fails this, apart from NULL_NAME and DROPPED_ROUTE. The last line says how many there were of each. A request that
 differs also goes to `hemolith.conform`, which is the same engine without a server or files, to say whose doing it is.
 """
 
@@ -25,29 +25,36 @@ from real import WORKSPACE, build
 
 sys.path.insert(0, str(WORKSPACE))
 from conformance import generate  # noqa: E402
+from conformance.reference import database, evaluate  # noqa: E402
 from conformance.reference import text as t  # noqa: E402
 from conformance.targets import Program  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
-# The differences that are meant to be there: what they're called, the reference's code, the server's (None if it answers), and what the
-# request has to have in it.
-KNOWN = [
-    # Both refuse, and the server's code says more.
-    ("null where a name should be", "syntax", ("reserved_word", "null_comparison"), r"\bnull\b"),
-    # `cost-overflow` in conformance/readings.md: a program that never looks at a route that `where` drops can answer.
-    ("a route that nobody asked for costs too much", "number_overflow", (None,), r"\bcheapest\("),
-]
+# The differences that are meant to be there. In the first, both refuse, and the server's code says more. The second is `cost-overflow` in
+# conformance/readings.md: a program that never looks at a route that `where` drops can answer.
+NULL_NAME = "null where a name should be"
+DROPPED_ROUTE = "a route that `where` drops costs too much"
 KNOWN_BECAUSE = "it's a known difference: "
 
 
-def known(case, asked, said):
-    """The name of this difference, if it's one of those."""
-    code = (said.get("error") or {}).get("code")
-    for name, theirs, ours, words in KNOWN:
-        if asked.code == theirs and code in ours and re.search(words, case.text):
-            return name
-    return None
+class DropsFirst(evaluate.Evaluator):
+    """The reference, except that a route may cost too much as long as `where` drops it."""
+
+    def routes(self, source):
+        exact, evaluate.exact = evaluate.exact, lambda value, type, at=None: value
+        try:
+            return super().routes(source)
+        finally:
+            evaluate.exact = exact
+
+    def read(self, plan):
+        if isinstance(plan.source, evaluate.Routes) and plan.source.cost:
+            self.look_up_ones(*filter(None, [plan.where]))
+            for route in self.routes(plan.source):
+                if not plan.where or self.value(plan.where, evaluate.Frame({0: route})) is True:
+                    evaluate.exact(sum(self.stored(link)[plan.source.cost] for link in route.values["edges"]), evaluate.INT, plan.source.at)
+        return super().read(plan)
 
 
 class Server(Program):
@@ -92,15 +99,32 @@ class OverHttp(generate.Checks):
         except generate.Different as why:
             self.program.loaded = None
             if self.program.left is not None:
-                name = known(case, asked, self.program.said)
-                # The reference refuses all the known ones, so nothing may have changed.
-                if name and generate.saved(self.program.left, case.floats) == generate.saved(asked.dump, case.floats):
-                    return f"skipped because {KNOWN_BECAUSE}{name}"
+                code = (self.program.said.get("error") or {}).get("code")
+                if (asked.code == "syntax" and code in ("reserved_word", "null_comparison") and re.search(r"\bnull\b", case.text)
+                        and generate.saved(self.program.left, case.floats) == generate.saved(asked.dump, case.floats)):
+                    return f"skipped because {KNOWN_BECAUSE}{NULL_NAME}"
+                if asked.code == "number_overflow" and code is None and self.is_right_without_dropped_routes(case):
+                    return f"skipped because {KNOWN_BECAUSE}{DROPPED_ROUTE}"
             same = self.is_the_same_without(case)
             raise generate.Different(f"{why} Without a server, the engine {'says the same' if same else 'says something else'}.") from None
         finally:
             if not all(isinstance(s, t.Select) for s in case.request):
                 self.program.loaded = None
+
+    def is_right_without_dropped_routes(self, case):
+        """Whether the server gives exactly what the reference does once it leaves out the routes that `where` drops."""
+        database.Evaluator = DropsFirst
+        try:
+            asked = self.ask(case)
+        finally:
+            database.Evaluator = evaluate.Evaluator
+        asked.dump = in_order(asked.dump, self.program.two_way)
+        try:
+            return asked.code is None and super().compare_program(case, asked) == "agreed"
+        except generate.Different:
+            return False
+        finally:
+            self.program.loaded = None
 
     def is_the_same_without(self, case):
         """Whether the server's last answer, and what it left in the tables, are what the engine gives by itself."""
