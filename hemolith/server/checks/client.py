@@ -145,7 +145,9 @@ def process_on(port):
 
 def save_server(folder, port, pid):
     """Two looks, a second apart, so that a thread that's stuck can be told from one that's slow."""
-    machine = ("/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io")
+    # Linux may keep a list of every connection on the machine. While it's full, new ones get no answer at all.
+    listed = "/proc/sys/net/netfilter/nf_conntrack_"
+    machine = ("/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io", listed + "count", listed + "max")
     (folder / "machine").write_text("".join(f"{path}\n{peek(path)}\n" for path in machine))
     if pid is None:
         (folder / "threads").write_text(f"Nothing had port {port} open, so the server was gone.\n")
