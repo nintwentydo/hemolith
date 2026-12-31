@@ -289,7 +289,7 @@ fn Cache.claim_again<S: Steps + std.Shareable>(c: Cache<S>, used: Claim, go: u64
         if !c.steps.skips(.TryRetired) { c.make_vacant(mut b, in_use, began) }
         // While we checked, others may have been through the whole list, so that every frame on it was retired since. Then
         // we try one of those before a free frame. Only once, or they could keep us here until we give up.
-        let checked = if go == 1 && !c.steps.skips(.TryNewer) { began } else { std.u64.MAX }
+        let checked = if (go == 1 || c.steps.skips(.NewerOnce)) && !c.steps.skips(.TryNewer) { began } else { std.u64.MAX }
         if c.steps.skips(.PassInUse) { c.claim(mut b, checked) } else { c.claim_except(mut b, checked, in_use.noted()) }
     }
 }

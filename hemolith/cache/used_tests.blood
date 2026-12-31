@@ -269,13 +269,20 @@ test "with more looks open than there's room to note, the cache takes more memor
     assert frames_with_looks(.NoteThemAll, 600, 264, 0, 5000, file)?.1 > 0
 } }
 
-/// Holds up a `put` once, when it has just found a frame in use and is about to go through the seats.
+/// Holds up a `put` each time it's armed, when it has just found a frame in use and is about to go through the seats.
 struct Overtaken {
     broken: Rule,
     armed: std.sync.Atomic<bool>,
     found: std.sync.Atomic<bool>,
     held_up: std.sync.Semaphore,
     go_on: std.sync.Semaphore,
+}
+
+fn Overtaken.new(broken: Rule) -> Overtaken {
+    Overtaken {
+        broken, armed: std.sync.Atomic.new<bool>(false), found: std.sync.Atomic.new<bool>(false),
+        held_up: std.sync.Semaphore.new(0), go_on: std.sync.Semaphore.new(0),
+    }
 }
 
 impl Steps for Overtaken {
@@ -297,11 +304,7 @@ priv fn frames_when_overtaken(broken: Rule) -> u64 needs { std.sys.Fs, std.tasks
     std.sys.Fs.write("/data", Vec.new<u8>())?
     let file = std.sys.Fs.open("/data", .Read)?
     defer std.sys.Fs.close_quiet(move file)
-    let steps = Overtaken {
-        broken, armed: std.sync.Atomic.new<bool>(false), found: std.sync.Atomic.new<bool>(false),
-        held_up: std.sync.Semaphore.new(0), go_on: std.sync.Semaphore.new(0),
-    }
-    let c = Cache.with_steps(move steps, small(300, 1))?
+    let c = Cache.with_steps(Overtaken.new(broken), small(300, 1))?
     defer Cache.close(move c)
     let page = page_words(1, 1)?
     put_saved(c, 1, 1, page.as_view())
@@ -340,6 +343,59 @@ priv fn frames_when_overtaken(broken: Rule) -> u64 needs { std.sys.Fs, std.tasks
     assert audit(c) == ""
     touched(c)
 }
+
+/// The same two threads, but one `put` is overtaken every time it checks. Each time, the first retired frame is newer, and is
+/// the one that the open look is using. There are plenty of free frames. Returns whether that `put` worked.
+priv fn put_when_always_overtaken(broken: Rule) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.NotFound, Error } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let c = Cache.with_steps(Overtaken.new(broken), small(300, 1))?
+    defer Cache.close(move c)
+    let page = page_words(1, 1)?
+    put_saved(c, 1, 1, page.as_view())
+    let looked_at = c.frames.find(1)
+    let times: u64 = 0
+    let ready = true
+    hold_many(c, file, 1, 1) { =>
+        c.forget(1)
+        for n in 0u32..10 { put_saved(c, 100 + n, 1, page.as_view()) }
+        let over = std.sync.Atomic.new<bool>(false)
+        c.steps.armed.store(true, .SeqCst)
+        scope {
+            let other = fork {
+                put_saved(c, 50, 1, page.as_view())
+                c.steps.armed.store(false, .SeqCst)
+                over.store(true, .SeqCst)
+                release(c.steps.held_up)
+            }
+            while true {
+                acquire(c.steps.held_up)
+                if over.load(.SeqCst) { break }
+                times += 1
+                let began = c.books.with { mut b => b.retirements }
+                let there = false
+                for n in 0u32..1000 {
+                    there = c.books.with { mut b => b.first(.Retired) == looked_at && b.frames[looked_at.to_u64()].ticket > began && b.first(.Vacant) == NONE }
+                    if there { break }
+                    put_saved(c, 100 + n % 10, 2 + times.to_u32(), page.as_view())
+                }
+                if !there { ready = false }
+                c.steps.armed.store(true, .SeqCst)
+                release(c.steps.go_on)
+            }
+            other.join_ok()
+        }
+    }
+    assert ready && times > 1
+    assert audit(c) == "" && unused(c) > 200
+    c.frames.find(50) != NONE
+}
+
+test "other threads can't use up a put's goes while there's a free frame" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    assert put_when_always_overtaken(.None)?
+    assert !put_when_always_overtaken(.NewerOnce)?
+} }
 
 test "a put that's overtaken while it checks doesn't take a free frame each time" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
     let used = frames_when_overtaken(.None)?

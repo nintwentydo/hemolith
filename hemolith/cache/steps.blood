@@ -76,6 +76,7 @@ pub enum Rule {
     TryRetired,
     CheckRetired,
     TryNewer,
+    NewerOnce,
     CheckOthers,
     LeaveNewer,
     NoteThemAll,
