@@ -52,6 +52,8 @@ select title from Article where embedding is not null order by distance(embeddin
 | Two fields, or `asc` or `desc` | `syntax` |
 | A field that isn't text, `id`, or a field that already has a text index | `bad_rule` |
 
+`drop text index on Article (body)` drops it, and so does `drop index` with its name. The field can't be dropped before it (`field_in_use`), and a new name for the field changes nothing.
+
 A search has at most 65,536 bytes of UTF-8 text, looked at first, and at most 1,000 different words, joined forms included. Past either it's `too_many_words`. A search with no words, such as `'!!'`, is refused (`no_words`). All of these are found before any row is read.
 
 ## Splitting text into words

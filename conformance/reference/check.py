@@ -250,13 +250,19 @@ class Checker:
     def __init__(self, schema, params, text=""):
         self.schema, self.params, self.text = schema, params, text
         self.declarer = Declarer(schema, self)
+        from .structure import Changer      # It uses the nodes above, so it can't be read any sooner.
+        self.changer = Changer(self)
 
     def request(self, statements):
         plans = [self.statement(s) for s in statements]
+        self.changer.end_list()
         self.declarer.finish()
         return plans
 
     def statement(self, s):
+        own = self.changer.statement(s)
+        if own:
+            return own
         if isinstance(s, t.Select):
             return self.select(s)
         if isinstance(s, t.Create):
@@ -701,7 +707,7 @@ class Checker:
                     "bad_value", f"{wanted.said} is missing, so there's nothing to measure from.", wanted.at)
             return Search(FLOAT, tree.at, self.said(tree), tree.name, field, wanted)
         table = self.schema.tables[field.base.type.tables[0]]
-        if field.name not in table.searched:
+        if all(name != field.name for _, name in table.searched):
             raise Refused("no_text_index", f"{table.name}.{field.name} has no text index, so it can't be searched. Make one "
                           f"with create text index on {table.name} ({field.name}).", field.at)
         wanted = self.words(tree, second)

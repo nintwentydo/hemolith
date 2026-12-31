@@ -510,6 +510,7 @@ class Filters(unittest.TestCase):
 
     def test_a_file_of_codes_has_to_make_sense(self):
         for codes, why in [({"syntax": "chek_failed"}, "chek_failed"), ({"syntax": ["check_failed", "nope"]}, "nope"), ({"syntax": []}, "syntax"),
+                           ({"syntax": {"check_failed": "set cost"}}, "syntax"),
                            ({"syntax": 5}, "syntax"), ({"syntax": [["check_failed"]]}, "syntax"), (["syntax"], "object"), ("{", "JSON"),
                            ('{"syntax": "check_failed", "syntax": "bad_count"}', "twice")]:
             code, out = self.refused(codes)
@@ -518,6 +519,53 @@ class Filters(unittest.TestCase):
             self.assertIn(why, out)
             self.assertNotIn("Traceback", out)
             self.assertNotIn("passed", out)
+
+
+class Exact(unittest.TestCase):
+    """A file called refusals.json beside the codes says which of the program's own codes a refusal gets."""
+    COST, STEP, BLOCK = "A negative cost is refused", "A failure undoes the first step", "Scans block a delete"
+
+    def run_with(self, exact, codes, *args, lie="wrong-code"):
+        """Every refusal says syntax here, unless the lie is another one."""
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "codes.json").write_text(json.dumps(codes))
+            (Path(folder) / "refusals.json").write_text(exact if isinstance(exact, str) else json.dumps(exact))
+            return liar(lie, "--codes", str(Path(folder) / "codes.json"), *args)
+
+    def test_only_the_exact_code_passes(self):
+        """Whatever the codes file says that code usually means."""
+        for codes, exact, fits in [({"syntax": "check_failed"}, "syntax", True), ({"syntax": "bad_count"}, "syntax", True), ({}, "syntax", True),
+                                   ({"syntax": "check_failed", "broken": "check_failed"}, "broken", False), ({"syntax": "check_failed"}, "check_failed", False)]:
+            with self.subTest(codes=codes, exact=exact):
+                code, out = self.run_with({"some": {"changes.txt": {self.COST: [exact]}}}, codes, "--only", self.COST)
+                self.assertEqual(code, 0 if fits else 1, out)
+                self.assertIn("1 passed" if fits else f"It should be refused with {exact}, and it was refused with syntax", out)
+
+    def test_a_refusal_in_a_whole_file_needs_one_if_several_codes_fit(self):
+        """Then nothing is asked at all. A chosen question makes no difference."""
+        listed = {self.COST: ["syntax"], self.STEP: ["not_one"]}
+        for codes, titles, missing in [({"syntax": "check_failed"}, {}, self.COST), ({"broken": "check_failed"}, {}, self.COST), ({"syntax": "check_failed", "broken": "check_failed"}, {}, self.COST),
+                                       ({"broken": "not_one"}, {self.COST: ["check_failed"]}, self.STEP), ({"broken": "check_failed", "lost": "not_one"}, listed, ""),
+                                       ({"broken": "unknown_field"}, {}, ""), ({"not_one": "check_failed"}, {self.COST: ["check_failed"]}, "")]:
+            with self.subTest(codes=codes, titles=list(titles)):
+                _, out = self.run_with({"every": {"changes.txt": titles}}, codes, "--only", self.BLOCK, lie="nothing")
+                self.assertEqual("1 passed" in out, not missing, out)
+                self.assertEqual("Can't use the codes" in out, bool(missing), out)
+                self.assertIn(missing, out)
+
+    def test_one_that_does_not_match_the_questions_stops_it(self):
+        for exact, why in [({"some": {"nope.txt": {self.COST: ["syntax"]}}}, "nope.txt"), ({"some": {"changes.txt": {"Nope": ["syntax"]}}}, "Nope"), ({"some": {"basics.txt": {self.COST: ["syntax"]}}}, self.COST),
+                           ({"some": {"changes.txt": {self.COST: ["syntax", "syntax"]}}}, '["syntax", "syntax"]'), ({"some": {"changes.txt": {self.COST: []}}}, "each refusal"),
+                           ({"every": {"nope.txt": {}}}, "nope.txt"), ({"some": {"changes.txt": {self.COST: ["sintax"]}}}, "sintax"), ({"some": {"changes.txt": {self.COST: "syntax"}}}, "a list"),
+                           ({"places": {"type": {"syntax": "sintax"}}}, "sintax"), ({"places": {"type": {"sintax": "syntax"}}}, "sintax"), ({"places": {"type": "syntax"}}, "places"),
+                           ({"all": {}}, "all"), ({"some": []}, "some"), ("{", "JSON"), ([], "object")]:
+            with self.subTest(why):
+                code, out = self.run_with(exact, {"syntax": "check_failed"}, "--only", self.BLOCK, lie="nothing")
+                self.assertEqual(code, 1, out)
+                self.assertIn("Can't use the codes", out)
+                self.assertIn(why, out)
+                self.assertNotIn("Traceback", out)
+                self.assertNotIn("passed", out)
 
 
 class Readme(unittest.TestCase):

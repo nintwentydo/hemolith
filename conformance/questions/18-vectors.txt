@@ -468,6 +468,62 @@ create table Spot (a vector(1), b vector(16000), c Vector(3, COSINE), d vector(3
 --- after
 + table Spot
 
+=== A vector field when the structure changes
+why: A vector can't have a starting value, so a new field has to be optional while there are rows. It can't become anything else. That goes for
+  another length or measure too, because nothing says what the other numbers would be. It gets a new name and goes like any other field.
+reading: convert-types nothing-to-lose vector-opaque
+--- schema
+create table Place (n int unique)
+--- rows
+table Place n
+a [1]
+b [2]
+--- ask
+alter table Place add column spot vector(2, euclidean)
+--- refuse not_empty
+--- ask
+alter table Place add column spot vector(2, euclidean) optional;
+update Place set spot = '[3, 4]' where n = 1
+--- changed 1
+--- after
+~ table Place (n int, spot vector(2, euclidean) optional)
+~ a {"spot": [3, 4]}
+~ b {"spot": null}
+--- ask
+alter table Place alter column spot type vector(3, euclidean)
+--- refuse cannot_convert
+--- ask
+alter table Place alter column spot type vector(2)
+--- refuse cannot_convert
+--- ask
+alter table Place alter column spot type json
+--- refuse cannot_convert
+--- ask
+alter table Place alter column n type vector(1)
+--- refuse cannot_convert
+--- ask
+create index on Place (spot)
+--- refuse bad_rule
+--- ask
+alter table Place alter column spot type vector(2, euclidean), rename column spot to at; select n, distance(at, '[0, 0]') as d from Place order by n
+--- answer
+{"n": "int", "d": "float~"}
+[1, 5]
+[2, null]
+--- changed 0
+--- after
+~ table Place (n int, at vector(2, euclidean) optional)
+~ a {"at": [3, 4]}
+~ b {"at": null}
+--- ask
+alter table Place drop column at
+--- refuse loses_data
+--- ask
+alter table Place drop column at with data
+--- changed 0
+--- after
+~ table Place (n int)
+
 === A vector takes another field's, if they're as long
 why: The measure doesn't have to match, only the length.
 reading: vector-opaque

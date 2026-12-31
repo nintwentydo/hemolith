@@ -263,8 +263,9 @@ class Place:
 
 
 class Maker:
-    def __init__(self, seed, writes=True, nul=True):
-        self.rng, self.writes, self.nul = random.Random(seed), writes, nul
+    def __init__(self, seed, writes=True, nul=True, search=True):
+        """`search` is for text indexes and vectors."""
+        self.rng, self.writes, self.nul, self.searches = random.Random(seed), writes, nul, search
 
     def chance(self, x):
         return self.rng.random() < x
@@ -306,7 +307,7 @@ class Maker:
         made, ways = [], iter(self.rng.sample(["ways", "notes", "trips", "friends", "kids", "marks", "uses", "seen"], 8))
         for i, table in enumerate(names):
             words = self.rng.sample(["name", "kind", "cost", "size", "order", "note", "day", "flag", "rate", "price", "end", "limit", "group", "one"], self.rng.randint(1, 5))
-            words += [w for w in ("body", "title", "spot", "near") if self.chance(0.25)]
+            words += [w for w in ("body", "title", "spot", "near") if self.searches and self.chance(0.25)]
             fields = [self.scalar_field(w) for w in words]
             for w in self.rng.sample(["shop", "parent", "owner", "about"], self.pick([0, 1, 1, 2])):
                 targets = self.rng.sample(names[:i + 1], 2 if i and self.chance(0.3) else 1)
@@ -346,9 +347,9 @@ class Maker:
         """Text indexes for most of a table's text fields. The model notes which ones can be searched."""
         found, fields = [], self.model[create.table].fields
         for f in create.fields:
-            if f.type == "text" and self.chance(0.8):
+            if f.type == "text" and self.searches and self.chance(0.8):
                 fields[f.name] = ("text", ("searched",))
-                found.append(t.CreateIndex(0, 0, self.pick([None, f"{create.table}_{f.name}"]), 0, create.table, 0, (f.name,), True))
+                found.append(t.CreateIndex(0, 0, self.pick([None, f"{create.table}_{f.name}"]), 0, create.table, 0, (f.name,), text=True))
         return found
 
     def cost_check(self):
@@ -1620,7 +1621,7 @@ def smaller_cases(case):
             yield replace(case, rows=case.rows | {name: rows[:i] + rows[i + 1:]})
     for i, table in enumerate(case.tables):
         for new in smaller(table):
-            if not isinstance(new, type(table)) or not new.fields:
+            if not isinstance(new, type(table)) or not getattr(new, "fields", True):
                 continue
             rows = case.rows
             if isinstance(new, t.Create):
@@ -1662,7 +1663,7 @@ def problem(case, checks):
     return None, None
 
 
-def shrink(case, checks, first=None, seconds=20):
+def shrink(case, checks, first=None, seconds=20, cuts=smaller_cases):
     """Keeps cutting while the checks still find the same kind of problem. Gives the smallest case it finds, and what's wrong
     with it. `first` is the kind that was found before. If that doesn't happen again, the case stays whole, with None."""
     stop, (kind, why) = time.monotonic() + seconds, problem(case, checks)
@@ -1671,7 +1672,7 @@ def shrink(case, checks, first=None, seconds=20):
     improved = True
     while improved and time.monotonic() < stop:
         improved = False
-        for new in smaller_cases(case):
+        for new in cuts(case):
             if time.monotonic() > stop:
                 break
             if size(new) < size(case) and (found := problem(new, checks))[1] and found[0] == kind:
@@ -1829,7 +1830,7 @@ def main(args=None):
     parser.add_argument("--against", metavar="WHAT", help="sqlite, postgres, or a command that runs a program. "
                         "Without it, only the checks on the reference itself run.")
     parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
-    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours (see format.md)")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
     parser.add_argument("--keep", action="store_true", help="use the shared Postgres container, and leave it running")
     parser.add_argument("--quiet", action="store_true", help="stop at the first difference, and only say what it is")

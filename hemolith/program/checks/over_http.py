@@ -9,7 +9,7 @@ each on as an ordinary request over HTTP. Nothing here is special to the questio
 Two things the server can't say:
 
   - Which end of a two-way link was saved first. `dump` gives either, so whoever compares has to take both. `questions.py` does.
-  - Which tables and fields there are. So this follows the `create table`s it passes on, with the parser in conformance/reference.
+  - Which tables and fields there are. So this follows every change to the structure that it passes on, with conformance/reference.
 """
 
 import argparse
@@ -136,7 +136,7 @@ class Target:
         self.name, self.schema = self.databases.new(self.name), Schema()
         if schema.strip():
             self.ask_server(schema)
-            add_tables(self.schema, schema)
+            self.schema = add_tables(self.schema, schema, changes=True)
         self.insert({table: [dict(row) for row in given] for table, given in rows.items() if given})
 
     def insert(self, rows):
@@ -184,7 +184,7 @@ class Target:
         answer = self.ask_server(text, {name: {"json": value} if name in json_ones else json.dumps(value) if name in vectors else untyped(value)
                                         for name, value in params.items()})
         try:
-            add_tables(self.schema, text)
+            self.schema = add_tables(self.schema.copy(), text, changes=True)
         except BadQuestion:
             pass  # The reference doesn't take this text, and the runner says so if it matters.
         if "columns" in answer:
@@ -213,7 +213,7 @@ class Target:
         """The parameter in each `set` that's for a field of this type."""
         schema = copy.deepcopy(self.schema)
         try:
-            add_tables(schema, text)
+            schema = add_tables(schema, text, changes=True)
         except BadQuestion:
             pass
         changes = [s for s in statements if isinstance(s, (t.Insert, t.Update)) and s.table in schema.tables]
@@ -250,7 +250,9 @@ class Target:
 
     def target(self, name, f, field, id):
         for table in points_at(field):
-            hit = self.ask_server(f"select t.id from {table} as t where exists({name} as r where r.id = $id and r.{f} = t)", {"id": {"id": id}})["rows"]
+            # The server refuses a name after `as` that the table has a field for, so these are names no question uses.
+            wanted = f"select its_target.id from {table} as its_target where exists({name} as its_row where its_row.id = $id and its_row.{f} = its_target)"
+            hit = self.ask_server(wanted, {"id": {"id": id}})["rows"]
             if hit:
                 return {"table": table, "id": hit[0][0]}
         raise ValueError(f"{name}.{f} of {id} isn't missing, and no table has its row")
@@ -280,6 +282,8 @@ def refusal(e):
         error |= {"line": e.error["position"]["line"], "column": e.error["position"]["column"]}
     if "blockers" in e.error.get("details", {}):
         error["blockers"] = [{k: b[k] for k in ("table", "field", "count")} for b in e.error["details"]["blockers"]]
+    if "misfits" in e.error.get("details", {}):
+        error["misfits"] = e.error["details"]["misfits"]
     return {"error": error}
 
 

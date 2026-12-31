@@ -1353,6 +1353,148 @@ create text index on Page (body); create text index on Note (title)
 --- changed 0
 --- after
 
+=== A text index follows its field to a new name
+why: The rows don't change, so a search finds the same ones. The old names are gone.
+reading: text-index-changes
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+--- ask
+alter table Note rename column body to words, rename to Page; insert into Page set n = 3, words = 'Red blue'
+--- changed 1
+--- after
+~ table Note to Page (n int, words text)
+~ a {"words": "red"}
+~ b {"words": "blue"}
++ Page c {"n": 3, "words": "Red blue"}
+--- ask
+select n from Page where matches(words, 'red') order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+--- ask
+select n from Page where matches(body, 'red')
+--- refuse unknown_field
+
+=== A field can't go while it has a text index
+why: One request can drop both, in that order. Without its index the field can still be read, and it can't be searched.
+reading: text-index-changes search-index-first
+--- schema
+create table Note (n int unique, body text, title text); create text index words on Note (body); create text index on Note (title)
+--- rows
+table Note n body title
+a [1, "red", "blue"]
+--- ask
+alter table Note drop column body with data
+--- refuse field_in_use
+--- ask
+alter table Note alter column body type json
+--- refuse cannot_convert
+--- ask
+drop index words; select n from Note where matches(body, 'red')
+--- refuse no_text_index
+--- ask
+drop index words
+--- changed 0
+--- after
+--- ask
+select n from Note where matches(body, 'red')
+--- refuse no_text_index
+--- ask
+drop text index on Note (title); alter table Note drop column title with data
+--- changed 0
+--- after
+~ table Note (n int, body text)
+
+=== Dropping an index finds only the kind that it names
+why: Note.body has both kinds. The text index goes first, and the ordinary one is still there to drop.
+reading: text-index-changes drop-nothing
+--- schema
+create table Note (n int unique, body text); create text index on Note (body); create index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+--- ask
+drop text index on Note (n)
+--- refuse bad_rule
+--- ask
+drop text index words
+--- refuse syntax
+--- ask
+drop text index on Note (body)
+--- changed 0
+--- after
+--- ask
+drop text index on Note (body)
+--- refuse unknown_index
+--- ask
+select n from Note where matches(body, 'red')
+--- refuse no_text_index
+--- ask
+create text index on Note (body); drop index on Note (body); select n from Note where matches(body, 'red')
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+--- ask
+drop index on Note (body)
+--- refuse unknown_index
+
+=== A field has one text index once a list ends
+why: Two are fine for as long as nobody can see them. After the first request, the one that's left still finds the row.
+reading: text-index-changes structure-list
+--- schema
+create table Note (n int unique, body text)
+--- rows
+table Note n body
+a [1, "red"]
+--- ask
+create text index one on Note (body); create text index two on Note (body); drop index one; select n from Note where matches(body, 'red')
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+--- ask
+create text index one on Note (body)
+--- refuse bad_rule
+--- ask
+create text index one on Note (body); drop index two; select n from Note where matches(body, 'red')
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+
+=== A new text field can be searched straight away
+why: The rows that were there have the default, and so has the row that doesn't say. An index that's dropped and made again has every row.
+reading: text-index-changes new-field-rows
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+--- ask
+alter table Note add column tag text default 'green tea'; create text index on Note (tag); insert into Note set n = 3, body = 'red';
+drop text index on Note (body); create text index on Note (body); select n, matches(body, 'red') as red from Note where matches(tag, 'tea') order by n
+--- answer
+{"n": "int", "red": "boolean"}
+[1, true]
+[2, false]
+[3, true]
+--- changed 1
+--- after
+~ table Note (n int, body text, tag text)
+~ a {"tag": "green tea"}
+~ b {"tag": "green tea"}
++ Note c {"n": 3, "body": "red", "tag": "green tea"}
+
 === A search with no words is refused
 why: None of these has a letter or a digit in it, apart from an accent on its own, which goes when it's folded. The table is empty, so it's
   refused before any row is read.

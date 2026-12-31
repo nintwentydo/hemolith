@@ -21,6 +21,7 @@
 /// | `reading.blood` | JSON to parameters and rows |
 /// | `writing.blood` | answers, rows and refusals to JSON |
 /// | `codes.json` | Hemolith's error codes, and the ones the questions use for the same thing |
+/// | `refusals.json` | Which of Hemolith's codes a refused question gets, where several mean the same to the questions |
 namespace hemolith.conform
 
 /// The longest line it takes. A whole data set comes in one.

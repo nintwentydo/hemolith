@@ -13,8 +13,9 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
+from conformance import after  # noqa: E402
 from conformance.compare import Loose, close, difference, is_vector, key, problem, show  # noqa: E402
-from conformance.reader import BadQuestion, Codes, Label, Reader, add_tables, known_readings  # noqa: E402
+from conformance.reader import BadQuestion, Codes, Label, Reader, known_readings  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -44,6 +45,7 @@ class Expected:
         self.labels = dict(data.labels)
         self.tables = {name: {row["id"]: row for row in rows} for name, rows in data.rows.items()}
         self.used = {name: set(rows) for name, rows in self.tables.items()}
+        self.alike = set()      # The new two-way links that only differ from another in which end comes first.
 
     def said(self, id):
         """An ID as its label, if it has one."""
@@ -63,21 +65,25 @@ class Expected:
                 found[name] = Near(found[name])
         return found
 
+    def swapped(self, table, row):
+        """A two-way link's row the other way round."""
+        ends = self.schema.tables[table].ends if table in self.schema.tables else None
+        return row | {ends.a: row[ends.b], ends.b: row[ends.a]} if ends and ends.both_ways else None
+
     def follow(self, step, actual):
         """Applies --- after. New rows take their IDs from the dump, if one there matches them."""
-        for sign, table, label, given in step.after or ():
-            if sign == "table":
-                add_tables(self.schema, step.ask)
-                break
+        after.follow([line for sign, line, _, _ in step.after or () if sign == "table"], self.schema, self.tables, self.used,
+                     self.labels, step.ask, step.there)
+        for name, rows in self.tables.items():
+            ends = self.schema.tables[name].ends
+            if self.alike & set(rows) and not (ends and ends.both_ways):
+                raise BadQuestion(f"Two {name} rows only differed in which end came first, and now that counts. Over HTTP nobody could tell which "
+                                  "was which until now, so give them IDs in the request that adds them, and in its --- after.")
         before = {name: set(rows) for name, rows in self.tables.items()}
         for sign, table, label, given in step.after or ():
-            if sign == "table":
-                if table not in self.schema.tables or table in self.tables:
-                    raise BadQuestion(f"--- after says the request made {table}, and it didn't.")
-                self.tables[table], self.used[table], before[table] = {}, set(), set()
-            elif sign in "-~":
+            if sign in "-~":
                 table, id = self.labels[label]
-                if id not in self.tables[table]:
+                if id not in self.tables.get(table, ()):
                     raise BadQuestion(f"--- after changes {label!r}, which was already gone.")
                 if sign == "-":
                     del self.tables[table][id]
@@ -85,6 +91,7 @@ class Expected:
                     new = self.values(table, given)
                     self.tables[table][id] = self.tables[table][id] | {
                         name: self.settle(value, table, id, name, actual) for name, value in new.items()}
+        after.check_said(self.tables, self.said)
         self.add_rows([(t, l, g) for sign, t, l, g in step.after or () if sign == "+"], before, actual)
 
     @staticmethod
@@ -115,6 +122,7 @@ class Expected:
             near = [r for r in fresh.get(table, ())]
             said = json.dumps(near[0], ensure_ascii=False) if near else "nothing new"
             raise Wrong(f"{table} should have a new row {plain(row)}, and it has {said}.")
+        self.alike |= {row["id"] for (table, _, new), row in found if any(name == table and other == self.swapped(table, new) != new for name, _, other in wanted)}
         for (table, label, _), row in found:
             self.tables[table][row["id"]] = row
             self.used[table].add(row["id"])
@@ -221,8 +229,8 @@ def check_reply(step, reply, expected, codes):
         said = f"{code}: {error.get('message', '')}"
         if step.code is None:
             raise Wrong(f"It was refused with {said}")
-        if step.code not in meanings:
-            raise Wrong(f"It should be refused with {step.code}, and it was refused with {said}")
+        if code != step.exact if step.exact else step.code not in meanings:
+            raise Wrong(f"It should be refused with {step.exact or step.code}, and it was refused with {said}")
         for word in step.mentions:
             if word not in str(error.get("message", "")):
                 raise Wrong(f"The message should mention {word!r}. It says {error.get('message', '')!r}")
@@ -232,7 +240,12 @@ def check_reply(step, reply, expected, codes):
                     map(str, map(key_of, step.blockers))):
                 wanted = ", ".join(f"{b['table']}.{b['field']} {b['count']}" for b in step.blockers)
                 raise Wrong(f"The blockers should be {wanted}, and they are {json.dumps(found)}.")
-        if code != step.code and len(meanings) > 1:
+        if not step.misfits and error.get("misfits") is not None:
+            raise Wrong(f"No row is to blame, so the reply shouldn't have misfits. It has {json.dumps(error['misfits'])}.")
+        if step.misfits and key_of(relabel(step.misfits, expected.labels)) != key_of(error.get("misfits")):
+            raise Wrong(f"The rows that don't fit should be {json.dumps(relabel(step.misfits, expected.labels))}, and they are "
+                        f"{json.dumps(error.get('misfits'))}.")
+        if not step.exact and code != step.code and len(meanings) > 1:
             codes.needed[code, step.code] += 1
         return
     if step.code is not None:
@@ -356,7 +369,7 @@ def arguments(args):
     parser.add_argument("--only", metavar="TEXT", help="only questions with this in the title")
     parser.add_argument("--reading", metavar="NAME", help="only questions that depend on this reading")
     parser.add_argument("--file", metavar="NAME", help="only questions in this file")
-    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours (see format.md)")
     parser.add_argument("--allow-not-built", action="store_true", help="pass even if the program answers not_built")
     parser.add_argument("--timeout", type=float, default=20, metavar="SECONDS", help="how long to wait for a reply")
     parser.add_argument("--shuffle", type=int, metavar="SEED", help="load each table's rows in a random order")
@@ -383,18 +396,19 @@ def main(args=None):
     if problems:
         print(f"{len(problems)} questions are written wrongly. Nothing was run.")
         return 1
-    questions = choose(questions, options)
-    if not questions:
+    chosen = choose(questions, options)
+    if not chosen:
         print("No questions to run, so this proves nothing.")
         return 1
     try:
         codes = Codes.read(options.codes) if options.codes else Codes()
+        codes.find_exact(questions)
     except BadQuestion as error:
         print(f"Can't use the codes in {options.codes}. {error}")
         return 1
     target = Program(options.target or REFERENCE, options.timeout)
     shuffle = random.Random(options.shuffle) if options.shuffle is not None else None
-    results = ask_all(questions, target, codes, shuffle)
+    results = ask_all(chosen, target, codes, shuffle)
     for _, _, text in results:
         if text:
             print(text)

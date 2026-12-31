@@ -74,7 +74,7 @@ class Shapes:
             if self.chance(0.3):
                 table, fields = index[:-1].split(" (")
                 indexes.append(t.CreateIndex(0, 0, None, 0, table, 0, tuple(fields.split(", "))))
-        indexes += [t.CreateIndex(0, 0, None, 0, table, 0, (field,), True) for table, field in (("Post", "body"), ("Person", "name"))]
+        indexes += [t.CreateIndex(0, 0, None, 0, table, 0, (field,), text=True) for table, field in (("Post", "body"), ("Person", "name"))]
         self.at_missing = "at int optional" in tables[2]
         self.body_missing = "body text optional" in tables[2]
         size = self.pick(0, 1, 2, 4, 7, 12, 12, 20)

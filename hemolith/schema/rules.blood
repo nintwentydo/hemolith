@@ -344,6 +344,7 @@ priv fn check_numbers(s: Schema) fails { Error } {
         }
         for j in 0..t.text_indexes.len() {
             use_number(mut seen, s, t.text_indexes[j].number)?
+            if t.text_indexes[j].name is .Some(own) { check_index_name(own)? }
             claim(mut names, t.text_indexes[j].name, .IndexTaken, "")?
         }
     }
