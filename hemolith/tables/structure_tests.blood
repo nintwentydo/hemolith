@@ -332,3 +332,44 @@ test "structure: an error about a bad one doesn't name what's in it" {
         }
     }
 }
+
+/// Nobody gets there by changing a structure. A number that's too big would be saved and never read again, and the database with it.
+test "structure: once the numbers have run out, a change is refused before anything is saved" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let head = saved_at(s, META, text_key("schema"))?
+            head.put_u64_be(0, MOST_STRUCTURES - 1)
+            meddle(s, META, text_key("schema"), .Some(head))?
+        }
+        let refused_ones: u64 = 0
+        for round in 0u64..3 {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..2 {
+                let said: str = ""
+                restructure_now(mut s, [new_table("Last$round$i", [int_field("n")], [], .None)]) catch { hemolith.run.ChangeError.Failed(why) => said = why.code.clone(), e => fail e }
+                refused_ones += if said.is_empty() { 0 } else { 1 }
+                assert said.is_empty() || said == "structure_numbers_ran_out"
+            }
+            // Only the very first one had a number left.
+            assert refused_ones == round * 2 + 1
+            check_all_is_well(mut s)?
+            let m = s.start()?
+            defer m.close()
+            assert m.structure().number == MOST_STRUCTURES
+            assert [t.name.clone() for t in m.schema().tables()] == ["T", "Last00"]
+            // Rows can still change.
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "T", round + 1, [])?
+                save_it()?
+            }
+        }
+    }
+}

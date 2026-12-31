@@ -324,6 +324,8 @@ MISTAKES = [
     # Structure
     ("a structure number is used again after an undo", "structure.blood",
      "    d.common[0].structures = std.num.max(d.common[0].structures, plan.number) + 1\n", "    d.common[0].structures = plan.number + 1\n"),
+    ("a structure gets a number that can't be read again", "structure.blood",
+     "plan.number) >= MOST_STRUCTURES {", "plan.number) > MOST_STRUCTURES {"),
     ("a table with rows gets a field that every row needs", "structure.blood",
      "        if rows > 0 { fail .NotEmpty { step: i } }\n", "        let _ = rows\n"),
     ("a text index is only refused if there are rows to build it from", "structure.blood",
