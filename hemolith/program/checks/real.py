@@ -20,7 +20,7 @@ sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 import plug as plug_c  # noqa: E402
 from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
 
-__all__ = ["Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
+__all__ = ["BadEnd", "Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
 
 # How the server's log says that something's wrong with a database, before what it is.
 TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
@@ -70,6 +70,10 @@ def build(source=WORKSPACE, into=None, entry="hemolith.program.main"):
     if made.returncode:
         raise SystemExit(f"The server didn't build:\n{made.stdout}{made.stderr}")
     return into
+
+
+class BadEnd(Exception):
+    """A server's log doesn't end the way it always should."""
 
 
 class Real:
@@ -176,7 +180,7 @@ class Real:
         code = self.process.wait(timeout)
         # People and scripts tell from the last line how it ended. With a pipe, this could still be reading.
         if how == signal.SIGTERM and code == 0 and self.pipe is None and self.log().split("\n")[-2:] != ["Stopped", ""]:
-            raise AssertionError(f"it ended with 0, and the last line of its log isn't 'Stopped': {self.log()[-700:]}")
+            raise BadEnd(f"it ended with 0, and the last line of its log isn't 'Stopped': {self.log()[-700:]}")
         return code
 
     def journal_size(self):

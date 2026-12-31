@@ -21,7 +21,7 @@ import time
 import traceback
 from pathlib import Path
 
-from real import NOT_CLOSED, TROUBLE, WORKSPACE, Real, Refused, build, uuid7
+from real import NOT_CLOSED, BadEnd, TROUBLE, WORKSPACE, Real, Refused, build, uuid7
 
 problems = []
 
@@ -746,7 +746,7 @@ def last_words(program):
                 c.manage("remove_database", database=names[-1])
                 check(server.stop() == 0, "it didn't stop")
                 said = server.log()
-                check(said.count("\nStopped\n") == 1, f"it said 'Stopped' before it had said everything: {said[-600:]}")
+                check(said.splitlines().count("Stopped") == 1, f"it said 'Stopped' before it had said everything: {said[-600:]}")
                 server.start()
                 time.sleep(3)
                 said += server.log()
@@ -1226,6 +1226,8 @@ def main():
             before = len(problems)
             try:
                 run(program)
+            except BadEnd as e:
+                check(False, e)
             except Exception:
                 check(False, f"{run.__name__} broke: {traceback.format_exc()[-900:]}")
             if len(problems) == before:
