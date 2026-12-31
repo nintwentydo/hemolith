@@ -32,6 +32,8 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         if wrong is .Some(message) { fail hemolith.server.UpkeepError { message: message.clone() } }
     }
 
+    fn if_it_cant_close() -> Option<str> { shared.with { e => .Some(e.if_it_cant_close()) } }
+
     fn is_whole() -> bool { shared.with { e => e.is_whole() } }
 
     fn with_users(look: |hemolith.server.Users| -> ()) { shared.with { e => look(e.users) } }

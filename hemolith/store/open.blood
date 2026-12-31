@@ -214,7 +214,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
     let options = within_reason(options)
     if memory_here() is .Some(most) && options.cache_bytes > most { fail Error.NotEnoughMemory { most } }
     let lock = take_lock(folder)?
-    let doubt = doubt_about(folder, "data")
+    let doubt = doubt_about_files(folder)
     let is_proven = doubt.is_none()
     let (data, file_id, layout, found, cache) = {
         errdefer std.sys.Fs.close_quiet(move lock)

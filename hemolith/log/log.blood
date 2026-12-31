@@ -267,6 +267,9 @@ priv fn run_grow(log: Log, generation: u64, size: u64, want: u64) -> bool needs 
     let fd = file_of(log.files, generation)
     let full = false
     let failed = try {
+        // A note is never flushed. If Linux lost one, it could say so with the next write, as if that had found the disk full. Everything
+        // after the gap would be lost too. After this flush, "full" can only be about the new blocks.
+        flush(fd)?
         let wrote = try write_zeros(fd, size, want)
         full = wrote is .Err(e) && is_full(e)
         // A full disk gets back what this took, so the rest of the database can have it.
@@ -433,6 +436,9 @@ pub fn Log.try_again(log: Log) { log.state.with { mut s => s.no_room_for = std.u
 
 /// How much of the current file is taken, in bytes, counting what's still pending.
 pub fn Log.used(log: Log) -> u64 { log.state.with { mut s => (s.next_block + blocks_for(s.pending.len())) * BLOCK } }
+
+/// How long `log0` and `log1` are, in bytes. While one of them grows, this has the length that it had before.
+pub fn Log.sizes(log: Log) -> (u64, u64) { log.state.with { mut s => (s.size0 * BLOCK, s.size1 * BLOCK) } }
 
 /// What a write or flush said when it stopped the log. Nothing if the log is fine, or if a root couldn't be made safe.
 pub fn Log.why_stopped(log: Log) -> Option<std.sys.IoError> { log.state.with { mut s => s.why.clone() } }

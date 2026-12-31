@@ -863,7 +863,14 @@ def room_for_files(program):
         return int(re.search(r"^FDSize:\s*(\d+)", Path(f"/proc/{server.process.pid}/status").read_text(), re.M)[1])
 
     def open_files(server):
-        return len(list(Path(f"/proc/{server.process.pid}/fd").iterdir()))
+        """Only what's in its folder. Blood opens some for itself now and then, once for each thread that needs it."""
+        there = 0
+        for file in Path(f"/proc/{server.process.pid}/fd").iterdir():
+            try:
+                there += os.readlink(file).startswith(f"{server.data}/databases/")
+            except FileNotFoundError:
+                pass  # It has just closed that one.
+        return there
 
     with Real(program, ("a",), connections=connections, running=connections) as server:
         rooms = {}

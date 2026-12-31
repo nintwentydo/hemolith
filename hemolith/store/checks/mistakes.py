@@ -56,7 +56,7 @@ MISTAKES = [
     ('1. says "saved" without a flush', 'power: any', '', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
     ('1. the same, with several writers', 'threads: the power', '0:4', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
     ('2. shows a change before the flush', 'threads: a refusal', '', [
-        (WRITE, 'names: sealed.names }, move sealed)\n    if looked', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    if looked'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
+        (WRITE, 'names: sealed.names }, move sealed)\n    logged', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    logged'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
     ("3. doesn't check that a root is whole", 'damage: to the newest', '', [(PAGES_FILE, '    if std.bytes.load_u32_le(b, PAGE - 4) != checksum(b.view_of()[..PAGE - 4]) { return .Damaged }\n', '')]),
     ("3. doesn't check that a block of the log is whole", 'damage:', '', [(LOG_BLOCK, '    if std.bytes.load_u32_le(block, 0) != std.hash.crc32(block[4..BLOCK]) { return .NotWhole }\n', '')]),
     ("3. doesn't check that a page is whole", 'damage: in any', '', [(PAGES_READER, '    if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }\n', '')]),
@@ -257,7 +257,9 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
 ''')]),
     ("a tidy-up flushes a burst while somebody else is flushing", 'threads: nobody', '', [
         (TIDY, '    if due {\n        s.flush_turn.acquire(1)\n        defer s.flush_turn.release(1)\n', '    if due {\n')]),
-    ("says a save is safe without knowing how long the log's file is", 'errors: a save', '', [(WRITE, '    if looked.is_err() { store.stop(); fail Error.Stopped }\n', '    let _ = looked\n')]),
+    ("asks the disk how long the log's file is after a save", 'errors: a save', '', [
+        (TIDY, 'fn Core.look_at_sizes(s: Core, log: hemolith.log.Log) {', 'fn Core.look_at_sizes(s: Core, log: hemolith.log.Log) needs { std.sys.Fs } {'),
+        (TIDY, '    let sizes = log.sizes()\n    s.with_desk', '    let sizes = log_sizes(s.folder) ?? { s.stop(); return }\n    s.with_desk')]),
     ("closing tells the root about a save that hasn't been flushed", 'wiped: closing', '', [(TIDY, '    let logged = s.shown.with { mut v => v.state.logged }\n', '    let logged = s.with_desk { mut d => d.newest.logged }\n')]),
 
     # The rule for the root slots. The README says why each part of it has to be there. `roots.py` is the script beside this one.
@@ -283,6 +285,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("opening doesn't change anything before it flushes", 'roots.py', '', [(OPEN, 'let wrote = try std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK))\n', 'let wrote: Result<u64, std.sys.IoError> = .Ok(0)\n')]),
     ("opening doesn't make sure of the data file's name", 'odd: a database that', '', [(OPEN, '    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => why = .Some(why ?? disk_error(e)) }\n', '')]),
     ("goes on after a disk that nobody tested says that it's full", 'disks: a full disk', '', [(TIDY, 'if is_full(e.kind) && s.warning.is_some() {', 'if false && s.warning.is_some() {')]),
+    ("the log takes a full disk's word when a note may be lost", 'disks: nothing is saved', '', [('hemolith/log/log.blood', '        flush(fd)?\n        let wrote', '        let wrote')]),
     ("nobody notices that an empty lock file couldn't be flushed", 'disks: no room', '', [(OPEN, 'if !(is_proven && was_empty && ', 'if !(was_empty && ')]),
     ("a lock file that lost its bytes keeps a full disk's database shut", 'full: a lock file', '', [(OPEN, 'if !(was_empty && is_full(e.kind)) {', 'if !(was_empty && !was_empty && is_full(e.kind)) {')]),
     ("keeps the pages of every root that it finds", "full: a root that the log doesn", '', [
@@ -305,7 +308,9 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("flushes a second time where nobody tested that", 'disks: a flush', '', [(OPEN, '    if !is_proven { fail e }\n', '')]),
     ("tries another slot where nobody tested that", 'disks: a flush', '', [(OPEN, 'Roots { slots, can_go_on: is_proven }', 'Roots { slots, can_go_on: is_proven || true }')]),
     ("goes by what Linux says about direct reads, without trying one", 'disks: a database', '', [('hemolith/store/disks.blood', ' && !refuses\n', ' && (refuses || true)\n')]),
-    ("asks about the disk of a link, and not of the file", 'disks: a data file', '', [('hemolith/store/disks.blood', '    let (folder, name) = follow(folder, name)\n', '')]),
+    ("asks about the disk of a link, and not of the file", 'disks: each file', '', [('hemolith/store/disks.blood', '    let (folder, name) = follow(folder, name) ?? { return .Some(.UnprovenDisk { kind: 0, reads_directly: true }) }\n', '')]),
+    ("asks about the disk of a link that nobody can follow", 'disks: a link that', '', [('hemolith/store/disks.blood', '?? { return .Some(.UnprovenDisk { kind: 0, reads_directly: true }) }', '?? (folder.clone(), name.clone())')]),
+    ("only asks about the disk of the data file", 'disks: each file', '', [('hemolith/store/disks.blood', '["data", "log0", "log1"]', '["data"]')]),
     ("takes a file system that nobody can ask about for a good one", 'disks: one that', '', [('hemolith/store/disks.blood', '?? hemolith.direct.About { kind: 0,', '?? hemolith.direct.About { kind: hemolith.direct.EXT4,')]),
     ("making a database deletes somebody's log0", 'odd: making', '', [(OPEN, '&& !(was_left && is_likely_own(folder, name, std.Uuid.nil())?) {', '&& false {')]),
     ("the same, if it's beside a data.new that a power cut left", 'odd: making it again', '', [(OPEN, '&& !(was_left && is_likely_own(folder, name, std.Uuid.nil())?) {', '&& !was_left {')]),

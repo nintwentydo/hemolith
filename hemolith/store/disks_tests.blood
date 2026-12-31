@@ -90,16 +90,36 @@ priv layer TwoDisks: hemolith.direct.Disk needs { hemolith.direct.Disk } {
 }
 
 /// People move part of a database to another disk, and leave a link.
-test "disks: a data file that's a link is on the disk that the link leads to" {
-    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, TwoDisks } {
-        create("/db", small())?
-        std.sys.Fs.make_dir_all("/far")?
-        for (name, warns) in [("log0", false), ("data", true)] {
+test "disks: each file that's a link is on the disk that the link leads to" {
+    for name in ["data", "log0", "log1"] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, TwoDisks } {
+            create("/db", small())?
+            std.sys.Fs.make_dir_all("/far")?
+            assert is_on_proven_disk("/db")
             std.sys.Fs.rename("/db/$name", "/far/$name")?
             std.sys.Fs.symlink("/far/$name", "/db/$name")?
+            assert !is_on_proven_disk("/db")
             let db = open<Error>("/db", small(), again)?
             defer db.close()
-            assert db.warning() == (if warns { .Some(warned(BTRFS, true)) } else { Option<str>.None })
+            assert db.warning() == .Some(warned(BTRFS, true))
+        }
+    }
+}
+
+/// Linux lets a name have any bytes, and Blood can't say where such a link leads. It still opens it.
+priv layer CantRead(link: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } { if path == link { fail std.sys.io(.Invalid, path) }; std.sys.Fs.resolve(path)? }
+    ..
+}
+
+test "disks: a link that leads nobody knows where isn't on a disk that was tested" {
+    for name in ["data", "log0", "log1"] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, CantRead("/db/$name") } {
+            create("/db", small())?
+            assert !is_on_proven_disk("/db")
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            assert db.warning() == .Some(warned(0, true))
         }
     }
 }
@@ -242,5 +262,62 @@ test "disks: a full disk ends the store where nobody tested what it says, and on
     for kind in [hemolith.direct.EXT4, BTRFS] {
         let why = provide { std.sys.MemFs, hemolith.direct.Disk.Plain } { until_full(kind, std.sync.Atomic.new(false))? }
         assert why == (if kind == BTRFS { Error.Stopped } else { .DiskFull })
+    }
+}
+
+/// A disk that loses a note, which is the one thing in the log that nobody waits for. It says so to whoever uses that file next, and only
+/// once: it was full. `file` is -1 until then, and -2 once it has said so.
+priv layer LosesANote(file: std.sync.Atomic<i64>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if file.load(.Relaxed) == -1 && bytes.len == 4096 && std.bytes.load_u32_le(bytes, 4) == hemolith.log.MAGIC && std.bytes.load_u16_le(bytes, 10) == A_NOTE {
+            file.store(fd.borrow().raw_fd().to_i64(), .Relaxed)
+            return bytes.len
+        }
+        if tells(file, fd) { fail out_of_room(false, "write") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        if tells(file, fd) { fail out_of_room(false, "sync") }
+        std.sys.Fs.sync(fd, mode)?
+    }
+    ..
+}
+
+/// What a block in the log says it is, 10 bytes in.
+priv const A_NOTE: u16 = 2
+
+priv fn tells(file: std.sync.Atomic<i64>, fd: std.os.Fd) -> bool {
+    if file.load(.Relaxed) != fd.borrow().raw_fd().to_i64() { return false }
+    file.store(-2, .Relaxed)
+    true
+}
+
+/// Saves something large and then something small after a note was lost. Gives whether the small one was.
+priv fn after_a_lost_note(file: std.sync.Atomic<i64>) -> bool needs { std.sys.Fs, hemolith.direct.Disk } fails { Error, hemolith.pages.Error } {
+    let db = open<Error>("/db", small(), again)?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    save(s, 1, "a", "saved")?
+    provide { LosesANote(file) } {
+        s.tidy()?
+        assert file.load(.Relaxed) >= 0
+        // The log has to grow for this one, and not for the next.
+        assert (try save(s, 1, "large", "x".repeat(24_000))).is_err() && file.load(.Relaxed) == -2
+        (try save(s, 1, "small", "saved")).is_ok()
+    }
+}
+
+/// What comes after a gap in the log can't be found again.
+test "disks: nothing is saved after a gap in the log, even if the disk only says that it's full" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Kind(BTRFS, .Some(true), true) } {
+        create("/db", Options { allow_unproven_disk: true, ..small() })?
+        let was_saved = after_a_lost_note(std.sync.Atomic.new(-1i64))?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        assert value_of(s, 1, "a")? == .Some("saved")
+        assert value_of(s, 1, "small")? == (if was_saved { .Some("saved") } else { Option<str>.None })
     }
 }

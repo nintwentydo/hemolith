@@ -632,35 +632,32 @@ test "errors: a note that can't be written stops the database" {
     }
 }
 
-/// A save goes past the part of the log's file that the root knows about, and the disk won't say how long the file is now. So the root
-/// can't say it either, and nobody may hear that the save is safe.
-test "errors: a save isn't called safe if nobody can tell how long the log's file is" {
+/// A save goes past the part of the log's file that the root knows about. The root has to say how long the file is now, and it has to work
+/// without asking the disk. Linux can refuse that, such as when the program has too many files open.
+test "errors: a save can tell how long the log's file is without asking the disk" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let options = Options { log_limit: 1 << 40, ..small() }
         create("/db", options)?
-        let saved: u64 = 0
+        let before = log_sizes("/db")?
         {
             let db = open<Error>("/db", options, again)?
             defer db.close()
             let s = db.open_session()?
             defer s.close()
             Drive.set_faults(Faults { size: true })
-            let last: Result<(), Error> = .Ok(())
-            while last.is_ok() && saved < 20 {
-                last = try save(s, 1, "k$saved", "b".repeat(12_000))
-                if last.is_ok() { saved += 1 }
-            }
-            // The first ones fit in what the file had to start with.
-            assert last == .Err(Error.Stopped) && saved > 0
-            assert s.store.is_stopped()
+            for i in 0u64..20 { save(s, 1, "k$i", "b".repeat(12_000))? }
             Drive.set_faults(Faults {})
+            // The root knows about everything that's in use. The file can be a step longer than that already.
+            let .Some(log) = s.log else { assert false; return }
+            let (known, there) = (s.store.with_desk({ mut d => d.known.sizes }), log_sizes("/db")?)
+            assert known.1 > before.1 && known.1 >= log.used() && known.1 <= there.1
         }
         Drive.cut(1)
         let db = open<Error>("/db", options, again)?
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        for i in 0u64..saved { assert value_of(s, 1, "k$i")? == .Some("b".repeat(12_000)) }
+        for i in 0u64..20 { assert value_of(s, 1, "k$i")? == .Some("b".repeat(12_000)) }
         is_healthy(s)?
     }
 }

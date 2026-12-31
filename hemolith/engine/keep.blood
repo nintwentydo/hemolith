@@ -460,9 +460,9 @@ priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, 
     let folder = e.database_folder(number)
     let wrong = CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
     let .Some(d) = e.listed(number) else { fail wrong }
-    if !(is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why${if why is .Disk { kind: .Denied } { e.denied_too(number) } else { "" }}", can_pass: true } }) { fail wrong }
     // From here on something may be written to a disk that never answers again, and then [[Engine.if_it_cant_close]] has to know what it is.
-    if !hemolith.store.is_on_proven_disk(folder) { e.has_unproven.store(true, .Relaxed) }
+    if (is_there(folder) ?? true) && !hemolith.store.is_on_proven_disk(folder) { e.has_unproven.store(true, .Relaxed) }
+    if !(is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why${if why is .Disk { kind: .Denied } { e.denied_too(number) } else { "" }}", can_pass: true } }) { fail wrong }
     let opened = open_database(folder, number, e.options_for(d.id)) catch { why => fail CantOpen { why: "$why${if why is .Store { error: .Disk { kind: .Denied } } { e.denied_too(number) } else { "" }}", can_pass: can_pass(why) } }
     e.look_at_disk(opened)
     opened

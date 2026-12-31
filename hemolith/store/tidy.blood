@@ -97,7 +97,7 @@ fn Core.make_room(s: Core, top: u64, spare: u64) needs { std.sys.Fs } fails { Er
             return
         }
         // Where nobody tested it, Linux may be telling about pages that were written before this, and nothing can build on those then. The
-        // log doesn't need this, because everything in it is flushed before it grows.
+        // log doesn't need this, because it flushes everything before it grows.
         if is_full(e.kind) && s.warning.is_some() { s.stop(); fail Error.DiskFull }
         // Give back what this took, so that the log can have it. Nobody has used anything past the old end.
         let cut = try std.sys.Fs.truncate(s.data, have * hemolith.pages.PAGE)
@@ -245,7 +245,7 @@ priv fn begin_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
     let (state, saved) = store.with_desk { mut d => let_go(store, mut d); (d.newest, d.saved.number) }
     if store.is_stopped() { fail Error.Stopped }
     if state.number == saved { store.file_turn.release(1); return .None }
-    let sizes = log_sizes(store.folder)?
+    let sizes = log.sizes()
     s.wait_for(state.logged)?
     let switched = switch_log(store, log)?
     let changes = store.with_desk { mut d =>
@@ -521,11 +521,11 @@ fn Core.tell_end(s: Core) needs { std.sys.Fs } fails { Error } {
 }
 
 /// Notices when a save goes in a part of the log's file that the root doesn't know about. The caller has the turn. Only a write makes a file longer, and that's flushed before it goes on,
-/// so these sizes are certain.
-fn Core.look_at_sizes(s: Core, used: u64) needs { std.sys.Fs } fails { Error } {
+/// so these sizes are certain. The log knows them, so this can't fail when Linux has no more files to give.
+fn Core.look_at_sizes(s: Core, log: hemolith.log.Log) {
     let size = s.with_desk { mut d => if d.log_file == 0 { d.log_sizes.0 } else { d.log_sizes.1 } }
-    if used <= size { return }
-    let sizes = log_sizes(s.folder)?
+    if log.used() <= size { return }
+    let sizes = log.sizes()
     s.with_desk { mut d => d.log_sizes = larger(d.log_sizes, sizes) }
 }
 
@@ -545,7 +545,7 @@ fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed)
         let _ = d.space.hold(state.number)
         d.space.map_changes()
     }
-    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)? }
+    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log.sizes())? }
     if done.is_none() { store.stop(); fail Error.Stopped }
     let marked = mark_root(store, log) catch { _ => { store.stop(); fail Error.Stopped } }
     let state = State { logged: marked, ..state }

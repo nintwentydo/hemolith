@@ -62,13 +62,15 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 
 **Use ext4 or XFS.** On those we tested what's left after a disk has failed to save something. On any other file system, such as btrfs or ZFS, Hemolith refuses to make a database. If the disk fails to save something there, a database could be lost the next time it's opened.
 
-To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning. Keep backups. **On such a disk, one error while something is being written keeps the database shut until you start the server again,** as below. That's also so when the disk is full and the data file has to grow.
+To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning. Keep backups. **On such a disk, one error while something is being written keeps the database shut until you start the server again,** as below. A full disk can do that too.
 
 **If the disk fails to save something on a file system like that, the server leaves the database shut.** On ext4 and XFS it opens it again by itself. Here, Linux may say with the next write that it lost an earlier one, or show something that it never saved. So requests to it get `database_unavailable`, and the log says which folder it is. If there are too many for one line, stop the server: its last line names every one. The other databases go on. Then do this, in this order:
 
-1. **Copy that folder to another disk,** with `cp -aL FOLDER COPY && sync`. With `-L` you also get a file that's really on another disk, with only a link in the folder. The server can go on running, because it doesn't touch that folder any more. Linux may still have changes in memory that never got to the disk. The copy saves what's left of those, and the next step takes them away.
-2. **Restart the computer if you can.** If you only restart the server, Linux still shows what it never saved, and opening the database on top of that is what can lose it.
-3. **Start the server.** If the database doesn't open, or something is missing, put the copy in its place.
+1. **Copy that folder to another disk,** in the folder that you want the copy in: `cp -aL FOLDER COPY && find COPY -exec sync {} + && sync .`. COPY has to be a name that isn't there yet. If any of it fails, don't trust the copy. [A copy of the folder](#a-copy-of-the-folder) says why each part is there. This time the server can go on running, because it doesn't touch that folder any more. Linux may still have changes in memory that never got to the disk. The copy saves what's left of those, and step 3 takes them away.
+2. **Stop the server, and read its last line.** Another disk may have failed since. If the line names a folder that you haven't copied, copy that one too.
+3. **Restart the computer if you can.** If you only restart the server, Linux still shows what it never saved, and opening the database on top of that is what can lose it.
+4. **Start the server, and look at the database before anyone changes it.** Ask it for the last changes that you know of.
+5. **If it doesn't open, or something is missing,** stop the server again. Move the folder somewhere else, and put a copy of your copy in its place, on a disk that works. Then start the server.
 
 If the folder is `users`, that's the server's own small database. Logins and queries still work, and changes to users and databases are refused with `not_saved`. The steps are the same.
 

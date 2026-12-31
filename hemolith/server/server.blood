@@ -160,6 +160,10 @@ pub shareable service Database {
 
     /// Whether everything it has can be used now, for `/health`. It has to answer straight away, even while a disk doesn't.
     fn is_whole() -> bool
+
+    /// What to tell whoever runs the server if it has to end while something still waits for a disk. It comes at the end of the last line in
+    /// the log, and it can't wait for anything.
+    fn if_it_cant_close() -> Option<str>
 }
 
 /// Why the server didn't start, in words for whoever started it.

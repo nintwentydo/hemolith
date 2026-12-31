@@ -7,10 +7,17 @@ namespace hemolith.store
 
 priv const PROVEN: [u64; 2] = [hemolith.direct.EXT4, hemolith.direct.XFS]
 
+/// What's wrong with the disks of the database in `folder`, if there's something. Each of its files can be on another one.
+fn doubt_about_files(folder: str) -> Option<Error> needs { std.sys.Fs, hemolith.direct.Disk } {
+    for name in ["data", "log0", "log1"] { if doubt_about(folder, name) is .Some(why) { return .Some(why) } }
+    .None
+}
+
 /// What's wrong with this file system, if there's something. `name` is the file to ask about, in `folder`. It can be a link to a file on
 /// another disk, and then that's the disk that counts.
 fn doubt_about(folder: str, name: str) -> Option<Error> needs { std.sys.Fs, hemolith.direct.Disk } {
-    let (folder, name) = follow(folder, name)
+    // A link can lead somewhere that Blood can't read, such as a name that isn't UTF-8. The folder with the link says nothing about that disk.
+    let (folder, name) = follow(folder, name) ?? { return .Some(.UnprovenDisk { kind: 0, reads_directly: true }) }
     // If Linux can't even say what it is, nobody has tested it.
     let a = hemolith.direct.Disk.about(folder, name) ?? hemolith.direct.About { kind: 0, reads_directly: .None }
     // Before 6.1, Linux doesn't say if it can. And some disks have blocks that are larger than a slot. So this also tries. If the file
@@ -20,9 +27,9 @@ fn doubt_about(folder: str, name: str) -> Option<Error> needs { std.sys.Fs, hemo
     if reads_directly && PROVEN.any({ k => k == a.kind }) { .None } else { .Some(.UnprovenDisk { kind: a.kind, reads_directly }) }
 }
 
-/// Where a file really is: the folder and its name in there. If there's no such file, or nobody can say, it's what was asked.
-priv fn follow(folder: str, name: str) -> (str, str) needs { std.sys.Fs } {
-    let path = std.sys.Fs.resolve("$folder/$name") ?? { return (folder.clone(), name.clone()) }
+/// Where a file really is: the folder and its name in there. If there's no such file yet, it's where that would be.
+priv fn follow(folder: str, name: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.sys.Fs.resolve("$folder/$name")?
     let .Some(up) = std.path.parent_view(path) else { return (folder.clone(), name.clone()) }
     let last = path[up.len()..path.len()]
     (up.to_owned(), if last.starts_with("/") { last[1..last.len()].clone() } else { last.clone() })

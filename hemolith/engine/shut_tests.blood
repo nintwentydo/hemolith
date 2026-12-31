@@ -110,7 +110,7 @@ test "shut: a database that can't be opened because of its disk is only tried ag
 
 priv fn opened(kind: u64, what: u64, wrong: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
     fails { Error, hemolith.access.Error } {
-    provide { Breaking(wrong), Moving(at), Kinds(kind, kind) } {
+    provide { Breaking(wrong), Moving(at), Kinds(hemolith.direct.EXT4, kind) } {
         let (first, _) = with_ann(allowing())?
         let made = try first.create_database("shop")
         first.close()
@@ -122,6 +122,8 @@ priv fn opened(kind: u64, what: u64, wrong: std.sync.Atomic<u64>, at: std.sync.A
         wrong.store(0, .Relaxed)
         let why = e.databases()[0].1 ?? ""
         assert why.contains("the disk said: ") && has_advice(why, "databases/1") == (kind == BTRFS)
+        // The same if the server has to end before it can say which one, however early this disk failed.
+        assert e.if_it_cant_close().contains("First copy the server's whole folder") == (kind == BTRFS)
         ten_minutes(e)
         assert e.databases()[0].1.is_some() == (kind == BTRFS)
     }
