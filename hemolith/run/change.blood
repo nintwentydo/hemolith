@@ -314,7 +314,8 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     // All of the rows could be ones that only have a reference cleared, and those come back as a list.
     let room = r.memory.saturating_sub(bytes_held(r)) / std.mem.size_of<RowAt>()
     let most = std.num.min(r.work_left, room)
-    let removed = Changes.delete(s.table, numbers, most, r.cutoff, mut cleared) catch {
+    let pointed_from: Vec<u32> = []
+    let removed = Changes.delete(s.table, numbers, most, r.cutoff, mut cleared, mut pointed_from) catch {
         e => {
             if e is .TooManyRows && room < r.work_left { fail out_of_memory(mut r) }
             fail change_refused(mut r, e, schema, s.at)
@@ -322,7 +323,9 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     }
     let_go(mut r, numbers.len() * 8)
     spend(mut r, removed.saturating_add(cleared.len()))?
-    mark_changed(mut r, look && !s.leaves_links)
+    // Nothing that this login can ask goes through a link from a table that it can't read. So one from there makes no difference, or the work would
+    // say that it's there.
+    mark_changed(mut r, look && !pointed_from.any({ t => !has_number(r.unseen, t) }))
     let list = cleared.len() * std.mem.size_of<RowAt>()
     hold_other(mut r, list)?
     check_cleared(p, mut r, s, cleared)?

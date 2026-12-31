@@ -408,7 +408,7 @@ priv layer SentTwice(count: std.sync.Atomic<u64>, nth: u64, text: str, key: Writ
     fn earlier(write: WriteKey) -> Earlier fails { ChangeError } { Changes.earlier(write)? }
     fn insert(table: u32, id: Option<std.Uuid>, row: [u8], cutoff: Cutoff) -> NewRow fails { ChangeError } { Changes.insert(table, id, row, cutoff)? }
     fn update(table: u32, number: u64, row: [u8], cutoff: Cutoff) fails { ChangeError } { Changes.update(table, number, row, cutoff)? }
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError } { Changes.delete(table, numbers, most, cutoff, mut cleared)? }
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>, mut pointed_from: Vec<u32>) -> u64 fails { ChangeError } { Changes.delete(table, numbers, most, cutoff, mut cleared, mut pointed_from)? }
     fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError } { Changes.restructure(next, steps, cutoff)? }
     fn finish(reply: Option<SavedReply>, cutoff: Cutoff) fails { ChangeError } { Changes.finish(reply, cutoff)? }
     fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } { Changes.keep_refusal(reply)? }

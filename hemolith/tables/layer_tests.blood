@@ -201,12 +201,12 @@ test "layer: nothing a caller passes in makes it trap" {
                 save_it()?
                 // The number of a row there never was, or of one that's gone, is skipped.
                 begin_now()?
-                assert hemolith.run.Changes.delete(p, [0, 5, std.u64.MAX, 1, 1], 1, hemolith.run.Cutoff {}, mut cleared)? == 1
+                assert hemolith.run.Changes.delete(p, [0, 5, std.u64.MAX, 1, 1], 1, hemolith.run.Cutoff {}, mut cleared, mut [])? == 1
                 hemolith.run.Changes.undo()
                 for t in [0u32, 99, index] {
                     for way in 0..3u64 {
                         begin_now()?
-                        let worked = match way { 0 => (try hemolith.run.Changes.insert(t, .None, row)).is_ok(), 1 => (try hemolith.run.Changes.update(t, 1, row)).is_ok(), _ => (try hemolith.run.Changes.delete(t, [1], 9, hemolith.run.Cutoff {}, mut cleared)).is_ok() }
+                        let worked = match way { 0 => (try hemolith.run.Changes.insert(t, .None, row)).is_ok(), 1 => (try hemolith.run.Changes.update(t, 1, row)).is_ok(), _ => (try hemolith.run.Changes.delete(t, [1], 9, hemolith.run.Cutoff {}, mut cleared, mut [])).is_ok() }
                         assert !worked
                         hemolith.run.Changes.undo()
                     }
@@ -349,7 +349,7 @@ test "layer: after a change that failed, nothing can be read until it's undone" 
                 begin_now()?
                 let _ = put_row(schema, "P", 1, [])?
                 // The number of a table that isn't there.
-                assert (try hemolith.run.Changes.delete(99, [1], 9, hemolith.run.Cutoff {}, mut [])).is_err()
+                assert (try hemolith.run.Changes.delete(99, [1], 9, hemolith.run.Cutoff {}, mut [], mut [])).is_err()
                 let no = fault("must_undo", 0)
                 batch.reset(5, 1000)
                 numbers.reset(5)
@@ -391,7 +391,7 @@ priv fn ask_for_the_structure(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.s
         provide { Tables.Stored(m) } {
             begin_now()?
             let _ = put_row(schema, "A", 1, [])?
-            assert (try hemolith.run.Changes.delete(99, [1], 9, hemolith.run.Cutoff {}, mut [])).is_err()
+            assert (try hemolith.run.Changes.delete(99, [1], 9, hemolith.run.Cutoff {}, mut [], mut [])).is_err()
             still_answers(m, p)?
             hemolith.run.Changes.undo()
             begin_now()?

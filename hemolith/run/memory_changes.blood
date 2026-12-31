@@ -68,7 +68,7 @@ priv fn mem_update(mut s: MemState, table: u32, number: u64, row: [u8]) fails { 
 priv struct MemClear { row: RowAt, slot: u16 }
 
 /// What a delete did.
-priv struct MemDeleted { priv removed: u64, priv cleared: Vec<RowAt> }
+priv struct MemDeleted { priv removed: u64, priv cleared: Vec<RowAt>, priv pointed_from: Vec<u32> }
 
 priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, cutoff: MemCutoff) -> MemDeleted fails { ChangeError } {
     mem_start(mut s)?
@@ -111,8 +111,13 @@ priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, cutof
         mem_change_row(mut s, row.table, row.number, move bytes) catch { e => fail .Failed(e) }
         done.push(row)
     }
+    let pointed_from: Vec<u32> = []
+    for row in gone {
+        mem_check_cutoff(cutoff)?
+        for user in mem_users(s, row, .Restrict)? { if !pointed_from.contains(user.row.table) { pointed_from.push(user.row.table) } }
+    }
     s.phase = .Open
-    MemDeleted { removed: gone.len(), cleared: done }
+    MemDeleted { removed: gone.len(), cleared: done, pointed_from }
 }
 
 priv fn mem_row_order(a: RowAt, b: RowAt) -> Ordering { if a.table == b.table { a.number.cmp(b.number) } else { a.table.cmp(b.table) } }

@@ -283,6 +283,12 @@ class Truth:
                 raise TruthIsWrong(f"SQLite cleared nothing in {spot}")
             self.note_moves(tables[spot[0]], spot[1], before[spot], after)
 
+    def pointed_from(self):
+        """The tables that still have a row pointing at something in `gone`, through a reference that refuses that. Ask right after the delete."""
+        return [c.number for c in self.shape.tables if any(
+            self.db.execute(f"select exists (select 1 from t{c.number} where {column} in (select id from gone where t = {target.number}))").fetchone()[0]
+            for f in c.fields if f.points and (f.on_delete or "restrict") == "restrict" for column, target in self.columns(self.shape, f))]
+
     def restructure(self, shape, tables):
         """Moves to a new shape. `tables` has the rows of each table, by its number, in the form `rows` gives."""
         if self.old is None:
