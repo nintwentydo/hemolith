@@ -264,6 +264,12 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ('a write that finds memory full writes out everything', 'pace: a write that finds', '', [(TIDY, 's.write_some(s.store.burst_pages())?', 's.write_some(std.u64.MAX)?')]),
     ('a write gives up once it has found memory full', "pace: a write that's bigger", '', [(WRITE, 'if !(s.squeeze()?) { tries += 1 }', '{ let _ = s.squeeze()?; tries += TRIES }')]),
     ("a write that's bigger than memory can't be made again when opening", 'pace: a large write', '', [(WRITE, 'if !(s.squeeze()?) { tries += 1 }', 'if s.log.is_none() || !(s.squeeze()?) { tries += 1 }')]),
+    ("a page number that's used again before the next root counts as written", 'pace: a large write', '', [
+        (STORE, "    written: u64,\n}\n\n/// A point on a line", "    written: u64,\n    in_file: Map<u32, bool>,\n}\n\n/// A point on a line"),
+        (OPEN, 'tidied: 0, written: 0,', 'tidied: 0, written: 0, in_file: Map.new<u32, bool>(),'),
+        (TIDY, "        for page in freed { forget_page(s.store, mut d, page) }\n", "        for page in freed { forget_page(s.store, mut d, page) }\n        let again = [page for page in d.unwritten.keys() if d.in_file.contains(page)]\n        for page in again { if d.unwritten.remove(page) is .Some(u) { let _ = s.store.cache.written(u.ticket) } }\n"),
+        (TIDY, 'if s.store.cache.written(w.ticket) { let _ = d.unwritten.remove(w.at.page) }', 'if s.store.cache.written(w.ticket) { let _ = d.unwritten.remove(w.at.page) }; d.in_file.insert(w.at.page, true)'),
+        (TIDY, '        d.tidied += 1\n', '        d.tidied += 1\n        d.in_file.clear()\n')]),
     ('a write gives up on memory while a tidy-up is making room', 'pace: a write that finds memory full while', '', [(TIDY, 'acquire_timeout(1, std.time.millis(1)); return true }', 'acquire_timeout(1, std.time.millis(1)); return false }')]),
     ('counts a page that finds memory full each time it asks', 'pace: a write that waits', '', [(WRITE, 'if !was_full { was_full = true; ', 'if true { ')]),
     ("whoever waits for room in memory doesn't look if the store has stopped", 'pace: a write that waits', '', [

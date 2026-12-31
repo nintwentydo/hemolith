@@ -457,8 +457,9 @@ fn Core.keep_in_step(s: Core, used: u64) {
 /// With a third of the work done, a third of the room can be used, on top of half a limit that's always free. So after an ordinary write, the
 /// next one waits for a few pages at most.
 ///
-/// **A large record takes the room of many small ones, so everyone waits longer after it.** Whoever has waited for a second gets in by the
-/// time the last page is written, as long as the log is under twice its limit. Once it's over that, everyone waits until the tidy-up ends.
+/// **A large record takes the room of many small ones, so everyone waits longer after it.** By the time the last page is written, there's
+/// room again for anyone who has waited for a second, as long as the log is under twice its limit. Once it's over that, everyone waits until
+/// the tidy-up ends.
 ///
 /// **Memory:** there's more room after each batch of pages, so writes only have to stop short of the end.
 ///
@@ -468,9 +469,9 @@ fn Core.keep_in_step(s: Core, used: u64) {
 /// **Once writes do the tidy-ups themselves, nobody waits for one to start.** Only a write that ends starts one, so if everyone waited, nobody
 /// would. While it runs, they keep in step with it as always.
 ///
-/// **Whoever has waited goes before new writes.** The last quarter of a limit is only for sessions that have been held back. The longer that
-/// was, the more of it they can use, up to all of it after a second. But there's no queue. Somebody else who has waited can go first, and if
-/// that's with a large record, the wait gets longer. So this doesn't promise anyone that they're next.
+/// **Waiting helps, but it's no promise.** The last quarter of a limit is only for sessions that have been held back. The longer that was,
+/// the more of it they can use, up to all of it after a second. But there's no queue. Whenever there's room, as after each switch, whoever
+/// comes first can take all of it. So with enough other writers, one session can be unlucky for as long as they keep coming.
 fn Session.is_behind(s: Session) -> bool {
     let .Some(log) = s.log else { return false }
     let used = log.used()

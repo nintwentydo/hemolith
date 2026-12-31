@@ -106,32 +106,49 @@ test "pace: a write that's bigger than memory writes itself out, a burst at a ti
 priv struct LargeDay {
     /// How many of the writes were answered.
     priv saved: u64,
+    /// How many tidy-ups there had been when each write began, and at the end.
+    priv tidied: Vec<u64>,
+    /// How long the data file was after each write, in pages.
+    priv pages: Vec<u64>,
     /// Where the power always has to go: right after each answer, and everywhere in the tidy-up. They're numbers of writes and flushes.
-    priv vital: Vec<u64>,
+    priv answers: Vec<u64>,
+    priv steps: Vec<u64>,
 }
 
-priv fn letter_of(n: u64) -> str { match n { 1 => "a", 2 => "b", _ => "c" } }
+priv fn blank_day() -> LargeDay { LargeDay { saved: 0, tidied: [], pages: [], answers: [], steps: [] } }
 
-/// Three writes that are bigger than memory, over the same keys. The second one replaces pages that are in the file, though no root has them
-/// yet. The third one replaces pages that the newest root has. The power goes at `at`, unless that's 0.
+priv fn letter_of(n: u64) -> str { match n { 1 => "a", 2 => "b", 3 => "c", _ => "d" } }
+
+/// Four writes that are bigger than memory, over the same keys. The power goes at `at`, unless that's 0.
+///
+/// - The second one replaces pages that are in the file, though no root has them yet.
+/// - The third one uses the numbers of those pages again. So the file has something else there until it's written.
+/// - Then comes the only tidy-up, and the fourth one replaces pages that the newest root has.
 priv fn large_day(mut day: LargeDay, at: u64) needs { std.sys.Fs, Drive } fails { Error } {
     let db = open<Error>("/db", roomy_log(), large_again)?
     defer db.close()
     let s = db.open_session()?
     defer s.close()
+    // If nobody looked after the database, each of these writes would do a tidy-up itself.
+    s.upkeep()?
     // Opening an empty database isn't what this is about, so it counts from here.
     Drive.set_faults(Faults { power: at })
-    for n in 1u64..4 {
+    for n in 1u64..5 {
+        day.tidied.push(db.stats().tidied)
         save_large(s, 400, letter_of(n))?
         day.saved = n
-        let answered = Drive.counts().edges
-        day.vital.push(answered + 1)
-        if n == 2 {
+        day.pages.push(db.stats().pages)
+        day.answers.push(Drive.counts().edges + 1)
+        // Every page goes to the file, and no root has any of them. It also makes room, or the next write would wait for a tidy-up.
+        if n < 3 { s.write_out()? }
+        // This one still has some pages to write itself.
+        if n == 3 {
+            let before = Drive.counts().edges
             s.tidy()?
-            let tidied = Drive.counts().edges
-            for edge in answered + 1..tidied + 1 { day.vital.push(edge + 1) }
+            for step in before..Drive.counts().edges { day.steps.push(step + 1) }
         }
     }
+    day.tidied.push(db.stats().tidied)
 }
 
 /// Whether all 400 keys have the value from this write. With 0, none of them may be there.
@@ -147,18 +164,22 @@ test "pace: a large write comes back whole after a power cut, or not at all" (se
         let cuts: Vec<u64> = []
         provide { std.sys.MemFs, DriveState, DiskFs } {
             create("/db", small())?
-            let day = LargeDay { saved: 0, vital: [] }
+            let day = blank_day()
             large_day(mut day, 0)?
-            assert day.saved == 3
-            // It has to write itself out in many bursts, or there's nothing to cut between.
+            // They have to write themselves out in many bursts, or there's nothing to cut between.
             let edges = Drive.counts().edges
-            assert edges > 100
-            for at in 1u64..edges + 2 { if at % 8 == seed % 8 || day.vital.contains(at) { cuts.push(at) } }
+            let _ = dbg("$edges writes and flushes, answers at ${day.answers}, tidy-up at ${day.steps}, ${day.pages} pages")
+            assert day.saved == 4 && edges > 100
+            // Only the tidy-up in the middle, and it does something: at least the map, a flush, the root and another flush.
+            assert day.tidied == [0, 0, 0, 0, 1] && day.steps.len() >= 4
+            // The third write needs hardly any new room, so it uses the first one's numbers again.
+            assert day.pages[1] > day.pages[0] + 350 && day.pages[2] < day.pages[1] + 50
+            for at in 1u64..edges + 2 { if at % 8 == seed % 8 || day.answers.contains(at) || day.steps.contains(at) { cuts.push(at) } }
         }
         for at in cuts {
             provide { std.sys.MemFs, DriveState, DiskFs } {
                 create("/db", small())?
-                let day = LargeDay { saved: 0, vital: [] }
+                let day = blank_day()
                 let _ = try large_day(mut day, at)
                 Drive.cut(seed + at + at / 8)
                 let db = open<Error>("/db", roomy_log(), large_again)?
@@ -167,7 +188,7 @@ test "pace: a large write comes back whole after a power cut, or not at all" (se
                 defer s.close()
                 // What was answered is there. The write after that may be there as well, but then all of it.
                 let is_right = all_from(s, day.saved)?
-                if !is_right && day.saved < 3 { is_right = all_from(s, day.saved + 1)? }
+                if !is_right && day.saved < 4 { is_right = all_from(s, day.saved + 1)? }
                 if !is_right { let _ = dbg("power $at, mix ${seed + at + at / 8}: ${day.saved} answered") }
                 assert is_right
                 is_healthy(s)?

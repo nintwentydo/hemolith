@@ -55,8 +55,8 @@ The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up d
 **Writes slow down a little at a time, so that they never have to stop for a whole tidy-up.** While one runs, the log can only grow in step with it: once a third of the work is done, writes can use a third of the room. A write that's too early waits before it starts, without its turn. So nobody waits behind it, and `begin_within` can still give up, if a little late.
 
 - **With room to spare, nobody waits.** That goes for a lone writer, and for a short burst.
-- **Whoever has waited goes before new writes.** The last quarter of a limit is only for sessions that have waited, and the longer they have, the more of it they can use. But there's no queue, so another session that has waited can still go first.
-- **After a large record, everyone waits longer.** It takes the room of many small ones. If it goes far past the line, the line moves up, so that others can go on more slowly. Whoever has waited for a second gets in by the time the tidy-up's last page is written, as long as the log is under twice its limit. Once it's over that, everyone waits until the tidy-up ends.
+- **Waiting helps, but it's no promise.** The last quarter of a limit is only for sessions that have waited, and the longer they have, the more of it they can use. But there's no queue. Whenever there's room, whoever comes first can take all of it. So with enough other writers, one session can be unlucky for as long as they keep coming.
+- **After a large record, everyone waits longer.** It takes the room of many small ones. If it goes far past the line, the line moves up, so that others can go on more slowly. By the time the tidy-up's last page is written, there's room again for anyone who has waited for a second, as long as the log is under twice its limit. Once it's over that, everyone waits until the tidy-up ends.
 - **The log stops at about twice its limit.**
 - **Nobody is refused**, not even on a full disk. A write only waits while a tidy-up is running. If none is, it goes ahead after a second, and from then on writes do the tidy-ups themselves until somebody calls `upkeep` again.
 
