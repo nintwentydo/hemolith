@@ -21,11 +21,24 @@ linear enum Job {
     Finish { number: u32, open: Vec<std.sync.Shared<Opened>>, is_removed: bool },
 }
 
-/// Looks after every database until [[Engine.stop]]. Run it on a few threads, so that one slow disk doesn't hold up the others. The small
-/// database isn't one of them. See [[Engine.look_after_own]].
-pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+/// How many keepers work at once. With more than one, a slow disk doesn't hold up the other databases. With many, playing back their logs
+/// would take a lot of memory after a crash.
+pub const KEEPERS_AT_ONCE: u64 = 4
+/// A keeper that has been at one job for this long doesn't count any more, because its disk may never answer. A healthy one can take this
+/// long too, if it has a big log to play back. Then a few more work at once than there should.
+priv const STUCK_NS: u64 = 10_000 * MS
+/// How often a spare keeper looks whether it's needed.
+priv const SPARE_NS: u64 = 100 * MS
+
+/// Looks after every database until [[Engine.stop]], and then clears their logs. The small database isn't one of them. See
+/// [[Engine.look_after_own]].
+///
+/// Run it on more threads than [[KEEPERS_AT_ONCE]], and give each its own `rank`, from 0. No more than that many work at once, besides the
+/// ones that are stuck. So the rest are spare, and a disk that hangs for many databases doesn't keep everybody from the healthy ones.
+pub fn Engine.look_after(e: Engine, rank: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     while !e.is_stopping.load(.Acquire) {
         let now = std.sys.Clock.now()
+        if rank >= KEEPERS_AT_ONCE && !e.has_stuck(now) { std.sys.Clock.sleep(std.time.nanos(SPARE_NS)); continue }
         match move e.next_job(now) {
             .Wait(ns) => std.sys.Clock.sleep(std.time.nanos(std.num.clamp(ns, MS, UPKEEP_NS / 2))),
             .Upkeep { number, open } => {
@@ -35,11 +48,77 @@ pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.
                 e.after_upkeep(number, kept.is_ok())
             },
             .Finish { number, open, is_removed } => {
-                Vec.drain_with(move open) { move o => let_go(move o) }
-                if is_removed { e.delete_files(number) } else { e.open_place(number) }
+                let is_told = close_and_tell(move open)
+                if is_removed { e.delete_files(number) } else {
+                    if !is_told { e.leave_unfinished(number) }
+                    e.open_place(number)
+                }
             },
         }
     }
+    e.clear_logs()
+}
+
+priv fn is_stuck(p: Place, now: u64) -> bool { p.is_claimed && now.saturating_sub(p.claimed_at) >= STUCK_NS }
+
+priv fn Engine.has_stuck(e: Engine, now: u64) -> bool {
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() { if is_stuck(all[i], now) { return true } }
+        false
+    }
+}
+
+/// Whether as many keepers are working as there should be. Whoever asks takes a job under the same lock.
+priv fn are_enough(all: Vec<Place>, now: u64) -> bool {
+    let n: u64 = 0
+    for i in 0..all.len_linear() { if all[i].is_claimed && !is_stuck(all[i], now) { n += 1 } }
+    n >= KEEPERS_AT_ONCE
+}
+
+/// Moves what's in each database's log into its data file, so that the next start has next to nothing to read. That start would do the
+/// same changes again, and a full log can take minutes.
+///
+/// It's only to save time. **Whether it's done, fails or is cut off in the middle, everything that was answered as saved is safe,** as it is
+/// when a store does this by itself while the server runs. But if the disk fails here, the store stops, and then its data file can't say which
+/// save was the last. That's no normal stop any more, and [[Engine.close_and_tell]] finds it out and says so.
+///
+/// Each one has at most a cache full of pages to write, and once it has begun it goes on to the end. So none begins after the time that
+/// [[Engine.stop]] was given, or once [[Engine.stop_clearing]] has returned.
+///
+/// The small database's log never gets past a few megabytes, so that one is left as it is.
+priv fn Engine.clear_logs(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
+    while true {
+        let next: Option<(u32, std.sync.Shared<Opened>)> = e.places.all.with { mut all =>
+            // Whoever changes this holds the same lock, so it can't change between here and the claim.
+            let now = std.sys.Clock.now()
+            if now >= e.clear_until.load(.Acquire) { return .None }
+            // They go on until every log is clear.
+            if are_enough(all, now) { return .None }
+            for i in 0..all.len_linear() {
+                if all[i].is_claimed || all[i].is_cleared || all[i].is_removed || all[i].open.len_linear() == 0 { continue }
+                all[i].claim(now)
+                all[i].is_cleared = true
+                return .Some((all[i].number, all[i].open[0].share()))
+            }
+            .None
+        }
+        let .Some((number, open)) = move next else { return }
+        // If its disk failed, its store has stopped, and closing it tells.
+        let _ = open.with { o => try clear_log(o) }
+        let_go(move open)
+        e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { all[i].is_claimed = false } } }
+    }
+}
+
+/// Notes that a database was closed without its data file knowing the last save. That's over once it has been opened again.
+fn Engine.leave_unfinished(e: Engine, number: u32) {
+    e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { all[i].is_unfinished = true } } }
+}
+
+priv fn clear_log(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
+    let s = o.db.open_session()?
+    defer s.close()
+    s.tidy()?
 }
 
 /// Deletes the files of every removed database that nobody is using, for a program that has no keepers.
@@ -49,7 +128,7 @@ pub fn Engine.finish_removals(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     e.places.all.with { mut all =>
         for i in 0..all.len_linear() {
             if !all[i].is_removed || all[i].is_claimed || (all[i].open.len_linear() > 0 && all[i].open[0].strong_count() > 1) { continue }
-            all[i].is_claimed = true
+            all[i].claim(std.sys.Clock.now())
             numbers.push(all[i].number)
             for o in move std.mem.replace(mut all[i].open, Vec.new_linear<std.sync.Shared<Opened>>()) { open.push_linear(move o) }
         }
@@ -58,8 +137,17 @@ pub fn Engine.finish_removals(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     for number in numbers { e.delete_files(number) }
 }
 
-/// Tells every keeper to finish.
-pub fn Engine.stop(e: Engine) { e.is_stopping.store(true, .Release) }
+/// Tells every keeper to finish. No request may be running. Whatever a keeper is doing goes on to its end, but none takes on anything
+/// else, except that they clear the logs until this time by the clock. See [[Engine.clear_logs]].
+pub fn Engine.stop(e: Engine, clear_until: u64) {
+    e.places.all.with { mut _ =>
+        e.clear_until.store(clear_until, .Release)
+        e.is_stopping.store(true, .Release)
+    }
+}
+
+/// For someone in a hurry: no more logs are cleared. One that has begun goes on to its end.
+pub fn Engine.stop_clearing(e: Engine) { e.places.all.with { mut _ => e.clear_until.store(0, .Release) } }
 
 priv fn upkeep(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
     let s = o.db.open_session()?
@@ -77,6 +165,8 @@ fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
 
 /// How long something that happened is part of what's wrong. The server logs something new after a second at most.
 priv const TELL_NS: u64 = 1_500 * MS
+/// How long opening a database can take before that's part of what's wrong.
+priv const SLOW_NS: u64 = 4_000 * MS
 /// The most that can wait to be told.
 priv const MOST_NOTES: u64 = 200
 /// The server's log shows the first 1,000 bytes of what's wrong. So there's never more than this of what happened, and of everything.
@@ -134,6 +224,13 @@ pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
                 bytes += text.len() + 1
                 found.push(text)
             }
+            if all[i].health == .Opening && all[i].is_claimed && now.saturating_sub(all[i].claimed_at) >= SLOW_NS {
+                let slow = "Database ${all[i].number} is still being opened. Its disk is slow, or doesn't answer."
+                if bytes > 0 && bytes + slow.len() + 1 > MOST_TOLD_BYTES { others += 1 } else {
+                    bytes += slow.len() + 1
+                    found.push(slow)
+                }
+            }
         }
     }
     if others > 0 { found.push("Databases besides those that can't be opened: $others.") }
@@ -143,6 +240,9 @@ pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
 /// Claims whichever place needs something first.
 fn Engine.next_job(e: Engine, now: u64) -> Job {
     e.places.all.with { mut all =>
+        // The keeper may have looked just before [[Engine.stop]].
+        if e.is_stopping.load(.Acquire) { return .Wait(0) }
+        if are_enough(all, now) { return .Wait(UPKEEP_NS) }
         let best: Option<u64> = .None
         for i in 0..all.len_linear() {
             if all[i].is_claimed { continue }
@@ -154,7 +254,7 @@ fn Engine.next_job(e: Engine, now: u64) -> Job {
         let number = all[i].number
         let is_removed = all[i].is_removed
         if !is_removed && all[i].health == .Fine && all[i].open.len_linear() > 0 {
-            all[i].is_claimed = true
+            all[i].claim(now)
             return .Upkeep { number, open: all[i].open[0].share() }
         }
         // Nobody can get a new share now, so once this is the only one it stays that way.
@@ -162,7 +262,7 @@ fn Engine.next_job(e: Engine, now: u64) -> Job {
             all[i].next_look = now + WAIT_NS
             return .Wait(MS)
         }
-        all[i].is_claimed = true
+        all[i].claim(now)
         all[i].known = all[i].tables_known()
         .Finish { number, open: std.mem.replace(mut all[i].open, Vec.new_linear<std.sync.Shared<Opened>>()), is_removed }
     }
@@ -195,6 +295,8 @@ priv fn Engine.put_in_place(e: Engine, number: u32, move opened: Opened) needs {
             if all[i].number != number { continue }
             all[i].is_claimed = false
             all[i].health = .Fine
+            // Opening it moved everything in its log to its data file.
+            all[i].is_unfinished = false
             all[i].tries.opened(now)
             all[i].next_look = if all[i].is_removed { 0 } else { now + UPKEEP_NS }
             std.mem.swap(mut all[i].open, mut share)
@@ -204,13 +306,31 @@ priv fn Engine.put_in_place(e: Engine, number: u32, move opened: Opened) needs {
     Vec.drain_with(move share) { move o => let_go(move o) }
 }
 
+/// Whether there's a database that hasn't been tried yet, or is being opened for the first time.
+pub fn Engine.is_opening(e: Engine) -> bool {
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() { if !all[i].is_removed && all[i].health == .Opening { return true } }
+        false
+    }
+}
+
+/// Whether every database can be used, and the users can be changed, as far as anyone knows. If a disk fails while nobody uses it, that
+/// comes to light when a keeper looks, which is a second later at most.
+fn Engine.is_whole(e: Engine) -> bool {
+    if (e.own_trouble.with { mut why => why.is_some() }) || (e.own_tries.with { mut t => t.is_down }) { return false }
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() { if !all[i].is_removed && all[i].why_shut().is_some() { return false } }
+        true
+    }
+}
+
 /// Opens every database that isn't, one after the other.
 fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let numbers: Vec<u32> = e.places.all.with { mut all =>
         let found: Vec<u32> = []
         for i in 0..all.len_linear() {
             if all[i].is_removed || all[i].is_claimed || all[i].open.len_linear() > 0 { continue }
-            all[i].is_claimed = true
+            all[i].claim(std.sys.Clock.now())
             found.push(all[i].number)
         }
         found

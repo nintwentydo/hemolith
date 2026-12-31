@@ -34,8 +34,8 @@ enum Try { Answered, StartAgain(hemolith.wire.Error) }
 ///   tables from. So does every request with a moment newer than that list.
 /// - **What's kept belongs to one [[Opened]], and goes before its database closes.** After a disk fails, the same database is opened
 ///   again as another `Opened`, while requests may still be using the old one.
-/// - **There are only so many sessions:** `sessions` in the store's options. The program sets it to the most requests that run at once,
-///   and 8 more, which the keepers need. `work.place` is a number that no other running request has.
+/// - **There are only so many sessions:** `sessions` in the store's options. The program sets it to the most requests that run at once
+///   for one database, and 8 more, which the keepers need. `work.place` is a number that no other running request has.
 priv fn answer_request(o: Opened, options: Options, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
                        send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {

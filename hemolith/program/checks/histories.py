@@ -32,6 +32,7 @@ It runs in a network of its own, because clients that hang up leave closed conne
 
 import argparse
 import collections
+import contextlib
 import gc
 import http.client
 import json
@@ -50,7 +51,7 @@ import history_ledger
 import history_lists
 import history_postgres
 from history_order import CUT, HEALTHY, TOO_LITTLE, WRONG, Found, History, count_units, evidence, how_it_went, make_units
-from real import WORKSPACE, Incomplete, Real, build, uuid7  # noqa: F401  (the tests want the workspace)
+from real import WORKSPACE, BadEnd, Incomplete, Real, build, uuid7  # noqa: F401  (the tests want the workspace)
 
 WORKLOADS = {"lists": (history_lists.Lists, history_lists), "ledger": (history_ledger.Ledger, history_ledger)}
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
@@ -190,7 +191,8 @@ class Place:
             self.is_ready = True
         was_there = self.server.alive()
         if how == "stopped":
-            self.server.stop(timeout=PATIENCE)
+            with contextlib.suppress(BadEnd):  # A wrong last line is a problem further down, with everything else that's wrong.
+                self.server.stop(timeout=PATIENCE)
         elif how == "unplugged":
             self.server.pull_plug(rng)
         else:
@@ -200,7 +202,7 @@ class Place:
         code = self.server.process.returncode
         if not was_there or how != "stopped" and code != -signal.SIGKILL:
             self.recorder.problem(f"The server was going to be {how}, and it ended by itself, with {code}:\n{self.server.log()[-2000:]}")
-        elif how == "stopped" and (code != 0 or not self.server.log().endswith("Stopped\n")):
+        elif how == "stopped" and (code != 0 or self.server.log().split("\n")[-2:] != ["Stopped", ""]):
             self.recorder.problem(f"SIGTERM ended the server with {code}: {self.server.log()[-300:]}")
         for line in self.server.odd_lines():
             self.recorder.problem(f"The server said: {line}")

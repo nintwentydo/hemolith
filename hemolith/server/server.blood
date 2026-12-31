@@ -148,7 +148,7 @@ pub shareable service Database {
     ///
     /// **One thread of its own makes every call, one at a time.** The thread starts before the server listens, and
     /// calls this straight away. When the server stops, the last request ends, then this is called once more, and
-    /// then [[serve]] returns. Nothing uses the database after that.
+    /// then [[serve_ready]] returns. Nothing uses the database after that.
     ///
     /// **Requests go on while it runs, however long it takes.** Stopping waits for it, and so does giving back the
     /// memory that requests have freed. Once a call has taken a minute, there's a line about it in the log.
@@ -157,6 +157,9 @@ pub shareable service Database {
     /// at most. People who may not see the data can read the log, so never quote any data in the message.
     /// With `is_warning` nothing failed, and the server only logs the message.
     fn upkeep() fails { UpkeepError }
+
+    /// Whether everything it has can be used now, for `/health`. It has to answer straight away, even while a disk doesn't.
+    fn is_whole() -> bool
 }
 
 /// Why the server didn't start, in words for whoever started it.
@@ -167,8 +170,8 @@ pub struct StartError { pub message: str }
 priv const TURNING_AWAY: u64 = 4
 /// Those, the one that calls `upkeep`, the one that looks for what's stuck, the one that writes the log, and the one that ends the program when stopping takes too long.
 priv const OTHER_THREADS: u64 = TURNING_AWAY + 4
-/// The one that calls [[serve]], and room for a few that the program around it has, such as those that look after the databases.
-priv const THREADS_BESIDES: u64 = 8
+/// The one that calls [[serve_ready]], and room for the ones that the program around it has, such as those that look after the databases.
+priv const THREADS_BESIDES: u64 = 12
 
 /// What every connection shares.
 priv struct Shared {
@@ -215,9 +218,10 @@ priv const STOPPING: u32 = 2
 
 priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 
-/// Serves until SIGINT or SIGTERM, then lets running requests finish and returns. A second signal stops
-/// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use,
-/// how often another thread had to be woken for a connection, and how many requests take unusually long.
+/// Serves until SIGINT or SIGTERM, with the same settings as [[get_ready]], then lets running requests finish and returns. A second signal stops
+/// them straight away, and then this returns `true`, so that the program doesn't take its time over something else either. SIGUSR1 writes
+/// a line to the log that says how much of each limit is in use, how often another thread had to be woken for a connection, and how many
+/// requests take unusually long.
 ///
 /// **A request that takes unusually long gets a line in the log.** A query gets it 17 seconds after its time limit, and a
 /// call of `upkeep` after a minute.
@@ -225,19 +229,12 @@ priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 /// **If something still can't stop, this doesn't return.** A request that waits for a disk that doesn't answer is one. Five seconds after
 /// everything was told to stop, the log says what it was, and the program ends with 1. See `ending.blood`.
 ///
-/// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`. Call it once. If the program has
-/// threads of its own before this, use [[get_ready]] and [[serve_ready]] instead. It only uses
+/// **The log doesn't say yet that the server has stopped.** Once everything else is closed, whoever called this says "Stopped", or what went
+/// wrong, with [[LogEnd.say_last]]. That has to be the last line, so that people and scripts can tell how it ended.
+///
+/// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`. Call it once. It only uses
 /// `std.sys.Fs` to ask Linux whether its own threads are asleep.
-pub fn serve(settings: Settings)
-    needs { Database, Management, Malloc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
-    fails { StartError } {
-    let ready = get_ready(settings)?
-    defer ready.close()
-    serve_ready(settings, ready)?
-}
-
-/// [[serve]], after [[get_ready]] with the same settings.
-pub fn serve_ready(settings: Settings, ready: view Prepared)
+pub fn serve_ready(settings: Settings, ready: view Prepared, end: LogEnd) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { StartError } {
     let address = check_settings(settings)?
@@ -250,12 +247,12 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
         over: std.sync.Semaphore.new(0), stopping: std.sync.Semaphore.new(0), stopped: std.sync.Semaphore.new(0),
-        log: new_log(), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
+        log: log_after(end), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
         nothing_left: std.sync.WaitFlag.new(), takers: [new_taker() for _ in 0..settings.connections], progress: [Progress {} for _ in 0..settings.connections],
     }
     let waiting: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.new(line_length(settings.connections))
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
-    let all_started = false
+    let (all_started, is_hurried) = (false, false)
     let failed: Option<StartError> = .None
     say_limits(shared.log, ready.has_limits)
     scope {
@@ -282,7 +279,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         say(shared.log, "Stopping")
         let until = std.sys.Clock.now() + settings.stop_time_ms * MS
         while shared.open.load(.Acquire) > 0 && std.sys.Clock.now() < until {
-            if must_stop(std.sys.Signals.wait(ready.signals, .Some(20 * MS)) ?? .None, shared) { break }
+            if must_stop(std.sys.Signals.wait(ready.signals, .Some(20 * MS)) ?? .None, shared) { is_hurried = true; break }
         }
         shared.phase.store(STOPPING, .Release)
         shared.stopping.release(1)
@@ -293,12 +290,12 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         shared.stopped.release(1)
         std.tasks.Task.join_ok(move ending)
         std.tasks.Task.join_ok(move watcher)
-        say(shared.log, "Stopped")
         shared.log.ended.store(true, .Release)
         // The log can be on a disk that doesn't answer, and then the writer never ends.
         if !shared.log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS)) { std.sys.Process.exit(1) }
         std.tasks.Task.join_ok(move writer)
     }
+    end.follow(shared.log.end)
     std.sync.Channel.close_drain(move waiting) { move next => close_one(move next) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
     let Shared { log, taking, free, .. } = move shared
@@ -310,18 +307,26 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
     }
     // Whoever started the server has to hear that it never served anyone.
     if move failed is .Some(e) { fail e }
+    is_hurried
 }
 
 /// What [[get_ready]] did. Close it once every thread has ended.
 pub linear struct Prepared { priv signals: std.sys.SignalWatcher, priv has_limits: bool }
+
+/// Whether someone tells the program to stop, for when it isn't serving. It waits this long for that.
+pub fn Prepared.is_told_to_stop(p: Prepared, ns: u64) -> bool needs { std.sys.Signals } {
+    let signal = std.sys.Signals.wait(p.signals, .Some(ns)) ?? .None
+    // The one that asks how much is in use can be in front of it.
+    if signal is .Some(.Usr1) { signal = std.sys.Signals.wait(p.signals, .Some(0)) ?? .None }
+    signal is .Some(.Int) || signal is .Some(.Term)
+}
 
 pub fn Prepared.close(move p: Prepared) needs { std.sys.Signals } {
     let Prepared { signals, .. } = move p
     std.sys.Signals.close(move signals) ?? ()
 }
 
-/// Does what has to be done before any threads start. [[serve]] does this itself. A program that starts threads of its own first
-/// calls this before them, and then [[serve_ready]].
+/// Does what has to be done before any threads start. After this comes [[serve_ready]].
 ///
 /// - Every thread that starts afterwards leaves the signals to the server. Without that, Linux could give one to a thread that isn't
 ///   waiting for it, and the program would end there and then, with requests still running.
