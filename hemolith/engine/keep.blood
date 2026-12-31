@@ -421,19 +421,15 @@ fn Engine.listed(e: Engine, number: u32) -> Option<Listed> {
 priv fn can_pass(why: hemolith.tables.Error) -> bool {
     match why {
         .NoRandomness => true,
-        .OtherFormat { .. } => false,
-        // The store's errors come through here by their code while the structure is read or the log is played back.
-        .Failed { error } => error.code == "disk_error" || error.code == "disk_full" || error.code == "database_stopped",
         .Store { error } => can_store_pass(error),
+        _ => is_disk_trouble_in(why),
     }
 }
 
 fn can_store_pass(why: hemolith.store.Error) -> bool {
     match why {
-        .Disk { .. } | .DiskFull | .Stopped | .InUse | .NotEnoughMemory { .. } | .Cache { .. } => true,
-        .Page { error: .Disk { .. } } => true,
-        .Log { error: .Stopped | .DiskFull } => true,
-        _ => false,
+        .Disk { .. } | .InUse | .NotEnoughMemory { .. } | .Cache { .. } => true,
+        _ => is_disk_trouble(why),
     }
 }
 
@@ -441,6 +437,7 @@ fn can_store_pass(why: hemolith.store.Error) -> bool {
 /// gone.
 priv fn is_disk_trouble_in(why: hemolith.tables.Error) -> bool {
     match why {
+        // The store's errors come through here by their code while the structure is read or the log is played back.
         .Failed { error } => error.code == "disk_error" || error.code == "disk_full" || error.code == "database_stopped",
         .Store { error } => is_disk_trouble(error),
         _ => false,
