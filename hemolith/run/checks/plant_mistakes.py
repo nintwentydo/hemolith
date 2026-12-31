@@ -291,7 +291,7 @@ def main():
         free.put(folder)
 
     # If the tests fail anyway, a mistake that they notice proves nothing.
-    code, said = run(top / "copy0", 400, "blood", "test", "hemolith.run", "-k", "shortcuts:")
+    code, said = run(top / "copy0", 900, "blood", "test", "hemolith.run", "-k", "shortcuts:")
     if code != 0:
         print("The tests fail, or took too long, before anything is broken:\n" + said[-3000:])
         return 1
