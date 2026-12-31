@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Lets the conformance questions ask the real server. It starts one, reads the lines that conformance/format.md describes, and sends
+each on as an ordinary request over HTTP. Nothing here is special to the questions.
+
+    python3 conformance/run.py --codes hemolith/conform/codes.json --target "python3 hemolith/program/checks/over_http.py --program HEMOLITH"
+
+`questions.py` runs all of them, a few files at once.
+
+Two things the server can't say:
+
+  - Which end of a two-way link was saved first. `dump` gives either, so whoever compares has to take both. `questions.py` does.
+  - Which tables and fields there are. So this follows the `create table`s it passes on, with the parser in conformance/reference.
+"""
+
+import argparse
+import json
+import queue
+import sys
+import threading
+from pathlib import Path
+
+from real import WORKSPACE, Real, Refused, build
+
+sys.path.insert(0, str(WORKSPACE))
+from conformance.reader import BadQuestion, add_tables  # noqa: E402
+from conformance.reference.schema import Schema  # noqa: E402
+
+READY = 3  # databases made ahead, because making one is slow on a busy disk
+
+
+class Databases:
+    """A new database for each question. A thread makes them ahead, and removes the old ones."""
+
+    def __init__(self, server):
+        self.server, self.ready, self.old = server, queue.Queue(READY), queue.Queue()
+        threading.Thread(target=self.make, daemon=True).start()
+        threading.Thread(target=self.remove, daemon=True).start()
+
+    def make(self):
+        client, n = self.server.client(timeout=120), 0
+        while True:
+            n += 1
+            try:
+                client.manage("create_database", database=f"q{n}")
+                self.ready.put(f"q{n}")
+            except Refused as e:
+                if e.code != "management_busy":
+                    self.ready.put(e)
+            except OSError as e:
+                self.ready.put(e)
+                return
+
+    def remove(self):
+        client = self.server.client(timeout=120)
+        while True:
+            name = self.old.get()
+            while True:
+                try:
+                    client.manage("remove_database", database=name)
+                    break
+                except Refused as e:
+                    if e.code != "management_busy":
+                        break
+                except OSError:
+                    return
+
+    def new(self, old):
+        if old:
+            self.old.put(old)
+        name = self.ready.get(timeout=120)
+        if isinstance(name, Exception):
+            raise name
+        return name
+
+
+def typed(kind, value):
+    """A value of a known type, as the server wants a parameter."""
+    if value is None:
+        return None
+    if kind == "row":
+        return value if isinstance(value, dict) else {"id": value}
+    if kind == "json":
+        return {"json": value}
+    if kind == "float":
+        return {"float": value}
+    if kind == "boolean":
+        return value
+    return {kind: value if isinstance(value, str) else str(value)}
+
+
+def is_row(value):
+    """Whether it's a table's name and an ID, and nothing else."""
+    return isinstance(value, dict) and set(value) == {"table", "id"} and all(isinstance(v, str) for v in value.values())
+
+
+def untyped(value):
+    """A parameter from a question. It has no type, so text stays text, and takes the type of whatever it meets."""
+    if isinstance(value, float):
+        return {"float": value}
+    if is_row(value):
+        return value
+    if isinstance(value, (dict, list)):
+        return {"json": value}
+    return value
+
+
+class Target:
+    def __init__(self, server):
+        self.server, self.client, self.databases, self.name = server, server.client(timeout=60), Databases(server), None
+
+    def ask_server(self, text, parameters=None):
+        body = {"database": self.name, "query": text}
+        if parameters:
+            body["parameters"] = parameters
+        status, got = self.client.send(json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+        answer = json.loads(got)
+        if "error" in answer:
+            raise Refused(status, answer["error"])
+        if answer.pop("complete", None) is not True:
+            raise ValueError(f"an answer without its end: {got[:300]}")
+        return answer
+
+    # --- open -------------------------------------------------------------------------------------
+
+    def open(self, schema, rows):
+        self.name, self.schema = self.databases.new(self.name), Schema()
+        if schema.strip():
+            self.ask_server(schema)
+            add_tables(self.schema, schema)
+        self.insert({table: [dict(row) for row in given] for table, given in rows.items() if given})
+
+    def insert(self, rows):
+        """Every row in one request, so that rows can point at each other."""
+        texts, parameters = [], {}
+
+        def value(field, given):
+            name = f"p{len(parameters)}"
+            parameters[name] = typed(field.type.name, given)
+            return f"${name}"
+
+        for table in self.in_order(rows):
+            fields = self.schema.tables[table].fields
+            for row in rows[table]:
+                parts = []
+                for name, given in row.items():
+                    if name == "id":
+                        parameters[f"p{len(parameters)}"] = {"id": given}
+                        parts.append(f"id = $p{len(parameters) - 1}")
+                    elif given is None:
+                        parts.append(f"{name} = null")
+                    else:
+                        parts.append(f"{name} = {value(fields[name], given)}")
+                parts += [f"{name} = null" for name, f in fields.items() if name not in row and f.optional]
+                texts.append(f"insert into {table} set {', '.join(parts)}")
+        if texts:
+            self.ask_server(";\n".join(texts), parameters)
+
+    def in_order(self, rows):
+        """Tables that others point at come first, as far as that's possible."""
+        left, order = [t for t in self.schema.tables if t in rows], []
+        while left:
+            free = [t for t in left if not any(points_at(f) & set(left) - {t} for f in self.schema.tables[t].fields.values())] or left[:1]
+            order += free
+            left = [t for t in left if t not in free]
+        return order
+
+    # --- ask --------------------------------------------------------------------------------------
+
+    def ask(self, text, params):
+        answer = self.ask_server(text, {name: untyped(value) for name, value in (params or {}).items()})
+        try:
+            add_tables(self.schema, text)
+        except BadQuestion:
+            pass  # The reference doesn't take this text, and the runner says so if it matters.
+        if "columns" in answer:
+            answer["columns"] = [[c["name"], c["type"]] for c in answer["columns"]]
+        return answer
+
+    # --- dump -------------------------------------------------------------------------------------
+
+    def dump(self):
+        return {"tables": {name: self.rows(name, table) for name, table in self.schema.tables.items()}}
+
+    def rows(self, name, table):
+        several = [f for f, field in table.fields.items() if len(points_at(field)) > 1]
+        ends = (table.ends.a, table.ends.b) if table.ends and table.ends.both_ways else ()
+        plain = [f for f in table.fields if f not in several and f not in ends]
+        # Every column needs a name of its own, and two references would both be called id.
+        asked = [f"{f}.id as c{i}" if points_at(table.fields[f]) else f"{f} as c{i}" for i, f in enumerate(plain)]
+        found = {id: {"id": id, **dict(zip(plain, values))} for id, *values in self.ask_server(f"select {', '.join(['id', *asked])} from {name}")["rows"]}
+        for f in several:
+            # A dot can't go through these, so this asks each table which of its rows are meant.
+            for id, is_missing in self.ask_server(f"select id, {f} is null as m from {name}")["rows"]:
+                found[id][f] = None if is_missing else self.target(name, f, table.fields[f], id)
+        if ends:
+            ways = {id: [] for id in found}
+            for id, start, end in self.ask_server(f"select first.id as link, start.id as a, end.id as b from paths({name}, 1)")["rows"]:
+                ways[id].append((start, end))
+            for id, seen in ways.items():
+                # Each link can be followed from both ends, and the two ways have to agree.
+                there = seen[0] if seen else (None, None)
+                if sorted(seen) != sorted({there, there[::-1]}):
+                    raise ValueError(f"the link {id} in {name} can be followed these ways: {seen}")
+                found[id] |= dict(zip(ends, there))
+        return list(found.values())
+
+    def target(self, name, f, field, id):
+        for table in points_at(field):
+            hit = self.ask_server(f"select t.id from {table} as t where exists({name} as r where r.id = $id and r.{f} = t)", {"id": {"id": id}})["rows"]
+            if hit:
+                return {"table": table, "id": hit[0][0]}
+        raise ValueError(f"{name}.{f} of {id} isn't missing, and no table has its row")
+
+
+def points_at(field):
+    return set(field.type.tables) if field.type.name == "row" else set()
+
+
+def refusal(e):
+    error = {"code": e.code, "message": e.error.get("message", "")}
+    if "position" in e.error:
+        error |= {"line": e.error["position"]["line"], "column": e.error["position"]["column"]}
+    if "blockers" in e.error.get("details", {}):
+        error["blockers"] = [{k: b[k] for k in ("table", "field", "count")} for b in e.error["details"]["blockers"]]
+    return {"error": error}
+
+
+def main():
+    options = argparse.ArgumentParser()
+    options.add_argument("--program")
+    given = options.parse_args()
+    program = Path(given.program or build()).resolve()
+    # The usual limit on work is so high that a busy machine gets to the time limit first, and one question is about work.
+    with Real(program, (), work=50_000_000) as server:
+        server.start()
+        target = Target(server)
+        for line in sys.stdin.buffer:
+            asked = json.loads(line)
+            try:
+                if "open" in asked:
+                    target.open(asked["open"].get("schema", ""), asked["open"].get("rows", {}))
+                    reply = {"ok": True}
+                elif "ask" in asked:
+                    reply = target.ask(asked["ask"], asked.get("params"))
+                else:
+                    reply = target.dump()
+            except Refused as e:
+                reply = refusal(e)
+            print(json.dumps(reply), flush=True)
+
+
+if __name__ == "__main__":
+    main()

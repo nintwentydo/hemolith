@@ -203,6 +203,9 @@ pub fn Database.id(db: Database) -> std.Uuid { db.id }
 /// What the files underneath have been doing.
 pub fn Database.stats(db: Database) -> hemolith.store.Stats { db.store.stats() }
 
+/// See [[hemolith.store.Store.page_looks]].
+pub fn Database.page_looks(db: Database) -> (u64, u64) { db.store.page_looks() }
+
 pub fn Database.open_session(db: Database) -> Session from { db } fails { Error } {
     let inner = db.store.open_session() catch { e => fail store_error(e) }
     Session { db, inner: move inner, plan: Plan.nothing(), desk: std.sync.Mutex.new(Vec.new_linear<Desk>()) }

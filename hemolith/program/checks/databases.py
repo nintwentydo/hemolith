@@ -1,0 +1,896 @@
+#!/usr/bin/env python3
+"""Checks what a server does with several databases, on real files: hidden ones, damaged ones, and ones that share a name.
+
+    python3 hemolith/program/checks/databases.py [--program HEMOLITH] [--only WORDS]
+"""
+
+import argparse
+import collections
+import itertools
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+from real import TROUBLE, WORKSPACE, Real, Refused, build, uuid7
+
+problems = []
+
+
+def check(is_right, what):
+    if not is_right:
+        problems.append(what)
+        print("PROBLEM ", str(what)[-900:] if "Traceback" in str(what) else str(what)[:600], flush=True)
+
+
+def refusal(ask, *given, **more):
+    """The code of the refusal, or None if it worked."""
+    try:
+        ask(*given, **more)
+    except Refused as e:
+        return e.code
+    return None
+
+
+def make_user(server, admin, name, roles=(), **more):
+    server.passwords[name] = admin.manage("create_user", user=name, roles=list(roles), **more)["password"]
+    return server.client(name)
+
+
+ORDERS = """
+create table Order (number int unique, note text optional);
+create table Secret (code text unique, about references Order inverse secrets);
+create table Line (number int, on_order references Order inverse lines)
+"""
+
+# What someone might try, to find out whether there's a table called Secret or a database called vault.
+PRYING = [
+    ("shop", q, p) for q, p in [
+        ("select code from Secret", None), ("select code from Secre", None), ("select code from Secrets", None), ("select x from secret", None),
+        ("select count(*) as n from Secret", None), ("select number, count(secrets) as n from Order", None), ("select secrets.code from Order", None),
+        ("select number, secret from Order", None), ("select number from Order where exists(secrets)", None), ("select number from Order where secrets = 1", None),
+        ("select list(code from secrets) as l from Order", None), ("select sum(code from secrets) as l from Order", None),
+        ("select end.number from reachable(Secret)", None), ("select hops from paths(Secret, 2)", None), ("select number from paths(Line, 2)", None),
+        ("insert into Secret set code = 'x', about = one(Order where number = 1)", None), ("insert into Secret set nothing = 1", None),
+        ("update Secret set code = 'x'", None), ("delete from Secret", None), ("delete from Secret where code = $c", {"c": "a"}),
+        ("insert into Order set number = one(Secret where code = 'a')", None), ("update Order set secrets = 1 where number = 1", None),
+        ("update Order set note = one(Secret).code where number = 1", None), ("select number from Order where number in (select code from Secret)", None),
+        ("drop table Secret", None), ("drop table Nothing", None), ("create table Secret (n int)", None), ("create table More (s references Secret)", None),
+        ("alter table Secret add x int", None), ("alter table Order add secrets int", None), ("select x from Zzzzzz", None),
+        ("select number from Order; select code from Secret", None), ("select code from Secret; select nope from Order", None),
+        ("update Order set note = 'x' where number = 1; delete from Secret", None), ("select Secret.code from Order", None), ("select * from Secret", None),
+    ]
+] + [(d, q, None) for d in ("vault", "Vault", "vaul", "vault2", "") for q in ("select number from Order", "select", "drop table Order")]
+
+
+def pry(client):
+    """Every reply, as bytes, with and without a write ID, and from both paths."""
+    found = []
+    for database, query, parameters in PRYING:
+        for path in ("/query", "/structure"):
+            for more in ({}, {"write_id": uuid7()}, {"read_only": True}, {"row_limit": 0}):
+                body = {"database": database, "query": query, **more}
+                if parameters:
+                    body["parameters"] = parameters
+                status, got = client.post(path, json.dumps(body))
+                found.append(((path, database, query, tuple(k for k in more)), status, got))
+    return found
+
+
+def hidden_things(program):
+    """A login hears the same about a hidden table or database as about one that isn't there."""
+    with Real(program, ("shop", "vault")) as server:
+        server.start()
+        admin = server.client()
+        for database in ("shop", "vault"):
+            admin.ask(ORDERS, database=database)
+            admin.ask("insert into Order set number = 1; insert into Order set number = 2; insert into Line set number = 1, on_order = one(Order where number = 1)", database=database)
+        admin.ask("insert into Secret set code = 'a', about = one(Order where number = 2)", database="shop")
+        tables = [{"allow": allow, "database": "shop", "table": table} for allow in ("read", "change", "add", "delete") for table in ("Order", "Line")]
+        admin.manage("create_role", role="clerk")
+        admin.manage("grant", role="clerk", permissions=tables)
+        admin.manage("create_role", role="builder")
+        admin.manage("grant", role="builder", permissions=[{"allow": "structure", "database": "shop"}])
+        people = {"clerk": make_user(server, admin, "cat", ["clerk"]), "nobody": make_user(server, admin, "dan")}
+        check(people["clerk"].ask("select number from Order order by number")["rows"] == [[1], [2]], "the clerk can't read what they're allowed to")
+        check(refusal(people["nobody"].ask, "select number from Order") == "unknown_database", "someone with no permissions can tell that shop is there")
+        # A blocked delete says that something hidden is in the way. That's decided, and it's the only thing that may differ.
+        try:
+            people["clerk"].ask("delete from Order where number = 2")
+            check(False, "a delete that a hidden row blocks went ahead")
+        except Refused as e:
+            check(e.code == "delete_blocked" and "Secret" not in json.dumps(e.error) and e.error["details"] == {"blockers": [], "hidden_blockers": True}, e.error)
+        before = {who: pry(c) for who, c in people.items()}
+        times = {name: [] for name in ("vault", "nowhere")}
+        for _ in range(400):
+            for name, took in times.items():
+                started = time.perf_counter()
+                refusal(people["nobody"].ask, "select number from Order", database=name)
+                took.append(time.perf_counter() - started)
+        there, not_there = (statistics.median(t) * 1e6 for t in times.values())
+        print(f"  a hidden database takes {there:.0f} µs to refuse, and one that isn't there takes {not_there:.0f} µs")
+        check(abs(there - not_there) < 0.25 * max(there, not_there), "the time gives away that a hidden database is there. Run this again by itself before believing it.")
+
+        admin.ask("delete from Secret where true", database="shop")
+        admin.ask("drop table Secret", database="shop")
+        admin.manage("remove_database", database="vault")
+        for who, c in people.items():
+            same = 0
+            for (what, status, got), (_, status_after, after) in zip(before[who], pry(c)):
+                if (status, got) != (status_after, after):
+                    check(False, f"{who}, {what}: with it there {status} {got[:250]}, and without it {status_after} {after[:250]}")
+                same += (status, got) == (status_after, after)
+            print(f"  {who}: {same} of {len(before[who])} replies are the same with nothing hidden")
+        check(server.alive() and not server.odd_lines(), server.odd_lines())
+
+
+def gone_offline(program):
+    """While a database's disk fails, only logins that can use it hear about it. A permission on a dropped table doesn't count."""
+    with Real(program, ("shop",), plug=True) as server:
+        server.start()
+        admin = server.client()
+        admin.ask("create table Gone (n int); create table Kept (n int)")
+        for role, table in (("old", "Gone"), ("current", "Kept")):
+            admin.manage("create_role", role=role)
+            admin.manage("grant", role=role, permissions=[{"allow": "read", "database": "shop", "table": table}])
+        zoe, eve = make_user(server, admin, "zoe", ["old"]), make_user(server, admin, "eve", ["current"])
+        admin.ask("drop table Gone")
+        query = "select count(*) as n from Kept"
+        check((refusal(zoe.ask, query), refusal(eve.ask, query)) == ("unknown_database", None), "it's already wrong while the database works")
+        server.fail_flush("/databases/1/", always=100)
+        refusal(admin.ask, "insert into Kept set n = 1")
+        heard, until = {"zoe": collections.Counter(), "eve": collections.Counter()}, time.monotonic() + 3
+        while time.monotonic() < until:
+            heard["zoe"][refusal(zoe.ask, query)] += 1
+            heard["eve"][refusal(eve.ask, query)] += 1
+        server.mend()
+        print(f"  {({who: dict(what) for who, what in heard.items()})}")
+        check(heard["eve"]["database_unavailable"] > 10, "the database never went offline, so this shows nothing")
+        check(set(heard["zoe"]) == {"unknown_database"}, "someone whose only table was dropped can tell that the database is there")
+
+
+def write_over(path, offset, length, rng):
+    with open(path, "r+b") as f:
+        f.seek(offset)
+        f.write(rng.randbytes(length))
+
+
+def damaged_files(program):
+    """A database with damaged files doesn't stop the others, and says what's wrong. It works again once its files are back."""
+    rng = random.Random(1)
+    with Real(program, ("good", "bad", "fine")) as server:
+        server.start()
+        c = server.client()
+        for database in ("good", "bad", "fine"):
+            c.ask(ORDERS, database=database)
+            for n in range(20):
+                c.ask("insert into Order set number = $n", {"n": n}, database=database)
+        make_user(server, c, "dan")
+        c.manage("create_role", role="bad reader")
+        c.manage("grant", role="bad reader", permissions=[{"allow": "read", "database": "bad", "all_tables": True}])
+        make_user(server, c, "eve", ["bad reader"])
+        c.manage("create_role", role="one table")
+        c.manage("grant", role="one table", permissions=[{"allow": "read", "database": "bad", "table": "Order"}])
+        server.passwords["max"] = "the password of max, long enough"
+        c.manage("create_user", user="max", password=server.passwords["max"], kind="manager")
+        roles = c.manage("list_roles")
+        check(server.stop() == 0, "it didn't stop")
+        folder = server.data / "databases/2"
+        kept = server.folder / "kept"
+        shutil.copytree(folder, kept)
+        size = (folder / "data").stat().st_size
+
+        def all_roots():
+            write_over(folder / "data", 0, 9 * 8192, rng)
+
+        ways = {
+            "every root is written over": all_roots,
+            "the whole data file is written over": lambda: write_over(folder / "data", 0, size, rng),
+            "the data file is empty": lambda: os.truncate(folder / "data", 0),
+            "the data file is cut short": lambda: os.truncate(folder / "data", 100_000),
+            "the data file is gone": lambda: (folder / "data").unlink(),
+            "both logs are gone": lambda: [(folder / f"log{i}").unlink() for i in (0, 1)],
+            "both logs are written over": lambda: [write_over(folder / f"log{i}", 0, 200_000, rng) for i in (0, 1)],
+            "the folder is gone": lambda: shutil.rmtree(folder),
+            "nobody can read it": lambda: folder.chmod(0),
+            "the data file is a folder": lambda: ((folder / "data").unlink(), (folder / "data").mkdir()),
+        }
+        for what, damage in ways.items():
+            damage()
+            server.start()
+            c, eve, dan = server.client(), server.client("eve"), server.client("dan")
+            try:
+                c.ask("select count(*) as n from Order", database="bad")
+                check(False, f"{what}: it opened, and answered")
+            except Refused as e:
+                text = json.dumps(e.error)
+                check(e.code == "database_unavailable" and e.status == 503 and not e.maybe_done, f"{what}: {e}")
+                check(str(server.folder) not in text, f"{what}: the reply gives away where the files are: {text}")
+                said = e.error["message"]
+            check(refusal(eve.ask, "select count(*) as n from Order", database="bad") == "database_unavailable", f"{what}: eve can read it, and wasn't told")
+            check(refusal(dan.ask, "select count(*) as n from Order", database="bad") == "unknown_database", f"{what}: dan learnt that it's there")
+            # A list of roles needs the names of its tables, and whoever asks for one doesn't name a database.
+            try:
+                check(False, f"{what}: it listed the roles without knowing the tables: {c.manage('list_roles')}")
+            except Refused as e:
+                check(e.code == "database_unavailable" and "'bad'" in str(e) and not e.maybe_done, f"{what}: the refusal to list roles doesn't say which database it is: {e}")
+            seen = json.dumps(server.client("max").manage("list_roles"))
+            check("one table" not in seen and "'bad'" not in seen, f"{what}: a manager who has none of these roles heard about it: {seen}")
+            for database in ("good", "fine"):
+                check(c.value("select count(*) as n from Order", database=database) == 20, f"{what}: {database} lost rows")
+                c.ask("insert into Order set number = 100; delete from Order where number = 100", database=database)
+            check("bad" in json.dumps(c.manage("list_databases")), f"{what}: it isn't on the list")
+            odd = server.odd_lines()
+            check(odd and all(TROUBLE.match(line) and TROUBLE.sub("", line).startswith("Database 2 can't be opened: ") for line in odd), f"{what}: the log says {odd}")
+            check(server.stop() == 0, f"{what}: it didn't stop cleanly")
+            listed = server.command("databases", server.data).stdout
+            check(re.search(r"^bad\tcan't be used: .", listed, re.M) and "good\n" in listed, f"{what}: {listed}")
+            print(f"  {what}: {said}")
+            if folder.exists():
+                folder.chmod(0o755)
+                shutil.rmtree(folder)
+            shutil.copytree(kept, folder)
+        server.start()
+        c = server.client()
+        check(c.value("select count(*) as n from Order", database="bad") == 20, "it didn't come back with its files")
+        check(c.manage("list_roles") == roles, "the roles changed")
+        c.manage("remove_database", database="bad")
+        check(server.stop() == 0, "it didn't stop")
+
+        users = server.data / "users"
+        shutil.copytree(users, server.folder / "users kept")
+        for what, damage in {"cut short": lambda: os.truncate(users / "data", 50_000), "written over": lambda: write_over(users / "data", 0, 9 * 8192, rng),
+                             "gone": lambda: shutil.rmtree(users)}.items():
+            damage()
+            ran = server.command("serve", server.data, "port=0", works=False)
+            check(ran.returncode == 1 and ran.stderr.startswith("Can't open") or "Make its first admin" in ran.stderr, f"with its users {what}: {ran.returncode} {ran.stderr}")
+            print(f"  the server's own users are {what}: {ran.stderr.strip()[-150:]}")
+            if what == "gone":
+                # Someone could follow that advice. It mustn't make a new, empty list over databases that are still there.
+                again = server.command("setup", server.data, "mallory", works=False)
+                left = sorted(p.name for p in (server.data / "databases").iterdir())
+                check(again.returncode != 0, f"setup made a new admin beside databases {left} that nobody can see any more")
+            shutil.rmtree(users, ignore_errors=True)
+            shutil.copytree(server.folder / "users kept", users)
+
+
+def names_used_again(program):
+    """One name for one database after another, while others ask. Nobody gets an answer from one that they may not read."""
+    with Real(program, ()) as server:
+        server.start()
+        admin = server.client()
+        admin.manage("create_role", role="reader")
+        cat = make_user(server, admin, "cat", ["reader"])
+        done, counts, seen = threading.Event(), {}, set()
+        lock = threading.Lock()
+
+        def ask(who):
+            c = server.client(who)
+            while not done.is_set():
+                try:
+                    said = c.value("select max(number) as n from Order", database="shop")
+                except Refused as e:
+                    said = e.code
+                with lock:
+                    counts[who, said if isinstance(said, str) else "a number"] = counts.get((who, said if isinstance(said, str) else "a number"), 0) + 1
+                    if who == "cat" and isinstance(said, int):
+                        seen.add(said)
+                        check(said % 2 == 0, f"cat read number {said}, from a database they have no permission for")
+                    check(said is None or isinstance(said, int) or said in ("unknown_database", "unknown_table", "missing_permission"), f"{who} heard {said}")
+            c.close()
+
+        threads = [threading.Thread(target=ask, args=(who,)) for who in ("cat", "cat", "cat", "cat", "ann", "ann")]
+        for t in threads:
+            t.start()
+        started, g = time.monotonic(), 0
+        # On a disk that's very busy, one database can take several seconds.
+        while time.monotonic() < started + 15 or (g < 10 and time.monotonic() < started + 150):
+            g += 1
+            admin.manage("create_database", database="shop")
+            admin.ask("create table Order (number int)", database="shop")
+            admin.ask("insert into Order set number = $g", {"g": g}, database="shop")
+            if g % 2 == 0:
+                admin.manage("grant", role="reader", permissions=[{"allow": "read", "database": "shop", "table": "Order"}])
+            time.sleep(0.02)
+            check(admin.value("select number from Order", database="shop") == g, f"database {g} has something else in it")
+            admin.manage("remove_database", database="shop")
+        done.set()
+        for t in threads:
+            t.join(30)
+        print(f"  {g} databases had the same name, one after the other. {dict(sorted(counts.items(), key=str))}")
+        check(len(seen) >= 3, f"cat only ever read {seen}, so this tested nothing")
+        cat.close()
+        time.sleep(1)
+        left = list((server.data / "databases").iterdir())
+        check(not left, f"files of removed databases are still there: {left}")
+        check(server.alive() and not server.odd_lines(), server.odd_lines())
+        admin.manage("create_database", database="after")
+        server.stop()
+        server.start()
+        server.client().manage("create_database", database="after that")
+        numbers = sorted(int(p.name) for p in (server.data / "databases").iterdir())
+        check(numbers == [g + 1, g + 2], f"after {g} databases, the next have the numbers {numbers}")
+
+
+def removed_while_used(program):
+    """A request that's using a database when it's removed goes on to its end."""
+    with Real(program, ("shop",)) as server:
+        server.start()
+        admin = server.client()
+        # Four rows of stops, with a road from each stop to every one in the next row. So there are STOPS ** 4 routes of three roads.
+        stops = 40
+        admin.ask("create table Stop (number int unique); create table Road (a references Stop inverse out, b references Stop inverse back, from a to b)", database="shop")
+        admin.ask(";".join(f"insert into Stop set number = {n}" for n in range(4 * stops)), database="shop")
+        for row in range(3):
+            for a in range(stops):
+                admin.ask(";".join(f"insert into Road set a = one(Stop where number = {row * stops + a}), b = one(Stop where number = {(row + 1) * stops + b})"
+                                   for b in range(stops)), database="shop")
+        slow, got = "select count(*) as n from paths(Road, 3)", []
+
+        def ask():
+            try:
+                got.append(server.client().value(slow, database="shop"))
+            except Refused as e:
+                got.append(e)
+
+        right = stops ** 4
+        t = threading.Thread(target=ask)
+        t.start()
+        time.sleep(0.05)
+        was_running = t.is_alive()
+        started = time.monotonic()
+        admin.manage("remove_database", database="shop")
+        took = time.monotonic() - started
+        check(refusal(admin.ask, "select number from Order", database="shop") == "unknown_database", "a removed database still answers")
+        # A deleted file can still be read by whoever has it open, so the query's answer wouldn't show that its files went too early. Linux
+        # does: it says which of the files that the server has open are deleted. Whether the client has its answer yet says nothing,
+        # because the server is done with the files before it sends that, and on a busy computer the rest can take a second.
+        held, looks, early = Path(f"/proc/{server.process.pid}/fd"), 0, set()
+        while t.is_alive():
+            for n in held.iterdir():
+                try:
+                    file = os.readlink(n)
+                except FileNotFoundError:
+                    continue
+                if file.startswith(str(server.data / "databases")):
+                    looks += 1
+                    if file.endswith(" (deleted)"):
+                        early.add(file)
+        check(not early, f"these files went while the query was using them: {sorted(early)}")
+        print(f"  saw its files open {looks} times while the query was running")
+        check(looks > 0, "the query was over before anyone looked at the files")
+        print(f"  was it running: {was_running}. Removing took {took * 1000:.0f} ms, and the query said {got}")
+        check(was_running, "the query was too quick for this to test anything")
+        check(got == [right], f"the query that was running should have said {right}")
+        # Deleting them flushes the folder, and that can take seconds on a busy disk.
+        until = time.monotonic() + 20
+        while list((server.data / "databases").iterdir()) and time.monotonic() < until:
+            time.sleep(0.01)
+        check(not list((server.data / "databases").iterdir()), "its files are still there")
+
+
+def stuck_log(program):
+    """Whatever reads the log has stopped reading, and disks fail. Nothing may wait for the log, not even stopping."""
+    with Real(program, ("shop",), plug=True) as server:
+        server.pipe, server.env = True, {"PLUG_QUIET": "1"}
+        server.start()
+        c = server.client(timeout=20)
+        c.ask("create table T (n int)")
+        server.is_stuck = True
+        for _ in range(1500):
+            c.ask("select count(*) as n from T")
+        # The server stops before the pipe is quite full. This fills what's left, so that not even one more letter fits.
+        end = os.open(f"/proc/{server.process.pid}/fd/2", os.O_WRONLY | os.O_NONBLOCK)
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(end, b"x" * size)
+            except BlockingIOError:
+                pass
+        os.close(end)
+
+        def longest(what, ask, seconds=4):
+            """The longest that anyone waited, while the flushes of what's in `what` fail."""
+            server.fail_flush(what, always=100)
+            worst, until = 0, time.monotonic() + seconds
+            while time.monotonic() < until:
+                started = time.monotonic()
+                ask()
+                worst = max(worst, time.monotonic() - started)
+            server.mend()
+            return worst
+
+        names = itertools.count()
+        got = collections.Counter()
+
+        def manage():
+            got[refusal(c.manage, "create_user", user=f"u{next(names)}", password="a-long-enough-password")] += 1
+            got[refusal(c.manage, "create_database", database=f"d{next(names)}")] += 1
+
+        def write():
+            got[refusal(c.ask, "insert into T set n = 1", write_id=uuid7())] += 1
+            time.sleep(0.01)
+
+        for what, ask in (("/users/", manage), ("/databases/1/", write)):
+            got.clear()
+            worst = longest(what, ask)
+            print(f"  while {what} failed, nobody waited longer than {worst:.1f} s: {dict(got)}")
+            check(set(got) - {None}, f"nothing failed in {what}, so this shows nothing")
+            check(worst < 10, f"someone waited {worst:.1f} s while {what} failed")
+        until = time.monotonic() + 90
+        while refusal(c.ask, "insert into T set n = 2") or refusal(c.manage, "create_user", user=f"u{next(names)}", password="a-long-enough-password"):
+            check(time.monotonic() < until, "it never got better")
+            if time.monotonic() > until:
+                break
+            time.sleep(0.2)
+        started = time.monotonic()
+        check(server.stop() == 0, "it didn't stop cleanly")
+        check(time.monotonic() - started < 15, "stopping waited for the log")
+        os.close(server.pipe)
+
+
+def one_at_a_time(program):
+    """Only one program can have the folder, and a server without an admin doesn't start."""
+    with Real(program, ("shop",)) as server:
+        server.start()
+        for words in (("serve", server.data, "port=0"), ("setup", server.data, "bob"), ("create-database", server.data, "b"),
+                      ("remove-database", server.data, "shop"), ("databases", server.data)):
+            ran = server.command(*words, works=False)
+            check(ran.returncode == 1 and "another server or command is using this folder" in ran.stderr, f"{words[0]} beside a server: {ran.returncode} {ran.stderr}")
+        check(server.client().ask("create table T (n int)")["complete"], "the server minded")
+        for folder in ("nothing here", "deeper/than/that"):
+            ran = server.command("serve", server.folder / folder, "port=0", works=False)
+            check(ran.returncode == 1 and "Make its first admin" in ran.stderr and not (server.folder / folder).exists(), f"{folder}: {ran.stderr}")
+
+
+def private_folders(program):
+    """Everyone's password hashes are in `users`. If that folder was there before, and others can look inside, setup has to say so."""
+    with Real(program, ()) as server:
+        for mode, is_link in ((0o755, False), (0o750, False), (0o755, True), (0o700, False), (0o700, True)):
+            data = server.folder / f"made before {mode:o} {is_link}"
+            users = server.folder / f"elsewhere {mode:o}" if is_link else data / "users"
+            data.mkdir()
+            users.mkdir()
+            users.chmod(mode)
+            if is_link:
+                (data / "users").symlink_to(users)
+            ran = server.command("setup", data, "ann", works=False)
+            what = f"{mode:o}{' through a link' if is_link else ''}"
+            if mode == 0o700:
+                check(ran.returncode == 0, f"setup refused a private folder, {what}: {ran.stderr}")
+            else:
+                check(ran.returncode == 1 and "chmod 700" in ran.stderr, f"setup with a folder that others can look inside, {what}, ended with {ran.returncode}: {ran.stderr}")
+                check(not list(users.iterdir()), f"setup left {sorted(p.name for p in users.iterdir())} in a folder that others can look inside")
+        others = [str(p.relative_to(server.data)) for p in server.data.rglob("*") if p.is_dir() and p.stat().st_mode & 0o077]
+        check(not others, f"others can look inside these: {others}")
+
+
+def odd_names(program):
+    """A name can be any text, and is never a file name."""
+    names = ["../../escaped", "a/b", "/etc/passwd", ".", "..", "new\nline", "nul\0byte", "Ω" * 64, " ", "shop", "Shop", "'; drop", "con", "🦀" * 32]
+    with Real(program, ()) as server:
+        server.start()
+        c = server.client()
+        for i, name in enumerate(names):
+            c.manage("create_database", database=name)
+            c.ask("create table T (n int)", database=name)
+            c.ask("insert into T set n = $i", {"i": i}, database=name)
+        for name in ("", "x" * 129, "🦀" * 33):
+            check(refusal(c.manage, "create_database", database=name) is not None, f"{name[:10]!r} was allowed")
+        check(refusal(c.manage, "create_database", database="shop") is not None, "two databases can have one name")
+        server.stop()
+        check(sorted(p.name for p in (server.data / "databases").iterdir()) == sorted(str(i + 1) for i in range(len(names))), "a name got into the files")
+        check(sorted(p.name for p in server.data.iterdir()) == ["databases", "lock", "users"], "there's something else in the folder")
+        server.start()
+        c = server.client()
+        for i, name in enumerate(names):
+            check(c.value("select n from T", database=name) == i, f"{name!r} has something else in it after a restart")
+
+
+def busy_disk(program):
+    """Making a database takes a while on a busy disk, and nobody else has to wait for it."""
+    with Real(program, (), slow=(400, "databases/")) as server:
+        server.start()
+        admin = server.client()
+        make_user(server, admin, "cat")
+        made = []
+
+        def make(name):
+            started = time.monotonic()
+            # Its turn can come up while someone else has it for longer than the server waits. The files are ready by then.
+            while refusal(server.client(timeout=60).manage, "create_database", database=name) == "management_busy":
+                pass
+            made.append(time.monotonic() - started)
+
+        threads = [threading.Thread(target=make, args=(name,)) for name in ("a", "b", "c")]
+        for t in threads:
+            t.start()
+        waits, together = [], 0
+        while any(t.is_alive() for t in threads):
+            started = time.monotonic()
+            # Other programs keep the disk busy too, so one flush of the small database can take seconds.
+            while refusal(admin.manage, "replace_password", user="cat") == "management_busy":
+                pass
+            waits.append(time.monotonic() - started)
+            together = max(together, len(list(server.data.glob("databases/*/new.*"))))
+            time.sleep(0.05)
+        for t in threads:
+            t.join()
+        print(f"  3 databases took {min(made):.1f} to {max(made):.1f} s to make, and {len(waits)} new passwords meanwhile took {statistics.median(waits):.2f} s, and {max(waits):.2f} s at most")
+        check(min(made) > 1.5, "the disk wasn't slow, so this tested nothing")
+        check(len(waits) >= 8 and statistics.median(waits) < min(made) / 8, "a new password had to wait for a database's files")
+        check(together == 3, f"only {together} databases were being made at the same time")
+        check(sorted(admin.manage("list_databases")["databases"]) == ["a", "b", "c"], "they aren't all there")
+
+
+def many_at_once(program):
+    """However many are asked for at the same moment, only a few are ever on the disk without a name."""
+    names = [f"d{i}" for i in range(12)]
+    with Real(program, (), slow=(200, "databases/")) as server:
+        server.start()
+        ready = threading.Barrier(len(names) + 1)
+
+        def make(name):
+            client = server.client(timeout=60)
+            client.manage("list_databases")
+            ready.wait()
+            while refusal(client.manage, "create_database", database=name) == "management_busy":
+                time.sleep(0.05)
+
+        threads = [threading.Thread(target=make, args=(name,)) for name in names]
+        for t in threads:
+            t.start()
+        admin, most = server.client(), 0
+        ready.wait()
+        while any(t.is_alive() for t in threads):
+            # In this order, one that's given a name in between makes the difference smaller, and never bigger.
+            files = len(list((server.data / "databases").iterdir()))
+            most = max(most, files - len(admin.manage("list_databases")["databases"]))
+            time.sleep(0.02)
+        for t in threads:
+            t.join()
+        print(f"  {len(names)} were asked for at once, and up to {most} were there without a name")
+        check(2 <= most <= 5, f"{most} databases without a name were on the disk")
+        check(sorted(admin.manage("list_databases")["databases"]) == sorted(names), "they aren't all there")
+
+
+def number_not_saved(program):
+    """If the disk fails before a new database has a name, then it isn't there, and the reply doesn't leave that open."""
+    with Real(program, (), plug=True) as server:
+        server.start()
+        admin = server.client()
+        for lose in (False, True):
+            # The first thing that's saved for a new database is that its number is taken.
+            server.fail_flush("users/", lose=lose)
+            try:
+                admin.manage("create_database", database="new")
+                check(False, "the database was made, though its number couldn't be saved")
+            except Refused as e:
+                print(f"  it said {e.code}, maybe done: {e.maybe_done}")
+                check(e.code == "not_saved" and not e.maybe_done, f"it said {e}, maybe done: {e.maybe_done}")
+            check(server.flush_failed(), "no flush failed, so this tested nothing")
+            until = time.monotonic() + 30
+            while refusal(admin.manage, "list_databases") and time.monotonic() < until:
+                time.sleep(0.1)
+            check(admin.manage("list_databases")["databases"] == [], "a database without a name is on the list")
+        until = time.monotonic() + 30
+        while refusal(admin.manage, "create_database", database="new") and time.monotonic() < until:
+            time.sleep(0.1)
+        check(admin.manage("list_databases")["databases"] == ["new"], "no database can be made after that")
+
+
+def room_for_files(program):
+    """Linux can hold every thread up while it makes room for more open files. So the server makes that room before it starts."""
+    connections, new = 5, 48  # so few connections that it's the databases that need the room
+
+    def room(server):
+        return int(re.search(r"^FDSize:\s*(\d+)", Path(f"/proc/{server.process.pid}/status").read_text(), re.M)[1])
+
+    def open_files(server):
+        return len(list(Path(f"/proc/{server.process.pid}/fd").iterdir()))
+
+    with Real(program, ("a",), connections=connections, running=connections) as server:
+        rooms = {}
+        for there in (1, 5):
+            server.start()
+            c = server.client()
+            c.manage("list_databases")
+            rooms[there], before = room(server), open_files(server)
+            if there == 1:
+                for i in range(4):
+                    c.manage("create_database", database=f"b{i}")
+                each = (open_files(server) - before) / 4
+                check(room(server) == rooms[1], f"making 4 databases took more room for files: {rooms[1]} became {room(server)}")
+            server.stop()
+        print(f"  a database keeps {each:g} files open, and with 1 and 5 of them there's room for {rooms[1]} and {rooms[5]}")
+        check(each == 4, "place.blood says that it's 4")
+        for there in rooms:
+            # 40 for everything else, and 72 for the connections that wait to hear that there's no room.
+            need = 3 * connections + 40 + 72 + int(each) * (there + new)
+            check(rooms[there] >= need, f"with {there} databases there's room for {rooms[there]} files, and it can need {need}")
+
+
+def little_memory(program):
+    """If the caches of all the databases could take more memory than there is, the log says so, with both figures. The server works anyway."""
+
+    def warnings(server):
+        time.sleep(1)  # it's said a tenth of a second later at most, and this machine can be busy
+        check(not [line for line in server.odd_lines() if not line.startswith("Warning: ")], f"it said something went wrong: {server.odd_lines()}")
+        return [tuple(map(int, re.search(r"(\d+) databases? with cache_mb=(\d+) can take (\d+) MB .* there's (\d+) MB here.* lower cache_mb", line).groups())) for line in server.odd_lines()]
+
+    with Real(program, ("a", "b"), pretend_mb=64, cache_mb=16) as server:
+        server.start()
+        c = server.client()
+        for name in ("c", "d"):
+            c.manage("create_database", database=name)
+        check(warnings(server) == [], f"four caches of 16 MB fit in 64 MB, and it said {warnings(server)}")
+        c.manage("create_database", database="e")
+        check(warnings(server) == [(5, 16, 80, 64)], f"with a fifth it said {warnings(server)}")
+        c.manage("remove_database", database="a")
+        c.manage("create_database", database="f")
+        c.manage("create_database", database="g")
+        told = warnings(server)
+        # The two were made so soon after each other that there can be one warning for both.
+        check(told[0] == (5, 16, 80, 64) and told[-1] == (6, 16, 96, 64) and len(told) in (2, 3), f"after one more was removed and two were made it said {told}")
+        c.ask("create table T (n int)", database="g")
+        check(server.stop() == 0, "it didn't stop cleanly")
+        made = server.command("create-database", server.data, "h")
+        check("cache_mb" not in made.stderr, f"a command can't know which cache_mb the server gets, and it said {made.stderr}")
+        server.start()
+        check(warnings(server) == [(7, 16, 112, 64)], f"after a new start it said {warnings(server)}")
+        check(server.client().ask("select n from T", database="g")["complete"], "it warned, and then it didn't work")
+        server.stop()
+        server.settings["cache_mb"] = 8
+        server.start()
+        check(warnings(server) == [], f"with a lower cache_mb it still said {warnings(server)}")
+        print("  7 databases and 64 MB of memory: a warning with cache_mb=16, and none with 8")
+
+
+def left_alone(program):
+    """A database that the server has given up on stays shut until the next start, whatever happens under the users and the list. If its
+    disk fails, each opening uses up something on it, and everyone who manages anything would wait for a slow one."""
+    with Real(program, ("shop", "other"), plug=True) as server:
+        folder, aside, look = server.data / "databases/1", server.folder / "aside", "select count(*) as n from T"
+        server.start()
+        server.client().ask("create table T (n int)", database="shop")
+        server.stop()
+        folder.rename(aside)
+        server.start()
+        c = server.client()
+        check(refusal(c.ask, look, database="shop") == "database_unavailable", "a database without a folder can be used")
+        # Nothing tells the server that this is back. So if the database works later, something opened it.
+        aside.rename(folder)
+        server.fail_flush("/users/", always=100)
+        try:
+            c.manage("remove_database", database="other")
+            unsure = False
+        except Refused as e:
+            unsure = e.maybe_done
+        check(unsure, "the change to the list wasn't unsure, so this shows nothing")
+        # The next change has to find out which list was saved.
+        server.mend()
+        until = time.monotonic() + 30
+        while refusal(c.manage, "create_database", database="after") is not None and time.monotonic() < until:
+            time.sleep(0.05)
+        check(refusal(c.ask, look, database="shop") == "database_unavailable", "a database that the server had given up on was opened again")
+        check((code := refusal(c.ask, "create table T (n int)", database="after")) is None, f"a database made after that gets {code}")
+        server.stop()
+        server.start()
+        check((code := refusal(server.client().ask, look, database="shop")) is None, f"after a new start it gets {code}")
+
+
+def removal_in_doubt(program):
+    """The disk fails while a removal is being saved, so nobody knows whether the database still exists. Until that's certain, nobody may
+    be told that a row was saved in it: if it did go, the row goes too. The others go on."""
+    with Real(program, ("shop", "other"), plug=True) as server:
+        server.start()
+        for name in ("shop", "other"):
+            server.client().ask("create table T (n int)", database=name)
+        c, sure, is_there = server.client(), 0, True
+        for turn in range(12):
+            server.fail_flush("/users/", lose=turn % 2 == 0, always=100)
+            try:
+                c.manage("remove_database", database="shop")
+                check(False, "a removal was saved on a disk that doesn't work")
+            except Refused as e:
+                check(e.maybe_done or e.code == "not_saved", f"the removal got {e}")
+                if not e.maybe_done:
+                    server.mend()
+                    time.sleep(0.3)
+                    continue
+            sure += 1
+            got = refusal(c.ask, f"insert into T set n = {turn}", database="shop")
+            check(got == "database_unavailable", f"nobody knows whether this database was removed, and a write in it got {got or 'done'}")
+            check((got := refusal(c.ask, f"insert into T set n = {turn}", database="other")) is None, f"another database got {got}")
+            server.mend()
+            until = time.monotonic() + 90
+            while (got := refusal(c.ask, "select n from T", database="shop")) == "database_unavailable" and time.monotonic() < until:
+                time.sleep(0.05)
+            listed = "shop" in c.manage("list_databases")["databases"]
+            check(listed == (got is None), f"with {got or 'an answer'} from it, the list says {listed}")
+            if not listed:
+                break
+        check(sure > 0, "no removal was in doubt, so this shows nothing")
+        # The same while one is being made. Whoever wants to know what became of it can't be told that it isn't there.
+        make_user(server, c, "bob")
+        made, kept = 0, 0
+        # Its number is saved first, and its name later. So the disk stops working after each number of flushes.
+        for turn in range(10):
+            # A new start, because after many failures in a row the server waits a minute before it tries that disk again.
+            check(server.stop() == 0, "it didn't stop")
+            server.start()
+            c, bob, name = server.client(), server.client("bob"), f"new {turn}"
+            server.fail_flush("/users/", lose=turn % 2 == 0, always=100, after=turn // 2)
+            try:
+                c.manage("create_database", database=name)
+            except Refused as e:
+                if e.maybe_done:
+                    made += 1
+                    check((got := refusal(c.ask, "create table T (n int)", database=name)) == "database_unavailable", f"nobody knows whether this database was made, and a request in it got {got or 'done'}")
+                    check((got := refusal(bob.ask, "create table T (n int)", database=name)) == "unknown_database", f"someone who may not see it got {got or 'done'}")
+            server.mend()
+            until = time.monotonic() + 90
+            while ((got := refusal(c.ask, "create table T (n int)", database=name)) == "database_unavailable" or refusal(c.manage, "list_databases")) and time.monotonic() < until:
+                time.sleep(0.05)
+            listed = name in c.manage("list_databases")["databases"]
+            check(listed == (got is None), f"with {got or 'an answer'} from it, the list says {listed}")
+            kept += listed
+        check(made > 0, "no new database was in doubt, so this shows nothing")
+        print(f"  {sure} removals were in doubt, and {made} new databases. {kept} of those were there afterwards")
+        time.sleep(2)
+        check(" stays" not in server.log(), f"the files of a database that never came to be are still there: {server.odd_lines()[-3:]}")
+        check(server.stop() == 0, "it didn't stop")
+    # The commands have to say it too, wherever in their work the disk stops working.
+    for action, name, done in (("remove-database", "shop", "Removed"), ("create-database", "new", "Made")):
+        unsure = 0
+        for works in range(20):
+            with Real(program, plug=True) as server:
+                server.fail_flush("/users/log", always=100, after=works)
+                env = {**os.environ, "LD_PRELOAD": str(server.plug), "PLUG_ROOT": str(server.folder), "PLUG_JOURNAL": str(server.folder / "journal"), "PLUG_FAIL": str(server.folder / "fail")}
+                ran = subprocess.run([server.program, action, server.data, name], env=env, capture_output=True, text=True, timeout=60)
+                listed = name in server.command("databases", server.data).stdout.split()
+                said = "\n".join(line for line in ran.stderr.split("\n") if not line.startswith("plug:"))
+                if ran.returncode == 0:
+                    check(done in said and listed == (action == "create-database"), f"{action} worked, and listed is {listed}: {said}")
+                    if "plug:" not in ran.stderr:
+                        break
+                    continue
+                check(ran.returncode == 1, f"{action} ended with {ran.returncode}: {said}")
+                if "nobody knows" in said.lower():
+                    unsure += 1
+                    check("wasn't" not in said and "hemolith databases" in said, f"{action} says that it's certain and that it isn't: {said}")
+                else:
+                    # It says that nothing happened, so nothing may have.
+                    check(listed == (action == "remove-database"), f"after {works} flushes, {action} said this, and listed is {listed}: {said}")
+        else:
+            check(False, f"{action} still fails after {works} flushes")
+        check(unsure > 0, f"{action} was never in doubt, so this shows nothing")
+
+
+def while_making(program):
+    """While a database is being made, the save of another change fails, so the server reads its list again. The new one is on it, and
+    only half made. It mustn't be taken for what's left of one that nobody finished."""
+    with Real(program, ("one",), plug=True) as server:
+        server.env["PLUG_SLOW"] = f"200 {server.data}/databases/2"
+        server.start()
+        c, got = server.client(timeout=60), []
+        making = threading.Thread(target=lambda: got.append(refusal(server.client(timeout=60).manage, "create_database", database="two")))
+        making.start()
+        until = time.monotonic() + 30
+        while not (server.data / "databases/2/data.new").exists() and time.monotonic() < until:
+            time.sleep(0.005)
+        server.fail_flush("/users/log")
+        failed = refusal(c.manage, "remove_database", database="one")
+        server.mend()
+        while refusal(c.manage, "list_databases") and time.monotonic() < until:
+            time.sleep(0.02)
+        check(failed is not None and making.is_alive(), "nothing failed while the database was being made, so this shows nothing")
+        making.join()
+        check(got == [None], f"making a database got {got[0]}, because another change failed meanwhile")
+        for again in (False, True):
+            if again:
+                check(server.stop() == 0, "it didn't stop")
+                server.start()
+                c = server.client()
+            else:
+                check((code := refusal(c.ask, "create table T (n int); insert into T set n = 7", database="two")) is None, f"a write in the new database got {code}")
+            code = refusal(c.ask, "select n from T", database="two")
+            check(code is None and c.value("select n from T", database="two") == 7, f"{'after a restart' if again else 'at first'} the row in the new database is gone: {code}")
+
+
+def another_list(program):
+    """While a database is being made, the disk fails and another disk appears in its place, with an older list on it. That list has never
+    heard of the new database, so nobody may be told that it was made: the next start wouldn't know it either."""
+    with Real(program, ("one",), plug=True) as server:
+        # It takes a while to make the second one, so that all this fits in between.
+        server.env["PLUG_SLOW"] = f"200 {server.data}/databases/2"
+        users, spare, away = server.data / "users", server.folder / "spare", server.folder / "away"
+        shutil.copytree(users, spare)
+        server.start()
+        c, got = server.client(), []
+        making = threading.Thread(target=lambda: got.append(refusal(server.client(timeout=60).manage, "create_database", database="two")))
+        making.start()
+        until = time.monotonic() + 30
+        while not (server.data / "databases/2/data.new").exists() and time.monotonic() < until:
+            time.sleep(0.005)
+        away.mkdir()
+        users.rename(away / "users")
+        spare.rename(users)
+        # The server still has the old files open. When a flush fails, it opens whatever is there now.
+        server.fail_flush("/away/users/log")
+        refusal(c.manage, "remove_database", database="one")
+        while "one" not in (refusal(c.manage, "list_databases") or c.manage("list_databases")["databases"]) and time.monotonic() < until:
+            time.sleep(0.05)
+        check(making.is_alive(), "the database was made too fast, so this shows nothing")
+        making.join()
+        listed = c.manage("list_databases")["databases"]
+        check(got[0] is not None and "two" not in listed, f"making a database that isn't on the list any more got {got[0] or 'done'}, and the list says {listed}")
+        check(server.stop() == 0, "it didn't stop")
+        said = server.command("databases", server.data).stdout.split()
+        check(said == listed, f"it said that there are {listed}, and after a restart there are {said}")
+        check((server.data / "databases/2/data").exists() or (server.data / "databases/2/data.new").exists(), "the files that the list doesn't know are gone")
+
+
+def odd_settings(program):
+    """Whatever a setting is, the server either works or says what's wrong with it. It never just crashes."""
+    settings = ["port"] + re.findall(r'^        "(\w+)" => (?:s\.|o\.)', (WORKSPACE / "hemolith/program/settings.blood").read_text(), re.M)
+    check(len(settings) > 25, f"only found the settings {settings}")
+    started = 0
+    with Real(program, ("shop",)) as server:
+        for name in settings:
+            for value in (0, 2 ** 64 - 1):
+                server.settings = {name: value}
+                server.begin()
+                until = time.monotonic() + 60
+                while server.alive() and not server.find_port() and time.monotonic() < until:
+                    time.sleep(0.005)
+                if server.find_port():
+                    started += 1
+                    try:
+                        server.client().ask("select 1 as one")
+                    except Refused:
+                        pass  # such as a limit of no work at all
+                    check(server.stop() == 0, f"with {name}={value} it didn't stop cleanly: {server.log()[-300:]}")
+                    continue
+                check(not server.alive(), f"with {name}={value} it neither starts nor ends")
+                code = server.stop(signal.SIGKILL) if server.alive() else server.process.returncode
+                check(code == 1 and "trap" not in server.log() and server.log().count("\n") <= 2, f"with {name}={value} it ended with {code}: {server.log()[-300:]}")
+    print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
+
+
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, odd_settings]
+
+
+def main():
+    options = argparse.ArgumentParser()
+    options.add_argument("--program")
+    options.add_argument("--only", default="")
+    given = options.parse_args()
+    program = given.program or build()
+    if not any(given.only in run.__name__ for run in CHECKS):
+        sys.exit(f"nothing here is called {given.only}")
+    for run in CHECKS:
+        if given.only in run.__name__:
+            print(run.__name__.replace("_", " "), flush=True)
+            before = len(problems)
+            try:
+                run(program)
+            except Exception:
+                check(False, f"{run.__name__} broke: {traceback.format_exc()[-900:]}")
+            if len(problems) == before:
+                print("  fine", flush=True)
+    if problems:
+        sys.exit(f"{len(problems)} problems")
+
+
+if __name__ == "__main__":
+    main()
