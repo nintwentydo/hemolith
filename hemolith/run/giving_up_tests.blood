@@ -116,6 +116,8 @@ test "shortcuts: a list inside a row gives up on the order of ID once for the wh
         let rows: u64 = 1_500
         let store = ranked_store(rows)?
         defer MemoryStore.release(move store)
+        // With this, the last request has two ways to go, so it takes turns.
+        assert say(store, "create index on Owner (name)", Params.new(), anything).starts_with("changed")
         for (text, allowed) in [
             ("select list(i.n from Item as i where i.n = o.none order by i.id limit 1) as l from Owner as o", Allowed.Both),
             ("select list(i.n from Item as i where i.n >= o.first order by i.id limit 3) as l from Owner as o", .Both),
