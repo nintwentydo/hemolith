@@ -447,15 +447,33 @@ test "a planted mistake is noticed: RefusedNotFree" { provide { std.sys.MemFs } 
     assert frames_for(.LateRead, .RefusedNotFree, 0, file)? == 300
 } }
 
-test "a planted mistake is noticed: TryRetired" { provide { std.sys.MemFs } {
-    std.sys.Fs.write("/data", Vec.new<u8>())?
-    let file = std.sys.Fs.open("/data", .Read)?
-    defer std.sys.Fs.close_quiet(move file)
-    // One look that stays open costs another frame each time its frame comes to the front of the list.
-    assert frames_for(.Save, .TryRetired, 1, file)? > 40
-    // And so it does with one on each page as it's replaced, which needs 16 frames.
-    assert frames_with_looks(.TryRetired, 300, 4, 2, 1000, file)?.0 > 40
-} }
+/// Writes ten pages in turn. A hundred times, a look starts at a page as it's replaced, and lasts until a write has found its
+/// frame in use. Returns how many frames were ever written to.
+priv fn frames_with_new_looks(broken: Rule) -> u64 needs { std.test.Asserts } fails { std.NotFound, Error } {
+    let c = Cache.with_steps(Tries.new(broken), small(300, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let page = page_words(1, 1)?
+    let n: u32 = 0
+    for _ in 0u32..10 { write_next(c, mut n, page.as_view()) }
+    for round in 0u64..100 {
+        let hold = look_and_write(c, seat.n, mut n, page.as_view())
+        assert hold.frame != NONE && write_until(c, mut n, page.as_view(), 0, hold.frame)
+        write_next(c, mut n, page.as_view())
+        assert c.steps.used.load(.Relaxed) == round + 1
+        c.let_go(seat.n, hold)
+    }
+    assert audit(c) == ""
+    touched(c)
+}
+
+test "a frame that's in use doesn't cost another while there's a retired one that isn't" {
+    // Ten pages, one look, and one to write to.
+    assert frames_with_new_looks(.None)? == 12
+    // The mistake: not going through the other retired frames.
+    assert frames_with_new_looks(.TryRetired)? > 100
+}
 
 test "what a miss writes shares no line of memory with what a hit reads" {
     // Nothing else notices if this goes wrong, except that hits get slower while other threads put pages.
