@@ -126,7 +126,7 @@ test "shortcuts: a condition that can be refused sees every route before the one
         let setup = std.text.join(parts, "; ")
         let (from, wish, not_three) = ("from paths(Link, 2) where start.id = ${crowd_id(1)}", "6 / end.n > 0", "end.id != ${crowd_id(3)}")
         // A plain comparison, and conditions that aren't one.
-        for one in [wish.clone(), "($wish or end.n = 9)", "not ($wish)", "6 / end.n in (6, 7)"] {
+        for one in [wish.clone(), "($wish or end.n = 9)", "not ($wish)", "(6 / end.n) is not null"] {
             for text in ["select end.id as e, count(*) as n $from and $one and $not_three group by end", "select end.id as e, hops $from and $one and $not_three"] {
                 let said = both_say_afresh(setup, text, Params.new())?
                 if !said.starts_with("divide_by_zero") { dbg("$text: $said") }
