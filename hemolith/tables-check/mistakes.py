@@ -192,7 +192,7 @@ MISTAKES = [
     ("a delete doesn't note that something still points at a row", ROWS, (WRITES, "                d.work.gone.insert(row, true)\n", "")),
     ("a delete doesn't say that something still points at a row", ROWS, (WRITES, "                if !pointed_from.contains(from) { pointed_from.push(from) }\n", "")),
     ("only the rows that were asked for are looked for, and not what a cascade takes", ROWS,
-     (WRITES, "                if row.table != table { continue }\n", "                if row.table != table || !doomed.keys_view()[..1].contains(row) { continue }\n")),
+     (WRITES, "                if row.table != table { continue }\n", "                if row.table != table || row != doomed.keys_view()[0] { continue }\n")),
     ("what points at a row is looked for before the delete, so one that points at itself counts", ROWS,
      (WRITES, "    for row in doomed.keys_view() {\n        cutoff.check()?\n        remove_row(m, plan, mut d, row)?\n    }\n",
       "    note_users(m, plan, mut d, doomed, cutoff, mut pointed_from)?\n    for row in doomed.keys_view() {\n        cutoff.check()?\n        remove_row(m, plan, mut d, row)?\n    }\n")),

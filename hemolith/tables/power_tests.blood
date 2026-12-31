@@ -473,14 +473,44 @@ priv fn work(schema: hemolith.schema.Schema, day: u64, i: u64) -> str needs { he
             new_table("Task", [text_field("title"), ref_field("owner", ["Person"], .Restrict), int_field("state")], [], .None),
             new_index("Task", ["state", "-title"]),
             new_table("Friends", [end_field("a", "Person", .Cascade), end_field("b", "Person", .Cascade), int_field("since")], [["a", "b"]], ends),
+            new_table("Badge", [ref_field("owner", ["Person"], .Restrict)], [], .None),
         ])?
         return "made the tables"
     }
+    if i % 9 == 5 { return badge_moves_on(now, i)? }
+    if i > 9 && i % 9 == 1 { return badge_left_behind(now, i)? }
     let d = Dice { state: day * 10_007 + i }
     let said = ""
     let detail = ""
     for step in 0..1 + d.pick(4) { do_step(mut now, mut d, i * 10 + step, mut said, mut detail)? }
     "$said|$detail"
+}
+
+/// Somebody new comes, and whoever came nine requests ago leaves while their badge still points at them. Before the request ends, the badge
+/// gets the new owner, or goes too. So the delete is fine, but only at the end.
+priv fn badge_moves_on(now: hemolith.schema.Schema, i: u64) -> str needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let new = ref_to(number_of_table(now, "Person"), 2000 + i)
+    let _ = put_row(now, "Person", 2000 + i, [("name", .Text("badge $i")), ("note", .Missing), ("boss", .Missing)])?
+    if i > 9 {
+        let badge = badge_of_last(now, i - 9)?
+        if i % 2 == 0 { change_it(now, "Badge", badge, [("owner", new.clone())])? } else { let _ = remove(now, "Badge", [badge], 1000)? }
+    }
+    if i % 2 == 1 { let _ = put_row(now, "Badge", 2000 + i, [("owner", new)])? }
+    if i > 9 { "a badge moved on" } else { "the first badge" }
+}
+
+/// The same, but nobody deals with the badge, so this is refused.
+priv fn badge_left_behind(now: hemolith.schema.Schema, i: u64) -> str needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let _ = badge_of_last(now, i - 5)?
+    "a badge was left behind"
+}
+
+/// Deletes the person who came with request `i`, and gives the number of the badge that still points at them. Whoever came with an even one
+/// got the badge from the person before them.
+priv fn badge_of_last(now: hemolith.schema.Schema, i: u64) -> u64 needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let badge = number_here(now, "Badge", 2000 + if i % 2 == 0 { i - 9 } else { i })?
+    let _ = remove(now, "Person", [number_here(now, "Person", 2000 + i)?], 1000)?
+    badge
 }
 
 priv fn reshape(mut now: hemolith.schema.Schema, changes: [hemolith.schema.Change]) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
@@ -872,6 +902,8 @@ test "power: the made-up day does enough" (seed: u64) {
         let _ = dbg("day $seed: $yes done, $no refused, ${q.done.edges} writes and flushes, ${q.used} bytes")
         assert yes + no == DAY_REQUESTS && yes > DAY_REQUESTS / 3 && no > 2
         assert q.done.edges > DAY_REQUESTS * 2
+        assert q.heard.count({ h => if h is .Yes(said) { said == "a badge moved on" } else { false } }) == 3
+        assert q.heard.count({ h => if h is .No(said) { said.starts_with("no, delete_blocked") } else { false } }) >= 3
     }
 }
 
