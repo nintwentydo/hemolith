@@ -580,11 +580,13 @@ test "things that a request can ask for over and over count while it's checked" 
         let (one, _) = checking_effort(many, "select what.id as c from T", Params.new())?
         let (fifty, _) = checking_effort(many, "select ${std.text.join(["what.id as c$i" for i in 0..50u64], ", ")} from T", Params.new())?
         assert fifty - one >= 49 * 300 * EFFORT_PER_KEPT
-        // The answer has a copy of its own, even if there are no rows.
-        let narrow = least_memory(many, "select what.id as c from T")
-        let wide = least_memory(many, "select ${std.text.join(["what.id as c$i" for i in 0..50u64], ", ")} from T")
-        if wide - narrow < 49 * 300 * std.mem.size_of<u32>() { dbg("$narrow bytes for one column, and $wide for 50") }
-        assert wide - narrow >= 49 * 300 * std.mem.size_of<u32>()
+        // The answer has a copy of its own, even if there are no rows. So does the type of a list.
+        for shown in ["what.id", "list(x.what.id from T as x)"] {
+            let narrow = least_memory(many, "select $shown as c from T")
+            let wide = least_memory(many, "select ${std.text.join(["$shown as c$i" for i in 0..50u64], ", ")} from T")
+            if wide - narrow < 49 * 300 * std.mem.size_of<u32>() { dbg("$shown: $narrow bytes for one column, and $wide for 50") }
+            assert wide - narrow >= 49 * 300 * std.mem.size_of<u32>()
+        }
         // Finding out whether two references can name the same table looks at both lists, and so does saving one in the other.
         // The same goes for the choices of two enum types.
         let choices = std.text.join(["'c$i'" for i in 0..300u64], ", ")

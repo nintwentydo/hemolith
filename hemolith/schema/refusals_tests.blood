@@ -548,7 +548,8 @@ test "a reference that waits means the first table that's made with the name" {
     let (gone, moved): (Change, Change) = (.DropType("Yard"), .RenameType { name: "Status", to: "Yard" })
     assert code_of(try apply(shop()?, [bin.clone(), kind.clone(), gone.clone(), second.clone()], 0)) == "table_taken"
     assert code_of(try apply(waits, [kind.clone()], 0)) == "table_taken"
-    assert code_of(try apply(shop()?, [bin.clone(), moved, second.clone()], 0)) == "table_taken"
+    // This is all of the list, because making the table would be refused as well if the type got its name.
+    assert code_of(try apply(shop()?, [bin.clone(), moved], 0)) == "table_taken"
     assert code_of(try apply(shop()?, [kind.clone(), bin.clone(), gone.clone(), second.clone()], 0)) == "unknown_table"
     assert apply(shop()?, [kind, gone, bin.clone(), second.clone()], 0)?.schema.table_named("Yard").is_some()
     // Once it's made and has another name, the old one is free.

@@ -298,6 +298,22 @@ test "a range has the right ends, whichever way its index goes" {
     }
 }
 
+test "an index only gives an order that it has, forwards or backwards" {
+    let rows = [(1u64, 1u64), (1, 2), (2, 1), (2, 2), (3, 1)]
+    let fill = std.text.join(["insert into T set a = ${row.0}, b = ${row.1}" for row in rows], "; ")
+    for index in ["a, b", "a, b desc", "a desc, b", "a desc, b desc"] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let store = store_with("create table T (a int, b int); create index on T ($index); $fill")?
+            defer MemoryStore.release(move store)
+            for (order, wanted) in [("a, b", "1, 1 | 1, 2 | 2, 1"), ("a, b desc", "1, 2 | 1, 1 | 2, 2"), ("a desc, b", "3, 1 | 2, 1 | 2, 2"), ("a desc, b desc", "3, 1 | 2, 2 | 2, 1")] {
+                let said = both_say(store, "select a, b from T order by $order limit 3", Params.new())
+                if said != "changed 0 a, b | $wanted" { dbg("$index, $order: $said") }
+                assert said == "changed 0 a, b | $wanted"
+            }
+        }
+    }
+}
+
 test "a row that has gone can still be pointed at until the request ends" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for second in ["delete from Person where shop = $$shop", "delete from Person where shop = $$shop and age > 0"] {
