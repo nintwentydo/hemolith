@@ -39,6 +39,13 @@ test "shortcuts: a page in order of ID has the right rows, wherever it starts an
                     assert said == "changed 0 ${page_of(all, limit, offset)}"
                 }
             }
+            // The first batch has as many rows as are wanted. These drop some of them, so it takes a second and a third.
+            for limit in [1u64, 2, 3, 5, 16] {
+                for passed in 0..23u64 {
+                    let (op, edge) = if down { ("<=", 49 - passed) } else { (">=", 10 + passed) }
+                    assert all_say(store, "select n from Item where n $op $edge order by id$way limit $limit") == "changed 0 ${page_of(all[passed..], limit, 0)}"
+                }
+            }
             // At an ID that's there, beside the first and the last, and at ones that no row has.
             for at in [9u64, 10, 11, 30, 48, 49, 50] {
                 for (op, turned) in [(">", "<"), (">=", "<="), ("<", ">"), ("<=", ">=")] {
@@ -97,7 +104,7 @@ test "shortcuts: a page in order of ID sees what the request has just done" {
             ("delete from Item where id = ${crowd_id(10)}", [10u64].to_vec(), Vec.new<u64>()),
             ("delete from Item where n >= 24 and n <= 27", [24, 25, 26, 27], []),
             ("delete from Item where id = ${crowd_id(49)}; ${insert_item(60)}; ${insert_item(3)}", [49], [3, 60]),
-            // The edges of the batches that these limits lead to.
+            // Rows on both sides of where one batch ends and the next begins.
             ("delete from Item where n = 12 or n = 13 or n = 25 or n = 26 or n = 41 or n = 42; ${insert_item(5)}", [12, 13, 25, 26, 41, 42], [5]),
             ("update Item set body = 'changed' where n = 10 or n = 26", [], []),
             ("delete from Item where true", all.clone(), []),
@@ -109,8 +116,10 @@ test "shortcuts: a page in order of ID sees what the request has just done" {
             for down in [false, true] {
                 if down { left.reverse() }
                 for limit in [1u64, 2, 3, 15, 16, 17, 100] {
-                    for from in [0u64, 13, 25] {
-                        let (where_text, want) = if from == 0 { ("", left.clone()) } else { (" where id > ${crowd_id(from)}", [n for n in left if n > from]) }
+                    // The same rows twice: once from where they start, and once by dropping the ones before, which takes more than one batch.
+                    for (field, from) in [("id", 0u64), ("id", 13), ("n", 13), ("id", 45), ("n", 45), ("id", 25), ("n", 25)] {
+                        let edge = if field == "id" { crowd_id(from) } else { "$from" }
+                        let (where_text, want) = if from == 0 { ("", left.clone()) } else if down { (" where $field < $edge", [n for n in left if n < from]) } else { (" where $field > $edge", [n for n in left if n > from]) }
                         let said = both_say_afresh(std.text.join(setup, "; "), "$change; select n from Item$where_text order by id${if down { " desc" } else { "" }} limit $limit", Params.new())?
                         if !said.ends_with(" ${page_of(want, limit, 0)}") { dbg("$change, limit $limit from $from: $said") }
                         assert said.ends_with(" ${page_of(want, limit, 0)}")

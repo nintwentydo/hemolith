@@ -36,6 +36,9 @@ from conformance.generate import Asked, Case, Checks, Database, Different, Refus
 from conformance.reader import Codes                                                                    # noqa: E402
 
 
+LOWER = 50
+
+
 class Shapes:
     """Makes one kind of table and many requests about it."""
 
@@ -75,7 +78,7 @@ class Shapes:
                 indexes.append(t.CreateIndex(0, 0, None, 0, table, 0, tuple(fields.split(", "))))
         self.at_missing = "at int optional" in tables[2]
         size = self.pick(0, 1, 2, 4, 7, 12, 12, 20)
-        n = 0
+        n = LOWER       # so that a request can add rows whose IDs come before all of these
 
         def ids(count):
             nonlocal n
@@ -116,6 +119,10 @@ class Shapes:
                     continue
                 pairs.add(key)
                 rows["Liked"].append({"id": id, "post": key[0], "person": key[1], "m": str(r.randrange(6))})
+        # An app can make its own IDs, so a table's rows needn't come in the order of theirs.
+        for name in ("Person", "Link", "Liked"):
+            if self.chance(0.6):
+                r.shuffle(rows[name])
         self.rows = rows
         self.people = people
         return (*(x for text in tables for x in t.parse(text)), *indexes), rows
@@ -188,7 +195,8 @@ class Shapes:
     def request(self):
         self.params = {}
         make = self.pick(self.of_friends, self.of_friends, self.joined, self.joined, self.reaching, self.feed, self.feed, self.feed, self.newest, self.newest, self.pair_of_ends,
-                         self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted, self.beside, self.beside)
+                         self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted, self.beside, self.beside,
+                         self.paged, self.paged, self.paged)
         text = make()
         return tuple(t.parse(text))
 
@@ -281,6 +289,53 @@ class Shapes:
         base = self.pick("posts", "posts", "boss.posts")
         few = self.tail(*order, likely=0.95)
         return f"select id as i, list({values} from {base}{self.where(extra=extra)}{few}) as newest from Person{self.where(self.pick(f'id = {self.person()}', ''))}"
+
+    def paged(self):
+        """The first few rows in order of ID, from anywhere, as someone does who reads a table page by page. The request can change the table first."""
+        table, number, words = self.pick(("Person", "n", "name"), ("Post", "at", "kind"), ("Post", "score", "author.name"), ("Liked", "m", "person.name"), ("Liked", "m", "post.kind"),
+                                         ("Link", "w", "by.name"))
+        there = [x["id"] for x in self.rows[table]]
+
+        def edge():
+            id = self.rng.choice(there) if there and self.chance(0.7) else row_id(self.pick(1, LOWER, LOWER + 1, self.rng.randrange(LOWER, LOWER + 200), 9_999))
+            return self.param(None if self.chance(0.03) else id) if self.chance(0.5) else f"'{id}'"
+
+        def stretch(name=""):
+            op, turned = self.pick((">", "<"), (">", "<"), (">=", "<="), ("<", ">"), ("<=", ">="))
+            return self.pick(f"{name}id {op} {edge()}", f"{name}id {op} {edge()}", f"{edge()} {turned} {name}id")
+
+        def order(name=""):
+            last = self.pick("", "", "", number, words, f"6 / {number}", "id")
+            first = self.pick("id", "id", "id", "id", "id", number) + self.pick("", "", " desc")
+            return f" order by {name}{first}" + (f", {last}{self.pick('', ' desc')}" if last else "") + ("" if self.chance(0.05) else f" limit {self.pick(0, 1, 2, 3, 5, 15, 16, 17, 40)}") + \
+                (f" offset {self.pick(1, 2, 15, 30)}" if self.chance(0.2) else "")
+        extra = [lambda: self.simple(number), lambda: self.risky(number), lambda: f"{words} = 'x'", lambda: f"{words} = 'ann'", stretch]
+        columns = self.pick(number, number, words, f"{number}, {words}", f"6 / {number}")
+        if self.chance(0.25):
+            # The end of the stretch can come from another row.
+            other, path = self.pick(*{"Person": [("Person", "p.id"), ("Person", "p.boss.id"), ("Post", "p.author.id")], "Post": [("Liked", "p.post.id")]}.get(table, [("Person", "")]))
+            near = self.pick("", stretch(), *([f"id > {path}", f"id <= {path}", f"{path} <= id"] if path else []))
+            seen = f"select p.id as i, list(id, {columns} from {table}{self.where(near, extra=extra)}{order()}) as l from {other} as p{order('p.') if self.chance(0.4) and number == 'n' and other == 'Person' else ''}"
+        else:
+            named = ", ".join(f"{c} as c{k}" for k, c in enumerate(columns.split(", ")))
+            seen = f"select id as i, {named} from {table}{self.where(self.pick('', stretch(), stretch()), extra=extra)}{order()}"
+        if self.chance(0.5):
+            return seen
+        steps = [self.changed(table, number, there, stretch) for _ in range(self.pick(1, 1, 2, 3))]
+        return "; ".join([*steps, seen])
+
+    def changed(self, table, number, there, stretch):
+        """Changes a table a little. Nothing points at a like or a link, so any of those can go."""
+        roll = self.rng.random()
+        if roll < 0.4 and self.people and (table != "Liked" or self.rows["Post"]):
+            id = row_id(self.rng.randrange(1, LOWER) if self.chance(0.5) else self.rng.randrange(9_100, 9_200))
+            someone, other = self.rng.choice(self.people), self.rng.choice(self.people)
+            sets = {"Person": "name = 'new'", "Post": f"author = '{someone}', at = 2, kind = 'x'", "Link": f"a = '{someone}', b = '{other}', w = 1",
+                    "Liked": f"post = '{self.rng.choice(self.rows['Post'])['id'] if self.rows['Post'] else ''}', person = '{someone}', m = 2"}[table]
+            return f"insert into {table} set id = '{id}', {sets}"
+        if roll < 0.8 and table in ("Liked", "Link"):
+            return f"delete from {table} where " + self.pick(f"id = '{self.rng.choice(there)}'" if there else "true", self.simple(number), stretch(), stretch(), "true")
+        return f"update {table} set {number} = {self.pick(0, 1, 9)} where {self.pick(stretch(), self.simple(number))}"
 
     def pair_of_ends(self):
         """Links picked out by both of their ends."""
