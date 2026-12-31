@@ -518,6 +518,9 @@ test "every copy of a long value counts while a request is checked" {
         let held = plan.constants.bytes.len()
         assert held >= 10 * 2 * long
         assert effort >= held / BYTES_PER_EFFORT
+        // Each of the two is copied once for new rows, and once for rows from before it was there.
+        let (filled, _) = checking_effort(store, "insert into T set n = 1", Params.new())?
+        assert filled >= 2 * 2 * long / BYTES_PER_EFFORT
         // That goes for short ones as well, or enough of them would get past any number of bytes.
         let (one, _) = checking_effort(store, "select n from T where n = 1", Params.new())?
         let (many, _) = checking_effort(store, "select n from T where n = 1${" or n = 1".repeat(99)}", Params.new())?
@@ -528,6 +531,13 @@ test "every copy of a long value counts while a request is checked" {
         defer MemoryStore.release(move ruled)
         let (ruled_effort, _) = checking_effort(ruled, "insert into T set n = 1", Params.new())?
         assert ruled_effort >= rule.len()
+        // Each statement that writes has a list as long as its table.
+        let wide = store_with("create table W (n int, ${std.text.join(["f$i int optional" for i in 0..300u64], ", ")})")?
+        defer MemoryStore.release(move wide)
+        let (update, _) = checking_effort(wide, "update W set n = 1 where false", Params.new())?
+        let (updates, _) = checking_effort(wide, "update W set n = 1 where false;".repeat(10), Params.new())?
+        if updates - update < 9 * 300 { dbg("$update for one update, and $updates for ten") }
+        assert updates - update >= 9 * 300
         // Reading a choice goes through all the choices of its type.
         let kinds = store_with("create table T (k enum (${std.text.join(["'c$i'" for i in 0..1_600u64], ", ")}))")?
         defer MemoryStore.release(move kinds)
@@ -546,6 +556,12 @@ test "every copy of a long value counts while a request is checked" {
     }
 }
 
+priv fn structure_of(store: MemoryStore) -> hemolith.schema.Schema needs { std.sys.Clock } fails { ReadError } {
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    move known.schema
+}
+
 test "changing the structure counts everything that's copied" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let small = "create table T (n int); create table A (n int)"
@@ -557,14 +573,18 @@ test "changing the structure counts everything that's copied" {
         for (more, least) in [
             ("create table More (n int, $names)", 100 * EFFORT_PER_FIELD),
             ("create type Kind as enum (${std.text.join(["'c$i'" for i in 0..100u64], ", ")})", 100 * EFFORT_PER_FIELD),
-            ("create table More (n int, words text default '${"d".repeat(50_000)}')", 50_000 / BYTES_PER_EFFORT),
-            ("create table More (n int, m int, check (${std.text.join(["n = $i" for i in 0..1_000u64], " or ")}))", 5_000 / BYTES_PER_EFFORT),
+            // Once for new rows, and once for rows from before it was there.
+            ("create table More (n int, words text default '${"d".repeat(50_000)}')", 2 * 50_000 / BYTES_PER_EFFORT),
+            ("create table More (n int, m int, check (${std.text.join(["n = $i" for i in 0..1_000u64], " or ")}))", 10_000 / BYTES_PER_EFFORT),
         ] {
             let bigger = store_with("$small; $more")?
             defer MemoryStore.release(move bigger)
             let (effort, _) = checking_effort(bigger, flip, Params.new())?
-            if effort < plain + least { dbg("${more[..40]}: $effort, not ${plain + least}") }
-            assert effort >= plain + least
+            // Reading a check again counts as well, so this looks at the copy by itself.
+            let copying = copy_effort(structure_of(bigger)?) - copy_effort(structure_of(store)?)
+            if copying < least || effort < plain + copying { dbg("${more[..40]}: $copying for the copy, not $least, and $effort for all of it, after $plain") }
+            assert copying >= least
+            assert effort >= plain + copying
         }
     }
 }
@@ -606,8 +626,13 @@ test "the memory limit counts the values of a row that's about to be written" {
         assert say(store, "insert into W set n = 1; insert into W set n = 2, $sets", params, anything) == "changed 2 "
         // It holds the values and the row they make, and then only the row.
         let empty = 200 * std.mem.size_of<hemolith.value.Value>()
-        assert memory_needed(store, "insert into W set n = 3", Params.new()) >= empty
-        assert memory_needed(store, "update W set n = 1 where n = 1", Params.new()) >= empty
+        let narrow = store_with("create table W (n int); insert into W set n = 1")?
+        defer MemoryStore.release(move narrow)
+        for text in ["insert into W set n = 3", "update W set n = 1 where n = 1"] {
+            let (wide, one) = (memory_needed(store, text, Params.new()), memory_needed(narrow, text, Params.new()))
+            if wide < one + empty { dbg("$text: $wide with 200 more fields, and $one without") }
+            assert wide >= one + empty
+        }
         for text in ["insert into W set n = 3, $sets", "update W set $sets where n = 1", "update W set n = 2 where n = 2"] {
             let needed = memory_needed(store, text, params)
             if needed < 2 * 200 * size || needed > 5 * 200 * size { dbg("${text[..30]}: $needed") }

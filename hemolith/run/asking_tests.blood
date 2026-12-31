@@ -58,6 +58,35 @@ test "JSON that can't be saved again is refused, and never turns into a missing 
     }
 }
 
+test "a saved choice that its type doesn't have is damage" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create type Kind as enum ('a', 'b', 'c'); create table T (k Kind); insert into T set k = 'c'")?
+        defer MemoryStore.release(move store)
+        assert say(store, "alter type Kind drop value 'b'", Params.new(), anything) == "changed 0 "
+        assert say(store, "select k, list(k from T) as all_of_them from T", Params.new(), anything) == "changed 0 k, all_of_them | c, [c]"
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            Rows.structure(mut known)?
+            let .Some(kind) = known.schema.enum_named("Kind") else { assert false; return }
+            // 'b' was the second of three, and nothing has the number after the last.
+            for choice in [kind.choices[0].number + 1, kind.next_choice] {
+                let row: Vec<u8> = []
+                hemolith.value.push_row(mut row, 1, [.Some(.Enum(kind.number))], [.Enum(hemolith.value.EnumChoice { enum_type: kind.number, choice })])?
+                Changes.begin(known.id, Cutoff {})?
+                let _ = Changes.insert(number_of_table(known.schema, "T"), .None, row)?
+                for text in ["select k from T", "select list(k from T) as x from T"] {
+                    let ready = check(hemolith.query.parse(text)?, text, known, Params.new(), 0, anything)?
+                    match (try read(ready, PLENTY)) {
+                        .Ok(_) => assert false,
+                        .Err(e) => assert e.code() == "damaged",
+                    }
+                }
+                Changes.undo()
+            }
+        }
+    }
+}
+
 /// Inside a change that hasn't finished, a link can point at nothing. Nothing in this read could have done
 /// that, so to it the link is damage.
 test "a link to nothing is damage, unless this request could have made it" {

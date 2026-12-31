@@ -109,11 +109,7 @@ priv fn add_enums(schema: hemolith.schema.Schema, kind: Type, mut out: Vec<hemol
     match kind {
         .Enum(number) => {
             for i in 0..out.len() { if out[i].number == number { return } }
-            if schema.enum_type(number) is .Some(e) {
-                let own = e.to_owned()
-                own.choices.sort_by { a, b => a.number.cmp(b.number) }
-                out.push(own)
-            }
+            if schema.enum_type(number) is .Some(e) { out.push(e.to_owned()) }
         },
         .List(items) => for i in 0..items.len() { add_enums(schema, items[i], mut out) },
         _ => {},
