@@ -112,6 +112,29 @@ test "a write that's on record is found after the clock goes back" {
     }
 }
 
+/// This layer forgets a reply a day after it was saved, whatever its ID says. So the one with the higher ID can go first.
+test "a reply that's kept is still given when its ID is below one that has gone" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = MemoryStore.new()?
+        defer MemoryStore.release(move store)
+        let (high, low) = (WriteKey { id: write_id(120, 1), fingerprint: [1u8; 32] }, WriteKey { id: write_id(110, 1), fingerprint: [1u8; 32] })
+        for (hour, write, reply) in [(100i64, high, 1u8), (115, low, 2)] {
+            set_hour(store, hour)
+            provide { Tables.InMemory(store) } {
+                begin_now()?
+                Changes.finish(.Some(SavedReply { write, reply: [reply] }), Cutoff {})?
+            }
+        }
+        for hour in [125i64, 80] {
+            set_hour(store, hour)
+            assert standing(store, high)? == .Expired
+            assert standing(store, low)? == .Same([2])
+            // Nobody can tell that about one that isn't on record.
+            assert standing(store, WriteKey { id: write_id(110, 2), fingerprint: [1u8; 32] })? == .Expired
+        }
+    }
+}
+
 priv fn set_hour(store: MemoryStore, hour: i64) { provide { MemClock(hour * 3_600_000_000_000) } { store.read_clock() } }
 
 test "a write ID has to be a UUIDv7 from no more than a day ahead" {

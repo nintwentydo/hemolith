@@ -29,7 +29,7 @@ from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 PACKAGE = Path("hemolith/tables")
-BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "clock:", "structure:", "check:", "log:", "stopping:", "whole:")
+BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "clock:", "structure:", "check:", "log:", "stopping:", "whole:", "large:")
 THE_REST = ("random:", "compare:", "saving:", "power:")
 
 # What runs each `blood` command, if there is anything.
