@@ -334,9 +334,15 @@ priv fn told(before: Earlier, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8>
     }
 }
 
+/// What someone hears about a write whose ID is so old that its reply can be gone.
+///
+/// Another write can have undone the change since, so not finding it settles nothing. If this said to try again when it isn't there, a write
+/// could happen twice.
+pub const TOO_OLD_TO_TELL: str = "This write's ID is so old that nobody knows whether it ran before. Look at the data before you try again. Not finding the change doesn't prove that it never happened, because something else can have undone it since. Only send it again, with a new ID, if you're sure that it didn't happen, or if doing it twice does no harm."
+
 /// An earlier copy could have worked, even if this one did nothing.
 @cold
 priv fn write_expired() -> Error {
-    let why = refusal(.WriteExpired, .None, "This write's ID is so old that nobody knows whether it ran before. Look for its changes, and send it with a new ID if they aren't there.")
+    let why = refusal(.WriteExpired, .None, TOO_OLD_TO_TELL.clone())
     Error { maybe_done: true, ..why }
 }

@@ -193,8 +193,13 @@ test "a write ID that came with something else never reads as if that didn't hap
     let e = write_id_reused()
     assert e.kind == .Conflict && e.code == "write_id_reused"
     let message = e.message.lower()
-    for word in ["query", "parameters", "database", "login", "may have happened", "look at the data", "new write_id"] { assert message.contains(word) }
+    for word in ["query", "parameters", "database", "login", "may have happened, even if its changes aren't there now", "look at the data", "new write_id"] { assert message.contains(word) }
     for word in ["nothing", "didn't", "wasn't", "not ", "no change", "refused"] { assert !message.contains(word) }
+}
+
+test "a damaged reply doesn't say that looking at the data settles it" {
+    // Another write can have undone the change since. Whoever takes "it isn't there" for "it never happened" could do it twice.
+    assert damaged().message.contains("Not finding the change doesn't prove that it never happened")
 }
 
 test "a blocked delete says what's in the way, and whether there's more that this login can't see" {
