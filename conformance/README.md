@@ -63,7 +63,7 @@ A statement about rows can break several rules at once, and then either reason i
 
 This comparison can't notice:
 
-- **The wrong change in an error with no place.** It only compares the code and the rows then, and prints how many of those there were and which codes they had. Hemolith gives no place if saved rows break a new rule, or if a list of several changes isn't allowed as a whole.
+- **The wrong change in an error with no place.** It only compares the code and the rows then, and prints how many of those there were and which codes they had. Hemolith gives no place if a row breaks a rule, or if a list of several changes isn't allowed as a whole.
 - **A place that's wrong within the right change**, and anything wrong in a message.
 - **The wrong one of your own codes, if both mean the same here.** In a starting value, `bad_default` and `bad_date` are both `bad_rule`. Only the questions can tell them apart.
 - **Which comes first if one change has two mistakes in its words.** No rule says. The maker avoids those requests, and if one turns up, it's printed as a difference.
