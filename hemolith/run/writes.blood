@@ -198,7 +198,10 @@ priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -
             if fits { return found.node }
         },
     }
-    fail refuse(mut c, .TypeMismatch, found.at, "$place is ${a_kind(q, wanted)}, and '${said(q, found.at)}' is ${a_type(q, found)}.")
+    if wanted is .Enum(a) && found.kind is .Enum(b) && !(found.soft is .Choice) {
+        fail refuse(mut c, .TypeMismatch, found.at, "$place can't take what's in ${quoted(q, found.at)}. ${enums_differ(q.everything, a, b)}")
+    }
+    fail refuse(mut c, .TypeMismatch, found.at, "$place is ${a_kind(q, wanted)}, and ${quoted(q, found.at)} is ${a_type(q, found)}.")
 }
 
 priv fn is_subset(a: Vec<u32>, b: Vec<u32>) -> bool {
@@ -228,7 +231,7 @@ priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 nee
             if !out.is_empty() { return read_as(mut c, q, std.text.from_utf8_lossy(out), .Json, f.at)?.node }
         }
     }
-    fail refuse(mut c, .TypeMismatch, f.at, "$place is json, and '${said(q, f.at)}' is ${a_type(q, f)}. Put JSON in quotes.")
+    fail refuse(mut c, .TypeMismatch, f.at, "$place is json, and ${quoted(q, f.at)} is ${a_type(q, f)}. Put JSON in quotes.")
 }
 
 // --- What it takes to write a row ---

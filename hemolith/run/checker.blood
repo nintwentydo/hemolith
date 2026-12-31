@@ -227,6 +227,35 @@ priv fn said(q: Asked, at: hemolith.query.Span) -> str {
     shorten(std.text.from_utf8_lossy(q.text[start..end]))
 }
 
+/// The same words in quotes. A text constant has its own already.
+priv fn quoted(q: Asked, at: hemolith.query.Span) -> str {
+    let start = std.num.min(at.start.to_u64(), q.text.len())
+    let end = std.num.clamp(at.end.to_u64(), start, q.text.len())
+    let words = said(q, at)
+    if !is_text_constant(q.text[start..end]) { return "'$words'" }
+    if end - start <= MOST_SAID { return words }
+    // It's cut short, and its last quote went with the rest. Half of a doubled quote would look like the end.
+    let kept = words.len() - "…".len()
+    let quotes: u64 = 0
+    while kept - quotes > 1 && words.byte(kept - quotes - 1) == '\'' { quotes += 1 }
+    "${words[..kept - quotes % 2]}…'"
+}
+
+/// Whether this is one text constant, from its first quote to its last.
+priv fn is_text_constant(words: [u8]) -> bool {
+    if words.len() < 2 || words[0] != '\'' { return false }
+    let i: u64 = 1
+    while i < words.len() {
+        if words[i] == '\'' {
+            if i + 1 == words.len() { return true }
+            if words[i + 1] != '\'' { return false }
+            i += 1
+        }
+        i += 1
+    }
+    false
+}
+
 /// The most of anyone's words a message repeats.
 priv const MOST_SAID: u64 = 60
 

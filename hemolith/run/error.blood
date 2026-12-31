@@ -155,7 +155,7 @@ priv fn nobody_knows(e: Error, has_id: bool) -> Error {
         .Stopped => "This request was stopped.",
         _ => "The storage refused this in a way that it never should: ${e.code()}.",
     }
-    let advice: str = if has_id { "Send it again with the same ID." } else { "Look for the changes before you try again." }
+    let advice: str = if has_id { "Send it again with the same ID." } else { "Look at the data before you try again. Not finding the change doesn't prove that it never happened." }
     Error { maybe_done: true, ..refusal(e.kind, .None, "$what Nobody knows whether this write was made. $advice") }
 }
 

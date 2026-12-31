@@ -1134,8 +1134,11 @@ test "the steps for a list do what its changes say, one at a time" (seed: u64) {
             assert used >= things * UNITS_PER_THING
             let enough = used
             assert (try apply_within(s, changes, 777, mut enough)).is_ok() && enough == 0
-            let short = used - 1
-            assert (try apply_within(s, changes, 777, mut short)) is .Err(Error { kind: .TooMuchWork, .. }) && short == 0
+            assert (used > 0) == !changes.is_empty()
+            if used > 0 {
+                let short = used - 1
+                assert (try apply_within(s, changes, 777, mut short)) is .Err(Error { kind: .TooMuchWork, .. }) && short == 0
+            }
             let m = model_of(s, rows)
             for i in 0..changes.len() { m.make(changes[i], i) }
             assert !m.confused

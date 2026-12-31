@@ -329,13 +329,34 @@ priv fn find_choice(mut d: Draft, at: u64, text: str) -> u64 fails { Error } {
 priv fn check_free(mut d: Draft, name: str) fails { Error } {
     check_name(name)?
     spend(mut d.left, 1 + d.schema.tables.len() + d.schema.enums.len())?
-    if d.schema.table_named(name).is_some() || d.schema.enum_named(name).is_some() { fail about(.TableTaken, "", name) }
+    if d.schema.table_named(name) is .Some(t) {
+        // One that's still to be made only has a name because a reference points to it.
+        fail clash(.TableTaken, "", name, if t.version == 0 { what_points_to(d.schema, t.number) } else { "" })
+    }
+    if d.schema.enum_named(name).is_some() { fail about(.TableTaken, "", name) }
+}
+
+/// The first field that points to a table, for a message.
+@cold
+priv fn what_points_to(s: Schema, number: u32) -> str {
+    for t in s.tables { for f in t.fields { if f.kind is .Reference(targets) && targets.contains(number) { return "${t.name}.${f.name}" } } }
+    "A reference"
+}
+
+/// The first field that's still waiting for a table, for a message.
+@cold
+priv fn what_waits(d: Draft, places: Vec<u64>) -> str {
+    for place in places {
+        let w = d.waiting[place]
+        if d.schema.table(w.table) is .Some(t) { if t.field(w.slot) is .Some(f) { return "${t.name}.${f.name}" } }
+    }
+    "A reference"
 }
 
 /// Whether something that isn't a new table can have a name. If a reference is waiting for a new table with that name,
 /// nothing else can take it first.
 priv fn check_not_taken(mut d: Draft, name: str) fails { Error } {
-    if d.waited_for.contains_str(name) { fail about(.TableTaken, "", name) }
+    if d.waited_for.lookup_str(name) is .Some(places) { fail clash(.TableTaken, "", name, what_waits(d, places)) }
     check_free(mut d, name)?
 }
 
@@ -503,7 +524,7 @@ priv fn new_default(mut d: Draft, table: str, field: str, kind: hemolith.value.F
                     fail about(.UnknownChoice, "$table.$field", "${choice.choice}")
                 }
             }
-            let made = written_as(v, kind) catch { e => fail about(.BadDefault(e.kind), table, field) }
+            let made = written_as(v, kind) catch { e => fail bad_default(e.kind, kind, table, field) }
             check_default(table, field, made)?
             .Some(.Value(made))
         },
@@ -726,7 +747,7 @@ priv fn moved_default(mut d: Draft, choices: Vec<ChoiceMove>, table: str, field:
         // The same as when only that choice is dropped.
         fail clash(.ChoiceInUse, "$table.$field", missing, "the default for $table.$field")
     }
-    let fitted = hemolith.value.fit(v, kind) catch { e => fail about(.BadDefault(e.kind), table, field) }
+    let fitted = hemolith.value.fit(v, kind) catch { e => fail bad_default(e.kind, kind, table, field) }
     .Some(.Value(fitted))
 }
 

@@ -9,6 +9,7 @@
 /// | File | What it has |
 /// | --- | --- |
 /// | `client.blood` | reading, writing, and trying again |
+/// | `manage.blood` | users, roles and databases |
 /// | `settings.blood` | where the server is, the password, and every limit |
 /// | `error.blood` | the three ways a request can fail |
 /// | `decide.blood` | what to do after each try |
@@ -19,9 +20,10 @@
 /// | `socket.blood` | one connection, with a time limit on every wait |
 /// | `pool.blood` | open connections, kept for later |
 ///
-/// **A write never happens twice.** Each one carries an ID, and every copy of it is the same, byte for byte.
+/// **A write never happens twice.** Each one carries an ID, and every copy of it is the same, byte for byte. A change to
+/// users, roles or databases has no ID, so it isn't sent again once it may have happened.
 ///
-/// **When a write might have happened, the error says so**, with [[Ending.Unknown]]. It never reads as a
+/// **When a write or a change might have happened, the error says so**, with [[Ending.Unknown]]. It never reads as a
 /// failure.
 ///
 /// **Part of an answer never passes for all of it.**
@@ -35,7 +37,7 @@ pub struct Ask {
     pub query: str,
     /// Leave the `$` off their names.
     pub parameters: Vec<hemolith.wire.Parameter> = [],
-    /// Another database than the one in the settings.
+    /// Another database than the one in the settings. One of the two has to be there.
     pub database: Option<str> = .None,
     /// Only for sending a write again that ended in [[Ending.Unknown]]. Leave it out for a new write, and it
     /// gets an ID of its own.
@@ -190,8 +192,12 @@ priv struct Work {
     /// Up to the value of `Hemolith-Request`, which is each try's own.
     priv head: std.bytes.Bytes,
     priv body: std.bytes.Bytes,
+    priv sort: Sort,
+    /// A write always has one, and nothing else does.
     priv write_id: Option<std.Uuid>,
     priv id_was_given: bool,
+    /// Only for a request to manage something. It means that nothing the server says is repeated.
+    priv about: Option<About> = .None,
     /// How long to wait for a reply once it's sent.
     priv reply_ms: u64,
     /// How long after that a reply that's still coming can go on.
@@ -208,18 +214,27 @@ priv fn prepare_read(c: Client, ask: Ask) -> Work fails { Error } {
 
 priv fn prepare(c: Client, ask: Ask, path: str, write_id: Option<std.Uuid>) -> Work fails { Error } {
     let limit = ask.time_limit_ms ?? c.settings.time_limit_ms
+    let database = ask.database.clone() ?? c.settings.database.clone()
+    if database.is_empty() {
+        fail not_sent(hemolith.wire.Error.new(.BadRequest, "no_database", "There's no database to send this to. Name one in the settings or in the request."), sent_before(ask))
+    }
     let body = std.bytes.Bytes.with_capacity(ask.query.len() + 256)
     let request = hemolith.wire.Request {
-        database: ask.database.clone() ?? c.settings.database.clone(), query: ask.query.clone(), parameters: ask.parameters.clone(),
+        database, query: ask.query.clone(), parameters: ask.parameters.clone(),
         write_id, time_limit_ms: .Some(limit), row_limit: ask.row_limit,
         // The server checks it too, with the real parser. A read can be sent again without an ID, so nothing
         // that changes anything can go as one.
         read_only: write_id.is_none(),
     }
     hemolith.wire.push_request(mut body, request) catch { e => fail not_sent(e, sent_before(ask)) }
+    work_for(c, path, move body, if write_id.is_some() { .Write } else { .Read }, write_id, sent_before(ask).is_some(), limit)
+}
+
+/// `limit_ms` is how long the server may work on it.
+priv fn work_for(c: Client, path: str, move body: std.bytes.Bytes, sort: Sort, write_id: Option<std.Uuid>, id_was_given: bool, limit_ms: u64) -> Work {
     let head = std.bytes.Bytes.with_capacity(512)
     head.push_str("POST $path HTTP/1.1\r\nHost: ${c.host}\r\nAuthorization: ${c.login}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nHemolith-Request: ")
-    Work { head, body, write_id, id_was_given: sent_before(ask).is_some(), reply_ms: std.num.min(limit, LONGEST_MS) + c.settings.extra_wait_ms, extra_ms: c.settings.extra_wait_ms }
+    Work { head, body, sort, write_id, id_was_given, reply_ms: std.num.min(limit_ms, LONGEST_MS) + c.settings.extra_wait_ms, extra_ms: c.settings.extra_wait_ms }
 }
 
 /// The ID in an ask, if an earlier copy of the write might have gone with it.
@@ -268,7 +283,7 @@ priv fn try_until_done(c: Client, work: Work, once: |u64, str| -> Came) -> u64
     // At least one whole try has to fit.
     let total_ms = std.num.max(s.total_ms, work.reply_ms)
     let until = std.sys.Clock.now() + total_ms * MS
-    let story = new_story(work.write_id.is_some(), work.id_was_given, s.tries)
+    let story = new_story(work.sort, work.id_was_given, s.tries)
     let refused: Option<Came> = .None
     let tries: u64 = 0
     let times_full: u64 = 0
@@ -313,7 +328,7 @@ priv fn random_number() -> u64 needs { std.sys.Random } {
 priv fn final_error(ending: Ending, move came: Came, work: Work, tries: u64) -> Error {
     let Came { trouble, refusal, .. } = move came
     let (code, said) = match refusal { .Some(e) => (e.code.clone(), e.message.clone()), .None => (trouble.code.clone(), trouble.message.clone()) }
-    let message = if ending is .Unknown { unknown_message(code, said, work.write_id) } else { said }
+    let message = if !(ending is .Unknown) { said } else if work.sort == .Change { unknown_change(said) } else { unknown_message(code, said, work.write_id) }
     if tries > 1 { message.push(" It was tried $tries times.") }
     Error { ending, code, message, refusal, write_id: work.write_id, tries }
 }

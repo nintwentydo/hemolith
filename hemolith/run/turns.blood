@@ -184,4 +184,8 @@ priv fn end_turn(p: Plan, mut r: Runner, mut t: Turns, failed: bool) -> bool {
 
 /// Whether a request that's been refused has to start over and go the plain way, because of what it tried first. If there was never a choice, it
 /// would only be refused again.
-priv fn ran_short(r: Runner) -> bool { r.took_a_chance && if r.problem is .Some(why) { why.kind is .WorkLimit | .MemoryLimit } else { false } }
+///
+/// A change that drops data is refused if there's no work left to look for any, and that's running short too.
+priv fn ran_short(r: Runner) -> bool {
+    r.took_a_chance && if r.problem is .Some(why) { why.kind is .WorkLimit | .MemoryLimit || why.kind is .LosesData && r.work_left == 0 } else { false }
+}

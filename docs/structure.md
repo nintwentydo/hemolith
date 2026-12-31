@@ -124,7 +124,7 @@ Several changes in one `alter table` go through the rows together, so that's qui
 | `drop table T` | Needs `with data` |
 | `alter table T rename to U` | Yes |
 | `alter table T add column f …` | Yes, if it's `optional` or has a `default`. With `unique` or a `check`, it goes through every row. |
-| `alter table T drop column f` | Needs `with data` |
+| `alter table T drop column f` | Yes, if no row has anything in it. Otherwise it needs `with data`. |
 | `alter table T rename column f to g` | Yes |
 | `alter table T alter column f set default …`, `drop default` | Yes. Only new rows get it. |
 | `alter table T alter column f set optional` | Yes |

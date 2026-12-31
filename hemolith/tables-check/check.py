@@ -9,6 +9,8 @@ Build the program first:
 
     blood build hemolith.tables_check.main --release -o PATH
 
+`test_runner.py` checks the part that says what's right about writes that come again. It needs no program.
+
 It fails at the first difference, cuts that history down to the shortest one that still shows it, and saves it. It also fails if one of
 the hard cases never came up, because then nothing was learned about it.
 """

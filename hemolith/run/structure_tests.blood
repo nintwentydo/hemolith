@@ -513,7 +513,8 @@ test "data is only dropped if the request says so" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for (text, wanted) in [
             ("alter table Person drop column size", "field_in_use"),
-            ("alter table Person drop column day", "loses_data at 31..34: This would lose what's in Person.day"),
+            ("alter table Person drop column day", "fine"),
+            ("update Person set day = '2026-12-31' where true; alter table Person drop column day", "loses_data at 80..83: This would lose what's in Person.day"),
             ("drop table Person", "table_in_use"),
             ("drop table Chat", "fine"),
             ("insert into Chat set title = 'One'; drop table Chat", "loses_data at 47..51: This would lose the rows of Chat"),
@@ -945,5 +946,18 @@ test "a type that a request makes counts for the changes that come after it" {
         let (both, _) = checking_effort(store, "$make; ${std.text.join(drops, "; ")}", Params.new())?
         // Each of them is looked for among all the choices there are.
         assert both - alone >= 5_000 * 6_000 / NAMES_PER_EFFORT
+    }
+}
+
+test "choices dropped from two enum types at once are looked for in the rows of both" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create type A as enum ('x', 'y'); create type B as enum ('x', 'y'); create table T (n int, a A); create table U (n int, b B);
+            insert into T set n = 1, a = 'x'; insert into U set n = 1, b = 'x'"
+        each_says(setup, [
+            ("alter type A drop value 'y'; alter type B drop value 'y'", "changed 0"),
+            ("alter type A drop value 'x'; alter type B drop value 'y'", "does_not_fit at 24..27"),
+            ("alter type A drop value 'y'; alter type B drop value 'x'", "does_not_fit at 53..56"),
+            ("alter type B drop value 'x'; alter type A drop value 'y'", "does_not_fit at 24..27"),
+        ])?
     }
 }
