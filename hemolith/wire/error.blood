@@ -117,7 +117,7 @@ pub fn write_id_too_old(message: str) -> Error { Error.new(.Conflict, "write_id_
 /// The time inside a write ID is more than a day ahead of the server's clock.
 pub fn write_id_too_new(message: str) -> Error { Error.new(.BadRequest, "write_id_too_new", message) }
 
-/// This ID came before with something else: a different text, parameters, database or login.
+/// This ID came before with something else: a different text, parameters, database, login, address, `row_limit` or `read_only`.
 ///
 /// **What it came with then may have happened**, and an app that changed its login partway could be the one
 /// asking. So the message says that, and never that nothing happened. It doesn't say which of them differs,
@@ -126,7 +126,7 @@ pub fn write_id_too_new(message: str) -> Error { Error.new(.BadRequest, "write_i
 /// It isn't `maybe_done`, because this request surely changed nothing.
 pub fn write_id_reused() -> Error {
     Error.new(.Conflict, "write_id_reused",
-        "This write_id came before with a different query, parameters, database or login, and what it came with then may have happened. Look at the data before you send this again with a new write_id.")
+        "This write_id came before on a request with a different query, parameters, database, login or option, such as row_limit. What it came with then may have happened, even if its changes aren't there now. To find out, send that request again, exactly as it was. If you can't, look at the data before you send this one with a new write_id.")
 }
 
 /// Other people's changes to the structure kept getting in the way of this request.

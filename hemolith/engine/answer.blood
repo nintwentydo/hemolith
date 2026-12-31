@@ -257,7 +257,7 @@ priv fn keep_refusal(key: hemolith.run.WriteKey, e: hemolith.wire.Error) -> Vec<
         .New => bytes,
         .Same(first) => first,
         .Different => fail hemolith.wire.write_id_reused(),
-        .Expired => fail hemolith.wire.write_id_too_old("This write's ID is so old that nobody knows whether it ran before. Look for its changes, and send it with a new ID if they aren't there."),
+        .Expired => fail hemolith.wire.write_id_too_old(hemolith.run.TOO_OLD_TO_TELL),
     }
 }
 
