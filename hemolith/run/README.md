@@ -170,7 +170,9 @@ looking at the clock.
   each comparison while sorting
 - every 64 parts of an expression that are worked out
 
-Looking for rows costs at least one, even if there are none.
+Looking for rows costs at least one, even if there are none. A change to the structure
+looks at the rows that are there already, and those don't count, because nobody could ask
+for less of that.
 
 **Memory** is the bytes that this request holds at once. Rows that belong to the
 database don't count, and neither does anything another request holds. A delete needs
@@ -182,8 +184,10 @@ write could be refused for good because of what someone else was doing.
 **Checking** a request, before it runs, also has a limit on its work that nobody sets. It
 only matters for requests that are made to be slow, such as thousands of inserts into a
 table with thousands of fields, or a request that keeps changing the structure of a very
-large database. They're refused with `work_limit`. The memory that checking takes isn't in
-the memory limit. The most we know of is about 330 MB.
+large database. They're refused with `work_limit`. A field that loses a choice is one step,
+and a request can have about 400,000 of those. A field that loses a table it could point
+at counts twice. The memory that checking takes isn't in the memory limit. The most we
+know of is about 330 MB.
 
 ## Speed
 

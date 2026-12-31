@@ -215,6 +215,20 @@ test "a blocked delete says what's in the way, and whether there's more that thi
     assert std.text.from_utf8_lossy(out.view_of()).contains("\"details\":{\"blockers\":[],\"hidden_blockers\":false}")
 }
 
+test "a structure change that saved rows don't fit says which, unless the login can't read them" {
+    let (a, b) = (hemolith.value.read_uuid("019b7e00-0000-7000-8000-000000000001")?, hemolith.value.read_uuid("019b7e00-0000-7000-8000-000000000002")?)
+    let (one, two) = ("\"019b7e00-0000-7000-8000-000000000001\"", "\"019b7e00-0000-7000-8000-000000000002\"")
+    for (m, wanted) in [
+        (Misfits { table: "order \"line\"", count: 12, first: [a, b] }, "{\"table\":\"order \\\"line\\\"\",\"count\":12,\"first\":[$one,$two]}"),
+        (Misfits { table: "Person", count: 2, pairs: [(a, b), (b, a)] }, "{\"table\":\"Person\",\"count\":2,\"pairs\":[[$one,$two],[$two,$one]]}"),
+        (Misfits { table: "Person", count: std.u64.MAX }, "{\"table\":\"Person\",\"count\":\"9223372036854775807\"}"),
+    ] {
+        let out = std.bytes.Bytes.new()
+        push_error(mut out, Error.new(.Conflict, "does_not_fit", "x").with_misfits(m))
+        assert std.text.from_utf8_lossy(out.view_of()) == "{\"error\":{\"code\":\"does_not_fit\",\"message\":\"x\",\"settled\":false,\"maybe_done\":false,\"details\":{\"misfits\":$wanted}}}"
+    }
+}
+
 test "a list of blockers that's too long to send says how many aren't on it" {
     let name = std.text.repeat("n", 128)
     let many = [Blocker { table: name.clone(), field: name.clone(), count: std.u64.MAX, first: [] } for _ in 0u64..5000]

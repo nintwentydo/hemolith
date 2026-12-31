@@ -217,7 +217,7 @@ test "a choice that's gone can't be a default, not even for a moment" {
     // If it goes afterwards, the rows of both tables that use the type have to be looked at.
     let applied = apply(shop()?, [add, clear, drop_sent], 0)?
     assert applied.steps.len() == 2
-    for i in 0..2 { assert applied.steps[i].table == applied.schema.tables[i].number && applied.steps[i].change == 2 && applied.steps[i].work is .CheckRows }
+    for i in 0..2 { assert applied.steps[i].table == applied.schema.tables[i].number && applied.steps[i].change == 2 && applied.steps[i].work is .CheckRows { why: .Choice { .. } } }
 }
 
 /// Whether a saved schema loads when `x` has this default, and when older rows show it instead.
