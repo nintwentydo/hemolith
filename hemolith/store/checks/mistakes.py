@@ -46,9 +46,9 @@ STOPPED_IN_ROOT = '    // It may have stopped since the last flush, and then not
 # Making sure of the last root: before any of it, the first copy, and the second one.
 SECURE = '    let c = copies_of(slots, root.generation)\n    let last'
 WHERE = 'if alone { .None } else { .Some(last) }'
-FIRST_COPY = '    let safe = place_safely(store, root, ' + WHERE + ', c.newest, c.first, MOVES)?\n'
-OTHER_COPY = '    let _ = place_safely(store, root, .Some(other), Copy { number: safe.number + 1, ..safe }, c.first, MOVES)?\n'
-SECOND_ROOT = '    let _ = place_safely(store, root, .None, first, 0, if opening { MOVES } else { 0 })?\n'
+FIRST_COPY = '    let safe = place_safely(store, root, ' + WHERE + ', start, MOVES)?\n'
+OTHER_COPY = '    let _ = place_safely(store, root, .Some(other), Copy { number: safe.number + 1, ..safe }, MOVES)?\n'
+SECOND_ROOT = '    let _ = place_safely(store, root, .None, first, if opening { MOVES } else { 0 })?\n'
 TWO_BAD = 'if [i for i in 0u64..slots.len() if slots[i] is .Unreadable | .Damaged].len() > 1 {'
 LOOK_AHEAD = '    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }\n'
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
@@ -112,20 +112,25 @@ MISTAKES = [
 
     ("opening only flushes the last root again", 'errors: a root', '', [(TIDY, SECURE, '    if slots.len() > 0 { store.flush()?; return }\n' + SECURE)]),
     ("opening writes over the last root in its own place", 'errors:', '', [(TIDY, WHERE, '.Some(last)')]),
-    ("opening writes over the last root that the first version was sure of", 'errors: a database', '', [(TIDY, 'if keep.len() < 2 { for back', 'if keep.len() > 99 { for back')]),
-    ("the same, when the first version had started counting too late", 'errors: a database', '', [(TIDY, 'for back in [first + 1, first + 2]', 'for back in [first + 1]')]),
-    ("opening only makes sure of the copy", 'errors:', '', [(TIDY, OTHER_COPY, '')]),
-    ("opening writes the copy that was written first again", 'errors:', '', [(TIDY, FIRST_COPY, FIRST_COPY.replace('.Some(last)', '.Some(other)')), (TIDY, OTHER_COPY, OTHER_COPY.replace('.Some(other)', '.Some(last)'))]),
-    ("opening gives both copies the same number", 'errors:', '', [(TIDY, OTHER_COPY, OTHER_COPY.replace('safe.number + 1', 'safe.number'))]),
+    ("opening writes over the last root that the first version was sure of", 'errors: a database', '', [(TIDY, 'if generation == 0 || slots.any(', 'if generation < newest + 1 || slots.any(')]),
+    ("the same, when the first version had started counting too late", 'errors: a database', '', [(TIDY, 'for back in [count + 1, count + 2]', 'for back in [count + 1]'), (TIDY, 'generation.saturating_sub(count + 2)', 'generation.saturating_sub(count + 1)')]),
+    ("the same, when Linux has forgotten the first copy", 'errors: an old database survives it if Linux', '', [(TIDY, 'for generation in [newest, before] {', 'for generation in [newest] {')]),
+    ("a copy of the first version's root says that it's a new one", 'errors: an old database', '', [(TIDY, 'extra: extra_bytes(Extra { copy: number, doubt, ..e }), ..root }', 'extra: extra_bytes(Extra { copy: number, doubt, ..e }), rules: RULES, ..root }')]),
+    ("opens a database that a later version has saved by its own rules", 'errors: a database with', '', [('hemolith/store/open.blood', 'root.rules > RULES {', 'root.rules > RULES + 1 {')]),
+    ("opening goes by a copy that it couldn't read the last time", 'errors: an old database survives all', '', [(TIDY, 'let start = if hidden != 0 {', 'let start = if hidden > 255 {')]),
+    ("opening tries a slot again that has just failed", 'errors: after a disk', '', [(TIDY, 'if tried >> i & 1 == 0 && !(slots', 'if tried >> i & 1 < 2 && !(slots')]),
+    ("opening gives up when every root might matter", 'errors: a root that the first', '', [(TIDY, 'for k in 1u64..older.len() { if ages', 'for k in 1u64..1 { if ages')]),
+    ("opening only makes sure of the copy", 'errors: if a copy', '', [(TIDY, OTHER_COPY, '')]),
+    ("opening writes the copy that was written first again", 'errors: openings', '', [(TIDY, FIRST_COPY, FIRST_COPY.replace('.Some(last)', '.Some(other)')), (TIDY, OTHER_COPY, OTHER_COPY.replace('.Some(other)', '.Some(last)'))]),
     ("opening doesn't flush the copy before it writes in the other place", 'errors:', '', [(TIDY, FIRST_COPY,
-        '    let safe = if alone { Copy { number: c.newest.number + 1, ..c.newest } } else { c.newest }\n    place_root(store, if alone { place_for_copy(slots, root.generation, c.first, safe.doubt) ?? 0 } else { last }, numbered(root, safe.number, safe.doubt)?)?\n')]),
+        '    let safe = if alone { Copy { number: c.newest.number + 1, ..c.newest } } else { c.newest }\n    place_root(store, if alone { place_for_copy(slots, root.generation, safe.doubt, 0) ?? 0 } else { last }, numbered(root, safe.number, safe.doubt)?)?\n')]),
     ("opening doesn't flush the second copy", 'errors:', '', [(TIDY, OTHER_COPY, '    place_root(store, other, numbered(root, safe.number + 1, safe.doubt)?)?\n')]),
     ("opening gives up if a root slot can't be written", 'errors: one root slot', '0:2', [(TIDY, 'priv const MOVES: u64 = 2\n', 'priv const MOVES: u64 = 0\n')]),
     ("opening doesn't say which slot is in doubt", 'errors:', '', [(TIDY, '        doubt = doubt | bit\n', '')]),
 
     # Damage.
     ("a root slot that can't be read stops the database", 'damage: a root slot', '0:2', [(PAGES_FILE, 'slots.push(.Unreadable); continue', 'fail disk_error(e, page.to_u32())')]),
-    ("opening doesn't go past a root that it can't read", 'damage: a root that', '0:2', [(TIDY, '    if unreadable { save_as', '    if unreadable && slots.is_empty() { save_as')]),
+    ("opening doesn't go past a root that it can't read", 'damage: a root that', '0:2', [(TIDY, '    if hidden != 0 { save_as', '    if hidden > 255 { save_as')]),
     ("the same, and only by one", 'damage: a root that', '0:2', [(TIDY, 'root.generation + FURTHER', 'root.generation + 1')]),
     ("goes on from an older root without looking at its pages", 'damage: a root that', '', [(TIDY, 'root).len() > 0 { fail', 'root).len() > 99_999 { fail')]),
     ("opens with two roots that can't be read", 'damage: two root', '', [(TIDY, TWO_BAD, TWO_BAD.replace('> 1', '> 9'))]),

@@ -208,6 +208,23 @@ test "root slots: the newest valid one is chosen, and never the next to be writt
     }
 }
 
+/// The first version of the store always left zeros in that place, and never looked there.
+test "a root slot keeps the rules it was saved by" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        for (slot, rules) in [(0u64, 0u32), (1, 1), (2, std.u32.MAX)] {
+            write_slot(file, slot, SavedRoot { generation: slot + 1, number: 1, names: EMPTY, map: EMPTY, pages: 9, extra: Vec.filled<u8>(SLOT_EXTRA, 7), rules })?
+            let b = std.sys.Fs.read_exact_at(file, (slot + 1) * PAGE, PAGE)?
+            assert std.bytes.load_u32_le(b, PAGE - 8) == rules
+            let .Valid { root } = read_slots(file)?[slot] else { std.test.fail_msg("the slot isn't valid"); continue }
+            assert root.rules == rules && root.extra.len() == SLOT_EXTRA
+        }
+    }
+}
+
 /// A disk that can't read these root slots.
 priv layer BadSlots(bad: Vec<u64>): std.sys.Fs needs { std.sys.Fs } {
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {

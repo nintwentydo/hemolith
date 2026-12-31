@@ -88,7 +88,7 @@ priv fn make_files(folder: str, options: Options) needs { std.sys.Fs } fails { E
     // From here on, `check_free` can tell that the log's files are ours.
     std.sys.Fs.sync(data, .Stable) catch { e => fail disk_error(e) }
     hemolith.log.create(folder, options.log) { mark =>
-        let root = hemolith.pages.SavedRoot { generation: 1, number: 0, names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST, extra: extra_bytes(Extra { copy: 0, mark, known: Known { sizes: log_sizes(folder)?, reached: mark.number } }) }
+        let root = hemolith.pages.SavedRoot { generation: 1, number: 0, names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST, extra: extra_bytes(Extra { copy: 0, mark, known: Known { sizes: log_sizes(folder)?, reached: mark.number } }), rules: RULES }
         hemolith.pages.write_slot(data, 0, root) catch { e => fail new_file_error(e) }
         std.sys.Fs.sync(data, .Stable) catch { e => fail disk_error(e) }
         std.sys.Fs.rename("$folder/data.new", "$folder/data") catch { e => fail disk_error(e) }
@@ -191,6 +191,8 @@ priv struct Found {
 priv fn find_root(data: std.os.Fd) -> Found needs { std.sys.Fs } fails { Error } {
     let _ = hemolith.pages.read_header(data) catch { e => fail page_error(e) }
     let slots = hemolith.pages.read_slots(data) catch { e => fail page_error(e) }
+    // A later version may save roots by other rules. Then nothing here can say which of them still matter.
+    for s in slots { if s is .Valid { root } && root.rules > RULES { fail page_error(.OtherFormat { found: root.rules }) } }
     let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail Error.BadRoot }
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
     let root = hemolith.pages.SavedRoot { extra: root.extra.clone(), ..root }

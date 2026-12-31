@@ -344,9 +344,32 @@ test "errors: a program that keeps dying while it opens can still open" {
     }
 }
 
+/// Makes the root slots look as the first version of the store left them. It never said which rules it saved by, and none of its copies had
+/// a number. With `twice`, each root is there twice, as after a structure change. Otherwise each slot has another root, and only the newest
+/// one has anything new.
+priv fn make_old(twice: bool) needs { std.sys.Fs } fails { hemolith.pages.Error, std.sys.IoError, Wrong } {
+    let data = std.sys.Fs.open("/db/data", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move data)
+    let slots = hemolith.pages.read_slots(data)?
+    let newest = hemolith.pages.newest_slot(slots) ?? { fail Wrong.Unhealthy }
+    let .Valid { root: last } = slots[newest] else { fail Wrong.Unhealthy }
+    let older = [i for i in 0u64..slots.len() if slots[i] is .Valid { root } && root.generation < last.generation]
+    if older.is_empty() { fail Wrong.Unhealthy }
+    for i in 0u64..slots.len() {
+        let from = if twice || i == newest { i } else { older[i % older.len()] }
+        let .Valid { root } = slots[from] else { if twice { continue }; fail Wrong.Unhealthy }
+        let .Some(e) = read_extra(root.extra) else { fail Wrong.Unhealthy }
+        // The slot after the newest one is the oldest.
+        let generation = if twice { root.generation } else { last.generation + 8 - (newest + 8 - i) % 8 }
+        hemolith.pages.write_slot(data, i, hemolith.pages.SavedRoot { generation, extra: extra_bytes(Extra { copy: 0, doubt: 0, ..e }), rules: 0, ..root })?
+    }
+    std.sys.Fs.sync(data, .Stable)?
+}
+
 /// Makes the newest root look as the first version of the store left it after a structure change: two copies with the same number, and
-/// maybe the second one hasn't reached the disk.
-priv fn copies_alike(number: u64, flushed: bool) needs { std.sys.Fs } fails { hemolith.pages.Error, std.sys.IoError, Wrong } {
+/// maybe the second one hasn't reached the disk. With `all`, every other root is from there too. Otherwise those are from this version.
+priv fn copies_alike(number: u64, flushed: bool, all: bool) needs { std.sys.Fs } fails { hemolith.pages.Error, std.sys.IoError, Wrong } {
+    if all { make_old(true)? }
     let data = std.sys.Fs.open("/db/data", .ReadWrite)?
     defer std.sys.Fs.close_quiet(move data)
     for second in [false, true] {
@@ -354,7 +377,7 @@ priv fn copies_alike(number: u64, flushed: bool) needs { std.sys.Fs } fails { he
         let newest = hemolith.pages.newest_slot(slots) ?? { fail Wrong.Unhealthy }
         let .Valid { root } = slots[newest] else { fail Wrong.Unhealthy }
         let .Some(e) = read_extra(root.extra) else { fail Wrong.Unhealthy }
-        let alike = hemolith.pages.SavedRoot { extra: extra_bytes(Extra { copy: number, ..e }), ..root }
+        let alike = hemolith.pages.SavedRoot { extra: extra_bytes(Extra { copy: number, ..e }), rules: 0, ..root }
         hemolith.pages.write_slot(data, if second { hemolith.pages.next_slot(slots) } else { newest }, alike)?
         if !second || flushed { std.sys.Fs.sync(data, .Stable)? }
     }
@@ -364,14 +387,14 @@ priv fn copies_alike(number: u64, flushed: bool) needs { std.sys.Fs } fails { he
 test "errors: a root that the first version saved twice still opens, whatever happens on the way" {
     provide { std.sys.MemFs } {
         for number in [0u64, 1, 6] {
-            for flushed in [false, true] {
+            for (flushed, all) in [(false, false), (true, false), (false, true), (true, true)] {
                 for at in 0u64..16 {
                     for mix in 0u64..6 {
                         let ok = provide { std.sys.MemFs, DriveState, DiskFs } {
                             new_folder()?
                             let a = new_app()
                             assert live(mut a, small(), 5, 12)?
-                            copies_alike(number, flushed)?
+                            copies_alike(number, flushed, all)?
                             for i in 0u64..3 {
                                 Drive.set_faults(if (mix + i) % 3 == 0 { Faults { flush: 1 + at % 4, shows_lost: true } } else { Faults { power: at } })
                                 let _ = live(mut a, small(), 60 + i, 1)?
@@ -380,10 +403,40 @@ test "errors: a root that the first version saved twice still opens, whatever ha
                             }
                             live(mut a, small(), 90, 4)? && live(mut a, small(), 91, 0)?
                         }
-                        if !ok { let _ = dbg("number $number, flushed $flushed, at $at, mix $mix") }
+                        if !ok { let _ = dbg("number $number, flushed $flushed, all $all, at $at, mix $mix") }
                         assert ok
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Makes one root say that it was saved by the rules of a later version.
+priv fn save_by_later_rules(slot: u64) needs { std.sys.Fs } fails { hemolith.pages.Error, std.sys.IoError, Wrong } {
+    let data = std.sys.Fs.open("/db/data", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move data)
+    let slots = hemolith.pages.read_slots(data)?
+    // Some may not have had one yet.
+    let from = if slots[slot] is .Valid { .. } { slot } else { hemolith.pages.newest_slot(slots) ?? { fail Wrong.Unhealthy } }
+    let .Valid { root } = slots[from] else { fail Wrong.Unhealthy }
+    let generation = if from == slot { root.generation } else { 1 }
+    hemolith.pages.write_slot(data, slot, hemolith.pages.SavedRoot { generation, rules: RULES + 1, extra: root.extra.clone(), ..root })?
+    std.sys.Fs.sync(data, .Stable)?
+}
+
+/// Any of the roots can be the one that says so, and nothing may be written.
+test "errors: a database with a root from a later version is refused" {
+    provide { std.sys.MemFs } {
+        for slot in 0u64..8 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                new_folder()?
+                let a = new_app()
+                assert live(mut a, small(), 5, 12)?
+                save_by_later_rules(slot)?
+                Drive.set_faults(Faults {})
+                assert (try live(mut a, small(), 6, 1)) == .Err(Wrong.WontOpen { error: .Page { error: .OtherFormat { found: RULES + 1 } } })
+                assert Drive.counts().writes == 0
             }
         }
     }
@@ -393,6 +446,7 @@ test "errors: a root that the first version saved twice still opens, whatever ha
 /// count that it kept. After seven of them it refused to open. With `told`, the first of them had something new about the log, and then the
 /// first version started counting one too late.
 priv fn fail_as_before(times: u64, told: bool, spoils: bool) needs { std.sys.Fs, Drive } fails { hemolith.pages.Error, std.sys.IoError, Wrong } {
+    make_old(false)?
     let data = std.sys.Fs.open("/db/data", .ReadWrite)?
     defer std.sys.Fs.close_quiet(move data)
     for count in 0u64..times {
@@ -430,6 +484,113 @@ test "errors: a database that the first version couldn't open still opens" {
                     }
                     if wrong is .Some(w) { let _ = dbg("it failed $times times, told $told, flush $flush, power $power: $w") }
                     assert wrong is .None
+                }
+            }
+        }
+    }
+}
+
+/// The slots with a copy of the newest root, as pages of the data file. The one with the lowest number first.
+priv fn newest_places() -> Vec<u64> needs { std.sys.Fs } fails { hemolith.pages.Error, std.sys.IoError, Wrong } {
+    let data = std.sys.Fs.open("/db/data", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move data)
+    let slots = hemolith.pages.read_slots(data)?
+    let newest = hemolith.pages.newest_slot(slots) ?? { fail Wrong.Unhealthy }
+    let .Valid { root } = slots[newest] else { fail Wrong.Unhealthy }
+    let all = [i + 1 for i in 0u64..slots.len() if slots[i] is .Valid { root: other } && other.generation == root.generation]
+    all.sort_by { a, b => copy_number(slots, a - 1).cmp(copy_number(slots, b - 1)) }
+    all
+}
+
+/// All the root slots, as pages of the data file.
+priv const ALL_SLOTS: u64 = 0x1FE
+
+/// What goes wrong with an old database once this version opens it.
+@derive(Eq, Copy)
+priv enum Unlucky {
+    /// Every flush fails, and then Linux forgets the first copy of the newest root. That's the one with the first version's own number.
+    Forgets,
+    /// The newest root can't be read once, though it's still in memory. So opening starts on a copy of the one before, and it's killed before
+    /// that's safe.
+    Hides,
+    /// Any of that and more, in any order.
+    Any,
+}
+
+/// A database that the first version failed to open. Then this version has bad luck with it for a while. Then a good day.
+priv fn old_and_unlucky(seed: u64, how: Unlucky) -> Option<Wrong> needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        try {
+            new_folder()?
+            let a = new_app()
+            if !live(mut a, small(), 5, 12)? { fail Wrong.Unhealthy }
+            let times = seed % 7 + 1
+            fail_as_before(times, times > 1 && seed / 7 % 3 == 0, true) catch { _ => fail Wrong.Unhealthy }
+            for i in 0u64..2 + stir(seed) % 5 {
+                let (pick, more) = (stir(seed * 57 + i), stir(seed * 91 + i))
+                let places = newest_places() catch { _ => fail Wrong.Unhealthy }
+                if i > 0 && how == .Forgets && (i == 1 || more % 3 == 0) { Drive.drop_pages(1 << places[0]) }
+                if how == .Any { match more % 4 { 0 => Drive.drop_pages(1 << places[0]), 1 => Drive.drop_pages(more / 4 & ALL_SLOTS), _ => {} } }
+                let every = Faults { unwritable: ALL_SLOTS, shows_lost: true }
+                let hidden = Faults { bad_page: places[places.len() - 1], power: 1 + pick / 5 % (if how == .Hides { 4 } else { 8 }) }
+                let f = if how == .Forgets || (how == .Hides && i > 0 && pick % 3 > 0) { every } else if how == .Hides && i == 0 { hidden } else {
+                    match pick % 5 {
+                        0 | 1 => every,
+                        2 => Faults { flush: 1 + pick / 5 % 4, shows_lost: true, spoils: pick / 20 % 2 == 0 },
+                        3 => Faults { power: 1 + pick / 5 % 10 },
+                        _ => if how == .Any { hidden } else { every },
+                    }
+                }
+                // What the disk can't read isn't in memory. But a read can also fail for another reason, and then it's still there afterwards.
+                if how == .Any && pick / 100 % 2 == 0 { Drive.drop_pages(1 << f.bad_page) }
+                Drive.set_faults(f)
+                let _ = lives(mut a, seed + i, 1, f.bad_page != 0)?
+                if how == .Any && more / 1000 % 3 == 0 { Drive.cut(pick / 7) } else { Drive.set_faults(Faults {}); Drive.all_let_go() }
+            }
+            Drive.cut(seed)
+            if !live(mut a, small(), seed + 77, 4)? { fail Wrong.Unhealthy }
+            if !live(mut a, small(), seed + 78, 0)? { fail Wrong.Unhealthy }
+            Option<Wrong>.None
+        } catch { e => .Some(e) }
+    }
+}
+
+priv fn survives(seed: u64, how: Unlucky, times: u64) needs { std.sys.Fs, std.test.Asserts } {
+    for i in 0u64..times {
+        let wrong = old_and_unlucky(seed * 1000 + i, how)
+        if wrong is .Some(w) { let _ = dbg("seed ${seed * 1000 + i}: $w") }
+        assert wrong is .None
+    }
+}
+
+test "errors: an old database survives it if Linux forgets the first copy of its newest root" (seed: u64) { provide { std.sys.MemFs } { survives(seed, .Forgets, 100) } }
+
+test "errors: an old database survives it if its newest root can't be read once" (seed: u64) { provide { std.sys.MemFs } { survives(seed, .Hides, 200) } }
+
+test "errors: an old database survives all of that and more, in any order" (seed: u64) { provide { std.sys.MemFs } { survives(seed, .Any, 100) } }
+
+/// Every flush fails for a while, so each root slot that opening tries is in doubt. Then the disk works again, apart from one slot.
+test "errors: after a disk that failed for a while, one bad slot doesn't keep the database from opening" {
+    provide { std.sys.MemFs } {
+        for times in 1u64..6 {
+            for slot in 1u64..9 {
+                for forgets in [false, true] {
+                    provide { std.sys.MemFs, DriveState, DiskFs } {
+                        new_folder()?
+                        let a = new_app()
+                        assert live(mut a, small(), 5, 12)?
+                        Drive.set_faults(Faults { unwritable: ALL_SLOTS, shows_lost: true })
+                        for i in 0u64..times { assert !opens(mut a, i)?; Drive.all_let_go(); if forgets { Drive.drop_pages(1 << newest_places()?[0]) } }
+                        for i in 0u64..3 {
+                            Drive.set_faults(Faults { unwritable: 1 << slot, shows_lost: true })
+                            let opened = opens(mut a, times + i)?
+                            if !opened { let _ = dbg("$times times, then slot $slot, forgets $forgets, try $i") }
+                            assert opened
+                            Drive.all_let_go()
+                        }
+                        Drive.cut(slot)
+                        assert live(mut a, small(), 90, 4)?
+                    }
                 }
             }
         }
@@ -557,6 +718,63 @@ test "errors: whichever root slot can't be read after a power cut, nothing is lo
     }
     // This disk spoils a lot of what it's writing, and it still opens most of the time.
     assert refused < 47 * 8
+}
+
+/// A flush fails, and Linux goes on showing what wasn't saved. That may be the first copy of a root. Then the database opens again, and the
+/// power goes on the way. If the disk can't read the newest root after that, there has to be another copy.
+test "errors: if a copy of a root only looked as if it was there, opening makes sure of both" (seed: u64) {
+    for flush in 1u64..15 {
+        for power in 1u64..13 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                let n = seed * 10_000 + flush * 16 + power
+                new_folder()?
+                let a = new_app()
+                assert live(mut a, small(), 5, 6)?
+                Drive.set_faults(Faults { flush, shows_lost: true })
+                let _ = live(mut a, small(), 21, 3)?
+                Drive.all_let_go()
+                Drive.set_faults(Faults { power })
+                let _ = live(mut a, small(), 22, 2)?
+                Drive.cut(n)
+                let damaged = slot_is_damaged()
+                let places = newest_places()?
+                Drive.set_faults(Faults { bad_page: places[places.len() - 1] })
+                match (try live(mut a, small(), n, 3)) {
+                    .Ok(went) => assert went,
+                    .Err(e) => { let fine = e is .WontOpen { .. } && damaged && Drive.counts().writes == 0; if !fine { let _ = dbg("flush $flush, power $power, damaged $damaged: $e") }; assert fine },
+                }
+                Drive.cut(n + 1)
+                assert live(mut a, small(), n + 2, 3)?
+            }
+        }
+    }
+}
+
+/// Two or three openings in a row go wrong, each at another point: a flush fails and spoils what it was saving, and then the program is killed.
+/// So opening has to know which copy is sure to be there, and never write over that one first.
+test "errors: openings that go wrong one after another, each in its own way, lose nothing" (seed: u64) {
+    for i in 0u64..96 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let n = seed * 1000 + i
+            new_folder()?
+            let a = new_app()
+            assert live(mut a, small(), 5, 8)?
+            let rounds = 2 + n % 2
+            for k in 0u64..rounds {
+                let pick = stir(n * 13 + k)
+                let flush = 1 + pick % 3
+                // Each write is followed by its flush, so this is right after the one that fails, or a little later.
+                Drive.set_faults(Faults { flush, power: 2 * flush + 1 + pick / 3 % 3, shows_lost: true, spoils: true })
+                let _ = live(mut a, small(), 60 + k, 1)?
+                Drive.set_faults(Faults {})
+                Drive.all_let_go()
+            }
+            Drive.cut(n)
+            let went = live(mut a, small(), 90, 4)?
+            if !went { let _ = dbg("seed $n") }
+            assert went
+        }
+    }
 }
 
 /// The app starts and has a short day. False if the database didn't open.

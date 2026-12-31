@@ -33,15 +33,15 @@ priv enum RootFlaw {
     OneDamaged,
     /// It goes on from the last root that can be read, and the next one is only one newer.
     NoJump,
-    /// It writes over the last root that the first version of the store was sure of.
+    /// It takes roots from the first version of the store for its own. Then it writes over the last one that version was sure of.
     ForgetsTheOld,
     /// It gives up if a slot can't be written.
     NoMoves,
 }
 
-/// `turn` is the generation. 0 is an empty slot, and SPOILED is a damaged one.
+/// `turn` is the generation. 0 is an empty slot, and SPOILED is a damaged one. `old` is for one from the first version.
 @derive(Eq, Hash, Copy)
-priv struct RRoot { turn: u8, state: u8, copy: u8, doubt: u8 }
+priv struct RRoot { turn: u8, state: u8, copy: u8, doubt: u8, old: bool = false }
 
 priv const SPOILED: u8 = 255
 priv const NO_SLOT: u8 = 255
@@ -75,7 +75,6 @@ priv struct Roots {
     /// The root being written, where, and what `place_safely` keeps track of.
     root: RRoot,
     slot: u8,
-    first: u8,
     tried: u8,
     left: u8,
     /// Where the other copy goes next, while opening.
@@ -110,7 +109,7 @@ priv fn seen(w: Roots) -> Vec<hemolith.pages.Slot> {
         let r = w.slots[i].now
         out.push(if w.unreadable & bit(i) != 0 { .Unreadable } else if r.turn == 0 { .Empty } else if r.turn == SPOILED { .Damaged } else { .Valid { root: hemolith.pages.SavedRoot {
             generation: r.turn.to_u64(), number: r.state.to_u64(), names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST,
-            extra: extra_bytes(Extra { copy: r.copy.to_u64(), doubt: r.doubt.to_u64(), mark: hemolith.log.Mark { generation: 0, number: 0 }, known: Known { sizes: (0, 0), reached: 0 } }),
+            extra: extra_bytes(Extra { copy: r.copy.to_u64(), doubt: r.doubt.to_u64(), mark: hemolith.log.Mark { generation: 0, number: 0 }, known: Known { sizes: (0, 0), reached: 0 } }), rules: if r.old { 0 } else { RULES },
         } } })
     }
     out
@@ -121,7 +120,6 @@ priv fn go_down(mut w: Roots) {
     w.unreadable = 0
     w.root = RRoot { turn: 0, state: 0, copy: 0, doubt: 0 }
     w.slot = 0
-    w.first = 0
     w.tried = 0
     w.left = 0
     w.other = 0
@@ -133,11 +131,11 @@ priv fn go_down(mut w: Roots) {
 priv fn put(mut w: Roots, slot: Option<u64>) {
     let at = slot
     if at.is_none() {
-        at = place_for_copy(seen(w), w.root.turn.to_u64(), w.first.to_u64(), w.root.doubt.to_u64())
+        at = place_for_copy(seen(w), w.root.turn.to_u64(), w.root.doubt.to_u64(), w.tried.to_u64())
         w.root.copy += 1
     }
     let to = at ?? NO_SLOT.to_u64()
-    if at.is_none() || w.tried & bit(to) != 0 { if w.opening && !w.unlucky { w.fault = .GaveUp }; go_down(mut w); return }
+    if at.is_none() { if w.opening && !w.unlucky { w.fault = .GaveUp }; go_down(mut w); return }
     w.tried = w.tried | bit(to)
     w.root.doubt = w.root.doubt & ~bit(to)
     w.slot = to.to_u8()
@@ -174,8 +172,7 @@ priv fn try_open(mut w: Roots, m: RootDesign) {
     let swapped = m.flaw == .LowestFirst && !alone
     let place: Option<u64> = if alone || m.flaw == .NewPlaceEachTime { .None } else if swapped { .Some(other) } else { .Some(last) }
     w.other = (if swapped { last } else { other }).to_u8()
-    w.first = if m.flaw == .ForgetsTheOld { 0 } else { c.first.to_u8() }
-    w.root = RRoot { copy: c.newest.number.to_u8(), doubt: c.newest.doubt.to_u8(), ..root }
+    w.root = RRoot { copy: c.newest.number.to_u8() + (if missing { FURTHER.to_u8() } else { 0 }), doubt: c.newest.doubt.to_u8() | w.unreadable, ..root }
     start_put(mut w, .First, place, m.flaw)
 }
 
@@ -185,7 +182,6 @@ priv fn secured(mut w: Roots) { w.whole = 1u32 << w.root.state; w.stage = .Ready
 priv fn new_root(mut w: Roots, stage: Stage, new: bool, further: u8, flaw: RootFlaw) {
     if new { w.top += 1; w.states -= 1; w.whole = w.whole | 1u32 << w.top }
     w.root = RRoot { turn: w.root.turn + further, state: if new { w.top } else { w.root.state }, copy: 0, doubt: 0 }
-    w.first = 0
     start_put(mut w, stage, .Some(hemolith.pages.next_slot(seen(w))), flaw)
 }
 
@@ -236,20 +232,21 @@ impl verify.Model<Roots, Event> for RootDesign {
         let first = RRoot { turn: 1, ..empty }
         slots[0] = RSlot { now: first, disk: first, wet: false }
         let w = Roots {
-            slots, stage: .Down, fault: .None, unreadable: 0, unwritable: 0, whole: 1, top: 0, troubles: m.troubles, states: m.states, again: m.again, root: empty, slot: 0, first: 0, tried: 0, left: 0, other: 0,
+            slots, stage: .Down, fault: .None, unreadable: 0, unwritable: 0, whole: 1, top: 0, troubles: m.troubles, states: m.states, again: m.again, root: empty, slot: 0, tried: 0, left: 0, other: 0,
             opening: false, unlucky: false,
         }
         let .Some(FirstVersion { times, told }) = m.old else { out.push(w); return }
         let more = if told { times + 1 } else { times }
+        let old = m.flaw != .ForgetsTheOld
         // Seven good roots, and only the last one has its pages. Then a newer copy of that for each time, and nobody knows how those went.
-        for turn in 2u8..9 { let r = RRoot { turn, state: if turn == 8 { 1 } else { 0 }, copy: 0, doubt: 0 }; w.slots[(turn.to_u64() - 1) % SLOTS] = RSlot { now: r, disk: r, wet: false } }
+        for turn in 2u8..9 { let r = RRoot { turn, state: if turn == 8 { 1 } else { 0 }, copy: 0, doubt: 0, old }; w.slots[(turn.to_u64() - 1) % SLOTS] = RSlot { now: r, disk: r, wet: false } }
         w.whole = 2
         w.top = 1
         for lands in 0u32..choices(more.to_u64()) {
             let x = w.clone()
             let rest = lands
             for n in 0u8..more {
-                let r = RRoot { turn: 9 + n, state: 1, copy: if told && n > 0 { n - 1 } else { n }, doubt: 0 }
+                let r = RRoot { turn: 9 + n, state: 1, copy: if told && n > 0 { n - 1 } else { n }, doubt: 0, old }
                 let i = hemolith.pages.next_slot(seen(x))
                 x.slots[i] = RSlot { now: r, disk: match rest % 3 { 0 => x.slots[i].disk, 1 => r, _ => RRoot { turn: SPOILED, ..empty } }, wet: false }
                 rest = rest / 3

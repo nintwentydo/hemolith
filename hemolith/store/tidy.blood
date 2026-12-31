@@ -249,7 +249,7 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
     // A write may have saved the last root again since this tidy-up began, so look at these now.
     let (saved, known) = store.with_desk { mut d => (d.saved, Known { sizes: larger(d.known.sizes, log_sizes), reached: std.num.max(d.known.reached, mark.number) }) }
     let generation = saved.generation + 1
-    let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(Extra { copy: 0, mark, known }) }
+    let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(Extra { copy: 0, mark, known }), rules: RULES }
     write_twice(store, slots, root, s.log.is_none())?
     // Only now can the old root's pages be used again.
     store.with_desk { mut d =>
@@ -269,14 +269,14 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
 /// else, and everything before the root has been flushed. So then it's only this slot that's bad, and the root goes in another one.
 /// Otherwise a single bad place could keep the database from ever opening again.
 priv fn write_root(store: Core, slots: Vec<hemolith.pages.Slot>, root: hemolith.pages.SavedRoot, opening: bool) -> Copy needs { std.sys.Fs } fails { Error } {
-    place_safely(store, root, .Some(hemolith.pages.next_slot(slots)), Copy { number: 0, doubt: 0 }, 0, if opening { MOVES } else { 0 })?
+    place_safely(store, root, .Some(hemolith.pages.next_slot(slots)), Copy { number: 0, doubt: 0 }, if opening { MOVES } else { 0 })?
 }
 
 /// The same, in two slots. **Until both are safe, nothing may use the pages of the root before, or its part of the log.** The disk may not be
 /// able to read one of them later. If there were only one, opening would go on from the root before, whose pages may have other things in them.
 priv fn write_twice(store: Core, slots: Vec<hemolith.pages.Slot>, root: hemolith.pages.SavedRoot, opening: bool) needs { std.sys.Fs } fails { Error } {
     let first = write_root(store, slots, root, opening)?
-    let _ = place_safely(store, root, .None, first, 0, if opening { MOVES } else { 0 })?
+    let _ = place_safely(store, root, .None, first, if opening { MOVES } else { 0 })?
 }
 
 priv fn place_root(store: Core, slot: u64, root: hemolith.pages.SavedRoot) needs { std.sys.Fs } fails { Error } {
@@ -312,8 +312,10 @@ priv fn place_root(store: Core, slot: u64, root: hemolith.pages.SavedRoot) needs
 fn secure_root(store: Core) needs { std.sys.Fs } fails { Error } {
     let (slots, newest) = slots_now(store)?
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
-    let unreadable = slots.any({ s => s is .Unreadable })
-    if unreadable {
+    // A bit for each slot that can't be read.
+    let hidden: u64 = 0
+    for i in 0u64..slots.len() { if slots[i] is .Unreadable { hidden = hidden | 1u64 << i } }
+    if hidden != 0 {
         if [i for i in 0u64..slots.len() if slots[i] is .Unreadable | .Damaged].len() > 1 { fail Error.BadRoot }
         if hemolith.pages.check_saved(hemolith.pages.Uncached { file: store.data }, root).len() > 0 { fail Error.BadRoot }
     }
@@ -322,9 +324,11 @@ fn secure_root(store: Core) needs { std.sys.Fs } fails { Error } {
     // The first version could leave two with the same number, and then nothing says which of them was written first.
     let alone = copy_number(slots, last) == copy_number(slots, c.good[0])
     let other = if alone { last } else { c.good[c.good.len() - 2] }
-    let safe = place_safely(store, root, if alone { .None } else { .Some(last) }, c.newest, c.first, MOVES)?
-    let _ = place_safely(store, root, .Some(other), Copy { number: safe.number + 1, ..safe }, c.first, MOVES)?
-    if unreadable { save_as(store, store.with_desk({ mut d => d.known }), root.generation + FURTHER, true)? }
+    // The slot that can't be read may have another copy that never reached the disk. If it can be read next time, nothing may go by that one.
+    let start = if hidden != 0 { Copy { number: c.newest.number + FURTHER, doubt: c.newest.doubt | hidden } } else { c.newest }
+    let safe = place_safely(store, root, if alone { .None } else { .Some(last) }, start, MOVES)?
+    let _ = place_safely(store, root, .Some(other), Copy { number: safe.number + 1, ..safe }, MOVES)?
+    if hidden != 0 { save_as(store, store.with_desk({ mut d => d.known }), root.generation + FURTHER, true)? }
 }
 
 /// How often to try another slot while the database opens, if a copy can't be flushed. There's nearly always room for that many beside the
@@ -337,19 +341,18 @@ priv struct Copy { number: u64, doubt: u64 }
 
 /// Writes a root and flushes it, in `place` or in a slot that nothing needs. If that fails, it moves on to another slot up to `moves` times,
 /// and then the store stops. `c` is what to say in it, or what the copy before said if it needs a new place. Gives what it said in the end.
-priv fn place_safely(store: Core, root: hemolith.pages.SavedRoot, place: Option<u64>, c: Copy, first: u64, moves: u64) -> Copy needs { std.sys.Fs } fails { Error } {
+priv fn place_safely(store: Core, root: hemolith.pages.SavedRoot, place: Option<u64>, c: Copy, moves: u64) -> Copy needs { std.sys.Fs } fails { Error } {
     let (at, number, doubt) = (place, c.number, c.doubt)
     let tried: u64 = 0
     let why = Error.BadRoot
     for _ in 0u64..moves + 1 {
         if at.is_none() {
             let slots = hemolith.pages.read_slots(store.data) catch { e => fail page_error(e) }
-            at = place_for_copy(slots, root.generation, first, doubt)
+            at = place_for_copy(slots, root.generation, doubt, tried)
             number += 1
         }
         let .Some(slot) = at else { break }
         let bit = 1u64 << slot
-        if tried & bit != 0 { break }
         tried = tried | bit
         doubt = doubt & ~bit
         place_root(store, slot, numbered(root, number, doubt)?)?
@@ -365,31 +368,49 @@ priv fn place_safely(store: Core, root: hemolith.pages.SavedRoot, place: Option<
     fail why
 }
 
-/// Where another copy of the newest root can go before that root is certain. An empty or damaged slot if there is one, or else the oldest
-/// root that nothing needs. A slot in doubt only if there's no other.
+/// The rules that this version saves roots by: each new one goes in two slots. A copy of a root from the first version isn't a new one, so it
+/// goes on saying 0.
+const RULES: u32 = 1
+
+/// Where another copy of the newest root can go before that root is certain. Never a slot that has just been `tried`. It takes the first of
+/// these that there is:
 ///
-/// It can't be the root before, because that may be the last one that's really there. And there are two more. The first version of the store
-/// saved a newer root each time it opened after a flush that failed. The number that's now the copy's was how many of those there had been,
-/// so the last root that's sure to be on the disk is one more than that before the newest. Or it's two more, if the flush that failed first
-/// was for something new about the log, because then the first version started counting one too late. If the root before has two copies, it
-/// isn't one of those, and it's sure.
-priv fn place_for_copy(slots: Vec<hemolith.pages.Slot>, newest: u64, first: u64, doubt: u64) -> Option<u64> {
+/// 1. An empty or damaged slot that isn't in doubt.
+/// 2. The oldest root that can't matter any more.
+/// 3. A slot in doubt.
+/// 4. The oldest root that probably doesn't matter.
+/// 5. One of the two copies of a root.
+///
+/// **It can't be the root before,** because that may be the last one that's really there.
+///
+/// In a database from the first version it may even be an older one. That version saved a newer root in one slot each time it opened after a
+/// flush that failed. The number that's now the copy's was how many of those there had been, so the last root that's sure to be on the disk
+/// is one more than that before the newest. Or it's two more, if the flush that failed first was for something new about the log, because
+/// then it started counting one too late. So those stay too, for as long as the newest root or the one before is from the first version. It
+/// goes by both of them, because Linux may have forgotten the copy that has the first version's number.
+priv fn place_for_copy(slots: Vec<hemolith.pages.Slot>, newest: u64, doubt: u64, tried: u64) -> Option<u64> {
     let before: u64 = 0
     for s in slots { if s is .Valid { root } && root.generation < newest { before = std.num.max(before, root.generation) } }
     let keep = copies_of(slots, before).good
-    if keep.len() < 2 { for back in [first + 1, first + 2] { if newest > back { for i in copies_of(slots, newest - back).good { keep.push(i) } } } }
-    let best: Option<u64> = .None
-    let oldest = newest
-    for i in 0u64..slots.len() {
-        if doubt >> i & 1 == 1 { continue }
-        match slots[i] {
-            .Empty | .Damaged => return .Some(i),
-            .Valid { root } => if root.generation < oldest && !keep.any({ k => k == i }) { best = .Some(i); oldest = root.generation },
-            .Unreadable => {},
-        }
+    // Everything before this one is older than any that could be the last sure one.
+    let matters = newest
+    for generation in [newest, before] {
+        if generation == 0 || slots.any({ s => s is .Valid { root } && root.generation == generation && root.rules != 0 }) { continue }
+        let count = copies_of(slots, generation).first
+        matters = std.num.min(matters, generation.saturating_sub(count + 2))
+        for back in [count + 1, count + 2] { if generation > back { for i in copies_of(slots, generation - back).good { keep.push(i) } } }
     }
-    if best.is_some() { return best }
-    for i in 0u64..slots.len() { if doubt >> i & 1 == 1 && !(slots[i] is .Unreadable) && !keep.any({ k => k == i }) { return .Some(i) } }
+    // 0 if there's no root in it.
+    let ages = [if s is .Valid { root } { root.generation } else { 0 } for s in slots]
+    let free = [i for i in 0u64..slots.len() if tried >> i & 1 == 0 && !(slots[i] is .Unreadable)]
+    let sure = [i for i in free if doubt >> i & 1 == 0]
+    if sure.find({ i => ages[i] == 0 }) is .Some(i) { return .Some(i) }
+    let older = [i for i in sure if ages[i] < newest]
+    older.sort_by { a, b => ages[a].cmp(ages[b]) }
+    if older.find({ i => ages[i] < matters && !keep.contains(i) }) is .Some(i) { return .Some(i) }
+    if free.find({ i => doubt >> i & 1 == 1 && !keep.contains(i) }) is .Some(i) { return .Some(i) }
+    if older.find({ i => !keep.contains(i) }) is .Some(i) { return .Some(i) }
+    for k in 1u64..older.len() { if ages[older[k]] == ages[older[k - 1]] && ages[older[k]] != before { return .Some(older[k]) } }
     .None
 }
 
@@ -526,7 +547,7 @@ priv fn save_as(store: Core, known: Known, generation: u64, opening: bool) needs
     let (slots, newest) = slots_now(store)?
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
     let .Some(e) = read_extra(root.extra) else { fail Error.BadRoot }
-    let next = hemolith.pages.SavedRoot { generation, extra: extra_bytes(Extra { copy: 0, mark: e.mark, known }), ..root }
+    let next = hemolith.pages.SavedRoot { generation, extra: extra_bytes(Extra { copy: 0, mark: e.mark, known }), rules: RULES, ..root }
     if opening { write_twice(store, slots, next, true)? } else { let _ = write_root(store, slots, next, false)? }
     store.with_desk { mut d => d.known = known; d.saved = Saved { generation, ..d.saved } }
 }

@@ -66,6 +66,8 @@ pub struct SavedRoot {
     pub pages: u64,
     /// For the store: anything else it has to know when it opens. At most `SLOT_EXTRA` bytes.
     pub extra: Vec<u8>,
+    /// Also for the store: which rules it saved this root by. The first version of the store didn't say, and that's 0.
+    pub rules: u32 = 0,
 }
 
 pub enum Slot { Empty, Valid { root: SavedRoot }, Damaged, Unreadable }
@@ -75,6 +77,8 @@ pub const SLOT_EXTRA: u64 = PAGE / 2
 /// "HmR1"
 priv const SLOT: u32 = 0x3152_6D48
 priv const SLOT_START: u64 = 68
+/// Just before the checksum. The first version always had 0 there, and never looked.
+priv const SLOT_RULES: u64 = PAGE - 8
 priv const MOST: u64 = 1u64 << 62
 
 /// Saves a root in slot `slot`, 0 to 7. Only use one that `next_slot` gave, and only once every page it needs is safe.
@@ -90,7 +94,8 @@ pub fn write_slot(file: std.os.Fd, slot: u64, root: SavedRoot) needs { std.sys.F
     root.map.push_to(mut b)
     b.push_u16_le(root.extra.len().to_u16())
     b.push_bytes(root.extra)
-    b.resize_u8(PAGE - 4, 0)
+    b.resize_u8(SLOT_RULES, 0)
+    b.push_u32_le(root.rules)
     let sum = checksum(b)
     b.push_u32_le(sum)
     let page = slot % ROOT_SLOTS + 1
@@ -132,6 +137,7 @@ priv fn slot_from(b: Vec<u8>, slot: u64) -> Slot {
     .Valid { root: SavedRoot {
         generation, number, names, map, pages,
         extra: b.view_of()[SLOT_START..SLOT_START + len].to_vec(),
+        rules: std.bytes.load_u32_le(b, SLOT_RULES),
     } }
 }
 
