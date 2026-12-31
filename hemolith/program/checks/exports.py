@@ -19,6 +19,7 @@ what everything else is compared with, exactly:
   links      a link in every place where a command makes something. It has to leave what the link leads to alone
   in use     loads into a folder that someone uses for something else. It has to stay as it was
   warnings   what worked and still needs saying, such as a database with no tables
+  leftovers  files that an interrupted load left. The next load removes those, and nothing else
   own files  a changed byte in the server's own files. `check` has to notice, or nothing may be different
   killed     exports and loads killed at a random moment
   naming     loads killed while the new database gets its name, and just after the program says that it's done
@@ -870,6 +871,10 @@ def check_naming(server, export, rng, times):
     print(f"naming: (nothing there, all of it there) = {counts}")
 
 
+# The names are the ones at the top of this file.
+PARTS = [line.split("  ")[1] for line in __doc__.splitlines() if line.startswith("  ") and line[2] != " "]
+
+
 def main():
     options = argparse.ArgumentParser()
     options.add_argument("--program")
@@ -879,11 +884,14 @@ def main():
     options.add_argument("--only", default="")
     options.add_argument("--postgres")
     given = options.parse_args()
+    if not any(given.only in part for part in PARTS):
+        sys.exit(f"nothing here is called {given.only}")
     program = Path(given.program or build()).resolve()
     print(f"seed {given.seed}")
     rng = random.Random(given.seed)
 
     def wants(what):
+        assert what in PARTS
         return given.only in what
 
     with Real(program) as old:

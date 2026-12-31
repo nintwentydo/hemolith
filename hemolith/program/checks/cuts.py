@@ -302,7 +302,7 @@ def main():
     options.add_argument("--at-once", type=int, default=4)
     options.add_argument("--seed", type=int, default=1)
     given = options.parse_args()
-    if not any(given.only in kind for kind in ("setting up", "making", "removing", "serving")):
+    if not any(given.only in kind for kind in ("setting up", "making", "removing", "loading", "exporting", "new users", "serving")):
         sys.exit(f"nothing here is called {given.only}")
     program = Path(given.program or build()).resolve()
     problems = 0
