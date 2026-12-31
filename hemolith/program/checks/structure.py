@@ -12,6 +12,7 @@ What the rows should be is worked out here, in Python. It looks at five things:
 """
 
 import argparse
+import itertools
 import json
 import random
 import re
@@ -116,9 +117,22 @@ SLOW = [
 ]
 
 
+class TooSoon(Bad):
+    """Nothing went wrong, but a change was over before anyone could do much meanwhile."""
+
+
 def carry_on(program, a):
-    rng = random.Random(a.seed)
-    rows = some_rows(a.rows, rng)
+    """On a busy machine, a change can be over after two reads. Then it does everything again with more rows, up to four times as many."""
+    for more in (1, 2, 4):
+        try:
+            return carry_on_with(program, some_rows(more * a.rows, random.Random(a.seed)))
+        except TooSoon as e:
+            print(f"carry_on, with {more * a.rows} rows: {e}", flush=True)
+            last = e
+    raise last
+
+
+def carry_on_with(program, rows):
     with Real(program).start() as server:
         c = server.client(timeout=300)
         c.ask(ITEM)
@@ -144,7 +158,7 @@ def carry_on(program, a):
                 reads.append((began, time.monotonic()))
 
         def write():
-            mine, n = server.client(timeout=300), a.rows
+            mine, n = server.client(timeout=300), len(rows)
             while not over.is_set():
                 began = time.monotonic()
                 try:
@@ -168,12 +182,6 @@ def carry_on(program, a):
         for t in others:
             t.join()
         need(not wrong, f"{len(wrong)} went wrong, such as {wrong[:3]}")
-        for query, began, ended in changes:
-            inside = [e - b for b, e in reads if b >= began and e <= ended]
-            held = [e - b for b, e in writes if b < ended and e > began]
-            need(len(inside) >= 5, f"only {len(inside)} reads during {query}, which took {ended - began:.2f} s, so this shows nothing")
-            said.append(f"{ended - began:.2f} s with {len(inside)} reads (longest {max(inside):.2f} s), longest write {max(held):.2f} s: {query}")
-        need(len(added) >= 5, f"only {len(added)} writes, so this shows nothing")
         want = [[r["n"], r["amount"], r["name"], r["grade"]] for r in rows] + [[n, 5, None, "mid"] for n in added]
         need(c.ask("select n, amount, name, grade from Item order by n", row_limit=len(want) + 1)["rows"] == want, "the rows aren't what they were")
         need([n for n, in c.ask("select n from Other order by n")["rows"]] == added, "a write is missing or there twice")
@@ -182,6 +190,15 @@ def carry_on(program, a):
             need(c.value(f"select count(*) as c from Item where grade = '{grade}' and amount = 5") == sum(1 for _, amount, _, g in want if (amount, g) == (5, grade)), f"the index on grade is wrong for {grade}")
         need(c.value("select count(*) as c from Item where name = 'name 8'") == sum(1 for r in want if r[2] == "name 8"), "the index on name is wrong")
         need(not server.odd_lines(), server.odd_lines())
+        # Now that all of it is right, whether it shows anything.
+        for query, began, ended in changes:
+            inside = [e - b for b, e in reads if b >= began and e <= ended]
+            held = [e - b for b, e in writes if b < ended and e > began]
+            if len(inside) < 5 or not held:
+                raise TooSoon(f"only {len(inside)} reads and {len(held)} writes during {query}, which took {ended - began:.2f} s, so this shows nothing")
+            said.append(f"{ended - began:.2f} s with {len(inside)} reads (longest {max(inside):.2f} s), longest write {max(held):.2f} s: {query}")
+        if len(added) < 5:
+            raise TooSoon(f"only {len(added)} writes, so this shows nothing")
         return "\n    ".join([f"{len(reads)} reads and {len(writes)} writes", *said])
 
 
@@ -331,22 +348,24 @@ def cuts(program, a):
 
     failed = []
 
-    def several(seeds):
-        for seed in seeds:
+    # Where a cut lands is partly luck. So it goes on until each kind has happened, up to four times as many.
+    seeds, first = itertools.count(a.seed * 1000), a.seed * 1000
+
+    def several():
+        while (seed := next(seeds)) < first + a.cuts or not all(seen.values()) and not failed and seed < first + 4 * a.cuts:
             try:
                 one(seed)
             except BaseException as e:  # A server that doesn't start ends its thread with SystemExit, and nobody would hear of it.
                 failed.append(e)
 
-    seeds = [a.seed * 1000 + n for n in range(a.cuts)]
-    threads = [threading.Thread(target=several, args=(seeds[i::4],)) for i in range(4)]
+    threads = [threading.Thread(target=several) for _ in range(4)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
     if failed:
-        raise Bad(f"{len(failed)} of {a.cuts} went wrong, such as this one: {failed[0]!r}")
-    need(sum(seen.values()) == a.cuts and all(seen.values()), f"that's not enough of every kind to show anything: {seen}")
+        raise Bad(f"{len(failed)} of {len(failed) + sum(seen.values())} went wrong, such as this one: {failed[0]!r}")
+    need(sum(seen.values()) >= a.cuts and all(seen.values()), f"that's not enough of every kind to show anything: {seen}")
     return ", ".join(f"{n} {what}" for what, n in seen.items())
 
 
