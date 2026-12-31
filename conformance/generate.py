@@ -31,10 +31,11 @@ if "--reference" in sys.argv:       # mutants.py points this at a copy with a mi
 from conformance.compare import Loose, difference, key, rows_fit  # noqa: E402
 from conformance.databases import Postgres, SQLite, SqlError, decode, tables_from  # noqa: E402
 from conformance.reference import text as t  # noqa: E402
+from conformance.reference.check import Routes, Value  # noqa: E402
 from conformance.reference.database import Database, reply  # noqa: E402
 from conformance.reference.errors import Refused  # noqa: E402
-from conformance.reference.evaluate import Ranked  # noqa: E402
-from conformance.reference.values import to_json  # noqa: E402
+from conformance.reference.evaluate import Answer, Evaluator, Ranked, cut  # noqa: E402
+from conformance.reference.values import BOOLEAN, INT_MOST, to_json  # noqa: E402
 from conformance.reference.serve import cap_memory  # noqa: E402
 from conformance.reader import BadQuestion, Codes, known_codes  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
@@ -917,7 +918,49 @@ class Asked:
     changed: int = 0
     dump: dict | None = None
     blockers: list | None = None
-    at: int | None = None
+
+
+TOO_BIG = Value(BOOLEAN, 0, "", "boolean", None)      # An extra column: whether a row needs a walk whose total an int can't hold
+
+
+class EarlyStops(Evaluator):
+    """The reference, but `cheapest` only refuses a total that's too big if a program has to look at that pair. A program doesn't
+    have to if `where` drops the pair, or if the limit is full before it (cost-overflow). Everything else can still be refused."""
+    any_total = True
+
+    def value(self, node, frame):
+        if node is not TOO_BIG:
+            return super().value(node, frame)
+        routes = [f.rows[0].values for f in ([frame] if frame.group is None else frame.group)]
+        return any(sum(self.stored(link)[self.cost] for link in route["edges"]) > INT_MOST for route in routes)
+
+    def read(self, plan):
+        if not isinstance(plan.source, Routes) or plan.source.kind != "cheapest":
+            return super().read(plan)
+        self.cost = plan.source.cost
+        whole = replace(plan, columns=(*plan.columns, TOO_BIG), limit=None, offset=0)
+        ties = [[(tuple(row[:-1]), row[-1]) for row in members] for members, _ in super().read(whole).rows.groups]
+        if plan.distinct:       # A repeat of a row that's fine needs nothing.
+            fine = {row for tie in ties for row, big in tie if not big}
+            ties = [[(row, big) for row, big in tie if not (big and row in fine)] for tie in ties]
+        end = None if plan.limit is None else plan.limit and plan.offset + plan.limit
+        if end is None or end > sum(map(len, ties)):        # The limit never fills up, so it looks at everything where keeps.
+            pairs = super().read(replace(whole, total=False, group=(), having=None, columns=(TOO_BIG,), distinct=False, order=()))
+            if any(big for big, in pairs.rows.first()):
+                self.refuse(plan)
+        at, reached = 0, []
+        for tie in ties:
+            take, fits = len(tie) if end is None else min(len(tie), end - at), [row for row, big in tie if not big]
+            if take <= 0:
+                break
+            if take > len(fits):
+                self.refuse(plan)
+            reached.append(fits)
+            at += len(tie)
+        return Answer(plan.headings, tuple(c.type for c in plan.columns), cut(reached, plan.limit, plan.offset))
+
+    def refuse(self, plan):
+        raise Refused("number_overflow", "The lowest total of a pair is too big for an int.", plan.source.at)
 
 
 class Checks:
@@ -930,8 +973,9 @@ class Checks:
     def close(self):
         (self.engine or self.program or types.SimpleNamespace(close=lambda: None)).close()
 
-    def ask(self, case, text=None, rows=None):
-        db = Database(most_work=30_000)
+    def ask(self, case, text=None, rows=None, evaluator=Evaluator, most_work=30_000):
+        db = Database(most_work)
+        db.evaluator = evaluator
         db.open(case.schema, rows or case.rows)
         before = db.dump()
         try:
@@ -939,7 +983,7 @@ class Checks:
         except Refused as error:
             if db.dump() != before:
                 raise Different(f"It was refused with {error.code}, and the data still changed.", error.code) from None
-            return Asked(error.code, dump=before, blockers=error.blockers, at=error.at)
+            return Asked(error.code, dump=before, blockers=error.blockers)
         except Exception as error:      # Nothing a request says should ever get this far.
             raise Different(f"The reference broke: {error!r}", type(error)) from None
         return Asked(None, answer, changed, db.dump())
@@ -998,6 +1042,9 @@ class Checks:
         said = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
         code = str(error.get("code")) if "error" in got else None
+        if not code and asked.code == "number_overflow":        # It might not have had to look at what's too big.
+            spared = self.ask(case, evaluator=EarlyStops, most_work=300_000)
+            asked = asked if spared.code else spared
         if code == "not_built":
             return "skipped because the program hasn't built it"
         meanings = self.codes.meanings(code) if code else ()
@@ -1010,8 +1057,6 @@ class Checks:
         same = asked.code in meanings if code else asked.code is None
         other = set(meanings) - STATIC      # A request can break two rules once it runs, and these are the ones it could be.
         another = bool(code and asked.code and not same and asked.code not in STATIC and other)
-        if not code and asked.code == "number_overflow" and self.might_not_look(case, asked.at):
-            return "skipped because a program doesn't have to look at a pair whose lowest total is too big"
         if not same and not another:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}", (asked.code, code))
         if another and other == {"delete_blocked"} and not blockers_fit(error.get("blockers")):
@@ -1033,12 +1078,6 @@ class Checks:
         if type(got.get("changed")) is not int or got["changed"] != asked.changed:
             raise Different(f"The reference changed {asked.changed} rows, and the program gives {said}")
         return "agreed"
-
-    @staticmethod
-    def might_not_look(case, at):
-        """Whether `cheapest` is what failed here, and `where` or `limit` could spare a program that pair (cost-overflow)."""
-        return any(isinstance(s, t.Select) and s.source.kind == "cheapest" and s.source.at == at and (s.where or s.limit is not None)
-                   for s in t.parse(case.text))
 
     def compare_sql(self, case, asked):
         if asked.code not in (None, "not_one"):
@@ -1258,13 +1297,19 @@ def shrink(case, checks, first=None, seconds=20):
     return case, why
 
 
-def report(case, small, first, why):
-    """What was wrong, and which request it was first seen in. `why` is None if `shrink` couldn't make it happen again."""
+def report(case, small, first, why, again):
+    """What's wrong with the smallest request, and what was wrong with the `first` one. `why` is None if `shrink` couldn't make it
+    happen again, and `again` says how to make the first request again."""
+    lines = [why or first]
     if why is None:
-        return f"{first}\nThis is the whole request, because the same problem didn't come back when it was asked again."
-    if small is case:
-        return f"{why}\nThis is the whole request, because it couldn't be cut down."
-    return "\n".join([why, "It was cut down from this, which may have had more rows:", *(f"  {line}" for line in [*case.text.splitlines(), *first.splitlines()])])
+        lines.append("This is the whole request, because the same problem didn't come back when it was asked again.")
+    elif small is case:
+        lines.append("This is the whole request, because it couldn't be cut down.")
+    else:
+        lines += ["It was cut down from this:", *(f"  {line}" for line in case.text.splitlines())]
+    if why and (small is not case or why != first):
+        lines += ["What was wrong the first time:", *(f"  {line}" for line in first.splitlines())]
+    return "\n".join([*lines, f"To make the first request again, with its rows and parameters: {again}"])
 
 
 def as_question(case, why, seed):
@@ -1442,7 +1487,8 @@ def main(args=None):
                     return 1
                 outcomes["differed"] += 1
                 small, why = shrink(case, checks, kind_of(error))
-                print(as_question(small, report(case, small, str(error), why), options.seed) + "\n")
+                again = f"--seed {options.seed} --count {n + 1}, and the same --against. It's the last one."
+                print(as_question(small, report(case, small, str(error), why, again), options.seed) + "\n")
                 if found >= options.stop_after:
                     break
     except Different as error:      # The tables and rows themselves, so there's no question to print.

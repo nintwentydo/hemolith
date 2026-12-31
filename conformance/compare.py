@@ -193,30 +193,45 @@ def show(value):
 
 
 class Difference(str):
-    """How an answer differs, in words. `kind` is the same for two answers that are wrong in the same way."""
+    """How an answer differs, in words. `kind` is the same for two answers that are wrong in the same way. It's only worked
+    out when it's asked for, because pairing up a long answer is slow."""
     def __new__(cls, text, kind):
         made = super().__new__(cls, text)
-        made.kind = kind
+        made.work_out = kind
         return made
+
+    @property
+    def kind(self):
+        return self.work_out()
 
 
 def difference(columns, loose, actual):
     """Says how an answer differs, as briefly as it can, or gives None if it's right."""
     if not isinstance(actual.get("columns"), list) or not isinstance(actual.get("rows"), list):
-        return Difference("The reply has no columns or no rows.", "no rows")
+        return Difference("The reply has no columns or no rows.", lambda: "no rows")
     if actual["columns"] != [list(c) for c in columns]:
-        return Difference(f"The columns should be {show(columns)}, and they are {show(actual['columns'])}.", "other columns")
+        return Difference(f"The columns should be {show(columns)}, and they are {show(actual['columns'])}.", lambda: "other columns")
     types, rows = [t for _, t in columns], actual["rows"]
     if rows_fit(types, loose, rows):
         return None
+    return Difference(in_words(columns, loose, rows), lambda: kind_of_rows(types, loose, rows))
+
+
+def kind_of_rows(types, loose, rows):
     wanted = sum(take for _, take in loose.groups)
     if len(rows) != wanted:
-        kind = "too few rows" if len(rows) < wanted else "too many rows"
-    elif rows_fit(types, Loose.any_order([m for members, _ in loose.groups for m in members]), rows):
-        kind = "another order"
-    else:
-        kind = next(wrong_values(types, loose, rows), "other rows")
-    return Difference(in_words(columns, loose, rows), kind)
+        return "too few rows" if len(rows) < wanted else "too many rows"
+    if right_in_another_order(types, loose, rows):
+        return "another order"
+    return next(wrong_values(types, loose, rows), "other rows")
+
+
+def right_in_another_order(types, loose, rows):
+    """Each tie still has to give as many rows as it should, so a blank stands for each member it leaves out."""
+    ties = list(enumerate(loose.groups))
+    everyone = [(tie, m) for tie, (members, _) in ties for m in members]
+    given = [(None, row) for row in rows] + [(tie, None) for tie, (members, take) in ties for _ in range(len(members) - take)]
+    return pairs_up(everyone, given, lambda m, g: same_row(types, m[1], g[1]) if g[0] is None else m[0] == g[0])
 
 
 def wrong_values(types, loose, rows):
