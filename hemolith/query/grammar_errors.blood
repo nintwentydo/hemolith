@@ -668,9 +668,24 @@ priv fn links_filtered(mut p: Parser) -> Stop {
 
 /// Something that doesn't fit after the last thing in `paths(...)`, `reachable(...)` and so on.
 @cold
-priv fn after_graph(mut p: Parser) -> Stop {
+priv fn after_graph(mut p: Parser, kind: Word) -> Stop {
     if at_word(p, .Where) { return links_filtered(mut p) }
+    if at_kind(p, .Comma) && look(p, 1).kind is .Integer | .Parameter && kind is .Paths | .Reachable | .Shortest {
+        return extra_steps(mut p, kind)
+    }
     not_closed(mut p, ")")
+}
+
+/// `paths(T, 1, 3)` and `reachable(T, 3)`. There's no correction, because taking the number out would
+/// find other routes than the writer asked for.
+@cold
+priv fn extra_steps(mut p: Parser, kind: Word) -> Stop {
+    let number = look(p, 1)
+    let span = joined(span_of(peek(p)), span_of(number))
+    if kind == .Paths {
+        return stop(mut p, .BadFunctionUse, span, "paths takes one number, and finds routes with exactly that many steps. Send a request for each length you want.", .None)
+    }
+    stop(mut p, .BadFunctionUse, span, "${word_text(kind)} doesn't take a number of steps. After the brackets, write where hops <= ${token_text(p, number)}.", .None)
 }
 
 /// A dot after a table's name, as in `public.Warehouse`.
