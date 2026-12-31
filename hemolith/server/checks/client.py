@@ -293,8 +293,11 @@ def build(source=WORKSPACE, into=None, release=True):
     """Builds the stand-in and gives back where it is."""
     into = Path(into or tempfile.mkdtemp(prefix="hemolith-stand-in-", dir=os.environ.get("CHECK_FOLDER"))) / "stand_in"
     how = ["--release"] if release else []
+    # A busy machine can need minutes for this. So the time limit that a script gives itself stands still meanwhile.
+    left = signal.alarm(0)
     made = subprocess.run(["blood", "--db", str(into.parent / "db"), "build", *how, "hemolith/server/stand_in", "-o", str(into)],
                           cwd=source, capture_output=True, text=True, timeout=300)
+    signal.alarm(left)
     if made.returncode:
         raise SystemExit(f"The stand-in didn't build:\n{made.stdout}{made.stderr}")
     return into

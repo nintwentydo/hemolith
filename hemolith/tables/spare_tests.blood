@@ -1,0 +1,393 @@
+/// The structure that sessions share. Each test is about one way that somebody could get the wrong one.
+namespace hemolith.tables
+
+/// Opens this many sessions at once. All of them have to see what's saved in the moment they read, and that has to be `wanted`. When
+/// they're all open, they have to share one structure.
+priv fn check_shared(db: Database, wanted: hemolith.schema.Schema, count: u64) needs { std.sys.Fs } fails { Error, hemolith.schema.Error } { open_more(db, wanted, count, 0)? }
+
+priv fn open_more(db: Database, wanted: hemolith.schema.Schema, count: u64, open: u64) needs { std.sys.Fs } fails { Error, hemolith.schema.Error } {
+    if open == count {
+        assert holders(db) > count
+        return
+    }
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    check_moment(m)?
+    assert hemolith.schema.save(m.schema())? == hemolith.schema.save(wanted)?
+    open_more(db, wanted, count, open + 1)?
+}
+
+/// A moment's structure has to be the one that's saved in it. This works that one out again to compare.
+priv fn check_moment(m: Moment) needs { std.sys.Fs } fails { Error, hemolith.schema.Error } {
+    let meta = m.snapshot.tree(META) catch { e => fail read_error(page_fault(e)) }
+    let fresh = load_plan({ key, mut out => try meta.get(key, mut out) }) catch { e => fail read_error(e) }
+    assert hemolith.schema.save(m.schema())? == hemolith.schema.save(fresh.schema)?
+    m.s.plan.with { plan =>
+        assert plan.number == fresh.number
+        assert [(x.number, x.tree, x.parts.len()) for x in plan.indexes] == [(x.number, x.tree, x.parts.len()) for x in fresh.indexes]
+        assert [(t.number, t.version, t.slots.len()) for t in plan.tables] == [(t.number, t.version, t.slots.len()) for t in fresh.tables]
+    }
+}
+
+test "layer: once any change to the structure is saved, no session gets the kept one from before it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let db = open("/db", small())?
+        defer db.close()
+        // What it should be, worked out without the database.
+        let own = hemolith.schema.Schema.new()
+        let by_n = hemolith.schema.NewIndexField { name: "n" }
+        let steps: Vec<hemolith.schema.Change> = [
+            new_table("A", [int_field("n"), text_field("words")], [], .None),
+            new_table("B", [ref_field("a", ["A"], .Restrict)], [], .None),
+            .AddField { table: "A", field: int_field("more") },
+            new_index("A", ["n"]),
+            .AddUnique { table: "A", unique: hemolith.schema.NewUnique { fields: ["more"] } },
+            .RenameField { table: "A", field: "n", to: "m" },
+            .RenameField { table: "A", field: "m", to: "n" },
+            .DropIndex(.On { table: "A", fields: [by_n] }),
+            .DropRule { table: "A", rule: .Unique(["more"]) },
+            .SetOnDelete { table: "B", field: "a", rule: .Cascade },
+            .DropField { table: "A", field: "words" },
+            .RenameTable { table: "A", to: "C" },
+            .DropTable("B"),
+            new_table("B", [int_field("n")], [], .None),
+        ]
+        for i in 0..steps.len() {
+            // Four are kept with the old one, and then six ask at once.
+            if i > 0 { check_shared(db, own, 4)? }
+            {
+                let s = db.open_session()?
+                defer s.close()
+                restructure_now(mut s, [steps[i].clone()])?
+            }
+            own = hemolith.schema.apply(own, [steps[i].clone()], 777)?.schema
+            check_shared(db, own, 6)?
+        }
+    }
+}
+
+test "layer: a change to the structure that's undone, or that the disk had no room for, is never kept" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+        defer db.close()
+        for is_full in [false, true] {
+            let old = hemolith.schema.Schema.new()
+            {
+                let s = db.open_session()?
+                defer s.close()
+                let m = s.start()?
+                defer m.close()
+                old = m.schema()
+                let number = m.structure().number
+                let applied = hemolith.schema.apply(old, [new_table("U", [int_field("n")], [], .None), new_index("T", ["body"])], 777)?
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})?
+                    if is_full {
+                        for i in 1u64..400 { let _ = put_row(applied.schema, "T", i, [("body", .Text("x".repeat(1000)))])? }
+                        Shaker.fill(true)
+                        let done = try save_it()
+                        Shaker.fill(false)
+                        assert done is .Err(.Failed(e)) && e.code == "disk_full"
+                    }
+                    // Nobody else sees it before it's undone either.
+                    assert newest_number(db) == number
+                    check_shared(db, old, 3)?
+                    hemolith.run.Changes.undo()
+                }
+                assert newest_number(db) == number
+                check_moment(m)?
+                check_shared(db, old, 3)?
+            }
+            // The session that made the change has left what it had, too.
+            check_shared(db, old, 5)?
+            // The next change is another one. If it had the same number, a kept one from before could pass for it.
+            let other = if is_full { new_table("X", [int_field("n")], [], .None) } else { new_table("W", [int_field("n")], [], .None) }
+            {
+                let s = db.open_session()?
+                defer s.close()
+                restructure_now(mut s, [other.clone()])?
+            }
+            check_shared(db, hemolith.schema.apply(old, [other], 777)?.schema, 6)?
+        }
+    }
+}
+
+test "layer: a database that's made again in the same place, or open next to another one, gets nothing from the other" {
+    // Both are made the same way, so their structures have the same number.
+    let numbers: Vec<u64> = []
+    for name in ["Old", "New"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let db = database_of([new_table(name, [int_field("n")], [], .None)])?
+            defer db.close()
+            let own = hemolith.schema.apply(hemolith.schema.Schema.new(), [new_table(name, [int_field("n")], [], .None)], 777)?.schema
+            check_shared(db, own, 5)?
+            check_shared(db, own, 7)?
+            let s = db.open_session()?
+            defer s.close()
+            let m = s.start()?
+            defer m.close()
+            numbers.push(m.structure().number)
+        }
+    }
+    assert numbers[0] == numbers[1]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let one = database_of([new_table("One", [int_field("n")], [], .None)])?
+        defer one.close()
+        create("/two", small())?
+        let two = open("/two", small())?
+        defer two.close()
+        {
+            let s = two.open_session()?
+            defer s.close()
+            restructure_now(mut s, [new_table("Two", [int_field("n")], [], .None)])?
+        }
+        for _ in 0..2 {
+            for name in ["One", "Two"] {
+                let own = hemolith.schema.apply(hemolith.schema.Schema.new(), [new_table(name, [int_field("n")], [], .None)], 777)?.schema
+                if name == "One" { check_shared(one, own, 5)? } else { check_shared(two, own, 5)? }
+            }
+        }
+        // What it would look like if they did share. The numbers are the same, so nothing but the separate lists keeps them apart, and the
+        // checks above do show something.
+        let theirs = one.newest.with { mut newest => newest.share() }
+        std.sync.Shared.release(two.newest.with { mut newest => std.mem.replace(mut newest, move theirs) })
+        let s = two.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        assert m.schema().table_named("One").is_some() && m.schema().table_named("Two").is_none()
+    }
+}
+
+test "layer: a request that began before a change keeps the old structure with the old rows, and new ones get both new" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("a"), int_field("b")], [], .None)])?
+        defer db.close()
+        {
+            let s = db.open_session()?
+            defer s.close()
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "T", 1, [("a", .Int(1)), ("b", .Int(2))])?
+                save_it()?
+            }
+        }
+        let early = db.open_session()?
+        defer early.close()
+        for round in 0..3u64 {
+            let before = early.start()?
+            defer before.close()
+            let old_rows = provide { Tables.Stored(before) } { rows_text(before.schema(), "T")? }
+            {
+                // The two fields swap their names, and the row gets another value.
+                let s = db.open_session()?
+                defer s.close()
+                restructure_now(mut s, [.RenameField { table: "T", field: "a", to: "c" }, .RenameField { table: "T", field: "b", to: "a" }, .RenameField { table: "T", field: "c", to: "b" }])?
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    change_it(m.schema(), "T", 1, [("a", .Int(round.to_i64() * 10 + 5)), ("b", .Int(7))])?
+                    save_it()?
+                }
+            }
+            // The session that made the change has given the new structure back by now, and the early one still has the old rows.
+            check_moment(before)?
+            assert (provide { Tables.Stored(before) } { rows_text(before.schema(), "T")? }) == old_rows
+            {
+                let known = hemolith.run.Structure.unknown()
+                provide { Tables.Stored(before) } { hemolith.run.Rows.structure(mut known)? }
+                assert known.id == before.structure() && hemolith.schema.save(known.schema)? == hemolith.schema.save(before.schema())?
+            }
+            for _ in 0..3 {
+                let s = db.open_session()?
+                defer s.close()
+                let m = s.start()?
+                defer m.close()
+                check_moment(m)?
+                let new_rows = provide { Tables.Stored(m) } { rows_text(m.schema(), "T")? }
+                assert new_rows.len() == 1 && new_rows != old_rows
+                assert new_rows[0].contains("a=${round * 10 + 5}") && new_rows[0].contains("b=7")
+            }
+        }
+    }
+}
+
+/// The number of the structure that new sessions start with.
+priv fn newest_number(db: Database) -> u64 { db.newest.with { mut newest => newest.with { p => p.number } } }
+
+/// How many hold on to that one. The database itself is one of them.
+priv fn holders(db: Database) -> u64 { db.newest.with { mut newest => newest.strong_count() } }
+
+test "layer: all sessions share one structure, and an old one goes with the last session that has it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        assert names_now(db)?.0 == ["T"] && holders(db) == 1
+        let old = db.newest.with { mut newest => newest.share() }
+        defer std.sync.Shared.release(move old)
+        {
+            let (one, two, three) = (db.open_session()?, db.open_session()?, db.open_session()?)
+            defer one.close()
+            defer two.close()
+            defer three.close()
+            // They have it before they start, and starting doesn't make another.
+            assert holders(db) == 5
+            for _ in 0..3 {
+                let (a, b, c) = (one.start()?, two.start()?, three.start()?)
+                defer a.close()
+                defer b.close()
+                defer c.close()
+                assert holders(db) == 5
+            }
+            {
+                let before = one.start()?
+                defer before.close()
+                restructure_now(mut three, [.RenameTable { table: "T", to: "U" }])?
+                // Nobody has read the new one yet.
+                assert newest_number(db) == before.structure().number && holders(db) == 5
+                {
+                    let after = two.start()?
+                    defer after.close()
+                    // The new one belongs to the database and that session. The old one still has two sessions, and this test.
+                    assert after.schema().table_named("U").is_some() && holders(db) == 2 && old.strong_count() == 3
+                    check_moment(before)?
+                }
+            }
+            let (a, b) = (one.start()?, three.start()?)
+            defer a.close()
+            defer b.close()
+            // Neither had to work it out again.
+            assert a.schema().table_named("U").is_some() && b.schema().table_named("U").is_some() && holders(db) == 4
+            // Nobody but this test has the old one now.
+            assert old.strong_count() == 1
+        }
+        assert holders(db) == 1
+    }
+}
+
+test "layer: the structure for new sessions is only ever replaced by a newer one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let early = db.open_session()?
+        defer early.close()
+        let before = early.start()?
+        defer before.close()
+        let old = before.structure().number
+        {
+            let s = db.open_session()?
+            defer s.close()
+            restructure_now(mut s, [.RenameTable { table: "T", to: "U" }])?
+        }
+        assert names_now(db)?.0 == ["U"]
+        let new = newest_number(db)
+        assert new > old
+        // Someone who read the old moment just before the change, and only now looks for its structure. It has to get the old one.
+        {
+            let .Some(plan) = newer_plan(db, before.snapshot, 0)? else { assert false; return }
+            defer std.sync.Shared.release(move plan)
+            assert plan.with { p => p.number == old && p.schema.table_named("T").is_some() }
+        }
+        assert newest_number(db) == new
+        // Two sessions that worked out the new one at the same time end up with the same one.
+        {
+            let same = share_plan(db, Plan { number: new, ..Plan.nothing() })
+            defer std.sync.Shared.release(move same)
+            assert holders(db) == 2 && same.with { p => p.schema.table_named("U").is_some() }
+        }
+        {
+            let newer = share_plan(db, Plan { number: new + 1, ..Plan.nothing() })
+            defer std.sync.Shared.release(move newer)
+            assert holders(db) == 2 && newest_number(db) == new + 1
+        }
+    }
+}
+
+/// Each version of the table has its number in its name and in its only row. This reads until it has seen the last one.
+priv fn read_versions(db: Database, confirmed: std.sync.Atomic<u64>, start: Start) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError } {
+    let last = 2u64
+    while last < LAST_VERSION {
+        let least = confirmed.load(.Acquire)
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let n = m.structure().number
+        // Never older than one that was confirmed before it began.
+        if n < least || n < last { return false }
+        last = n
+        let known = hemolith.run.Structure.unknown()
+        provide { Tables.Stored(m) } {
+            hemolith.run.Rows.structure(mut known)?
+            if known.id != m.structure() || known.schema.table_named("Table$n").is_none() { return false }
+            if rows_text(known.schema, "Table$n")? != ["1 n=$n"] { return false }
+        }
+        start.go()
+    }
+    true
+}
+
+priv const LAST_VERSION: u64 = 102
+
+/// Holds the changes back until a session has read the first version.
+priv struct Start { latch: std.sync.Latch, is_gone: std.sync.Atomic<bool> }
+
+priv fn Start.go(s: Start) { if !s.is_gone.swap(true, .AcqRel) { s.latch.count_down() } }
+
+test "layer: threads that open and close sessions always see the structure and the rows of one version" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let db = database_of([new_table("Table2", [int_field("n")], [], .None)])?
+        defer db.close()
+        {
+            let s = db.open_session()?
+            defer s.close()
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "Table2", 1, [("n", .Int(2))])?
+                save_it()?
+            }
+        }
+        let confirmed = std.sync.Atomic.new<u64>(2)
+        let start = Start { latch: std.sync.Latch.new(1), is_gone: std.sync.Atomic.new(false) }
+        scope {
+            let readers = fork {
+                std.tasks.par_map([1u64, 2, 3, 4]) { _ =>
+                    let is_right = read_versions(db, confirmed, start) ?? false
+                    // It could have stopped before it read anything.
+                    start.go()
+                    is_right
+                }
+            }
+            start.latch.wait()
+            let done: Option<()> = try {
+                for n in 3u64..LAST_VERSION + 1 {
+                    let s = db.open_session()?
+                    defer s.close()
+                    let m = s.start()?
+                    defer m.close()
+                    provide { Tables.Stored(m) } {
+                        begin_now()?
+                        let next = restructure_here([.RenameTable { table: "Table${n - 1}", to: "Table$n" }])?
+                        change_it(next.schema, "Table$n", 1, [("n", .Int(n.to_i64()))])?
+                        save_it()?
+                        confirmed.store(n, .Release)
+                    }
+                }
+            }
+            // If a change failed, the last version never comes, so this stops the readers.
+            if done.is_none() { confirmed.store(std.u64.MAX, .Release) }
+            assert std.tasks.Task.join_ok(move readers) == [true, true, true, true]
+            assert done.is_some()
+        }
+        assert names_now(db)?.0 == ["Table102"]
+    }
+}
