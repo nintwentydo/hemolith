@@ -391,13 +391,14 @@ priv fn cut_refusals(watch: TablesWatch) needs { std.sys.Random } fails { ReadEr
                     cut_short_at(watch, .KeepRefusal, 1, what)
                     let said = send_cut(store, watch, text, .Some(test_key(1, 1)))
                     // Once it's on record, a write that ran would have found it before it got here. The check doesn't look.
-                    let wanted = if is_kept && code == "unique_clash" { code.clone() } else { "not this time: $cut" }
-                    if said != wanted { dbg("$text, $what: $said, not $wanted") }
-                    assert said == wanted
+                    let as_expected = if is_kept && code == "unique_clash" { said == code } else { said == "not this time: $cut" }
+                    if !as_expected { dbg("$text, $what, kept before: $is_kept: $said") }
+                    assert as_expected
                     assert say(store, mend, Params.new(), anything).starts_with("changed 1")
                     for _ in 0..2 {
                         reset_watch(watch)
-                        assert send_cut(store, watch, text, .Some(test_key(1, 1))) == (if is_kept { code.clone() } else { "changed 1" })
+                        let again = send_cut(store, watch, text, .Some(test_key(1, 1)))
+                        assert if is_kept { again == code } else { again == "changed 1" }
                     }
                     assert say(store, "select count(*) as n from Shop", Params.new(), anything) == "changed 0 n | ${if is_kept { "0" } else { "1" }}"
                 }
