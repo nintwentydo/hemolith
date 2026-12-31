@@ -101,6 +101,9 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
         fail refuse(mut c, .UnknownField, at, "'${said(q, base.at)}' is ${a_type(q, base)}, so it has no '${name.text}'.")
     }
     let is_id = name.text == "id"
+    if is_id && q.may_restructure {
+        for i in 0..tables.len() { if hides(q, tables[i]) { fail out_of_sight(mut c, q, at) } }
+    }
     if tables.len() != 1 && is_id && !c.in_rule {
         for i in 0..tables.len() { might_name(mut c, tables[i]) }
         // It holds the table and the ID itself, so this reads as little as the ID of any other reference.

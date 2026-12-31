@@ -119,6 +119,8 @@ priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.
     let request = given.request
     let steps: Vec<Step> = []
     let next: Option<hemolith.schema.Schema> = .None
+    // The numbers of tables that something points at, and a later statement makes.
+    let expected: Vec<u32> = []
     let at: u64 = 0
     while at < request.statements.len() {
         look(mut c, LOOK_PER_EXPRESSION)?
@@ -127,12 +129,14 @@ priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.
         let newer: Option<hemolith.schema.Schema> = .None
         {
             let latest: view hemolith.schema.Schema = if next is .Some(made) { made } else { given.everything }
-            let q = Asked { everything: latest, ..given }
+            // Only a login that can change the structure gets as far as having any, and nothing is hidden from it.
+            let hidden: [u32] = if expected.is_empty() { given.hidden } else { expected }
+            let q = Asked { everything: latest, hidden, ..given }
             if is_structure(request.statements[at]) {
                 // Commands that follow each other are made together, so new tables can point at each other.
                 let end = at + 1
                 while end < request.statements.len() && is_structure(request.statements[end]) { end += 1 }
-                let step = structure(mut c, q, request.statements[at..end])?
+                let step = structure(mut c, q, request.statements[at..end], request.statements[end..])?
                 newer = .Some(step.next.clone())
                 steps.push(.Structure(move step))
                 at = end
@@ -141,8 +145,13 @@ priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.
                 at += 1
             }
         }
-        if newer.is_some() { next = move newer }
+        if newer.is_some() {
+            next = move newer
+            if next is .Some(made) { expected = expected_tables(made) }
+        }
     }
+    // A later statement makes each of them, so there can't be one left. It couldn't be loaded again if there were.
+    if !expected.is_empty() { fail refuse(mut c, .Unsupported, NOWHERE, "This request points at a table that it never makes.") }
     (steps, next)
 }
 

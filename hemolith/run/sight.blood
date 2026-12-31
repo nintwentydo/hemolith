@@ -9,6 +9,9 @@
 // - A reference in a table it can read, to one it can't. The field is there, and so is its value. What it
 //   points at has no name, and nothing can follow it.
 // - A delete that would reach a hidden table, or that rows in one stand in the way of.
+//
+// Nothing is hidden from a login that can change the structure. When it points at a table and only makes it further on
+// in the request, that table is what's kept out of sight until then.
 namespace hemolith.run
 
 priv fn hides(q: Asked, table: u32) -> bool { has_number(q.hidden, table) }
@@ -113,13 +116,14 @@ priv fn reaches(kind: hemolith.value.FieldType, table: u32) -> bool {
 
 /// What to call a table in a message.
 priv fn seen_name(q: Asked, number: u32) -> str {
-    if hides(q, number) { "hidden table" } else { table_name(q.everything, number) }
+    if hides(q, number) && !q.may_restructure { "hidden table" } else { table_name(q.everything, number) }
 }
 
 /// Refuses to follow something into a table that isn't in sight.
 @cold
 priv fn out_of_sight(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop {
-    refuse(mut c, .UnknownTable, at, "'${said(q, at)}' leads to a table that this login can't use.")
+    let why = if q.may_restructure { "that this request hasn't made yet" } else { "that this login can't use" }
+    refuse(mut c, .UnknownTable, at, "'${said(q, at)}' leads to a table $why.")
 }
 
 // --- Who may do what ---

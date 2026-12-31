@@ -11,7 +11,8 @@ priv struct Asked {
     priv text: [u8],
     /// The whole structure. Only `sight.blood` looks for tables in it, because of what's hidden.
     priv everything: view hemolith.schema.Schema,
-    /// The tables that the login behind the request can't use at all. Usually there are none.
+    /// The tables that the login behind the request can't use at all. Usually there are none. For one that can
+    /// change the structure, it's the tables that this request points at and hasn't made yet.
     priv hidden: [u32],
     priv may_restructure: bool,
     priv params: view Params,
