@@ -104,6 +104,9 @@ def read_items(page):
                 page.items.append(Item("comment", at, found[2], found[1]))
             else:
                 page.problems.append((at, f"the check doesn't know this comment: {plain}"))
+                while "-->" not in lines[i] and i + 1 < len(lines):
+                    i += 1
+                page.items.append(Item("comment", i + 1, plain, "unknown"))
             i += 1
             continue
         if plain.startswith("|"):
@@ -226,6 +229,12 @@ def read(name, text):
     while i < len(items):
         item = items[i]
         i += 1
+        if item.kind == "comment" and item.name == "unknown":
+            # It could have been meant to say that the block mustn't be run.
+            if i < len(items) and items[i].kind == "fence" and items[i].line == item.line + 1:
+                page.problems.append((items[i].line, "this block wasn't run, because of the comment above it"))
+                i += 1
+            continue
         if item.kind == "comment" and item.name in ("to", "not run"):
             if i == len(items) or items[i].kind not in ("fence", "comment") or items[i].line != item.line + 1:
                 page.problems.append((item.line, "there's no block on the next line for this comment"))

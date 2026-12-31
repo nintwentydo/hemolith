@@ -430,9 +430,11 @@ def is_ignored(path):
     return subprocess.run(["git", "-C", str(WORKSPACE), "check-ignore", "-q", str(path)], capture_output=True).returncode == 0
 
 
-def check_links(path, text, report, root):
-    """`root` is the folder that stands for docs/, which can be somewhere else while the pages are being written."""
+def check_links(path, text, report):
+    """While pages are being written they can be in a folder somewhere else, and then that folder stands for docs/."""
     docs, away = WORKSPACE / "docs", 0
+    is_here = WORKSPACE in path.parents
+    place = path if is_here else docs / path.name
     for link in LINK.finditer(without_code(text)):
         target, line = next(part for part in link.groups() if part is not None), text.count("\n", 0, link.start()) + 1
         if re.match(r"(https?|mailto):", target):
@@ -442,10 +444,9 @@ def check_links(path, text, report, root):
         if not target or re.match(r"[a-z]+:|/", file):
             report.problem(line, f"this link can't work: ({target})")
             continue
-        # Where it would lead once the page is in docs/.
-        there = Path(os.path.normpath((docs / path.relative_to(root)).parent / file)) if file else docs / path.relative_to(root)
-        real = root / there.relative_to(docs) if docs in there.parents or there == docs else there
-        if WORKSPACE not in there.parents or not real.exists() or is_ignored(real) and root == docs:
+        there = Path(os.path.normpath(place.parent / file)) if file else place
+        real = path.parent / there.relative_to(docs) if not is_here and there.is_relative_to(docs) else there
+        if not there.is_relative_to(WORKSPACE) or not real.exists() or is_ignored(real):
             report.problem(line, f"this link leads nowhere: ({target})")
         elif anchor and real.suffix == ".md" and anchor not in anchors(real):
             report.problem(line, f"{real.name} has no heading for this link: ({target})")
@@ -475,11 +476,11 @@ def check_words(text, report):
             report.problem(text.count("\n", 0, m.start()) + 1, "this line has one of the PRIVATE_WORDS")
 
 
-def check(path, page, report, root, entries):
+def check(path, page, report, entries):
     """Everything about one page that doesn't need a server."""
     checks = {"server.md": lambda: check_settings(page, report), "http.md": lambda: check_limits(page, report), "errors.md": lambda: check_codes(page, report, entries)}
     if path.name in checks:
         checks[path.name]()
     check_lists(page, report)
-    check_links(path, page.text, report, root)
+    check_links(path, page.text, report)
     check_words(page.text, report)

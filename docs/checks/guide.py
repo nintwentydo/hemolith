@@ -454,11 +454,11 @@ class Session:
             self.shell.close()
 
 
-def check_page(path, name, program, template, parts, root, entries):
+def check_page(path, name, program, template, parts, entries):
     """Everything about one page, on a server of its own."""
     page = pages.read(name, path.read_text())
     report = Report(name)
-    facts.check(path, page, report, root, entries)
+    facts.check(path, page, report, entries)
     for line, what in page.problems:
         report.problem(line, what)
     for line, kind, reason in page.not_run:
@@ -551,14 +551,15 @@ def main():
     options.add_argument("--reference", type=Path, default=WORKSPACE, help="a folder with another conformance/ in it, to give the second opinion")
     options.add_argument("pages", nargs="*", type=Path, metavar="PAGE")
     given = options.parse_args()
-    docs = WORKSPACE / "docs"
-    paths = [p.resolve() for p in given.pages] or sorted(p for p in docs.rglob("*.md") if CHECKS not in p.parents)
+    paths = [p.resolve() for p in given.pages] or sorted(p for p in (WORKSPACE / "docs").rglob("*.md") if CHECKS not in p.parents)
     if not paths:
         sys.exit("PROBLEM  there are no pages to check")
     with_refusals = not given.pages or refusals.CODES in paths
     paths = [p for p in paths if p != refusals.CODES]
     entries = refusals.read(refusals.CODES.read_text())
     program = given.program or build()
+    if not given.program:
+        print(f"note     this took a while, so next time say --program {program}", flush=True)
     parts = second.load(given.reference), json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text())
     if not os.environ.get("PRIVATE_WORDS"):
         print("note     PRIVATE_WORDS isn't set, so nobody looked for private names")
@@ -567,7 +568,7 @@ def main():
         loaded = load_sample(program, template) if with_refusals else None
         try:
             jobs = [pool.submit(check_whole, paths)] if not given.pages else []
-            jobs += [pool.submit(check_page, p, name(p), program, template, parts, docs if docs in p.parents else p.parent, entries) for p in paths]
+            jobs += [pool.submit(check_page, p, name(p), program, template, parts, entries) for p in paths]
             if with_refusals:
                 jobs.append(pool.submit(check_refusals, program, loaded, entries, name(refusals.CODES)))
                 jobs += [pool.submit(check_refusal, program, loaded, entry, name(refusals.CODES)) for entry in entries if refusals.has_own_server(entry)]
@@ -581,8 +582,11 @@ def main():
         finally:
             if loaded:
                 shutil.rmtree(loaded.folder)
-    said = ", ".join(f"{n} {what}" for what, n in counts.items())
-    print(f"{len(paths)} pages, {said or 'nothing to run'}, {problems} problems")
+    # A json request for something else than a query, such as making a user, has nothing to compare, so it isn't in here.
+    checked = counts.pop("with a second opinion", 0)
+    queries = checked + counts.pop("without a second opinion", 0)
+    said = [f"{n} {what}" for what, n in counts.items()] + ([f"{checked} of {queries} queries with a second opinion"] if queries else [])
+    print(f"{len(paths)} pages, {', '.join(said) or 'nothing to run'}, {problems} problems")
     return 1 if problems else 0
 
 
