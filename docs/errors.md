@@ -181,6 +181,8 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `answer_too_big` | The part of the answer that has to go out at once needs more memory than there is for all answers. | Select less in each row. |
 | `write_too_large` | It changes too much at once. | Do it in parts. |
 
+**A request that runs short of work or memory may be tried again another way** before it's refused. A read is tried up to 3 times, and a change up to 4. Each try has the whole limit on work and memory, but the time limit covers all of them together. If somebody changes the structure of the database meanwhile, a change starts again from the beginning.
+
 If a write with a `write_id` goes over the limit on work, memory or rows, that refusal is kept. Use a new ID after you've changed it.
 
 ## Busy

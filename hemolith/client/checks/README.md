@@ -105,7 +105,7 @@ This asks a real server all of them, from the top folder of this repository. [Th
 ```sh
 mkdir -p -m 700 ~/hemolith-trial
 blood build hemolith.program.main --release -o ~/hemolith-trial/hemolith
-~/hemolith-trial/hemolith setup ~/hemolith-trial/data ann > ~/hemolith-trial/password.txt
+(umask 077 && set -C && ~/hemolith-trial/hemolith setup ~/hemolith-trial/data ann > ~/hemolith-trial/password.txt)
 ~/hemolith-trial/hemolith serve ~/hemolith-trial/data &
 curl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:7654/health && echo
 python3 conformance/run.py --codes hemolith/conform/codes.json --target \

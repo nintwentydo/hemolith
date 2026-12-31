@@ -15,7 +15,6 @@
 /// | `decide.blood` | what to do after each try |
 /// | `statements.blood` | whether a request only reads |
 /// | `attempt.blood` | one try, over one connection |
-/// | `rows.blood` | finding the rows in an answer while it arrives |
 /// | `reply.blood` | the head of a reply |
 /// | `socket.blood` | one connection, with a time limit on every wait |
 /// | `pool.blood` | open connections, kept for later |
@@ -93,10 +92,9 @@ pub enum Next { GoOn, Stop }
 pub struct Client {
     priv settings: Settings,
     priv place: Place,
-    /// The value of `Host`, and of `Authorization`.
-    priv host: str,
-    priv login: str,
-    /// The start of each try's own ID.
+    /// The headers that are the same for every request.
+    priv same_lines: str,
+    /// The start of each try's own name.
     priv prefix: str,
     priv sent: std.sync.Atomic<u64>,
     priv idle: std.sync.Mutex<Vec<Link>>,
@@ -112,7 +110,8 @@ pub fn Client.new(settings: Settings) -> Client needs { std.sys.Random } fails {
     }
     let random = std.sys.Random.bytes(8) catch { _ => fail no_randomness() }
     Client {
-        login: basic(settings.user, settings.password), prefix: std.enc.hex_str(random), host, place,
+        same_lines: "Host: $host\r\nAuthorization: ${basic(settings.user, settings.password)}\r\nContent-Type: application/json\r\n",
+        prefix: std.enc.hex_str(random), place,
         settings: copy_settings(settings), sent: std.sync.Atomic.new(0u64), idle: std.sync.Mutex.new(Vec.new_linear<Link>()),
     }
 }
@@ -128,9 +127,7 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
 /// An answer over `most_answer_bytes` is an error. Use [[Client.read_each]] for one that big.
 pub fn Client.read(c: Client, ask: Ask) -> Found needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let work = prepare_read(c, ask)?
-    let answer: Option<hemolith.wire.Answer> = .None
-    let tries = try_until_done(c, work) { until, id => try_whole(c, work, id, until, mut answer) }?
-    let .Some(answer) = answer else { fail no_answer_kept() }
+    let (answer, tries) = answer_to(c, work)?
     Found { answer, tries }
 }
 
@@ -142,21 +139,36 @@ pub fn Client.read(c: Client, ask: Ask) -> Found needs { std.sys.Net, std.sys.Dn
 pub fn Client.read_each(c: Client, ask: Ask, each: |Row| -> Next) -> Last
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let work = prepare_read(c, ask)?
-    let given: u64 = 0
-    let stopped = false
-    let columns: Vec<hemolith.wire.Column> = []
-    let ended = try try_until_done(c, work) { until, id =>
-        try_rows(c, work, id, until, mut given, mut stopped, mut columns) { row => each(row) }
+    let last = Last { columns: [], rows: 0, stopped: false, tries: 0 }
+    let answer: Option<hemolith.wire.Answer> = .None
+    let ended = try try_until_done(c, work) { until =>
+        let came = try_query(c, work, until, .None, mut answer) { rows => hand_on(rows, mut last, each); !last.stopped }
+        // Only the last rows are left, and it's known by now that the answer ended well.
+        if answer is .Some(a) && a.table is .Some(t) { hand_on(t, mut last, each) }
+        // Once the app has some rows, starting again would give it the same ones twice.
+        if last.rows > 0 && !(came.outcome is .Worked | .Refused { .. }) { came.outcome = .Hopeless }
+        came
     }
     match move ended {
-        .Ok(tries) => Last { columns, rows: given, stopped, tries },
+        .Ok(tries) => { last.tries = tries; last },
         .Err(e) => {
-            if given > 0 {
-                e.rows_before = given
+            if last.rows > 0 {
+                e.rows_before = last.rows
                 e.message = "${e.message} Some rows came before this, and they count for nothing."
             }
             fail e
         },
+    }
+}
+
+/// Gives the app these rows, until it says to stop.
+priv fn hand_on(t: hemolith.wire.Table, mut last: Last, each: |Row| -> Next) {
+    if last.columns.is_empty() { last.columns = [hemolith.wire.Column { name: k.name.clone(), kind: k.kind.clone() } for k in t.columns()] }
+    let i: u64 = 0
+    while !last.stopped && t.row(i) is .Some(cells) {
+        i += 1
+        last.rows += 1
+        last.stopped = each(Row { columns: t.columns(), cells }) is .Stop
     }
 }
 
@@ -179,18 +191,24 @@ priv fn write_to(c: Client, ask: Ask, path: str) -> Done needs { std.sys.Net, st
         .None => std.Uuid.v7() catch { _ => fail no_randomness() },
     }
     let work = prepare(c, ask, path, .Some(id))?
-    let answer: Option<hemolith.wire.Answer> = .None
-    let tries = try_until_done(c, work) { until, try_id => try_whole(c, work, try_id, until, mut answer) }?
-    let .Some(answer) = answer else { fail no_answer_kept() }
+    let (answer, tries) = answer_to(c, work)?
     Done { answer, write_id: id, tries }
+}
+
+/// The whole answer to a query, and how many tries it took.
+priv fn answer_to(c: Client, work: Work) -> (hemolith.wire.Answer, u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let answer: Option<hemolith.wire.Answer> = .None
+    let tries = try_until_done(c, work) { until => try_query(c, work, until, .Some(c.settings.most_answer_bytes), mut answer) { _ => true } }?
+    let .Some(answer) = answer else { fail no_answer_kept() }
+    (answer, tries)
 }
 
 // --- Getting ready ------------------------------------------------------------------------------------
 
-/// A request as bytes. It's built once, and every try sends the same bytes but for the last header.
+/// A request, ready to send. Every try sends the same bytes but for its own name, which is in the head.
 priv struct Work {
-    /// Up to the value of `Hemolith-Request`, which is each try's own.
-    priv head: std.bytes.Bytes,
+    priv path: str,
     priv body: std.bytes.Bytes,
     priv sort: Sort,
     /// A write always has one, and nothing else does.
@@ -232,9 +250,7 @@ priv fn prepare(c: Client, ask: Ask, path: str, write_id: Option<std.Uuid>) -> W
 
 /// `limit_ms` is how long the server may work on it.
 priv fn work_for(c: Client, path: str, move body: std.bytes.Bytes, sort: Sort, write_id: Option<std.Uuid>, id_was_given: bool, limit_ms: u64) -> Work {
-    let head = std.bytes.Bytes.with_capacity(512)
-    head.push_str("POST $path HTTP/1.1\r\nHost: ${c.host}\r\nAuthorization: ${c.login}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nHemolith-Request: ")
-    Work { head, body, sort, write_id, id_was_given, reply_ms: std.num.min(limit_ms, LONGEST_MS) + c.settings.extra_wait_ms, extra_ms: c.settings.extra_wait_ms }
+    Work { path: path.clone(), body, sort, write_id, id_was_given, reply_ms: std.num.min(limit_ms, LONGEST_MS) + c.settings.extra_wait_ms, extra_ms: c.settings.extra_wait_ms }
 }
 
 /// The ID in an ask, if an earlier copy of the write might have gone with it.
@@ -278,8 +294,8 @@ priv struct Came {
 priv const FULL_WAITS: u64 = 8
 
 /// Calls `once` until the request is done, and gives back how many tries it took. `once` gets the time to
-/// stop at and an ID for the try.
-priv fn try_until_done(c: Client, work: Work, once: |u64, str| -> Came) -> u64
+/// stop at.
+priv fn try_until_done(c: Client, work: Work, once: |u64| -> Came) -> u64
     needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let s = c.settings
     // At least one whole try has to fit.
@@ -290,8 +306,7 @@ priv fn try_until_done(c: Client, work: Work, once: |u64, str| -> Came) -> u64
     let tries: u64 = 0
     let times_full: u64 = 0
     loop {
-        let id = "${c.prefix}-${c.sent.fetch_add(1, .Relaxed)}"
-        let came = once(until, id)
+        let came = once(until)
         tries += 1
         let ending = match next_step(mut story, came.outcome) {
             .Worked => return tries,
@@ -329,8 +344,11 @@ priv fn random_number() -> u64 needs { std.sys.Random } {
 
 priv fn final_error(ending: Ending, move came: Came, work: Work, tries: u64) -> Error {
     let happened = came.happened && ending is .Unknown && work.sort == .Write
+    // This copy surely did nothing, so it's an earlier one that nobody knows about.
+    let was_earlier = ending is .Unknown && came.outcome is .Refused { certain: true, .. }
     let Came { trouble, refusal, .. } = move came
     let (code, said) = match refusal { .Some(e) => (e.code.clone(), e.message.clone()), .None => (trouble.code.clone(), trouble.message.clone()) }
+    if was_earlier { said = "An earlier copy of it may have worked, and the last one was refused: $said" }
     let message = if !(ending is .Unknown) { said } else if work.sort == .Change { unknown_change(said) } else { unknown_message(code, said, work.write_id, happened) }
     if tries > 1 { message.push(" It was tried $tries times.") }
     Error { ending, code, message, refusal, write_id: work.write_id, happened, tries }

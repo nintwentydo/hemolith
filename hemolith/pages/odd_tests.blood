@@ -354,7 +354,7 @@ test "two pages with the same key are never joined" {
     }
 }
 
-test "emptying a tree that leads to the same page twice stops at once" {
+test "a dropped tree that leads to the same page twice stops at once" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
@@ -363,9 +363,15 @@ test "emptying a tree that leads to the same page twice stops at once" {
         let at = toy.place(20, leaf(5, [1u8]))
         for level in 1u64..19 { at = toy.place(20 + level.to_u32(), branch(level, 5, [(1u8, at), (9u8, at)])) }
         toy.name_it(50, Root { at, level: 18, entries: 2 })
-        clear_finds(toy, file, 1, 20)?
+        // The second place for page 37 is after key 9, and its first key is 1.
+        drop_finds(mut toy, file, 1, 37)?
+        // The same leaf in two places. Nobody looks at its keys, but it can't be let go of twice.
+        let toy = Toy.new()
+        toy.name_it(50, over(mut toy, 30, [toy.place(20, leaf(5, [1u8])), toy.place(20, leaf(5, [1u8]))], 2))
+        drop_finds(mut toy, file, 1, 20)?
         // The same long value in two entries.
-        clear_finds(build(.LongTwice), file, 2, 14)?
+        let toy = build(.LongTwice)
+        drop_finds(mut toy, file, 2, 14)?
         // The same page twice in one long value.
         let toy = Toy.new()
         let piece = long_page(PIECE, PER_PIECE, 5)
@@ -380,22 +386,22 @@ test "emptying a tree that leads to the same page twice stops at once" {
         let run = Run.new()
         run.push([1u8], stub, true)
         toy.name_it(50, Root { at: toy.place(22, page_of(run, 0, 5)), level: 0, entries: 1 })
-        clear_finds(toy, file, 1, 20)?
+        drop_finds(mut toy, file, 1, 20)?
     }
 }
 
-/// Whether both ways to empty a tree fail on page `twice`, and a load that was meant to replace it isn't lost.
-priv fn clear_finds(toy: Toy, file: std.os.Fd, tree: u64, twice: u32) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
-    let s = OnShelf { shelf: toy.shelf, file }
-    let w = Write.begin(s, toy.names, 6)
-    assert (try w.clear(tree)) == .Err(damaged(twice))
-    // Nothing was let go of more than once on the way.
-    assert w.replaced.len() < 40
-    let w = Write.begin(s, toy.names, 6)
-    let space = Space.new(TIGHT)
+/// Whether page `twice` stops a tree from being dropped. A load can take the tree's place all the same, because that never reads it.
+priv fn drop_finds(mut toy: Toy, file: std.os.Fd, tree: u64, twice: u32) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
     let pages: Vec<NewPage> = []
-    let loaded = small_load(w, mut space, mut pages)?
-    assert (try w.adopt(tree, move loaded)) == .Err(damaged(twice))
-    w.abandon(mut space)
-    assert space.free() == pages.len()
+    let loaded = small_load(w, mut toy.space, mut pages)?
+    w.adopt(tree, move loaded)?
+    let sealed = w.seal(mut toy.space)?
+    toy.shelve(move pages)
+    toy.accept(move sealed)
+    let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 7)
+    let got = try w.drop_newest(std.u64.MAX)
+    // It stopped long before it had followed every pointer.
+    assert w.replaced.len() < 40
+    if got is .Err(e) { assert e == damaged(twice) } else { wont_seal(move w, mut toy.space, twice) }
 }

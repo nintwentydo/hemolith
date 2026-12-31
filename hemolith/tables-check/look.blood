@@ -79,7 +79,36 @@ priv fn look_at_table(s: hemolith.schema.Schema, look: Look, asked: LookTable, m
         let number = hemolith.run.Rows.number_of(t.number, id)?
         numbers.push(number)
     }
-    SeenTable { rows, get, find, numbers, highest: hemolith.run.Rows.highest(t.number)? }
+    let stretches: Vec<Vec<SeenId>> = []
+    for stretch in asked.stretches {
+        let found = walk_stretch(t.number, look, stretch, mut batch, mut faults)?
+        stretches.push(move found)
+    }
+    SeenTable { rows, get, find, numbers, stretches, highest: hemolith.run.Rows.highest(t.number)? }
+}
+
+/// The rows of a stretch of IDs. What each one holds has been looked at already, so only its number and ID are kept.
+priv fn walk_stretch(table: u32, look: Look, asked: Stretch, mut batch: hemolith.run.RowBatch, mut faults: Vec<str>) -> Vec<SeenId> needs { hemolith.run.Rows } fails { BadLine, hemolith.run.ReadError } {
+    let ids = hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }
+    if asked.from is .Some(text) { ids.from = read_id(text)? }
+    if asked.to is .Some(text) { ids.to = .Some(read_id(text)?) }
+    let all: Vec<SeenId> = []
+    let told_more = false
+    while true {
+        batch.reset(look.rows, look.bytes)
+        let more = hemolith.run.Rows.in_order(table, ids, asked.backwards, mut batch)?
+        for i in 0..batch.len() {
+            if !batch.is_here(i) { faults.push("in_order gave an absent row"); continue }
+            all.push(SeenId { n: batch.number(i), id: batch.id(i).text() })
+        }
+        if batch.len() > look.rows { faults.push("in_order put ${batch.len()} rows in a batch of ${look.rows}") }
+        if batch.len() == 0 && (told_more || more) { faults.push("in_order said there was more, and there wasn't") }
+        told_more = more
+        if !more || batch.len() == 0 { break }
+        let last = batch.id(batch.len() - 1)
+        if asked.backwards { ids.to = .Some(last) } else { ids.from = std.Uuid { hi: last.hi, lo: last.lo + 1 } }
+    }
+    all
 }
 
 priv fn say_row(s: hemolith.schema.Schema, t: hemolith.schema.Table, batch: hemolith.run.RowBatch, i: u64, mut faults: Vec<str>) -> SeenRow {

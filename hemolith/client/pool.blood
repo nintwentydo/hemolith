@@ -5,11 +5,11 @@
 namespace hemolith.client
 
 /// A kept connection that still works, or `.None`. It closes the ones it finds that don't.
-priv fn take_idle(c: Client) -> Option<Link> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn take_idle(c: Client, now: u64) -> Option<Link> needs { std.sys.Net, std.sys.Poll } {
     loop {
         let found = c.idle.with() { mut idle => try Vec.pop_linear(mut idle) }
         let link = match move found { .Ok(link) => move link, .Err(_) => return .None }
-        let age = std.sys.Clock.now().saturating_sub(link.line.idle_since)
+        let age = now.saturating_sub(link.line.idle_since)
         // Anything that's arrived answers no request of ours, and an end means that the server has closed it.
         if age <= c.settings.idle_ms * MS && is_quiet(link.fd, mut link.line) { return .Some(move link) }
         close_link(move link)

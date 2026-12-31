@@ -61,7 +61,10 @@ NUMBERS = ("size", "price", "rate")
 
 # The ones that are named more often are made more often.
 SHAPES = (*["grouped"] * 3, *["found_groups"] * 2, *["of_friends"] * 2, *["joined"] * 2, "reaching", *["feed"] * 3, *["newest"] * 2, "pair_of_ends", *["searched"] * 6, *["lists"] * 2, *["through"] * 3, *["afterwards"] * 2,
-          *["deleted"] * 2, *["beside"] * 2, *["several"] * 5, *["mended"] * 3)
+          *["deleted"] * 2, *["beside"] * 2, *["several"] * 5, *["mended"] * 3, *["paged"] * 3)
+
+
+LOWER = 50
 
 
 class Shapes:
@@ -117,7 +120,7 @@ class Shapes:
         self.body_missing = "body text optional" in tables[2]
         self.body = "" if self.body_missing else ", body = 'cat'"      # what a new post has to have
         size = self.pick(0, 1, 2, 4, 7, 12, 12, 20)
-        n = 0
+        n = LOWER       # so that a request can add rows whose IDs come before all of these
 
         def ids(count):
             nonlocal n
@@ -169,6 +172,10 @@ class Shapes:
             about = r.choice(ends) if ends and self.chance(0.8) else None
             rows["Goods"].append({"id": id, **row, "maker": anyone() if people and self.chance(0.8) else None,
                                   "about": about and {"table": "Person" if about in people else "Post", "id": about}})
+        # An app can make its own IDs, so a table's rows needn't come in the order of theirs.
+        for name in ("Person", "Link", "Liked", "Goods"):
+            if self.chance(0.6):
+                r.shuffle(rows[name])
         self.rows = rows
         self.people = people
         return (*(x for text in tables for x in t.parse(text)), *indexes), rows
@@ -350,6 +357,53 @@ class Shapes:
         base = self.pick("posts", "posts", "boss.posts")
         few = self.tail(*order, likely=0.95)
         return f"select id as i, list({values} from {base}{self.where(extra=extra)}{few}) as newest from Person{self.where(self.pick(f'id = {self.person()}', ''))}"
+
+    def paged(self):
+        return self.page(self.pick(0, 0, 0, 0, 1, 1, 2, 3))
+
+    def page(self, changes=0):
+        """The first few rows in order of ID, from anywhere, as someone does who reads a table page by page. The request can change the table first."""
+        table, number, words = self.pick(("Person", "n", "name"), ("Post", "at", "kind"), ("Post", "score", "author.name"), ("Liked", "m", "person.name"), ("Liked", "m", "post.kind"),
+                                         ("Link", "w", "by.name"))
+        there = [x["id"] for x in self.rows[table]]
+
+        def edge():
+            id = self.rng.choice(there) if there and self.chance(0.7) else row_id(self.pick(1, LOWER, LOWER + 1, self.rng.randrange(LOWER, LOWER + 200), 9_999))
+            return self.param(None if self.chance(0.03) else id) if self.chance(0.5) else f"'{id}'"
+
+        def stretch(name=""):
+            op, turned = self.pick((">", "<"), (">", "<"), (">=", "<="), ("<", ">"), ("<=", ">="))
+            return self.pick(f"{name}id {op} {edge()}", f"{name}id {op} {edge()}", f"{edge()} {turned} {name}id")
+
+        def order(name=""):
+            last = self.pick("", "", "", number, words, f"6 / {number}", "id")
+            first = self.pick("id", "id", "id", "id", "id", number) + self.pick("", "", " desc")
+            return f" order by {name}{first}" + (f", {last}{self.pick('', ' desc')}" if last else "") + ("" if self.chance(0.05) else f" limit {self.pick(0, 1, 2, 3, 5, 15, 16, 17, 40)}") + \
+                (f" offset {self.pick(1, 2, 15, 30)}" if self.chance(0.2) else "")
+        extra = [lambda: self.simple(number), lambda: self.risky(number), lambda: f"{words} = 'x'", lambda: f"{words} = 'ann'", stretch]
+        columns = self.pick(number, number, words, f"{number}, {words}", f"6 / {number}")
+        if self.chance(0.25):
+            # The end of the stretch can come from another row.
+            other, path = self.pick(*{"Person": [("Person", "p.id"), ("Person", "p.boss.id"), ("Post", "p.author.id")], "Post": [("Liked", "p.post.id")]}.get(table, [("Person", "")]))
+            near = self.pick("", stretch(), *([f"id > {path}", f"id <= {path}", f"{path} <= id"] if path else []))
+            seen = f"select p.id as i, list(id, {columns} from {table}{self.where(near, extra=extra)}{order()}) as l from {other} as p{order('p.') if self.chance(0.4) and number == 'n' and other == 'Person' else ''}"
+        else:
+            named = ", ".join(f"{c} as c{k}" for k, c in enumerate(columns.split(", ")))
+            seen = f"select id as i, {named} from {table}{self.where(self.pick('', stretch(), stretch()), extra=extra)}{order()}"
+        return "; ".join([*(self.changed(table, number, there, stretch) for _ in range(changes)), seen])
+
+    def changed(self, table, number, there, stretch):
+        """Changes a table a little. Nothing points at a like or a link, so any of those can go."""
+        roll = self.rng.random()
+        if roll < 0.4 and self.people and (table != "Liked" or self.rows["Post"]):
+            id = row_id(self.rng.randrange(1, LOWER) if self.chance(0.5) else self.rng.randrange(9_100, 9_200))
+            someone, other = self.rng.choice(self.people), self.rng.choice(self.people)
+            sets = {"Person": "name = 'new'", "Post": f"author = '{someone}', at = 2, kind = 'x'", "Link": f"a = '{someone}', b = '{other}', w = 1",
+                    "Liked": f"post = '{self.rng.choice(self.rows['Post'])['id'] if self.rows['Post'] else ''}', person = '{someone}', m = 2"}[table]
+            return f"insert into {table} set id = '{id}', {sets}"
+        if roll < 0.8 and table in ("Liked", "Link"):
+            return f"delete from {table} where " + self.pick(f"id = '{self.rng.choice(there)}'" if there else "true", self.simple(number), stretch(), stretch(), "true")
+        return f"update {table} set {number} = {self.pick(0, 1, 9)} where {self.pick(stretch(), self.simple(number))}"
 
     def searched(self):
         """Posts by how well they match, with many ties. A shortcut can find them in any order, and the oldest still comes first."""
@@ -544,7 +598,7 @@ class Shapes:
             return make()
 
         def look():
-            how = self.pick(self.of_friends, self.joined, self.reaching, self.feed, self.feed, self.newest, self.newest, self.through, self.through, self.lists, self.beside, self.busy_change, self.busy_change)
+            how = self.pick(self.of_friends, self.joined, self.reaching, self.feed, self.feed, self.newest, self.newest, self.through, self.through, self.lists, self.beside, self.busy_change, self.busy_change, self.page, self.page)
             return how()
         steps = []
         for _ in range(self.pick(1, 1, 2, 2, 3)):

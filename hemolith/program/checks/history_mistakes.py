@@ -50,8 +50,8 @@ Mistake = collections.namedtuple("Mistake", "name edits words wanted never", def
 MISTAKES = [
     # The writer still waits for the flush. So all that can go is something that somebody else saw.
     Mistake("readers get a write before it's flushed",
-            [(S + "write.blood", "names: sealed.names }, move sealed, move unused)\n    logged\n",
-              "names: sealed.names }, move sealed, move unused)\n    if logged >= 40 { store.publish(logged) }\n    logged\n"),
+            [(S + "write.blood", "names: sealed.names }, move sealed, move unused)\n    if has_dropped",
+              "names: sealed.names }, move sealed, move unused)\n    if logged >= 40 { store.publish(logged) }\n    if has_dropped"),
              (S + "write.blood", "    if seen { return }\n", "    if seen && logged < 40 { return }\n")],
             (*LISTS, *CUTS), SEEN, SAVED),
     # After a clean stop the root can say that such a write is safe. Then Hemolith itself sees that its log is too short, and won't open.

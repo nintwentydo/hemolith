@@ -85,7 +85,7 @@ class Script:
     def look(self, refused=None):
         """Everything there is, both ways round."""
         asked = {"rows": 1000, "bytes": 1_000_000, "numbers": 1000, "ranges": [], "links": [], "targets": [],
-                 "tables": [{"table": t["number"], "get": list(range(8)), "find": []} for t in self.structure["tables"]]}
+                 "tables": [{"table": t["number"], "get": list(range(8)), "find": [], "stretches": [{"from": None, "to": None, "backwards": b} for b in (False, True)]} for t in self.structure["tables"]]}
         for t in self.structure["tables"]:
             for x in t["uniques"] + t["indexes"]:
                 asked["ranges"] += [{"index": x["number"], "backwards": b, "from": None, "to": None} for b in (False, True)]

@@ -89,6 +89,8 @@ priv struct MemTable {
     rows: Vec<MemRow>,
     /// Every ID the table has ever had.
     numbers: std.SecureMap<MemId, u64>,
+    /// The rows that are there, in order of ID.
+    by_id: MemEntries,
 }
 
 /// `bytes` is empty if the row is gone. No real row is.
@@ -247,6 +249,12 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
     fn find(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError } {
         if !is_ours { fail mem_busy() }
         let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_find(s, table, ids, mut batch) }
+        r?
+    }
+
+    fn in_order(table: u32, ids: IdRange, backwards: bool, mut batch: RowBatch) -> bool fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_in_order(s, table, ids, backwards, mut batch) }
         r?
     }
 

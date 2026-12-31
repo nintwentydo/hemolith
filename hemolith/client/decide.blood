@@ -83,16 +83,12 @@ priv fn ending_of(s: Story) -> Ending {
 
 /// What a refusal says, with the status it came with. Any 500 means that nobody knows, and so do a few codes,
 /// whatever their marks say. The server should never send marks that say otherwise.
-priv fn heard(status: u16, e: hemolith.wire.Error) -> Outcome {
+///
+/// `says_when` is whether it came with `Retry-After`. A 503 only has that if the same request may work soon. Without it,
+/// someone has to do something first. A 408 only means that the request came too slowly.
+priv fn heard(status: u16, e: hemolith.wire.Error, says_when: bool) -> Outcome {
     let certain = status != 500 && !e.maybe_done() && asking_tells(e.code)
-    .Refused { soon: is_soon(status, e.code), settled: certain && e.settled(), certain }
-}
-
-/// Whether a refusal means "not now". A few come with the same status and mean that someone has to do something
-/// first. `hemolith/wire/README.md` says which.
-priv fn is_soon(status: u16, code: str) -> bool {
-    (status == 408 || status == 503) && code != "broken_answer" && code != "not_saved" && code != "ids_run_out" && code != "random_failed"
-        && code != "no_users" && code != "lost_request"
+    .Refused { soon: status == 408 || (status == 503 && says_when), settled: certain && e.settled(), certain }
 }
 
 /// Whether sending the same write again would tell what became of it. After these it would only get the same

@@ -64,8 +64,9 @@ class Peer:
     def send(self, data):
         self.sock.sendall(data)
 
-    def reply(self, body, status=200, extra=b"", length=None):
+    def reply(self, body, status=200, extra=None, length=None):
         n = len(body) if length is None else length
+        extra = when(status, body) if extra is None else extra
         self.send(b"HTTP/1.1 %d X\r\nContent-Length: %s\r\nHemolith-Request: %s\r\n%s\r\n" % (status, str(n).encode(), self.id, extra) + body)
 
 
@@ -158,6 +159,11 @@ def early_save(p):
     time.sleep(1)
 
 
+def early_rows(p):
+    p.reply(MANY)
+    time.sleep(1)
+
+
 def refuse_and_stop(p):
     """Refuses while the request is still coming, and then neither reads nor closes."""
     time.sleep(0.5)
@@ -165,7 +171,14 @@ def refuse_and_stop(p):
     time.sleep(30)
 
 
-def nameless(status, body, extra=b""):
+def when(status, body):
+    """The header that Hemolith sends with a 503 that goes away by itself. The format's table says which do."""
+    soon = status == 503 and any(b'"%s"' % code.encode() in body for _, code, advice in CODES if advice == "soon")
+    return b"Retry-After: 0\r\n" if soon else b""
+
+
+def nameless(status, body, extra=None):
+    extra = when(status, body) if extra is None else extra
     return b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n%s\r\n" % (status, len(body), extra) + body
 
 
@@ -394,6 +407,8 @@ NINE = b'{"changed":9,"complete":true}'
 SETTLED = b'{"error":{"code":"taken","message":"Taken.","settled":true,"maybe_done":false}}'
 ONE = "tries=1"
 ROWS = b'{"columns":[{"name":"t","type":"text"}],"rows":[["a"]],"changed":0,"complete":true}'
+BIG_INT = b'{"columns":[{"name":"n","type":"big_int"}],"rows":[[1234567890123456789012345]],"changed":%d,"complete":true}'
+NONE = b'{"columns":[{"name":"new","type":"int"}],"rows":[],"changed":0,"complete":true}'
 
 
 def error(settled, maybe_done, code="odd"):
@@ -404,17 +419,24 @@ SAVED = error(False, True, "saved_without_answer")
 NEW_TYPE = b'{"columns":[{"name":"t","type":"money(2)"}]'
 
 
-def long_answer(end):
-    """An answer of 65,600 bytes, just over what's held before the first rows are given."""
+def long_answer(end, after=0):
+    """An answer of 65,600 bytes, just over what's held before the first rows are given. The last `after` of them are spaces."""
     start = b'{"columns":[{"name":"t","type":"text"}],"rows":['
     row = b'["%s"]' % (b"a" * 100)
-    n = (65_600 - len(start) - len(end)) // (len(row) + 1)
+    n = (65_600 - after - len(start) - len(end)) // (len(row) + 1)
     body = start + b",".join([row] * n)
-    return body + b" " * (65_600 - len(body) - len(end)) + end
+    return body + b" " * (65_600 - after - len(body) - len(end)) + end + b" " * after
+
+
+def cut_first_row(columns):
+    """The connection closes in the middle of the first row, after the first piece has been read."""
+    return lambda p: p.reply(columns + b',"rows":[["' + b"a" * 200_000, length=300_000)
 
 
 NO_END, FAILED = long_answer(b'],"changed":0}'), long_answer(b'],"error":{"code":"broke","message":"It broke.","settled":false,"maybe_done":false}}')
 SIZED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: 65600\r\n\r\n"
+END = b'],"changed":0,"complete":true}'
+MANY = b'{"columns":[{"name":"n","type":"int"}],"rows":[' + b",".join([b"[1234567]"] * 30_000) + END    # Far more than comes before the first rows are given.
 FIRST_ROW = b'{"columns":[{"name":"n","type":"int"}],"rows":[[1]'
 SLOW_ROWS = b'{"columns":[{"name":"t","type":"text"}],"rows":[' + b",".join([b'["%s"]' % (b"a" * 7000)] * 11) + b'],"changed":0,"complete":true}'
 SIZED_SLOW = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: %d\r\n\r\n" % len(SLOW_ROWS)
@@ -464,7 +486,7 @@ CODES = re.findall(r"^\| (\d{3}) \| `([a-z0-9_]+)` \|.*\| (soon|fix it|same ID|l
 # These can only be about a query, so the library has no words for them in a reply to a change.
 ONLY_QUERIES = set("""json_name_twice json_int_too_big json_too_many_digits bad_write_id write_id_too_new time_limit_too_long not_read_only bad_parameter
     bad_parameter_name repeated_parameter wrong_type bad_text overflow underflow inexact out_of_range no_time_zone too_long write_id_too_old write_id_reused
-    delete_blocked out_of_time too_many_rows too_many_parameters row_too_big reply_too_big damaged_reply structure_busy structure_changed
+    delete_blocked out_of_time too_many_rows too_many_parameters row_too_big reply_too_big damaged_reply structure_busy structure_changed cache_busy
     maybe_saved database_stopped not_kept lost_request""".split())
 
 
@@ -570,7 +592,7 @@ CASES = [
     ("a whole answer in a reply that was cut short", Server(lambda p: p.reply(DONE, length=len(DONE) + 10)), [write()], [ONE], ends("unknown", "incomplete_answer")),
     ("an answer that isn't complete", Server(reply(b'{"changed":1}')), [write()], [ONE], ends("unknown", "bad_answer")),
     ("JSON a million deep", Server(reply(b"[" * 1_000_000)), [read(), read("read_each")], [ONE], ends("no_answer", "bad_answer")),
-    ("a row that never ends", Server(endless(CHUNKED, b"%x\r\n" % 65536 + (COLUMNS + b'[1,"').ljust(65536, b"a") + b"\r\n")), [read("read_each")], [ONE], ends("no_answer", "bad_answer")),
+    ("a row that never ends", Server(endless(CHUNKED + b"10000\r\n" + (COLUMNS + b'[1,"').ljust(65536, b"a") + b"\r\n", b"10000\r\n" + b"a" * 65536 + b"\r\n")), [read("read_each")], [ONE], both(ends("no_answer", "bad_answer"), says("too long"))),
     ("columns that never end", Server(endless(CHUNKED, b'10000\r\n{"columns":['.ljust(65543, b" ") + b"\r\n")), [read("read_each")], [ONE], ends("no_answer", "bad_answer")),
     ("an answer that never ends", Server(endless(CHUNKED, b"10000\r\n" + b" " * 65536 + b"\r\n")), [read()], [ONE, "most_answer_bytes=3000000"], ends("no_answer", "over_most_answer_bytes")),
     # Reading all of these rows would take a few hundred megabytes, and it's clear by then that they're no use.
@@ -624,8 +646,11 @@ CASES = [
     ("a write ID that came before with something else", Server(reply(error(False, False, "write_id_reused"), 409)), [write(write_id=OLD_ID)], [], both(ends("unknown", "write_id_reused", 1), never_says("may or may not", "This write happened"))),
     ("a saved reply that's damaged", Server(reply(error(False, True, "damaged_reply"), 500)), [write()], [], both(ends("unknown", "damaged_reply", 1), says("may or may not have happened"), never_says("This write happened"))),
     ("settled after nobody knows", Server(hang_up, reply(SETTLED, 409)), [write()], [], ends("refused", "taken", 2)),
-    ("busy after nobody knows", Server(hang_up, reply(BUSY, 503)), [write()], ["tries=2"], ends("unknown", "too_busy", 2)),
+    ("busy after nobody knows", Server(hang_up, reply(BUSY, 503)), [write()], ["tries=2"], both(ends("unknown", "too_busy", 2), says("An earlier copy of it may have worked, and the last one was refused: Too busy.", "send exactly the same write again"))),
     ("busy every time", Server(reply(BUSY, 503)), [write()], ["tries=3"], ends("refused", "too_busy", 3)),
+    # The same code with nothing that says when. Somebody has to look at the server first.
+    ("a database that can't be opened", Server(reply(error(False, False, "database_unavailable"), 503, b"")), [write(), read(), CHANGE], [], both(ends("refused", "database_unavailable", 1), sent(3))),
+    ("a busy server from a later version", Server(reply(error(False, False, "brand_new"), 503, b"Retry-After: 0\r\n"), OK), [write()], [], both(ends("worked", tries=2), same_bytes)),
     ("a bad login for an earlier write", Server(reply(BAD_LOGIN, 401)), [write(write_id=OLD_ID)], [], ends("unknown", "bad_login", 1)),
     ("a bad login", Server(reply(BAD_LOGIN, 401)), [write()], [], ends("refused", "bad_login", 1)),
     ("busy for a second", Server(reply(BUSY, 503, b"Retry-After: 1\r\n"), OK), [write()], [], both(ends("worked", tries=2), gap(1.0, 10))),
@@ -639,18 +664,31 @@ CASES = [
     # The end is already here, so nothing may come out before it's been looked at.
     ("an end that was never said, and came with the rows", Server(in_two(SIZED, NO_END, 60_000), reply(ROWS)), [read("read_each")], [], both(ends("worked", tries=2), rows(1), connections(2))),
     ("an error that came with the rows", Server(in_two(CHUNKED, b"10040\r\n" + FAILED + b"\r\n0\r\n\r\n", 60_000)), [read("read_each")], [], both(ends("refused", "broke", 1), rows_before(0, 0))),
-    ("stopping at a row of an answer that's already gone wrong", Server(in_two(SIZED, NO_END, 60_000)), [read("read_each", {"stop_after": 1})], [ONE], both(ends("no_answer", "bad_answer"), rows_before(0, 0))),
+    ("stopping at a row of an answer that's already gone wrong", Server(in_two(SIZED, long_answer(b""), 60_000)), [read("read_each", {"stop_after": 1})], [ONE], both(ends("no_answer", "bad_answer"), rows_before(0, 0))),
+    # Here the end came with the rows, and there are only spaces after it. The app wants to stop at the first row, and that can't make it end well.
+    *((f"stopping at a row when {what} came with it", Server(in_two(SIZED, long_answer(end, 50), 65_560)), [read("read_each", {"stop_after": 1})], [ONE], both(ends(*ended, 1), rows_before(0, 0))) for what, end, ended in [
+        ("an error", b'],"error":{"code":"broke","message":"It broke.","settled":false,"maybe_done":false}}', ("refused", "broke")),
+        ("an end that was never said", b'],"changed":0}', ("no_answer", "bad_answer")), ("a change", b'],"changed":1,"complete":true}', ("no_answer", "bad_answer"))]),
+    ("a cut in the first row, and then an answer with another column and no rows", Server(cut_first_row(ROWS[:ROWS.index(b',"rows"')].replace(b'"t"', b'"old"')), reply(NONE)), [read("read_each")], ["tries=2"], both(ends("worked", tries=2), gives(json.loads(NONE)))),
+    ("a type from a later version, and then a cut in the first row", Server(cut_first_row(NEW_TYPE), OK_ROWS), [read("read_each")], ["tries=2"], both(ends("worked", tries=2), rows(1))),
+    ("an answer of 30,000 rows", Server(reply(MANY)), [read(), read("read_each")], [ONE], both(ends("worked"), rows(30_000))),
     ("stopping early", Server(cut_rows, OK), [read("read_each", {"stop_after": 3}), write()], [ONE], both(ends("worked"), rows(3), connections(2))),
     ("a change that answers a read", Server(reply(DONE)), [read(), read("read_each")], [], ends("no_answer", "bad_answer", 1)),
     ("a read that says it changed something", Server(reply(ROWS.replace(b'"changed":0', b'"changed":3'))), [read(), read("read_each")], [], ends("no_answer", "bad_answer", 1)),
     ("a type from a later version", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("money(2)"))),
+    # A new type can have rules of its own. No type here could have this number.
+    ("a type from a later version with 25 digits", Server(reply(BIG_INT % 0)), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("big_int"))),
+    ("a type from a later version with 25 digits, in the answer to a write", Server(reply(BIG_INT % 1)), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("This write happened.", "big_int"))),
     ("a long type from a later version", Server(reply(ROWS.replace(b'"text"', LONG_TYPE))), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("list(text, text"), never_says("newtype"))),
     ("a long type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', LONG_TYPE))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("This write happened.", "list(text, text"), never_says("may or may not"))),
     ("a type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("This write happened.", "money(2)"), never_says("may or may not"))),
     # The same type proves nothing if the end of the answer is missing or wrong, or if it's a refusal that says so.
     *((f"a type from a later version, and then {what}", Server(reply(NEW_TYPE + end)), [write()], ["tries=2"], both(ends("unknown", "bad_answer", 2), maybe)) for what, end in [
         ("nothing", b"}"), ("no mark at the end", b',"rows":[],"changed":0}'), ("a mark that says no", b',"rows":[],"complete":false}'), ("half its rows", b',"rows":['),
+        ("something after the end", b',"rows":[],"changed":0,"complete":true}{}'), ("a field after the mark", b',"rows":[],"changed":0,"complete":true,"next":1}'),
         ("an error", b',"rows":[],' + SETTLED[1:]), ("an error and the mark", b',"rows":[],"error":{},"complete":true}')]),
+    ("a type from a later version, and then a cut", Server(lambda p: p.reply(ROWS.replace(b'"text"', b'"money(2)"'), length=1000)), [write()], ["tries=2"], both(ends("unknown", "incomplete_answer", 2), maybe)),
+    ("many rows of a type from a later version", Server(reply(MANY.replace(b'"int"', b'"money(2)"'))), [read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), rows_before(0, 0))),
     ("a type from a later version and then nothing, in a read", Server(reply(NEW_TYPE + b"}")), [read()], ["tries=2"], ends("no_answer", "bad_answer", 2)),
     ("a type from a later version, after a lost answer", Server(hang_up, reply(NEW_TYPE + b',"rows":[],"changed":0,"complete":true}')), [write()], ["tries=2"], both(ends("unknown", "unknown_column_type", 2), says("This write happened."))),
     ("a refusal with the library's own code", Server(reply(error(True, False, "unknown_column_type"), 409)), [write()], [], both(ends("unknown", "unknown_column_type", 1), maybe)),
@@ -668,6 +706,12 @@ CASES = [
     # The rest arrives while the app is busy with the first rows, and that lasts until long after the time is up.
     ("an app that's slow over its rows", Server(in_two(SIZED_SLOW, SLOW_ROWS, 72_000)), [read("read_each", {"pause_ms": 150}, time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("worked"), rows(11), within(1, 15))),
     ("a cut after some rows", Server(cut_rows), [read("read_each")], [], both(ends("no_answer", "incomplete_answer", 1), rows_before(1, 20_000))),
+    # Some rows are out by the time that these go wrong, so it can't start again, and it can't end well.
+    *((f"{what}, after some rows", Server(reply(MANY[:-len(END)] + rest)), [read("read_each")], [], both(ends(*ended, 1), rows_before(1, 30_000))) for what, rest, ended in [
+        ("an error", b'],"error":{"code":"broke","message":"It broke.","settled":false,"maybe_done":false}}', ("refused", "broke")),
+        ("half a row", b",[1", ("no_answer", "bad_answer")), ("a row that's too wide", b",[1,2]" + END, ("no_answer", "bad_answer")), ("no mark at the end", b'],"changed":0}', ("no_answer", "bad_answer")),
+        ("something after the end", END + b"{}", ("no_answer", "bad_answer")), ("the answer to a change", END.replace(b"0", b"2"), ("no_answer", "bad_answer"))]),
+    ("rows from a server that never had all of the request", Server(early_rows, whole=False), [read("read_each", parameters={"a": "x" * 8_000_000})], [ONE], both(ends("no_answer", "lost_connection", 1), rows_before(0, 0))),
     *managed_cases(),
 ]
 

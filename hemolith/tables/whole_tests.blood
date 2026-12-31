@@ -79,7 +79,10 @@ test "whole: a request whose answer can't be made changes nothing, and the next 
                     assert send_whole(mut s, next, true)?.starts_with("changed")
                     let now = whole_state(db, mut s)?
                     let changes_nothing = sent_again && text.starts_with("update")
-                    assert now.0 == before.0 + (if changes_nothing { 0 } else { 1 })
+                    // The store lets go of each dropped tree's pages in a write of its own, and that has a record too.
+                    let dropped = gone(before.1, now.1)
+                    assert (dropped > 1) == (sent_again && text.contains("drop table"))
+                    assert now.0 == before.0 + dropped + (if changes_nothing { 0 } else { 1 })
                     assert (now.1 == before.1) == changes_nothing
                     // The rows, IDs and names of shops, and the settings. No other tree may be different.
                     if !sent_again { assert differing(before.1, now.1) <= 4 }
@@ -143,6 +146,13 @@ test "whole: a row can be as long as the limit says, and what's longer is the ap
 priv fn differing(a: [(u64, u64, u64)], b: [(u64, u64, u64)]) -> u64 {
     let count: u64 = 0
     for x in b { if !a.any({ y => y == x }) { count += 1 } }
+    count
+}
+
+/// How many trees are in `a` and not in `b`.
+priv fn gone(a: [(u64, u64, u64)], b: [(u64, u64, u64)]) -> u64 {
+    let count: u64 = 0
+    for x in a { if !b.any({ y => y.0 == x.0 }) { count += 1 } }
     count
 }
 

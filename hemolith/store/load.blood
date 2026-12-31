@@ -42,11 +42,12 @@ pub fn Load.add(mut l: Load, s: Session, key: [u8], value: [u8]) needs { std.sys
     if l.out.len() >= s.store.batch() { write_loaded(s, mut l.out)? }
 }
 
-/// Finishes a load, and makes it the tree called `tree` in place of whatever was there.
+/// Finishes a load, and makes it the tree called `tree`. Whatever was there is dropped, as `Write.drop_tree` does.
 ///
 /// If this fails, the load is gone. All that's left for the write is to give up.
 pub fn Write.take_load(mut w: Write, s: Session, move l: Load, tree: u64) needs { std.sys.Fs } fails { Error } {
     if l.store != s.store.id || w.store != l.store { let Load { .. } = move l; fail Error.OtherDatabase }
+    if tree >= hemolith.pages.DROPPED { l.give_up(s); fail Error.NotATree }
     let Load { loader, out, ready, .. } = move l
     let loaded = finish_load(s.store, move loader, mut out, ready)?
     let written = try write_loaded(s, mut out)

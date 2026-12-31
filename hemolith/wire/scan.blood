@@ -118,6 +118,7 @@ priv fn goes_on(mut s: Scan, mut first: bool, close: u8) -> bool fails { Trouble
 }
 
 /// One whole value, exactly as it's written. It can be 128 levels deep, wherever it is.
+/// Blood checks that its text is UTF-8.
 priv fn take_raw(mut s: Scan) -> [u8] from { s } fails { Trouble } {
     let _ = peek(mut s)?
     let start = s.at
@@ -155,6 +156,22 @@ priv fn take_text(mut s: Scan) -> str fails { Trouble } {
 priv fn decode_text(raw: [u8]) -> str fails { Trouble } {
     let p = std.json.Pull.with_surrogates(raw, .Reject)
     p.read_str() catch { std.json.Bad { .. } => fail Trouble { at: 0, kind: .HalfCharacter } }
+}
+
+/// A whole number the way Hemolith writes nearly all of them: up to 18 digits, right up to the comma or bracket after it.
+/// Anything else is `.None`, and stays where it is.
+priv fn take_plain_int(mut s: Scan) -> Option<i64> {
+    let start = if s.src[s.at] == '-' { s.at + 1 } else { s.at }
+    let at = start
+    let n: i64 = 0
+    while at < s.src.len() && at < start + 18 && s.src[at] >= '0' && s.src[at] <= '9' {
+        n = n * 10 + (s.src[at] - '0').to_i64()
+        at += 1
+    }
+    if at == start || at >= s.src.len() || (s.src[at] != ',' && s.src[at] != ']') || (s.src[start] == '0' && at > start + 1) { return .None }
+    let negative = start > s.at
+    s.at = at
+    .Some(if negative { -n } else { n })
 }
 
 /// A whole number from 0 up.
