@@ -454,12 +454,12 @@ fn Core.keep_in_step(s: Core, used: u64) {
 /// Whether the data file is so far behind that a write should wait before it starts.
 ///
 /// **The log:** its other file can't be used again until the tidy-up ends. So while one is running, the log may only grow in step with it.
-/// With a third of the work done, a third of the room can be used, on top of half a limit that's always free. So after an ordinary write, the
-/// next one waits for a few pages at most.
+/// With a third of the work done, a third of the room can be used, on top of half a limit that's always free. So after a small write, the
+/// next one only waits for a few pages.
 ///
-/// **A large record takes the room of many small ones, so everyone waits longer after it.** By the time the last page is written, there's
-/// room again for anyone who has waited for a second, as long as the log is under twice its limit. Once it's over that, everyone waits until
-/// the tidy-up ends.
+/// **A large record takes the room of many small ones, so everyone waits longer after it.** By the time the last page is written, the
+/// log has room again for anyone who has waited for a second, unless it's over twice its limit. Then everyone waits until the tidy-up ends.
+/// Nobody knows how large a record is until it's there, so a single one can be enough for that.
 ///
 /// **Memory:** there's more room after each batch of pages, so writes only have to stop short of the end.
 ///

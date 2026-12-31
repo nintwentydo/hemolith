@@ -108,14 +108,15 @@ priv struct LargeDay {
     priv saved: u64,
     /// How many tidy-ups there had been when each write began, and at the end.
     priv tidied: Vec<u64>,
-    /// How long the data file was after each write, in pages.
+    /// How many pages each write had put in the file by the time it was answered, and how long the file was then, in pages.
+    priv early: Vec<u64>,
     priv pages: Vec<u64>,
     /// Where the power always has to go: right after each answer, and everywhere in the tidy-up. They're numbers of writes and flushes.
     priv answers: Vec<u64>,
     priv steps: Vec<u64>,
 }
 
-priv fn blank_day() -> LargeDay { LargeDay { saved: 0, tidied: [], pages: [], answers: [], steps: [] } }
+priv fn blank_day() -> LargeDay { LargeDay { saved: 0, tidied: [], early: [], pages: [], answers: [], steps: [] } }
 
 priv fn letter_of(n: u64) -> str { match n { 1 => "a", 2 => "b", 3 => "c", _ => "d" } }
 
@@ -137,10 +138,13 @@ priv fn large_day(mut day: LargeDay, at: u64) needs { std.sys.Fs, Drive } fails 
     // Opening an empty database isn't what this is about, so it counts from here.
     Drive.set_faults(Faults { power: at })
     for n in 1u64..5 {
-        day.tidied.push(db.stats().tidied)
+        let before = db.stats()
+        day.tidied.push(before.tidied)
         save_large(s, LARGE, letter_of(n))?
         day.saved = n
-        day.pages.push(db.stats().pages)
+        let after = db.stats()
+        day.early.push(after.written - before.written)
+        day.pages.push(after.pages)
         day.answers.push(Drive.counts().edges + 1)
         // Every page goes to the file, and no root has any of them. It also makes room, or the next write would wait for a tidy-up.
         if n < 3 { s.write_out()? }
@@ -168,9 +172,9 @@ priv fn whole_large_day() -> (LargeDay, u64) needs { std.sys.Fs, std.test.Assert
         let day = blank_day()
         large_day(mut day, 0)?
         let edges = Drive.counts().edges
-        let _ = dbg("$edges writes and flushes, answers at ${day.answers}, tidy-up at ${day.steps}, ${day.pages} pages, ${day.tidied} tidy-ups")
-        // They have to write themselves out in many bursts, or there's nothing to cut between.
-        assert day.saved == 4 && edges > 100
+        let _ = dbg("$edges writes and flushes, answers at ${day.answers}, tidy-up at ${day.steps}, ${day.early} pages early, ${day.pages} pages, ${day.tidied} tidy-ups")
+        // Each one has to write most of itself out before it's answered, in many bursts, or there's nothing to cut between.
+        assert day.saved == 4 && day.early.all({ pages => pages > LARGE / 2 })
         // The only tidy-up is the one before the fourth write, and it does something: at least the map, a flush, the root and another flush.
         let first = day.tidied[0]
         assert day.tidied == [first, first, first, first + 1, first + 1] && day.steps.len() >= 4
