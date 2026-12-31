@@ -24,7 +24,10 @@ priv enum Done {
     DroppedChoice(hemolith.value.EnumChoice),
 }
 
-priv fn note(mut d: Draft, table: u32, move what: Done) { d.notes.push(Note { change: d.at, table, what }) }
+priv fn note(mut d: Draft, table: u32, move what: Done) fails { Error } {
+    spend(mut d.left, UNITS_PER_THING)?
+    d.notes.push(Note { change: d.at, table, what })
+}
 
 /// Which of the choices that saved rows have becomes which choice of the new type, going by how both
 /// are written right now. Later changes can rename either one, and the numbers will still be right.
@@ -38,64 +41,27 @@ priv fn match_choices(before: Vec<Choice>, after: Vec<Choice>) -> Vec<ChoiceMove
     moves
 }
 
-/// A list of changes that has been made. What's left is to work out what it needs doing to the saved rows.
-pub struct Made { priv draft: Draft, priv notes: SortedNotes, priv dropped: SortedDrops }
-
-priv fn made_of(old: Schema, move d: Draft) -> Made {
+/// Every step, in the order of the changes they're for. `old` is the schema from before the list.
+priv fn find_steps(old: Schema, mut d: Draft) -> Vec<Step> fails { Error } {
     let notes = sort_notes(std.mem.take(mut d.notes))
     let dropped = sort_dropped(old, notes.lists[ENUM_NOTES])
-    Made { draft: d, notes, dropped }
-}
-
-/// The most steps there can be for choices and tables that a field can't have any more. `old` is the schema from before the list.
-///
-/// There's one for each field and each thing it lost, so a list that drops thousands of choices can need millions. **Look at this before
-/// [[Made.finish]]**, which makes them all in one go. Of any other kind, there's at most one for each change, field or index.
-pub fn Made.most_steps(m: Made, old: Schema) -> u64 {
-    let count: u64 = 0
-    for t in m.draft.schema.tables { for f in t.fields { count = count.saturating_add(drops_from(m.dropped, f.kind)) } }
-    for list in m.notes.lists {
-        for note in list {
-            match note.what {
-                // What went from the new type is counted with the field, and this is what went from the old one.
-                .Moved { from, .. } => if old.table(note.table) is .Some(was) { if was.field(from) is .Some(g) { count = count.saturating_add(drops_from(m.dropped, g.kind)) } },
-                .LostTarget { .. } => count = count.saturating_add(1),
-                _ => {},
-            }
-        }
-    }
-    count
-}
-
-priv fn drops_from(dropped: SortedDrops, kind: hemolith.value.FieldType) -> u64 { if kind is .Enum(own) { drops_of(dropped, own).len() } else { 0 } }
-
-/// The new schema, and every step in the order of the changes they're for. `old` is the schema from before the list.
-pub fn Made.finish(move m: Made, old: Schema) -> Applied {
-    let steps = find_steps(old, m.draft, m.notes, m.dropped)
-    let Made { draft, .. } = move m
-    let Draft { schema, .. } = move draft
-    Applied { schema, steps }
-}
-
-priv fn find_steps(old: Schema, d: Draft, notes: SortedNotes, dropped: SortedDrops) -> Vec<Step> {
     // The steps for each change, so that they come out in the right order.
     let steps: Vec<Vec<Step>> = [[] for _ in 0..d.at + 1]
     let gone: std.Map<u32, u64> = std.Map.new()
     for table in d.gone_tables { gone.insert(table.number, table.change) }
-    for i in 0..old.tables.len() {
-        let was = old.tables[i]
+    for was in old.tables {
         // A table that was only expected never had a row, so it's like any other new one.
         if was.version == 0 { continue }
         if d.schema.table(was.number) is .Some(now) {
             let own: view Vec<Note> = notes.lists[notes.places.lookup(was.number) ?? NO_NOTES]
             let by_slot = sort_slots(own)
-            lost_and_moved(old, d, own, by_slot, was, now, mut steps)
-            new_demands(old, own, by_slot, dropped, was, now, mut steps)
-            new_indexes(old, d, now, mut steps)
+            lost_and_moved(old, d.schema, own, by_slot, was, now, mut steps, mut d.left)?
+            new_demands(old, own, by_slot, dropped, was, now, mut steps, mut d.left)?
+            new_indexes(old, d.numbered, now, mut steps, mut d.left)?
             continue
         }
         // Whatever else happened to the table doesn't matter now.
-        if gone.lookup(was.number) is .Some(change) { need(mut steps, change, was.number, .LosesData) }
+        if gone.lookup(was.number) is .Some(change) { need(mut steps, change, was.number, .LosesData, mut d.left)? }
     }
     let all: Vec<Step> = []
     for each in move steps { all.append_move(move each) }
@@ -180,19 +146,23 @@ priv fn sort_slots(notes: Vec<Note>) -> SlotNotes {
 }
 
 /// Adds a step. Nothing asks for the same one twice. A change is about one field, check or table, or about choices that all differ.
-priv fn need(mut steps: Vec<Vec<Step>>, change: u64, table: u32, move work: Work) { steps[change].push(Step { change, table, work }) }
+priv fn need(mut steps: Vec<Vec<Step>>, change: u64, table: u32, move work: Work, mut left: u64) fails { Error } {
+    spend(mut left, UNITS_PER_THING)?
+    steps[change].push(Step { change, table, work })
+}
 
 /// The slot a field had before the list, if it was there.
 priv fn slot_before(s: SlotNotes, was: Table, slot: u16) -> Option<u16> { if slot < was.next_slot { .Some(slot) } else { s.moved.lookup(slot) } }
 
 /// Fields whose data is gone, and fields that have to be rewritten.
-priv fn lost_and_moved(old: Schema, d: Draft, notes: Vec<Note>, by_slot: SlotNotes, was: Table, now: Table, mut steps: Vec<Vec<Step>>) {
+priv fn lost_and_moved(old: Schema, new: Schema, notes: Vec<Note>, by_slot: SlotNotes, was: Table, now: Table, mut steps: Vec<Vec<Step>>, mut left: u64) fails { Error } {
     for i in 0..notes.len() {
         match notes[i].what {
             // A field that the list also added never had anything in it.
-            .DroppedField(slot) => if slot_before(by_slot, was, slot).is_some() { need(mut steps, notes[i].change, was.number, .LosesData) },
+            .DroppedField(slot) => if slot_before(by_slot, was, slot).is_some() { need(mut steps, notes[i].change, was.number, .LosesData, mut left)? },
             .Moved { from, to, choices, .. } => {
                 // Whatever another change took from the field is in `new_demands`, with what the other fields lost.
+                spend(mut left, now.fields.len() + was.fields.len() + choices.len() * UNITS_PER_CHOICE)?
                 let .Some(f) = now.field(to) else { continue }
                 let .Some(g) = was.field(from) else { continue }
                 // A row can only have a choice that was there before the list, and can only be given
@@ -200,11 +170,11 @@ priv fn lost_and_moved(old: Schema, d: Draft, notes: Vec<Note>, by_slot: SlotNot
                 let kept: Vec<ChoiceMove> = []
                 if g.kind is .Enum(before) {
                     if f.kind is .Enum(after) {
-                        for m in choices { if has_choice(old, before, m.from) && has_choice(d.schema, after, m.to) { kept.push(m) } }
+                        for m in choices { if has_choice(old, before, m.from) && has_choice(new, after, m.to) { kept.push(m) } }
                     }
                 }
-                need(mut steps, notes[i].change, was.number, .Rewrite { from, to, choices: kept })
-                if has_old_check(by_slot, now, f.name) { need(mut steps, notes[i].change, was.number, .CheckRows { why: .Rules }) }
+                need(mut steps, notes[i].change, was.number, .Rewrite { from, to, choices: kept }, mut left)?
+                if has_old_check(by_slot, now, f.name, mut left)? { need(mut steps, notes[i].change, was.number, .CheckRows { why: .Rules }, mut left)? }
             },
             _ => {},
         }
@@ -213,32 +183,38 @@ priv fn lost_and_moved(old: Schema, d: Draft, notes: Vec<Note>, by_slot: SlotNot
 
 /// Choices and tables that another change took from a field that moves, so that nobody blames the move for them. A choice can go
 /// before the move, or afterwards from the new type. A reference can only lose a table before it.
-priv fn taken_around(old: Schema, notes: Vec<Note>, by_slot: SlotNotes, dropped: SortedDrops, table: u32, was: Field, now: Field, mut steps: Vec<Vec<Step>>) {
+priv fn taken_around(old: Schema, notes: Vec<Note>, by_slot: SlotNotes, dropped: SortedDrops, table: u32, was: Field, now: Field, mut steps: Vec<Vec<Step>>, mut left: u64) fails { Error } {
     let .Some(at) = by_slot.moved_by.lookup(now.slot) else { return }
     let .Moved { choices, targets, .. } = notes[at].what else { return }
     let moved = notes[at].change
     if was.kind is .Enum(before) {
+        spend(mut left, drops_of(dropped, before).len())?
         for gone in drops_of(dropped, before) {
-            if gone.change < moved && gone.was_there { need(mut steps, gone.change, table, .CheckRows { why: .Choice { slot: now.slot, choice: gone.choice.choice } }) }
+            if gone.change < moved && gone.was_there { need(mut steps, gone.change, table, .CheckRows { why: .Choice { slot: now.slot, choice: gone.choice.choice } }, mut left)? }
         }
         if now.kind is .Enum(after) {
             // Saved rows have the number from before the move.
             let moved_from: std.Map<u16, u16> = std.Map.new()
-            if !drops_of(dropped, after).is_empty() { for m in choices { moved_from.insert(m.to, m.from) } }
+            spend(mut left, drops_of(dropped, after).len())?
+            if !drops_of(dropped, after).is_empty() {
+                spend(mut left, choices.len() * UNITS_PER_CHOICE)?
+                for m in choices { moved_from.insert(m.to, m.from) }
+            }
             for gone in drops_of(dropped, after) {
                 if gone.change < moved { continue }
                 let .Some(choice) = moved_from.lookup(gone.choice.choice) else { continue }
-                if has_choice(old, before, choice) { need(mut steps, gone.change, table, .CheckRows { why: .Choice { slot: now.slot, choice } }) }
+                if has_choice(old, before, choice) { need(mut steps, gone.change, table, .CheckRows { why: .Choice { slot: now.slot, choice } }, mut left)? }
             }
         }
     }
     let .Some(lost) = by_slot.lost.lookup(was.slot) else { return }
     // If it was back by the time of the move, the move is what took it.
+    spend(mut left, targets.len() + targets_in(was.kind) + targets_in(now.kind) + by_slot.losses[lost].len())?
     let back = set_of(targets)
     let (could, can) = (targets_of(was.kind), targets_of(now.kind))
     for loss in by_slot.losses[lost] {
         if back.contains(loss.target) { continue }
-        if could.contains(loss.target) && !can.contains(loss.target) { need(mut steps, loss.change, table, .CheckRows { why: .Target { slot: now.slot, table: loss.target } }) }
+        if could.contains(loss.target) && !can.contains(loss.target) { need(mut steps, loss.change, table, .CheckRows { why: .Target { slot: now.slot, table: loss.target } }, mut left)? }
     }
 }
 
@@ -253,8 +229,11 @@ priv fn targets_of(kind: hemolith.value.FieldType) -> std.Set<u32> { if kind is 
 
 /// Whether a check that the list didn't add mentions a field. When the field's type changes, the
 /// check can come to mean something else. `size < 'large'` does if the choices are in a new order.
-priv fn has_old_check(s: SlotNotes, now: Table, field: str) -> bool {
-    for i in 0..now.checks.len() { if mentions(now.checks[i].text, field) && !s.added_checks.contains(check_key(now.checks[i])) { return true } }
+priv fn has_old_check(s: SlotNotes, now: Table, field: str, mut left: u64) -> bool fails { Error } {
+    for check in now.checks {
+        spend_text(mut left, check.text)?
+        if mentions(check.text, field) && !s.added_checks.contains(check_key(check)) { return true }
+    }
     false
 }
 
@@ -266,7 +245,7 @@ priv fn has_choice(s: Schema, enum_type: u32, choice: u16) -> bool {
 /// than they could.
 ///
 /// `notes` and `by_slot` are the table's, and `dropped` has the choices that went from any enum type.
-priv fn new_demands(old: Schema, notes: Vec<Note>, by_slot: SlotNotes, dropped: SortedDrops, was: Table, now: Table, mut steps: Vec<Vec<Step>>) {
+priv fn new_demands(old: Schema, notes: Vec<Note>, by_slot: SlotNotes, dropped: SortedDrops, was: Table, now: Table, mut steps: Vec<Vec<Step>>, mut left: u64) fails { Error } {
     // Where the last field was in the old table's list. Fields never change places, so the next one is somewhere after it.
     let place: u64 = 0
     for i in 0..now.fields.len() {
@@ -277,32 +256,35 @@ priv fn new_demands(old: Schema, notes: Vec<Note>, by_slot: SlotNotes, dropped: 
         let could_be_missing = if before is .Some(g) { g.optional } else { f.before.is_missing() }
         if could_be_missing && !f.optional {
             // Rows from before a new field all have nothing in it, so one row is enough to refuse.
-            need(mut steps, required_by(by_slot, f.slot, from), now.number, if before.is_some() { .CheckRows { why: .Required { slot: f.slot } } } else { .NeedsNoRows })
+            need(mut steps, required_by(by_slot, f.slot, from), now.number, if before.is_some() { .CheckRows { why: .Required { slot: f.slot } } } else { .NeedsNoRows }, mut left)?
         }
         if from.is_some() && from != .Some(f.slot) {
-            if before is .Some(g) { taken_around(old, notes, by_slot, dropped, now.number, g, f, mut steps) }
+            if before is .Some(g) { taken_around(old, notes, by_slot, dropped, now.number, g, f, mut steps, mut left)? }
             continue
         }
         if f.kind is .Enum(own) {
+            spend(mut left, drops_of(dropped, own).len())?
             for gone in drops_of(dropped, own) {
                 let saved = before.is_some() && gone.was_there
                 // Rows that are older than the field show this one without having it saved.
                 let shown_by_older = f.before.is_same(.Enum(gone.choice))
-                if saved || shown_by_older { need(mut steps, gone.change, now.number, .CheckRows { why: .Choice { slot: f.slot, choice: gone.choice.choice } }) }
+                if saved || shown_by_older { need(mut steps, gone.change, now.number, .CheckRows { why: .Choice { slot: f.slot, choice: gone.choice.choice } }, mut left)? }
             }
         }
         let .Some(g) = before else { continue }
         let .Some(lost) = by_slot.lost.lookup(f.slot) else { continue }
+        spend(mut left, targets_in(g.kind) + targets_in(f.kind) + by_slot.losses[lost].len())?
         let (could, can) = (targets_of(g.kind), targets_of(f.kind))
         for loss in by_slot.losses[lost] {
             // It may be back, or never have been in a saved row at all.
-            if could.contains(loss.target) && !can.contains(loss.target) { need(mut steps, loss.change, now.number, .CheckRows { why: .Target { slot: f.slot, table: loss.target } }) }
+            if could.contains(loss.target) && !can.contains(loss.target) { need(mut steps, loss.change, now.number, .CheckRows { why: .Target { slot: f.slot, table: loss.target } }, mut left)? }
         }
     }
-    for i in 0..notes.len() { if notes[i].what is .AddedCheck(_) { need(mut steps, notes[i].change, now.number, .CheckRows { why: .Rules }) } }
+    for note in notes { if note.what is .AddedCheck(_) { need(mut steps, note.change, now.number, .CheckRows { why: .Rules }, mut left)? } }
 }
 
-/// Where a slot's field is in a table's list, or one past the end. It looks from `start` on first.
+/// Where a slot's field is in a table's list, or one past the end. It looks from `start` on first, and that's where it is as long as nobody
+/// moves a field to another place in the list. So all the fields together take one walk through it.
 priv fn place_from(t: Table, start: u64, slot: u16) -> u64 {
     for i in start..t.fields.len() { if t.fields[i].slot == slot { return i } }
     slot_at(t, slot)
@@ -339,25 +321,19 @@ priv fn required_by(s: SlotNotes, slot: u16, from: Option<u16>) -> u64 {
 }
 
 /// Indexes that the old schema didn't have. That includes ones that got a new number because their
-/// keys look different now.
-priv fn new_indexes(old: Schema, d: Draft, now: Table, mut steps: Vec<Vec<Step>>) {
-    for i in 0..now.uniques.len() {
-        let index = now.uniques[i].number
-        if numbered_by(old, d, index) is .Some(change) { need(mut steps, change, now.number, .BuildUnique { index }) }
+/// keys look different now. `numbered` has the change that gave out each number since then.
+priv fn new_indexes(old: Schema, numbered: Vec<u64>, now: Table, mut steps: Vec<Vec<Step>>, mut left: u64) fails { Error } {
+    for unique in now.uniques { if numbered_by(old, numbered, unique.number) is .Some(change) { need(mut steps, change, now.number, .BuildUnique { index: unique.number }, mut left)? } }
+    for f in now.fields {
+        if f.index is .Some(index) { if numbered_by(old, numbered, index) is .Some(change) { need(mut steps, change, now.number, .BuildIndex { index }, mut left)? } }
     }
-    for i in 0..now.fields.len() {
-        if now.fields[i].index is .Some(index) { if numbered_by(old, d, index) is .Some(change) { need(mut steps, change, now.number, .BuildIndex { index }) } }
-    }
-    for i in 0..now.indexes.len() {
-        let index = now.indexes[i].number
-        if numbered_by(old, d, index) is .Some(change) { need(mut steps, change, now.number, .BuildIndex { index }) }
-    }
+    for own in now.indexes { if numbered_by(old, numbered, own.number) is .Some(change) { need(mut steps, change, now.number, .BuildIndex { index: own.number }, mut left)? } }
 }
 
 /// Which change gave out a number, or `.None` if the old schema already had it.
-priv fn numbered_by(old: Schema, d: Draft, number: u32) -> Option<u64> {
+priv fn numbered_by(old: Schema, numbered: Vec<u64>, number: u32) -> Option<u64> {
     if number < old.next_number { return .None }
     // `next_number` notes every number it gives out, so there's one for each.
     let at = (number - old.next_number).to_u64()
-    if at < d.numbered.len() { .Some(d.numbered[at]) } else { .None }
+    if at < numbered.len() { .Some(numbered[at]) } else { .None }
 }

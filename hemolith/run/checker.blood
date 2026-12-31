@@ -181,9 +181,14 @@ priv const MOST_EFFORT: u64 = 20_000_000
 
 /// Counts work that grows faster than the request does, and sees whether the request has to give up.
 priv fn take_effort(mut c: Checker, units: u64, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
-    if units > c.effort_left { fail refuse(mut c, .WorkLimit, at, "There's too much in this request to check at once. Nothing was changed or returned. Split it into smaller ones.") }
+    if units > c.effort_left { fail too_much(mut c, at) }
     c.effort_left -= units
     look(mut c, units)?
+}
+
+@cold
+priv fn too_much(mut c: Checker, at: hemolith.query.Span) -> Stop {
+    refuse(mut c, .WorkLimit, at, "There's too much in this request to check at once. Nothing was changed or returned. Split it into smaller ones.")
 }
 
 /// How much effort goes by before the clock is looked at. It's a few milliseconds.

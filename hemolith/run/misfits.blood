@@ -36,46 +36,45 @@ priv fn keep_lowest<T: std.Ord + Copy>(mut list: Vec<T>, x: T, most: u64) {
     list.truncate(most)
 }
 
-/// Every row of one table that doesn't fit, by the step it fails and the field that's wrong. It's for the
-/// steps `Rewrite` and `CheckRows`.
+/// The rows of one table that don't fit, for the first step that goes wrong. It's for the steps `Rewrite` and `CheckRows`.
 ///
 /// A layer goes through the whole table before it refuses. For a row with several fields that don't fit, it
 /// adds each of them. `step` is the one that's to blame: the `Rewrite` that a value doesn't fit, or the
 /// `CheckRows` that asks for something, or takes away the very choice or table that the row has. If one change
 /// took several of those from a field, it's the first of its steps, so that all their rows are counted together.
-pub struct MisfitTally { priv spots: Vec<MisfitSpot> = [] }
-
-priv struct MisfitSpot { priv step: u64, priv slot: Option<u16>, priv rows: Misfits }
+pub struct MisfitTally { priv step: u64 = 0, priv slot: Option<u16> = .None, priv rows: Misfits = Misfits.new() }
 
 pub fn MisfitTally.new() -> MisfitTally { MisfitTally {} }
 
 /// Counts a row. There's no slot if the row as a whole is what doesn't fit.
+///
+/// Only the first step that's gone wrong so far keeps its rows. No other can be what the refusal is about, whatever comes later, and
+/// there can be thousands of them for each row.
 @cold
 pub fn MisfitTally.add(mut t: MisfitTally, step: u64, slot: Option<u16>, id: std.Uuid) {
-    for i in 0..t.spots.len() {
-        if t.spots[i].step == step && t.spots[i].slot == slot {
-            t.spots[i].rows.add(id)
+    if t.rows.count > 0 {
+        if t.step == step && t.slot == slot {
+            t.rows.add(id)
             return
         }
+        if !is_sooner(step, slot, t.step, t.slot) { return }
     }
-    let rows = Misfits.new()
-    rows.add(id)
-    t.spots.push(MisfitSpot { step, slot, rows })
+    t.step = step
+    t.slot = slot
+    t.rows = Misfits.new()
+    t.rows.add(id)
 }
 
-/// Why the change is refused, or `.None` if every row fits. It's about the first step that went wrong. Rows that
-/// don't fit as a whole come after every field.
+/// Why the change is refused, or `.None` if every row fits. Rows that don't fit as a whole come after every field.
 pub fn MisfitTally.refusal(t: MisfitTally) -> Option<ChangeError> {
-    let first: Option<u64> = .None
-    for i in 0..t.spots.len() { if first is .Some(j) { if is_sooner(t.spots[i], t.spots[j]) { first = .Some(i) } } else { first = .Some(i) } }
-    let spot: view MisfitSpot = t.spots[first?]
-    .Some(.DoesNotFit { step: spot.step, slot: spot.slot, rows: spot.rows.clone() })
+    if t.rows.count == 0 { return .None }
+    .Some(.DoesNotFit { step: t.step, slot: t.slot, rows: t.rows.clone() })
 }
 
-priv fn is_sooner(a: MisfitSpot, b: MisfitSpot) -> bool {
-    if a.slot.is_some() != b.slot.is_some() { return a.slot.is_some() }
+priv fn is_sooner(step: u64, slot: Option<u16>, than: u64, than_slot: Option<u16>) -> bool {
+    if slot.is_some() != than_slot.is_some() { return slot.is_some() }
     // A step is only ever for one field. If a layer gets that wrong, it still says the same thing each time.
-    a.step < b.step || a.step == b.step && (a.slot ?? 0) < (b.slot ?? 0)
+    step < than || step == than && (slot ?? 0) < (than_slot ?? 0)
 }
 
 /// Two saved rows with the same values in a unique rule. Pairs sort by `lowest`, then by `repeat`.

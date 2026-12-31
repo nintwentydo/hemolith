@@ -356,32 +356,3 @@ test "the links to a table are lost when it's dropped, not when the field gets a
 }
 
 priv fn to_these(tables: Vec<str>) -> Change { .SetType { table: "T", field: "to", kind: .Reference(tables.clone()) } }
-
-test "how many steps there can be is known before they're made" {
-    let kinds: Vec<Change> = [.CreateType { name: "Big", choices: ["c$i" for i in 0..4_097u64] }, .CreateType { name: "Small", choices: ["c0", "c1", "c4096"] }]
-    let wide = kinds.clone()
-    wide.push(table("T", [field("f$i", .Enum("Big")) for i in 0..4_096u64]))
-    let old = apply(Schema.new(), wide, 0)?.schema
-    let drops: Vec<Change> = [.DropChoice { of: .Named("Big"), choice: "c$i" } for i in 1..4_097u64]
-    // Making these would take minutes if each were compared with the others, and a gigabyte whatever else it did.
-    assert make_all(old, drops, 0)?.most_steps(old) == 4_096 * 4_096
-    // The same steps, whichever way round: the type loses choices before a field moves from it, or the new type loses them afterwards.
-    let narrow = kinds.clone()
-    narrow.push(table("T", [field("a", .Enum("Big")), field("b", .Enum("Big")), field("n", .Int)]))
-    let old = apply(Schema.new(), narrow, 0)?.schema
-    let move_a: Change = .SetType { table: "T", field: "a", kind: .Enum("Small") }
-    let lists: Vec<(Vec<Change>, u64)> = [
-        ([Change.DropChoice { of: .Named("Big"), choice: "c7" }, move_a.clone()], 2),
-        ([move_a.clone(), .DropChoice { of: .Named("Small"), choice: "c1" }], 1),
-        ([move_a.clone(), .DropChoice { of: .Named("Big"), choice: "c7" }], 1),
-        ([.DropChoice { of: .Named("Big"), choice: "c7" }, .DropChoice { of: .Named("Big"), choice: "c8" }, move_a.clone(), .DropChoice { of: .Named("Small"), choice: "c4096" }], 5),
-    ]
-    for (changes, checks) in lists {
-        let made = make_all(old, changes, 0)?
-        let most = made.most_steps(old)
-        let steps = made.finish(old).steps
-        let found: u64 = 0
-        for step in steps { if step.work is .CheckRows { why: .Choice { .. } } { found += 1 } }
-        assert found == checks && most >= found && most <= found + 2
-    }
-}

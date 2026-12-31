@@ -1124,11 +1124,18 @@ test "the steps for a list do what its changes say, one at a time" (seed: u64) {
             for i in 0..s.tables.len() { if rows.len() < 30 && p.pick(3) > 0 { rows.push(p.row(s, s.tables[i])?) } }
             let changes = p.list(s)
             let .Ok(applied) = try apply(s, changes, 777) else { continue }
-            // Nobody finds out about more of them than it said there could be.
-            let most = make_all(s, changes, 777)?.most_steps(s)
-            let losses: u64 = 0
-            for step in applied.steps { if step.work is .CheckRows { why: .Choice { .. } | .Target { .. } } { losses += 1 } }
-            assert losses <= most
+            // Everything it made was paid for. What it took is enough, and one less isn't.
+            let left = u64.MAX
+            let d = new_draft(s, 777, left)
+            make_each(mut d, s, changes)?
+            let things = d.notes.len() + d.numbered.len() + applied.steps.len()
+            apply_within(s, changes, 777, mut left)?
+            let used = u64.MAX - left
+            assert used >= things * UNITS_PER_THING
+            let enough = used
+            assert (try apply_within(s, changes, 777, mut enough)).is_ok() && enough == 0
+            let short = used - 1
+            assert (try apply_within(s, changes, 777, mut short)) is .Err(Error { kind: .TooMuchWork, .. }) && short == 0
             let m = model_of(s, rows)
             for i in 0..changes.len() { m.make(changes[i], i) }
             assert !m.confused

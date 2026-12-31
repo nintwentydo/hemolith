@@ -438,6 +438,36 @@ test "the first step that went wrong is the one that's refused, and a row as a w
     assert whole.refusal() == Option.Some(ChangeError.DoesNotFit { step: 1, slot: .None, rows: Misfits { count: 1, first: [uid(6)] } })
 }
 
+test "of thousands of steps that went wrong, the first one keeps its rows and nothing gets mixed up" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0u64..20 {
+        let steps = 1 + r.below(1000)
+        let tally = MisfitTally.new()
+        let all: Vec<(u64, Option<u16>, std.Uuid)> = []
+        for row in 0u64..60 {
+            // A step is only ever for one field, and some are for the row as a whole.
+            for _ in 0..r.below(40) {
+                let step = r.below(steps)
+                let slot: Option<u16> = if step % 7 == 3 { .None } else { .Some((step % 500).to_u16()) }
+                if (all.find_index { a => a.0 == step && a.2 == uid(row) }).is_some() { continue }
+                tally.add(step, slot, uid(row))
+                all.push((step, slot, uid(row)))
+            }
+        }
+        let first: Option<(u64, Option<u16>)> = .None
+        for (step, slot, _) in all {
+            let sooner = if first is .Some((had, had_slot)) { if slot.is_some() == had_slot.is_some() { step < had } else { slot.is_some() } } else { true }
+            if sooner { first = .Some((step, slot)) }
+        }
+        let wanted: Option<ChangeError> = if first is .Some((step, slot)) {
+            let ids = [a.2 for a in all if a.0 == step]
+            ids.sort()
+            .Some(.DoesNotFit { step, slot, rows: Misfits { count: ids.len(), first: ids[..std.num.min(ids.len(), 10)].to_vec() } })
+        } else { .None }
+        assert tally.refusal() == wanted
+    }
+}
+
 test "a rule that can't be worked out is named, with no place in the request" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let id = uid(9)
@@ -868,6 +898,40 @@ test "matching the choices of two big enum types counts, for every field that go
         // A list that's written on a field is compared with the one it has, and each choice that goes is looked for everywhere.
         let (effort, _) = checking_effort(store, "alter table T alter column own type enum ('a', 'b', 'c')", Params.new())?
         assert effort < base + MOST_EFFORT / 100
+    }
+}
+
+test "a type with thousands of choices doesn't get in the way of a small change" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create type Big as enum (${choice_list(12_000)}); create type E as enum ('a', 'b'); create type F as enum ('a', 'b', 'c');
+            create table Other (k Big optional); create table T (n int, e E optional, own enum ('a', 'b') optional); insert into T set n = 1, e = 'a', own = 'b'")?
+        defer MemoryStore.release(move store)
+        for (text, said) in [
+            ("alter table T add column x int optional", "changed 0 "),
+            ("alter table T alter column e type F", "changed 0 "),
+            ("alter type F drop value 'c'", "changed 0 "),
+            ("alter table T alter column own type enum ('a', 'b', 'c')", "changed 0 "),
+            ("alter type Big drop value 'c7'", "changed 0 "),
+            ("alter table Other alter column k type F", "changed 0 "),
+        ] {
+            let (effort, _) = checking_effort(store, text.clone(), Params.new())?
+            assert effort < MOST_EFFORT / 100
+            assert say(store, text.clone(), Params.new(), anything) == said
+        }
+    }
+}
+
+test "a dropped choice needs no step for a table that the same request makes" {
+    let make = "create table New (${std.text.join(["f$i E optional" for i in 0..2_000u64], ", ")})"
+    let drops = std.text.join(["alter type E drop value 'c$i'" for i in 0..2_000u64], "; ")
+    // For a table from before, this would be 4 million steps.
+    for (text, said) in [("$make; $drops", "changed 0 "), ("$drops; $make", "changed 0 "), ("$make; insert into New set f0 = 'c0'", "changed 1 ")] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let store = store_with("create type E as enum (${choice_list(2_001)})")?
+            defer MemoryStore.release(move store)
+            assert say(store, text.clone(), Params.new(), anything) == said
+            if text.starts_with("create") && said == "changed 1 " { assert say(store, drops.clone(), Params.new(), anything).starts_with("work_limit ") }
+        }
     }
 }
 

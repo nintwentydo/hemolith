@@ -21,32 +21,26 @@ priv const EFFORT_PER_TABLE: u64 = 200
 /// The same for a field, an index, a rule or a choice of an enum type.
 priv const EFFORT_PER_FIELD: u64 = 50
 
-/// Counts making an enum type, which compares each choice with all the ones before it. A request can have about
-/// 12,000 of them in one go, and `add value` takes more later.
-priv fn count_choices(mut c: Checker, choices: u64, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } { take_effort(mut c, choices.saturating_mul(choices) / 8, at)? }
-
-/// The same for a field whose type lists its own choices.
-priv fn count_own_choices(mut c: Checker, kind: hemolith.query.ValueType, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
-    if kind is .Enum(values) { count_choices(mut c, values.len(), at)? }
-}
-
 /// What copying the whole structure counts as. A request can change it thousands of times, and each change makes
 /// a copy that lasts until the request is done.
 priv fn copy_effort(s: hemolith.schema.Schema) -> u64 {
     let parts: u64 = 0
-    let targets: u64 = 0
+    // Tables that references point at, and fields that rules and indexes are about.
+    let listed: u64 = 0
     let bytes: u64 = 0
     for t in s.tables() {
         parts += t.fields.len() + t.indexes.len() + t.uniques.len() + t.checks.len()
         for f in t.fields {
-            targets += targets_in(f.kind)
+            if f.kind is .Reference(all) { listed += all.len() }
             bytes += long_bytes(f.before)
             if f.default is .Some(.Value(v)) { bytes += long_bytes(v) }
         }
+        for u in t.uniques { listed += u.fields.len() }
+        for x in t.indexes { listed += x.fields.len() }
         for k in t.checks { bytes += k.text.len() }
     }
     for e in s.enums() { parts += 1 + e.choices.len() }
-    s.tables().len() * EFFORT_PER_TABLE + parts * EFFORT_PER_FIELD + targets + bytes / BYTES_PER_EFFORT
+    s.tables().len() * EFFORT_PER_TABLE + parts * EFFORT_PER_FIELD + listed + bytes / BYTES_PER_EFFORT
 }
 
 /// A check written in this request, so that a mistake in it can be pointed at. `table` is what its table is
@@ -157,14 +151,13 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     for i in 0..statements.len() { ask(mut c, q, mut a, statements[i]) catch { stop => fail first_wrong(mut c, q, a, stop) } }
     // Last, so that a table gets the same number here as it would get from the command that makes it, if that came next.
     look_ahead(mut c, q, mut a, statements, later)?
-    count_apply(mut c, q.everything, a)?
-    let made = match move try hemolith.schema.make_all(q.everything, a.changes, q.now) {
+    let left = names_left(c)
+    let made = try hemolith.schema.apply_within(q.everything, a.changes, q.now, mut left)
+    count_names(mut c, left)?
+    let hemolith.schema.Applied { schema: next, steps } = match move made {
         .Ok(done) => move done,
         .Err(e) => fail refuse_change(mut c, a, e),
     }
-    // Each is worked out, saved in the log and looked at again there, so it's about as much as a field.
-    take_effort(mut c, made.most_steps(q.everything).saturating_mul(EFFORT_PER_FIELD), NOWHERE)?
-    let hemolith.schema.Applied { schema: next, steps } = made.finish(q.everything)
 
     let expected = expected_tables(next)
     let after = Asked { request: q.request, text: q.text, everything: next, hidden: expected, may_restructure: true, params: q.params, now: q.now }
@@ -208,7 +201,18 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     StructureStep { next, steps, again, unsaid, owing, places }
 }
 
+/// How many names one unit of effort is, when something looks for one among many. It's what `schema` counts in.
+priv const NAMES_PER_EFFORT: u64 = 8
+
+/// How much `schema` may do before the request is too much. It's one call, so nothing looks at the clock until it's done, and even all of
+/// this takes about a second at most.
+priv fn names_left(c: Checker) -> u64 { c.effort_left * NAMES_PER_EFFORT }
+
+/// Counts what it did, going by how much of [[names_left]] is still there.
+priv fn count_names(mut c: Checker, left: u64) needs { std.sys.Clock } fails { Stop } { take_effort(mut c, c.effort_left - left / NAMES_PER_EFFORT, NOWHERE)? }
+
 priv fn refuse_change(mut c: Checker, a: Asking, e: hemolith.schema.Error) -> Stop {
+    if e.kind == .TooMuchWork { return too_much(mut c, NOWHERE) }
     let at: Option<hemolith.query.Span> = if e.change is .Some(i) {
         if e.code() == "unknown_field" {
             if about_id(a.changes[i]) is .Some((kind, message)) { return refuse(mut c, kind, a.places[i], message) }
@@ -235,170 +239,14 @@ priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop nee
     // whether this command is the first that's wrong.
     let found: Option<Error> = .None
     std.mem.swap(mut c.problem, mut found)
-    count_apply(mut c, q.everything, a) catch { too_much => return too_much }
-    let .Some(e) = hemolith.schema.first_refused(q.everything, a.changes, q.now) else {
+    let left = names_left(c)
+    let earlier = hemolith.schema.first_refused(q.everything, a.changes, q.now, mut left)
+    count_names(mut c, left) catch { late => return late }
+    let .Some(e) = earlier else {
         c.problem = move found
         return stop
     }
     refuse_change(mut c, a, e)
-}
-
-/// How many names count as one comparison, when something looks for one among all of them.
-priv const NAMES_PER_EFFORT: u64 = 8
-
-/// How much there is to go through in a structure.
-@derive(Copy)
-priv struct Size {
-    priv tables: u64,
-    /// Fields, rules and indexes: all of them, and the most that one table has.
-    priv parts: u64,
-    priv most_parts: u64,
-    /// The text of every check, and the most that one table has.
-    priv text: u64,
-    priv most_text: u64,
-    priv enums: u64,
-    /// The most choices that one enum type has, and the most of one that was written on a field.
-    priv most_choices: u64,
-    priv most_own: u64,
-    /// How many tables the references name, all told.
-    priv targets: u64,
-    /// The changes before this one. Some of them leave a note for the end of the list.
-    priv changes: u64,
-}
-
-priv fn size_of_schema(s: hemolith.schema.Schema) -> Size {
-    let size = Size { tables: s.tables().len(), parts: 0, most_parts: 0, text: 0, most_text: 0, enums: s.enums().len(), most_choices: 0, most_own: 0, targets: 0, changes: 0 }
-    for t in s.tables() {
-        let parts = t.fields.len() + t.uniques.len() + t.checks.len() + t.indexes.len()
-        let text: u64 = 0
-        for k in t.checks { text += k.text.len() }
-        for f in t.fields { size.targets += targets_in(f.kind) }
-        size.parts += parts
-        size.most_parts = std.num.max(size.most_parts, parts)
-        size.text += text
-        size.most_text = std.num.max(size.most_text, text)
-    }
-    for e in s.enums() { add_type(mut size, e.choices.len(), e.name.is_none()) }
-    size
-}
-
-/// Counts an enum type. `is_own` is for one that's written on a field.
-priv fn add_type(mut size: Size, choices: u64, is_own: bool) {
-    size.most_choices = std.num.max(size.most_choices, choices)
-    if is_own { size.most_own = std.num.max(size.most_own, choices) }
-}
-
-/// Counts what a field's type adds to the structure.
-priv fn add_kind(mut size: Size, kind: hemolith.schema.NewType) {
-    match kind {
-        .Reference(names) => size.targets += names.len(),
-        .Choices(choices) => {
-            size.enums += 1
-            add_type(mut size, choices.len(), true)
-        },
-        _ => {},
-    }
-}
-
-/// How many tables a reference can point at.
-priv fn targets_in(kind: hemolith.value.FieldType) -> u64 { if kind is .Reference(targets) { targets.len() } else { 0 } }
-
-/// Counts what `schema.apply` is about to do. It's one call, so nothing can stop it part way. It looks for each name
-/// among all the others of its kind.
-priv fn count_apply(mut c: Checker, s: hemolith.schema.Schema, a: Asking) needs { std.sys.Clock } fails { Stop } {
-    // By the end of the list, one table could have everything that these commands add.
-    let size = size_of_schema(s)
-    for i in 0..a.changes.len() {
-        match a.changes[i] {
-            .CreateTable(t) => {
-                let parts = t.fields.len() + t.uniques.len() + t.checks.len()
-                size.tables += 1
-                size.parts += parts
-                size.most_parts = std.num.max(size.most_parts, parts)
-                for j in 0..t.fields.len() { add_kind(mut size, t.fields[j].kind) }
-            },
-            .ExpectTable(_) => size.tables += 1,
-            .AddField { .. } | .AddUnique { .. } | .AddCheck { .. } | .CreateIndex { .. } => {
-                size.parts += 1
-                size.most_parts += 1
-                if a.changes[i] is .AddField { field, .. } { add_kind(mut size, field.kind) }
-            },
-            .SetType { kind, .. } => add_kind(mut size, kind),
-            .CreateType { choices, .. } => {
-                size.enums += 1
-                add_type(mut size, choices.len(), false)
-            },
-            .AddChoice { .. } => {
-                size.most_choices += 1
-                size.most_own += 1
-            },
-            _ => {},
-        }
-    }
-    for k in a.checks {
-        size.text += k.text.len()
-        size.most_text += k.text.len()
-    }
-    let names: u64 = 0
-    for i in 0..a.changes.len() {
-        size.changes = i
-        names = names.saturating_add(names_met(a.changes[i], size))
-    }
-    take_effort(mut c, names / NAMES_PER_EFFORT, NOWHERE)?
-}
-
-/// The most names that one change is compared with.
-priv fn names_met(change: hemolith.schema.Change, size: Size) -> u64 {
-    // Finding its table, and then something in it.
-    let found = size.tables + size.most_parts
-    // Reading 16 bytes takes about as long as comparing a name.
-    let (all_text, most_text) = (size.text / 16, size.most_text / 16)
-    match change {
-        .CreateTable(t) => {
-            let own = t.fields.len() + t.uniques.len() + t.checks.len()
-            let total = (size.tables + size.enums).saturating_add(own.saturating_mul(own))
-            for i in 0..t.fields.len() { total = total.saturating_add(targets_met(t.fields[i].kind, size)) }
-            for i in 0..t.uniques.len() { total = total.saturating_add(t.uniques[i].fields.len() * own) }
-            total
-        },
-        .ExpectTable(_) => size.tables + size.enums,
-        .AddField { field, .. } => found.saturating_add(targets_met(field.kind, size)),
-        .SetType { kind, .. } => (found + size.enums + most_text).saturating_add(targets_met(kind, size)).saturating_add(choices_met(kind, size)),
-        .AddUnique { unique, .. } => size.tables.saturating_add((unique.fields.len() + 1).saturating_mul(size.most_parts)),
-        .CreateIndex { index, .. } => size.tables.saturating_add((index.fields.len() + 1).saturating_mul(size.most_parts)),
-        .RenameField { .. } | .DropField { .. } => found + size.enums + most_text,
-        // These look for whatever uses it, in every table.
-        .DropTable(_) => (size.tables + size.enums + size.parts).saturating_add(size.targets),
-        .DropType(_) | .RenameChoice { .. } | .DropChoice { .. } => size.tables + size.enums + size.most_choices + size.parts + all_text,
-        // If it's a check that the list added, its note goes too.
-        .DropRule { .. } => found.saturating_add(most_text).saturating_add(size.changes).saturating_add(size.targets),
-        _ => found + size.enums + size.most_choices,
-    }
-}
-
-/// What it takes to match the choices of two enum types. Any of them can be gone, and then it can't be in a check.
-priv fn choices_met(kind: hemolith.schema.NewType, size: Size) -> u64 {
-    let (all_text, most_text) = (size.text / 16, size.most_text / 16)
-    let matched = size.most_choices.saturating_mul(NAMES_PER_CHOICE + most_text)
-    match kind {
-        .Enum(_) => matched,
-        // If the ones that stay keep their order, the list on the field is changed as it is. Then each is looked for among the others, and
-        // each one that's gone is dropped on its own.
-        .Choices(choices) => matched.saturating_add(size.most_own.saturating_mul((choices.len() + size.most_own + size.tables + size.parts).saturating_add(all_text))),
-        _ => 0,
-    }
-}
-
-/// Copying a choice and finding its match counts as this many names.
-priv const NAMES_PER_CHOICE: u64 = 40
-
-/// What it takes to find the tables that a reference names, or a field's enum type.
-priv fn targets_met(kind: hemolith.schema.NewType, size: Size) -> u64 {
-    match kind {
-        .Reference(names) => names.len().saturating_mul(size.tables),
-        .Enum(_) => size.enums,
-        _ => 0,
-    }
 }
 
 /// What to say about a change to `id`, or an index or a unique rule on it. That isn't in the list of a table's
@@ -481,7 +329,6 @@ priv fn ask(mut c: Checker, q: Asked, mut a: Asking, s: hemolith.query.Statement
         .DropIndex(.Named(name)) => add(mut a, .DropIndex(.Named(name.text.clone())), name.span),
         .DropIndex(.On { table, fields }) => add(mut a, .DropIndex(.On { table: table.text.clone(), fields: index_fields(fields) }), table.span),
         .CreateType { name, values } => {
-            count_choices(mut c, values.len(), name.span)?
             let choices: Vec<str> = [v.text.clone() for v in values]
             add(mut a, .CreateType { name: name.text.clone(), choices }, name.span)
         },
@@ -558,7 +405,6 @@ priv fn new_ends(e: hemolith.query.Ends) -> hemolith.schema.NewEnds {
 }
 
 priv fn new_field(mut c: Checker, q: Asked, f: hemolith.query.Field) -> hemolith.schema.NewField needs { std.sys.Clock } fails { Stop } {
-    if f.kind is .Value(v) { count_own_choices(mut c, v, f.name.span)? }
     let kind = new_kind(f.kind)
     let default: Option<hemolith.schema.NewDefault> = if f.default is .Some(value) { .Some(new_default(mut c, q, f.name.text, value, plain_kind(kind))?) } else { .None }
     let (on_delete, inverse): (hemolith.schema.OnDelete, Option<str>) = match f.kind {
@@ -698,7 +544,6 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
         },
         .RenameColumn { from, to } => add(mut a, .RenameField { table: t, field: from.text.clone(), to: to.text.clone() }, from.span),
         .SetType { column, kind } => {
-            if kind is .Value(v) { count_own_choices(mut c, v, column.span)? }
             let new: hemolith.schema.NewType = match kind {
                 .Value(v) => value_kind(v),
                 .References(tables) => .Reference([x.text.clone() for x in tables]),
@@ -706,8 +551,8 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
             add(mut a, .SetType { table: t, field: column.text.clone(), kind: new }, column.span)
         },
         .SetDefault { column, value } => {
-            look_back(mut c, a, column.span)?
-            let default = new_default(mut c, q, column.text, value, kind_so_far(q, a, t, column.text)) catch { stop => {
+            let kind = kind_so_far(mut c, q, a, t, column)?
+            let default = new_default(mut c, q, column.text, value, kind) catch { stop => {
                 // This looks for the table and the field, for the same reason as in `AddColumn`.
                 add(mut a, .SetDefault { table: t.clone(), field: column.text.clone(), default: .None }, column.span)
                 fail stop
@@ -734,27 +579,24 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
         },
         .DropCheck(condition) => add(mut a, .DropRule { table: t, rule: .Check(hemolith.query.print_expr(q.request, condition)) }, q.request.span(condition)),
         .AddEnds(ends) => {
-            look_back(mut c, a, at)?
             // Adding never replaces anything, or a slip could turn every link around without a word.
-            let ends_now = table_so_far(q, a, t).ends
-            if ends_now is .Some(now) { fail refuse(mut c, .BadEnds, at, "$t already goes ${ends_text(now)}. Drop that first.") }
+            let so_far = table_so_far(mut c, q, a, t, at)?
+            if so_far.ends is .Some(now) { fail refuse(mut c, .BadEnds, at, "$t already goes ${ends_text(now)}. Drop that first.") }
             add(mut a, .SetEnds { table: t, ends: .Some(new_ends(ends)) }, at)
         },
         .DropEnds(ends) => {
-            look_back(mut c, a, at)?
             check_ends(mut c, q, a, t, ends, at)?
             add(mut a, .SetEnds { table: t, ends: .None }, at)
         },
         .SetPairInverse(name) => add(mut a, .SetPairInverse { table: t, inverse: .Some(name.text.clone()) }, name.span),
         .DropPairInverse => add(mut a, .SetPairInverse { table: t, inverse: .None }, at),
         .AddNamedBy(field) => {
-            look_back(mut c, a, field.span)?
-            if table_so_far(q, a, t).named_by is .Some(name) { fail refuse(mut c, .BadRule, field.span, "$t is already named by '$name'. Drop that first.") }
+            let so_far = table_so_far(mut c, q, a, t, field.span)?
+            if so_far.named_by is .Some(name) { fail refuse(mut c, .BadRule, field.span, "$t is already named by '$name'. Drop that first.") }
             add(mut a, .SetNamedBy { table: t, field: .Some(field.text.clone()) }, field.span)
         },
         .DropNamedBy(field) => {
-            look_back(mut c, a, field.span)?
-            let now = table_so_far(q, a, t)
+            let now = table_so_far(mut c, q, a, t, field.span)?
             if now.is_there && now.named_by != .Some(field.text.clone()) { fail refuse(mut c, .BadRule, field.span, "$t isn't named by '${field.text}'.") }
             add(mut a, .SetNamedBy { table: t, field: .None }, field.span)
         },
@@ -766,14 +608,12 @@ priv fn add_check(q: Asked, mut a: Asking, table: str, k: hemolith.query.Check) 
     add(mut a, .AddCheck { table: table.clone(), check }, q.request.span(k.condition))
 }
 
-/// Counts going back through the changes so far, because a request can have thousands that each do it.
-priv fn look_back(mut c: Checker, a: Asking, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } { take_effort(mut c, a.changes.len(), at)? }
-
 /// The type a field has by now: from the last change in this list that gives it one, or as it was saved.
-priv fn kind_so_far(q: Asked, a: Asking, table: str, field: str) -> Option<hemolith.value.FieldType> {
-    // Going back through the changes, these are what the two were called at that point.
+priv fn kind_so_far(mut c: Checker, q: Asked, a: Asking, table: str, field: hemolith.query.Name) -> Option<hemolith.value.FieldType> needs { std.sys.Clock } fails { Stop } {
+    // Going back through the changes, these are what the two were called at that point. A request can have thousands that each do this.
+    take_effort(mut c, a.changes.len(), field.span)?
     let owner = table.clone()
-    let name = field.clone()
+    let name = field.text.clone()
     for i in 0..a.changes.len() {
         match a.changes[a.changes.len() - 1 - i] {
             .RenameTable { table: was, to } if to == owner => owner = was.clone(),
@@ -783,13 +623,14 @@ priv fn kind_so_far(q: Asked, a: Asking, table: str, field: str) -> Option<hemol
             .DropField { table: t, field: f } if t == owner && f == name => return .None,
             .DropTable(t) if t == owner => return .None,
             .CreateTable(t) if t.name == owner => {
+                take_effort(mut c, t.fields.len() / NAMES_PER_EFFORT, field.span)?
                 for j in 0..t.fields.len() { if t.fields[j].name == name { return plain_kind(t.fields[j].kind) } }
                 return .None
             },
             _ => {},
         }
     }
-    let .Some(t) = q.everything.table_named(owner) else { return .None }
+    let .Some(t) = saved_table(mut c, q, owner, field.span)? else { return .None }
     let .Some(f) = t.field_named(name) else { return .None }
     match f.kind {
         .Enum(_) | .Reference(_) => .None,
@@ -803,8 +644,17 @@ priv fn field_name(t: hemolith.schema.Table, slot: u16) -> str { if t.field(slot
 /// isn't there, `schema.apply` says so.
 priv struct SoFar { priv is_there: bool, priv ends: Option<hemolith.schema.NewEnds>, priv named_by: Option<str> }
 
+/// A table as it was before this list. It counts finding that, and then something in it.
+priv fn saved_table(mut c: Checker, q: Asked, name: str, at: hemolith.query.Span) -> Option<view hemolith.schema.Table> from { q } needs { std.sys.Clock } fails { Stop } {
+    take_effort(mut c, 1 + q.everything.tables().len() / NAMES_PER_EFFORT, at)?
+    let found = q.everything.table_named(name)
+    if found is .Some(t) { take_effort(mut c, t.fields.len() / NAMES_PER_EFFORT, at)? }
+    found
+}
+
 /// What a table has by now, after every change in this list.
-priv fn table_so_far(q: Asked, a: Asking, table: str) -> SoFar {
+priv fn table_so_far(mut c: Checker, q: Asked, a: Asking, table: str, at: hemolith.query.Span) -> SoFar needs { std.sys.Clock } fails { Stop } {
+    take_effort(mut c, a.changes.len(), at)?
     // First back to where the table comes from, and what it was called then.
     let name = table.clone()
     let next = a.changes.len()
@@ -825,7 +675,7 @@ priv fn table_so_far(q: Asked, a: Asking, table: str) -> SoFar {
             _ => {},
         }
     }
-    if !is_new { if q.everything.table_named(name) is .Some(t) { if t.version != 0 { now = as_saved(t) } } }
+    if !is_new { if saved_table(mut c, q, name, at)? is .Some(t) { if t.version != 0 { now = as_saved(t) } } }
     // Then forward again, change by change.
     for i in next..a.changes.len() {
         match a.changes[i] {
@@ -862,8 +712,8 @@ priv fn renamed(s: SoFar, from: str, to: str) -> SoFar {
 priv fn new_name(name: str, from: str, to: str) -> str { if name == from { to.clone() } else { name.clone() } }
 
 /// Dropping ends says which ones, and they have to be the ones the table has.
-priv fn check_ends(mut c: Checker, q: Asked, a: Asking, table: str, ends: hemolith.query.Ends, at: hemolith.query.Span) fails { Stop } {
-    let now = table_so_far(q, a, table)
+priv fn check_ends(mut c: Checker, q: Asked, a: Asking, table: str, ends: hemolith.query.Ends, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
+    let now = table_so_far(mut c, q, a, table, at)?
     if !now.is_there { return }
     let right = match (now.ends, new_ends(ends)) {
         (.Some(.From { start, end }), .From { start: s, end: e }) => start == s && end == e,

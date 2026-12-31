@@ -643,6 +643,7 @@ test "changing the structure counts everything that's copied" {
         for (more, least) in [
             ("create table More (n int, $names)", 100 * EFFORT_PER_FIELD),
             ("create type Kind as enum (${std.text.join(["'c$i'" for i in 0..100u64], ", ")})", 100 * EFFORT_PER_FIELD),
+            ("create table More ($names, unique (${std.text.join(["f$i" for i in 0..100u64], ", ")}))", 101 * EFFORT_PER_FIELD + 100),
             // Once for new rows, and once for rows from before it was there.
             ("create table More (n int, words text default '${"d".repeat(50_000)}')", 2 * 50_000 / BYTES_PER_EFFORT),
             ("create table More (n int, m int, check (${std.text.join(["n = $i" for i in 0..1_000u64], " or ")}))", 10_000 / BYTES_PER_EFFORT),
