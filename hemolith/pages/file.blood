@@ -25,6 +25,9 @@ pub fn create_file(file: std.os.Fd, id: [u8; 16]) needs { std.sys.Fs } fails { E
     let _ = std.sys.Fs.write_at(file, 0, b) catch { e => fail disk_error(e, 0) }
 }
 
+/// Whether a file that starts with these 8 bytes is one of ours.
+pub fn is_ours(start: [u8]) -> bool { start.len == 8 && std.bytes.load_u64_le(start, 0) == MAGIC }
+
 /// Checks that this is a file we can read, and gives its ID.
 pub fn read_header(file: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let b = std.sys.Fs.read_exact_at(file, 0, HEADER) catch {
@@ -68,7 +71,7 @@ pub struct SavedRoot {
     pub extra: Vec<u8>,
 }
 
-pub enum Slot { Empty, Valid { root: SavedRoot }, Damaged }
+pub enum Slot { Empty, Valid { root: SavedRoot }, Damaged, Unreadable }
 
 /// How many bytes of its own the store can keep in each root slot.
 pub const SLOT_EXTRA: u64 = PAGE / 2
@@ -97,17 +100,20 @@ pub fn write_slot(file: std.os.Fd, slot: u64, root: SavedRoot) needs { std.sys.F
     let _ = std.sys.Fs.write_at(file, page * PAGE, b) catch { e => fail disk_error(e, page.to_u32()) }
 }
 
-/// Reads all eight root slots. Slot 0 is first.
+/// Reads all eight root slots. Slot 0 is first. If the disk can't read one, that's what the others are for. So it only fails if none of
+/// them is any good and the disk is why.
 pub fn read_slots(file: std.os.Fd) -> Vec<Slot> needs { std.sys.Fs } fails { Error } {
     let slots: Vec<Slot> = []
+    let problem: Option<Error> = .None
     for slot in 0u64..ROOT_SLOTS {
         let page = slot + 1
         let b = std.sys.Fs.read_exact_at(file, page * PAGE, PAGE) catch {
             std.sys.IoError { kind: .UnexpectedEof, .. } => Vec.new<u8>(),
-            e => fail disk_error(e, page.to_u32()),
+            e => { problem = .Some(disk_error(e, page.to_u32())); slots.push(.Unreadable); continue },
         }
         slots.push(slot_from(b, slot))
     }
+    if problem is .Some(e) && newest_slot(slots).is_none() { fail e }
     slots
 }
 
@@ -145,19 +151,26 @@ pub fn newest_slot(slots: Vec<Slot>) -> Option<u64> {
 }
 
 /// Which slot to save the next root in. Never the newest one: an empty or damaged one if there is one, or else the oldest.
+///
+/// One that the disk can't read may be broken for good, and then every write to it would fail. So it's only used if there are fewer than
+/// three good ones. With three, the newest root and the one before it both stay where they are.
 pub fn next_slot(slots: Vec<Slot>) -> u64 {
     let newest = newest_slot(slots)
     let best: u64 = 0
     let oldest = std.u64.MAX
+    let good: u64 = 0
+    let unreadable: Option<u64> = .None
     for i in 0u64..slots.len() {
         match slots[i] {
             .Valid { root } => {
+                good += 1
                 if newest != .Some(i) && root.generation < oldest { best = i; oldest = root.generation }
             },
             .Empty | .Damaged => return i,
+            .Unreadable => if unreadable.is_none() { unreadable = .Some(i) },
         }
     }
-    best
+    if unreadable is .Some(i) && good < 3 { i } else { best }
 }
 
 /// A page to write to the file, and where it goes.

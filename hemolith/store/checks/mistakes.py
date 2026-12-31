@@ -33,7 +33,7 @@ MAP = '    let map = write_map(store, store.with_desk({ mut d => d.saved.map }),
 PAGES_LENGTH = '    let pages = store.with_desk { mut d => d.length() }\n'
 PAGES_FLUSH = PAGES_LENGTH + '    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n' + FLUSH
 DATA_FLUSH = 'std.sys.Fs.sync(s.data, .Stable) catch {'
-ROOT_WRITE = '    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }\n'
+ROOT_WRITE = '    place_root(store, hemolith.pages.next_slot(slots), root)?\n'
 ROOT_FLUSH = ROOT_WRITE + FLUSH
 RELEASE = '        let _ = d.space.release(saved.number)\n'
 LOG_WAIT = '    if (try log.wait(logged)).is_err() { s.store.stop(); fail Error.Stopped }\n'
@@ -44,6 +44,11 @@ STOPPED_IN_WAIT = '    if s.store.is_stopped() { fail Error.Stopped }\n    if (t
 STOPPED_IN_ROOM = '    // The database may have stopped while this write was making room.\n    if s.store.is_stopped() { fail Error.Stopped }\n'
 STOPPED_IN_BATCH = "        // Somebody else's flush may have failed since the last batch.\n        if s.store.is_stopped() { fail Error.Stopped }\n"
 STOPPED_IN_ROOT = '    // It may have stopped since the last flush, and then nothing more is written.\n    if store.is_stopped() { fail Error.Stopped }\n'
+# Making sure of the last root: the first write, where it goes, and the second one.
+SECURE = '    let (first, last) = copies_of(slots, newest)\n'
+SECOND_COPY = '{ (hemolith.pages.next_slot(slots), copy_number(slots, last) + 1) }'
+AGAIN = 'else { (last, copy_number(slots, last)) }'
+OTHER_PLACE = '    place_root(store, first, numbered(root, number + 1)?)?\n'
 LOOK_AHEAD = '    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }\n'
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
 
@@ -81,14 +86,15 @@ MISTAKES = [
     ('12. tries a failed log flush again', 'errors: each', '', [(LOG, LOG_FLUSH, 'if !t.records.is_empty() { if !(try { flush(fd)?; true } catch { _ => false }) { flush(fd)? } }')]),
     ('12. tries a failed flush of the data file again', 'errors: each', '', [(TIDY, '    ' + DATA_FLUSH, '    if (try std.sys.Fs.sync(s.data, .Stable)).is_ok() { return }\n    ' + DATA_FLUSH)]),
     ("13. a tidy-up forgets what the last write did", 'power: any', '', [(TIDY, 'names: state.names, map, pages, extra', 'names: if saved.number > 1 { saved.names } else { state.names }, map, pages, extra')]),
-    ('14. trusts a root that might only be in memory', 'errors: a root', '', [(OPEN, 'let proven = opening.root_proven() || core.options.machine_restarted', 'let proven = opening.root_proven() || core.options.machine_restarted || unsure_is_fine()'), (OPEN, 'priv fn release_all(', 'priv fn unsure_is_fine() -> bool { true }\n\npriv fn release_all(')]),
+    ('14. trusts a root that might only be in memory', 'errors: a root', '', [(OPEN, '        secure_root(core)?\n', '')]),
     ('15. takes damage in the middle of the log for the end', 'damage:', '', [
         (LOG_OPEN, 'if !fits || first.safe_blocks > first.found {', 'if !fits {'),
         (LOG_OPEN, '(b.0 != joiner.last || b.1 > first.found || !between_records(joiner))', '(b.0 != joiner.last)'),
         (LOG_OPEN, 'if second.safe_blocks > second.found { fail damaged_at(second) }', '')]),
     ('16. says a note is safe before a flush covers it', 'power: any', '0:16', [(LOG, 'index: s.next_block, safe_blocks: s.safe_blocks,', 'index: s.next_block, safe_blocks: s.next_block,')]),
     ("17. the log names a root that isn't safe yet", 'errors:', '', [(LOG, 'base: s.base, root: s.root }', 'base: s.base, root: s.generation }')]),
-    ('18. never gives up on a failing disk', 'errors: it gives up', '', [(OPEN, '        if unsure >= hemolith.pages.ROOT_SLOTS - 1 { fail Error.DiskKeepsFailing }\n', '')]),
+    ('18. writes over the last good root when opening fails again and again', 'errors: however', '', [
+        (TIDY, 'if first == last ' + SECOND_COPY + ' ' + AGAIN, 'if first == last ' + SECOND_COPY + ' else { (hemolith.pages.next_slot(slots), copy_number(slots, last) + 1) }')]),
     ('19. lets writes in during a structure change', 'threads: everyone', '', [
         (WRITE, '    defer s.store.turn.release(1)\n    if (try s.ready_for(', '    s.store.turn.release(1)\n    if (try s.ready_for(')]),
     ("20. says a structure change is done too early", 'power: any', '0:16', [
@@ -102,10 +108,17 @@ MISTAKES = [
     ("shows readers what a failed flush lost", 'threads: a write or flush', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
     ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, '    if done.is_none() { store.stop(); fail Error.Stopped }\n    leave_note', '    if done.is_none() { return }\n    leave_note')]),
     ("doesn't flush how long the data file is", 'power: any', '0:16', [(TIDY, DATA_FLUSH, DATA_FLUSH.replace('.Stable', '.Ordered'))]),
-    ("lets go of the older roots at once after a failed flush", 'errors: a root', '', [(OPEN, '        if proven { release_all(core, mut older) }', '        release_all(core, mut older)')]),
-    ("doesn't count failed openings", 'errors: it gives up', '', [(OPEN, 'd.unsure = if proven { 0 } else { d.unsure + 1 }', 'd.unsure = 0')]),
+
+    ("opening only flushes the last root again", 'errors: a root', '', [(TIDY, SECURE, '    if slots.len() > 0 { store.flush()?; return }\n' + SECURE)]),
+    ("opening writes over the last root in its own place", 'errors:', '', [(TIDY, SECOND_COPY, '{ (last, copy_number(slots, last)) }')]),
+    ("opening only makes sure of the copy", 'errors:', '', [(TIDY, OTHER_PLACE, '')]),
+    ("opening writes the copy that was written first again", 'errors:', '', [(TIDY, AGAIN, 'else { (first, copy_number(slots, last)) }'), (TIDY, OTHER_PLACE, OTHER_PLACE.replace('first', 'last'))]),
+    ("opening gives both copies the same number", 'errors:', '', [(TIDY, OTHER_PLACE, OTHER_PLACE.replace('number + 1', 'number'))]),
+    ("opening doesn't flush the copy before it writes in the other place", 'errors:', '', [(TIDY, '    store.flush()?\n' + OTHER_PLACE, OTHER_PLACE)]),
 
     # Damage.
+    ("a root slot that can't be read stops the database", 'damage: a root slot', '0:2', [(PAGES_FILE, 'slots.push(.Unreadable); continue', 'fail disk_error(e, page.to_u32())')]),
+    ("a root goes in a slot that can't be read", 'damage: a root slot', '0:2', [(PAGES_FILE, 'if unreadable is .Some(i) && good < 3', 'if unreadable is .Some(i) && good < 9')]),
     ('one copy of the root after a structure change', 'damage: to the newest', '', [(TIDY, '; s.copy_root()? }', ' }')]),
     ('nothing in the log about a structure change', 'damage: to the newest', '', [(TIDY, 'let marked = mark_root(store, log) catch { _ => { store.stop(); fail Error.Stopped } }', 'let marked = state.logged')]),
     ("doesn't leave a note when things go quiet", 'damage: to the last', '', [(TIDY, '    leave_note(s.store, log)?\n', '    let _ = log\n')]),
@@ -123,6 +136,15 @@ MISTAKES = [
     ("leaves an old page in memory when a load uses its number", 'power: a day', '0:16', [(LOAD, '    store.with_desk { mut d => for p in out { hide_page(store, mut d, p.at.page) } }\n', '')]),
     ('a write as big as it likes', 'odd:', '', [(WRITE, '    if w.inner.pages() > w.most { fail', '    if false { fail')]),
     ('refuses its own old writes on opening', 'odd:', '', [(OPEN, 'let w = s.start(base, std.u64.MAX)', 'let w = s.start(base, s.store.options.write_bytes / hemolith.pages.PAGE)')]),
+
+    # Making a database.
+    ("making a database deletes somebody's log0", 'odd: making', '', [(OPEN, '    if !begun { for name', '    if begun { for name')]),
+    ("leaves files behind when it won't make a database", 'odd: making', '', [(OPEN, '    if !exists("$folder/lock")? { check_free(folder)? }\n', '')]),
+    ("making a database takes somebody's data.new", 'odd: making', '', [(OPEN, '    if begun && !is_begun("$folder/data.new")? { fail Error.AlreadyThere }\n', '')]),
+    ("making a database gives up on its own data.new", 'odd: a crash', '', [(OPEN, 'if begun && !is_begun("$folder/data.new")? {', 'if begun {')]),
+    ("doesn't flush the folders above a new one", 'odd: the folders', '', [(OPEN, '    for (up, there) in above {\n', '    for (up, there) in above {\n        if there || !there { break }\n')]),
+    ("only flushes the folder right above", 'odd: the folders', '', [(OPEN, '        if up == "." { break }\n', '        if up != "" { break }\n')]),
+    ("doesn't say so if a folder above can't be flushed", 'odd: the folders', '', [(OPEN, 'if !there || e.kind != .Denied { fail disk_error(e) }', 'let _ = (there, e)')]),
 
     # Being shared.
     ("two can open it at once", 'odd: only', '', [(OPEN, '    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch', '    if false { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch')]),
@@ -184,7 +206,6 @@ MISTAKES = [
     ("opening doesn't make sure how long the log's files are", 'errors: a log file', '', [(OPEN, '    settle_sizes(core, log.used())?\n', '')]),
     ("opening looks at the wrong log file's size", 'damage: a log file', '', [(OPEN, 'd.log_file = mark.generation % 2; ', '')]),
     ("saves an older root again when the newest is damaged", 'damage: to the newest root, while', '', [(TIDY, 'root } && root.generation == known)', 'root } && root.generation <= known)')]),
-    ("doesn't start counting failures again after a safe root", 'errors: failures', '', [(TIDY, '        d.unsure = 0\n', '')]),
 
     # After it has stopped, and what the second review found.
     ("a tidy-up with nothing to do says that a stopped database is fine", 'errors: a tidy-up says', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    if state.number', '    if state.number')]),

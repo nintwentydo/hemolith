@@ -43,6 +43,53 @@ test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u6
     }
 }
 
+/// Somebody may have a file with one of our names in the folder. That's their file.
+test "odd: making a database never touches a file that isn't its own" {
+    for name in ["data", "data.new", "log0", "log1"] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let theirs = std.bytes.of_str("somebody's notes")
+            {
+                let file = std.sys.Fs.open("/db/$name", .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move file)
+                let _ = std.sys.Fs.write_at(file, 0, theirs)?
+            }
+            assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+            for other in ["data", "data.new", "log0", "log1", "lock"] { assert Drive.exists("/db/$other") == (other == name) }
+            assert Drive.bytes(Drive.find(name), false).view_of() == theirs.view_of()
+        }
+    }
+}
+
+/// Makes a file for each folder that's flushed, with the folder's name in it. Flushing the ones in `fails` doesn't work.
+priv layer NotesFolders(fails: Vec<str>, kind: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        for name in ["/", "/a", "/a/b", "/a/b/c"] {
+            if dir != std.path.OsPath.from_str(name) { continue }
+            if fails.any({ f => f == name }) { fail std.sys.io(kind, "flush of $name") }
+            std.sys.Fs.write("/flushed${name.replace("/", "-")}", Vec.new<u8>())?
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+/// A new folder's name is kept in the one above it, and flushing the new one doesn't save that.
+test "odd: the folders above a new database are flushed too" {
+    provide { std.sys.MemFs, NotesFolders([], .Denied) } {
+        create("/a/b/c", small())?
+        for name in ["-", "-a", "-a-b", "-a-b-c"] { assert std.sys.Fs.exists("/flushed$name")? }
+    }
+    // If this made the folder, its name has to be safe. One that was there already may be in a folder that we're not allowed to open.
+    provide { std.sys.MemFs, NotesFolders(["/a"], .Denied) } {
+        assert (try create("/a/b/c", small())) is .Err(.Disk { .. })
+        create("/a/b/c", small())?
+    }
+    // But a disk that fails is never fine.
+    provide { std.sys.MemFs, NotesFolders(["/a"], .Other { code: 5 }) } {
+        for _ in 0u64..2 { assert (try create("/a/b/c", small())) is .Err(.Disk { .. }) }
+    }
+}
+
 test "odd: a write too big for its memory is refused, and changes nothing" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         create("/db", small())?

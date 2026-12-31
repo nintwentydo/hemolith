@@ -3,6 +3,9 @@
 /// Blood's own simulator can only cut a write short. A real disk can also land a later piece without an earlier one, so this one
 /// keeps every write since the last flush in 512-byte pieces, and a power cut keeps any mix of them. A file can also go back to a size
 /// it had before, unless a `.Stable` flush came after. It can fail any one write, flush or read, and fill up at any size.
+///
+/// Sometimes a piece of the data file that was being written when the power went, or when a flush failed, has nonsense in it afterwards. That
+/// can happen even if the same bytes were there before.
 namespace hemolith.store
 
 priv const PIECE: u64 = 512
@@ -26,6 +29,8 @@ priv struct Faults {
     priv dies: u64 = 0,
     /// The most bytes all the files can have together. 0 is no limit.
     priv room: u64 = 0,
+    /// This page of the data file is broken for good, so no read or write of it works. Page 1 is the first root slot.
+    priv bad_page: u64 = 0,
     /// After a flush fails, reads still show what it didn't save, as Linux does. Otherwise they show the old bytes.
     priv shows_lost: bool = false,
     /// The write or flush that fails says the disk is full. A flush can say that too, on a disk that promises more than it has.
@@ -131,6 +136,11 @@ priv fn lands(seed: u64, n: u64, pieces: u64) -> bool {
     }
 }
 
+/// What a piece has in it if the disk spoiled it.
+priv const NONSENSE: u8 = 0xA5
+/// Whether a piece that didn't land is spoiled. For most seeds, none are.
+priv fn is_spoiled(seed: u64, n: u64) -> bool { stir(seed * 11) % 3 == 0 && stir(seed * 37 + n) % 3 != 0 }
+
 /// What's sure to be there after a power cut.
 priv fn sure(f: DiskFile) -> Vec<u8> {
     let least = f.safe.len()
@@ -139,7 +149,7 @@ priv fn sure(f: DiskFile) -> Vec<u8> {
 }
 
 /// A flush fails, and only some of the pieces reach the disk. None of them make the file longer, because that's a change of its own.
-priv fn land_some(mut f: DiskFile, seed: u64) {
+priv fn land_some(mut f: DiskFile, seed: u64, spoils: bool) {
     let pieces: u64 = 0
     for g in f.going { pieces += (g.bytes.len() + PIECE - 1) / PIECE }
     let n: u64 = 0
@@ -149,7 +159,10 @@ priv fn land_some(mut f: DiskFile, seed: u64) {
         let at: u64 = 0
         while at < g.bytes.len() {
             let to = std.num.min(at + PIECE, g.bytes.len())
-            if g.at + to <= size && lands(seed, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
+            if g.at + to <= size {
+                if lands(seed, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
+                else if spoils && is_spoiled(seed, n) { paste(mut landed, g.at + at, Vec.filled<u8>(to - at, NONSENSE).view_of()) }
+            }
             at = to
             n += 1
         }
@@ -162,7 +175,7 @@ priv fn size_after(sizes: [u64], seed: u64) -> u64 {
     match seed % 8 { 0 => sizes[0], 1 => sizes[sizes.len - 1], _ => sizes[stir(seed * 17) % sizes.len] }
 }
 
-priv fn cut_file(mut f: DiskFile, seed: u64) {
+priv fn cut_file(mut f: DiskFile, seed: u64, spoils: bool) {
     let pieces: u64 = 0
     for g in f.going { pieces += (g.bytes.len() + PIECE - 1) / PIECE }
     let n: u64 = 0
@@ -172,6 +185,7 @@ priv fn cut_file(mut f: DiskFile, seed: u64) {
         while at < g.bytes.len() {
             let to = std.num.min(at + PIECE, g.bytes.len())
             if lands(seed, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
+            else if spoils && is_spoiled(seed, n) { paste(mut landed, g.at + at, Vec.filled<u8>(to - at, NONSENSE).view_of()) }
             at = to
             n += 1
         }
@@ -216,6 +230,8 @@ priv fn edge(mut d: DiskState) -> bool {
     d.counts.edges += 1
     d.faults.power == 0 || d.counts.edges < d.faults.power
 }
+
+priv fn is_bad(d: DiskState, file: u64, at: u64) -> bool { file == 1 && d.faults.bad_page != 0 && at / hemolith.pages.PAGE == d.faults.bad_page }
 
 priv layer DriveState(): Drive {
     let disk: std.sync.Shared<std.sync.Mutex<DiskState>> = std.sync.Shared.new_mutex<DiskState>(blank_disk())
@@ -275,7 +291,7 @@ priv layer DriveState(): Drive {
         let part: Option<Vec<u8>> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.counts.reads += 1
             let size = d.files[file].now.len()
-            let hit = d.counts.reads == d.faults.read || dying(d, file)
+            let hit = d.counts.reads == d.faults.read || dying(d, file) || is_bad(d, file, at)
             let most = if hit { len / 2 } else { len }
             if hit && !d.faults.read_stops { .None }
             else if at >= size { .Some(Vec.new<u8>()) }
@@ -298,7 +314,7 @@ priv layer DriveState(): Drive {
             let fits = f.room == 0 || others + std.num.max(at + bytes.len, d.files[file].now.len()) <= f.room
             let most = if fits { bytes.len } else if f.room > others + at { f.room - others - at } else { 0 }
             let dead = f.power != 0 && d.counts.edges > f.power
-            let bad = d.counts.writes == f.write || dying(d, file)
+            let bad = d.counts.writes == f.write || dying(d, file) || is_bad(d, file, at)
             let take = if dead || bad { 0 } else if d.counts.writes == f.short { bytes.len / 2 } else { most }
             if take > 0 {
                 paste(mut d.files[file].now, at, bytes[0..take])
@@ -342,7 +358,7 @@ priv layer DriveState(): Drive {
             if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
             else if d.counts.flushes == f.flush || dying(d, file) {
                 // Some of it may have landed all the same, and the rest is never saved, whatever reads show.
-                land_some(mut d.files[file], d.counts.edges * 7 + file)
+                land_some(mut d.files[file], d.counts.edges * 7 + file, file == 1)
                 if !f.shows_lost { d.files[file].now = d.files[file].safe.clone(); note_size(mut d.files[file]) }
                 d.files[file].going.clear()
                 .Some(chosen(f, "flush"))
@@ -364,7 +380,7 @@ priv layer DriveState(): Drive {
     fn counts() -> Counts { std.sync.Shared.with_mutex(disk) { mut d => d.counts } }
     fn cut(seed: u64) {
         std.sync.Shared.with_mutex(disk) { mut d =>
-            for i in 0u64..d.files.len() { cut_file(mut d.files[i], seed + i * 8 * 977); d.files[i].locked = 0 }
+            for i in 0u64..d.files.len() { cut_file(mut d.files[i], seed + i * 8 * 977, i == 1); d.files[i].locked = 0 }
             let last = d.folders.swap_remove(match seed % 8 { 0 => 0, 1 => d.folders.len() - 1, _ => stir(seed * 13) % d.folders.len() }) ?? Vec.new<Name>()
             d.folders = [last]
             d.faults = Faults {}

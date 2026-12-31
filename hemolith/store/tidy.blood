@@ -247,16 +247,15 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
     store.flush()?
     let (slots, _) = slots_now(store)?
     // A write may have saved the last root again since this tidy-up began, so look at these now.
-    let (saved, unsure, known) = store.with_desk { mut d => (d.saved, d.unsure, Known { sizes: larger(d.known.sizes, log_sizes), reached: std.num.max(d.known.reached, mark.number) }) }
+    let (saved, known) = store.with_desk { mut d => (d.saved, Known { sizes: larger(d.known.sizes, log_sizes), reached: std.num.max(d.known.reached, mark.number) }) }
     let generation = saved.generation + 1
-    let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(mark, unsure, known) }
+    let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(Extra { copy: 0, mark, known }) }
     write_root(store, slots, root)?
     // Only now can the old root's pages be used again.
     store.with_desk { mut d =>
         let _ = d.space.release(saved.number)
         let_go(store, mut d)
         d.saved = Saved { number: state.number, generation, names: state.names, map, pages }
-        d.unsure = 0
         d.known = known
         d.tidied += 1
         d.no_room_for = std.u64.MAX
@@ -266,10 +265,63 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
 
 /// Puts a root in the next slot, and flushes it. The caller has `flush_turn`, or nobody else is here.
 priv fn write_root(store: Core, slots: Vec<hemolith.pages.Slot>, root: hemolith.pages.SavedRoot) needs { std.sys.Fs } fails { Error } {
+    place_root(store, hemolith.pages.next_slot(slots), root)?
+    store.flush()?
+}
+
+priv fn place_root(store: Core, slot: u64, root: hemolith.pages.SavedRoot) needs { std.sys.Fs } fails { Error } {
     // It may have stopped since the last flush, and then nothing more is written.
     if store.is_stopped() { fail Error.Stopped }
-    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
+    hemolith.pages.write_slot(store.data, slot, root) catch { e => fail page_error(e) }
+}
+
+/// Makes sure that the newest root is really on the disk. Nothing may rely on that root before this has worked.
+///
+/// If a flush failed, or the program was killed before one, Linux shows a root that may never have reached the disk. Flushing again proves
+/// nothing, because Linux has forgotten what it couldn't write. Writing it again does. The pages that it needs were flushed before it was
+/// written the first time.
+///
+/// The disk may spoil whatever is being written when the power goes or a flush fails, so this never writes over something that could be the
+/// only good root. It keeps two copies, and the one with the higher number was written last. **At any moment, either the lower one is on the
+/// disk, or the root before both of them is, with all its pages.** So:
+///
+/// 1. It writes the higher one again, in the same place however often this is tried, and flushes. If there's only one copy, the next slot
+///    gets a second one.
+/// 2. Now that one is safe, and the other place gets the next number. That says so, even if the program is killed right after. It needs no
+///    flush of its own.
+fn secure_root(store: Core) needs { std.sys.Fs } fails { Error } {
+    let (slots, newest) = slots_now(store)?
+    let (first, last) = copies_of(slots, newest)
+    let .Valid { root } = slots[last] else { fail Error.BadRoot }
+    let (place, number) = if first == last { (hemolith.pages.next_slot(slots), copy_number(slots, last) + 1) } else { (last, copy_number(slots, last)) }
+    place_root(store, place, numbered(root, number)?)?
     store.flush()?
+    place_root(store, first, numbered(root, number + 1)?)?
+}
+
+/// The same root, as copy `number`.
+priv fn numbered(root: hemolith.pages.SavedRoot, number: u64) -> hemolith.pages.SavedRoot fails { Error } {
+    let .Some(e) = read_extra(root.extra) else { fail Error.BadRoot }
+    hemolith.pages.SavedRoot { extra: extra_bytes(Extra { copy: number, ..e }), ..root }
+}
+
+/// Which slots with the newest root were written first and last. They're the same one if there's no copy.
+priv fn copies_of(slots: Vec<hemolith.pages.Slot>, newest: u64) -> (u64, u64) {
+    let (first, last) = (newest, newest)
+    for i in 0u64..slots.len() {
+        if !same_root(slots, i, newest) { continue }
+        if copy_number(slots, i) < copy_number(slots, first) { first = i }
+        if copy_number(slots, i) > copy_number(slots, last) { last = i }
+    }
+    (first, last)
+}
+
+priv fn same_root(slots: Vec<hemolith.pages.Slot>, i: u64, j: u64) -> bool {
+    if slots[i] is .Valid { root: a } && slots[j] is .Valid { root: b } { a.generation == b.generation } else { false }
+}
+
+priv fn copy_number(slots: Vec<hemolith.pages.Slot>, i: u64) -> u64 {
+    if slots[i] is .Valid { root } && read_extra(root.extra) is .Some(e) { e.copy } else { 0 }
 }
 
 /// The root slots, and which one has the newest root. If that isn't the root we last saved, it has been damaged since. Going on from an
@@ -335,7 +387,7 @@ priv fn Session.copy_root(s: Session) needs { std.sys.Fs } fails { Error } {
     defer s.store.flush_turn.release(1)
     let (slots, newest) = slots_now(s.store)?
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
-    write_root(s.store, slots, root)?
+    write_root(s.store, slots, numbered(root, 1)?)?
 }
 
 /// What the newest root still has to say about the log before anyone can hear that record `logged` is safe. That record has been flushed.
@@ -374,8 +426,8 @@ fn Core.tell_end(s: Core) needs { std.sys.Fs } fails { Error } {
 fn save_again(store: Core, known: Known) needs { std.sys.Fs } fails { Error } {
     let (slots, newest) = slots_now(store)?
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
-    let .Some((mark, _, _)) = read_extra(root.extra) else { fail Error.BadRoot }
-    let next = hemolith.pages.SavedRoot { generation: root.generation + 1, extra: extra_bytes(mark, store.with_desk({ mut d => d.unsure }), known), ..root }
+    let .Some(e) = read_extra(root.extra) else { fail Error.BadRoot }
+    let next = hemolith.pages.SavedRoot { generation: root.generation + 1, extra: extra_bytes(Extra { copy: 0, mark: e.mark, known }), ..root }
     write_root(store, slots, next)?
     store.with_desk { mut d => d.known = known; d.saved = Saved { generation: d.saved.generation + 1, ..d.saved } }
 }
@@ -426,21 +478,27 @@ priv fn mark_root(store: Core, log: hemolith.log.Log) -> u64 needs { std.sys.Fs 
     number
 }
 
-/// What the store keeps in a root: the version of this layout, how many roots before it might not have reached the disk, the log's mark,
-/// and what's known about the log.
+/// What the store keeps in a root. `copy` is 0 the first time a root is written, and one more each time it goes in another place.
+@derive(Copy)
+struct Extra { copy: u64, mark: hemolith.log.Mark, known: Known }
+
+/// The version of this layout.
 priv const EXTRA: u32 = 1
 
-fn extra_bytes(mark: hemolith.log.Mark, unsure: u64, known: Known) -> Vec<u8> {
+fn extra_bytes(e: Extra) -> Vec<u8> {
     let b: Vec<u8> = []
     b.push_u32_le(EXTRA)
-    b.push_u32_le(unsure.to_u32())
-    for n in [mark.generation, mark.number, known.sizes.0, known.sizes.1, known.reached] { b.push_u64_le(n) }
+    b.push_u32_le(e.copy.to_u32())
+    for n in [e.mark.generation, e.mark.number, e.known.sizes.0, e.known.sizes.1, e.known.reached] { b.push_u64_le(n) }
     b
 }
 
-fn read_extra(b: [u8]) -> Option<(hemolith.log.Mark, u64, Known)> {
+fn read_extra(b: [u8]) -> Option<Extra> {
     if b.len() != 48 || std.bytes.load_u32_le(b, 0) != EXTRA { return .None }
+    let copy = std.bytes.load_u32_le(b, 4).to_u64()
+    // Far more than there can be. This keeps the next one from being too big.
+    if copy > 1 << 31 { return .None }
     let mark = hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 8), number: std.bytes.load_u64_le(b, 16) }
     let known = Known { sizes: (std.bytes.load_u64_le(b, 24), std.bytes.load_u64_le(b, 32)), reached: std.bytes.load_u64_le(b, 40) }
-    .Some((mark, std.bytes.load_u32_le(b, 4).to_u64(), known))
+    .Some(Extra { copy, mark, known })
 }

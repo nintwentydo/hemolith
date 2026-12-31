@@ -208,6 +208,35 @@ test "root slots: the newest valid one is chosen, and never the next to be writt
     }
 }
 
+/// A disk that can't read these root slots.
+priv layer BadSlots(bad: Vec<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if bad.any({ slot => (slot + 1) * PAGE == at }) { fail std.sys.io(.Other { code: 5 }, "read") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "root slots: one that can't be read is passed over, and isn't written to while three are good" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        for g in 1u64..=8 { write_slot(file, g - 1, SavedRoot { generation: g, number: g, names: EMPTY, map: EMPTY, pages: 9, extra: [] })? }
+        provide { BadSlots([0u64, 3]) } {
+            let slots = read_slots(file)?
+            assert (slots[0] is .Unreadable) && (slots[3] is .Unreadable) && newest_slot(slots) == .Some(7u64) && next_slot(slots) == 1
+        }
+        // The newest one can't be read, so it's as if it weren't there.
+        provide { BadSlots([7u64]) } { let slots = read_slots(file)?; assert newest_slot(slots) == .Some(6u64) && next_slot(slots) == 0 }
+        provide { BadSlots([0u64, 1, 2, 3, 4]) } { assert next_slot(read_slots(file)?) == 5 }
+        // Only the newest and the one before it are good, and both have to stay.
+        provide { BadSlots([0u64, 1, 2, 3, 4, 5]) } { assert next_slot(read_slots(file)?) == 0 }
+        provide { BadSlots([0u64, 1, 2, 3, 4, 5, 6, 7]) } { assert (try read_slots(file)) is .Err(.Disk { page: 8, .. }) }
+    }
+}
+
 /// A file with one root saved, that has a map with `parts` in it.
 priv fn with_map(file: std.os.Fd, parts: [(Vec<u8>, Vec<u8>)]) -> SavedRoot needs { std.sys.Fs } fails { Error } {
     let space = Space.new()

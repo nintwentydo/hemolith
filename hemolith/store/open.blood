@@ -5,15 +5,54 @@ namespace hemolith.store
 ///
 /// If the power goes partway, there's no database, and calling this again starts over.
 pub fn create(folder: str, options: Options) needs { std.sys.Fs } fails { Error } {
-    std.sys.Fs.make_dir_all(folder) catch { e => fail disk_error(e) }
+    // Look before anything is made, and again once nobody else can be making one. If the lock is there already, taking it makes nothing,
+    // and it says whether somebody has this open.
+    if !exists("$folder/lock")? { check_free(folder)? }
+    make_folder(folder)?
     let lock = take_lock(folder)?
     defer std.sys.Fs.close_quiet(move lock)
-    if exists("$folder/data")? { fail Error.AlreadyThere }
-    // `data` gets its name last. So `data.new` without it means that nobody ever finished.
-    if exists("$folder/data.new")? {
-        for name in ["log0", "log1"] { if exists("$folder/$name")? { std.sys.Fs.remove("$folder/$name") catch { e => fail disk_error(e) } } }
-    }
+    check_free(folder)?
+    for name in ["log0", "log1"] { if exists("$folder/$name")? { std.sys.Fs.remove("$folder/$name") catch { e => fail disk_error(e) } } }
     make_files(folder, options)?
+}
+
+/// Refuses if there's a database here, or a file with one of its names that isn't ours to replace.
+///
+/// `data.new` gets its name before the log's files do, and becomes `data` last. So while it's there, nobody ever finished, and the log's
+/// files are from then. Without it, they're somebody's.
+priv fn check_free(folder: str) needs { std.sys.Fs } fails { Error } {
+    if exists("$folder/data")? { fail Error.AlreadyThere }
+    let begun = exists("$folder/data.new")?
+    if begun && !is_begun("$folder/data.new")? { fail Error.AlreadyThere }
+    if !begun { for name in ["log0", "log1"] { if exists("$folder/$name")? { fail Error.AlreadyThere } } }
+}
+
+/// Whether this could be a data file that was never finished. It starts as one of ours, or the power went before that got to the disk.
+priv fn is_begun(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.Fs.open(path, .Read) catch { e => fail disk_error(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file) catch { e => fail disk_error(e) }
+    let start = std.sys.Fs.read_exact_at(file, 0, std.num.min(size, 8)) catch { e => fail disk_error(e) }
+    !start.any({ b => b != 0 }) || hemolith.pages.is_ours(start)
+}
+
+/// Makes the folder, and any above it that aren't there. A folder's name is kept in the one above it, so that has to be flushed too, or a
+/// power cut could take the whole folder.
+priv fn make_folder(folder: str) needs { std.sys.Fs } fails { Error } {
+    let above: Vec<(str, bool)> = []
+    let at = folder.clone()
+    while std.path.parent_view(at) is .Some(up) {
+        let up: str = if up.is_empty() { "." } else { up.to_owned() }
+        above.push((up.clone(), exists(at)?))
+        if up == "." { break }
+        at = up
+    }
+    std.sys.Fs.make_dir_all(folder) catch { e => fail disk_error(e) }
+    for (up, there) in above {
+        // One that was there already may have been made by a try that didn't get this far. But it may also be in a folder that we're not
+        // allowed to open, and then somebody else made it.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up)) catch { e => if !there || e.kind != .Denied { fail disk_error(e) } }
+    }
 }
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } { std.sys.Fs.exists(path) catch { e => fail disk_error(e) } }
@@ -32,7 +71,7 @@ priv fn make_files(folder: str, options: Options) needs { std.sys.Fs } fails { E
     std.sys.Fs.sync_dir_os(dir) catch { e => fail disk_error(e) }
     hemolith.pages.create_file(data, [0u8; 16]) catch { e => fail new_file_error(e) }
     hemolith.log.create(folder, options.log) { mark =>
-        let root = hemolith.pages.SavedRoot { generation: 1, number: 0, names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST, extra: extra_bytes(mark, 0, Known { sizes: log_sizes(folder)?, reached: mark.number }) }
+        let root = hemolith.pages.SavedRoot { generation: 1, number: 0, names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST, extra: extra_bytes(Extra { copy: 0, mark, known: Known { sizes: log_sizes(folder)?, reached: mark.number } }) }
         hemolith.pages.write_slot(data, 0, root) catch { e => fail new_file_error(e) }
         std.sys.Fs.sync(data, .Stable) catch { e => fail disk_error(e) }
         std.sys.Fs.rename("$folder/data.new", "$folder/data") catch { e => fail disk_error(e) }
@@ -64,14 +103,14 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         let cache = hemolith.cache.Cache.new(hemolith.cache.Config { bytes: options.cache_bytes, seats: options.sessions + 1 }) catch { e => fail Error.Cache { error: e } }
         (move data, move found, move cache)
     }
-    let Found { space, root, older, mark, unsure, known, room } = move found
+    let Found { space, root, mark, known, room } = move found
     let state = State { number: root.number, logged: mark.number, names: root.names }
     let core = Core {
         id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, cache: move cache,
         turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), flush_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
         desk: std.sync.Mutex.new(Desk {
             space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
-            saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure,
+            saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages },
             // `save_first` says which log file it is.
             known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, tidied: 0, written: 0,
         }),
@@ -80,7 +119,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
     let log = {
         errdefer core.close()
         let opening = hemolith.log.open(folder, mark, options.log) catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
-        replay<E>(core, move opening, move older, apply)?
+        replay<E>(core, move opening, apply)?
     }
     Store { core: move core, log: move log }
 }
@@ -122,30 +161,25 @@ priv fn number_in(path: str, label: str) -> Option<u64> needs { std.sys.Fs } {
 priv struct Found {
     space: hemolith.pages.Space,
     root: hemolith.pages.SavedRoot,
-    /// The numbers of the older roots that the list of pages is holding.
-    older: Vec<u64>,
     mark: hemolith.log.Mark,
-    unsure: u64,
     known: Known,
     room: u64,
 }
 
-/// Finds the newest root, and holds every page that it or an older one needs.
+/// Finds the newest root, and holds every page that it needs. Until `secure_root` has worked, no page can be used for anything new, because
+/// an older root may be the last one on the disk.
 priv fn find_root(data: std.os.Fd) -> Found needs { std.sys.Fs } fails { Error } {
     let _ = hemolith.pages.read_header(data) catch { e => fail page_error(e) }
     let slots = hemolith.pages.read_slots(data) catch { e => fail page_error(e) }
     let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail Error.BadRoot }
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
     let root = hemolith.pages.SavedRoot { extra: root.extra.clone(), ..root }
-    let older: Vec<hemolith.pages.SavedRoot> = []
-    for i in 0u64..slots.len() { if i != newest && slots[i] is .Valid { root: r } { older.push(hemolith.pages.SavedRoot { extra: r.extra.clone(), ..r }) } }
-    let .Some((mark, unsure, known)) = read_extra(root.extra) else { fail Error.BadRoot }
+    let .Some(Extra { mark, known, .. }) = read_extra(root.extra) else { fail Error.BadRoot }
     let size = std.sys.Fs.size(data) catch { e => fail disk_error(e) }
-    let (space, held) = hemolith.pages.Space.open(hemolith.pages.Uncached { file: data }, root, older) catch { e => fail page_error(e) }
+    let (space, _) = hemolith.pages.Space.open(hemolith.pages.Uncached { file: data }, root, []) catch { e => fail page_error(e) }
     // One hold is for readers, and the one that's there already is for the root itself.
     let _ = space.hold(root.number)
-    let holding = [older[i].number for i in 0u64..older.len() if held[i]]
-    Found { space, root, older: holding, mark, unsure, known, room: size / hemolith.pages.PAGE }
+    Found { space, root, mark, known, room: size / hemolith.pages.PAGE }
 }
 
 /// How long each of the log's files is, in bytes but only counting whole blocks. After a power cut there can be part of a block at the
@@ -176,20 +210,11 @@ priv const LOG_BLOCK: u64 = 4096
 fn log_error(e: hemolith.log.Error) -> Error { if e == hemolith.log.Error.Stopped { .Stopped } else if e == hemolith.log.Error.DiskFull { .DiskFull } else { .Log { error: e } } }
 
 /// Makes every change in the log again, then moves all of it into the data file, so that nothing depends on the old log.
-priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, move older: Vec<u64>, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> hemolith.log.Log needs { std.sys.Fs } fails { Error, E } {
+priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> hemolith.log.Log needs { std.sys.Fs } fails { Error, E } {
     let s = {
         errdefer opening.close()
-        // If a flush failed before, Linux may be showing us a root that never reached the disk. Then every older root keeps its
-        // pages until a new one is safe, and at least one place always holds a root that we know is there.
-        let proven = opening.root_proven() || core.options.machine_restarted
-        let unsure = core.with_desk { mut d =>
-            d.unsure = if proven { 0 } else { d.unsure + 1 }
-            d.unsure
-        }
-        if unsure >= hemolith.pages.ROOT_SLOTS - 1 { fail Error.DiskKeepsFailing }
-        // If it's sure to be there, nothing can bring back an older one. Letting go now means that opening never needs more room
-        // than there was before, even on a full disk.
-        if proven { release_all(core, mut older) }
+        // The log makes sense, so this is the root to go on from.
+        secure_root(core)?
         let s = Session { store: core, log: .None, seat: take_seat(core)? }
         errdefer s.close()
         while replay_next<E>(s, mut opening, apply)? {}
@@ -208,7 +233,6 @@ priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, move older: Ve
         if (try save_first(s, state, changes, mark)) is .Err(e) { why = .Some(e); fail std.sys.io(.Invalid, "a new root") }
     } catch { std.sys.IoError { path, kind } => fail why ?? disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
     errdefer log.close()
-    release_all(core, mut older)
     settle_sizes(core, log.used())?
     log
 }
@@ -239,11 +263,6 @@ priv fn write_last_block(path: str, size: u64) needs { std.sys.Fs } fails { Erro
     defer std.sys.Fs.close_quiet(move file)
     let _ = std.sys.Fs.write_at(file, size - LOG_BLOCK, Vec.filled<u8>(LOG_BLOCK, 0).view_of()) catch { e => fail disk_error(e) }
     std.sys.Fs.sync(file, .Stable) catch { e => fail disk_error(e) }
-}
-
-priv fn release_all(core: Core, mut older: Vec<u64>) {
-    core.with_desk { mut d => for number in older { let _ = d.space.release(number) } }
-    older.clear()
 }
 
 /// Makes the change in the next record again. False once there are none left.

@@ -20,9 +20,6 @@ pub struct Options {
     /// to wait behind it.
     pub burst: u64 = 8_388_608,
     pub log: hemolith.log.Options = hemolith.log.Options {},
-    /// Only for someone who has looked into `Error.DiskKeepsFailing`, and has restarted the machine since. It says that what we
-    /// read now is what's really on the disk.
-    pub machine_restarted: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -35,8 +32,6 @@ pub enum Error {
     InUse,
     /// None of the root slots makes sense, or the newest one says something impossible.
     BadRoot,
-    /// New roots keep failing to reach the disk, and another try would go over the last one we're sure of.
-    DiskKeepsFailing,
     /// A write or flush failed, so the database has to be opened again. **A write that was being saved may or may not be there.**
     Stopped,
     /// There's no room on the disk. Reading still works, and so does a write that frees space.
@@ -68,7 +63,6 @@ pub fn Error.code(e: Error) -> str {
         .NotThere => "database_not_found",
         .InUse => "database_in_use",
         .BadRoot => "bad_root",
-        .DiskKeepsFailing => "disk_keeps_failing",
         .Stopped => "database_stopped",
         .DiskFull => "disk_full",
         .WriteTooLarge { .. } => "write_too_large",
@@ -91,7 +85,6 @@ impl Show for Error {
             .NotThere => s.push("this folder doesn't have a finished database in it"),
             .InUse => s.push("this database is already open"),
             .BadRoot => s.push("the start of the data file is damaged"),
-            .DiskKeepsFailing => s.push("changes keep failing to reach the disk. Check the disk, then restart the machine"),
             .Stopped => s.push("the disk refused a write, so the database has to be opened again"),
             .DiskFull => s.push("the disk is full"),
             .WriteTooLarge { most } => s.push("this write needs more than the $most bytes of memory it can have"),
@@ -159,8 +152,6 @@ struct Desk {
     /// Oldest first.
     coming: std.VecDeque<Coming>,
     saved: Saved,
-    /// How many roots before the next can't be shown to have reached the disk. See `open`.
-    unsure: u64,
     /// What the newest root says about the log.
     known: Known,
     /// How long the log's files are. The newest root may not say so yet.

@@ -59,7 +59,9 @@ After a crash, opening makes each change in the log again in a write of its own,
 | A flush that failed is never tried again | Linux forgets what it couldn't write, so a second try looks fine and isn't |
 | If saving the last root again fails, the database stops, though the save that needed it is safe in the log | That flush was of the data file, so pages from a tidy-up that's still running may be lost as well. The next flush would look fine, and a root could then point to pages that aren't there |
 | When a page number is used again, the older page goes off the list of pages to write first | Otherwise a tidy-up could look for the older page in memory, find the new one, and stop the database |
-| After a failed flush, opening keeps the older roots' pages until a new root is safe, and refuses once six openings in a row have failed | The newest root may only be in memory. More tries would write over the last one that's really there |
+| Before anything else, opening writes a copy of the newest root and flushes it. The older roots and their pages stay until that has worked | After a kill or a failed flush, Linux can show a root that never reached the disk. Flushing it again proves nothing, and writing it again does |
+| It never writes that copy over something that could be the only good root. The copies have numbers, and the highest was written last. That's the one to write again if this has to be tried again | The disk may spoil what it's writing when the power goes. A new place for each try would soon reach the last good root |
+| A root slot that the disk can't read is passed over, and nothing goes there while three others are good | It may be broken for good, and then every tidy-up would fail |
 | A structure change gets two copies of its root, and a mark in the log | It isn't in the log, so an older root would bring the database back without it. If both copies are damaged, the mark makes opening refuse |
 | The root has the sizes of both log files | The log can't tell when the end of a file is missing |
 | The root has the number of a save that was certainly on the disk: the first after each tidy-up, and the last when the database is closed | If a log file has been wiped, what's left looks just like a new one. This way, opening knows that something's gone |
@@ -71,10 +73,10 @@ Locks are always taken in this order: the write's turn, the data file's turn, fl
 
 | Error | What to do |
 | --- | --- |
-| `database_stopped` | Close it and open it again. A write that got this may or may not be there |
+| `database_stopped` | Close it and open it again. A write that got this may or may not be there. If the disk is still failing, opening fails with `disk_error`. Try as often as you like, because that does no harm |
+| `database_exists`, when you make one | There's a database in the folder, or a file with one of the names that it needs: `data`, `data.new`, `log0` or `log1`. Nothing has been made or changed. Use another folder, or move the file |
 | `disk_full` | Free some space, or delete something. Reading still works. Saving works again about a second after there's room, or straight after `Session.tidy`. If nobody calls `upkeep`, it takes 100 refusals |
 | `write_too_large` | Split the write, or raise `write_bytes` |
-| `disk_keeps_failing` | Check the disk and restart the computer. Then open it once with `machine_restarted` |
 | `log_damaged` or `bad_root` | Restore a backup. Opening would mean losing saves without saying so |
 | `not_enough_memory` | `cache_bytes` is more than the computer or container has |
 
@@ -112,7 +114,7 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | Tests | What they do |
 | --- | --- |
 | `power:` | Cut the power at every write and flush of made-up days, keep any mix of the unflushed pieces, and cut it again while opening |
-| `errors:` | Fail each write, flush and read in turn, and fail the same flush again and again |
+| `errors:` | Fail each write, flush and read in turn, fail the same flush again and again, and kill the program again and again while it opens |
 | `full:` | Fill the disk at 96 different sizes. Reads and deletes have to carry on, and so does everything else once there's room. Whatever fitted has to open again too |
 | `damage:` | Damage every page and every block of the log, and cut the log's files short |
 | `wiped:` | Fill one or both of the log's files with zeros or rubbish, all of it or from any block on |
@@ -122,7 +124,6 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 
 ## What it doesn't do
 
-- No test has cut the power to a real computer. The tests use a pretend disk that keeps any mix of unflushed 512-byte pieces.
+- No test has cut the power to a real computer. The tests use a pretend disk that keeps any mix of unflushed 512-byte pieces, and sometimes spoils the ones in the data file that didn't land.
 - **If the program is killed, and then the log is wiped from some save right to its end, that looks just like a power cut.** Opening doesn't notice that those saves are gone. The note that `upkeep` leaves doesn't help, because it goes too. It does help when only the last save is damaged and the rest is left. After a clean stop, opening notices both. Closing this gap would take one more flush of the data file each time things go quiet.
 - The data file never gets shorter.
-- It can't tell that the computer has restarted, so `machine_restarted` has to come from a person.

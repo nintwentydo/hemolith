@@ -242,6 +242,31 @@ test "damage: to the newest root, after a power cut around a structure change" (
     }
 }
 
+/// Eight places hold a root, so that losing one does no harm. If the newest root was in this one, opening may refuse, but nothing may be
+/// missing without a word.
+test "damage: a root slot that's broken for good loses nothing, and doesn't stop the database" (seed: u64) {
+    let refused: u64 = 0
+    for slot in 0u64..hemolith.pages.ROOT_SLOTS {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let a = new_app()
+            history(mut a, seed, [])?
+            let newest = {
+                let data = std.sys.Fs.open("/db/data", .Read)?
+                defer std.sys.Fs.close_quiet(move data)
+                hemolith.pages.newest_slot(hemolith.pages.read_slots(data)?)
+            }
+            Drive.set_faults(Faults { bad_page: 1 + slot })
+            let o = outcome(a)
+            if o == .WontOpen && newest == .Some(slot) { refused += 1; continue }
+            if o != .Right { let _ = dbg("slot $slot, newest $newest: $o") }
+            assert o == .Right
+            // It never tries to write there either, however many roots it saves.
+            for i in 0u64..4 { assert live(mut a, small(), seed + 60 + i, 12)? }
+        }
+    }
+    let _ = dbg("refused $refused")
+}
+
 /// What comes next after the newest root has been damaged.
 @derive(Copy, Eq, Show)
 priv enum Next { Save, Tidy, Load, Close }
@@ -566,7 +591,7 @@ test "damage: no root ever says that a log file is shorter than an earlier one d
         for i in 0u64..60 {
             let r = stir(seed * 100 + i)
             if r % 5 == 0 { s.tidy()? } else { save(s, 1, "k${r % 7}", "a".repeat(1 + r % 9000))? }
-            let .Some((_, _, known)) = read_extra(root_now()?.extra) else { assert false; return }
+            let .Some(Extra { known, .. }) = read_extra(root_now()?.extra) else { assert false; return }
             if known.sizes.0 < most.0 || known.sizes.1 < most.1 { let _ = dbg("step $i: from $most to ${known.sizes}") }
             assert known.sizes.0 >= most.0 && known.sizes.1 >= most.1
             if known.sizes != most { grew += 1 }

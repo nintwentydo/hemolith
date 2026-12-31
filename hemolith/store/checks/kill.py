@@ -3,6 +3,7 @@
 Build the program first, from the workspace root:
     blood build hemolith.store_check.main --release -o ./store_check
 Run: python3 hemolith/store/checks/kill.py ./store_check KILLS FOLDER...   (one empty folder on each disk to test)
+To check that a new version still opens what an older one made: the same with ./old_check,./store_check. The older one goes first.
 
 After each kill it works out what the database holds from the bytes of the data file and the log, and compares that with everything
 the program had told anyone, with what that many writes should have made, and with what the store itself shows afterwards. It also
@@ -92,9 +93,12 @@ class DataFile:
             magic, place, generation, number, pages = struct.unpack_from('<IIQQQ', b)
             assert magic == 0x31526D48 and place == slot, 'a root is in the wrong slot'
             size = struct.unpack_from('<H', b, 66)[0]
-            version, unsure, log_generation, log_number, log0, log1, reached = struct.unpack('<IIQQQQQ', b[68:68 + size])
-            root = dict(generation=generation, number=number, pages=pages, names=b[32:49], map=b[49:66], log=(log_generation, log_number), sizes=(log0, log1), reached=reached, unsure=unsure)
+            version, copy, log_generation, log_number, log0, log1, reached = struct.unpack('<IIQQQQQ', b[68:68 + size])
+            root = dict(generation=generation, number=number, pages=pages, names=b[32:49], map=b[49:66], log=(log_generation, log_number), sizes=(log0, log1), reached=reached, copy=copy)
             assert version == 1
+            # Copies of the same root say the same, apart from their number.
+            if best and generation == best['generation']:
+                assert {**root, 'copy': 0} == {**best, 'copy': 0}, 'two copies of a root are different'
             if best is None or generation > best['generation']:
                 best = root
         assert best, 'there is no root'
@@ -217,7 +221,8 @@ def wait_until_open(said, p):
     raise AssertionError('it was still opening after a minute')
 
 
-def kill_again_and_again(program, parent, seed, kills):
+def kill_again_and_again(programs, parent, seed, kills):
+    program = programs[0]
     folder = tempfile.mkdtemp(prefix=f'kill-{seed}-', dir=parent)
     db = folder + '/db'
     rnd = random.Random(seed)
@@ -225,6 +230,7 @@ def kill_again_and_again(program, parent, seed, kills):
     counts = dict(kills=0, writes=0, roots=0, replayed=0, unheard=0, before_open=0)
     last, generation, copied, loads = 0, 1, 0, set()
     for run in range(1, kills + 1):
+        program = programs[(run - 1) * len(programs) // kills]
         with open(folder + '/said', 'wb') as out, open(folder + '/errors', 'wb') as errors:
             p = subprocess.Popen([program, 'run', db, f'callers={CALLERS}'], stdout=out, stderr=errors)
             # Some die while they're still opening. The rest get their time once it has opened, or a busy computer would never let them
@@ -279,12 +285,12 @@ def kill_again_and_again(program, parent, seed, kills):
 
 
 def main():
-    program, kills, folders = os.path.abspath(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
+    programs, kills, folders = [os.path.abspath(p) for p in sys.argv[1].split(',')], int(sys.argv[2]), sys.argv[3:]
     bad = False
     for folder in folders:
         assert os.listdir(folder) == [], f'{folder} has to be empty'
     with concurrent.futures.ProcessPoolExecutor(SIDE_BY_SIDE * len(folders)) as pool:
-        jobs = {f: [pool.submit(kill_again_and_again, program, f, seed, kills // SIDE_BY_SIDE) for seed in range(SIDE_BY_SIDE)] for f in folders}
+        jobs = {f: [pool.submit(kill_again_and_again, programs, f, seed, kills // SIDE_BY_SIDE) for seed in range(SIDE_BY_SIDE)] for f in folders}
         for i, folder in enumerate(folders):
             total = {}
             for job in jobs[folder]:

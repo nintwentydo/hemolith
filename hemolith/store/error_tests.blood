@@ -32,31 +32,45 @@ priv fn note(mut t: Tally, f: Faults, r: (bool, Option<Wrong>)) {
     if t.wrong.is_none() && r.1.is_some() { t.wrong = r.1; t.first = .Some(f) }
 }
 
-/// Takes every eighth fault, starting from `seed % 8`.
-test "errors: each write, flush and read failing in turn loses nothing" (seed: u64) {
+@derive(Copy, Eq, Show)
+priv enum Failing { Writes, Flushes, FullDisk, Reads }
+
+/// Fails everything of one kind in turn: every eighth one, starting from `seed % 8`.
+priv fn each_fails(seed: u64, what: Failing) -> Tally {
     provide { std.sys.MemFs } {
         let day = 1 + seed / 8
         let (c, _, wrong) = quiet_day(day, 30)
         assert wrong is .None
         let faults: Vec<Faults> = []
-        for n in 1u64..c.writes + 1 { faults.push(Faults { write: n }); faults.push(Faults { short: n }) }
-        for n in 1u64..c.flushes + 1 {
-            for says_full in [false, true] { for shows_lost in [false, true] { faults.push(Faults { flush: n, shows_lost, says_full }) } }
+        match what {
+            .Writes => for n in 1u64..c.writes + 1 { faults.push(Faults { write: n }); faults.push(Faults { short: n }) },
+            .Flushes => for n in 1u64..c.flushes + 1 {
+                for says_full in [false, true] { for shows_lost in [false, true] { faults.push(Faults { flush: n, shows_lost, says_full }) } }
+            },
+            .FullDisk => for n in 1u64..c.writes + 1 { faults.push(Faults { write: n, says_full: true, truncate: true }); faults.push(Faults { write: n, says_full: true }) },
+            .Reads => for n in 1u64..c.reads + 1 { faults.push(Faults { read: n }); faults.push(Faults { read: n, read_stops: true }) },
         }
-        for n in 1u64..c.writes + 1 { faults.push(Faults { write: n, says_full: true, truncate: true }); faults.push(Faults { write: n, says_full: true }) }
-        for n in 1u64..c.reads + 1 { faults.push(Faults { read: n }); faults.push(Faults { read: n, read_stops: true }) }
+        assert faults.len() >= 8
         let t = Tally {}
         let i = seed % 8
         while i < faults.len() {
             for mix in 0u64..4 { note(mut t, faults[i], day_with(faults[i], day, if mix == 0 { .None } else { .Some(i * 8 + mix) })) }
             i += 8
         }
-        let _ = dbg("day $day: ${c.writes} writes, ${c.flushes} flushes and ${c.reads} reads, ${t.runs} failed writes and flushes, ${t.ended} ended the day, wrong: ${t.wrong}")
+        let _ = dbg("$what, day $day: ${c.writes} writes, ${c.flushes} flushes and ${c.reads} reads, ${t.runs} failed writes and flushes, ${t.ended} ended the day, wrong: ${t.wrong}")
         if t.first is .Some(f) { let _ = dbg("first: write ${f.write} short ${f.short} flush ${f.flush} read ${f.read} stops ${f.read_stops} lost ${f.shows_lost} full ${f.says_full} truncate ${f.truncate}") }
         assert t.wrong is .None
-        assert t.ended * 2 > t.runs
+        t
     }
 }
+
+test "errors: each write failing in turn loses nothing" (seed: u64) { let t = each_fails(seed, .Writes); assert t.ended * 2 > t.runs }
+
+test "errors: each flush failing in turn loses nothing" (seed: u64) { let t = each_fails(seed, .Flushes); assert t.ended * 2 > t.runs }
+
+test "errors: each write failing because the disk is full loses nothing" (seed: u64) { assert each_fails(seed, .FullDisk).runs > 0 }
+
+test "errors: each read failing in turn loses nothing" (seed: u64) { let _ = each_fails(seed, .Reads) }
 
 /// Several failed flushes one after another, with Linux still showing what they lost. Then the power goes, and all of that is gone.
 priv fn failing_disk(seed: u64, times: u64) -> Option<Wrong> needs { std.sys.Fs } {
@@ -65,24 +79,16 @@ priv fn failing_disk(seed: u64, times: u64) -> Option<Wrong> needs { std.sys.Fs 
             new_folder()?
             let a = new_app()
             if !live(mut a, small(), seed, 10)? { fail Wrong.Unhealthy }
-            let gave_up = false
             for i in 0u64..times {
                 let pick = stir(seed * 31 + i)
-                Drive.set_faults(Faults { flush: 1 + pick % 6, shows_lost: true })
-                let went = try live(mut a, small(), seed + i, 6)
+                Drive.set_faults(Faults { flush: 1 + pick % 7, shows_lost: true })
+                let _ = live(mut a, small(), seed + i, 6)?
                 Drive.set_faults(Faults {})
                 Drive.all_let_go()
-                match went {
-                    .Ok(_) => {},
-                    .Err(Wrong.WontOpen { error: .DiskKeepsFailing }) => gave_up = true,
-                    .Err(e) => fail e,
-                }
-                if gave_up { break }
             }
             Drive.cut(seed)
             // What was lost on the way isn't there any more, but nothing that was called safe is.
-            let options = Options { machine_restarted: gave_up, ..small() }
-            if !live(mut a, options, seed + 77, 8)? { fail Wrong.Unhealthy }
+            if !live(mut a, small(), seed + 77, 8)? { fail Wrong.Unhealthy }
             if !live(mut a, small(), seed + 78, 0)? { fail Wrong.Unhealthy }
             Option<Wrong>.None
         } catch { e => .Some(e) }
@@ -119,14 +125,15 @@ priv fn lost_then_more(seed: u64, first: u64, f: Faults, mix: u64) -> Option<Wro
     }
 }
 
-test "errors: a failed flush, then trouble while opening, loses nothing" (seed: u64) {
+/// The second fault is number `from` to `to` of these: six flushes that fail, then thirteen places for the power to go.
+priv fn lose_then_more(seed: u64, from: u64, to: u64) {
     provide { std.sys.MemFs } {
         let day = 1 + seed / 8
         let (c, _, _) = quiet_day(day, 30)
         let first = 1 + seed % 8
         assert first <= c.flushes
         while first <= c.flushes {
-            for second in 1u64..20 {
+            for second in from..to {
                 let f = if second < 7 { Faults { flush: second, shows_lost: true } } else { Faults { power: second - 6 } }
                 for mix in 0u64..3 {
                     let wrong = lost_then_more(day, first, f, mix * 3 + second * 8 + first * 160)
@@ -138,6 +145,12 @@ test "errors: a failed flush, then trouble while opening, loses nothing" (seed: 
         }
     }
 }
+
+test "errors: a failed flush, then another while opening, loses nothing" (seed: u64) { lose_then_more(seed, 1, 7) }
+
+test "errors: a failed flush, then a power cut early while opening, loses nothing" (seed: u64) { lose_then_more(seed, 7, 13) }
+
+test "errors: a failed flush, then a power cut late while opening, loses nothing" (seed: u64) { lose_then_more(seed, 13, 20) }
 
 /// A tidy-up whose root never reaches the disk, though reads still show it. Writes that came in meanwhile are safe in the log, so
 /// opening has something to make again, and needs pages for that.
@@ -201,49 +214,154 @@ test "errors: a root that only Linux remembers doesn't cost the one before it it
     }
 }
 
-/// The same flush fails each time it opens, and then the power goes at `at`. New roots go in one place after another, so if it kept
-/// trying, the next would go over the last one that's really on the disk.
-priv fn keeps_failing(n: u64, times: u64, at: u64, mix: u64) -> (bool, Option<Wrong>) needs { std.sys.Fs } {
+/// Flush `first` fails, then flush `n` fails each time it opens, and then the power goes at `at`. The last root that's really on the disk
+/// has to stay there all along, and so do its pages.
+priv fn keeps_failing(first: u64, n: u64, times: u64, at: u64, mix: u64) -> Option<Wrong> needs { std.sys.Fs } {
     provide { std.sys.MemFs, DriveState, DiskFs } {
-        let gave_up = false
-        let wrong = try {
+        try {
             new_folder()?
             let a = new_app()
             if !live(mut a, small(), 5, 12)? { fail Wrong.Unhealthy }
             for i in 0u64..times + 1 {
-                Drive.set_faults(if i < times { Faults { flush: n, shows_lost: true } } else { Faults { power: at } })
-                match (try live(mut a, small(), 60 + i, 2)) {
-                    .Ok(_) => {},
-                    .Err(Wrong.WontOpen { error: .DiskKeepsFailing }) => gave_up = true,
-                    .Err(e) => fail e,
-                }
-                if gave_up { break }
+                Drive.set_faults(if i == times { Faults { power: at } } else { Faults { flush: if i == 0 { first } else { n }, shows_lost: true } })
+                let _ = live(mut a, small(), 60 + i, 2)?
                 Drive.all_let_go()
             }
             Drive.cut(mix)
-            // It can't tell that the power went, so it may still say that the disk keeps failing until someone tells it.
-            if !live(mut a, Options { machine_restarted: true, ..small() }, 90, 4)? { fail Wrong.Unhealthy }
+            if !live(mut a, small(), 90, 4)? { fail Wrong.Unhealthy }
             if !live(mut a, small(), 91, 0)? { fail Wrong.Unhealthy }
             Option<Wrong>.None
         } catch { e => .Some(e) }
-        (gave_up, wrong)
     }
 }
 
-test "errors: it gives up before it writes over the last root that it's sure of" (seed: u64) {
+test "errors: however often opening fails, the last root that's really there stays" (seed: u64) {
     provide { std.sys.MemFs } {
-        let gave_up: u64 = 0
-        for n in 1u64..7 {
-            for times in 0u64..10 {
+        let first = 1 + seed % 8
+        for n in 1u64..8 {
+            for times in [1u64, 2, 3, 8, 12] {
                 for at in 1u64..15 {
-                    let (stopped, wrong) = keeps_failing(n, times, at, seed + at * 8 + times * 200)
-                    if stopped { gave_up += 1 }
-                    if wrong is .Some(w) { let _ = dbg("flush $n fails $times times, then power $at: $w") }
+                    let wrong = keeps_failing(first, n, times, at, seed + at * 8 + times * 200)
+                    if wrong is .Some(w) { let _ = dbg("flush $first fails, then flush $n ${times - 1} times, then power $at: $w") }
                     assert wrong is .None
                 }
             }
         }
-        assert gave_up > 0
+    }
+}
+
+/// The program dies at write or flush number `at` each time it opens. Nothing is wrong with the disk, so it still has to open after that.
+/// The power stays on, unless `cuts`. Gives how many times it died.
+priv fn dies_while_opening(at: u64, times: u64, cuts: bool) -> (u64, Option<Wrong>) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let died: u64 = 0
+        let wrong = try {
+            new_folder()?
+            let a = new_app()
+            if !live(mut a, small(), 5, 12)? { fail Wrong.Unhealthy }
+            for i in 0u64..times {
+                // It's as if the power went. But if it isn't cut, everything that was written stays, and may still reach the disk.
+                Drive.set_faults(Faults { power: at })
+                if !live(mut a, small(), 60 + i, 0)? { died += 1 }
+                Drive.set_faults(Faults {})
+                if cuts { Drive.cut(at * 100 + i) } else { Drive.all_let_go() }
+            }
+            if !live(mut a, small(), 90, 4)? { fail Wrong.Unhealthy }
+            if !live(mut a, small(), 91, 0)? { fail Wrong.Unhealthy }
+            Option<Wrong>.None
+        } catch { e => .Some(e) }
+        (died, wrong)
+    }
+}
+
+test "errors: a program that keeps dying while it opens can still open" {
+    provide { std.sys.MemFs } {
+        for cuts in [false, true] {
+            for at in 1u64..20 {
+                let (died, wrong) = dies_while_opening(at, 20, cuts)
+                if wrong is .Some(w) { let _ = dbg("died at $at, $died times, power cut $cuts: $w") }
+                assert wrong is .None
+                if at < 8 { assert died == 20 }
+            }
+        }
+    }
+}
+
+/// Makes the newest root look as the first version of the store left it after a structure change: two copies with the same number, and
+/// maybe the second one hasn't reached the disk.
+priv fn copies_alike(number: u64, flushed: bool) needs { std.sys.Fs } fails { hemolith.pages.Error, std.sys.IoError, Wrong } {
+    let data = std.sys.Fs.open("/db/data", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move data)
+    for second in [false, true] {
+        let slots = hemolith.pages.read_slots(data)?
+        let newest = hemolith.pages.newest_slot(slots) ?? { fail Wrong.Unhealthy }
+        let .Valid { root } = slots[newest] else { fail Wrong.Unhealthy }
+        let .Some(e) = read_extra(root.extra) else { fail Wrong.Unhealthy }
+        let alike = hemolith.pages.SavedRoot { extra: extra_bytes(Extra { copy: number, ..e }), ..root }
+        hemolith.pages.write_slot(data, if second { hemolith.pages.next_slot(slots) } else { newest }, alike)?
+        if !second || flushed { std.sys.Fs.sync(data, .Stable)? }
+    }
+}
+
+/// The first version put how many openings had failed where the copy's number is now. It could be from 0 to 6.
+test "errors: a root that the first version saved twice still opens, whatever happens on the way" {
+    provide { std.sys.MemFs } {
+        for number in [0u64, 1, 6] {
+            for flushed in [false, true] {
+                for at in 0u64..16 {
+                    for mix in 0u64..6 {
+                        let ok = provide { std.sys.MemFs, DriveState, DiskFs } {
+                            new_folder()?
+                            let a = new_app()
+                            assert live(mut a, small(), 5, 12)?
+                            copies_alike(number, flushed)?
+                            for i in 0u64..3 {
+                                Drive.set_faults(if (mix + i) % 3 == 0 { Faults { flush: 1 + at % 4, shows_lost: true } } else { Faults { power: at } })
+                                let _ = live(mut a, small(), 60 + i, 1)?
+                                Drive.set_faults(Faults {})
+                                if i == 2 || mix > 3 { Drive.cut(at * 48 + mix * 8 + i) } else { Drive.all_let_go() }
+                            }
+                            live(mut a, small(), 90, 4)? && live(mut a, small(), 91, 0)?
+                        }
+                        if !ok { let _ = dbg("number $number, flushed $flushed, at $at, mix $mix") }
+                        assert ok
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Failed flushes, kills and power cuts in any order, mostly while it opens. Then a good day.
+priv fn all_kinds(seed: u64) -> Option<Wrong> needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        try {
+            new_folder()?
+            let a = new_app()
+            if !live(mut a, small(), seed, 10)? { fail Wrong.Unhealthy }
+            for i in 0u64..16 {
+                let pick = stir(seed * 57 + i)
+                let kind = pick / 101 % 4
+                Drive.set_faults(if kind == 0 { Faults { power: 1 + pick % 16 } } else if kind == 1 { Faults { power: 1 + pick % 40 } } else { Faults { flush: 1 + pick % 8, shows_lost: true } })
+                let _ = live(mut a, small(), seed + i, 3)?
+                Drive.set_faults(Faults {})
+                if kind == 1 { Drive.cut(pick / 7) } else { Drive.all_let_go() }
+            }
+            Drive.cut(seed)
+            if !live(mut a, small(), seed + 77, 8)? { fail Wrong.Unhealthy }
+            if !live(mut a, small(), seed + 78, 0)? { fail Wrong.Unhealthy }
+            Option<Wrong>.None
+        } catch { e => .Some(e) }
+    }
+}
+
+test "errors: failed flushes, kills and power cuts in any order lose nothing" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for i in 0u64..60 {
+            let wrong = all_kinds(seed * 1000 + i)
+            if wrong is .Some(w) { let _ = dbg("seed ${seed * 1000 + i}: $w") }
+            assert wrong is .None
+        }
     }
 }
 
@@ -356,53 +474,6 @@ test "errors: a tidy-up says that the database has stopped, even with nothing to
         assert (try s.tidy()).is_ok()
         s.store.stop()
         assert (try s.tidy()) == .Err(Error.Stopped)
-    }
-}
-
-/// Opens and closes with this flush failing each time, while Linux goes on showing what it lost. Gives the last error.
-priv fn fail_to_open(flush: u64, times: u64) -> Option<Error> needs { std.sys.Fs, Drive } {
-    let last: Option<Error> = .None
-    for _ in 0u64..times {
-        Drive.set_faults(Faults { flush, shows_lost: true })
-        last = refused(try open<Error>("/db", small(), again))
-        Drive.set_faults(Faults {})
-        Drive.all_let_go()
-    }
-    last
-}
-
-/// It only gives up after several failures in a row. One new root that's safe makes it start counting again.
-test "errors: failures from before the last safe root don't count" {
-    provide { std.sys.MemFs } {
-        let counted: u64 = 0
-        for flush in 1u64..4 {
-            provide { std.sys.MemFs, DriveState, DiskFs } {
-                create("/db", small())?
-                let _ = fail_to_open(flush, 4)
-                {
-                    let db = open<Error>("/db", small(), again)?
-                    defer db.close()
-                    let s = db.open_session()?
-                    defer s.close()
-                    let .Some((_, unsure, _)) = read_extra(root_now()?.extra) else { assert false; return }
-                    if unsure >= 4 { counted += 1 }
-                    save(s, 1, "k", "v")?
-                    s.tidy()?
-                    let .Some((_, unsure, _)) = read_extra(root_now()?.extra) else { assert false; return }
-                    assert unsure == 0
-                    // Nothing in the log says that this root is safe.
-                    Drive.set_faults(Faults { write: 1, dies: 1 })
-                }
-                Drive.cut(0)
-                assert fail_to_open(flush, 4) != .Some(Error.DiskKeepsFailing)
-                let db = open<Error>("/db", small(), again)?
-                defer db.close()
-                let s = db.open_session()?
-                defer s.close()
-                assert value_of(s, 1, "k")? == .Some("v")
-            }
-        }
-        assert counted > 0
     }
 }
 
