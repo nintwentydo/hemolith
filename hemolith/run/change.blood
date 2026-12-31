@@ -54,6 +54,8 @@ priv fn mark_changed(mut r: Runner) {
 priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schema.Schema) needs { Rows, Changes, std.sys.Clock } fails { Stop } {
     let t: view TablePlan = p.tables[s.table.to_u64()]
     look_up_ones(p, mut r, s.ones)?
+    let held = r.other_bytes
+    hold_other(mut r, s.values.len() * std.mem.size_of<hemolith.value.Value>())?
     let values: Vec<hemolith.value.Value> = Vec.with_capacity(s.values.len())
     for _ in 0..s.values.len() { values.push(.Missing) }
     let id: Option<std.Uuid> = .None
@@ -70,17 +72,26 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
         let slot = s.order[i].to_u64()
         let .Some(kind) = t.slots[slot] else { fail wrong_kind(mut r) }
         let cell = eval(p, mut r, s.values[slot])?
-        let v = cell_value(p, mut r, cell, kind, s.at)?
+        let v = held_value(p, mut r, cell, kind, s.at)?
         values[slot] = v
     }
     if id == Option.Some(std.Uuid.nil()) {
         fail stop(mut r, .NeedsValue, s.at, "The ID is missing. Leave it out, and Hemolith makes one.")
     }
     write_row(mut r, t, values, s.at)?
+    r.other_bytes = held
     spend(mut r, 1)?
     let made = Changes.insert(t.number, id, r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
     mark_changed(mut r)
     check_new_row(p, mut r, t, made.number, made.id)?
+}
+
+/// A copy of a value that's about to be written. Its bytes count as memory until whoever asked for it sets
+/// `other_bytes` back. One long parameter can go in thousands of fields.
+priv fn held_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.FieldType, at: hemolith.query.Span) -> hemolith.value.Value needs { std.sys.Clock } fails { Stop } {
+    let size = bytes_of(p, r, cell).len()
+    hold_other(mut r, size)?
+    cell_value(p, mut r, cell, kind, at)?
 }
 
 /// Puts values into row form, in `new_row`.
@@ -188,6 +199,10 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
 
 /// Puts what a row will be into `new_row`.
 priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan, spot: Spot) needs { Rows, std.sys.Clock } fails { Stop } {
+    let held = r.other_bytes
+    // The values that stay as they are get copied out of the old row.
+    let old_size = row_at(r, spot.buffer, spot.item).len()
+    hold_other(mut r, old_size + s.values.len() * std.mem.size_of<hemolith.value.Value>())?
     let values: Vec<hemolith.value.Value> = Vec.with_capacity(s.values.len())
     for slot in 0..s.values.len() {
         let old: hemolith.value.Read<hemolith.value.Value> = if s.values[slot] != NOTHING { .Missing } else { old_value(r, t, spot, slot) }
@@ -202,10 +217,11 @@ priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan, spot: S
         let slot = s.order[i].to_u64()
         let .Some(kind) = t.slots[slot] else { fail wrong_kind(mut r) }
         let cell = eval(p, mut r, s.values[slot])?
-        let v = cell_value(p, mut r, cell, kind, s.at)?
+        let v = held_value(p, mut r, cell, kind, s.at)?
         values[slot] = v
     }
     write_row(mut r, t, values, s.at)?
+    r.other_bytes = held
 }
 
 priv fn old_value(r: Runner, t: TablePlan, spot: Spot, slot: u64) -> hemolith.value.Read<hemolith.value.Value> {

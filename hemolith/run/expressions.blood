@@ -116,34 +116,34 @@ priv fn condition(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 fa
 
 priv fn literal(mut c: Checker, q: Asked, l: hemolith.query.Literal, at: hemolith.query.Span) -> Found fails { Stop } {
     match l {
-        .Null => constant(mut c, .Missing, .Null, .No, at),
-        .Bool(x) => constant(mut c, .Bool(x), .Bool, .No, at),
-        .Int(x) => constant(mut c, .Int(x), .Int, .Number, at),
+        .Null => constant(mut c, .Missing, .Null, .No, at)?,
+        .Bool(x) => constant(mut c, .Bool(x), .Bool, .No, at)?,
+        .Int(x) => constant(mut c, .Int(x), .Int, .Number, at)?,
         .Decimal(d) => {
             let x = hemolith.value.read_decimal(d.text()) catch {
                 e => fail refuse(mut c, .BadValue, at, "${said(q, at)} is too big for a decimal. ${e.message()}")
             }
-            constant(mut c, .Decimal(x), .Decimal(.Some(x.scale())), .Number, at)
+            constant(mut c, .Decimal(x), .Decimal(.Some(x.scale())), .Number, at)?
         },
-        .Float(x) => constant(mut c, .Float(x), .Float, .Number, at),
-        .Text(text) => constant(mut c, .Text(text.clone()), .Text, .Quoted, at),
-        .Date(d) => constant(mut c, .Date(std.time.days_from_civil(d).to_i32()), .Date, .No, at),
+        .Float(x) => constant(mut c, .Float(x), .Float, .Number, at)?,
+        .Text(text) => constant(mut c, .Text(text.clone()), .Text, .Quoted, at)?,
+        .Date(d) => constant(mut c, .Date(std.time.days_from_civil(d).to_i32()), .Date, .No, at)?,
         .Time(t) => {
             let seconds = t.hour.to_i64() * 3600 + t.minute.to_i64() * 60 + t.second.to_i64()
-            constant(mut c, .Time(seconds * 1_000_000 + t.nano.to_i64() / 1000), .Time, .No, at)
+            constant(mut c, .Time(seconds * 1_000_000 + t.nano.to_i64() / 1000), .Time, .No, at)?
         },
-        .Timestamp { micros } => constant(mut c, .Timestamp(micros), .Timestamp, .No, at),
-        .Bytes(bytes) => constant(mut c, .Bytes(bytes.clone()), .Bytes, .No, at),
+        .Timestamp { micros } => constant(mut c, .Timestamp(micros), .Timestamp, .No, at)?,
+        .Bytes(bytes) => constant(mut c, .Bytes(bytes.clone()), .Bytes, .No, at)?,
         .Json(text) => {
             let v = hemolith.value.read_json(text) catch { e => fail refuse(mut c, .BadValue, at, e.message()) }
             no_bare_null(mut c, text, at)?
-            constant(mut c, v, .Json, .No, at)
+            constant(mut c, v, .Json, .No, at)?
         },
         // It doesn't know its table until it meets one.
         .Uuid { high, low } => {
             let id = std.Uuid { hi: high, lo: low }
             check_id(mut c, id, at)?
-            constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)
+            constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)?
         },
     }
 }
@@ -179,25 +179,25 @@ priv fn param(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.
 /// A parameter that the request hasn't named before, or one that's short enough to copy again.
 priv fn new_param(mut c: Checker, q: Asked, name: hemolith.query.Name, sent: Param, at: hemolith.query.Span) -> Found fails { Stop } {
     match sent {
-        .Missing => constant(mut c, .Missing, .Null, .Param, at),
-        .Bool(x) => constant(mut c, .Bool(x), .Bool, .Param, at),
-        .Int(x) => constant(mut c, .Int(x), .Int, .Number, at),
+        .Missing => constant(mut c, .Missing, .Null, .Param, at)?,
+        .Bool(x) => constant(mut c, .Bool(x), .Bool, .Param, at)?,
+        .Int(x) => constant(mut c, .Int(x), .Int, .Number, at)?,
         .Float(x) => {
             let y = hemolith.value.finite(x) catch { e => fail refuse(mut c, .BadValue, at, "$$${name.text} doesn't work. ${e.message()}") }
-            constant(mut c, .Float(y), .Float, .Number, at)
+            constant(mut c, .Float(y), .Float, .Number, at)?
         },
-        .Text(text) => constant(mut c, .Text(text.clone()), .Text, .Param, at),
+        .Text(text) => constant(mut c, .Text(text.clone()), .Text, .Param, at)?,
         .Json(text) => {
             no_bare_null(mut c, text, at)?
             let owned = text.clone()
             let read = try hemolith.value.read_json(owned)
             match move read {
-                .Ok(v) => constant(mut c, v, .Json, .Param, at),
+                .Ok(v) => constant(mut c, v, .Json, .Param, at)?,
                 .Err(e) => fail refuse(mut c, .BadValue, at, "$$${name.text} doesn't work. ${e.message()}"),
             }
         },
         .Exact(v) => exact_param(mut c, name.text, v, at)?,
-        .Choice(text) => constant(mut c, .Text(text.clone()), .Enum(NOTHING), .Choice, at),
+        .Choice(text) => constant(mut c, .Text(text.clone()), .Enum(NOTHING), .Choice, at)?,
         .Row { table, id } => {
             if table is .Some(sent_name) {
                 let wanted = sent_name.clone()
@@ -206,10 +206,10 @@ priv fn new_param(mut c: Checker, q: Asked, name: hemolith.query.Name, sent: Par
                 }
                 check_id(mut c, id, at)?
                 c.mentioned.push(t.number)
-                constant(mut c, .Reference(hemolith.value.RowRef { table: t.number, id }), .Id([t.number]), .Named, at)
+                constant(mut c, .Reference(hemolith.value.RowRef { table: t.number, id }), .Id([t.number]), .Named, at)?
             } else {
                 check_id(mut c, id, at)?
-                constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)
+                constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)?
             }
         },
         .Unusable(why) => fail refuse(mut c, .BadValue, at, "The value of $$${name.text} $why."),
@@ -234,7 +234,7 @@ priv fn exact_param(mut c: Checker, name: str, v: hemolith.value.Value, at: hemo
     }
     // Whoever made it might not have checked its range or its length.
     let checked = hemolith.value.fit(v, field) catch { e => fail refuse(mut c, .BadValue, at, "$$$name doesn't work. ${e.message()}") }
-    constant(mut c, checked, kind, soft, at)
+    constant(mut c, checked, kind, soft, at)?
 }
 
 priv fn is_bare_null(text: str) -> bool { text.trim() == "null" }
@@ -317,22 +317,22 @@ priv fn meet(mut c: Checker, q: Asked, move f: Found, other: Type) -> Found fail
             }
             if other is .Row(_) && tables.len() != 1 { return f }
             let table = if tables.is_empty() { 0 } else { tables[0] }
-            return constant(mut c, .Reference(hemolith.value.RowRef { table, id: to.id }), other.clone(), .No, f.at)
+            return constant(mut c, .Reference(hemolith.value.RowRef { table, id: to.id }), other.clone(), .No, f.at)?
         }
         return f
     }
-    if other is .Float && f.kind is .Int | .Decimal(_) { return to_float(mut c, move f) }
+    if other is .Float && f.kind is .Int | .Decimal(_) { return to_float(mut c, move f)? }
     f
 }
 
 /// The nearest float to a number that was written out or sent, or to a sum of them.
-priv fn to_float(mut c: Checker, move f: Found) -> Found {
+priv fn to_float(mut c: Checker, move f: Found) -> Found fails { Stop } {
     let ready: Option<f64> = match constant_cell(c, f.node) {
         .Some(.Int(x)) => .Some(x.to_f64()),
         .Some(.Decimal(x)) => .Some(x.to_f64()),
         _ => .None,
     }
-    if ready is .Some(x) { return constant(mut c, .Float(if x == 0.0f64 { 0.0f64 } else { x }), .Float, .No, f.at) }
+    if ready is .Some(x) { return constant(mut c, .Float(if x == 0.0f64 { 0.0f64 } else { x }), .Float, .No, f.at)? }
     let node = add_over(mut c, .ToFloat(f.node), f.at, f.node, true)
     Found { node, kind: .Float, is_route: false, soft: .No, at: f.at }
 }
@@ -349,7 +349,7 @@ priv fn read_as(mut c: Checker, q: Asked, text: str, other: Type, at: hemolith.q
                     fail refuse(mut c, .BadValue, at, "'$words' isn't one of the choices, which are $choices. ${suggestion_only(text, q.everything, number)}")
                 },
             }
-            constant(mut c, .Enum(choice), other.clone(), .No, at)
+            constant(mut c, .Enum(choice), other.clone(), .No, at)?
         },
         .Id(tables) | .Row(tables) => {
             let id = hemolith.value.read_uuid(text) catch {
@@ -357,7 +357,7 @@ priv fn read_as(mut c: Checker, q: Asked, text: str, other: Type, at: hemolith.q
             }
             if !hemolith.value.is_v7(id) { fail refuse(mut c, .BadValue, at, "'$words' isn't a row's ID. An ID is a UUIDv7.") }
             let table = if tables.is_empty() { 0 } else { tables[0] }
-            constant(mut c, .Reference(hemolith.value.RowRef { table, id }), other.clone(), .No, at)
+            constant(mut c, .Reference(hemolith.value.RowRef { table, id }), other.clone(), .No, at)?
         },
         _ => {
             let (kind, example): (hemolith.value.FieldType, str) = match other {
@@ -370,7 +370,7 @@ priv fn read_as(mut c: Checker, q: Asked, text: str, other: Type, at: hemolith.q
             let v = hemolith.value.read_text(text, kind) catch {
                 e => fail refuse(mut c, .BadValue, at, "'$words' isn't ${a_kind(q, other)}. ${e.message()} Write one like $example.")
             }
-            constant(mut c, v, other.clone(), .No, at)
+            constant(mut c, v, other.clone(), .No, at)?
         },
     }
 }
@@ -398,9 +398,9 @@ priv fn suggestion_only(text: str, s: hemolith.schema.Schema, number: u32) -> st
 priv fn number_from_text(mut c: Checker, q: Asked, move f: Found, beside_decimal: bool) -> Found fails { Stop } {
     let .Some(text) = constant_text(c, f.node) else { return f }
     take_effort(mut c, text.len() / BYTES_PER_EFFORT, f.at)?
-    if (try hemolith.value.read_int(text)) is .Ok(whole) { return constant(mut c, .Int(whole), .Int, .No, f.at) }
+    if (try hemolith.value.read_int(text)) is .Ok(whole) { return constant(mut c, .Int(whole), .Int, .No, f.at)? }
     if text.contains(".") || beside_decimal {
-        if (try hemolith.value.read_decimal(text)) is .Ok(x) { return constant(mut c, .Decimal(x), .Decimal(.Some(x.scale())), .No, f.at) }
+        if (try hemolith.value.read_decimal(text)) is .Ok(x) { return constant(mut c, .Decimal(x), .Decimal(.Some(x.scale())), .No, f.at)? }
     }
     fail refuse(mut c, .BadValue, f.at, "${said(q, f.at)} is '${shorten(text)}', which isn't a number that fits here.")
 }

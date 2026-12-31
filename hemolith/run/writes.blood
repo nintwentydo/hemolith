@@ -56,16 +56,19 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
 priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> Vec<u32> fails { Stop } {
     // An earlier delete from the same table has noted all of it. A request can have thousands of them.
     for i in 0..c.reached.len() { if c.reached[i].table == table { return c.reached[i].cleared.clone() } }
+    // Changing the structure empties both lists.
+    if c.reached.is_empty() { c.links = list_links(q.everything) }
     let reached: Vec<u32> = [table]
     let cleared: Vec<u32> = []
     let next: u64 = 0
     while next < reached.len() {
         need(mut c, .Delete, reached[next])
-        // Finding the links goes through every table. Only the ones that this login can see are counted, or the
-        // limit would say how many others there are.
-        take_effort(mut c, q.everything.tables().len().saturating_sub(q.hidden.len()), at)?
-        // The rules hold for hidden tables too, so this looks at everything.
-        for link in q.everything.links_to(reached[next]) {
+        // The rules hold for hidden tables too, so this looks at everything. Only links from tables that this login
+        // can see are counted, or the limit would say how many others there are.
+        let i = c.links[..].partition_point { l => l.to < reached[next] }
+        while i < c.links.len() && c.links[i].to == reached[next] {
+            let link = c.links[i]
+            i += 1
             let .Some(from) = q.everything.table(link.table) else { continue }
             let .Some(f) = from.field(link.slot) else { continue }
             might_name(mut c, link.table)
@@ -93,6 +96,20 @@ priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> 
     }
     c.reached.push(Reached { table, cleared: plans.clone() })
     plans
+}
+
+/// Every reference in the database, by the table it can point at. Finding them afresh for each table would go
+/// through every field each time.
+priv fn list_links(everything: hemolith.schema.Schema) -> Vec<LinkTo> {
+    let links: Vec<LinkTo> = []
+    for t in everything.tables() {
+        for f in t.fields {
+            if f.kind is .Reference(targets) { for to in targets { links.push(LinkTo { to, table: t.number, slot: f.slot }) } }
+        }
+    }
+    // Links to one table stay in the order of their own tables, because the first refusal is the one that's given.
+    links.sort_by { a, b => a.to.cmp(b.to) }
+    links
 }
 
 /// Checks what each field is set to. Gives the row's ID, if it's set, one node for each slot, and the
@@ -149,7 +166,7 @@ priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -
             if constant_cell(c, found.node) is .Some(cell) {
                 let exact = try hemolith.value.fit(if cell is .Int(x) { .Int(x) } else if cell is .Decimal(x) { .Decimal(x) } else { .Missing }, .Decimal(places))
                 match move exact {
-                    .Ok(v) => return constant(mut c, v, wanted.clone(), .No, found.at).node,
+                    .Ok(v) => return constant(mut c, v, wanted.clone(), .No, found.at)?.node,
                     .Err(_) => fail refuse(mut c, .BadValue, found.at, "${said(q, found.at)} doesn't fit $place, which is ${a_kind(q, wanted)}. Hemolith doesn't round."),
                 }
             }
@@ -233,13 +250,14 @@ priv fn new_table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> Ta
     let required: Vec<RequiredField> = []
     for i in 0..t.fields.len() {
         let f: view hemolith.schema.Field = t.fields[i]
+        take_effort(mut c, 1 + long_bytes(f.before) / BYTES_PER_EFFORT, NOWHERE)?
         before[f.slot.to_u64()] = f.before.clone()
         let start: hemolith.value.Value = match f.default {
             .Some(.Now) => .Timestamp(q.now),
             .Some(.Value(v)) => v.clone(),
             .None => .Missing,
         }
-        starts[f.slot.to_u64()] = constant(mut c, start, .Null, .No, NOWHERE).node
+        starts[f.slot.to_u64()] = constant(mut c, start, .Null, .No, NOWHERE)?.node
         if !f.optional { required.push(RequiredField { slot: f.slot, name: f.name.clone() }) }
     }
     let checks: Vec<PlanCheck> = []

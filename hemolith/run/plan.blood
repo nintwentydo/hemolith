@@ -328,7 +328,8 @@ priv fn same(p: Plan, text: [u8], a: u32, b: u32) -> bool {
     let x = p.nodes[a.to_u64()].op
     let y = p.nodes[b.to_u64()].op
     match (x, y) {
-        (.Constant(m), .Constant(n)) => same_constant(p, m, n) && same_sent(text, p.nodes[a.to_u64()].at, p.nodes[b.to_u64()].at),
+        // Two values can be a megabyte each, so where they came from is asked first.
+        (.Constant(m), .Constant(n)) => same_sent(text, p.nodes[a.to_u64()].at, p.nodes[b.to_u64()].at) && same_constant(p, m, n),
         (.Row(m), .Row(n)) => m == n,
         (.Own { level: l, field: f }, .Own { level: m, field: g }) => l == m && same_field(p, f, g),
         (.OwnId(m), .OwnId(n)) => m == n,

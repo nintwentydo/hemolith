@@ -18,6 +18,26 @@ priv struct Asking {
 /// one request.
 priv const EFFORT_PER_TABLE: u64 = 200
 
+/// The same for a field, an index, a rule or a choice of an enum type.
+priv const EFFORT_PER_FIELD: u64 = 50
+
+/// What copying the whole structure counts as. A request can change it thousands of times, and each change makes
+/// a copy that lasts until the request is done.
+priv fn copy_effort(s: hemolith.schema.Schema) -> u64 {
+    let parts: u64 = 0
+    let bytes: u64 = 0
+    for t in s.tables() {
+        parts += t.fields.len() + t.indexes.len() + t.uniques.len() + t.checks.len()
+        for f in t.fields {
+            bytes += long_bytes(f.before)
+            if f.default is .Some(.Value(v)) { bytes += long_bytes(v) }
+        }
+        for k in t.checks { bytes += k.text.len() }
+    }
+    for e in s.enums() { parts += 1 + e.choices.len() }
+    s.tables().len() * EFFORT_PER_TABLE + parts * EFFORT_PER_FIELD + bytes / BYTES_PER_EFFORT
+}
+
 /// A check written in this request, so that a mistake in it can be pointed at. `table` is what its table is
 /// called now.
 priv struct NewCheck { priv table: str, priv text: str, priv condition: hemolith.query.ExprId }
@@ -28,8 +48,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     // Someone who can't do this isn't told what's wrong with it, because that could say what's there.
     if !q.may_restructure { fail refuse(mut c, .MissingPermission, NOWHERE, "This request would change the structure of this database, and this login isn't allowed to. Nothing was changed.") }
     need(mut c, .Structure, 0)
-    // It makes a copy of the whole structure.
-    take_effort(mut c, q.everything.tables().len().saturating_add(statements.len()).saturating_mul(EFFORT_PER_TABLE), NOWHERE)?
+    take_effort(mut c, copy_effort(q.everything).saturating_add(statements.len().saturating_mul(EFFORT_PER_TABLE)), NOWHERE)?
     let a = Asking { changes: [], places: [], agreed: [], checks: [] }
     for i in 0..statements.len() { ask(mut c, q, mut a, statements[i])? }
     let made = try hemolith.schema.apply(q.everything, a.changes, q.now)

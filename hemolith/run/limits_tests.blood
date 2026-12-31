@@ -470,6 +470,115 @@ priv fn memory_needed(store: MemoryStore, text: str, params: Params) -> u64 need
     high
 }
 
+/// Checks a request without running it. Gives how much effort that took and the plan, or why it was refused.
+priv fn checking_effort(store: MemoryStore, text: str, params: Params) -> (u64, Plan) needs { std.sys.Clock } fails { ReadError, Stop } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return (0, new_plan()) }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let c = new_checker(true)
+    let _ = statements(mut c, Asked { request, text, everything: known.schema, hidden: [], may_restructure: true, params, now: 0 })?
+    (MOST_EFFORT - c.effort_left, move c.plan)
+}
+
+test "every copy of a long value counts while a request is checked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let long: u64 = 60_000
+        let store = store_with("create table T (n int check (n > 0), a text default '${"z".repeat(long)}', b text default '${"y".repeat(long)}'); create table A (x text)")?
+        defer MemoryStore.release(move store)
+        let flips = std.text.join(["alter table A rename to B; select n from T; alter table B rename to A; select n from T" for _ in 0..5u64], "; ")
+        let (effort, plan) = checking_effort(store, "$flips; insert into A set x = 'ok'", Params.new())?
+        // Each change makes a new plan for T, because T has a check.
+        let held = plan.constants.bytes.len()
+        assert held >= 10 * 2 * long
+        assert effort >= held / BYTES_PER_EFFORT
+        // That goes for short ones as well, or enough of them would get past any number of bytes.
+        let (one, _) = checking_effort(store, "select n from T where n = 1", Params.new())?
+        let (many, _) = checking_effort(store, "select n from T where n = 1${" or n = 1".repeat(99)}", Params.new())?
+        assert many - one == 99
+        // A check has to be read before its table's rows can be written.
+        let rule = std.text.join(["n != -$i" for i in 1..=500u64], " and ")
+        let ruled = store_with("create table T (n int, check ($rule))")?
+        defer MemoryStore.release(move ruled)
+        let (ruled_effort, _) = checking_effort(ruled, "insert into T set n = 1", Params.new())?
+        assert ruled_effort >= rule.len()
+        // So the places of all of them fit in 32 bits, whatever a request holds.
+        assert MOST_EFFORT * (BYTES_PER_EFFORT + 1) < MOST_HELD_BYTES
+    }
+}
+
+test "changing the structure counts everything that's copied" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let small = "create table T (n int); create table A (n int)"
+        let flip = "alter table A rename to B"
+        let store = store_with(small)?
+        defer MemoryStore.release(move store)
+        let (plain, _) = checking_effort(store, flip, Params.new())?
+        let names = std.text.join(["f$i int" for i in 0..100u64], ", ")
+        for (more, least) in [
+            ("create table More (n int, $names)", 100 * EFFORT_PER_FIELD),
+            ("create type Kind as enum (${std.text.join(["'c$i'" for i in 0..100u64], ", ")})", 100 * EFFORT_PER_FIELD),
+            ("create table More (n int, words text default '${"d".repeat(50_000)}')", 50_000 / BYTES_PER_EFFORT),
+            ("create table More (n int, m int, check (${std.text.join(["n = $i" for i in 0..1_000u64], " or ")}))", 5_000 / BYTES_PER_EFFORT),
+        ] {
+            let bigger = store_with("$small; $more")?
+            defer MemoryStore.release(move bigger)
+            let (effort, _) = checking_effort(bigger, flip, Params.new())?
+            if effort < plain + least { dbg("${more[..40]}: $effort, not ${plain + least}") }
+            assert effort >= plain + least
+        }
+    }
+}
+
+@tag("slow")
+test "long parameters that are equal aren't compared, and links are only looked for once" {
+    // Neither of these can be stopped, because a request has no time limit while it's checked. With the mistake,
+    // each takes minutes. Without it, they're done in a moment.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (words text)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("a", .Text("b".repeat(hemolith.value.MAX_VALUE_BYTES)))
+        params.set("b", .Text("b".repeat(hemolith.value.MAX_VALUE_BYTES)))
+        let columns = std.text.join(["words = $$b as c$i" for i in 0..2_000u64], ", ")
+        let text = "select $columns from T group by ${"words = $$a, ".repeat(2_000)}words = $$b"
+        let (effort, _) = checking_effort(store, text, params)?
+        assert effort >= 2_000 * 2_000
+
+        let fields = std.text.join(["f$i int optional" for i in 0..300u64], ", ")
+        let ring = store_with("create table K0 (n int, $fields)")?
+        defer MemoryStore.release(move ring)
+        for i in 1..200u64 { assert say(ring, "create table K$i (n int, up references K${i - 1} optional on delete cascade, $fields)", Params.new(), anything) == "changed 0 " }
+        assert say(ring, "alter table K0 add column up references K199 optional on delete cascade", Params.new(), anything) == "changed 0 "
+        let deletes: Vec<str> = ["delete from K$i where false" for i in 0..200u64]
+        assert say(ring, std.text.join(deletes, "; "), Params.new(), anything) == "changed 0 "
+    }
+}
+
+test "the memory limit counts the values of a row that's about to be written" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = std.text.join(["f$i text optional" for i in 0..200u64], ", ")
+        let store = store_with("create table W (n int, $fields)")?
+        defer MemoryStore.release(move store)
+        let size: u64 = 1_000
+        let params = Params.new()
+        params.set("w", .Text("a".repeat(size)))
+        let sets = std.text.join(["f$i = $$w" for i in 0..200u64], ", ")
+        assert say(store, "insert into W set n = 1; insert into W set n = 2, $sets", params, anything) == "changed 2 "
+        // It holds the values and the row they make, and then only the row.
+        let empty = 200 * std.mem.size_of<hemolith.value.Value>()
+        assert memory_needed(store, "insert into W set n = 3", Params.new()) >= empty
+        assert memory_needed(store, "update W set n = 1 where n = 1", Params.new()) >= empty
+        for text in ["insert into W set n = 3, $sets", "update W set $sets where n = 1", "update W set n = 2 where n = 2"] {
+            let needed = memory_needed(store, text, params)
+            if needed < 2 * 200 * size || needed > 5 * 200 * size { dbg("${text[..30]}: $needed") }
+            assert needed >= 2 * 200 * size && needed <= 5 * 200 * size
+        }
+        // The next statement can have all of it again.
+        let once = memory_needed(store, "insert into W set n = 3, $sets", params)
+        assert memory_needed(store, "insert into W set n = 3, $sets;".repeat(5), params) < once + 200 * size
+    }
+}
+
 test "values never get a place past what 32 bits can hold" {
     assert has_place(0, 1)
     assert has_place(0xfffe_ffff, 0)
@@ -549,6 +658,36 @@ test "a change to the structure in the middle of a request gives each table a ne
         assert say(store, text, Params.new(), anything) == "changed 3 n, a, b | 1, 'before', 'new' | 2, 'before', 'new' | 3, 'before', 'new'"
         assert say(store, "insert into T set n = 4; insert into T set n = 7", Params.new(), anything).starts_with("check_failed")
         assert say(store, "insert into T set n = 4; alter table T drop column b with data; insert into T set n = 1; select n, a from T where n = 1 or n = 4 order by n, a", Params.new(), anything) == "changed 2 n, a | 1, 'before' | 1, 'before' | 4, 'before'"
+    }
+}
+
+test "each delete in a request checks the rows it clears, whatever an earlier one reached" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Loose (n int); create table Owner (n int unique); create table Pet (n int, owner references Owner optional on delete set null, check (n < 5 or owner is not null))")?
+        defer MemoryStore.release(move store)
+        let fill = "insert into Loose set n = 1; insert into Owner set n = 1; insert into Owner set n = 2; insert into Pet set n = 1, owner = one(Owner where n = 1); insert into Pet set n = 7, owner = one(Owner where n = 2)"
+        assert say(store, fill, Params.new(), anything) == "changed 5 "
+        let last = "delete from Owner where n = 2"
+        for text in [
+            last.clone(),
+            "delete from Owner where n = 1; $last",
+            // Nothing points at the first table.
+            "delete from Loose where true; $last",
+        ] {
+            let said = say(store, text, Params.new(), anything)
+            if !said.starts_with("check_failed") { dbg("$text: $said") }
+            assert said.starts_with("check_failed")
+        }
+
+        // The structure changes between two deletes from one table. First there's a new rule, then a new way to it.
+        let ruled = "delete from Owner where n = 1; alter table Pet add check (n < 6 or n > 8 or owner is not null); update Pet set n = 6 where n = 7; $last"
+        assert say(store, ruled, Params.new(), anything).starts_with("check_failed")
+        let new_way = "alter table Loose add column owner references Owner optional on delete set null; alter table Loose add check (n = 1 or owner is not null)"
+        let linked = "delete from Owner where n = 1; $new_way; update Loose set n = 2, owner = one(Owner where n = 2) where true; update Pet set n = 1 where true; $last"
+        let said = say(store, linked, Params.new(), anything)
+        if !said.starts_with("check_failed") { dbg("$said") }
+        assert said.starts_with("check_failed")
+        assert say(store, linked.replace("n = 2, owner", "n = 1, owner"), Params.new(), anything) == "changed 5 "
     }
 }
 
@@ -758,10 +897,10 @@ test "working out thousands of parts for each row costs work and time" {
             // The rows it goes through are all in hand after the first time.
             ("select n from T where up.${"up.".repeat(900)}n = 5 or ${std.text.join(["${"up.".repeat(100)}n = -$i" for i in 1..=9u64], " or ")}", 200u64 * 900 / 64),
         ] {
-            let work = least_work(store, text)
+            let short = limited(store, text, Limits { work: least - 1, ..PLENTY })
             let looks = looks_of(store, text)
-            if work < least || looks < least / ROWS_PER_LOOK { dbg("${text[..60]}: $work units and $looks looks, not $least") }
-            assert work >= least && looks >= least / ROWS_PER_LOOK
+            if short != "work_limit" || looks < least / ROWS_PER_LOOK { dbg("${text[..60]}: $short and $looks looks with less than $least units") }
+            assert short == "work_limit" && looks >= least / ROWS_PER_LOOK
         }
         // An ordinary filter hardly shows.
         let (plain, asked) = (least_work(store, "select n from T"), least_work(store, "select n from T where n >= 0 and n < 1000"))

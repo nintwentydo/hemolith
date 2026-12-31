@@ -125,7 +125,7 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
                 fail refuse(mut c, .Unsupported, at, "${t.name} goes both ways, so reading '${name.text}' would miss the links saved the other way round. Use paths(${t.name}, 1).")
             }
         }
-        let field = plan_field(mut c, t.number, f)
+        let field = plan_field(mut c, t.number, f)?
         let node = match c.plan.nodes[base.node.to_u64()].op {
             .Row(level) => add_over(mut c, .Own { level, field }, at, base.node, false),
             _ => add_over(mut c, .Through { base: base.node, field }, at, base.node, gone),
@@ -143,15 +143,15 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
 priv fn way_back(mut c: Checker, q: Asked, target: u32, way: hemolith.schema.Inverse, at: hemolith.query.Span) -> SmallTable fails { Stop } {
     match way {
         .Field(link) => {
-            let .Some((field, index)) = link_field(mut c, q, link.table, link.slot) else {
+            let .Some((field, index)) = link_field(mut c, q, link.table, link.slot)? else {
                 fail refuse(mut c, .UnknownField, at, "That way back isn't there any more.")
             }
             need(mut c, .Read, link.table)
             SmallTable { source: .Back { target, table: link.table, field, index }, tables: [link.table], at }
         },
         .Pair { table, a, b } => {
-            let first = link_field(mut c, q, table, a)
-            let second = link_field(mut c, q, table, b)
+            let first = link_field(mut c, q, table, a)?
+            let second = link_field(mut c, q, table, b)?
             let (.Some((one, index)), .Some((two, _))) = (first, second) else {
                 fail refuse(mut c, .UnknownField, at, "That way back isn't there any more.")
             }
@@ -164,11 +164,11 @@ priv fn way_back(mut c: Checker, q: Asked, target: u32, way: hemolith.schema.Inv
 }
 
 /// A reference field and the number of its index.
-priv fn link_field(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<(u32, u32)> {
+priv fn link_field(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<(u32, u32)> fails { Stop } {
     let .Some(t) = seen_table(q, table) else { return .None }
     let .Some(f) = t.field(slot) else { return .None }
     let .Some(index) = f.index else { return .None }
-    .Some((plan_field(mut c, table, f), index))
+    .Some((plan_field(mut c, table, f)?, index))
 }
 
 /// The table that the end of a link points to. An end only ever names one.
