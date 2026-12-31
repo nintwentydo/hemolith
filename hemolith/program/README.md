@@ -234,7 +234,7 @@ The users, the roles and the list of databases are in a small database of their 
 
 If that disk fails just as you remove a database, the answer has `"maybe_done": true`, because nobody knows whether the removal was saved. Nobody can use that database until the server has found out. Then it's either there with everything in it, or gone.
 
-**If the disk keeps failing,** the server refuses to open a database at all, and says that changes keep failing to reach the disk. That's to protect what was saved. There's no way past it yet, so keep a copy of the folder.
+**If the disk keeps failing,** trying again does no harm, however often a database fails to open. Once the disk works, the database opens with everything that was saved. If the log says `bad_root` or `log_damaged`, opening it could mean losing something without anyone knowing. That can also come from a place that the disk can't read just now, so start the server again before you restore a backup.
 
 **If you put back a copy of the folder,** put back all of it: `users` and `databases` together, both from the same time. The list of databases is in `users`, so an older `users` doesn't know the databases that were made after it. Then:
 

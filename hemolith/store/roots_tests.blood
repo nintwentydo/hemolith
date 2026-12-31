@@ -363,7 +363,7 @@ test "roots: the same, up to six times, with one trouble" { for times in 4u8..7 
 test "roots: notices the planted mistakes" (seed: u64) {
     let all: [RootDesign; 11] = [
         RootDesign { flaw: .OnePlace, troubles: 3, states: 2 }, RootDesign { flaw: .JumpInOnePlace, troubles: 4, states: 1 }, RootDesign { flaw: .OtherUnflushed, troubles: 4, states: 1 },
-        RootDesign { flaw: .NewPlaceEachTime, troubles: 5, states: 1, unreadable: false, unwritable: false }, RootDesign { flaw: .LowestFirst, troubles: 4, states: 1 }, RootDesign { flaw: .NoDoubt, troubles: 4, states: 1 },
+        RootDesign { flaw: .NewPlaceEachTime, troubles: 5, states: 1, unreadable: false, unwritable: false }, RootDesign { flaw: .LowestFirst, troubles: 4, states: 1 }, RootDesign { flaw: .NoDoubt, troubles: 5, states: 0, unwritable: false },
         RootDesign { flaw: .TwoUnreadable, troubles: 3, states: 1 }, RootDesign { flaw: .OneDamaged, troubles: 4, states: 1 }, RootDesign { flaw: .NoJump, troubles: 4, states: 2 },
         RootDesign { flaw: .ForgetsTheOld, troubles: 2, states: 1, old: .Some(6) }, RootDesign { flaw: .NoMoves, troubles: 1, states: 1 },
     ]
@@ -372,6 +372,6 @@ test "roots: notices the planted mistakes" (seed: u64) {
         let m = all[i]
         let found = verify.spec<RootDesign, Roots, Event>(m).try_explore(.{ name: "roots" })
         let _ = dbg("${m.flaw}: ${told<Event, RootDesign>(m, found.verdict)}")
-        verify.breaks("${m.flaw}", found.verdict, .{ op: .Some(match m.flaw { .NoMoves | .NewPlaceEachTime => "gave up", .LowestFirst => "refused", _ => "gone" }) }).assert_caught()
+        verify.breaks("${m.flaw}", found.verdict, .{ op: .Some(match m.flaw { .NoMoves | .NewPlaceEachTime => "gave up", .LowestFirst | .NoDoubt => "refused", _ => "gone" }) }).assert_caught()
     }
 }
