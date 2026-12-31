@@ -196,7 +196,7 @@ priv const EXPORT: u8 = 32
 priv struct Grant { priv place: Place, priv allowed: u8 }
 
 /// `grants` is in order of place, with one entry for each place and never an empty one.
-priv struct Role { priv id: u64, priv name: str, priv grants: Vec<Grant> }
+struct Role { priv id: u64, priv name: str, priv grants: Vec<Grant> }
 
 /// A user's kind, with what only that kind has. IDs are in order in every list.
 priv enum Standing {
@@ -659,7 +659,7 @@ pub fn State.revoke(mut s: State, by: Login, role: str, permission: Permission) 
     still
 }
 
-priv fn Role.add(mut r: Role, permission: Permission) {
+fn Role.add(mut r: Role, permission: Permission) {
     let (place, bit) = permission.place_and_bit()
     let at = r.grant_index(place)
     let allowed = r.allowed_at(place)
@@ -710,7 +710,7 @@ pub fn State.list_roles(s: State, by: Login) -> Vec<RoleInfo> fails { Error } {
     list
 }
 
-priv fn State.user_info(s: State, u: User) -> UserInfo {
+fn State.user_info(s: State, u: User) -> UserInfo {
     let (kind, hands_out): (Kind, Vec<str>) = match u.standing {
         .Admin => (.Admin, []),
         .Manager { hands_out } => (.Manager, s.role_names(hands_out)),
@@ -726,7 +726,7 @@ priv fn State.role_names(s: State, ids: [u64]) -> Vec<str> {
     [r.name.clone() for r in s.roles if has_id(ids, r.id)]
 }
 
-priv fn Role.permissions(r: Role) -> Vec<Permission> {
+fn Role.permissions(r: Role) -> Vec<Permission> {
     let all: Vec<Permission> = []
     for g in r.grants { all.append_move(g.permissions(std.u8.MAX)) }
     all
