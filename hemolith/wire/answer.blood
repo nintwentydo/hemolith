@@ -175,6 +175,11 @@ priv fn read_cell(mut s: Scan, t: ColumnType) -> Cell fails { Trouble } {
             fail wrong(start)
         },
         .TableAndId => return read_table_and_id(mut s)?,
+        .Vector(length) => {
+            let raw = take_raw(mut s)?
+            // An answer doesn't say how its vectors are compared, and only cosine has a rule of its own.
+            return .Value(.Vector(hemolith.value.read_vector(raw, length, .Dot) catch { hemolith.value.Error { .. } => fail wrong(start) }))
+        },
         .Float => {
             if first != '-' && (first < '0' || first > '9') { fail wrong(start) }
             let raw = take_raw(mut s)?
@@ -202,7 +207,7 @@ priv fn read_cell(mut s: Scan, t: ColumnType) -> Cell fails { Trouble } {
                 if places is .Some(p) { if d.scale() != p { fail hemolith.value.Error { kind: .BadPlaces } } }
                 .Value(.Decimal(d))
             },
-            .Bool | .Json | .Float | .TableAndId | .Null | .List(_) => fail hemolith.value.Error { kind: .WrongType },
+            .Bool | .Json | .Float | .Vector(_) | .TableAndId | .Null | .List(_) => fail hemolith.value.Error { kind: .WrongType },
         }
         cell
     } catch {

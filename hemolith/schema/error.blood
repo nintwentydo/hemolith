@@ -24,17 +24,17 @@ pub enum Error.Kind {
     UnknownTable, UnknownField, UnknownType, UnknownChoice, UnknownRule, UnknownIndex,
     TableTaken, FieldTaken, InverseTaken, RuleTaken, IndexTaken, ChoiceTaken,
     // Fields.
-    NoFields, NotReference, NullNeedsOptional, BadPlaces, NoTargets, TargetTwice, CannotConvert, ConvertedTwice,
+    NoFields, NotReference, NullNeedsOptional, BadPlaces, BadLength, NoTargets, TargetTwice, CannotConvert, ConvertedTwice,
     BadDefault(hemolith.value.Error.Kind), DefaultNotAllowed, NowNeedsTimestamp,
     // Enum types.
     NoChoices, BadChoice, ChoicesAreShared,
     // Rules, indexes and ends.
-    FieldTwice, NotComparable, RuleTwice, IndexTwice, BadCheck,
+    FieldTwice, NotComparable, RuleTwice, IndexTwice, BadCheck, NotText,
     SameEnds, EndNotReference, EndSeveralTables, EndOptional, EndsDiffer, OneEndUnique, EndInverse, NotBothWays,
     // Things in the way.
     TableInUse, TypeInUse, FieldInUse, ChoiceInUse, ChoiceInCheck,
     NumbersRanOut, SlotsRanOut,
-    /// Only from [[apply_within]] and [[first_refused]]: making the list would take more than their limit.
+    /// Only from [[apply_within]] and [[first_refused]]: making the list would take more than their limit, or `carry_on` said no.
     TooMuchWork,
     /// Only from reading or printing a value.
     BadValue(hemolith.value.Error.Kind),
@@ -65,6 +65,7 @@ pub fn Error.code(e: Error) -> str {
         .NotReference => "not_reference",
         .NullNeedsOptional => "null_needs_optional",
         .BadPlaces => "bad_places",
+        .BadLength => "bad_length",
         .NoTargets => "no_targets",
         .TargetTwice => "target_twice",
         .CannotConvert => "cannot_convert",
@@ -80,6 +81,7 @@ pub fn Error.code(e: Error) -> str {
         .RuleTwice => "rule_twice",
         .IndexTwice => "index_twice",
         .BadCheck => "bad_check",
+        .NotText => "not_text",
         .SameEnds => "same_ends",
         .EndNotReference => "end_not_reference",
         .EndSeveralTables => "end_several_tables",
@@ -125,6 +127,7 @@ pub fn Error.message(e: Error) -> str {
         .NotReference => "$owner.$name isn't a reference, so it can't have an inverse or a delete rule.",
         .NullNeedsOptional => "Deleting a row can only clear $owner.$name if the field is optional.",
         .BadPlaces => "$owner.$name can have 0 to 28 decimal places.",
+        .BadLength => "$owner.$name can have 1 to ${hemolith.value.MAX_VECTOR} numbers.",
         .NoTargets => "$owner.$name has to name the table it points to.",
         .TargetTwice => "$owner.$name points to $other twice.",
         .CannotConvert => "The values in $owner.$name can't all become the new type. Add a new field, copy them across, then drop the old one.",
@@ -136,10 +139,11 @@ pub fn Error.message(e: Error) -> str {
         .BadChoice => "A choice can have at most $MAX_CHOICE_BYTES bytes and no control characters, such as a new line.",
         .ChoicesAreShared => "$owner.$name uses the enum type $other, which other fields can use too. Change the type.",
         .FieldTwice => "$name is listed twice.",
-        .NotComparable => "$owner.$name is JSON, which can't be in a unique rule or an index.",
+        .NotComparable => "$owner.$name is $other, which can't be in a unique rule or an index.",
         .RuleTwice => "$owner already has the same rule: $name.",
         .IndexTwice => "$owner already has the same index: $name.",
         .BadCheck => "A check needs a condition with its quotes and brackets closed, and no comment, semicolon or parameter in it.",
+        .NotText => "$owner.$name isn't text, so it can't have a text index.",
         .SameEnds => "The two ends of $owner have to be different fields, and both are $name.",
         .EndNotReference => "$owner.$name can't be an end, because it isn't a reference.",
         .EndSeveralTables => "$owner.$name can't be an end, because it can point to more than one table.",

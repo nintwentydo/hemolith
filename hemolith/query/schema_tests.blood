@@ -84,7 +84,7 @@ priv fn Maker.values(mut m: Maker) -> Vec<str> {
 priv fn Maker.rule_name(mut m: Maker) -> Option<str> { if m.chance(2) { .Some("rule_${m.pick(12)}") } else { .None } }
 
 priv fn Maker.kind(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema.NewType {
-    match m.pick(17) {
+    match m.pick(18) {
         0 => .Text,
         1 => .Bool,
         2 => .Bytes,
@@ -97,6 +97,10 @@ priv fn Maker.kind(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema.N
         9 => .Timestamp,
         10 | 11 => .Choices(m.values()),
         12 | 13 => .Enum(m.type_name(s)),
+        14 => {
+            let measure: hemolith.value.Measure = match m.pick(3) { 0 => .Cosine, 1 => .Euclidean, _ => .Dot }
+            .Vector { length: m.pick(16_002).to_u32(), measure }
+        },
         _ => {
             let targets: Vec<str> = [m.table(s)]
             let another = m.table(s)
@@ -122,7 +126,7 @@ priv fn Maker.constant(mut m: Maker, s: hemolith.schema.Schema, kind: hemolith.s
         .Date => .Date(small.to_i32() * 1000),
         .Time => .Time(m.pick(86_400_000_000).to_i64()),
         .Timestamp => .Timestamp(small * 1_234_567_890_123),
-        .Reference(_) => .Missing,
+        .Reference(_) | .Vector { .. } => .Missing,
     }
 }
 
@@ -188,7 +192,7 @@ priv fn Maker.change(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema
     let table = m.table(s)
     let field = m.field(s, table)
     let other = m.field(s, table)
-    let kind = m.pick(37)
+    let kind = m.pick(41)
     let choice = kind >= 28 && kind < 36 && m.chance(2)
     if choice { if m.field_like(s, { f => f.kind is .Enum(_) }) is .Some((t, f)) { table = t.clone(); field = f.clone() } }
     if kind is 12 | 13 { if m.field_like(s, { f => f.kind is .Reference(_) }) is .Some((t, f)) { table = t.clone(); field = f.clone() } }
@@ -231,11 +235,27 @@ priv fn Maker.change(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema
         28 | 29 => .AddChoice { of, choice: m.value() },
         30 | 31 | 32 => .RenameChoice { of: of.clone(), choice: m.value_in(s, of), to: m.value() },
         33 | 34 | 35 => .DropChoice { of: of.clone(), choice: m.value_in(s, of) },
+        36 | 37 => {
+            if m.field_like(s, { f => f.kind is .Text }) is .Some((t, f)) { table = t.clone(); field = f.clone() }
+            .CreateTextIndex { table, name: if m.chance(2) { .Some("index_${m.pick(12)}") } else { .None }, field }
+        },
+        38 | 39 => m.lost_text_index(s, table, field),
         _ => {
             for t in s.tables() { if t.ends is .Some(.Between { .. }) && m.chance(2) { table = t.name.clone() } }
             .SetPairInverse { table, inverse: m.pair_name() }
         },
     }
+}
+
+/// Drops one of the text indexes if there is one, by its name or its field.
+priv fn Maker.lost_text_index(mut m: Maker, s: hemolith.schema.Schema, table: str, field: str) -> hemolith.schema.Change {
+    let found: Vec<hemolith.schema.Change> = []
+    for t in s.tables() {
+        for each in t.text_indexes {
+            if each.name is .Some(own) { found.push(.DropIndex(.Named(own.clone()))) } else { found.push(.DropTextIndex { table: t.name.clone(), field: field_called(t, each.field) }) }
+        }
+    }
+    if found.is_empty() { .DropTextIndex { table: table.clone(), field: field.clone() } } else { found[m.pick(found.len())].clone() }
 }
 
 /// One of the table's own rules if it has any, by its name if it has one.
@@ -287,6 +307,8 @@ priv fn type_text(kind: hemolith.schema.NewType) -> str {
         .Date => "date",
         .Time => "time",
         .Timestamp => "timestamp",
+        // With `cosine` written out, which the printer never does.
+        .Vector { length, measure } => "vector($length, ${measure.name()})",
         .Reference(tables) => "references ${std.text.join(tables, " | ")}",
     }
 }
@@ -392,6 +414,8 @@ priv fn text_of(change: hemolith.schema.Change) -> str {
         },
         .DropIndex(.Named(name)) => "drop index $name",
         .DropIndex(.On { table, fields }) => "drop index ${index_text(table, fields)}",
+        .CreateTextIndex { table, name, field } => "create text index ${if name is .Some(own) { "$own " } else { "" }}on $table ($field)",
+        .DropTextIndex { table, field } => "drop text index on $table ($field)",
         .CreateType { name, choices } => "create type $name as enum (${all_quoted(choices)})",
         .RenameType { name, to } => "alter type $name rename to $to",
         .DropType(name) => "drop type $name",
@@ -460,6 +484,10 @@ priv fn type_of(kind: ValueType) -> hemolith.schema.NewType {
         .Date => .Date,
         .Time => .Time,
         .Timestamp => .Timestamp,
+        .Vector { length, measure } => {
+            let how: hemolith.value.Measure = match measure { .Cosine => .Cosine, .Euclidean => .Euclidean, .Dot => .Dot }
+            .Vector { length: length.to_u32(), measure: how }
+        },
         .Named(name) => .Enum(name.text.clone()),
     }
 }
@@ -592,6 +620,8 @@ priv fn changes_of(r: Request) -> Vec<hemolith.schema.Change> fails { Unusable }
             .CreateIndex { name, table, fields } => out.push(.CreateIndex { table: table.text.clone(), index: hemolith.schema.NewIndex { name: text_if(name), fields: index_fields_of(fields) } }),
             .DropIndex(.Named(name)) => out.push(.DropIndex(.Named(name.text.clone()))),
             .DropIndex(.On { table, fields }) => out.push(.DropIndex(.On { table: table.text.clone(), fields: index_fields_of(fields) })),
+            .CreateTextIndex { name, table, field } => out.push(.CreateTextIndex { table: table.text.clone(), name: text_if(name), field: field.text.clone() }),
+            .DropTextIndex { table, field } => out.push(.DropTextIndex { table: table.text.clone(), field: field.text.clone() }),
             .CreateType { name, values } => out.push(.CreateType { name: name.text.clone(), choices: value_texts(values) }),
             .AlterType { name, change: .Rename(to) } => out.push(.RenameType { name: name.text.clone(), to: to.text.clone() }),
             .AlterType { name, change: .Value(change) } => out.push(value_change_of(.Named(name.text.clone()), change)),
@@ -637,6 +667,8 @@ priv fn change_kind(change: hemolith.schema.Change) -> str {
         .CreateIndex { .. } => "create index",
         .DropIndex(.Named(_)) => "drop index",
         .DropIndex(.On { .. }) => "drop index on",
+        .CreateTextIndex { .. } => "create text index",
+        .DropTextIndex { .. } => "drop text index on",
         .CreateType { .. } => "create type",
         .RenameType { .. } => "rename type",
         .DropType(_) => "drop type",
@@ -647,11 +679,11 @@ priv fn change_kind(change: hemolith.schema.Change) -> str {
 }
 
 /// Every kind [[change_kind]] gives. A new kind of change doesn't compile until it has one.
-priv const CHANGE_KINDS: [str; 40] = [
+priv const CHANGE_KINDS: [str; 42] = [
     "create table", "rename table", "drop table", "add field", "rename field", "drop field", "set type", "set optional", "drop optional",
     "set default", "drop default", "set on delete restrict", "set on delete cascade", "set on delete set null", "set inverse", "drop inverse",
     "add unique", "add check", "drop constraint", "drop unique", "drop check", "set ends", "drop ends", "set the pair's inverse", "drop the pair's inverse", "set named by", "drop named by",
-    "create index", "drop index", "drop index on", "create type", "rename type", "drop type", "add value", "add value on a field",
+    "create index", "drop index", "drop index on", "create text index", "drop text index on", "create type", "rename type", "drop type", "add value", "add value on a field",
     "rename value", "rename value on a field", "drop value", "drop value on a field", "a list of changes",
 ]
 
@@ -665,6 +697,7 @@ priv fn Maker.count_parts(mut m: Maker, s: hemolith.schema.Schema) {
                 .Text => "text", .Bool => "boolean", .Bytes => "bytes", .Json => "json", .Int => "int", .Decimal(_) => "decimal",
                 .Float => "float", .Date => "date", .Time => "time", .Timestamp => "timestamp",
                 .Enum(number) => if s.enum_type(number) is .Some(e) && e.name.is_some() { "an enum by name" } else { "enum" },
+                .Vector { measure, .. } => "vector by ${measure.name()}",
                 .Reference(targets) => if targets.len() > 1 { "a reference to several" } else { "a reference" },
             }
             m.count(what)
@@ -685,15 +718,17 @@ priv fn Maker.count_parts(mut m: Maker, s: hemolith.schema.Schema) {
             for each in t.indexes[i].fields { m.count(if each.descending { "desc" } else { "asc" }) }
             if t.indexes[i].fields.len() > 1 { m.count("index on several") }
         }
+        for each in t.text_indexes { m.count(if each.name.is_some() { "text index, named" } else { "text index" }) }
     }
 }
 
-priv const PARTS: [str; 47] = [
+priv const PARTS: [str; 52] = [
     "a named type", "text", "boolean", "bytes", "json", "int", "decimal", "float", "date", "time", "timestamp", "an enum by name", "enum",
     "a reference", "a reference to several", "text default", "boolean default", "bytes default", "json default", "int default",
     "decimal default", "float default", "date default", "time default", "timestamp default", "an enum by name default", "enum default",
     "default now()", "optional", "inverse", "on delete cascade", "on delete set null", "unique on a field", "unique on a field, named",
     "unique on a line", "unique on a line, named", "check", "check, named", "from", "between", "between, named", "named by", "index", "index, named", "index on several", "asc", "desc",
+    "vector by cosine", "vector by euclidean", "vector by dot", "text index", "text index, named",
 ]
 
 /// Whether the list has a change that's wrong whatever the schema is, because it gives a field twice.
@@ -873,7 +908,7 @@ test "schema: the same types are built in" {
                 if is_own_type(name) { own += 1 }
             }
         }
-        assert own == 11 * 2
+        assert own == 12 * 2
     }
 }
 

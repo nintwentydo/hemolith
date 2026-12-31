@@ -83,7 +83,7 @@ priv enum Fate {
     Settled,
     /// A letter that becomes exactly one character.
     Becomes(Folded),
-    /// A letter that becomes nothing, or several characters. Use [[push_folded]].
+    /// A letter that becomes several characters. Use [[push_folded]].
     Folds,
 }
 
@@ -132,7 +132,8 @@ priv fn fate(c: std.text.Char) -> Fate {
     if !is_letter(c) { return .Ends }
     let r = Run { letters: "" }
     push_folded(mut r, c)
-    if r.letters.is_empty() { return .Folds }
+    // An accent leaves nothing behind.
+    if r.letters.is_empty() { return .Ignored }
     let first = std.text.decode_char(r.letters, 0)
     if first.len < r.letters.len() { .Folds } else { .Becomes(folded(first.c)) }
 }
@@ -278,27 +279,68 @@ priv struct Scalar { c: std.text.Char, class: u8 }
 /// Unicode's composed form (NFC). The time it takes grows with the length, even when one letter has
 /// 100,000 marks.
 priv fn composed(text: str) -> str {
-    let apart: Vec<Scalar> = []
-    for c in text.chars() { take_apart(mut apart, c) }
-    sort_marks(mut apart)
+    let marks: Vec<Scalar> = []
+    composed_with(mut marks, text, never) ?? ""
+}
 
-    let out: Vec<std.text.Char> = []
-    // Where the last letter is, and the class of the mark added after it. A mark joins the letter
-    // unless one of the same class or higher sits between them.
-    let letter: Option<u64> = .None
-    let between: u8 = 0
-    for s in apart {
-        if letter is .Some(at) && (between == 0 || between < s.class) && std.text.compose(out[at], s.c) is .Some(whole) {
-            out[at] = whole
+/// [[composed]], or `.None` if `give_up` says to stop.
+///
+/// It holds one letter and its `marks` at a time, because taking a whole text apart needs many times its size.
+priv fn composed_with(mut marks: Vec<Scalar>, text: str, give_up: () -> bool) -> Option<str> {
+    let out = std.text.with_capacity(text.len())
+    let apart: Vec<Scalar> = []
+    let letter: Option<std.text.Char> = .None
+    let steps: u64 = 0
+    marks.clear()
+    for c in text.chars() {
+        apart.clear()
+        take_apart(mut apart, c)
+        for s in apart {
+            steps += 1
+            if steps % STEPS_PER_LOOK == 0 && give_up() { return .None }
+            if s.class != 0 {
+                marks.push(s)
+                continue
+            }
+            letter = join_marks(mut marks, letter)
+            // Two letters only become one if nothing is left between them.
+            if marks.is_empty() && letter is .Some(first) && std.text.compose(first, s.c) is .Some(whole) {
+                letter = .Some(whole)
+                continue
+            }
+            finish_letter(mut out, letter, mut marks)
+            letter = .Some(s.c)
+        }
+    }
+    letter = join_marks(mut marks, letter)
+    finish_letter(mut out, letter, mut marks)
+    .Some(out)
+}
+
+/// Puts the marks after a letter in order, and joins it with those it can be joined with. `marks` keeps the rest.
+priv fn join_marks(mut marks: Vec<Scalar>, letter: Option<std.text.Char>) -> Option<std.text.Char> {
+    sort_marks(mut marks)
+    let .Some(whole) = letter else { return .None }
+    let kept: u64 = 0
+    for i in 0..marks.len() {
+        let m = marks[i]
+        // A mark can't reach the letter past one of the same class or higher.
+        let between: u8 = if kept == 0 { 0 } else { marks[kept - 1].class }
+        if between < m.class && std.text.compose(whole, m.c) is .Some(joined) {
+            whole = joined
             continue
         }
-        if s.class == 0 { letter = .Some(out.len()) }
-        between = s.class
-        out.push(s.c)
+        marks[kept] = m
+        kept += 1
     }
-    let joined = std.text.with_capacity(text.len())
-    for c in out { joined.push_char(c) }
-    joined
+    marks.truncate(kept)
+    .Some(whole)
+}
+
+priv fn finish_letter(mut out: str, letter: Option<std.text.Char>, mut marks: Vec<Scalar>) {
+    if letter is .Some(c) { out.push_char(c) }
+    for m in marks { out.push_char(m.c) }
+    marks.clear()
 }
 
 priv fn take_apart(mut out: Vec<Scalar>, c: std.text.Char) {

@@ -19,7 +19,7 @@ Apart from `back`, each of them ends with SIGTERM while the disk still hangs. Th
 log what it was waiting for, and ends with an error. Nobody is told that a write was saved while its disk hangs, and nobody loses their
 connection before SIGTERM. After a new start on a healthy disk, every row that was there before is still there once, and so is every write
 that was answered as saved. Every other one is there once or not at all, until it's sent again.
-A write that ran out of time isn't there, whether or not its answer was sure of that.
+A write that ran out of time isn't there, and its answer has to be sure of that.
 
 It takes about 40 seconds. The last lines say how long the disk kept people waiting past their time limit.
 """
@@ -62,10 +62,10 @@ class Write:
     def __init__(self, n, action=None):
         self.n, self.id, self.action = n, uuid7(), action
         self.could, self.took, self.code, self.ended, self.trouble = {0, 1}, None, None, None, None
-        self.is_settled, self.is_sure, self.late = False, False, 0
+        self.is_settled, self.is_sure, self.late, self.client = False, False, 0, None
 
     def send(self, client, limit=LIMIT):
-        started = time.monotonic()
+        self.client, started = client, time.monotonic()
         try:
             if self.action:
                 client.manage(self.action, role=f"r{self.n}")
@@ -75,9 +75,7 @@ class Write:
             self.could, self.code = {1}, "saved"
         except Refused as e:
             self.code, self.is_settled, self.is_sure = e.code, bool(e.settled), not e.maybe_done
-            # Its time can be up before it had its turn, when nobody has looked for an earlier copy with its ID yet. That's all that the
-            # answer isn't sure about, and there's no earlier copy here. So this one can't be there either.
-            if self.is_sure or self.ran_out():
+            if self.is_sure:
                 self.could = {0}
         except (ConnectionError, Incomplete, http.client.IncompleteRead):
             self.code = "no answer"
@@ -89,8 +87,8 @@ class Write:
         return self
 
     def ran_out(self):
-        """Whether it ran out of time. Without an ID, there's no earlier copy to wonder about, so then its answer has to be sure."""
-        return self.code == "out_of_time" and (self.is_sure or not self.action)
+        """Whether it ran out of time. That's only checked before it changes anything, so its answer has to be sure."""
+        return self.code == "out_of_time" and self.is_sure
 
 
 def until(is_so, seconds=30):
@@ -148,10 +146,10 @@ class Hanging:
     def need_hanging(self, threads):
         need(until(lambda: self.disks[1].hanging >= threads), f"{self.name}: {self.disks[1].hanging} threads wait for the disk, not {threads}, so this shows nothing")
 
-    def crowd(self, database, count, first=0, action=None):
-        """Sends this many writes at once, each from a client of its own, and doesn't wait for them."""
-        writes = [Write(first + i, action) for i in range(count)]
-        clients = [self.client(database) for _ in writes]
+    def crowd(self, database, clients, first=0, action=None):
+        """Sends a write from each of these clients at once, or from this many new ones, and doesn't wait for them."""
+        clients = clients if isinstance(clients, list) else [self.client(database) for _ in range(clients)]
+        writes = [Write(first + i, action) for i in range(len(clients))]
         threads = [threading.Thread(target=w.send, args=(c,), daemon=True) for w, c in zip(writes, clients)]
         for t in threads:
             t.start()
@@ -277,11 +275,26 @@ class Hanging:
         return self.disks.all.step == before
 
 
+def fill(h):
+    """Sends writes to two databases on the disk that hangs, until no more of them get a turn. Some run out of time before they get as far
+    as the disk, most of all on a busy machine. Then their turns are free again, and a third database could get by on one of those."""
+    writes, held = {name: h.crowd(name, CROWD) for name in ("one", "two")}, []
+    for again in range(1, 11):
+        time.sleep(LIMIT + 1)
+        held.append(h.still_waiting())
+        # A whole crowd can run out of time by chance. So two in a row have to change nothing.
+        if held[-3:] == 3 * held[-1:]:
+            return writes["one"] + writes["two"]
+        for name, sent in writes.items():
+            last = {id(w.client): w for w in sent}
+            writes[name] = sent + h.crowd(name, [w.client for w in last.values() if w.code], first=again * 1000)
+    raise Bad(f"{h.name}: after ten crowds, more writes still get a turn. After each, this many had one: {held}. So this shows nothing")
+
+
 def crowds(h):
     h.hang()
-    first, second = h.crowd("one", CROWD), h.crowd("two", CROWD)
-    time.sleep(LIMIT + 1)
-    early = [w.n for w in first + second if w.code == "saved"]
+    writes = fill(h)
+    early = [w.n for w in writes if w.code == "saved"]
     need(not early, f"{h.name}: {len(early)} writes to a database on the disk that hangs were answered as saved, such as {early[:3]}")
     held = h.still_waiting()
     need(held > 40, f"only {held} writes wait for the disk, so nothing is crowded")
@@ -289,9 +302,9 @@ def crowds(h):
     h.client("three").manage("create_role", role="meanwhile")
     h.roles["meanwhile"] = 1
     need(h.still_waiting() > 40, "the crowd went away while the third database was busy")
-    got = collections.Counter(w.code or "no answer yet" for w in first + second)
+    got = collections.Counter(w.code or "no answer yet" for w in writes)
     took = h.stop(("Still waiting for ", "in database number 1", "in database number 2", "Ended without waiting for "), STOP + GIVE_UP)
-    return f"{2 * CROWD} writes to two databases on a disk that hangs ({', '.join(f'{k}: {n}' for k, n in got.items())}). A third database had {went}. Ended {took:.1f} s after SIGTERM"
+    return f"{len(writes)} writes to two databases on a disk that hangs ({', '.join(f'{k}: {n}' for k, n in got.items())}). A third database had {went}. Ended {took:.1f} s after SIGTERM"
 
 
 def reads(h):
@@ -318,7 +331,7 @@ def back(h):
     took = time.monotonic() - works
     for w in writes:
         need(w.code == "saved" or w.ran_out(), f"back: write {w.n} waited for the disk, and once that worked it got {w.trouble or w.code}")
-    got = collections.Counter(w.code if w.is_sure or w.code == "saved" else f"{w.code} before its turn" for w in writes)
+    got = collections.Counter(w.code for w in writes)
     h.compare("once the disk was back")
     went = h.go_on("one", 1)
     code = h.server.stop()

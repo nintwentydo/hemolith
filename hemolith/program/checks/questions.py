@@ -18,6 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from over_http import MAKES_ONE
 from real import WORKSPACE, build
 
 sys.path.insert(0, str(WORKSPACE))
@@ -37,6 +38,10 @@ DIFFERENT = {
                                                                        "a reference from one parameter. Over HTTP an object with a table and an ID is always a row, and an app that "
                                                                        "means JSON says so with {\"json\": …}. So it needs two."),
 }
+
+# The server can't make a text index yet, so it has to refuse each question that makes one, in just the way that `over_http.py` says. These
+# are the ones that it can answer all the same. Once it can make a text index, this fails until `not_yet` is gone.
+ANSWERED = {"What a vector field can be"}      # The only text index in it is on a vector, which is refused for that.
 
 
 class Pairs(conformance.run.Expected):
@@ -66,12 +71,25 @@ def ask_here(program, name):
         return conformance.run.main(["--file", name, "--target", target, "--codes", str(codes), "--timeout", "120"])
 
 
+def not_yet(name):
+    """The questions in a file that the server can't do yet."""
+    asked = re.findall(r"^=== (.+)\n((?:(?!=== ).*\n?)*)", (WORKSPACE / f"conformance/questions/{name}.txt").read_text(), re.M)
+    return {title for title, rest in asked if MAKES_ONE.search(rest[rest.find("\n---"):])} - ANSWERED
+
+
 def marks(name, said):
     """How a file went, from what the runner said."""
-    count = re.search(r"^(\d+) passed, (\d+) failed", said, re.M)
+    count = re.search(r"^(\d+) passed, (\d+) failed(?:, (\d+) not built)?", said, re.M)
     if not count:
         return collections.Counter(broken=1)
-    found = collections.Counter(passed=int(count[1]), failed=int(count[2]))
+    found = collections.Counter(passed=int(count[1]), failed=int(count[2]), not_yet=int(count[3] or 0))
+    refused, wanted = set(re.findall(r"^– (.+): not built$", said, re.M)), not_yet(name)
+    if len(refused) != found["not_yet"]:
+        return collections.Counter(broken=1)
+    for title in sorted(refused ^ wanted):
+        found.update(failed=1)
+        print(f"✗ {title}\n    " + ("The server says that it can't do this yet, and it should." if title in refused else
+                                    "This makes a text index, and the server didn't say that it can't. Look again at ANSWERED and not_yet in questions.py."))
     for title, (how, why) in DIFFERENT.items():
         if f"=== {title}\n" not in (WORKSPACE / f"conformance/questions/{name}.txt").read_text():
             continue
@@ -114,7 +132,8 @@ def main():
             if found["failed"] or found["broken"]:
                 print(said)
             print(f"{name}: {found['passed']} passed, {found['failed']} failed{', and it broke' if found['broken'] else ''}, in {took:.0f} s", flush=True)
-    print(f"{totals['passed']} passed, {totals['failed']} failed" + (f", {totals['different']} can't be the same over HTTP" if totals["different"] else "") + (f", {totals['broken']} files broke" if totals["broken"] else ""))
+    print(f"{totals['passed']} passed, {totals['failed']} failed" + (f", {totals['different']} can't be the same over HTTP" if totals["different"] else "")
+          + (f", {totals['not_yet']} need something the server can't do yet" if totals["not_yet"] else "") + (f", {totals['broken']} files broke" if totals["broken"] else ""))
     return 1 if totals["failed"] or totals["broken"] or not totals["passed"] else 0
 
 

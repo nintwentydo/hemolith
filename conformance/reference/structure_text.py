@@ -55,11 +55,12 @@ class DropType(t.Tree):
 
 @dataclass(frozen=True)
 class DropIndex(t.Tree):
-    """By its name, or by its table and fields."""
+    """By its name, or by its table and fields. Only the second way says whether it's a text index."""
     name: str | None
     table: str | None
     fields: tuple
     down: tuple
+    text: bool = False
 
 
 OWN = (Alter, AlterType, CreateType, DropTable, DropType, DropIndex)
@@ -103,7 +104,10 @@ def drop(p, at):
             return DropIndex(at, p.last_end, None, table.text, fields, down)
         name = p.name("an index")
         return DropIndex(at, p.last_end, name.text, None, (), ())
-    p.fail("Use drop table, drop type or drop index. A field or a rule goes with alter table.")
+    if p.eat("text", "index", "on"):
+        table = p.name("a table")
+        return DropIndex(at, p.last_end, None, table.text, p.one_text_field(table), (), True)
+    p.fail("Use drop table, drop type, drop index or drop text index on. A field or a rule goes with alter table.")
 
 
 def edit(p, at, what, **more):

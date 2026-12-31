@@ -24,7 +24,7 @@ priv fn ask(e: Engine, by: hemolith.access.Login, allowed: hemolith.access.Allow
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let request = hemolith.wire.Request { database: "shop", query: query.clone() }
     let answer = hemolith.wire.AnswerWriter.new()
-    let ran = try e.run(hemolith.server.Work { by, allowed: allowed.clone(), kind, request, once, until: std.u64.MAX, place: 0 }, mut answer) { mut _ => .None }
+    let ran = try e.run(hemolith.server.Work { by, allowed: allowed.clone(), kind, request, once, until: std.u64.MAX, place: 0 }, std.sync.Atomic.new(false), mut answer) { mut _ => .None }
     if ran is .Err(why) { return .Some(why.code.clone()) }
     // A reply that was kept from an earlier time is written like any other, so `run` doesn't fail.
     match answer.refusal() { .Some(why) => .Some(why.code.clone()), .None => .None }

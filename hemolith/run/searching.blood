@@ -1,0 +1,475 @@
+// Running `matches`, `matches_all`, `score` and `distance`, and finding rows through a text index.
+//
+// `matches` and `matches_all` only look at the row's own text. `score` also needs its table's counts, which
+// are read once for each statement, before its first row. See [[look_up_score]].
+//
+// Long texts and long vectors are counted by what they cost, not as one row each, so that a request notices
+// in good time that it has to give up.
+namespace hemolith.run
+
+/// What a request keeps for its searches.
+priv struct Searching {
+    /// One for each of `Plan.searches`.
+    priv readers: Vec<TextReader>,
+    /// They all split texts in here, one at a time.
+    priv room: hemolith.search.Workspace,
+    /// Bytes of `room` that are in `weight`.
+    priv room_counted: u64,
+    /// One for each of `Plan.scores`. `.None` until the statement has read the counts.
+    priv weights: Vec<Option<hemolith.search.Weights>>,
+    /// Bytes of `weights` that are in `weight`.
+    priv weights_counted: u64,
+    /// The vector being compared. It's here so that its memory is used again.
+    priv numbers: Vec<f32>,
+    /// Bytes that all of this holds, and the plan's own part of it. Only [[forget_scores]] takes any off, because texts
+    /// and lists are kept until the request ends. So it isn't in `Runner.other_bytes`, which goes back to an earlier count when
+    /// a step is refused.
+    priv weight: u64,
+}
+
+/// Looks for one search's words, in one text after another.
+priv struct TextReader {
+    priv words: hemolith.search.RowSearch,
+    /// Whether more than one place in the request looks for these words. If so, `last` is the text that was read last,
+    /// because the next one is probably about the same text.
+    priv shared: bool,
+    priv last: Vec<u8>,
+    priv has_last: bool,
+    /// Bytes of `last` that are in [[Searching]]'s weight.
+    priv counted: u64,
+}
+
+priv fn new_searching(p: Plan) -> Searching fails { Error } {
+    let weight = searches_weight(p) + p.searches.len() * std.mem.size_of<TextReader>()
+    let readers: Vec<TextReader> = Vec.with_capacity(p.searches.len())
+    for s in p.searches {
+        let .Some(words) = s.words else { fail refusal(.Unsupported, .Some(s.at), "This search was never split into words.") }
+        let reader = hemolith.search.RowSearch.new(words)
+        weight += reader.weight()
+        readers.push(TextReader { words: move reader, shared: s.shared, last: [], has_last: false, counted: 0 })
+    }
+    let longest: u64 = 0
+    for n in p.nears { longest = std.num.max(longest, n.length.to_u64()) }
+    // All the room it will ever need, and counted from the start.
+    let numbers: Vec<f32> = Vec.with_capacity(longest)
+    weight += longest * 4
+    let weights: Vec<Option<hemolith.search.Weights>> = Vec.with_capacity(p.scores.len())
+    for _ in p.scores { weights.push(.None) }
+    weight += weights.cap() * std.mem.size_of<Option<hemolith.search.Weights>>()
+    Searching { readers, room: hemolith.search.Workspace.new(), room_counted: 0, weights, weights_counted: 0, numbers, weight }
+}
+
+/// The words of a search, without copying them. [[read_searches]] has always split them by the time that anything runs.
+@inline
+priv fn split_words(p: Plan, search: u32) -> Option<view hemolith.search.Search> from { p } {
+    if p.searches[search.to_u64()].words is .Some(words) { return .Some(words) }
+    .None
+}
+
+/// The same for a vector.
+@inline
+priv fn query_of(p: Plan, near: u32) -> Option<view hemolith.search.Query> from { p } {
+    if p.nears[near.to_u64()].query is .Some(query) { return .Some(query) }
+    .None
+}
+
+/// Forgets the counts, because the next statement can see other rows.
+priv fn forget_scores(mut s: Searching) {
+    for i in 0..s.weights.len() { s.weights[i] = .None }
+    s.weight = s.weight.saturating_sub(s.weights_counted)
+    s.weights_counted = 0
+}
+
+// --- The four functions ---
+
+// Working out a part of an expression has a price of its own, which `eval` has paid by the time it gets here.
+// These are for the work after that, in the bytes that could be copied for the same price. As measured in a release
+// build, 1,024 of them take no longer than reading a short row, if the text is ordinary.
+
+/// Splitting a byte of text into words. The strangest text takes a hundred times as long as ordinary text.
+priv const SPLIT_COST: u64 = 16
+
+/// A step through the words of a search. See [[hemolith.search.RowSearch.effort]].
+priv const WORD_COST: u64 = 16
+
+/// Comparing a number of a vector.
+priv const NUMBER_COST: u64 = 64
+
+/// What it costs to bring text indexes up to date with a row that changes. A new row has no old bytes at all.
+///
+/// The storage splits the old text as well as the new one, and neither if they're the same. What it takes to forget
+/// a deleted row's words isn't counted, because nothing here has seen that text.
+priv fn cost_to_split(t: TablePlan, old: [u8], new: [u8]) -> u64 {
+    let bytes: u64 = 0
+    for slot in t.searched {
+        let (was, now) = (text_in(t, old, slot), text_in(t, new, slot))
+        if !std.bytes.eq(was, now) { bytes += was.len() + now.len() }
+    }
+    bytes * SPLIT_COST
+}
+
+/// The text in a slot of a row, or nothing if there isn't any. The storage's [[mem_text_of]] has to find the same.
+priv fn text_in(t: TablePlan, bytes: [u8], slot: u16) -> [u8] from { t, bytes } {
+    let .Some(row) = hemolith.value.Row.open(bytes) else { return bytes[..0] }
+    match row.bytes(slot.to_u64()) {
+        .Here(text) => return text,
+        // The row is older than the field.
+        .NotYet => if t.before.get_view(slot.to_u64()) is .Some(before) { if before is .Text(text) { return text } },
+        .Missing | .Damaged => {},
+    }
+    bytes[..0]
+}
+
+/// Reads a row's text for a search, and pays for what the function does with it after that. Gives false if the text is
+/// missing.
+priv fn read_text(p: Plan, mut r: Runner, search: u32, value: u32, kind: hemolith.search.Match) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    let found = eval(p, mut r, value)?
+    if found is .Missing { return false }
+    let .Text(at) = found else { fail wrong_kind(mut r) }
+    let i = search.to_u64()
+    let effort = r.searching.readers[i].words.effort(kind) * WORD_COST
+    let size = stretch(p, r, at).len()
+    if r.searching.readers[i].has_last && r.searching.readers[i].last.len() == size {
+        // Two texts of the same length can differ in the last letter, so this is paid for whatever comes of it.
+        pay_for_bytes(mut r, size)?
+        if std.bytes.eq(r.searching.readers[i].last, stretch(p, r, at)) {
+            pay_for_bytes(mut r, effort)?
+            return true
+        }
+    }
+    // This comes first, or a request that's out of work could still split one long text after another.
+    pay_for_bytes(mut r, size * SPLIT_COST + effort)?
+    // Taken out while it reads, because the text is somewhere else in the runner.
+    let readers = std.mem.take(mut r.searching.readers)
+    let room = std.mem.replace(mut r.searching.room, hemolith.search.Workspace.new())
+    let done: TextRead = if split_words(p, search) is .Some(words) { read_with(mut readers[i], words, mut room, stretch(p, r, at), r.cutoff) } else { .NotSplit }
+    r.searching.readers = move readers
+    r.searching.room = move room
+    match done {
+        .Yes => {},
+        .NotSplit => fail wrong_kind(mut r),
+        .GaveUp => fail stopped_partway(mut r),
+        .NotText => fail damaged(mut r),
+    }
+    // Before anything else can end this turn, because the next one finds the text already read and doesn't count it.
+    count_reading(mut r, i)?
+    // The copy that's kept.
+    if r.searching.readers[i].shared { pay_for_bytes(mut r, size)? }
+    true
+}
+
+/// Counts what a reader and the workspace hold now, if it's more than before.
+priv fn count_reading(mut r: Runner, i: u64) fails { Stop } {
+    let (last, room) = (r.searching.readers[i].last.cap(), r.searching.room.weight())
+    let (last_counted, room_counted) = (r.searching.readers[i].counted, r.searching.room_counted)
+    if last <= last_counted && room <= room_counted { return }
+    r.searching.readers[i].counted = std.num.max(last, last_counted)
+    r.searching.room_counted = std.num.max(room, room_counted)
+    r.searching.weight += last.saturating_sub(last_counted) + room.saturating_sub(room_counted)
+    check_memory(mut r)?
+}
+
+@derive(Copy)
+priv enum TextRead { Yes, GaveUp, NotText, NotSplit }
+
+priv fn read_with(mut t: TextReader, words: hemolith.search.Search, mut room: hemolith.search.Workspace, bytes: [u8], cutoff: Cutoff) -> TextRead needs { std.sys.Clock } {
+    t.has_last = false
+    // The clock first, because this can be the request's last look, and it has to see a stop that came during it.
+    let done = t.words.read_bytes(words, mut room, bytes) { => is_late(cutoff) || is_stopped(cutoff) } catch { std.Malformed { .. } => return .NotText }
+    if !done { return .GaveUp }
+    if t.shared {
+        t.last.clear()
+        // The old one goes first, and the new one is no longer than it has to be.
+        if t.last.cap() < bytes.len() { t.last = Vec.with_capacity(bytes.len()) }
+        t.last.push_bytes(bytes)
+        t.has_last = true
+    }
+    .Yes
+}
+
+/// For when something in the middle of its work has seen that the request has to give up.
+@cold
+priv fn stopped_partway(mut r: Runner) -> Stop { if is_stopped(r.cutoff) { give_way(mut r) } else { out_of_time(mut r) } }
+
+priv fn matches_cell(p: Plan, mut r: Runner, search: u32, value: u32, every: bool) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    let kind = match_kind(every)
+    if !read_text(p, mut r, search, value, kind)? { return .Missing }
+    let .Some(words) = split_words(p, search) else { fail wrong_kind(mut r) }
+    .Bool(r.searching.readers[search.to_u64()].words.matches(words, kind))
+}
+
+@inline
+priv fn match_kind(every: bool) -> hemolith.search.Match { if every { .EveryWord } else { .AnyWord } }
+
+priv fn score_cell(p: Plan, mut r: Runner, score: u32, value: u32) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    let search = p.scores[score.to_u64()].search
+    // A score looks at each different word, as `matches` does.
+    if !read_text(p, mut r, search, value, .AnyWord)? { return .Missing }
+    let found: Option<f64> = if r.searching.weights[score.to_u64()] is .Some(w) {
+        (try r.searching.readers[search.to_u64()].words.score(w)).ok()
+    } else { .None }
+    if found is .Some(x) { .Float(x) } else { fail bad_text_index(mut r) }
+}
+
+priv fn distance_cell(p: Plan, mut r: Runner, near: u32, value: u32) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    let found = eval(p, mut r, value)?
+    if found is .Missing { return .Missing }
+    let .Vector(at) = found else { fail wrong_kind(mut r) }
+    let n = stretch(p, r, at).len() / 4
+    pay_for_bytes(mut r, n * NUMBER_COST)?
+    let numbers = std.mem.take(mut r.searching.numbers)
+    numbers.clear()
+    let bytes = stretch(p, r, at)
+    for i in 0..n { numbers.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+    let .Some(query) = query_of(p, near) else { fail wrong_kind(mut r) }
+    let distance = try query.distance(numbers)
+    r.searching.numbers = move numbers
+    match distance {
+        .Ok(x) => .Float(x),
+        .Err(_) => fail damaged(mut r),
+    }
+}
+
+@cold
+priv fn bad_text_index(mut r: Runner) -> Stop {
+    stop(mut r, .Damaged, NOWHERE, "A text index doesn't agree with its rows, so there's no safe answer. The data is damaged.")
+}
+
+// --- Reading a text index ---
+
+/// Reads what a score depends on, once for each statement. Later statements can see other rows, so
+/// [[end_step]] forgets it.
+priv fn look_up_score(p: Plan, mut r: Runner, score: u32) needs { Rows, std.sys.Clock } fails { Stop } {
+    let i = score.to_u64()
+    if r.searching.weights[i].is_some() { return }
+    let .Some(words) = split_words(p, p.scores[i].search) else { fail wrong_kind(mut r) }
+    let (found, read) = weigh_words(words, p.scores[i].index, r.cutoff)
+    end_read(mut r, move read)?
+    let .Some(weights) = move found else { fail bad_text_index(mut r) }
+    let size = weights.weight()
+    r.searching.weights[i] = .Some(move weights)
+    r.searching.weights_counted += size
+    r.searching.weight += size
+    check_memory(mut r)?
+}
+
+priv fn weigh_words(words: hemolith.search.Search, index: u32, cutoff: Cutoff) -> (Option<hemolith.search.Weights>, IndexRead) needs { Rows, std.sys.Clock } {
+    let m = new_meter()
+    let found: Option<hemolith.search.Weights> = .None
+    provide { RowsTextIndex(index, m, cutoff) } {
+        try { found = .Some(hemolith.search.weigh(words)?) } catch {
+            hemolith.search.Error { .. } => m.end.set(.Damaged),
+            // Whatever stopped the reading said why. If nothing did, the index can't be trusted.
+            hemolith.search.ReadFailed {} => if m.end.get() is .Fine { m.end.set(.Damaged) },
+        }
+    }
+    (found, end_meter(move m))
+}
+
+/// More entries than this take too long to put in order without a look at the clock.
+priv const MOST_WORD_ENTRIES: u64 = 2_000_000
+
+/// What each entry takes while rows are being found: twice its row number, how many times it has the word,
+/// and what [[count_buffers]] counts.
+priv const WORD_ENTRY_BYTES: u64 = 24 + ROW_EXTRA
+
+/// Fills a loop with the numbers of the rows that have a filter's words, oldest first. Gives false if looking
+/// at every row is no more work.
+priv fn start_words(p: Plan, mut r: Runner, n: u32, index: u32, filter: u32) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    let .Matches { search, every, .. } = p.nodes[filter.to_u64()].op else { return false }
+    // Reading the index and then the rows it finds can cost more than reading every row once. See [[ran_short]].
+    if r.allowed is .OnlyPlainly { return false }
+    r.took_a_chance = true
+    let .Some(words) = split_words(p, search) else { fail wrong_kind(mut r) }
+    let room = std.num.min(r.memory.saturating_sub(bytes_held(r)) / WORD_ENTRY_BYTES, r.work_left)
+    let (found, read) = find_words(words, match_kind(every), index, std.num.min(room, MOST_WORD_ENTRIES), r.cutoff)
+    end_read(mut r, move read)?
+    let .Some(numbers) = move found else { return false }
+    r.states[n.to_u64()].numbers.reset(numbers.len())
+    for number in numbers { r.states[n.to_u64()].numbers.add(number) }
+    count_buffers(mut r, n)?
+    true
+}
+
+/// The numbers of the rows with some words. `.None` if it would take more than `most` entries, or more than there
+/// are rows, or if the index couldn't be read.
+priv fn find_words(words: hemolith.search.Search, kind: hemolith.search.Match, index: u32, most: u64, cutoff: Cutoff) -> (Option<Vec<u64>>, IndexRead) needs { Rows, std.sys.Clock } {
+    let m = new_meter()
+    let found: Option<Vec<u64>> = .None
+    provide { RowsTextIndex(index, m, cutoff) } {
+        try {
+            let effort = hemolith.search.effort_to_find(words, kind)?
+            if effort.entries <= std.num.min(effort.rows, most) { found = .Some(hemolith.search.find_rows(words, kind, hemolith.search.every_row)?) }
+        } catch {
+            hemolith.search.Error { .. } => m.end.set(.Damaged),
+            // Whatever stopped the reading said why. If nothing did, the index can't be trusted.
+            hemolith.search.ReadFailed {} => if m.end.get() is .Fine { m.end.set(.Damaged) },
+        }
+    }
+    (found, end_meter(move m))
+}
+
+/// What reading a text index took, and why it had to stop if it did.
+priv struct IndexRead {
+    priv entries: u64,
+    priv end: MeterEnd,
+    /// The storage's own reason.
+    priv error: Option<ReadError>,
+}
+
+/// The same while it's being read. A layer can't change what it's given, so these are cells.
+priv struct ReadMeter {
+    priv entries: std.cell.Cell<u64>,
+    /// Entries until the clock is looked at again.
+    priv next_look: std.cell.Cell<u64>,
+    priv end: std.cell.Cell<MeterEnd>,
+    priv error: std.sync.Mutex<Option<ReadError>>,
+}
+
+@derive(Copy)
+priv enum MeterEnd { Fine, GaveUp, Damaged, Unread }
+
+priv fn new_meter() -> ReadMeter {
+    ReadMeter {
+        entries: std.cell.Cell.new(0),
+        next_look: std.cell.Cell.new(0),
+        end: std.cell.Cell.new(.Fine),
+        error: std.sync.Mutex.new(.None),
+    }
+}
+
+priv fn end_meter(move m: ReadMeter) -> IndexRead {
+    let ReadMeter { entries, end, error, .. } = move m
+    IndexRead { entries: entries.get(), end: end.get(), error: std.sync.Mutex.into_inner(move error) }
+}
+
+/// Refuses for whatever stopped the reading. If nothing did, it counts the entries.
+priv fn end_read(mut r: Runner, move read: IndexRead) fails { Stop } {
+    match read.end {
+        .Fine => {},
+        .GaveUp => fail stopped_partway(mut r),
+        .Damaged => fail bad_text_index(mut r),
+        .Unread => fail read_failed(mut r, read.error ?? ReadError { code: "unknown", at: 0 }),
+    }
+    spend(mut r, read.entries)?
+}
+
+/// Counts entries that are about to be read, or were.
+priv fn count_entries(m: ReadMeter, cutoff: Cutoff, entries: u64) needs { std.sys.Clock } fails { hemolith.search.ReadFailed } {
+    m.entries.set(m.entries.get().saturating_add(entries))
+    if is_stopped(cutoff) { fail meter_stopped(m) }
+    if entries < m.next_look.get() {
+        m.next_look.set(m.next_look.get() - entries)
+        return
+    }
+    m.next_look.set(ROWS_PER_LOOK)
+    if is_late(cutoff) { fail meter_stopped(m) }
+}
+
+@cold
+priv fn meter_stopped(m: ReadMeter) -> hemolith.search.ReadFailed {
+    m.end.set(.GaveUp)
+    hemolith.search.ReadFailed {}
+}
+
+@cold
+priv fn meter_unread(m: ReadMeter, move e: ReadError) -> hemolith.search.ReadFailed {
+    m.end.set(.Unread)
+    let kept: Option<ReadError> = .Some(move e)
+    m.error.with { mut slot => std.mem.swap(mut slot, mut kept) }
+    hemolith.search.ReadFailed {}
+}
+
+/// One text index, read through [[Rows]]. A search only knows that something couldn't be read, and `meter`
+/// keeps the reason.
+priv layer RowsTextIndex(index: u32, meter: view ReadMeter, cutoff: Cutoff): hemolith.search.TextIndex needs { Rows, std.sys.Clock } {
+    fn settings() -> Option<Vec<u8>> fails { hemolith.search.Error, hemolith.search.ReadFailed } {
+        one_entry(index, meter, cutoff, hemolith.search.Key.Settings.bytes())?
+    }
+
+    fn totals() -> hemolith.search.Totals fails { hemolith.search.Error, hemolith.search.ReadFailed } {
+        if one_entry(index, meter, cutoff, hemolith.search.Key.Totals.bytes())? is .Some(v) { hemolith.search.read_totals(v)? } else { hemolith.search.Totals { rows: 0, words: 0 } }
+    }
+
+    fn rows_with(word: str) -> u64 fails { hemolith.search.Error, hemolith.search.ReadFailed } {
+        if one_entry(index, meter, cutoff, hemolith.search.rows_with_key(word))? is .Some(v) { hemolith.search.read_rows_with(v)? } else { 0 }
+    }
+
+    fn read_rows(word: str, after: Option<u64>, most: u64, mut out: hemolith.search.RowTimes) fails { hemolith.search.Error, hemolith.search.ReadFailed } {
+        read_word_rows(index, meter, cutoff, word, after, most, mut out)?
+    }
+
+    fn times(word: str, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error, hemolith.search.ReadFailed } {
+        counts_at(index, meter, cutoff, word, rows, mut out)?
+    }
+
+    fn row_words(rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error, hemolith.search.ReadFailed } {
+        counts_at(index, meter, cutoff, "", rows, mut out)?
+    }
+}
+
+priv fn one_entry(index: u32, m: ReadMeter, cutoff: Cutoff, key: Vec<u8>) -> Option<Vec<u8>> needs { Rows, std.sys.Clock } fails { hemolith.search.ReadFailed } {
+    count_entries(m, cutoff, 1)?
+    let value: Vec<u8> = []
+    let is_there = Rows.text_entry(index, key, mut value) catch { e => fail meter_unread(m, e) }
+    if is_there { .Some(value) } else { .None }
+}
+
+priv fn read_word_rows(index: u32, m: ReadMeter, cutoff: Cutoff, word: str, after: Option<u64>, most: u64, mut out: hemolith.search.RowTimes) needs { Rows, std.sys.Clock } fails { hemolith.search.Error, hemolith.search.ReadFailed } {
+    let prefix = hemolith.search.rows_with_key(word)
+    let from = if after is .Some(row) { hemolith.search.times_key(word, row) } else { prefix.clone() }
+    // The lowest key that comes next. The word's own count sorts before all its rows.
+    from.push(0)
+    let keys = KeyRange { from, to: hemolith.value.after_prefix(prefix) }
+    let batch = EntryBatch.new()
+    let left = most
+    while left > 0 {
+        batch.reset(left, BATCH_BYTES)
+        let more = Rows.text_range(index, keys, mut batch) catch { e => fail meter_unread(m, e) }
+        let got = batch.len()
+        count_entries(m, cutoff, got)?
+        if got > left || more && got == 0 { fail bad_entry() }
+        for i in 0..got {
+            let key = batch.key(i)
+            if !std.bytes.starts_with(key, prefix) { fail bad_entry() }
+            out.rows.push(hemolith.search.row_in_key(key, prefix.len())?)
+            out.times.push(hemolith.search.read_times(batch.value(i) ?? fail bad_entry())?)
+        }
+        left -= got
+        if !more { return }
+        keys.from.clear()
+        keys.from.push_bytes(batch.key(got - 1))
+        keys.from.push(0)
+    }
+}
+
+@cold
+priv fn bad_entry() -> hemolith.search.Error { hemolith.search.Error { kind: .DamagedIndex } }
+
+/// Adds how many times each row has a word, or how many words it has if `word` is empty. It's 0 if there's no
+/// entry. The keys go up as the rows do.
+priv fn counts_at(index: u32, m: ReadMeter, cutoff: Cutoff, word: str, rows: [u64], mut out: Vec<u64>) needs { Rows, std.sys.Clock } fails { hemolith.search.Error, hemolith.search.ReadFailed } {
+    let keys = KeyList.new()
+    let batch = EntryBatch.new()
+    let done: u64 = 0
+    while done < rows.len() {
+        let end = std.num.min(done + MOST_ROWS, rows.len())
+        keys.clear()
+        for row in rows[done..end] { keys.push(if word.is_empty() { hemolith.search.row_words_key(row) } else { hemolith.search.times_key(word, row) }) }
+        done = end
+        let from: u64 = 0
+        while from < keys.len() {
+            batch.reset(MOST_ROWS, BATCH_BYTES)
+            Rows.text_entries(index, keys, from, mut batch) catch { e => fail meter_unread(m, e) }
+            let got = batch.len()
+            count_entries(m, cutoff, got)?
+            if got == 0 || got > keys.len() - from { fail bad_entry() }
+            for i in 0..got {
+                let count: u64 = 0
+                if batch.value(i) is .Some(v) { count = if word.is_empty() { hemolith.search.read_row_words(v)? } else { hemolith.search.read_times(v)? } }
+                out.push(count)
+            }
+            from += got
+        }
+    }
+}

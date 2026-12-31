@@ -109,6 +109,7 @@ Go by these, and not by the HTTP status. Something between you and the server ca
 | `enum` | `"paid"` | `{"enum": "paid"}` |
 | `bytes` | `"00ff"` | `{"bytes": "00ff"}` |
 | `json` | `{"a": [1, 2]}` | `{"json": {"a": [1, 2]}}` |
+| `vector(3)` | `[0.1,-2.0,3e-5]` | `"[0.1, -2, 3e-5]"`, as plain text |
 | `id` | `"019b7e00-0000-7000-8000-000000000001"` | `{"id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `table_and_id` | `{"table":"Parcel","id":"019b7e00-0000-7000-8000-000000000001"}`. The table is `null` if this login can't see it, and then you can't send it back. | For a reference to several tables, `{"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `list(…)` | `[1, 2]`, or `[["bolt", 2], ["nut", 5]]` with more than one value each | |
@@ -119,6 +120,7 @@ Go by these, and not by the HTTP status. Something between you and the server ca
 - **Dates and times have one form.** Write the seconds even if they're 0, and a `T` between a date and a time. `"09:30"` is refused.
 - If your JSON library turns `12.50` into a `float`, send `{"decimal": "12.50"}`.
 - **Inside a `json` value, numbers come back just as you sent them.** JavaScript and some others round whole numbers past 9,007,199,254,740,991, so put those in quotes. A name can't be there twice in one object, and a number with more digits than an `int` or a `float` can give back is refused.
+- **Read a vector's numbers as you'd read a `float`.** If you keep them as 32-bit floats, round each one after you've read it. Then you have exactly what was saved.
 - If you get a type you don't know, stop with a clear message. A newer server can have more types.
 
 All of them at once:
@@ -155,6 +157,7 @@ A request that goes over one is refused, and that try changes nothing. Time is d
 | One row of an answer | 8 MB | `hemolith.wire.MAX_ROW_BYTES` |
 | Answer to a write with a `write_id` | 1 MB | `hemolith.wire.MAX_SAVED_BYTES` |
 | One saved value | 1 MB | `hemolith.value.MAX_VALUE_BYTES` |
+| Numbers in a vector | 16,000 | `hemolith.value.MAX_VECTOR` |
 | One saved row | 1,114,112 bytes | `hemolith.value.MAX_ROW_BYTES` |
 | Fields in a table. Ones you've dropped still count, and a change of type can use another. | 4,096 | `hemolith.schema.MAX_SLOTS` |
 | Name of a table or field | 63 letters | `hemolith.schema.MAX_NAME_BYTES` |
@@ -165,7 +168,7 @@ A request that goes over one is refused, and that try changes nothing. Time is d
 
 - **Keep connections open and use them again.** Send the next request after you have the whole answer to the last one.
 - **Read each answer as it comes.** Until you do, a big one takes memory that all clients share. When that runs out, others get `answers_busy`.
-- **Don't close your sending side early.** The server takes that as leaving. What it was doing can still go on until its time limit, and a change can still happen.
+- **Don't close your sending side early.** The server takes that as leaving. It stops what it was doing for you, usually within a tenth of a second, and nothing changes. A change that was already being saved still happens.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and requests from web pages are refused.
 - **Give every write a `write_id`,** and send it again only if it has one. Changes to users, roles and databases can't have one, and [have rules of their own](users.md#if-you-dont-hear-back).
 - **[Give every request a new name](#naming-a-request),** and only go by an answer that has it.

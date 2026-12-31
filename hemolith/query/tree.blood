@@ -106,6 +106,10 @@ pub enum Statement {
     /// At least one field, and no two the same.
     CreateIndex { name: Option<Name>, table: Name, fields: Vec<IndexField> },
     DropIndex(IndexName),
+    /// Lets people search the words of one field.
+    CreateTextIndex { name: Option<Name>, table: Name, field: Name },
+    /// One with a name can also be dropped with [[Statement.DropIndex]].
+    DropTextIndex { table: Name, field: Name },
     /// An enum type with a name, which any table can use. At least one value, and no two the same.
     CreateType { name: Name, values: Vec<EnumValue> },
     AlterType { name: Name, change: TypeChange },
@@ -196,6 +200,9 @@ pub enum Expr {
     Exists(Rows),
     /// The only row that matches, and perhaps a field reached from it. The path can be empty.
     One { rows: Rows, path: Path },
+    /// `matches(body, $words)` and the like. The first part ought to be a field and the second a text
+    /// or a parameter, but only the database checks that.
+    Search { of: SearchKind, field: ExprId, with: ExprId },
     /// `count(*)`, which counts the rows of the group or the whole answer.
     CountAll,
     /// `count(* from ...)`. `count(inspections where ...)` is the same thing. `distinct` counts
@@ -216,6 +223,9 @@ pub enum MathOp { Add, Subtract, Multiply, Divide }
 
 @derive(Copy, Eq)
 pub enum CompareOp { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual }
+
+@derive(Copy, Eq)
+pub enum SearchKind { Matches, MatchesAll, Score, Distance }
 
 @derive(Copy, Eq)
 pub enum TotalKind { Count, Sum, Min, Max, Avg }
@@ -305,10 +315,17 @@ pub enum ValueType {
     Date,
     Time,
     Timestamp,
+    /// How many numbers it has, and how the distance between two of them is measured. The length is
+    /// whatever was written. Only the database knows which lengths it allows.
+    Vector { length: u64, measure: Measure },
     /// The name of a type somebody made with `create type`. The parser can't tell whether there is one.
     /// It's never the name of a type above, or a word that could come after a type.
     Named(Name),
 }
+
+/// How far apart two vectors are. `Cosine` is when the type doesn't say.
+@derive(Copy, Eq)
+pub enum Measure { Cosine, Euclidean, Dot }
 
 /// One value of an `enum`. Like a [[Name]], where it was in the text doesn't affect `==`.
 pub struct EnumValue { pub text: str, pub span: Span }

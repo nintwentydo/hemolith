@@ -1,0 +1,158 @@
+// Text indexes and vector fields, one rule at a time.
+namespace hemolith.schema
+
+priv fn vector(length: u32) -> NewType { .Vector { length, measure: .Cosine } }
+
+priv fn text_on(table: str, field: str) -> Change { .CreateTextIndex { table: table.clone(), name: .None, field: field.clone() } }
+
+priv fn text_named(name: str, table: str, field: str) -> Change { .CreateTextIndex { table: table.clone(), name: .Some(name.clone()), field: field.clone() } }
+
+test "a text index is on one text field, once" {
+    assert refusal([text_on("Warehouse", "name")])? == "allowed"
+    assert refusal([text_on("Warehouse", "name"), text_on("Warehouse", "name")])? == "index_twice all: Warehouse already has the same index: text index on Warehouse (name)."
+    assert refusal([text_on("Warehouse", "notes")])? == "not_text 0: Warehouse.notes isn't text, so it can't have a text index."
+    assert refusal([text_on("Shipment", "origin")])?.starts_with("not_text 0")
+    assert refusal([text_on("Shipment", "status")])?.starts_with("not_text 0")
+    assert refusal([text_on("Warehouse", "id")])?.starts_with("not_text 0")
+    assert refusal([text_on("Warehouse", "nam")])? == "unknown_field 0: Warehouse has no field called nam. Did you mean name?"
+    assert refusal([text_on("Depot", "name")])?.starts_with("unknown_table 0")
+    // An ordinary index on the same field is another thing.
+    assert refusal([text_on("Warehouse", "name"), .CreateIndex { table: "Warehouse", index: index(["name"]) }])? == "allowed"
+}
+
+test "the two kinds of index share their names" {
+    let plain = Change.CreateIndex { table: "Warehouse", index: NewIndex { name: .Some("words"), fields: [NewIndexField { name: "name" }] } }
+    assert refusal([text_named("words", "Warehouse", "name"), plain.clone()])? == "index_taken 1: There's already an index called words."
+    assert refusal([text_named("select", "Warehouse", "name")])?.starts_with("reserved_name")
+    // Dropping by name finds either kind.
+    assert refusal([text_named("words", "Warehouse", "name"), .DropIndex(.Named("words")), plain.clone(), .DropIndex(.Named("words")), text_named("words", "Warehouse", "name")])? == "allowed"
+    assert refusal([text_named("words", "Warehouse", "name"), .DropIndex(.Named("wrds"))])? == "unknown_index 1: There's no index like that: wrds. Did you mean words?"
+}
+
+test "dropping by field finds only its own kind" {
+    let s = apply(shop()?, [text_on("Warehouse", "name"), .CreateIndex { table: "Warehouse", index: index(["name"]) }], 0)?.schema
+    let no_text = apply(s, [.DropTextIndex { table: "Warehouse", field: "name" }], 0)?.schema
+    assert no_text.table_named("Warehouse") is .Some(t) && t.text_indexes.is_empty() && t.indexes.len() == 1
+    let no_plain = apply(s, [.DropIndex(.On { table: "Warehouse", fields: [NewIndexField { name: "name" }] })], 0)?.schema
+    assert no_plain.table_named("Warehouse") is .Some(t) && t.text_indexes.len() == 1 && t.indexes.is_empty()
+    assert refusal([.DropTextIndex { table: "Warehouse", field: "name" }])? == "unknown_index 0: There's no index like that: text index on Warehouse (name)."
+}
+
+test "a field with a text index can be renamed, but not dropped or turned into something else" {
+    let made = text_on("Warehouse", "name")
+    let renamed = apply(shop()?, [made.clone(), .RenameField { table: "Warehouse", field: "name", to: "title" }, .RenameTable { table: "Warehouse", to: "Depot" }], 0)?.schema
+    assert print(renamed)?.contains("create text index on Depot (title);")
+    let free: [Change; 2] = [.DropRule { table: "Warehouse", rule: .Unique(["name"]) }, .SetNamedBy { table: "Warehouse", field: .None }]
+    assert refusal([made.clone(), free[0].clone(), free[1].clone(), .DropField { table: "Warehouse", field: "name" }])?
+        == "field_in_use 3: Warehouse.name is still used by text index on Warehouse (name). Drop that first. One request can do both."
+    assert refusal([made.clone(), free[0].clone(), free[1].clone(), .DropTextIndex { table: "Warehouse", field: "name" }, .DropField { table: "Warehouse", field: "name" }])? == "allowed"
+    assert refusal([made.clone(), .SetType { table: "Warehouse", field: "name", kind: .Text }])? == "allowed"
+    // So its index never has to move to another slot along with it.
+    let others: [NewType; 13] = [.Int, .Float, .Bool, .Date, .Time, .Timestamp, .Bytes, .Json, .Decimal(2), .Vector { length: 2, measure: .Dot }, .Choices(["a"]), .Enum("Status"), .Reference(["Warehouse"])]
+    let answers = [refusal([made.clone(), .SetType { table: "Warehouse", field: "name", kind: kind.clone() }])? for kind in others]
+    assert answers.len() == 13 && answers.all { a => a.starts_with("cannot_convert 1:") }
+}
+
+test "building a text index over rows that are there has a step of its own" {
+    assert work_for([text_on("Warehouse", "name")])? == "0 Warehouse build text; "
+    assert work_for([text_on("Warehouse", "name"), .DropTextIndex { table: "Warehouse", field: "name" }])? == ""
+    // Dropped and made again, it's another index.
+    let s = apply(shop()?, [text_on("Warehouse", "name")], 0)?.schema
+    let again = apply(s, [.DropTextIndex { table: "Warehouse", field: "name" }, text_on("Warehouse", "name")], 0)?
+    assert again.steps.len() == 1 && again.steps[0].work is .BuildText { index } && index == s.next_number
+    // A new table has no rows.
+    assert work_for([table("Page", [field("body", .Text)]), text_on("Page", "body")])? == ""
+}
+
+test "vectors and text indexes print as the commands that make them" {
+    let s = apply(Schema.new(), [
+        table("Page", [
+            field("title", .Text),
+            optional("body", .Text),
+            field("a", vector(3)),
+            field("b", .Vector { length: 16_000, measure: .Euclidean }),
+            field("c", .Vector { length: 1, measure: .Dot }),
+        ]),
+        text_named("words", "Page", "body"),
+        text_on("Page", "title"),
+        .CreateIndex { table: "Page", index: index(["title"]) },
+    ], 0)?.schema
+    assert print(s)? == "create table Page (
+  title text,
+  body text optional,
+  a vector(3),
+  b vector(16000, euclidean),
+  c vector(1, dot)
+);
+create index on Page (title);
+create text index words on Page (body);
+create text index on Page (title);
+"
+    assert print(load(save(s)?)?)? == print(s)?
+}
+
+test "a vector field has a length, and no default, order or index" {
+    for length in [0u32, 16_001, std.u32.MAX] {
+        let why = "bad_length 0: T.v can have 1 to 16000 numbers."
+        assert refusal([table("T", [field("v", vector(length))])])? == why
+        // Nothing that comes after it in the list hides it.
+        assert refusal([table("T", [field("v", vector(length)), field("a", .Int)]), .DropField { table: "T", field: "v" }])? == why
+        let s = apply(Schema.new(), [table("T", [field("v", vector(3))])], 0)?.schema
+        assert (try apply(s, [.SetType { table: "T", field: "v", kind: vector(length) }], 0)) is .Err(e) && e.kind is .BadLength
+    }
+    assert refusal([one(vector(1), .Vector([1.0f32]))])? == "default_not_allowed 0: T.a can't have that default. Leave the default out, and mark the field optional if it can be missing."
+    let t = table("T", [field("v", vector(1))])
+    assert refusal([t.clone(), .AddUnique { table: "T", unique: unique(["v"]) }])? == "not_comparable all: T.v is a vector, which can't be in a unique rule or an index."
+    assert refusal([t.clone(), .CreateIndex { table: "T", index: index(["v"]) }])?.starts_with("not_comparable")
+    assert refusal([t.clone(), text_on("T", "v")])?.starts_with("not_text")
+}
+
+test "a vector field keeps its length and measure" {
+    let s = apply(Schema.new(), [table("T", [field("v", vector(2)), field("w", .Text)])], 0)?.schema
+    assert (try apply(s, [.SetType { table: "T", field: "v", kind: vector(2) }], 0)).is_ok()
+    for kind in [vector(3), .Vector { length: 2, measure: .Dot }, .Text, .Json] {
+        assert (try apply(s, [.SetType { table: "T", field: "v", kind: kind.clone() }], 0)) is .Err(e) && e.kind is .CannotConvert
+    }
+    assert (try apply(s, [.SetType { table: "T", field: "w", kind: vector(2) }], 0)) is .Err(e) && e.kind is .CannotConvert
+}
+
+test "a saved vector field with a length that no vector can have is damage" {
+    let s = apply(Schema.new(), [table("T", [field("v", vector(3)), field("w", .Vector { length: 3, measure: .Dot })])], 0)?.schema
+    for i in 0..2u64 {
+        for (length, wanted) in [(1u32, "loaded"), (16_000, "loaded"), (0, "damaged"), (16_001, "damaged"), (std.u32.MAX, "damaged")] {
+            let changed = s.clone()
+            changed.tables[0].fields[i].kind = .Vector { length, measure: if i == 0 { .Cosine } else { .Dot } }
+            assert why_not_loaded(changed)? == wanted
+        }
+    }
+}
+
+test "saved text indexes that no changes could have made are refused" {
+    let s = apply(shop()?, [text_named("words", "Warehouse", "name")], 0)?.schema
+    assert why_not_loaded(s)? == "loaded"
+    let bad = s.clone()
+    bad.tables[0].text_indexes[0].number = bad.tables[1].indexes[0].number
+    assert why_not_loaded(bad)? == "impossible a table or index number"
+    bad = s.clone()
+    bad.tables[0].text_indexes[0].field = 9
+    assert why_not_loaded(bad)? == "impossible a text index on no field"
+    bad = s.clone()
+    bad.tables[0].text_indexes[0].field = 1
+    assert why_not_loaded(bad)? == "not_text notes"
+    bad = s.clone()
+    bad.tables[1].indexes[0].name = .Some("words")
+    assert why_not_loaded(bad)? == "index_taken words"
+    bad = s.clone()
+    let twice = bad.tables[0].text_indexes[0].clone()
+    twice.number = bad.next_number
+    twice.name = .None
+    bad.next_number += 1
+    bad.tables[0].text_indexes.push(twice)
+    assert why_not_loaded(bad)? == "index_twice text index on Warehouse (name)"
+    // A table that's still to come has only a name and a number.
+    bad = apply(s, [.ExpectTable("Page")], 0)?.schema
+    assert why_not_loaded(bad)? == "loaded"
+    bad.tables[bad.tables.len() - 1].text_indexes.push(TextIndex { number: bad.next_number, name: .None, field: 0 })
+    bad.next_number += 1
+    assert why_not_loaded(bad)? == "impossible a table's version"
+}

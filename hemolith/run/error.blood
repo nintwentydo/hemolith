@@ -18,8 +18,8 @@ pub struct Error {
     /// For a structure change that saved rows don't fit: which rows those are.
     pub misfits: Option<Error.Misfits> = .None,
     /// Whether the changes may have been made all the same, because nobody can tell. When it's false,
-    /// this request changed nothing. For a write with an ID, that covers every copy sent before it as
-    /// well, so an app that hears false can forget about the write.
+    /// this request changed nothing. **It speaks for this try alone.** Whoever sent a write with this ID before
+    /// and never heard back can't forget about it yet. That one may have worked, so send it again with the same ID.
     pub maybe_done: bool,
 }
 
@@ -60,6 +60,8 @@ pub enum Error.Kind {
     MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, DistinctTotal, MisplacedOrder, BadSort, BadCount,
     // Links and structure.
     BadEnds, BadCost, BadRule, LosesData,
+    // Searching text.
+    NoTextIndex, NoWords, TooManyWords,
     /// The structure can't change like that. This is the code from `hemolith.schema`.
     Structure(str),
     // Only once it runs.
@@ -108,6 +110,9 @@ pub fn Error.code(e: Error) -> str {
         .BadCost => "bad_cost",
         .BadRule => "bad_rule",
         .LosesData => "loses_data",
+        .NoTextIndex => "no_text_index",
+        .NoWords => "no_words",
+        .TooManyWords => "too_many_words",
         .Structure(code) => code.clone(),
         .NeedsValue => "needs_value",
         .IdTaken => "id_taken",
@@ -155,8 +160,24 @@ priv fn nobody_knows(e: Error, has_id: bool) -> Error {
         .Stopped => "This request was stopped.",
         _ => "The storage refused this in a way that it never should: ${e.code()}.",
     }
-    let advice: str = if has_id { "Send it again with the same ID." } else { "Look at the data before you try again. Not finding the change doesn't prove that it never happened." }
+    // If the reply to an earlier copy is damaged, sending it again only finds the same damage.
+    let advice: str = if has_id && e.code() != "damaged_reply" { "Send it again with the same ID." } else { "Look at the data before you try again. Not finding the change doesn't prove that it never happened." }
     Error { maybe_done: true, ..refusal(e.kind, .None, "$what Nobody knows whether this write was made. $advice") }
+}
+
+/// The same error for a write with an ID that ended before anything looked for an earlier copy. This try changed nothing, but an earlier one
+/// can have. If the storage itself doesn't know what it saved, nobody does.
+@cold
+priv fn before_its_turn(e: Error) -> Error {
+    // If its reply is damaged, there was an earlier copy, and nobody knows how that one went.
+    if e.maybe_done || e.code() == "damaged_reply" { return nobody_knows(e, true) }
+    let why: str = match e.kind {
+        .SchemaChanged => "The structure of the database changed while this waited.",
+        .TimeLimit => "This request took too long.",
+        .Stopped => "This request was stopped.",
+        _ => e.message.clone(),
+    }
+    refusal(e.kind, .None, "$why This try changed nothing. If you sent this write before, that one may have worked, so send it again with the same ID to find out.")
 }
 
 /// Refuses after this point only need to say that they did. The reason waits in the runner, so nearly

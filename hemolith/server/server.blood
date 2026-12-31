@@ -17,6 +17,7 @@
 /// | `upkeep.blood` | what the database needs done beside requests |
 /// | `heap.blood` | how much freed memory may stay with the server |
 /// | `stuck.blood` | saying so in the log when a request or upkeep hangs |
+/// | `leavers.blood` | noticing that nobody waits for a request any more, while it runs |
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
 /// | `log.blood` | the log, which nothing ever waits for |
@@ -68,7 +69,8 @@ pub shareable service Database {
     /// whether the client has left 50 ms after the server began on the request, and every 50 ms from there. Otherwise it looks each time it's
     /// called, so a write whose client has gone by the last `send` isn't saved. Each look is a call to Linux.
     ///
-    /// **Call `send` after each batch of rows, sooner once the batch passes 1 MiB, and at least every 100 ms while there are no rows.**
+    /// **Call `send` after each batch of rows, sooner once the batch passes 1 MiB, and at least every 100 ms while there are no rows.** Where
+    /// there's no way to call it, look at `hint` that often instead.
     /// It costs about as much as reading a clock when there's nothing to do. It sends what's ready once
     /// there's enough of it, and waits if the client reads slowly. If it gives back an error, undo
     /// everything and fail with that error: the time is up, the client has gone, there are too many rows, the answer has no room
@@ -78,6 +80,10 @@ pub shareable service Database {
     /// **A client that closes its side has gone,** even if it could still read. HTTP lets a client do that, but
     /// from here it looks the same as one that crashed. `send` says so when it looks, and then
     /// the client gets no answer. A quick read can be answered before anyone looks.
+    ///
+    /// **`hint` turns true, from any thread, when there may be a reason to stop, and `send` has the last word.** So when work leaves off
+    /// because of it, undo everything, then call `send`. If that gives no reason, start over: the hint can have been for an earlier request.
+    /// `send` sets it to false again. Once the work is on its way to be saved, don't look at it any more.
     ///
     /// **Do these in this order, once the last row is written:**
     ///
@@ -90,7 +96,7 @@ pub shareable service Database {
     ///
     /// - When part of the answer can only be written after saving, and that fails, give
     ///   `wire.saved_without_answer()`. Any other error would say that nothing was changed.
-    /// - Where there's no way to call `send`, let `work.until` stop the work. It's when the time is up.
+    /// - Where there's no way to call `send`, let `work.until` and `hint` stop the work.
     ///
     /// **Write nothing to `answer` until the work has really begun.** If the structure changes while a
     /// request is starting, starting over happens in here, and the new try needs an empty answer.
@@ -145,7 +151,7 @@ pub shareable service Database {
     /// Memory for anything else, such as sorting and grouping, isn't counted here.
     ///
     /// Most of what it frees usually goes back to the machine within a second or so, or once [[Database.upkeep]] returns. See `heap.blood`.
-    fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
+    fn run(work: Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
         fails { hemolith.wire.Error }
 
     /// Does what the storage needs done now and then, beside requests. The server calls it over and over, with a
@@ -173,8 +179,9 @@ pub struct StartError { pub message: str }
 
 /// Threads that tell a connection there's no room for it.
 priv const TURNING_AWAY: u64 = 4
-/// Those, the one that calls `upkeep`, the one that looks for what's stuck, the one that writes the log, and the one that ends the program when stopping takes too long.
-priv const OTHER_THREADS: u64 = TURNING_AWAY + 4
+/// Those, the one that calls `upkeep`, the one that looks for what's stuck, the one that looks for clients that have left, the one that writes
+/// the log, and the one that ends the program when stopping takes too long.
+priv const OTHER_THREADS: u64 = TURNING_AWAY + 5
 /// The one that calls [[serve_ready]], and room for the ones that the program around it has, such as those that look after the databases.
 priv const THREADS_BESIDES: u64 = 12
 
@@ -267,6 +274,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared, end: LogEnd) -> boo
         let ending = fork { see_it_end(shared) }
         let upkeep = fork { keep_up(shared) }
         let watcher = fork { watch_for_stuck(shared) }
+        let leavers = fork { watch_for_leavers(shared) }
         for number in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, number, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
         // Blood starts a thread once a processor is free, and long queries can keep them all busy. After it has
@@ -295,6 +303,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared, end: LogEnd) -> boo
         shared.stopped.release(1)
         std.tasks.Task.join_ok(move ending)
         std.tasks.Task.join_ok(move watcher)
+        std.tasks.Task.join_ok(move leavers)
         shared.log.ended.store(true, .Release)
         // The log can be on a disk that doesn't answer, and then the writer never ends.
         if !shared.log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS)) { std.sys.Process.exit(1) }
@@ -357,8 +366,9 @@ pub fn get_ready(settings: Settings) -> Prepared needs { Malloc, std.sys.Poll, s
 /// meanwhile, accepting connections included. That took up to 9 seconds on a busy machine. The table never
 /// gets shorter, so this makes it long enough before there's anyone to keep waiting.
 priv fn make_room_for_files(settings: Settings) needs { std.sys.Poll } fails { StartError } {
-    // Each connection has the connection itself, what watches it, and a file that Blood wakes that with.
-    let wanted = 3 * settings.connections + settings.other_files
+    // Each connection has the connection itself, what watches it, and a file that Blood wakes that with. The look for clients that have left
+    // has the last two of those.
+    let wanted = 3 * settings.connections + 2 + settings.other_files
     let open: Vec<std.sys.Poller> = []
     let stopped: Option<std.sys.IoError> = .None
     while open.len() < wanted && stopped.is_none() {

@@ -34,6 +34,7 @@ priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType {
         // `run` never gives a whole row as a column.
         .Id(_) | .Row(_) => .Id,
         .TableAndId(_) => .TableAndId,
+        .Vector(length) => .Vector(length),
         .List(items) => .List([column_type(item) for item in items]),
     }
 }
@@ -72,6 +73,7 @@ priv fn write_shown(mut w: hemolith.wire.AnswerWriter, a: hemolith.run.Answer, s
         .Choice(x) => w.choice(x)?,
         .Json(x) => w.json(x)?,
         .Bytes(x) => w.bytes(x)?,
+        .Vector(bytes) => w.vector(hemolith.value.vector_numbers(bytes))?,
         .Bool(x) => w.bool(x)?,
         .Int(x) => w.int(x)?,
         .Decimal(x) => w.decimal(x)?,
@@ -144,6 +146,7 @@ priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolit
             "disk_full" => hemolith.wire.disk_full(message),
             "write_too_large" => hemolith.wire.Error.new(.Limit, code, message),
             "database_stopped" => shut_for_now("This database"),
+            "no_text_indexes" => hemolith.wire.Error.new(.BadRequest, code, "Databases on this server can't have a text index yet. Nothing was changed."),
             _ => hemolith.wire.Error.new(.Broken, code, message),
         },
         // When it's about rows that are saved already, the same request can work once they've changed.
@@ -184,12 +187,12 @@ priv fn unavailable(name: str, health: Health) -> hemolith.wire.Error {
 
 /// The database's disk failed a moment ago and a keeper is opening it again, or the server has just started.
 priv fn shut_for_now(it: str) -> hemolith.wire.Error {
-    hemolith.wire.Error.new(.Busy, "database_unavailable", "$it is being opened. This request changed nothing. Send it again in a moment.")
+    hemolith.wire.Error.new(.Busy, "database_unavailable", "$it is being opened. This request changed nothing. Send exactly the same request again in a moment.")
 }
 
 /// Its disk won't let a keeper open it, and the keeper will try again.
 priv fn waiting(it: str, why: str) -> hemolith.wire.Error {
-    hemolith.wire.Error.new(.Busy, "database_unavailable", "$it can't be opened just now: $why. The server is going to try again. This request changed nothing. Send it again in a moment.")
+    hemolith.wire.Error.new(.Busy, "database_unavailable", "$it can't be opened just now: $why. The server is going to try again. This request changed nothing. Send exactly the same request again in a moment.")
 }
 
 /// The database can't be used at all until someone does something about it.

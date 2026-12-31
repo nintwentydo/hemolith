@@ -70,6 +70,6 @@ priv fn measure(shared: std.sync.Shared<hemolith.engine.Engine>, name: str, pass
 /// Gives how long the answer is.
 priv fn once(work: hemolith.server.Work) -> u64 needs { hemolith.server.Database } fails { Failed } {
     let answer = hemolith.wire.AnswerWriter.new()
-    hemolith.server.Database.run(work, mut answer) { mut _ => .None } catch { e => fail Failed { text: "${e.code}: ${e.message}" } }
+    hemolith.server.Database.run(work, std.sync.Atomic.new(false), mut answer) { mut _ => .None } catch { e => fail Failed { text: "${e.code}: ${e.message}" } }
     answer.ready_len()
 }

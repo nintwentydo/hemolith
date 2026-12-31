@@ -25,8 +25,8 @@ priv const ROW_ID: str = "id"
 
 /// What `create table` reads as one of its own types, in any mix of capitals. They have to match
 /// `value_type` in the query package.
-priv const BUILT_IN_TYPES: [str; 11] = [
-    "text", "boolean", "bytes", "json", "enum", "int", "decimal", "float", "date", "time", "timestamp",
+priv const BUILT_IN_TYPES: [str; 12] = [
+    "text", "boolean", "bytes", "json", "enum", "int", "decimal", "float", "date", "time", "timestamp", "vector",
 ]
 
 /// The other words `create table` never reads as the name of an enum type, in any mix of capitals.

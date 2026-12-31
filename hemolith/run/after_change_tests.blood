@@ -350,6 +350,31 @@ test "shortcuts: a second plan never needs a higher limit than going without" {
     }
 }
 
+/// A text is kept if two places look for the same words, so that it's only split once. One place that's planned twice doesn't need that.
+test "shortcuts: a search that's planned twice doesn't keep a text for it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let p = crowd_id(1)
+        let setup = "create table Person (name text, bio text); create text index on Person (bio); create table Post (author references Person inverse posts, at int); insert into Person set id = $p, name = 'p', bio = '${"cat ".repeat(8_000)}'; insert into Post set author = $p, at = 1"
+        let refused: u64 = 0
+        for read in ["select at from Post where matches(author.bio, 'cat')", "select at from Post where matches_all(author.bio, 'cat') order by at limit 1", "select name from Person where matches(bio, 'cat') and exists(posts where at = 2)"] {
+            let text = "update Post set at = 2 where true; $read"
+            for i in 1..60u64 {
+                for limits in [Limits { memory: i * 4_000, ..PLENTY }, Limits { work: i * 20, ..PLENTY }] {
+                    if with_limits(setup, text, limits, true)? != "changed 1" {
+                        refused += 1
+                        continue
+                    }
+                    let said = with_limits(setup, text, limits, false)?
+                    if said != "changed 1" { dbg("$text with ${limits.memory} bytes and ${limits.work} units: $said") }
+                    assert said == "changed 1"
+                }
+            }
+        }
+        // Otherwise the limits were never close.
+        assert refused > 0
+    }
+}
+
 /// The least work that's enough for a request that starts out like this.
 priv fn least_to_start(setup: str, text: str, allowed: Allowed) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
     let (low, high) = (0u64, 4_096u64)
@@ -462,7 +487,7 @@ priv fn planning_of(store: MemoryStore, text: str, shortcuts: bool) -> u64 needs
     let known = Structure.unknown()
     provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
     let effort: u64 = 0
-    let _ = check_as(request, text, known, Params.new(), 0, shortcuts, anything, Cutoff {}, mut effort)?
+    let _ = check_as(request, text, known, Params.new(), 0, shortcuts, anything, Cutoff {}, NO_MEMORY_LIMIT, mut effort)?
     effort
 }
 

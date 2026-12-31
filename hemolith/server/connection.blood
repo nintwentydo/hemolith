@@ -10,6 +10,7 @@ priv fn take_connections(waiting: std.sync.Channel<Option<std.os.Fd>>, number: u
         let .Some(fd) = next_connection(waiting, shared.takers[number]) else { return }
         with_conn(move fd, shared) { fd, mut c =>
             c.thread = number
+            note_socket(shared.progress[number], fd)
             while one_request(fd, mut c, shared) {}
         }
         shared.open.fetch_sub(1, .AcqRel)

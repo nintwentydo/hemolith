@@ -30,11 +30,13 @@ import argparse
 import collections
 import hashlib
 import json
+import math
 import os
 import random
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -46,7 +48,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import plug
-from real import ANY_DISK, WORKSPACE, Real, Refused, build, uuid7
+from real import ANY_DISK, WORKSPACE, Digits, Real, Refused, build, uuid7
 
 STRUCTURE = """
 create type Size as enum ('small', 'it''s "big"', 'café');
@@ -57,6 +59,7 @@ create table Kinds (
   s Size, s2 Size optional, o enum ('a', 'b') optional default 'b', n int, n2 int optional unique,
   d decimal(2), d0 decimal(0) optional, d28 decimal(28) optional, f float, f2 float optional,
   day date, day2 date optional, at time, at2 time optional, made timestamp default now(), made2 timestamp optional,
+  v vector(3), v2 vector(2, euclidean) optional, v3 vector(16000, dot) optional,
   one references Person optional on delete cascade, any references Person | Place | Kinds optional on delete set null,
   check (n2 != 0));
 create index on Kinds (day, n desc);
@@ -73,7 +76,7 @@ FIELDS = {
     "Kinds": {"t": "text", "t2": "text?", "b": "boolean", "b2": "boolean?", "y": "bytes", "y2": "bytes?", "j": "json", "j2": "json?",
               "s": "size", "s2": "size?", "o": "letter?", "n": "int", "n2": "int?", "d": "decimal2", "d0": "decimal0?", "d28": "decimal28?",
               "f": "float", "f2": "float?", "day": "date", "day2": "date?", "at": "time", "at2": "time?", "made": "timestamp",
-              "made2": "timestamp?", "one": "ref?", "any": "any?"},
+              "made2": "timestamp?", "v": "vector3", "v2": "vector2?", "v3": "vector16000?", "one": "ref?", "any": "any?"},
     "Knows": {"a": "ref", "b": "ref", "since": "date?"},
     "Moves": {"start": "ref", "stop": "ref", "cost": "int"},
     # Whatever a script calls its own things, someone has a table with that name.
@@ -126,6 +129,23 @@ def some_float(rng):
     return x
 
 
+def narrow(x):
+    """A 32-bit float, as Hemolith makes one: from a 64-bit one."""
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+# The largest and the smallest, one that needs nine digits, and the two whose shortest text isn't the usual one.
+AWKWARD = [struct.unpack("<f", struct.pack("<I", bits))[0] for bits in (0, 0x7F7FFFFF, 0xFF7FFFFF, 1, 0x80000001, 0x50000000, 0x15AE43FD, 0x15AE43FE, 0x3DCCCCCD)]
+
+
+def some_vector(rng, length):
+    """Never all zeros, because cosine can't use that. Half of the numbers are any bits that make a number."""
+    any_bits = (struct.unpack("<f", struct.pack("<I", rng.getrandbits(32)))[0] for _ in range(3 * length))
+    any_bits = (x for x in any_bits if x and math.isfinite(x))
+    found = tuple(rng.choice(AWKWARD) if rng.random() < 0.5 else next(any_bits, 1.5) for _ in range(length))
+    return found if any(found) else (1.0,) + found[1:]
+
+
 def some_time(rng):
     whole = rng.choice((0, 86_399_999_999, rng.randrange(86_400) * 10**6, rng.randrange(86_400 * 10**6)))
     return (datetime(2000, 1, 1) + timedelta(microseconds=whole)).time()
@@ -149,6 +169,7 @@ def value(rng, kind, ids, seen):
     return {"text": some_text, "int": some_int, "boolean": lambda r: r.random() < 0.5, "bytes": lambda r: r.randbytes(r.randrange(40)), "json": lambda r: some_json(r) or [],
             "size": lambda r: r.choice(("small", 'it\'s "big"', "café")), "letter": lambda r: r.choice("ab"), "float": some_float,
             "decimal2": lambda r: some_decimal(r, 2), "decimal0": lambda r: some_decimal(r, 0), "decimal28": lambda r: some_decimal(r, 28),
+            "vector3": lambda r: some_vector(r, 3), "vector2": lambda r: some_vector(r, 2), "vector16000": lambda r: None,
             "date": some_date, "time": some_time, "timestamp": some_moment, "any": lambda r: r.choice(seen)}[kind](rng)
 
 
@@ -180,6 +201,8 @@ def make_rows(rng, count):
         all_rows["Kinds"][mine] = row
         if len(seen) < 150:
             seen.append(("Kinds", mine))
+    # One is enough, because it's 200 KB as text.
+    all_rows["Kinds"][mine]["v3"] = some_vector(rng, 16_000)
     pairs = set()
     for _ in range(count):
         a, b = rng.choice(people), rng.choice(people)
@@ -203,6 +226,8 @@ def parameter(kind, v):
         return {"id": v}
     if kind == "any":
         return {"table": v[0], "id": v[1]}
+    if kind.startswith("vector"):
+        return json.dumps(v)        # Plain text, which takes the field's type.
     name = {"size": "enum", "letter": "enum"}.get(kind, "decimal" if kind.startswith("decimal") else kind)
     return {name: {"int": str, "bytes": bytes.hex, "decimal": lambda d: f"{d:f}", "float": repr, "date": date.isoformat, "time": clock.isoformat,
                    "timestamp": datetime.isoformat}.get(name, lambda x: x)(v)}
@@ -240,8 +265,11 @@ def exact(kind, v, is_file):
         assert type(v) is str and len(v.partition(".")[2]) == int(kind[7:]), f"{v!r} is written the wrong way"
         return Decimal(v)
     if kind == "float":
-        assert type(v) is (float if is_file else str) or type(v) is int, f"{v!r} is written the wrong way"
+        assert type(v) in (float if is_file else Digits, int), f"{v!r} is written the wrong way"
         return float(v)
+    if kind.startswith("vector"):
+        assert type(v) is list and len(v) == int(kind[6:]) and all(type(x) in (float if is_file else Digits, int) for x in v), f"{v!r:.200} is written the wrong way"
+        return tuple(narrow(float(x)) for x in v)
     if kind == "json":
         return json.loads(v) if is_file else v
     if kind == "any":
@@ -269,6 +297,8 @@ def read_files(folder):
     """An export, with nothing but Python."""
     about = json.loads((folder / "export.json").read_text("utf-8"))
     tables = {}
+    kinds = {f["name"]: f["type"] for t in about["tables"] if t["table"] == "Kinds" for f in t["fields"]}
+    check(kinds["v"] == "vector(3)" and kinds["v2"] == "vector(2, euclidean)" and kinds["v3"] == "vector(16000, dot)", f"export.json says the vectors are {kinds}")
     for t in about["tables"]:
         lines = (folder / t["file"]).read_bytes().split(b"\n")
         assert lines.pop() == b"" and len(lines) == t["rows"]
@@ -335,7 +365,7 @@ class Postgres:
                 q = f'"{name}"'
                 columns.append({"bytes": f"encode({q}, 'hex')", "json": f"{q}::text", "any": f'case when {q} is null then null else json_build_object(\'table\', "{name}_table", \'id\', {q}) end',
                                 "timestamp": f"to_char({q} at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')", "int": f"case when abs({q}::numeric) < 2^53::numeric then to_json({q}) else to_json({q}::text) end",
-                                "float": f"{q}"}.get(kind, f"{q}::text" if kind.startswith("decimal") else q) + f" as {q}")
+                                "float": f"{q}"}.get(kind, f"{q}::text" if kind.startswith("decimal") else f"{q}::float8[]" if kind.startswith("vector") else q) + f" as {q}")
             rows = [json.loads(line) for line in self.psql(self.name, f'select row_to_json(each_row) from (select {", ".join(columns)} from "{table}") each_row').split("\n")[:-1]]
             tables[table] = {row.pop("id"): {name: exact(fields[name], v, True) for name, v in row.items()} for row in rows}
         return tables

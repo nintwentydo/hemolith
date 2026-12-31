@@ -221,7 +221,7 @@ priv fn add_rows_from(mut into: hemolith.tables.Loading, mut i: In, t: hemolith.
 /// Puts what the database said in terms of the files. `file` is the one that was being read, if it's not about a row.
 priv fn load_trouble(e: hemolith.tables.LoadError, m: Manifest, schema: hemolith.schema.Schema, file: str) -> Error {
     let why = match e { .Failed { error } => return database_trouble(error), .Refused { why } => why.clone() }
-    let at: str = file.clone()
+    let at: str = if why.code == "no_text_indexes" { STRUCTURE.clone() } else { file.clone() }
     for t in m.tables { if t.number == why.table && why.number > 0 { at = t.file.clone() } }
     let field = field_name(schema, why.table, why.slot)
     refused(at, why.number, match why.code {
@@ -233,6 +233,7 @@ priv fn load_trouble(e: hemolith.tables.LoadError, m: Manifest, schema: hemolith
         "not_unique" => "This row has the same ${unique_names(schema, why.table, why.index)} as the one on line ${why.other}, and they have to be different.",
         "key_too_long" => "What's in one of its indexes is too long.",
         "row_too_long" => "The row is too long.",
+        "no_text_indexes" => "It has a text index, and a database on a server can't have one yet.",
         "rows_changed" => "The file changed while it was being read.",
         _ => "The database refused it: ${why.code}.",
     })

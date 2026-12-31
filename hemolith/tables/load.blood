@@ -45,6 +45,7 @@ pub struct Refusal {
     /// | `row_too_long` | the row is too long to save |
     /// | `rows_changed` | the rows aren't the ones whose IDs came first |
     /// | `bad_write_id` | a write ID isn't a UUIDv7, or doesn't come after the last one |
+    /// | `no_text_indexes` | the structure has a text index, which nothing here can keep in step with its rows yet |
     pub code: str,
     /// The number of its table, or 0.
     pub table: u32 = 0,
@@ -127,6 +128,7 @@ priv fn sort_failure(e: hemolith.sort.Error) -> LoadError {
 /// bytes to sort in memory at once.
 pub fn NewDatabase.start(n: NewDatabase, move schema: hemolith.schema.Schema, past: Past, memory: u64) -> Loading from { n } needs { std.sys.Fs } fails { LoadError } {
     check_past(past)?
+    for t in schema.tables() { if !t.text_indexes.is_empty() { fail load_refusal(Refusal { code: "no_text_indexes", table: t.number }) } }
     let plan = Plan.of(1, schema)
     let sort_file = n.sort_file.clone()
     let sorter = Vec.new_linear<hemolith.sort.Sorter>()
@@ -204,14 +206,14 @@ priv fn take_tree(mut w: hemolith.store.Write, s: hemolith.store.Session, mut go
 /// Puts something in line to be sorted.
 priv fn Loading.sort_later(mut l: Loading, group: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { LoadError } {
     if l.sorter.len_linear() == 0 { l.sorter.push_linear(hemolith.sort.Sorter.open(l.sort_file, l.memory) catch { e => fail sort_failure(e) }) }
-    l.sorter[0].add(group, key, value) catch { e => fail sort_failure(e) }
+    l.sorter[0].add(group, key, value, { => true }) catch { e => fail sort_failure(e) }
 }
 
 /// Takes what was put in line, in order.
 priv fn Loading.sorted(mut l: Loading) -> Option<hemolith.sort.Sorted> needs { std.sys.Fs } fails { LoadError } {
     if l.sorter.len_linear() == 0 { return .None }
     let s = l.sorter.pop_linear() catch { std.NotFound { .. } => return .None }
-    .Some(s.finish() catch { e => fail sort_failure(e) })
+    .Some(s.finish({ => true }) catch { e => fail sort_failure(e) })
 }
 
 /// Adds the ID of the next row of a table. Every ID has to be in before the first row.
@@ -260,7 +262,7 @@ priv fn build_id_trees(mut w: hemolith.store.Write, s: hemolith.store.Session, m
     let last_table: u64 = 0
     let last_number: u64 = 0
     loop {
-        let more = sorted.next() catch { e => fail sort_failure(e) }
+        let more = sorted.next({ => true }) catch { e => fail sort_failure(e) }
         if !more { break }
         let table = sorted.group().to_u32()
         let number = number_in(sorted.value()) ?? 0
@@ -410,7 +412,7 @@ priv fn build_index_trees(plan: Plan, mut w: hemolith.store.Write, s: hemolith.s
     let last: Vec<u8> = []
     let last_tree: u64 = 0
     loop {
-        let more = sorted.next() catch { e => fail sort_failure(e) }
+        let more = sorted.next({ => true }) catch { e => fail sort_failure(e) }
         if !more { break }
         let tree = sorted.group()
         let key = sorted.key()
