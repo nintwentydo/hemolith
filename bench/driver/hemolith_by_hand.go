@@ -264,8 +264,11 @@ func (a *answer) nothingChanged() error {
 	return err
 }
 
-// refusal reads the answer to a request that failed.
-func refusal(body []byte) error {
+// refusal reads the answer to a request that failed. With any other status it's no refusal, whatever the body says: the real answer may still be coming.
+func refusal(status int, body []byte) error {
+	if status < 400 || status > 599 {
+		return notExpected("it has the status %d", status)
+	}
 	a := answer{b: body}
 	a.want(`{"error":`)
 	return a.refusal()
@@ -276,7 +279,9 @@ func (a *answer) refusal() error {
 	var e hemolithError
 	a.first = true
 	a.want(`{"code":`)
-	e.Code = a.text()
+	if e.Code = a.text(); e.Code == "" {
+		a.fail("there's no code")
+	}
 	a.want(`,"message":`)
 	a.library('"', &e.Message)
 	a.want(`,"settled":`)
@@ -522,7 +527,7 @@ func (c *byHand) ask(ctx context.Context) (*answer, error) {
 		return nil, err
 	}
 	if status != http.StatusOK {
-		if err = refusal(body); errors.Is(err, errBadAnswer) {
+		if err = refusal(status, body); errors.Is(err, errBadAnswer) {
 			c.Close()
 		}
 		return nil, err
@@ -680,10 +685,10 @@ func isName(s []byte) bool {
 	return len(s) > 0
 }
 
-// isPlain says whether there's no control character in this, such as half of a line break.
+// isPlain says whether there are only ordinary signs in this, and not half of a line break, for example, or a space that isn't an ordinary one.
 func isPlain(s []byte) bool {
 	for _, x := range s {
-		if x < ' ' {
+		if x < ' ' || x > '~' {
 			return false
 		}
 	}
@@ -904,8 +909,11 @@ func (c *byHand) InsertOrder(ctx context.Context, o Order) error {
 	c.putOrder(o)
 	c.putInt("total", o.Total)
 	_, err := c.wrote(ctx, 1)
-	if refusedWith(err, "missing_row") {
+	switch {
+	case refusedWith(err, "missing_row"):
 		return errNoCustomer
+	case refusedWith(err, "id_taken"):
+		return errIDTaken
 	}
 	return err
 }

@@ -295,6 +295,9 @@ func (c *neoClient) write(ctx context.Context, name string, params map[string]an
 		if !errors.As(err, &ne) {
 			return nil, fmt.Errorf("%w: %w", errUnknown, err)
 		}
+		if ne.Code == "Neo.ClientError.Schema.ConstraintValidationFailed" { // an order's ID is all that a write makes and that has to be unique
+			return nil, errIDTaken
+		}
 		if !strings.HasPrefix(ne.Code, "Neo.TransientError.") {
 			return nil, err
 		}

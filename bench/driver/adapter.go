@@ -201,6 +201,9 @@ func orWrong(wrong string, err error) (string, error) {
 // errNoCustomer is returned when an order names a customer that doesn't exist.
 var errNoCustomer = errors.New("no such customer")
 
+// errIDTaken is returned when there's an order with that ID already.
+var errIDTaken = errors.New("that ID is taken")
+
 // Every usual port is below 32768, because Linux hands out higher ones to any program that doesn't mind which it gets.
 //
 // port moves a server's usual port by PORT_SHIFT, so that a check can run a second server beside a timed run.

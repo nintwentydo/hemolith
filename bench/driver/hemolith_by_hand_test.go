@@ -581,6 +581,9 @@ func TestWhatHTTPSaysAroundTheAnswer(t *testing.T) {
 		"somebody else's":      strings.Replace(inOne(body), yours, "SOMEBODY", 1),
 		"nobody's":             strings.Replace(inOne(body), requestName, "X-Other", 1),
 		"yours and another's":  more(requestName + ": SOMEBODY"),
+		"yours and a bit":      strings.Replace(inOne(body), yours, yours+"\u00a0", 1), // a space, but not the ordinary one
+		"a length and a bit":   length(fmt.Sprintf("%d\u00a0", n)),
+		"an odd sign":          more("Date: x\x7f"),
 		"old HTTP":             strings.Replace(inOne(body), "HTTP/1.1", "HTTP/1.0", 1),
 		"no HTTP":              "SSH-2.0-OpenSSH_10\r\n\r\n",
 		"not a status":         strings.Replace(inOne(body), "200", "2x0", 1),
@@ -655,7 +658,8 @@ func TestALateAnswerSettlesNothing(t *testing.T) {
 	}
 	// Today's client reads from a real connection, so it's asked by itself.
 	c := handFor(t).db.client()
-	for name, unknown := range map[string]bool{"SOMEBODY": true, "": true, yours: false} {
+	another := "\r\n" + requestName + ": "
+	for name, unknown := range map[string]bool{"SOMEBODY": true, "": true, yours: false, yours + another + "SOMEBODY": true, "SOMEBODY" + another + yours: true} {
 		c.http.Transport = answering(func(r *http.Request) string {
 			return strings.ReplaceAll(strings.Replace(done, yours, name, 1), yours, r.Header.Get(requestName))
 		})
@@ -695,8 +699,8 @@ func TestWhatTheServerRefuses(t *testing.T) {
 				}
 			}
 		}
-		// Only these two have an answer of their own, and only if nothing can have happened.
-		for _, code := range []string{"not_one", "missing_row"} {
+		// Only these have an answer of their own, and only if nothing can have happened.
+		for _, code := range []string{"not_one", "missing_row", "id_taken"} {
 			for _, more := range []string{certain, ""} {
 				got, err := k.ask(twiceFor(t, 1<<20, refused(code, more)))
 				switch {
@@ -712,6 +716,10 @@ func TestWhatTheServerRefuses(t *testing.T) {
 					if !errors.Is(err, errNoCustomer) {
 						t.Errorf("%s for nobody gives %+v, %v", k.workload, got, err)
 					}
+				case k.workload == "insert_order" && code == "id_taken":
+					if !errors.Is(err, errIDTaken) {
+						t.Errorf("an ID that's taken gives %+v, %v", got, err)
+					}
 				case !refusedWith(err, code):
 					t.Errorf("%s: %s gives %+v, %v", k.workload, code, got, err)
 				}
@@ -725,15 +733,17 @@ func TestARefusalThatIsntOne(t *testing.T) {
 	at := func(text string) string {
 		return `{"error":{"code":"not_one","message":"m \"é\" \n","settled":false,"maybe_done":false` + text + `}}`
 	}
-	ask := func(body string) error {
+	whole := func(answer string) error {
 		hand := handFor(t)
-		answered(hand, 1<<20, strings.Replace(inOne(body), "200 OK", "409 Conflict", 1))
+		answered(hand, 1<<20, answer)
 		_, ok, err := hand.PlaceOrder(t.Context(), newOne, []Item{{1, 2}})
-		if ok {
-			t.Errorf("it was placed: %s", body)
+		if ok || (errors.Is(err, errBadAnswer) && hand.conn != nil) {
+			t.Errorf("placed is %v, and the connection is %v, after %s", ok, hand.conn, answer)
 		}
 		return err
 	}
+	with := func(status, body string) string { return strings.Replace(inOne(body), "200 OK", status, 1) }
+	ask := func(body string) error { return whole(with("409 Conflict", body)) }
 	place := `,"position":{"start":87,"end":94,"line":2,"column":12}`
 	for _, good := range []string{at(""), at(place), at(place + `,"details":{"found":0,"list":[1,{"a":"}}"}]}`), at(`,"details":{}`)} {
 		if err := ask(good); err != nil {
@@ -745,12 +755,26 @@ func TestARefusalThatIsntOne(t *testing.T) {
 		at(`,"position":{"start":87}`), at("") + " ", at("") + at(""), at("")[:len(at(""))-1],
 		strings.Replace(at(""), `{"error"`, `{"changed":3,"complete":true,"error"`, 1), strings.TrimSuffix(at(""), "}") + `,"changed":3,"complete":true}`,
 		strings.Replace(at(""), `"m `, `null,"x":"`, 1), strings.Replace(at(""), `"maybe_done":false`, `"maybe_done":null`, 1), strings.Replace(at(""), `"maybe_done":false`, `"maybe_done":0`, 1),
-		strings.Replace(at(""), `"maybe_done":false`, `"maybe_done":"false"`, 1), strings.Replace(at(""), `"settled":false,`, "", 1), strings.Replace(at(""), `"not_one"`, "null", 1),
+		strings.Replace(at(""), `"maybe_done":false`, `"maybe_done":"false"`, 1), strings.Replace(at(""), `"settled":false,`, "", 1), strings.Replace(at(""), `"not_one"`, "null", 1), strings.Replace(at(""), `"not_one"`, `""`, 1),
 		strings.Replace(at(""), `"code"`, `"Code"`, 1), strings.Replace(at(""), `"code":"not_one"`, `"code":"busy","code":"not_one"`, 1),
 		`{"error":null}`, `{"error":"not_one"}`, `{}`, ``, `not_one`,
 	} {
 		if err := ask(bad); !errors.Is(err, errUnknown) || !errors.Is(err, errBadAnswer) {
 			t.Errorf("it says %v about %s", err, bad)
+		}
+	}
+	for _, status := range []string{"400 Bad Request", "500 Internal Server Error", "599 X"} {
+		if err := whole(with(status, at(""))); err != nil {
+			t.Errorf("after the status %s: %v", status, err)
+		}
+	}
+	// With any other status it's no refusal, and for a first part (1xx) the real answer is still coming.
+	saved := later + inOne(`{"columns":[{"name":"total","type":"int"}],"rows":[[5]],"changed":3,"complete":true}`)
+	for _, status := range []string{"4x9 Conflict", "xxx Conflict", "-09 Conflict", "+09 Conflict", "000 X", "099 X", "100 Continue", "103 Early Hints", "201 Created", "204 No Content", "302 Found", "399 X", "600 X", "999 X"} {
+		for _, answer := range []string{with(status, at("")), with(status, at("")) + saved, with(status, at(`,"maybe_done":true`))} {
+			if err := whole(answer); !errors.Is(err, errUnknown) || !errors.Is(err, errBadAnswer) {
+				t.Errorf("it says %v after the status %s", err, status)
+			}
 		}
 	}
 }
@@ -983,9 +1007,10 @@ func TestWhenBothClientsRead(t *testing.T) {
 	}
 }
 
-// The last rule is about an ID that's there already. Only a clear refusal shows that it holds, and not just any error.
+// The last rule is about an ID that's there already. Only a refusal for that reason shows that it holds, and not just any error.
 func TestTheRulesNeedAClearRefusal(t *testing.T) {
-	for err, fine := range map[error]bool{errors.New("the ID is taken"): true, fmt.Errorf("%w: gone", errUnknown): false, notExpected("rubbish"): false, fmt.Errorf("%w: rubbish", errBadAnswer): false, nil: false} {
+	for err, fine := range map[error]bool{errIDTaken: true, fmt.Errorf("%w: gone", errUnknown): false, notExpected("rubbish"): false, fmt.Errorf("%w: rubbish", errBadAnswer): false, nil: false,
+		errNoCustomer: false, &hemolithError{Code: "busy"}: false, errors.New("nothing was sent"): false} {
 		_, problems, failed := checkRules(t.Context(), strictShop{taken: err}, &Work{customers: 5, prices: make([]int64, 9)})
 		if failed != nil || (len(problems) == 0) != fine {
 			t.Errorf("after %v: %v, %v", err, problems, failed)

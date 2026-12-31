@@ -207,7 +207,7 @@ func (c *hemolithClient) send(ctx context.Context, r hemolithRequest) (*http.Res
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errUnknown, err)
 	}
-	if resp.Header.Get(requestName) != name {
+	if named := resp.Header.Values(requestName); len(named) != 1 || named[0] != name {
 		resp.Body.Close()
 		return nil, fmt.Errorf("%w: the answer has another request's name, or none", errUnknown)
 	}
@@ -711,8 +711,11 @@ func (c *hemolithClient) ProductsByCategory(ctx context.Context) ([]Category, er
 func (c *hemolithClient) InsertOrder(ctx context.Context, o Order) error {
 	_, err := c.named(ctx, "insert_order", values{"id": hemolithID(o.ID), "customer": hemolithID(o.Customer), "placed_at": o.PlacedAt,
 		"status": o.Status, "total": o.Total, "note": o.Note})
-	if refusedWith(err, "missing_row") {
+	switch {
+	case refusedWith(err, "missing_row"):
 		return errNoCustomer
+	case refusedWith(err, "id_taken"):
+		return errIDTaken
 	}
 	return err
 }
