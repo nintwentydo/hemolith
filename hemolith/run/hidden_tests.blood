@@ -436,6 +436,28 @@ test "the ID of a row in a hidden table comes without the table's name" {
     }
 }
 
+test "nobody walks along links between rows of a table that they can't use" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Payroll (n int); create table Shop (n int);
+            create table Tie (a references Payroll, b references Payroll, weight int check (weight > 0), from a to b); create table Seat (shop references Shop, pay references Payroll, from shop to pay);
+            insert into Payroll set n = 1; insert into Payroll set n = 2; insert into Shop set n = 3;
+            insert into Tie set a = one(Payroll where n = 1), b = one(Payroll where n = 2), weight = 4; insert into Seat set shop = one(Shop), pay = one(Payroll where n = 1)")?
+        defer MemoryStore.release(move store)
+        let payroll = number_of_table(store.schema(), "Payroll")
+        for walk in ["reachable(Tie)", "paths(Tie, 1)", "paths(Tie, 3)", "shortest(Tie)", "cheapest(Tie, weight)", "paths(Seat, 1)"] {
+            let ask = "select count(*) as n from $walk"
+            let said = say(store, ask, Params.new(), { need => sees_all_but(payroll, need) })
+            if !said.starts_with("unknown_table ") || said.contains("Payroll") { dbg("$ask: $said") }
+            assert said.starts_with("unknown_table ") && said.contains("leads to a table that this login can't use") && !said.contains("Payroll")
+            // Someone who can use the table can walk, or hears more about why not.
+            let open = say(store, ask, Params.new(), anything)
+            assert !open.starts_with("unknown_table ")
+        }
+        // The links themselves are rows like any other.
+        assert say(store, "select weight from Tie", Params.new(), { need => sees_all_but(payroll, need) }) == "changed 0 weight | 4"
+    }
+}
+
 /// That login can still be told an ID that opens nothing, but only inside a request that can't succeed.
 test "the ID of a deleted row never gets out to someone who can't read its table" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {

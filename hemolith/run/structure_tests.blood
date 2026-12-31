@@ -351,10 +351,16 @@ test "a table can't be used before the statement that makes it" {
         for (text, wanted) in [
             // Nothing makes it, or it's made with another name first.
             ("$pin; select n from Pin", "unknown_table"), ("$pin; select n from Pin; create table Cty (name text)", "unknown_table"), ("$pin; select n from Pin; alter table Chat rename to City", "unknown_table"),
+            // The first one to use the name counts, even if the name is free again when it's made.
+            ("$pin; select n from Pin; alter table Chat rename to City; alter table City rename to Town; $city", "unknown_table"),
             ("$pin; select n from Pin; $city; $city", "table_taken"), ("$pin; select n from Pin; create table City (pins int)", "inverse_taken"),
             // The rest of the request is refused, so there's no trace of either table.
             ("$pin; insert into Pin set n = 1; $city; select n from Nowhere", "unknown_table"), ("$pin; insert into Pin set n = 1; $city; select 1 / (n - 1) as x from Pin", "divide_by_zero"),
             ("$pin; insert into Pin set n = 1, city = '${uid(77).text()}'; $city", "missing_row"),
+            // Only a new field can wait for its table. A type change can't, whatever comes in between.
+            ("alter table Follow alter column whom type references Person | City; $city", "unknown_table"), ("alter table Follow alter column whom type references Person | City; select count(*) as n from Chat; $city", "unknown_table"),
+            // One that's there is the one that it means, even if another takes its name later.
+            ("create table Ask (chat references Chat optional, n int); select n from Ask; alter table Ask drop column chat with data; drop table Chat with data; create table Chat (n int)", "fine"),
             // The name can go again before the end.
             ("$pin; select n from Pin; $city; drop table Pin with data; drop table City with data", "fine"),
         ] {
