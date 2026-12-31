@@ -134,7 +134,8 @@ This is what happens to a row that's out of the ordinary:
 | The row is older than the field | picked | Both take the value that the field gives to older rows. |
 | A total gets too big for its type | picked | Sums are kept in 256 bits, so they can't overflow on the way. Whether the end result fits is only checked when something reads it, and that code is shared. |
 | Long text that's stored outside the row's page | picked | The storage puts the whole row together before the runner sees it. |
-| The keys come to more than a unit of work (1 KiB, with 16 bytes for each key and all of any text) | the long way | Picking copies the keys before they're paid for, so it only takes short ones. The long way pays first. |
+| The text in the keys comes to more than a unit of work (1 KiB) | the long way | Picking copies the keys before they're paid for, so it only takes short ones. The long way pays first. |
+| There are more than 64 keys, or more than 64 fields to pick | the keys, or the fields after those, go the long way | Finding the fields to pick isn't paid for either, so there can't be many. |
 | There isn't enough memory left for the keys | the long way | That's checked before a byte is copied. The long way then refuses at its usual place. |
 | The row has damage that opening it can find | the long way | The long way finds it too, and refuses. |
 | A field that a key or a total wants has damage that reading it can find | the long way | The same. If only a total that has failed already wants it, neither way refuses. |
@@ -144,7 +145,7 @@ This is what happens to a row that's out of the ordinary:
 | Nobody has read the row's bytes yet | the long way | The long way fetches them when it needs them. |
 | A total has failed already, by dividing by zero for example | that part goes the long way | Only something that's worked out can fail. A total of a plain field can't, so there's nothing to check for one that's picked. |
 | The same request changed the row earlier | picked | The storage gives the row as it is now, and nothing is remembered from one statement to the next. |
-| A key or a total is more than a field, such as `sum(a * b)`, `author.name` or `id` | that part goes the long way | The plain fields beside it are still picked. If one key isn't plain, all the keys go the long way. |
+| A key or a total is more than a field, such as `sum(a * b)`, `author.name` or `id` | that part goes the long way | The plain totals beside it are still picked. If one key isn't plain, all the keys go the long way. |
 
 Two more things save time. If every key is picked, the place of each of the latest groups is
 remembered, because rows of one group often come close together. It's only a guess, so the

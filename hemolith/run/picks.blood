@@ -41,18 +41,28 @@ priv struct Picked {
 priv fn new_picks(p: Plan, r: Runner, s: ReadStep) -> Picks {
     let x = Picks { fields: [], keys: [], totals: [], has_group: false, identity: [], long: 0, lately: [] }
     if !r.picking.on { return x }
-    for i in 0..s.group.len() { x.keys.push(add_pick(mut x.fields, p, s.group[i])) }
+    if s.group.len() <= MOST_PICKED { for i in 0..s.group.len() { x.keys.push(add_pick(mut x.fields, p, s.group[i])) } }
+    // If one key has to be worked out, they all go the long way. So the others wouldn't be used.
+    if x.keys.contains(NOTHING) {
+        x.fields.clear()
+        x.keys.clear()
+    }
     for t in s.first_total..s.end_total { x.totals.push(add_pick(mut x.fields, p, p.totals[t.to_u64()].value)) }
-    x.has_group = !x.keys.is_empty() && !x.keys.contains(NOTHING)
+    x.has_group = !x.keys.is_empty()
     if x.has_group { x.lately = Vec.filled(LATELY, 0u32) }
     x
 }
+
+/// The most keys, and the most fields, that are picked. The rest go the long way. Nothing here is paid for until a row is used, and each field is
+/// compared with the ones before it, so there can't be many.
+priv const MOST_PICKED: u64 = 64
 
 /// Gives where the field will be. Two that want the same one share it.
 priv fn add_pick(mut fields: Vec<Picked>, p: Plan, value: u32) -> u32 {
     if value == NOTHING { return NOTHING }
     let .Own { level: 0, field } = p.nodes[value.to_u64()].op else { return NOTHING }
     for i in 0..fields.len() { if fields[i].field == field { return i.to_u32() } }
+    if fields.len() == MOST_PICKED { return NOTHING }
     fields.push(Picked { field, cell: .Missing, looked_at: 0 })
     (fields.len() - 1).to_u32()
 }
@@ -82,12 +92,12 @@ priv fn pick_out(p: Plan, r: Runner, mut x: Picks) -> bool {
 
 /// Puts together the bytes that stand for the row's group. As in [[place_cells]], there has to be room for them first.
 ///
-/// They're copied here and paid for later, so it says no to long keys, and to a great many. The long way pays for those bit by bit.
+/// They're copied here and paid for later, so it says no to long ones. The long way pays for those first.
 @inline
 priv fn identify(p: Plan, r: Runner, row: hemolith.value.Row, mut x: Picks) -> bool {
     let long: u64 = 0
     for i in 0..x.keys.len() { long += picked_bytes(p, r, row, x.fields[x.keys[i].to_u64()].cell).len() }
-    if x.keys.len() * BYTES_PER_PART + long > BYTES_PER_UNIT { return false }
+    if long > BYTES_PER_UNIT { return false }
     if bytes_held(r) + 2 * long > r.memory { return false }
     x.long = long
     x.identity.clear()

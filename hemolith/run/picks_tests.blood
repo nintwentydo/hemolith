@@ -227,12 +227,108 @@ test "shortcuts: what isn't a plain field is worked out as usual, next to fields
             ("select count(*) as n from Every", 0u64),
             ("select sum(whole * 2) as x from Every", 0),
             ("select count(*) as n from Every group by whole + 1", 0),
+            // A plain key is no use if the one beside it has to be worked out.
+            ("select count(*) as n from Every group by colour, whole + 1", 0),
+            ("select count(*) as n, sum(whole * 2) as x from Every group by price > 1, words", 0),
             ("select count(distinct points.n) as x from Every group by points.n", 0),
             ("select count(*) as n from Every as e group by e", 0),
         ] {
             let said = both_ways(store, text, picked, EVERY_ROWS - picked)
             if said.contains(" at ") { dbg("$text: $said") }
             assert !said.contains(" at ")
+        }
+    }
+}
+
+// --- What makes it quick ---
+//
+// If one of these stopped working, every answer would still be right. So they're asked for by themselves.
+
+test "shortcuts: long text in a total is picked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, w text, j json)")?
+        defer MemoryStore.release(move store)
+        for size in [2_000u64, 1_000_000] {
+            let params = Params.new()
+            params.set("w", .Text("a".repeat(size)))
+            params.set("j", .Json("\"${"b".repeat(size / 20)}\""))
+            assert say(store, "delete from T where true; insert into T set n = 1, w = $$w, j = $$j; insert into T set n = 1, w = 'z', j = json '1'", params, anything).starts_with("changed ")
+            assert both_ways(store, "select n, max(w) as last, count(w) as many, count(j) as more from T group by n", 2, 0) == "n, last, many, more | 1, 'z', 2, 2"
+            assert both_ways(store, "select max(w) as last, count(w) as many from T", 2, 0) == "last, many | 'z', 2"
+            assert both_ways(store, "select count(j) as more from T", 2, 0) == "more | 2"
+        }
+    }
+}
+
+test "shortcuts: a group that came up lately is found without the slow hash" {
+    let zero: [u8; 16] = [0u8; 16]
+    let one: [u8; 16] = [1u8; 16]
+    let (key, other) = (std.crypto.SipKey.from_bytes(zero), std.crypto.SipKey.from_bytes(one))
+    for i in 0..100u64 {
+        let seen = new_seen()
+        let lately = Vec.filled(LATELY, 0u32)
+        let identity: [u8] = "group $i"
+        assert place_lately(mut lately, mut seen, key, identity) == (0, true)
+        // With another key the slow hash doesn't know the group any more.
+        assert place_lately(mut lately, mut seen, other, identity) == (0, false)
+        assert place(mut seen, other, identity) == (1, true)
+    }
+}
+
+test "shortcuts: a value that needs no copy is added the short way" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int)")?
+        defer MemoryStore.release(move store)
+        let text = "select n from T"
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        let ready = check(hemolith.query.parse(text)?, text, known, Params.new(), 0, anything)?
+        let r = new_runner(ready, PLENTY, .None)?
+        let words: Cell = .Text(Stretch { buffer: CONSTANTS, start: 0, end: 0 })
+        let cases: Vec<(hemolith.value.Aggregate, bool, hemolith.value.Kind, Cell, bool)> = [
+            (.CountRows, false, .Int, .Missing, true), (.Count, false, .Int, .Int(5), true), (.Count, false, .Text, words, true), (.Count, false, .Text, .Missing, true),
+            (.Sum, false, .Int, .Int(5), true), (.Sum, false, .Int, .Missing, true), (.Sum, false, .Float, .Float(0.5), true), (.Average, false, .Int, .Int(5), true),
+            (.Min, false, .Int, .Int(5), true), (.Max, false, .Date, .Date(9), true), (.Max, false, .Text, .Missing, true),
+            // These have something to copy, or to remember.
+            (.Min, false, .Text, words, false), (.Max, false, .Text, words, false), (.Count, true, .Int, .Int(5), false), (.Sum, true, .Int, .Int(5), false),
+        ]
+        for i in 0..cases.len() {
+            let c: view (hemolith.value.Aggregate, bool, hemolith.value.Kind, Cell, bool) = cases[i]
+            let a = new_adder(mut r, c.0, c.1, c.2, .NotDecimal)?
+            let known_before = a.known
+            let is_short = add_short(mut a, c.3)
+            if is_short != c.4 { dbg("case $i: $is_short") }
+            assert is_short == c.4
+            assert a.rows == if is_short { 1u64 } else { 0u64 }
+            assert is_short || a.known == known_before && a.best is .Missing
+        }
+    }
+}
+
+/// Nothing pays for finding the fields to pick, and each is compared with the ones before it.
+test "shortcuts: only so many fields are picked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let names: Vec<str> = ["f$i" for i in 0..70u64]
+        let store = store_with("create table T (${std.text.join(["$n int default ${n.len()}" for n in names], ", ")}); insert into T set f0 = 5; insert into T set f69 = 7")?
+        defer MemoryStore.release(move store)
+        let known = Structure.unknown()
+        // How many keys and how many totals there are, and how many fields that is to pick.
+        for (keys, totals, wanted) in [(0u64, 64u64, 64u64), (0, 65, 64), (0, 70, 64), (64, 0, 64), (64, 70, 64), (65, 0, 0), (65, 3, 3), (70, 70, 64), (2, 3, 3)] {
+            let columns: Vec<str> = ["count(*) as n"]
+            for i in 0..totals { columns.push("sum(f$i) as s$i") }
+            let text = "select ${std.text.join(columns, ", ")} from T"
+            if keys > 0 { text = "$text group by ${std.text.join(["f$i" for i in 0..keys], ", ")}" }
+            provide { Tables.InMemory(store) } {
+                Rows.structure(mut known)?
+                let ready = check(hemolith.query.parse(text)?, text, known, Params.new(), 0, anything)?
+                let r = new_runner(ready, PLENTY, .None)?
+                let .Read(s) = ready.steps[0] else { assert false; return }
+                let x = new_picks(ready.plan, r, s)
+                if x.fields.len() != wanted { dbg("$keys keys and $totals totals: ${x.fields.len()} fields") }
+                assert x.fields.len() == wanted && x.keys.len() == if keys <= 64 { keys } else { 0u64 }
+            }
+            let picked: u64 = if wanted > 0 { 2 } else { 0 }
+            assert !both_ways(store, text, picked, 2 - picked).contains(" at ")
         }
     }
 }
@@ -501,7 +597,7 @@ test "shortcuts: time runs out at the same look at the clock, whichever way the 
 test "shortcuts: there has to be room for a key before it's copied" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // The longest keys that are picked, a byte more, and the longest that fit in a row. How many bytes apart the limits are, and how many there are.
-        for (first, second, is_picked, step, steps) in [(900u64, 92u64, true, 97u64, 400u64), (900, 93, false, 97, 400), (1_048_576, 60_000, false, 125_007, 80)] {
+        for (first, second, is_picked, step, steps) in [(900u64, 124u64, true, 97u64, 400u64), (900, 125, false, 97, 400), (1_048_576, 60_000, false, 125_007, 80)] {
             let store = store_with("create table T (n int, w text, v text)")?
             defer MemoryStore.release(move store)
             let s = store.schema()
