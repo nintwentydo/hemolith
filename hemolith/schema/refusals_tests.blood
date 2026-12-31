@@ -553,6 +553,55 @@ priv fn work_name(work: Work) -> str {
     }
 }
 
+test "a table can be expected in one list and made in a later one" {
+    let link = table("Trip", [field("to", .Reference(["Stop"]))])
+    // It isn't there yet, and nothing makes it in this list.
+    assert code_of(try apply(Schema.new(), [link.clone()], 0)) == "unknown_table"
+    let waiting = apply(Schema.new(), [.ExpectTable("Stop"), link.clone()], 0)?
+    assert waiting.steps.is_empty()
+    let stop: view Table = waiting.schema.tables[0]
+    assert stop.name == "Stop" && stop.version == 0 && stop.fields.is_empty()
+    // Another list can come first, and the number stays the same.
+    let between = apply(waiting.schema, [table("Bus", [field("seats", .Int)])], 0)?.schema
+    let made = apply(between, [table("Stop", [field("name", .Text)])], 0)?
+    assert made.steps.is_empty() && made.schema.tables[0].version == 1 && made.schema.tables[0].number == stop.number
+    assert print(made.schema)?.contains("create table Stop")
+    assert load(save(made.schema)?)?.tables.len() == 3
+    // A new table has nothing to lose or to rewrite, whatever else is in the list that makes it.
+    let stop_with: Vec<Change> = [table("Stop", [field("name", .Text), field("n", .Int)]), .CreateIndex { table: "Stop", index: index(["n"]) }, .AddUnique { table: "Stop", unique: unique(["name"]) }, .AddField { table: "Stop", field: field("m", .Int) }]
+    assert apply(between, stop_with, 0)?.steps.is_empty()
+    assert apply(between, [table("Stop", [field("name", .Text)]), .DropTable("Trip"), .DropTable("Stop")], 0)?.steps.len() == 1
+    // In one list with everything else, it makes no difference.
+    let (at_once, plain) = (apply(Schema.new(), [.ExpectTable("Stop"), table("Stop", [field("name", .Text)]), link.clone()], 0)?, apply(Schema.new(), [table("Stop", [field("name", .Text)]), link], 0)?)
+    assert save(at_once.schema)? == save(plain.schema)?
+}
+
+test "a table that's only expected can't be used, saved or loaded" {
+    let link = table("Trip", [field("to", .Reference(["Stop"]))])
+    let waiting = apply(Schema.new(), [.ExpectTable("Stop"), link], 0)?.schema
+    let uses: Vec<(Change, str)> = [
+        (.RenameTable { table: "Stop", to: "Halt" }, "unknown_table"), (.DropTable("Stop"), "unknown_table"), (.AddField { table: "Stop", field: field("n", .Int) }, "unknown_table"),
+        (.AddCheck { table: "Stop", check: check("1 = 1") }, "unknown_table"), (.AddUnique { table: "Stop", unique: unique(["to"]) }, "unknown_table"), (.CreateIndex { table: "Stop", index: index(["to"]) }, "unknown_table"),
+        // The name is taken for anything else.
+        (.RenameTable { table: "Trip", to: "Stop" }, "table_taken"), (.CreateType { name: "Stop", choices: ["a"] }, "table_taken"), (.ExpectTable("Stop"), "table_taken"), (.ExpectTable("Trip"), "table_taken"),
+        (.ExpectTable("select"), "reserved_name"),
+    ]
+    for i in 0..uses.len() {
+        let said = code_of(try apply(waiting, [uses[i].0.clone()], 0))
+        if said != uses[i].1 { dbg("Use $i: $said") }
+        assert said == uses[i].1
+    }
+    // It isn't suggested either.
+    let .Err(e) = try apply(waiting, [.DropTable("Stopp")], 0) else { assert false; return }
+    assert !e.message().contains("'Stop'") && !e.message().contains("Stop,")
+    let .Err(unsaved) = try save(waiting) else { assert false; return }
+    assert unsaved.code() == "impossible"
+    // The way back is taken as soon as it's named, so the new table can't have a field with that name.
+    let back = NewField { name: "to", kind: .Reference(["Stop"]), inverse: .Some("trips") }
+    let named = apply(Schema.new(), [.ExpectTable("Stop"), table("Trip", [back])], 0)?.schema
+    assert code_of(try apply(named, [table("Stop", [field("trips", .Int)])], 0)) == code_of(try apply(Schema.new(), [table("Stop", [field("trips", .Int)]), table("Trip", [NewField { name: "to", kind: .Reference(["Stop"]), inverse: .Some("trips") }])], 0))
+}
+
 test "each change says what it needs doing to saved rows" {
     assert work_for([.RenameTable { table: "Shipment", to: "Trip" }])? == ""
     assert work_for([.RenameField { table: "Shipment", field: "number", to: "n" }])? == ""

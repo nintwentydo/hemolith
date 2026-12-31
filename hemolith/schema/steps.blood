@@ -41,6 +41,8 @@ priv fn find_steps(old: Schema, d: Draft) -> Vec<Step> {
     let steps: Vec<Step> = []
     for i in 0..old.tables.len() {
         let was = old.tables[i]
+        // A table that was only expected never had a row, so it's like any other new one.
+        if was.version == 0 { continue }
         if d.schema.table(was.number) is .Some(now) {
             lost_and_moved(old, d, was, now, mut steps)
             new_demands(old, d, was, now, mut steps)
