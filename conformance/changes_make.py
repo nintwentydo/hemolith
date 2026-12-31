@@ -31,8 +31,11 @@ NEVER_WORKS = {"any other type"}
 # What a field with each type can become. Any other type only becomes itself.
 TYPE_CHANGES = {"int": ("int to decimal", "int to float", "a type to itself"), "decimal": ("decimal to int", "decimal to decimal"),
                 "enum": ("enum to enum",), "row": ("reference to reference",)}
-# What can spoil a value or put it right. Several of these in a list show which one a refusal blames.
-BLAMED = ("drop optional", "drop optional", "set optional", "drop value", "rename value", "alter type drop value", "enum to enum", "reference to reference")
+# After a refusal with this code, what can give the list another problem of the same sort. Several of them show which one it's about.
+MORE_OF = {"does_not_fit": ("drop optional", "drop optional", "set optional", "drop value", "rename value", "alter type drop value", "enum to enum",
+                            "reference to reference"),
+           "unique_clash": ("add unique", "add unique", "add unique", "a type to itself", "int to decimal", "enum to enum", "add between"),
+           **dict.fromkeys(("check_failed", "divide_by_zero", "inexact", "number_overflow"), ("add check", "add check", "drop check", "int to decimal"))}
 
 
 TYPES = {"Stage": ("open", "paid", "done"), "Grade": ("b", "a")}       # the two lists of choices generate.py uses
@@ -72,7 +75,7 @@ class Maker(generate.Maker):
         self.simple, self.done, self.spoilt, self.next = simple, Counter(), Counter(), []
         self.last, self.stay = None, False      # the table and field that changed last, and whether the next change is about them too
         self.retyped = False    # whether that field is new, or has just got another type
-        self.unfit = False      # whether the list already has a value that doesn't fit
+        self.trouble = None     # the code the list is refused with so far
 
     def case(self):
         tables, rows = self.data()
@@ -152,7 +155,7 @@ class Maker(generate.Maker):
         """One request, the kinds of its changes, which one got it refused, and the code."""
         request, kinds, culprit, code, state = (), (), None, None, None
         start = self.shape, self.rows
-        way_out, self.next, self.unfit = None, [], False
+        way_out, self.next, self.trouble = None, [], None
         for _ in range(self.pick([1, 1, 2, 2, 3, 4, 5])):
             new = way_out or self.next and self.next.pop(0)
             new, kind = (new, kind_of(new, self.shape)) if new else self.statement()
@@ -172,7 +175,7 @@ class Maker(generate.Maker):
             what = new.edits[0].what if isinstance(new, s.Alter) else ""
             self.retyped = what in ("type", "add column") or self.retyped and what.startswith("rename")
             self.last = self.touched(new) or self.last
-            self.rows, self.unfit = self.rows_after(rows), found == "does_not_fit"
+            self.rows, self.trouble = self.rows_after(rows), found
             way_out = found and kind and kind == culprit and self.chance(0.4) and self.undo(new) or None
             if found and not way_out and self.chance(0.5):      # Otherwise it can have two things wrong with its rows.
                 break
@@ -240,8 +243,9 @@ class Maker(generate.Maker):
         in one field, so the next one often stays with the last."""
         kinds, self.stay = list(KINDS), self.last is not None and self.last[0] in self.model and self.chance(0.3)
         first = ()
-        if self.unfit and self.last and self.last[0] in self.model and self.chance(0.7):
-            self.last, self.stay, first = (self.last[0], None), True, BLAMED
+        if self.trouble in MORE_OF and self.last and self.last[0] in self.model and self.chance(0.7):
+            # Values that don't fit go by table first, so another table would only hide which change it was.
+            self.last, self.stay, first = (self.last[0], None), self.trouble == "does_not_fit", MORE_OF[self.trouble]
         elif self.stay and self.retyped and self.chance(0.6):
             first = TYPE_CHANGES.get(self.model[self.last[0]].fields.get(self.last[1], ("",))[0], ("a type to itself",))
         while kinds:
@@ -409,7 +413,8 @@ class Maker(generate.Maker):
         roll = self.rng.random()
         if kind[0] in ("int", "decimal") and roll < 0.3:
             signs = "+-*" if self.simple else "+-*//"        # Postgres rounds a division, and Hemolith refuses to.
-            made = t.Arithmetic(0, 0, name(word), ((self.pick(signs), name(self.pick(numbers))),))
+            other = name(self.pick(numbers)) if self.simple or self.chance(0.6) else lit("number", self.pick("0379"))
+            made = t.Arithmetic(0, 0, name(word), ((self.pick(signs), other),))
             return t.Compare(0, 0, self.pick(["<", ">", "!=", ">="]), made, lit("number", self.pick(["0", "1", "-3", "10"])))
         if roll < 0.4:
             return t.Logic(0, 0, self.pick(["and", "or"]), (t.IsNull(0, 0, name(word), self.chance(0.5)), self.simple_rule(word, kind)))
@@ -445,7 +450,8 @@ class Maker(generate.Maker):
         return table and self.edit(table, "rename to", to=table.name if self.chance(0.05) else self.new_word(TABLES, self.model))
 
     def make_add_column(self):
-        table = self.table()
+        # A new field without a value is fine in a table with no rows.
+        table = (self.chance(0.15) and self.table(lambda x: not self.rows.get(x.name))) or self.table()
         if not table:
             return None
         word = self.new_field_name(table)
@@ -457,7 +463,7 @@ class Maker(generate.Maker):
         else:
             f = replace(self.scalar_field(word), unique=self.chance(0.12))
             kind = Shape().kind(table, f)
-            if not f.default and not f.optional and self.chance(0.7):
+            if not f.default and not f.optional and self.chance(0.7 if self.rows.get(table.name) else 0.2):
                 f = replace(f, default=self.default(kind))
             if self.chance(0.25) and kind[0] != "json":
                 f = replace(f, checks=((self.simple_rule(word, kind), 0),))

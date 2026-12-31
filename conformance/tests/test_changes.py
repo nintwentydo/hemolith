@@ -264,14 +264,17 @@ class Shrinking(unittest.TestCase):
         found = out[:out.index(" requests: ")]
         self.assertRegex(found, r"^=== Found by changes.py with seed 1, in case \d+\n# Request \d+: The r")
         self.assertEqual(found.count("--- ask"), 1, found)
-        self.assertRegex(found, r"--- refuse unique_clash\nmisfits \w+ 1 @\w+\+@\w+\n")
+        self.assertRegex(found, r"--- refuse unique_clash\nmisfits \w+ 1 @\w+\+\S+\n")
         self.assertTrue(out.endswith("\n1 differed\n"), out[-200:])
 
     def test_nothing_empty_is_left_behind(self):
-        made = case("alter table Item add unique (n)", "create type Stage as enum ('a')")
+        made = case("alter table Item add unique (n)", "create type Stage as enum ('a')", f"insert into Item set id = '{generate.row_id(9)}', n = 1")
         for smaller in cuts(made):
             self.assertTrue(smaller.requests)
             t.parse(smaller.text.replace("\n\n", ";"))
+            # Without its ID, two programs would each make another one.
+            self.assertNotIn("insert into Item set n", smaller.text)
+            self.assertNotRegex(smaller.text, "insert into Item *(;|$)")
 
     def test_a_case_becomes_a_question_with_no_reason(self):
         text = as_question(case("alter table Item alter column size type int", "alter table Item add column c int default 2"), "It differs.", 1, 2)

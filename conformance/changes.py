@@ -26,6 +26,7 @@ from conformance.databases import SqlError  # noqa: E402
 from conformance.generate import Different, blockers_fit, columns, in_the_way, loose, nodes, saved, show_answer, shrink  # noqa: E402
 from conformance.reader import BadQuestion, Codes  # noqa: E402
 from conformance.reference import structure_text as s  # noqa: E402
+from conformance.reference import text as t  # noqa: E402
 from conformance.reference.database import Database, reply  # noqa: E402
 from conformance.reference.serve import cap_memory  # noqa: E402
 from conformance.shape import Shape, atoms, is_change  # noqa: E402
@@ -193,12 +194,14 @@ class Checks(generate.Checks):
 
 
 def cuts(case):
-    """Smaller cases, for `shrink`. One with an empty list in it isn't a request any more."""
-    def empty(tree):
+    """Smaller cases, for `shrink`. One with an empty list in it isn't a request any more. An insert has to keep its ID, because
+    two programs would each make another one, and that looks like a mistake."""
+    def broken(tree):
         return isinstance(tree, s.Alter) and not tree.edits or isinstance(tree, s.CreateType) and not tree.choices or \
-            isinstance(tree, s.Edit) and tree.what in ("add unique", "drop unique") and not tree.names
+            isinstance(tree, s.Edit) and tree.what in ("add unique", "drop unique") and not tree.names or \
+            isinstance(tree, t.Insert) and "id" not in [field for field, *_ in tree.sets]
     for new in generate.smaller_cases(case):
-        if new.requests and not any(map(empty, nodes((new.tables, new.request)))):
+        if new.requests and not any(map(broken, nodes((new.tables, new.request)))):
             yield new
 
 
