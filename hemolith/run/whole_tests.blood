@@ -52,8 +52,9 @@ test "whole: it says which of the rows is the first to break a rule, and one tha
     }
 }
 
-priv fn is_refused(request: hemolith.query.Request, text: [u8], known: Structure) -> bool needs { std.sys.Clock } {
-    let _ = check(request, text, known, Params.new(), 0, anything) catch { _ => return true }
+/// Whether it's too much for one request.
+priv fn is_too_much(request: hemolith.query.Request, text: [u8], known: Structure) -> bool needs { std.sys.Clock } {
+    let _ = check(request, text, known, Params.new(), 0, anything) catch { why => return why.kind is .WorkLimit }
     false
 }
 
@@ -68,8 +69,24 @@ test "whole: a structure that took many requests to make can be read in one go" 
         }
         let empty = Structure.unknown()
         let request = hemolith.query.parse_structure(text)?
-        assert is_refused(request, text, empty)
+        assert is_too_much(request, text, empty)
         let whole = check_whole(request, text, empty)?
         assert whole.schema().enums().len() == 12
+    }
+}
+
+test "whole: rules that took many requests to make can all be used at once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let choices = std.text.join(["'$i'" for i in 0u64..6_000], ", ")
+        let text = "create type E as enum ($choices); create table T (e E"
+        // The numbers only make each rule another one.
+        for i in 0u64..12 { text.push(", check (e in ($choices) or $i = 100)") }
+        text.push(")")
+        let empty = Structure.unknown()
+        let request = hemolith.query.parse_structure(text)?
+        assert is_too_much(request, text, empty)
+        let whole = check_whole(request, text, empty)?
+        let known = Structure { id: Structure.unknown().id, schema: whole.schema().to_owned() }
+        assert !table_rules(known, 1)?.is_empty()
     }
 }
