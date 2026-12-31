@@ -379,17 +379,21 @@ priv fn hear_failure(store: MemoryStore, error: ChangeError, may: Need -> bool) 
 /// gets to know that.
 test "the ID in a reference never leads to a table that the login can't read" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        for secret in ["x", "x".repeat(50_000)] {
-            let store = store_with("create table Payroll (secret text); create table Person (name text, age int, badge references Payroll optional);
+        for (secret, tables, change) in [
+            ("x", "Payroll", "update Person set age = 31 where name = 'Bo'"), ("x".repeat(50_000), "Payroll", "update Person set age = 31 where name = 'Bo'"),
+            // Any change makes it wonder whether a row is still there, even one in a table with no references.
+            ("x", "Payroll", "insert into Shop set n = 1"), ("x", "Payroll | Shop", "insert into Shop set n = 1"), ("x", "Shop | Payroll", "update Person set age = 31 where name = 'Bo'"),
+        ] {
+            let store = store_with("create table Payroll (secret text); create table Shop (n int); create table Person (name text, age int, badge references $tables optional);
                 insert into Payroll set secret = '$secret'; insert into Person set name = 'Bo', age = 30, badge = one(Payroll where secret != '')")?
             defer MemoryStore.release(move store)
-            let person = number_of_table(store.schema(), "Person")
+            let (person, shop) = (number_of_table(store.schema(), "Person"), number_of_table(store.schema(), "Shop"))
             let watch = new_watch()
             defer end_watch(move watch)
-            let text = "update Person set age = 31 where name = 'Bo'; select badge.id as id, name from Person where badge.id is not null"
+            let text = "$change; select badge.id as id, name from Person where badge.id is not null"
             let limits = Limits { memory: 20_000, ..PLENTY }
-            let said = refused_code(try send_watched(store, watch, text, limits, { need => need.table == person }))
-            if said != "changed 1" { dbg("${secret.len()} bytes: $said") }
+            let said = refused_code(try send_watched(store, watch, text, limits, { need => need.table == person || need.table == shop }))
+            if said != "changed 1" { dbg("${secret.len()} bytes, $tables, $change: $said") }
             assert said == "changed 1"
             assert calls_of(watch, .Find) == 0 && rows_of(watch, .Get) == 0
         }

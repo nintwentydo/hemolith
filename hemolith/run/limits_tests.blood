@@ -712,6 +712,9 @@ test "naming a long parameter again, or setting it again, copies nothing" {
         params.set("words", .Text("a".repeat(long)))
         params.set("json_text", .Text("\"${"a".repeat(long - 2)}\""))
         params.set("json", .Json("\"${"a".repeat(long - 2)}\""))
+        // An object that a sender can't tell from a row.
+        let id = "a".repeat(long - 21)
+        params.set("either", .RowOrJson { table: "T", id: id.clone(), json: "{\"table\":\"T\",\"id\":\"$id\"}" })
         params.set("hex", .Text("ab".repeat(long / 2)))
         params.set("exact", .Exact(.Text("a".repeat(long))))
         params.set("exact_bytes", .Exact(.Bytes([7u8 for _ in 0..long])))
@@ -719,6 +722,7 @@ test "naming a long parameter again, or setting it again, copies nothing" {
             ("words = $$words", long),
             ("words = $$exact", long),
             ("j = $$json", long),
+            ("j = $$either", long),
             // The text, and the JSON that it's read as.
             ("j = $$json_text", long * 2),
             // Two letters stand for each byte.

@@ -267,6 +267,20 @@ test "a row that came with its table can be shown, counted and grouped with noth
     }
 }
 
+test "an ID with its table gives the right name, whatever order the tables are written in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Ant (n int); create table Bee (n int); create table Cat (n int); create table Dog (n int);
+            create table Tag (n int, one references Dog | Ant | Cat optional, two references Cat | Bee optional);
+            insert into Ant set id = '${uid(1).text()}', n = 1; insert into Bee set id = '${uid(2).text()}', n = 1; insert into Cat set id = '${uid(3).text()}', n = 1; insert into Dog set id = '${uid(4).text()}', n = 1;
+            insert into Tag set n = 1, one = one(Ant), two = one(Bee); insert into Tag set n = 2, one = one(Dog), two = one(Cat); insert into Tag set n = 3, one = one(Cat)")?
+        defer MemoryStore.release(move store)
+        let (ant, bee, cat, dog) = ("Ant:${uid(1).text()}", "Bee:${uid(2).text()}", "Cat:${uid(3).text()}", "Dog:${uid(4).text()}")
+        assert say(store, "select one.id as x, two.id as y from Tag order by n", Params.new(), anything) == "changed 0 x, y | $ant, $bee | $dog, $cat | $cat, null"
+        assert say(store, "select two.id as y, one.id as x from Tag order by n", Params.new(), anything) == "changed 0 y, x | $bee, $ant | $cat, $dog | null, $cat"
+        assert say(store, "select list(one.id, two.id from Tag order by n) as l from Ant", Params.new(), anything) == "changed 0 l | [$ant/$bee, $dog/$cat, $cat/null]"
+    }
+}
+
 test "an object that could be a row or JSON is JSON in a JSON field, and a row everywhere else" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with(every_type())?
