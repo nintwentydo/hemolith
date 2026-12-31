@@ -166,8 +166,8 @@ pub struct StartError { pub message: str }
 priv const TURNING_AWAY: u64 = 4
 /// Those, the one that calls `upkeep`, the one that writes the log, and the one that ends the program when stopping takes too long.
 priv const OTHER_THREADS: u64 = TURNING_AWAY + 3
-/// The one that calls [[serve]], and room for a few that the program around it has, such as those that look after the databases.
-priv const THREADS_BESIDES: u64 = 8
+/// The one that calls [[serve]], and room for the ones that the program around it has, such as those that look after the databases.
+priv const THREADS_BESIDES: u64 = 24
 
 /// What every connection shares.
 priv struct Shared {

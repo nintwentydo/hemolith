@@ -21,11 +21,21 @@ linear enum Job {
     Finish { number: u32, open: Vec<std.sync.Shared<Opened>>, is_removed: bool },
 }
 
-/// Looks after every database until [[Engine.stop]], and then clears their logs. Run it on a few threads, so that one slow disk doesn't
-/// hold up the others. The small database isn't one of them. See [[Engine.look_after_own]].
-pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+/// How many keepers work at once. With more than one, a slow disk doesn't hold up the other databases.
+pub const KEEPERS_AT_ONCE: u64 = 4
+/// A keeper that has been at one job for this long doesn't count as working, because its disk may never answer. Another takes its place.
+priv const STUCK_NS: u64 = 2_000 * MS
+/// How often a keeper that isn't needed looks whether it is.
+priv const SPARE_NS: u64 = 100 * MS
+
+/// Looks after every database until [[Engine.stop]], and then clears their logs. Run it on a few threads, and give each its own `rank`,
+/// from 0. The first [[KEEPERS_AT_ONCE]] work all the time. The rest are spare: one more works for each that's stuck, so a disk that
+/// hangs for many databases doesn't keep everybody from the healthy ones. The small database isn't one of them. See
+/// [[Engine.look_after_own]].
+pub fn Engine.look_after(e: Engine, rank: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     while !e.is_stopping.load(.Acquire) {
         let now = std.sys.Clock.now()
+        if !e.is_needed(rank, now) { std.sys.Clock.sleep(std.time.nanos(SPARE_NS)); continue }
         match move e.next_job(now) {
             .Wait(ns) => std.sys.Clock.sleep(std.time.nanos(std.num.clamp(ns, MS, UPKEEP_NS / 2))),
             .Upkeep { number, open } => {
@@ -40,7 +50,18 @@ pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.
             },
         }
     }
-    e.clear_logs()
+    if e.is_needed(rank, std.sys.Clock.now()) { e.clear_logs() }
+}
+
+/// Whether a keeper with this rank should work now. It's always so for the first few, and for one more for each that's stuck.
+priv fn Engine.is_needed(e: Engine, rank: u64, now: u64) -> bool {
+    if rank < KEEPERS_AT_ONCE { return true }
+    let stuck: u64 = e.places.all.with { mut all =>
+        let n: u64 = 0
+        for i in 0..all.len_linear() { if all[i].is_claimed && now.saturating_sub(all[i].claimed_at) >= STUCK_NS { n += 1 } }
+        n
+    }
+    rank < KEEPERS_AT_ONCE + stuck
 }
 
 /// Moves what's in each database's log into its data file, so that the next start has next to nothing to read. That start would do the
@@ -132,7 +153,8 @@ priv const MOST_NOTES: u64 = 20
 /// Something that happened, and when it was first told.
 struct Note { text: str, told: Option<u64> }
 
-fn Engine.note(e: Engine, text: str) {
+/// Leaves something for the server's log.
+pub fn Engine.note(e: Engine, text: str) {
     e.notes.with { mut all => if all.len() < MOST_NOTES { all.push(Note { text: text.clone(), told: .None }) } }
 }
 

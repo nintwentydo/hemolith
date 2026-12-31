@@ -11,7 +11,7 @@ Apps talk to Hemolith over HTTP/1.1, with JSON both ways. Any language with an H
 | `/query` | `POST` | Any request in the query language |
 | `/structure` | `POST` | The same, for long texts with only structure commands in them |
 | `/manage` | `POST` | [Users, roles and databases](users.md) |
-| `/health` | `GET` | `{"status":"up"}`, or `{"status":"partly_up"}` while some database can't be used. It needs no login. |
+| `/health` | `GET` | `{"status":"up"}`, or `{"status":"partly_up"}` while the server knows of a database that can't be used. It needs no login. |
 
 ## Logging in
 
