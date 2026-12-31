@@ -1454,7 +1454,8 @@ def bodies_cost_what_is_counted(server, ann):
     for name, names in {"131,000 names": many, "one long name that's written out": ["\n" + "x" * (MB - 100)]}.items():
         value = json.dumps(dict.fromkeys(names, 1), separators=(",", ":")).encode()
         body = query("who", parameters={"a": {"json": "here"}}).replace(b'"here"', value)
-        with Server(server.program) as fresh:
+        # Linux counts what a process has for each processor by itself, and what it says can be some MB out if the threads are on several.
+        with Server(server.program, before=["taskset", "-c", str(random.choice(sorted(os.sched_getaffinity(0))))]) as fresh:
             c, h = fresh.client(timeout=30), Hanging(fresh)
             h.next_hangs("run")
             before, got = fresh.memory_now(), []
