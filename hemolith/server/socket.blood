@@ -149,6 +149,6 @@ priv fn shrink(mut c: Conn) {
         c.rx = kept
     }
     if c.tx.cap() > 2 * READ_BYTES && c.tx.is_empty() { c.tx = std.bytes.Bytes.with_capacity(4096) }
-    // A user's name can be nearly as long as the headers, and every connection has one of these.
+    // Every connection has one of these, so a long line mustn't leave a big one behind.
     if c.line.cap() > MOST_LINE_KEPT { c.line = std.bytes.Bytes.new() }
 }
