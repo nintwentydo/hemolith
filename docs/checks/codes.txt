@@ -735,7 +735,7 @@ never: when a database is opened, a client gets database_unavailable or not_save
 never: it only happens when a database is opened or made. A client gets database_unavailable or not_saved, with this in its words.
 --- too_many_sessions, no_seats
 never: it's sent as too_busy.
---- stopped
+--- stopped, sort_stopped
 never: the server sends its own reason in its place.
 --- log_stopped
 never: it's sent as database_stopped or database_unavailable.

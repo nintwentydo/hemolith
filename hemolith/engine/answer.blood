@@ -116,13 +116,12 @@ priv fn try_until_done(o: Opened, mut s: hemolith.tables.Session, asked: Asked, 
 /// Fails if there really was a reason to leave off, which is what `send` says right after it. If there was none, the hint was for an earlier
 /// request, and this one has to start again. This gives what to say if there's no time left for that.
 priv fn without_reason(e: hemolith.run.Error, move reason: Option<hemolith.wire.Error>) -> hemolith.wire.Error fails { hemolith.wire.Error } {
-    let is_over = reason.is_some()
-    let said = move reason ?? hemolith.wire.Error.new(.Limit, "out_of_time", e.message)
-    // Only `run` knows whether an earlier copy of a write could have been saved.
-    if e.maybe_done { said = hemolith.wire.Error.new(.Broken, said.code, e.message).with_maybe_done() }
-    if is_over { fail said }
-    said
+    if move reason is .Some(why) { fail why }
+    hemolith.wire.Error.new(.Limit, "out_of_time", e.message)
 }
+
+/// Whether `run` only left off, and surely changed nothing. If it can't tell, starting again could make a write twice.
+priv fn left_off(e: hemolith.run.Error) -> bool { e.kind is .Stopped && !e.maybe_done }
 
 /// After a change to the structure is saved, and before anyone hears about it. If this can't read it, the next request does it.
 priv fn learn_now(o: Opened, mut s: hemolith.tables.Session) needs { std.sys.Fs } {
@@ -146,7 +145,7 @@ priv fn try_once(m: hemolith.tables.Moment, asked: Asked, mut known: hemolith.ru
         answer.set_only_reads()
         // The whole read runs before `send` is called again, so one whose client has already gone mustn't begin.
         give_up_if_nobody_waits(mut answer, send)?
-        let found = hemolith.run.read_request(q, mut known, { need => may(asked, need) }) catch { e => if e.kind is .Stopped { return .LeftOff(e) } else { fail refuse(asked, e) } }
+        let found = hemolith.run.read_request(q, mut known, { need => may(asked, need) }) catch { e => if left_off(e) { return .LeftOff(e) } else { fail refuse(asked, e) } }
         write_rows(found, mut answer, send)?
         answer.finish()?
         tell(send(mut answer))?
@@ -208,7 +207,7 @@ priv fn write(asked: Asked, q: hemolith.run.Question, mut known: hemolith.run.St
             // An answer to something that wasn't saved.
             answer = hemolith.wire.AnswerWriter.new()
             match e.kind {
-                .Stopped => match move why_not { .Some(why) => fail why, .None => .LeftOff(e) },
+                .Stopped if left_off(e) => match move why_not { .Some(why) => fail why, .None => .LeftOff(e) },
                 .SchemaChanged => .StartAgain(refuse(asked, e)),
                 _ => fail refuse(asked, e),
             }
@@ -245,7 +244,7 @@ priv fn write_once(asked: Asked, key: hemolith.run.WriteKey, mut known: hemolith
             match move made {
                 .Ok(bytes) => bytes,
                 .Err(e) => {
-                    if e.kind is .Stopped { return .LeftOff(e) }
+                    if left_off(e) { return .LeftOff(e) }
                     if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }
                     fail refuse(asked, e)
                 },
@@ -300,6 +299,7 @@ priv fn not_kept(why: hemolith.run.ChangeError) -> hemolith.wire.Error {
     match why {
         .BadWriteId => hemolith.wire.write_id_too_new("The time in this write_id is more than a day ahead of the server's clock. Check the clock that made it."),
         .Failed(e) if e.code == "disk_full" => hemolith.wire.disk_full("The disk is full, so this refusal couldn't be saved. This try changed nothing.").with_maybe_done(),
+        .Failed(e) if e.code == "damaged_reply" => hemolith.wire.Error.new(.Broken, e.code, "This write came before, but its saved reply is damaged, so nobody knows how it went. Look at the data before you try again. Not finding the change doesn't prove that it never happened.").with_maybe_done(),
         .Failed(e) | .MaybeSaved(e) => hemolith.wire.Error.new(.Broken, e.code, "The storage couldn't save this refusal, so nobody knows whether an earlier copy of this write was made. Send it again with the same ID.").with_maybe_done(),
         _ => hemolith.wire.Error.new(.Broken, "not_kept", "The storage refused to save this refusal. Send it again with the same ID.").with_maybe_done(),
     }
