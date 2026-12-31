@@ -55,7 +55,9 @@ use its figures.
 - **One database that fails doesn't stop the others.** See below.
 - **It can be stopped at any time.** The databases stay level, so what's finished can be compared. The page is written again after every turn, and a
   stop loses one turn at most. With `final` that's up to 40 minutes, warming up included. The same command goes on from there.
-- **It ends with `ALL DONE`,** and with exit code 1 if anything failed.
+- **It ends with `ALL DONE`,** and with exit code 1 if anything failed or any result is void.
+- **One command says how it went:** `python3 bench/bench.py outcome --results FOLDER`. It says whether the run finished, then lists everything that failed
+  and every void result, with the reason. Its exit code is 0 only if the run finished and all of it is right.
 - **Nothing can hang for ever.** Every command has a time limit, far above what it has ever needed.
 - **It has its folder to itself.** A second run in the same `--work` folder refuses to start, and so does one that would take over a container in use.
 
@@ -75,6 +77,10 @@ A failure also decides which figures can be shown. These are void, whatever thei
 - figures for a workload that the database couldn't answer every question of
 - write figures, if we couldn't show that every commit was flushed
 - figures from another build of the server than the newest ones
+- a figure whose own run had a wrong answer, a write that got lost, or a write that nobody knows the outcome of
+
+A void result shows no figures anywhere on the page. It says **void**, and why. That's the same for every database, because a mistake in our client can
+do it too.
 
 A workload that fails while it shares a server with others is tried once more by itself, so one bad workload can't take good ones with it. A server that
 doesn't start three times in a row isn't tried again on that size.

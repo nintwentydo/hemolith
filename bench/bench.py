@@ -3,7 +3,7 @@
 
     python3 bench/bench.py all --size small --preset first
 
-Each step can also run alone: build, gen, answers, load, check, safety, clone-test, plant, time, report, compare.
+Each step can also run alone: build, gen, answers, load, check, safety, clone-test, plant, time, report, outcome, compare.
 A step that has already finished is skipped, unless something it depends on has changed or you pass --again. See README.md.
 """
 
@@ -1082,8 +1082,14 @@ class Bench:
             for w in left:
                 self.failed("time", db, Trouble("wasn't tried", "the server didn't start three times in a row"), w)
                 bad.add(db["name"])
-        if bad:
-            raise SomeFailed(f"timing failed for {', '.join(sorted(bad))}")
+        # A wrong answer or a lost write leaves a result, but nobody may take it for one, and the run mustn't end as if all went well.
+        paths = [self.result_path(db, w) for db in ready for w in self.workloads(db=db)]
+        void = void_results([read_json(p) for p in paths if os.path.exists(p)])
+        for line in void:
+            say(f"VOID: {line}")
+        if bad or void:
+            raise SomeFailed("; ".join(filter(None, [f"timing failed for {', '.join(sorted(bad))}" if bad else "",
+                                                     f"{len(void)} results are void, and they're listed above" if void else ""])))
 
     def timed(self, db, workload):
         """Is there already a result worth keeping?"""
@@ -1399,8 +1405,13 @@ def do_all(args, sizes, timing=True):
     state["finished"] = now().isoformat(timespec="seconds")
     write_json(path, state)
     do(args, "report", sizes[0])
-    say("ALL DONE, and everything worked" if not state["failed"] else f"ALL DONE, but these had failures: {'; '.join(state['failed'])}. The results page says what they were")
-    return not state["failed"]
+    lines, good = outcome(os.path.dirname(path)) if timing else ([], True)  # older results say nothing about a run that only prepares
+    for line in lines[1:]:
+        say(line)
+    good = good and not state["failed"]
+    say("ALL DONE, and everything worked" if good else f"ALL DONE, but not everything is right{'. These steps had failures: ' if state['failed'] else ''}{'; '.join(state['failed'])}. "
+        "The results page says what's wrong")
+    return good
 
 
 @contextlib.contextmanager
@@ -2018,6 +2029,24 @@ def shaky(m):
             or m.get("errors", 0) > 0 or m.get("timeouts", 0) > 0)
 
 
+def void_results(files):
+    """The results that nobody may use, and why: one line for each database and workload."""
+    out = []
+    for f in files:
+        why = {}
+        for m in f["measurements"]:
+            for note in m["notes"].split("; "):
+                if note.startswith("void: "):
+                    why.setdefault(note.removeprefix("void: "), []).append(str(m["clients"]))
+        if why:
+            off = (f.get("balance") or {}).get("off_by")
+            name = f["label"] + "".join(f" with {o}" for o in f.get("options") or [])
+            out.append(f"{f['size']}, {name}, {f['workload']}: "
+                       + "; ".join(n + ("" if len(clients) == len(f["measurements"]) else f" with {' and '.join(clients)} clients") for n, clients in why.items())
+                       + (f". Counts are off by {', '.join(f'{v} {k}' for k, v in off.items())}" if off else ""))
+    return out
+
+
 def summary(files, spec):
     """One row for each workload. `~` marks an unsteady result, and a void one shows no number."""
     names = [d for d in spec["databases"] if d["is_database"]]
@@ -2242,6 +2271,9 @@ def render(folder, spec, now):
                 name = f["label"] if f["is_database"] else f"*{f['label']}*"
                 if f.get("options"):
                     name += " with " + ", ".join(f"`{o}`" for o in f["options"])
+                if "void" in x["notes"]:  # no number here, or someone will copy it
+                    out.append(f"| {name} | {x['clients']} | **void** |" + " – |" * 9 + f" {x['notes']} |")
+                    continue
                 server = "–" if f["embedded"] or f["database"] == "noop" else f"{mean('server_cores'):.1f}"
                 out.append(
                     f"| {name} | {x['clients']} | {rate(statistics.median(r['per_second'] for r in x['repeats']))} | {100 * spread(x):.0f}% | "
@@ -2285,7 +2317,27 @@ def how_whole(folder, everything):
         out += ["**What went wrong.** Each of these was left out, or is void below:", ""]
         out += [f"- {x['size']}, {x['label'] + ', ' if x['label'] else ''}{x['step']}{', ' + x['workload'] if x['workload'] else ''}: "
                 f"{'it ' if x['label'] else ''}**{x['kind']}**" + (f". {one_line(x['why'])}" if x["why"] else "") for x in failures] + [""]
+    void = void_results([f for files, _, _ in everything.values() for f in files])
+    if void:
+        out += ["**Void results.** Something was wrong with each of these, so the tables show no figures for them:", "", *(f"- {one_line(x)}" for x in void), ""]
     return out + faults_seen(folder)
+
+
+def outcome(folder):
+    """How a whole run went, for someone who comes back to it: what to print, and whether all of it is done and right."""
+    path, bad = os.path.join(folder, "all.json"), []
+    run = read_json(path) if os.path.exists(path) else None
+    out = [f"No whole run has been started in {folder}" if not run else f"Finished at {run['finished']}" if run["finished"]
+           else f"NOT FINISHED. It started at {run['started']}. If it isn't still going, the same command carries on from there"]
+    everything = {size: results_in(os.path.join(folder, size)) for size in SIZES}
+    for size, (files, failures, _) in everything.items():
+        bad += [f"FAILED: {size}, {', '.join(filter(None, [x['label'], x['step'], x['workload']]))}: it {x['kind']}. {one_line(x['why'])}".rstrip(". ") for x in failures]
+        bad += [f"VOID: {line}" for line in void_results(files)]
+    seen = [read_json(p) for size in SIZES for p in sorted(glob.glob(os.path.join(folder, size, "fault-*.json")))]
+    seen = [f"SEEN: {x['size']}, {x['label']}, {x['step']}: it {x['kind']} at {(x.get('ended') or x['when'])[:19]}. The page has the last of its log" for x in seen]
+    good = sum(1 for files, _, _ in everything.values() for f in files) - sum(x.startswith("VOID") for x in bad)
+    out += [*bad, *seen, f"{good} results can be used" + (f", and {len(bad)} things failed or are void" if bad else ", and nothing failed")]
+    return out, bool(run and run["finished"]) and not bad
 
 
 def faults_seen(folder):
@@ -2428,7 +2480,7 @@ def compare(a, b):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    steps = ["all", "prepare", "build", "gen", "answers", "load", "check", "safety", "clone-test", "plant", "time", "report", "compare"]
+    steps = ["all", "prepare", "build", "gen", "answers", "load", "check", "safety", "clone-test", "plant", "time", "report", "outcome", "compare"]
     p.add_argument("step", choices=steps)
     p.add_argument("folders", nargs="*", help="for compare: two results folders")
     p.add_argument("--size", help="tiny, small or large, or several with commas. The usual is small, and small,large for all")
@@ -2472,6 +2524,10 @@ def main():
             p.error("compare needs two results folders")
         compare(*a.folders)
         return
+    if a.step == "outcome":
+        lines, good = outcome(Bench(argparse.Namespace(**vars(a) | {"size": SIZES[0]})).results if not a.results else a.results)
+        print(*lines, sep="\n")
+        sys.exit(0 if good else 1)
     if a.folders:
         p.error("only compare takes folders")
     sizes = (a.size or ("small,large" if a.step in ("all", "prepare") else "small")).split(",")

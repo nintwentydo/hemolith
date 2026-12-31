@@ -930,6 +930,45 @@ class Failures(unittest.TestCase):
         found = [bench.read_json(p) for p in sorted(glob.glob(os.path.join(self.dir, "small", "fault-*")))]
         self.assertEqual([(x["step"], x["database"], x["kind"], x["workload"].count(",") > 0) for x in found], [("time", "a", "stopped answering", True), ("time", "a", "stopped answering", False)])
 
+    def test_a_lost_write_or_a_wrong_answer_ends_the_step_as_a_failure(self):
+        for name in "ab":
+            for why in ("void: writes don't balance", "client was the limit; void: 2 wrong answers"):
+                b = self.loaded(self.bench(no_lock=True, db="a,b"))
+                self.runs(b, {})
+                plain, dbs = b.time_turn, {d["name"]: d for d in b.spec["databases"]}
+
+                def time_turn(turn, **how):
+                    out = plain(turn, **how)
+                    for db, ws in turn:
+                        if db["name"] == name and "insert_order" in ws:
+                            bench.write_json(b.result_path(db, "insert_order"), {
+                                "size": "small", "label": name.upper(), "workload": "insert_order", "balance": {"ok": False, "off_by": {"orders": -1}},
+                                "measurements": [{"clients": 1, "notes": ""}, {"clients": 8, "notes": why}], "depends_on": b.depends_on("time", db)})
+                    return out
+
+                b.time_turn, said = time_turn, io.StringIO()
+                with contextlib.redirect_stdout(said), self.assertRaises(bench.SomeFailed) as e:
+                    b.time()
+                self.assertIn("1 results are void", str(e.exception))
+                self.assertIn(f"VOID: small, {name.upper()}, insert_order: {why.split('void: ')[1]} with 8 clients. Counts are off by -1 orders", said.getvalue())
+                for db, w in ((d, w) for n, d in dbs.items() if n in "ab" for w in b.workloads(db=d)):  # everything else was still timed
+                    self.assertEqual(b.timed(db, w), (db["name"], w) != (name, "insert_order"))
+                for p in glob.glob(os.path.join(self.dir, "small", "time-*")):
+                    os.unlink(p)
+
+    def test_a_whole_run_with_a_void_result_is_not_a_success(self):
+        b = self.bench()
+
+        def whole():
+            with unittest.mock.patch.object(bench, "do", lambda *_: None), unittest.mock.patch.object(bench, "estimate", lambda *_: ""), \
+                    unittest.mock.patch.object(bench, "room_on_disk", lambda *_: ""), unittest.mock.patch.object(bench.Bench, "spec", b.spec):
+                return bench.do_all(b.args, ["small"])
+
+        self.assertTrue(whole())
+        with unittest.mock.patch.object(bench, "results_in", lambda raw: ([{
+                "size": "small", "label": "A", "workload": "mixed", "measurements": [{"clients": 1, "notes": "void: 1 wrong answers"}]}] if raw.endswith("small") else [], [], {})):
+            self.assertFalse(whole())
+
     def test_gives_up_on_a_server_that_never_starts(self):
         b = self.loaded(self.bench(size="large", no_lock=True, db="a,b"))
         tried = self.runs(b, {("a", w): "never started" for w in b.workloads()})
@@ -1221,6 +1260,40 @@ class Page(unittest.TestCase):
         self.assertNotIn("only a trial", top)
         self.assertNotIn("isn't finished", top)
         self.assertTrue(top.startswith("# Results\n"))
+
+    def test_a_void_result_has_no_figure_and_is_listed(self):
+        bench.write_json(self.path("all.json"), {"started": "x", "finished": "y", "failed": []})
+        lines, good = bench.outcome(self.dir)
+        self.assertTrue(good)
+        self.assertEqual(lines, ["Finished at y", "4 results can be used, and nothing failed"])
+        lost = {"ok": False, "off_by": {"orders": -1}, "read_back": {"wrong": 1}, "unknown_outcomes": 0}
+        for db in "ab":  # a lost write, for any database
+            self.timed(db, "insert_order", speed=5678, balance=lost)
+            page, (lines, good) = self.page(), bench.outcome(self.dir)
+            self.assertNotIn("5,678", page)
+            self.assertIn(f"- small, {db.upper()}, insert_order: writes don't balance. Counts are off by -1 orders", page.split("- **Machine:**")[0])
+            self.assertRegex(page, rf"\n\| {db.upper()} \| 1 \| \*\*void\*\* \|( – \|){{9}} .*void: writes don't balance.* \|\n")
+            self.assertIn(f"VOID: small, {db.upper()}, insert_order: writes don't balance. Counts are off by -1 orders", lines)
+            self.assertFalse(good)
+            self.timed(db, "insert_order")
+        self.timed("b", "order_by_id", speed=5678)
+        path = self.path("small", "time-b-order_by_id.json")
+        bench.write_json(path, (f := bench.read_json(path)) | {"measurements": [f["measurements"][0] | {"wrong": 2}]})  # a wrong answer
+        self.assertNotIn("5,678", self.page())
+        self.assertEqual(bench.outcome(self.dir), (["Finished at y", "VOID: small, B, order_by_id: 2 wrong answers",
+                                                    "3 results can be used, and 1 things failed or are void"], False))
+        self.timed("b", "order_by_id")
+        self.assertTrue(bench.outcome(self.dir)[1])
+        self.failed("time", "a", "stopped by itself", "mixed")
+        self.assertIn("FAILED: small, A, time, mixed: it stopped by itself. exit code 101", bench.outcome(self.dir)[0])
+        self.assertFalse(bench.outcome(self.dir)[1])
+
+    def test_a_run_that_was_cut_off_is_not_a_success(self):
+        self.assertFalse(bench.outcome(self.dir)[1])
+        bench.write_json(self.path("all.json"), {"started": "x", "finished": None, "failed": []})
+        lines, good = bench.outcome(self.dir)
+        self.assertIn("NOT FINISHED", lines[0])
+        self.assertFalse(good)
 
     def test_a_rehearsal_says_so_before_anything_is_timed(self):
         run = {"started": "2026-12-31T08:00:00+00:00", "finished": None, "failed": []}
