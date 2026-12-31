@@ -99,8 +99,7 @@ class Expected:
             near = [r for r in fresh.get(table, ())]
             said = json.dumps(near[0], ensure_ascii=False) if near else "nothing new"
             raise Wrong(f"{table} should have a new row {plain(row)}, and it has {said}.")
-        self.alike |= {row["id"] for (table, _, new), row in found if "id" not in new
-                       and any(name == table and other == self.swapped(table, new) != new for name, _, other in wanted)}
+        self.alike |= {row["id"] for (table, _, new), row in found if any(name == table and other == self.swapped(table, new) != new for name, _, other in wanted)}
         for (table, label, _), row in found:
             self.tables[table][row["id"]] = row
             self.used[table].add(row["id"])

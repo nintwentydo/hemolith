@@ -17,7 +17,7 @@ import questions
 from real import WORKSPACE
 
 from conformance import run
-from conformance.reader import Codes, Reader, known_codes
+from conformance.reader import BadQuestion, Codes, Reader, known_codes
 from conformance.tests.test_structure import Reference
 
 SCHEMA = """create type Status as enum ('open');
@@ -98,7 +98,9 @@ class Ends(unittest.TestCase):
                     found = answer(text(*ids), change)
                     self.assertIn("give them IDs", found) if not ids else self.assertEqual(found, "")
         dropped = []
-        self.assertEqual(answer(text().split("--- ask")[0], alike), "")     # They're no trouble while the link goes both ways.
+        named = text().replace("drop between a and b", "set inverse others")
+        self.assertEqual(answer(named, alike), "")      # They're no trouble while the link goes both ways.
+        self.assertEqual(answer(text().replace("@q", "@p").replace("n = 2", "n = 1")), "")      # A row with itself is the same either way.
 
     def test_they_stop_counting_once_it_goes_both_ways_again(self):
         text = f"alter table Knows drop between a and b;\nalter table Knows add between a and b;\n{self.LINK}\n--- changed 1\n--- after\n{self.NEW}"
@@ -146,6 +148,14 @@ class Translations(unittest.TestCase):
             with mock.patch.object(run, "relabel", lambda value, _: value), mock.patch.object(step, "misfits", None):
                 fit = [code for code in sorted({*codes.given, *known_codes()}) if passes(step, code)]
             self.assertEqual(len(fit), 1, (title, step.line, fit))
+
+
+    def test_a_code_can_have_a_meaning_that_only_the_list_gives_it(self):
+        """codes.json says that bad_default is bad_rule. The list has it for does_not_fit too, so each refusal with that one needs a code."""
+        codes, (asked, _) = Codes.read(WORKSPACE / "hemolith/conform/codes.json"), Reader(WORKSPACE / "conformance").read_all()
+        del codes.every["17-structure.txt"]["Fewer places need zeros at the end"]
+        with self.assertRaisesRegex(BadQuestion, "bad_default, does_not_fit can all mean does_not_fit"):
+            codes.find_exact(asked)
 
 
 class Files(unittest.TestCase):

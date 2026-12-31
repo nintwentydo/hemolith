@@ -283,6 +283,7 @@ class Comparing(unittest.TestCase):
                 (fits + "add column d int", "not_empty", {}, ("add column d",), ("add column c",)),
                 (fits + "drop column nothing, drop column size with data", "unknown_field", {}, ("drop column nothing",), ("add column", "drop column size")),
                 ("alter table Item drop column size with data; drop table Item with data", "table_in_use", {}, ("drop table",), ("alter table", "drop column")),
+                ("alter table Item add column c int default 7; drop table Trip", "loses_data", {}, ("drop table",), ("alter table",)),
                 ("alter table Item alter column size type decimal(3); insert into Item set size = 1 / 0", "divide_by_zero", {}, ("insert", "/"), ("alter table",))]:
             made = case(text)
             for where, fine in [(None, True), *((x, True) for x in right), *((x, False) for x in wrong)]:
@@ -297,6 +298,10 @@ class Comparing(unittest.TestCase):
         for where, fine in ("add between", True), ("add column", True), ("alter table Trip add", True), ("add unique", False), ("drop unique", False), ("update", False), (None, True):
             with self.subTest(where):
                 self.assertEqual(isinstance(self.told(made, "one_end_unique", where), Outcome), fine)
+        # Where the check goes wrong is a place in the check, and that's no place in the request.
+        made, first = case("create table New (n int); alter table Item add check (1 / (n - 1) > 0)"), [generate.row_id(1), generate.row_id(2)]
+        found = self.told(made, "divide_by_zero", "add check", misfits={"table": "Item", "count": 2, "first": first})
+        self.assertIsInstance(found, Outcome, found)
 
     def test_a_place_has_to_be_in_the_request(self):
         made = case("alter table Nothing drop column n;\nalter table Item set inverse x")
