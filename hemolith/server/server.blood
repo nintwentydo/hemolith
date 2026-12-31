@@ -72,7 +72,8 @@ pub shareable service Database {
     /// refused, it was only stopped, and sending it again has to be able to work.
     ///
     /// **A client that closes its side has gone,** even if it could still read. HTTP lets a client do that, but
-    /// from here it looks the same as one that crashed. `send` says so, and the client gets no answer.
+    /// from here it looks the same as one that crashed. `send` says so when it looks, and then
+    /// the client gets no answer. A quick read can be answered before anyone looks.
     ///
     /// **Do these in this order, once the last row is written:**
     ///

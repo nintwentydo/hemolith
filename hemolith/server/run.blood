@@ -27,7 +27,7 @@ priv struct Sending {
 /// wonder about a write whose client had already gone by then.
 priv const CLIENT_LOOK_NS: u64 = 50_000_000
 
-/// Runs a request and sends the answer. Says whether the connection can take another request. `started` is when its first bytes came.
+/// Runs a request and sends the answer. Says whether the connection can take another request. `started` is when the server began on it.
 priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, started: u64, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let may_keep = ready.keep

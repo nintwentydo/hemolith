@@ -323,7 +323,8 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     let first = word(words, 0)
     // Before anything runs. One that can be sent again has to look for its first reply too, so `write` does it.
     if request.read_only && changes(first) && (work.once.is_none() || !has_replies(first)) { fail hemolith.wire.not_read_only() }
-    if !changes(first) { answer.set_only_reads() }
+    // With more than one word, `upkeep` changes how upkeep goes on.
+    if !changes(first) && !(first == "upkeep" && words.len() > 1) { answer.set_only_reads() }
     if first == "echo" { echo(request.parameters, mut answer)? }
     else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
     else if first == "who" {
