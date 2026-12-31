@@ -65,9 +65,7 @@ fn load_plan(get: ([u8], mut Vec<u8>) -> Result<bool, hemolith.pages.Error>) -> 
         all.push_bytes(piece)
     }
     if all.len() != size { fail bad_meta(2) }
-    let plan = Plan.of(number, read_schema(all)?)
-    plan.size = plan.memory(size)
-    plan
+    Plan.of(number, read_schema(all)?)
 }
 
 fn read_schema(b: [u8]) -> hemolith.schema.Schema fails { hemolith.run.ReadError } { hemolith.schema.load(b) catch { e => fail schema_fault(e) } }

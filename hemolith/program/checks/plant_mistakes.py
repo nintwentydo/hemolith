@@ -171,7 +171,7 @@ MISTAKES = [
       "    std.sys.Clock.sleep(std.time.millis(50))\n    let later = look()\n",
       "    work: view hemolith.server.Work,\n    later: hemolith.access.Allowed,\n", "        number, later, work, request,", "    (if table % 2 == 0 { asked.later } else { asked.work.allowed }).may(match"),
      ("together.py", "--only", "permissions")),
-    ("a kept structure is used whatever its number is", "hemolith/tables/tables.blood",
+    ("a shared structure is used whatever its number is", "hemolith/tables/tables.blood",
      "    if number == known { return .None }", "    if known != 0 { return .None }", ("together.py", "--only", "structure")),
     ("the permissions of an earlier request are kept with its structure", (*[E + "place.blood"] * 4, *[E + "answer.blood"] * 7),
      ("    spare: std.sync.Mutex<Vec<hemolith.run.Structure>>,\n", "let Opened { db, tables, spare, .. } = move o\n", "    let _ = std.sync.Mutex.into_inner(move spare)\n", "spare: std.sync.Mutex.new([]),",

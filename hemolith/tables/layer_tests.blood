@@ -486,7 +486,7 @@ test "layer: a row can be exactly as long as a tree takes, and no longer" {
 priv fn names_now(db: Database) -> (Vec<str>, bool) needs { std.sys.Fs } fails { Error } {
     let s = db.open_session()?
     defer s.close()
-    let had = s.plan.number
+    let had = s.plan.with { p => p.number }
     let m = s.start()?
     defer m.close()
     ([t.name.clone() for t in m.schema().tables()], m.structure().number != had)
@@ -526,7 +526,6 @@ test "layer: a new session starts with the last one's structure, and never uses 
                 defer two.close()
                 defer three.close()
                 defer four.close()
-                assert db.spare.with { x => x.len() } == 0
                 let (a, b, c, d) = (one.start()?, two.start()?, three.start()?, four.start()?)
                 defer a.close()
                 defer b.close()

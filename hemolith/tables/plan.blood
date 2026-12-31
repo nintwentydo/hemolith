@@ -10,8 +10,6 @@ struct Plan {
     tables: Vec<TablePlan>,
     /// Indexes, unique rules and references, in order of their numbers.
     indexes: Vec<IndexPlan>,
-    /// Roughly how much memory it takes. [[load_plan]] works this out, and it's 0 for a structure that isn't saved yet.
-    size: u64,
 }
 
 struct TablePlan {
@@ -66,7 +64,7 @@ struct Points {
     is_guest: bool,
 }
 
-fn Plan.nothing() -> Plan { Plan { number: 0, schema: hemolith.schema.Schema.new(), tables: [], indexes: [], size: 0 } }
+fn Plan.nothing() -> Plan { Plan { number: 0, schema: hemolith.schema.Schema.new(), tables: [], indexes: [] } }
 
 fn part_of(f: hemolith.schema.Field, descending: bool) -> Part {
     Part { slot: f.slot, kind: f.kind.clone(), descending, before: f.before.clone() }
@@ -93,7 +91,7 @@ fn Plan.of(number: u64, move schema: hemolith.schema.Schema) -> Plan {
         tables.push(TablePlan { number: t.number, version: t.version, slots: t.slots(), indexes: [], references: [], users: [] })
     }
     indexes.sort_by { a, b => a.number.cmp(b.number) }
-    let plan = Plan { number, schema, tables, indexes, size: 0 }
+    let plan = Plan { number, schema, tables, indexes }
     for i in 0..plan.indexes.len() {
         let table = plan.indexes[i].table
         plan.tables[table].indexes.push(i)
@@ -111,30 +109,6 @@ fn Plan.of(number: u64, move schema: hemolith.schema.Schema) -> Plan {
         }
     }
     plan
-}
-
-/// Roughly how much memory a structure takes that was `saved` bytes long. All its text is in those bytes, but each index has a copy of
-/// its fields' old values, and one of those can be long.
-fn Plan.memory(p: Plan, saved: u64) -> u64 {
-    let all = saved.saturating_mul(2).saturating_add(std.mem.size_of<Plan>())
-    for i in 0..p.tables.len() {
-        let slots = p.tables[i].slots.len() * (std.mem.size_of<hemolith.schema.Field>() + std.mem.size_of<Option<hemolith.value.FieldType>>())
-        all = all.saturating_add(std.mem.size_of<hemolith.schema.Table>() + std.mem.size_of<TablePlan>() + slots)
-    }
-    for i in 0..p.indexes.len() {
-        // What the schema has for it, and its place in up to three lists.
-        all = all.saturating_add(2 * std.mem.size_of<IndexPlan>())
-        for j in 0..p.indexes[i].parts.len() {
-            let long = match p.indexes[i].parts[j].before {
-                .Text(t) => t.len(),
-                .Bytes(b) => b.len(),
-                .Json(j) => j.text().len(),
-                _ => 0,
-            }
-            all = all.saturating_add(2 * std.mem.size_of<Part>()).saturating_add(long)
-        }
-    }
-    all
 }
 
 priv fn points_of(t: hemolith.schema.Table, f: hemolith.schema.Field, own: u32) -> (Points, u64) {
