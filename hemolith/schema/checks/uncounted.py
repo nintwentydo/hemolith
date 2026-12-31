@@ -19,6 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
+from ending import run_with_limit
 FILES = "apply.blood", "steps.blood"
 
 
@@ -69,7 +71,7 @@ def main():
             try:
                 if text:
                     path.write_text(text)
-                ran = subprocess.run(["blood", "--db", str(copy / "cache"), "--json", "test", "hemolith/schema", "-k", "count"], cwd=copy, capture_output=True, text=True, timeout=300)
+                ran = run_with_limit(["blood", "--db", str(copy / "cache"), "--json", "test", "hemolith/schema", "-k", "count"], 300, cwd=copy)
                 said = json.loads(ran.stdout)
                 if said["refused"] or not said["choices"]:
                     return "didn't build"
