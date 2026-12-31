@@ -390,7 +390,11 @@ class Bench:
         return TOOLS if db.get("embedded") or db.get("image") == "self" else db["image"]
 
     def stop(self, db):
-        name = self.container(db)
+        self.make_way(self.container(db))
+
+    def make_way(self, name):
+        """Remove a container of ours, also one that a run left behind when it was cut off. Docker can take a minute to make one on a busy disk,
+        and then it's there after the run that asked for it has ended."""
         whose = capture(["docker", "ps", "-a", "--filter", f"name=^{name}$", "--format", '{{.Label "baselines.run"}}.']).strip()
         if whose:
             if still_going(whose.rstrip(".")):
@@ -732,6 +736,7 @@ class Bench:
         for step in db.get("prepare") or []:
             c = self.docker_args(db, data, self.args.work_cores, 5 << 30) + ["--rm", "--cpus", "8", "-v", f"{self.csv}:/csv:ro"]
             c[c.index("--name") + 1] += f"-prepare-{self.size}"
+            self.make_way(c[c.index("--name") + 1])
             if step.get("entrypoint"):
                 c += ["--entrypoint", step["entrypoint"]]
             log = os.path.join(self.home, db["name"], "prepare.log")
@@ -885,6 +890,8 @@ class Bench:
         with self.server(db, data, self.args.quiet_cores, extra=extra):
             name = f"{self.container(db)}-commits" if embedded else self.container(db)
             strace = f"{self.container(db)}-strace"
+            for left in (strace, *([name] if embedded else [])):
+                self.make_way(left)
             settings = json.loads(self.drive(db, "settings", data=data, options=options))
             p = subprocess.Popen(self.driver_command(db, "commits", "-n", str(n), data=data, name=name, options=options),
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

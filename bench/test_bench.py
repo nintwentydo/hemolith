@@ -718,6 +718,29 @@ class Failures(unittest.TestCase):
                 b.stop(db)
             self.assertEqual(removed, [b.container(db)])
 
+    def test_containers_that_were_left_behind_make_way(self):
+        b = self.bench(port_shift=0, work_cores="0", server_cores="1", quiet_cores="0")
+        db, went = b.spec["databases"][0] | {"image": "i", "prepare": [{"args": ["x"]}]}, []
+        for folder in (b.bin, os.path.join(b.home, db["name"])):
+            os.makedirs(folder, exist_ok=True)
+        b.make_way = went.append
+
+        def started(c, **more):
+            went.append("started " + c[c.index("--name") + 1])
+            return argparse.Namespace(returncode=0)
+
+        with unittest.mock.patch.object(subprocess, "run", started):
+            b.prepare(db, None)
+        name = f"{b.container(db)}-prepare-{b.size}"
+        self.assertEqual(went, [name, "started " + name])
+        # The same goes for the two that count flushes. Nothing has started by the time it asks for the settings
+        for embedded, names in ((False, ["-strace"]), (True, ["-strace", "-commits"])):
+            went.clear()
+            b.server = lambda *a, **k: contextlib.nullcontext()
+            b.drive = unittest.mock.Mock(side_effect=KeyError)
+            self.assertRaises(KeyError, b.flushes_seen, db | {"embedded": embedded}, None, False, 1)
+            self.assertEqual(went, [b.container(db) + n for n in names])
+
     def test_a_load_that_was_cut_off_carries_on(self):
         b = self.bench(db="a", work_cores="0")
         db = b.spec["databases"][0] | {"resumes": True, "image": "i", "start_clears_log": True}
