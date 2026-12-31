@@ -146,9 +146,10 @@ test "errors: a file never grows when it doesn't need to" {
     }
 }
 
-/// The note isn't flushed when the file grows, so that flush can lose it for good. Everything after it would be lost with it.
+/// A note is never flushed, so the flush before the file grows can lose it for good, and everything after it would be lost with it. The flush
+/// after that is about the new blocks.
 test "errors: a failed flush stops the log, even if it says the disk is full while a file grows" {
-    for quota in [false, true] {
+    for flush in [1u64, 2] { for quota in [false, true] {
         provide { std.sys.MemFs, DriveState, DiskFs } {
             let a = new_app(1)
             let log = fresh(mut a, small())?
@@ -156,12 +157,13 @@ test "errors: a failed flush stops the log, even if it says the disk is full whi
             app_adds(mut a, log, 3 * ROOM, false)?
             app_waits(mut a, log, 1)?
             log.note()?
-            Drive.set_faults(Faults { flush: 1, shows_lost: true, says_full: true, quota })
+            Drive.set_faults(Faults { flush, shows_lost: true, says_full: true, quota })
             assert answer(try app_added(mut a, log, ROOM)) == "log_stopped"
+            assert Drive.counts().flushes == flush && (Drive.counts().writes > 0) == (flush == 2)
             assert answer(try app_added(mut a, log, 40)) == "log_stopped"
             assert log.why_stopped().is_some()
         }
-    }
+    } }
 }
 
 priv fn app_added(mut a: App, log: Log, size: u64) -> u64 needs { std.sys.Fs } fails { Error } { app_adds(mut a, log, size, false)?; a.tried.len() }
@@ -236,8 +238,8 @@ test "errors: a file that couldn't grow a lot can still grow a little" {
 }
 
 test "errors: a full disk that won't take the file's new space back stops the log" {
-    // Making the file shorter fails, or the flush after it does.
-    for f in [Faults { write: 1, says_full: true, truncate: true }, Faults { write: 1, says_full: true, flush: 1 }] {
+    // Making the file shorter fails, or the flush after it does. The flush before that is the one before the file grows.
+    for f in [Faults { write: 1, says_full: true, truncate: true }, Faults { write: 1, says_full: true, flush: 2 }] {
         provide { std.sys.MemFs, DriveState, DiskFs } {
             let a = new_app(1)
             let log = fresh(mut a, small())?
@@ -246,6 +248,7 @@ test "errors: a full disk that won't take the file's new space back stops the lo
             app_waits(mut a, log, 1)?
             Drive.set_faults(f)
             assert answer(try app_added(mut a, log, 9 * ROOM)) == "log_stopped"
+            assert Drive.counts().writes == 1 && Drive.counts().flushes == (if f.truncate { 1 } else { 2 })
             assert all_refused(log)
             assert log.why_stopped().is_some()
             Drive.set_faults(Faults {})
