@@ -696,7 +696,8 @@ def check(folder, which):
         _, said, code = run(["blood", "--db", "cache", "build", "hemolith/server/stand_in", "-o", "stand_in"], folder)
         if code != 0:
             return False, [], "it doesn't compile: " + said[-900:]
-    _, said, code = run([sys.executable, str(HERE / kind), "--program", str(folder / "stand_in"), "--only", words], folder)
+    # The copy's own script, because some of them read the code beside them.
+    _, said, code = run([sys.executable, str(folder / "hemolith/server/checks" / kind), "--program", str(folder / "stand_in"), "--only", words], folder)
     if code == 0 and "fine " not in said:
         return False, [], f"{kind} has nothing called '{words}'"
     noticed = [f"{kind}: {line[9:170]}" for line in said.splitlines() if line.startswith("PROBLEM")]
