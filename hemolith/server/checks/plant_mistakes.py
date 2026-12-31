@@ -83,6 +83,8 @@ MISTAKES = [
      "else { std.sys.Net.readable(fd) ?? 0 }", "else { 0 }", attack("a body that came before its time was up")),
     ("whatever has arrived counts, however often the server looks", S + "socket.blood",
      "let left = if c.passed == until { c.overtime } else { std.sys.Net.readable(fd) ?? 0 }", "let left = std.sys.Net.readable(fd) ?? 0", BLOOD_CONNECTION),
+    ("the last read past the limit takes more than had arrived", S + "socket.blood",
+     "std.num.min(left, READ_BYTES))", "READ_BYTES)", BLOOD_CONNECTION),
     ("what counted for one request is all that counts for the next", S + "socket.blood",
      "if c.passed == until {", "if c.passed != 0 {", attack("a body that came before its time was up")),
     ("a head can take longer than the whole request may", S + "connection.blood",
