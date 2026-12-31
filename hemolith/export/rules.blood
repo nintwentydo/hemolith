@@ -1,0 +1,15 @@
+// The `check` rules of a table, worked out on the rows that are going in.
+//
+// `hemolith.run` does it, with the same code as when a request saves a row.
+namespace hemolith.export
+
+fn rules_of(known: view hemolith.run.Structure, t: hemolith.schema.Table) -> hemolith.run.TableRules from { known } needs { std.sys.Clock } fails { Error } {
+    hemolith.run.table_rules(known, t.number) catch { e => fail refused(STRUCTURE, 0, "A rule of ${t.name} can't be used. ${e.message}") }
+}
+
+/// Checks some rows that are waiting to go in. `first` is the line that the first of them came from.
+fn check_rules(rules: hemolith.run.TableRules, rows: hemolith.run.RowBatch, file: str, first: u64) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    if rows.len() == 0 { return }
+    let found = rules.first_broken(rows) catch { e => fail refused(file, first, "This row and the ${rows.len() - 1} after it can't be checked. ${e.message}") }
+    if found is .Some(b) { fail refused(file, first + b.at, "This row can't be saved. ${b.why.message}") }
+}

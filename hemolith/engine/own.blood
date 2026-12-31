@@ -13,7 +13,7 @@ priv const PIECE_BYTES: u64 = 524_288
 struct Own { store: hemolith.store.Store }
 
 /// Everything in here has its own size, whatever the settings are. Only which disks will do is the same as for the databases.
-priv fn own_options(o: Options) -> hemolith.store.Options {
+fn own_options(o: Options) -> hemolith.store.Options {
     hemolith.store.Options {
         cache_bytes: 8_388_608, sessions: 8, step: 1_048_576, kept_back: 1_048_576, log_limit: 4_194_304,
         log: hemolith.log.Options { first_size: 1_048_576, step: 1_048_576, kept_back: 262_144 },

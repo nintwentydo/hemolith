@@ -1,0 +1,116 @@
+/// Stopping a load at every step: a power cut, a full disk, and a disk that fails. **Whatever is left, it's never half a database.**
+namespace hemolith.tables
+
+/// Enough rows for the trees to have a few levels and the sort to use its file.
+priv fn bigger_source() -> Original fails { hemolith.schema.Error, hemolith.value.Error } {
+    let from = good_source()?
+    let (one, knows) = (number_of_table(from.schema, "One"), number_of_table(from.schema, "Knows"))
+    let rows: Vec<Copied> = []
+    for n in 100u64..170 { rows.push(copied(from.schema, "One", n, [("n", .Int(n.to_i64())), ("t", .Text("word".repeat(n)))])?) }
+    for r in from.rows { if r.table != knows { rows.push(r.clone()) } }
+    for n in 100u64..169 { rows.push(copied(from.schema, "Knows", n, [("a", ref_to(one, n)), ("b", ref_to(one, n + 1))])?) }
+    for r in from.rows { if r.table == knows { rows.push(r.clone()) } }
+    rows.sort_by { a, b => a.table.cmp(b.table) }
+    from.rows = rows
+    from.writes = [write_key(1000, 7, 0).id]
+    from
+}
+
+priv fn is_whole(from: Original) -> bool needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } {
+    let whole: Option<()> = try has_just("/copy", from)
+    whole.is_some()
+}
+
+/// How many ways the unflushed writes can land for each cut. Each cut gets others.
+priv const MIXES: u64 = 6
+
+/// Loads again and again, with the power going at the next step each time, just before it or just after. Gives how many steps there are.
+priv fn cut_every_load(from: Original, before: bool) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error, LoadError, std.sys.IoError } {
+    let (at, whole): (u64, u64) = (0, 0)
+    loop {
+        at += 1
+        for mix in 0u64..MIXES {
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before })?
+            let done = try load_it("/copy", from, 2000)
+            let is_cut = std.sim.Disk.run(std.sim.SimOp.CutState)? is std.sim.SimOut.Cut { hit: true, .. }
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: at * 97 + mix })?
+            // This fails if what's left is anything but a database or nothing.
+            let is_here = is_database("/copy")?
+            if is_here { whole += 1; assert is_whole(from) }
+            // Once a load has said it's done, it has to stay.
+            if done.is_ok() { assert is_here }
+            if !is_cut {
+                assert done.is_ok()
+                if mix + 1 == MIXES { let _ = dbg("$at steps, and it was whole after $whole cuts"); return at }
+                continue
+            }
+            if is_here || mix > 0 { continue }
+            // Trying again works, once someone clears up what's left.
+            if std.sys.Fs.exists("/copy")? { std.sys.Fs.remove_tree("/copy")? }
+            load_it("/copy", from, 2000)?
+            assert is_whole(from)
+        }
+    }
+}
+
+@tag("slow")
+test "load: a power cut just before any step leaves the whole database or none of it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert cut_every_load(bigger_source()?, true)? > 50 }
+}
+
+@tag("slow")
+test "load: a power cut just after any step leaves the whole database or none of it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert cut_every_load(bigger_source()?, false)? > 50 }
+}
+
+test "load: a disk that fills up at any size leaves no database" {
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let from = bigger_source()?
+        let (full, whole): (u64, u64) = (0, 0)
+        let codes: Vec<str> = []
+        // The store sets room aside for each tree, so even this little database needs a few megabytes.
+        for i in 1u64..60 {
+            let space = i * 79_999
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space })
+            let done = try load_it("/copy", from, 2000)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if done is .Err(e) {
+                full += 1
+                if !codes.contains(e.code()) { codes.push(e.code()) }
+                assert !is_database("/copy")?
+            } else {
+                whole += 1
+                has_just("/copy", from)?
+            }
+            if std.sys.Fs.exists("/copy")? { std.sys.Fs.remove_tree("/copy")? }
+        }
+        let _ = dbg("$full didn't fit and $whole did. They said $codes")
+        assert full > 20 && whole > 5
+        assert codes == ["disk_full"]
+    }
+}
+
+test "load: a disk that fails at any write or flush leaves no database, or a whole one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let from = bigger_source()?
+        let (failed, whole): (u64, u64) = (0, 0)
+        let at: u64 = 0
+        // Until it's past the last one.
+        while whole < 3 {
+            at += 1
+            assert at < 500
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            let done = try load_it("/copy", from, 2000)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if done.is_ok() { whole += 1; has_just("/copy", from)? } else {
+                failed += 1
+                // The very last flush can fail after the new root landed.
+                if is_database("/copy")? { has_just("/copy", from)? }
+            }
+        }
+        let _ = dbg("$failed failures")
+        assert failed > 20
+    }
+}

@@ -1236,7 +1236,7 @@ def any_disk(program):
     try:
         for words in ((), ("allow_unproven_disk=0",), ("allow_unproven_disk=1", "more")):
             ran = subprocess.run([program, "setup", folder / "data", "ann", *words], capture_output=True, text=True, timeout=60)
-            check(ran.returncode == 1 and not ran.stdout and not (folder / "data/users/data").exists(), f"setup with {words} on a disk in memory ended with {ran.returncode}: {ran.stderr}")
+            check(ran.returncode == 1 and not ran.stdout and not (folder / "data").exists(), f"setup with {words} on a disk in memory ended with {ran.returncode}: {ran.stderr}")
             if not words:
                 check("tmpfs" in ran.stderr and "ext4 or XFS" in ran.stderr and "allow_unproven_disk" in ran.stderr, f"setup on a disk in memory says: {ran.stderr}")
         password = subprocess.run([program, "setup", folder / "data", "ann", ANY_DISK], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
@@ -1250,6 +1250,18 @@ def any_disk(program):
                 check("tmpfs" in ran.stderr and "allow_unproven_disk" in ran.stderr, f"create-database on a disk in memory says: {ran.stderr}")
             listed = subprocess.run([program, "databases", folder / "data"], capture_output=True, text=True, timeout=60).stdout.split()
             check(listed == ["made"] * works, f"after create-database with {words} there's {listed}")
+        # The same goes for putting a backup in a new server. A full check goes ahead, because nobody keeps what it makes.
+        export, people = folder / "export", folder / "people"
+        for words in (("export", folder / "data", "made", export), ("full-check", export), ("export-users", folder / "data", people)):
+            subprocess.run([program, *words], check=True, capture_output=True, timeout=60)
+        for command in (("load", folder / "second", "made", export), ("load-users", folder / "third", people), ("load", folder / "data", "again", export)):
+            for words, works in (((), False), (("allow_unproven_disk=0",), False), ((ANY_DISK, "more"), False), ((ANY_DISK,), True)):
+                ran = subprocess.run([program, *command, *words], capture_output=True, text=True, timeout=60)
+                check((ran.returncode == 0) == works, f"{command} with {words} on a disk in memory ended with {ran.returncode}: {ran.stderr}")
+                if not words:
+                    check("tmpfs" in ran.stderr and "allow_unproven_disk" in ran.stderr, f"{command} on a disk in memory says: {ran.stderr}")
+                if not works:
+                    check(command[1] == folder / "data" or not command[1].exists(), f"{command} with {words} was refused, and left something behind")
         with Real(program, there=(folder, {"ann": password})) as server:
             # The third one tries the refused name again. None leaves the setting out.
             for allowed, name in ((None, "new"), (0, "new"), (1, "new"), (None, "newer")):
