@@ -8,7 +8,7 @@ priv const MARKS: u64 = 128
 /// How many frames to try before giving up, when somebody is still looking at each. Up to two are retired frames, which
 /// leaves at least seven pages to drop.
 priv const GOES: u64 = 9
-/// How many looks `vacate` has room to note.
+/// How many looks `Cache.in_use` has room to note.
 priv const NOTED: u64 = 256
 /// How many retired frames to make vacant at a time, so that nobody waits long for the mutex.
 priv const BATCH: u64 = 8
@@ -260,8 +260,8 @@ fn Cache.vacate<S: Steps + std.Shareable>(c: Cache<S>, first: Claim) -> u32 {
 ///
 /// First it notes every frame that a look is using. Nobody can start to look at a retired frame, so those that were retired
 /// before it began, and that it didn't note, are safe to fill. That way we only take more memory, in the form of a free
-/// frame, when every retired one is pinned or in use, or was retired while we checked. So a small file needs a frame for
-/// each page, each open look, and each `put` or miss under way, however long the looks last.
+/// frame, when every retired one is pinned or in use, or was retired by others during two checks in a row. So a small file
+/// needs about one frame for each page, each open look, and each `put` or miss under way, however long the looks last.
 ///
 /// It also passes over the pages that somebody is reading. New looks can start at those, so `vacate` still checks the one
 /// that's claimed.
