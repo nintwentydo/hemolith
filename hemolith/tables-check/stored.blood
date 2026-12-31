@@ -16,7 +16,7 @@ priv fn serve_stored(c: Cuts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.C
 
 /// Opens a database and answers lines until it closes. False if there are no more lines.
 priv fn at_database(c: Cuts, mut lines: std.io.StdinLineReader, folder: str, make: bool, log_limit: Option<u64>) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, SetClock, hemolith.direct.Disk } {
-    let options = hemolith.tables.Options { store: hemolith.store.Options { log_limit: log_limit ?? 67_108_864 } }
+    let options = hemolith.tables.Options { store: hemolith.store.Options { log_limit: log_limit ?? 67_108_864, allow_unproven_disk: true } }
     if make { hemolith.tables.create(folder, options) catch { e => return send(refused(e.code(), "$e")) } }
     let db = hemolith.tables.open(folder, options) catch { e => return send(refused(e.code(), "$e")) }
     defer db.close()
