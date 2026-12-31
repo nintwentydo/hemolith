@@ -73,7 +73,17 @@ test "dropping something has to name what's there" {
             ("bad_rule", "alter table Chat rename column title to label, drop named by title"),
             ("bad_rule", "alter table Chat drop named by title, drop named by title"),
             ("bad_ends", "alter table Follow rename column who to one, drop from who to whom"),
+            // Adding never replaces what's there.
+            ("bad_ends", "alter table Follow add from whom to who"),
+            ("bad_ends", "alter table Follow add from who to whom"),
+            ("bad_ends", "alter table Follow add between who and whom"),
+            ("bad_ends", "alter table Friend add from a to b"),
+            ("bad_ends", "alter table Follow drop from who to whom, add from whom to who, add from who to whom"),
+            ("bad_rule", "alter table Chat add named by title"),
+            ("bad_rule", "alter table Person add named by name, add named by name"),
             ("bad_rule", "alter table Person drop named by name"),
+            ("bad_rule", "alter table Person add named by id"),
+            ("unknown_field", "alter table Person add named by ids"),
             ("bad_rule", "create index on Person (id)"),
             ("bad_rule", "alter table Person add unique (id)"),
             ("bad_rule", "alter table Person add unique (size, id)"),
@@ -86,6 +96,20 @@ test "dropping something has to name what's there" {
             ("unknown_rule", "alter table Person drop check (size > 1)"),
             ("unknown_rule", "alter table Person drop unique (size)"),
             ("unknown_rule", "alter table Person drop constraint nothing"),
+            // A table that isn't there comes before anything that's wrong with it.
+            ("unknown_table", "alter table Chats drop named by title"),
+            ("unknown_table", "alter table Chats add named by title"),
+            ("unknown_table", "alter table Follows drop from who to whom"),
+            ("unknown_table", "alter table Follows add from who to whom"),
+            ("unknown_table", "drop table Chat; alter table Chat add named by title"),
+            ("unknown_table", "drop table Chat; alter table Chat drop named by title"),
+            ("unknown_table", "drop table Follow; alter table Follow drop from who to whom"),
+            ("unknown_table", "drop table Friend; alter table Friend add between a and b"),
+            ("unknown_table", "alter table Chat rename to Talk; alter table Chat add named by title"),
+            ("unknown_table", "alter table Follow rename to Track; alter table Follow drop from who to whom"),
+            // One that's made again, or that takes over the name, is another table.
+            ("bad_rule", "drop table Chat; create table Chat (title text); alter table Chat drop named by title"),
+            ("bad_rule", "alter table Chat rename to Talk; alter table Person rename to Chat; alter table Chat drop named by title"),
         ] { all_refused(code, [text.clone()])? }
         for text in [
             "alter table Friend drop between b and a",
@@ -101,11 +125,94 @@ test "dropping something has to name what's there" {
             "alter table Friend rename to Pal; alter table Pal rename column a to c, drop between b and c",
             "create table New (x references Person, y references Person, from x to y); alter table New rename to Newer; alter table Newer rename column x to z, drop from z to y",
             "alter table Person drop check (size > 0), drop unique (name)",
+            "drop table Chat; create table Chat (title text); alter table Chat add named by title",
+            "alter table Chat rename to Talk; alter table Person rename to Chat; alter table Chat add named by name",
         ] {
             let said = code_for(text)?
             if said != "fine" { dbg("$text: $said") }
             assert said == "fine"
         }
+    }
+}
+
+test "the first command that's wrong is the one that's refused, whoever finds it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The place that's pointed at is between the brackets.
+        for (code, marked) in [
+            // The second command is wrong in itself, and only the structure can say that the first one is.
+            ("unknown_table", "alter table Chats drop named by [title]; alter table Chat drop named by size"),
+            ("unknown_table", "alter table Chats drop column [title]; create table T (n int default 1.0)"),
+            ("unknown_field", "alter table Chat drop column [sise]; alter table Follow drop from whom to who"),
+            ("table_taken", "create table [Person] (n int); alter table Chat add named by title"),
+            ("id_fixed", "alter table Chat drop column [id]; alter table Chat add named by title"),
+            ("bad_rule", "create index on [Chat] (id); alter table Follow add from who to whom"),
+            // Here the first command is fine, or it's one that a later command could still put right.
+            ("bad_rule", "alter table Chat drop column size; create table T (n int default [1.0])"),
+            ("bad_rule", "drop table Person; alter table Chat drop named by [size]"),
+            ("bad_rule", "alter table Friend alter column a set optional, add column n int default [null]"),
+            // In one command, a table or a field that isn't there comes before a bad starting value.
+            ("unknown_table", "alter table Chats add column [n] int default null"),
+            ("unknown_table", "alter table Chats alter column [size] set default null"),
+            ("unknown_field", "alter table Chat alter column [sise] set default null"),
+            ("unknown_table", "drop table Chat with data; alter table Chat add column [n] int default 1.0"),
+            ("unknown_table", "alter table Chats add column [n] int default null; alter table Chat drop named by size"),
+            ("bad_rule", "alter table Chat add column size int default [null]"),
+        ] {
+            let start = std.text.find(marked, "[") ?? 0
+            let end = (std.text.find(marked, "]") ?? 0) - 1
+            let said = code_for(marked.replace("[", "").replace("]", ""))?
+            if !said.starts_with("$code at $start..$end:") { dbg("$marked: $said") }
+            assert said.starts_with("$code at $start..$end:")
+        }
+        // What's wrong with the list as a whole has no place, unless there's only one change in it.
+        for (text, start) in [
+            ("alter table Friend alter column a set optional", "end_optional at 32..33:"),
+            ("alter table Chat drop column rate; alter table Friend alter column a set optional", "end_optional at nowhere:"),
+        ] {
+            let said = code_for(text)?
+            if !said.starts_with(start) { dbg("$text: $said") }
+            assert said.starts_with(start)
+        }
+    }
+}
+
+test "a rule that a change breaks is named, with what's wrong and no place in the request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (a int, b int, x enum('a', 'b'), y enum('a', 'b'), check (a < b), check (x > y))")?
+        defer MemoryStore.release(move store)
+        for (text, wanted) in [
+            ("alter table T alter column a type float", "The rule check (a < b) on T doesn't work after this change. Can't compare 'a', which is a float, with 'b', which is an int."),
+            ("alter table T alter column x drop value 'b'", "The rule check (x > y) on T doesn't work after this change. Can't compare 'x' with 'y'. They're enums that don't have the same choices in the same order."),
+        ] {
+            let said = say(store, text, Params.new(), anything)
+            assert said == "type_mismatch at nowhere: $wanted []"
+        }
+        // A rule that's written in the request itself has a place there.
+        assert say(store, "alter table T alter column a type float, add check (a > b)", Params.new(), anything).starts_with("type_mismatch at 5")
+    }
+}
+
+test "a new field with nothing for the rows that are there is named, and it's the first one that needed something" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (text, field, place) in [
+            ("alter table Person add column a int, add column b int", "Person.a", "30..31"),
+            // `a` could be missing until the third change, and `b` never could.
+            ("alter table Person add column a int optional, add column b int, alter column a drop optional", "Person.b", "57..58"),
+            ("alter table Person add column a int optional, alter column a drop optional, add column b int", "Person.a", "59..60"),
+        ] {
+            let said = code_for(text)?
+            assert said == "not_empty at $place: There are rows already, and they'd have nothing in $field. Give it a default, or make it optional. []"
+        }
+    }
+}
+
+test "nothing about an ID can change" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        all_refused("id_fixed", [
+            "alter table Person rename column id to key", "alter table Person drop column id with data", "alter table Person alter column id type int",
+            "alter table Person alter column id set optional", "alter table Person alter column id drop optional", "alter table Person alter column id drop default",
+            "alter table Person alter column id add value 'x'", "alter table Person alter column id rename value 'x' to 'y'", "alter table Person alter column id drop value 'x'",
+        ])?
     }
 }
 
@@ -137,41 +244,247 @@ test "half of a two-part character is refused in JSON, wherever it's written" {
     }
 }
 
-/// What the owner hears, and what someone hears who can change the structure but can't read a row. Chat has
-/// no `check`, because looking at one would also note that the table could be named.
-priv fn both_hear(text: str) -> (str, str) needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.schema.Error } {
-    let store = store_with("$TWO_TABLES; insert into Chat set title = 'One', size = 1, rate = 1.5; insert into Chat set title = 'Two', size = 1")?
+/// Rows that no login's message may give away. Both tables are named by something secret, and `id` sorts the
+/// other way from the order they were added in.
+priv const SECRETS: str = "
+    create type Size as enum('small', 'secretly big');
+    create table Room (label text, named by label);
+    create table Chat (title text, size Size optional, rate decimal(1) optional, place references Room optional, n int, body text optional, named by title);
+    insert into Room set label = 'secret room'"
+
+/// Row `n` of Chat. The first is `...0c`, then `...0b`, and so on.
+priv fn secret_id(n: u64) -> std.Uuid { std.Uuid { hi: 0x019b_7e00_0000_7000, lo: 0x8000_0000_0000_0000 | (13 - n) } }
+
+/// What both logins hear about a change to [[SECRETS]] with 12 chats. `set` is what chat `n` has.
+priv fn all_hear(set: u64 -> str, text: str) -> (str, str) needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.schema.Error } {
+    let rows = ["insert into Chat set id = '${secret_id(n)}', title = 'secret $n', n = $n${set(n)}" for n in 1..=12u64]
+    let store = store_with("$SECRETS; ${std.text.join(rows, ";")}")?
     defer MemoryStore.release(move store)
     let before = hemolith.schema.save(store.schema())?
     let owner = say(store, text, Params.new(), anything)
     let other = say(store, text, Params.new(), { need => need.action is .Structure })
-    assert hemolith.schema.save(store.schema())? == before
+    if !owner.starts_with("changed") { assert hemolith.schema.save(store.schema())? == before }
     (owner, other)
 }
 
-test "changing the structure doesn't give away a row's ID to someone who can't read it" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let (owner, other) = both_hear("alter table Chat alter column rate type int")?
-        assert owner.starts_with("does_not_fit at 30..34: This doesn't suit what's already saved: a value in the row with the ID ")
-        assert other == "does_not_fit at 30..34: This doesn't suit what's already saved: a value in a row that this login can't read doesn't fit. []"
+/// The IDs of these chats, as a message lists them.
+priv fn ids_text(all: Vec<u64>) -> str { std.text.join([secret_id(n).text() for n in all], ", ") }
 
-        let (owner2, other2) = both_hear("alter table Chat add unique (size)")?
-        assert owner2.starts_with("unique_clash at nowhere: Two rows of Chat have the same size, which has to be unique: ")
-        assert other2 == "unique_clash at nowhere: Two rows of Chat have the same size, which has to be unique. []"
+/// What each login should hear, if `what` says what's wrong and `all` is the chats it's about, lowest ID first.
+priv fn both_texts(code: str, what: str, count: u64, all: Vec<u64>) -> (str, str) {
+    let which: str = if count == 1 { "Its ID: " } else if all.len() < count { "The first ${all.len()} by ID: " } else { "Their IDs: " }
+    let shown = [secret_id(n) for n in all]
+    let none: Vec<str> = []
+    let nobody: Vec<std.Uuid> = []
+    ("$code: $what $which${ids_text(all)}. [] and $count of Chat $shown $none", "$code: $what This login can't read Chat, so it can't see which. [] and $count of Chat $nobody $none")
+}
+
+priv fn check_same(got: (str, str), wanted: (str, str)) {
+    if got != wanted { dbg("got ${got.0}"); dbg("wanted ${wanted.0}"); dbg("got ${got.1}"); dbg("wanted ${wanted.1}") }
+    assert got == wanted
+}
+
+test "a refused structure change counts the rows that don't fit, and names them only to a login that can read them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fit = "This doesn't suit what's already saved."
+        let ten: Vec<u64> = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]
+        // None, one, some and more than ten.
+        assert all_hear({ _ => "" }, "alter table Chat alter column rate type int")?.0.starts_with("changed")
+        check_same(all_hear({ n => if n == 5 { ", rate = 1.5" } else { ", rate = 2.0" } }, "alter table Chat alter column rate type int")?,
+            both_texts("does_not_fit at 30..34", "$fit 1 row of Chat has something in rate that can't change to its new type without becoming something else.", 1, [5]))
+        check_same(all_hear({ n => if n % 5 == 0 { ", rate = 1.5" } else { "" } }, "alter table Chat alter column rate type int")?,
+            both_texts("does_not_fit at 30..34", "$fit 2 rows of Chat have something in rate that can't change to its new type without becoming something else.", 2, [10, 5]))
+        check_same(all_hear({ n => if n == 1 { ", rate = 1" } else { "" } }, "alter table Chat alter column rate drop optional")?,
+            both_texts("does_not_fit at 30..34", "$fit 11 rows of Chat have nothing in rate, which is required now.", 11, ten))
+        check_same(all_hear({ n => if n < 4 { ", size = 'secretly big'" } else { "" } }, "alter type Size drop value 'secretly big'")?,
+            both_texts("does_not_fit at 27..41", "$fit 3 rows of Chat have a choice in size that isn't there any more.", 3, [3, 2, 1]))
+        check_same(all_hear({ _ => "" }, "alter table Chat add check (n > 11)")?,
+            both_texts("check_failed at nowhere", "11 rows of Chat break a rule, which is check (n > 11).", 11, [11, 10, 9, 8, 7, 6, 5, 4, 3, 2]))
+        check_same(all_hear({ _ => "" }, "alter table Chat add check (12 / (n - 6) < 100)")?,
+            both_texts("divide_by_zero at nowhere", "There's no telling whether 1 row of Chat suits a rule, which is check (12 / (n - 6) < 100). This divides by zero.", 1, [6]))
+        // Three of these never end, and one divides by zero. It's about whichever the lowest ID has.
+        check_same(all_hear({ _ => "" }, "alter table Chat add check (10 / (n - 6) < 100)")?,
+            both_texts("inexact at nowhere", "There's no telling whether 3 rows of Chat suit a rule, which is check (10 / (n - 6) < 100). The exact result needs more digits than a decimal has, and Hemolith doesn't round.", 3, [12, 9, 3]))
+        check_same(all_hear({ _ => "" }, "alter table Chat add check (10 / (12 - n) < 100)")?,
+            both_texts("divide_by_zero at nowhere", "There's no telling whether 1 row of Chat suits a rule, which is check (10 / (12 - n) < 100). This divides by zero.", 1, [12]))
+        // A clear "no" comes before a rule that can't be worked out, and the first rule comes before the second.
+        check_same(all_hear({ _ => "" }, "alter table Chat add check (12 / (n - 6) < 10), add check (n > 100)")?,
+            both_texts("check_failed at nowhere", "1 row of Chat breaks a rule, which is check (12 / (n - 6) < 10).", 1, [7]))
+    }
+}
+
+test "a new unique rule says which rows repeat others, and only to a login that can read them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let none: Vec<std.Uuid> = []
+        let nothing: Vec<str> = []
+        let hidden = "This login can't read Chat, so it can't see which. []"
+        // The lowest ID is the last one added, so that's the one the others repeat.
+        let (owner, other) = all_hear({ n => if n == 2 || n == 9 { ", rate = 7" } else { ", rate = $n" } }, "alter table Chat add unique (rate)")?
+        // 2 and 9 have what 7 has, too.
+        let what = "unique_clash at nowhere: 2 rows of Chat repeat the rate of another row, which has to be unique."
+        let pairs: Vec<str> = ["${secret_id(7)} like ${secret_id(9)}", "${secret_id(2)} like ${secret_id(9)}"]
+        check_same((owner, other), ("$what Their IDs: ${secret_id(7)} (the same as ${secret_id(9)}), ${secret_id(2)} (the same as ${secret_id(9)}). [] and 2 of Chat $none $pairs", "$what $hidden and 2 of Chat $none $nothing"))
+
+        let (owner2, other2) = all_hear({ _ => ", rate = 7" }, "alter table Chat add unique (rate)")?
+        let what2 = "unique_clash at nowhere: 11 rows of Chat repeat the rate of another row, which has to be unique."
+        assert owner2.starts_with("$what2 The first 10 by ID: ${secret_id(11)} (the same as ${secret_id(12)}), ${secret_id(10)} (the same as ${secret_id(12)}), ")
+        assert !owner2.contains(secret_id(1).text()) && owner2.contains(secret_id(2).text())
+        assert other2 == "$what2 $hidden and 11 of Chat $none $nothing"
+
+        // With two broken rules, it's about the one that was made first, even if its table was made last.
+        let store = store_with("create table One (n int); create table Two (n int); insert into One set n = 1; insert into One set n = 1; insert into Two set n = 1; insert into Two set n = 1")?
+        defer MemoryStore.release(move store)
+        assert say(store, "alter table Two add unique (n); alter table One add unique (n)", Params.new(), anything).starts_with("unique_clash at nowhere: 1 row of Two repeats the n of another row")
+        assert say(store, "alter table One add unique (n); alter table Two add unique (n)", Params.new(), anything).starts_with("unique_clash at nowhere: 1 row of One repeats the n of another row")
+
+        // Rows with nothing there never clash.
+        assert all_hear({ n => if n == 4 { ", rate = 7" } else { "" } }, "alter table Chat add unique (rate)")?.0.starts_with("changed")
+    }
+}
+
+test "the rows that are there already don't count towards the work limit" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Comparing two long values costs work, by their length.
+        let long = "long".repeat(100)
+        let rows = ["insert into T set s = '$long', n = $n" for n in 0..300u64]
+        let store = store_with("create table T (s text, n int); ${std.text.join(rows, ";")}")?
+        defer MemoryStore.release(move store)
+        for (text, wanted) in [("alter table T add check (s != '${long}X')", "fine"), ("select n from T where s = '${long}X'", "work_limit")] {
+            let got = try send(store, hemolith.query.parse(text)?, text, Params.new(), Limits { work: 100, ..PLENTY }, anything)
+            assert (match got { .Ok(_) => "fine", .Err(e) => e.code() }) == wanted
+        }
+    }
+}
+
+test "how much work is left makes no difference to a row that's there already, and counts again afterwards" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let long = "x".repeat(4096)
+        let store = store_with("create table T (s text, u text); insert into T set s = '$long', u = '$long'")?
+        defer MemoryStore.release(move store)
+        // Comparing the two takes more than one unit of work, whoever asks.
+        for (text, wanted) in [("alter table T add check (s = u); select s from T where s = u", "work_limit"), ("alter table T add check (s = u)", "fine")] {
+            let got = try send(store, hemolith.query.parse(text)?, text, Params.new(), Limits { work: 1, ..PLENTY }, anything)
+            assert (match got { .Ok(_) => "fine", .Err(e) => e.code() }) == wanted
+        }
+    }
+}
+
+/// The least work that's enough to change `T`, which has a row with texts this long, and then read `V`.
+priv fn work_after_a_check(length: u64) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.query.Error } {
+    let (own, other) = ("x".repeat(length), "y".repeat(500))
+    let text = "alter table T add check (s = u); select s from V where s = u"
+    for work in 0..20u64 {
+        let store = store_with("create table T (s text, u text); create table V (s text, u text); insert into T set s = '$own', u = '$own'; insert into V set s = '$other', u = '$other'")?
+        defer MemoryStore.release(move store)
+        match try send(store, hemolith.query.parse(text)?, text, Params.new(), Limits { work, ..PLENTY }, anything) {
+            .Ok(_) => return work,
+            .Err(e) => assert e.code() == "work_limit",
+        }
+    }
+    assert false
+    0
+}
+
+test "part of a unit of work that a saved row took isn't left for the rest of the request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // A unit is 1,024 bytes. These lengths leave every size of remainder, so one of them would tip the rest over.
+        let short = work_after_a_check(0)?
+        assert short > 0
+        for i in 1..=16u64 { assert work_after_a_check(i * 64)? == short }
+    }
+}
+
+test "rows are counted the same, whatever order they come in" (seed: u64) {
+    let d = PlainDice { state: seed + 1 }
+    let count = pick(mut d, 40)
+    // The high half decides first. Some have the same one.
+    let ids: Vec<std.Uuid> = [std.Uuid { hi: pick(mut d, 4), lo: n * 7 % 41 } for n in 0..count]
+    let sorted = ids.clone()
+    sorted.sort()
+    let misfits = Misfits.new()
+    for id in ids { misfits.add(id) }
+    assert misfits == Misfits { count, first: sorted[..std.num.min(count, 10)].to_vec() }
+
+    let all: Vec<Clash> = []
+    let clashes = ClashTally.new()
+    for lot in 0..4u64 {
+        let own = [id for id in ids if id.lo % 4 == lot]
+        for id in own { clashes.add(id) }
+        clashes.end_lot()
+        own.sort()
+        for i in 1..own.len() { all.push(Clash { lowest: own[0], repeat: own[i] }) }
+    }
+    all.sort()
+    let wanted: Option<ChangeError> = if all.is_empty() { .None } else { .Some(.SavedRowsClash { table: 3, index: 5, count: all.len(), first: all[..std.num.min(all.len(), 10)].to_vec() }) }
+    assert clashes.refusal(3, 5) == wanted
+}
+
+test "the first step that went wrong is the one that's refused, and a row as a whole comes after every field" {
+    let tally = MisfitTally.new()
+    assert tally.refusal().is_none()
+    tally.add(4, .None, uid(1))
+    tally.add(4, .Some(9), uid(2))
+    assert tally.refusal() == Option.Some(ChangeError.DoesNotFit { step: 4, slot: .Some(9), rows: Misfits { count: 1, first: [uid(2)] } })
+    tally.add(4, .Some(3), uid(5))
+    tally.add(4, .Some(9), uid(3))
+    tally.add(4, .Some(3), uid(4))
+    assert tally.refusal() == Option.Some(ChangeError.DoesNotFit { step: 4, slot: .Some(3), rows: Misfits { count: 2, first: [uid(4), uid(5)] } })
+    tally.add(1, .None, uid(6))
+    assert tally.refusal() == Option.Some(ChangeError.DoesNotFit { step: 4, slot: .Some(3), rows: Misfits { count: 2, first: [uid(4), uid(5)] } })
+    tally.add(2, .Some(9), uid(7))
+    assert tally.refusal() == Option.Some(ChangeError.DoesNotFit { step: 2, slot: .Some(9), rows: Misfits { count: 1, first: [uid(7)] } })
+    let whole = MisfitTally.new()
+    whole.add(5, .None, uid(1))
+    whole.add(1, .None, uid(6))
+    assert whole.refusal() == Option.Some(ChangeError.DoesNotFit { step: 1, slot: .None, rows: Misfits { count: 1, first: [uid(6)] } })
+}
+
+test "of thousands of steps that went wrong, the first one keeps its rows and nothing gets mixed up" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0u64..20 {
+        let steps = 1 + r.below(1000)
+        let tally = MisfitTally.new()
+        let all: Vec<(u64, Option<u16>, std.Uuid)> = []
+        for row in 0u64..60 {
+            // A step is only ever for one field, and some are for the row as a whole.
+            for _ in 0..r.below(40) {
+                let step = r.below(steps)
+                let slot: Option<u16> = if step % 7 == 3 { .None } else { .Some((step % 500).to_u16()) }
+                if (all.find_index { a => a.0 == step && a.2 == uid(row) }).is_some() { continue }
+                tally.add(step, slot, uid(row))
+                all.push((step, slot, uid(row)))
+            }
+        }
+        let first: Option<(u64, Option<u16>)> = .None
+        for (step, slot, _) in all {
+            let sooner = if first is .Some((had, had_slot)) { if slot.is_some() == had_slot.is_some() { step < had } else { slot.is_some() } } else { true }
+            if sooner { first = .Some((step, slot)) }
+        }
+        let wanted: Option<ChangeError> = if first is .Some((step, slot)) {
+            let ids = [a.2 for a in all if a.0 == step]
+            ids.sort()
+            .Some(.DoesNotFit { step, slot, rows: Misfits { count: ids.len(), first: ids[..std.num.min(ids.len(), 10)].to_vec() } })
+        } else { .None }
+        assert tally.refusal() == wanted
     }
 }
 
 test "a rule that can't be worked out is named, with no place in the request" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let store = store_with("create table T (n int, big int default 1, check (10 / n > 1)); insert into T set n = 5")?
+        let id = uid(9)
+        let store = store_with("create table T (n int, big int default 1, check (10 / n > 1)); insert into T set id = '$id', n = 5")?
         defer MemoryStore.release(move store)
         let why = "There's no telling whether a row suits a rule of T, which is check"
+        let no_telling = "There's no telling whether 1 row of T suits a rule, which is check"
+        let ids: Vec<std.Uuid> = [id]
+        let none: Vec<str> = []
+        let its = "Its ID: $id. [] and 1 of T $ids $none"
         for (text, said) in [
             ("insert into T set n = 0", "divide_by_zero at nowhere: $why (10 / n > 1). This divides by zero. []"),
             ("update T set n = 0 where true", "divide_by_zero at nowhere: $why (10 / n > 1). This divides by zero. []"),
-            ("alter table T add check (10 / (n - 5) > 1)", "divide_by_zero at nowhere: $why (10 / (n - 5) > 1). This divides by zero. []"),
-            ("alter table T add check (n > 7)", "check_failed at nowhere: This breaks a rule of T, which is check (n > 7). []"),
-            ("alter table T add check (big / 0 > 7)", "divide_by_zero at nowhere: $why (big / 0 > 7). This divides by zero. []"),
+            ("alter table T add check (10 / (n - 5) > 1)", "divide_by_zero at nowhere: $no_telling (10 / (n - 5) > 1). This divides by zero. $its"),
+            ("alter table T add check (n > 7)", "check_failed at nowhere: 1 row of T breaks a rule, which is check (n > 7). $its"),
+            ("alter table T add check (big / 0 > 7)", "divide_by_zero at nowhere: $no_telling (big / 0 > 7). This divides by zero. $its"),
         ] { assert say(store, text.clone(), Params.new(), anything) == said }
     }
 }
@@ -542,8 +855,113 @@ test "changing a big structure is refused before it starts, and an ordinary one 
         let more: Vec<str> = ["create table B$i (a int)" for i in 0..9_000u64]
         let said = say(store, std.text.join(more, ";"), Params.new(), anything)
         assert said.starts_with("work_limit ") && said.contains("too much in this request to check")
+        // One of them is wrong in itself. Looking for an earlier one that's wrong means making the rest, so that's too much as well.
+        let said = say(store, "${std.text.join(more, ";")}; alter table T drop named by n", Params.new(), anything)
+        if !said.starts_with("work_limit ") { dbg(said.clone()) }
+        assert said.starts_with("work_limit ")
+        assert say(store, "${std.text.join(more[0..100].to_vec(), ";")}; alter table T drop named by n", Params.new(), anything).starts_with("bad_rule ")
         assert say(store, "create table C (a references A7, b references D); insert into T set n = 1; create table D (n int)", Params.new(), anything) == "changed 1 "
         assert store.schema().tables().len() == 9_003
+    }
+}
+
+/// `count` choices as a request writes them.
+priv fn choice_list(count: u64) -> str { std.text.join(["'c$i'" for i in 0..count], ", ") }
+
+test "a change that needs millions of steps is refused before any of them is made" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = std.text.join(["f$i E optional" for i in 0..4_096u64], ", ")
+        let store = store_with("create type E as enum (${choice_list(4_097)}); create table T ($fields)")?
+        defer MemoryStore.release(move store)
+        let drops: Vec<str> = ["alter type E drop value 'c$i'" for i in 0..4_096u64]
+        // The table has no rows, but this would still be a step for each choice in each field: 16.8 million.
+        let said = say(store, std.text.join(drops, "; "), Params.new(), anything)
+        if !said.starts_with("work_limit ") { dbg(said.clone()) }
+        assert said.starts_with("work_limit ") && said.contains("too much in this request to check")
+        // A few of them are fine. The steps are what it counts, as well as what it takes to find what still uses each choice.
+        let (effort, _) = checking_effort(store, std.text.join(drops[..10].to_vec(), "; "), Params.new())?
+        assert effort >= 10 * 4_096 * EFFORT_PER_FIELD && effort < MOST_EFFORT / 4
+        assert say(store, std.text.join(drops[..10].to_vec(), "; "), Params.new(), anything) == "changed 0 "
+    }
+}
+
+test "matching the choices of two big enum types counts, for every field that goes from one to the other" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = std.text.join(["f$i E optional" for i in 0..1_500u64], ", ")
+        let store = store_with("create type E as enum (${choice_list(4_000)}); create type F as enum (${choice_list(4_001)}); create table T ($fields, own enum ('a', 'b') optional)")?
+        defer MemoryStore.release(move store)
+        let moves: Vec<str> = ["alter table T alter column f$i type F" for i in 0..1_500u64]
+        assert say(store, std.text.join(moves, "; "), Params.new(), anything).starts_with("work_limit ")
+        // What any change to this structure takes.
+        let (base, _) = checking_effort(store, "alter table T add column x int optional", Params.new())?
+        let (effort, _) = checking_effort(store, moves[0], Params.new())?
+        assert effort >= base + 2 * 4_000 && effort < base + MOST_EFFORT / 100
+        assert say(store, std.text.join(moves[..20].to_vec(), "; "), Params.new(), anything) == "changed 0 "
+        // A list that's written on a field is compared with the one it has, and each choice that goes is looked for everywhere.
+        let (effort, _) = checking_effort(store, "alter table T alter column own type enum ('a', 'b', 'c')", Params.new())?
+        assert effort < base + MOST_EFFORT / 100
+    }
+}
+
+test "a type with thousands of choices doesn't get in the way of a small change" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create type Big as enum (${choice_list(12_000)}); create type E as enum ('a', 'b'); create type F as enum ('a', 'b', 'c');
+            create table Other (k Big optional); create table T (n int, e E optional, own enum ('a', 'b') optional); insert into T set n = 1, e = 'a', own = 'b'")?
+        defer MemoryStore.release(move store)
+        // Any change copies the whole structure first.
+        let copying = copy_effort(structure_of(store)?)
+        for (text, said) in [
+            ("alter table T add column x int optional", "changed 0 "),
+            ("alter table T alter column e type F", "changed 0 "),
+            ("alter type F drop value 'c'", "changed 0 "),
+            ("alter table T alter column own type enum ('a', 'b', 'c')", "changed 0 "),
+            ("alter type Big drop value 'c7'", "changed 0 "),
+            ("alter table Other alter column k type F", "changed 0 "),
+        ] {
+            let (effort, _) = checking_effort(store, text, Params.new())?
+            assert effort < copying + MOST_EFFORT / 100
+            assert say(store, text, Params.new(), anything) == said
+        }
+    }
+}
+
+test "a dropped choice needs no step for a table that the same request makes" {
+    let make = "create table New (${std.text.join(["f$i E optional" for i in 0..2_000u64], ", ")})"
+    let drops = std.text.join(["alter type E drop value 'c$i'" for i in 0..2_000u64], "; ")
+    // For a table from before, this would be 4 million steps.
+    for (text, said) in [("$make; $drops", "changed 0 "), ("$drops; $make", "changed 0 "), ("$make; insert into New set f0 = 'c0'", "changed 1 ")] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let store = store_with("create type E as enum (${choice_list(2_001)})")?
+            defer MemoryStore.release(move store)
+            assert say(store, text.clone(), Params.new(), anything) == said
+            if text.starts_with("create") && said == "changed 1 " { assert say(store, drops, Params.new(), anything).starts_with("work_limit ") }
+        }
+    }
+}
+
+test "a type that a request makes counts for the changes that come after it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int)")?
+        defer MemoryStore.release(move store)
+        let make = "create type E as enum (${choice_list(6_000)})"
+        let drops: Vec<str> = ["alter type E drop value 'c$i'" for i in 0..5_000u64]
+        let (alone, _) = checking_effort(store, make, Params.new())?
+        let (both, _) = checking_effort(store, "$make; ${std.text.join(drops, "; ")}", Params.new())?
+        // Each of them is looked for among the choices that are still there: 6,000 for the first one, and 1,001 for the last.
+        let looks: u64 = 5_000 * (6_000 + 1_001) / 2
+        assert both - alone >= looks / NAMES_PER_EFFORT && both - alone < 2 * looks / NAMES_PER_EFFORT
+    }
+}
+
+test "rules that one request adds to two tables are checked on the rows of both" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int); create table U (n int); insert into T set n = 1; insert into U set n = 5"
+        each_says(setup, [
+            ("alter table T add check (n > 0); alter table U add check (n > 0)", "changed 0"),
+            ("alter table T add check (n > 3); alter table U add check (n > 3)", "check_failed at nowhere: 1 row of T breaks a rule, which is check (n > 3)."),
+            ("alter table U add check (n > 3); alter table T add check (n > 3)", "check_failed at nowhere: 1 row of T breaks a rule, which is check (n > 3)."),
+            ("alter table T add check (n > 0); alter table U add check (n > 7)", "check_failed at nowhere: 1 row of U breaks a rule, which is check (n > 7)."),
+        ])?
     }
 }
 

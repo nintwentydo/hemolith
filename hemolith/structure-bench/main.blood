@@ -1,0 +1,129 @@
+/// Times changes to the structure of a big table, and says how much memory each took.
+///
+///     blood build hemolith/structure-bench --release -o SOME_FOLDER/structure_bench
+///     SOME_FOLDER/structure_bench NEW_FOLDER ROWS [CACHE_MB]
+///     python3 hemolith/structure-bench/sqlite.py NEW_FILE ROWS
+///
+/// The second program does the same to the same rows in SQLite. The rows are the same every time, and each change starts from what the one
+/// before it left.
+namespace hemolith.structure_bench
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln("usage: structure_bench NEW_FOLDER ROWS [CACHE_MB]"); return 2 }
+        let rows = std.num.parse_u64(args[1]) ?? 0
+        let cache = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 256 } else { 256 }
+        run(args[0], rows, cache << 20) catch { e => { std.sys.Stdio.eprintln("${e.what}: ${e.why}"); return 1 } }
+    }
+    0
+}
+
+/// What went wrong, and during what.
+@derive(Show)
+priv struct Trouble { what: str, why: str }
+
+priv const EACH: u64 = 20_000
+
+priv const TABLE: str = "create table Item (code text, price int, qty int, note text optional)"
+
+/// Each does one thing to every row, or takes away something that every row has a part in. A new check or a required field only looks at
+/// them. The read asks the same as the check, so it shows how much of that time goes to reading and working out the rule.
+priv const CHANGES: [(str, str); 10] = [
+    ("make an index", "create index on Item (code)"),
+    ("make an index on two whole numbers", "create index on Item (qty, price)"),
+    ("change a type, so every row is written again", "alter table Item alter column price type decimal(2)"),
+    ("add a unique rule", "alter table Item add unique (code)"),
+    ("need a value", "alter table Item alter column note drop optional"),
+    ("ask what the check will, in a read", "select count(*) from Item where not price >= 0"),
+    ("add a check", "alter table Item add check (price >= 0)"),
+    ("add a check that some rows break", "alter table Item add check (qty != 4999)"),
+    ("drop an index", "drop index on Item (qty, price)"),
+    ("drop the table", "drop table Item with data"),
+]
+
+priv fn options(cache: u64) -> hemolith.tables.Options { hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: cache } } }
+
+priv fn run(folder: str, rows: u64, cache: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    hemolith.tables.create(folder, options(cache)) catch { e => fail Trouble { what: "make a database", why: "$e" } }
+    let db = hemolith.tables.open(folder, options(cache)) catch { e => fail Trouble { what: "open it", why: "$e" } }
+    defer db.close()
+    let s = db.open_session() catch { e => fail Trouble { what: "open a session", why: "$e" } }
+    defer s.close()
+    let _ = ask(mut s, TABLE)?
+    let from = std.perf.now_ns()
+    let at: u64 = 0
+    while at < rows {
+        let n = std.num.min(EACH, rows - at)
+        add(mut s, at, n)?
+        at += n
+    }
+    say("add $rows rows", from, rows)?
+    let _ = ask(mut s, "select count(*) from Item")?
+    for (what, text) in CHANGES {
+        forget_peak()
+        let start = std.perf.now_ns()
+        let said = ask(mut s, text)?
+        say("$what$said", start, rows)?
+    }
+}
+
+/// Item `i`. The codes are all different, and in no order.
+priv fn item(i: u64) -> [hemolith.value.Value; 4] {
+    let mixed = std.hash.mix64(i + 0x9e37_79b9)
+    [.Text("C${mixed % 100_000_000_000}-$i"), .Int((mixed % 1_000_000).to_i64()), .Int((i % 5000).to_i64()), .Text("item number $i")]
+}
+
+priv fn add(mut s: hemolith.tables.Session, from: u64, n: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let m = s.start() catch { e => fail Trouble { what: "start", why: "$e" } }
+    defer m.close()
+    let .Some(t) = m.schema().table_named("Item") else { fail Trouble { what: "find the table", why: "it isn't there" } }
+    provide { hemolith.tables.Tables.Stored(m) } {
+        hemolith.run.Changes.begin(m.structure(), hemolith.run.Cutoff {}) catch { e => fail Trouble { what: "begin", why: "$e" } }
+        let row: Vec<u8> = []
+        for i in from..from + n {
+            row.clear()
+            hemolith.value.push_row(mut row, t.version, t.slots(), item(i)) catch { e => fail Trouble { what: "make a row", why: "$e" } }
+            let _ = hemolith.run.Changes.insert(t.number, .None, row) catch { e => fail Trouble { what: "insert", why: "$e" } }
+        }
+        hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {}) catch { e => fail Trouble { what: "save", why: "$e" } }
+    }
+}
+
+/// Runs one request the way the server would. A refusal is an answer too, and what it says comes back.
+priv fn ask(mut s: hemolith.tables.Session, text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let request = hemolith.query.parse(text) catch { e => fail Trouble { what: text.clone(), why: e.message.clone() } }
+    let limits = hemolith.run.Limits { work: std.u64.MAX, memory: 1 << 30, rows: 1000, until: .None }
+    let question = hemolith.run.Question { request, text, params: hemolith.run.Params.new(), now: 0, limits }
+    let known = hemolith.run.Structure.unknown()
+    let m = s.start() catch { e => fail Trouble { what: "start", why: "$e" } }
+    defer m.close()
+    provide { hemolith.tables.Tables.Stored(m) } {
+        if !hemolith.run.changes_anything(request) {
+            let _ = hemolith.run.read_request(question, mut known, hemolith.run.anything) catch { e => fail Trouble { what: text.clone(), why: e.message.clone() } }
+            return ""
+        }
+        match (try hemolith.run.change_request(question, mut known, hemolith.run.anything) { move _done => Option.Some(true) }) {
+            .Ok(_) => "",
+            .Err(e) => if e.misfits is .Some(m) { ", refused for ${m.count} of them" } else { fail Trouble { what: text.clone(), why: "${e.code()} ${e.message}" } },
+        }
+    }
+}
+
+// --- Saying it ---
+
+/// Starts the count of the most memory again. Only Linux can.
+priv fn forget_peak() needs { std.sys.Fs } { std.sys.Fs.write("/proc/self/clear_refs", ['5']) ?? {} }
+
+/// The most memory since [[forget_peak]], in MB.
+priv fn peak() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in text.split("\n") { if line.starts_with("VmHWM:") { return (std.num.parse_u64(line[6..].trim().split(" ")[0]) ?? 0) / 1024 } }
+    0
+}
+
+priv fn say(what: str, from: u64, rows: u64) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let ms = (std.perf.now_ns() - from) / 1_000_000
+    let each = ms * 1_000_000 / std.num.max(rows, 1)
+    std.sys.Stdio.write_out("$what: $ms ms, $each ns a row, at most ${peak()} MB\n") catch { e => fail Trouble { what: "say so", why: "$e" } }
+}
