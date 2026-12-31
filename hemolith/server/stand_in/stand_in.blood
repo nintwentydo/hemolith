@@ -34,7 +34,8 @@
 /// | `outlast MS` | the same. If something stops it, it only ends once upkeep has been called 10 more times, or after 5 seconds without that |
 /// | `late MS N` | waits without looking at the time limit, then N rows |
 /// | `read MS PADDING` | really uses the memory that was set aside for its text, and waits, then says which path it came to and how much that was |
-/// | `add N` | adds N to a total, and gives the total. This and the next three need `add` on table 1. |
+/// | `add N` | adds N to a total, and gives the total. This and the next four need `add` on table 1. |
+/// | `add_slowly N MS` | the same. It looks at whether its client is there, works for MS without another look, and looks once more before it saves |
 /// | `fill N MOST` | the same, but it's refused if the total would go over MOST. It works this out before it looks for an earlier reply. |
 /// | `refuse` | always refused |
 /// | `clash N` or `clash N BYTES` | finishes its answer, with that much text if it says so, and then can't save it |
@@ -337,8 +338,11 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     let words = request.query.split(" ")
     if words.len() > 1 && words[0] == "select" { let _ = words.remove(0) ?? "" }
     let first = word(words, 0)
+    // With more than one word, `upkeep` changes how upkeep goes on.
+    let is_change = changes(first) || first == "upkeep" && words.len() > 1
     // Before anything runs. One that can be sent again has to look for its first reply too, so `write` does it.
-    if request.read_only && changes(first) && (work.once.is_none() || !has_replies(first)) { fail hemolith.wire.not_read_only() }
+    if request.read_only && is_change && (work.once.is_none() || !has_replies(first)) { fail hemolith.wire.not_read_only() }
+    if !is_change { answer.set_only_reads() }
     if first == "echo" { echo(request.parameters, mut answer)? }
     else if first == "vectors" { echo([read_as_vector(p)? for p in request.parameters], mut answer)? }
     else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
@@ -401,6 +405,10 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
         one_text(mut answer, "path", "${if kind == .Query { "query" } else { "structure" }} ${pieces.len() * 65_536}")?
     }
     else if has_replies(first) {
+        if first == "add_slowly" {
+            tell(send(mut answer))?
+            std.sys.Clock.sleep(std.time.millis(number(words, 2)?.to_i64()))
+        }
         let written = kept.with() { k => k.book.with() { mut book => try write(mut book, work, database, words, mut answer, send) } }
         written?
         return
@@ -509,12 +517,15 @@ priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<st
 }
 
 /// Whether a query goes through `write`, and keeps its first reply.
-priv fn has_replies(first: str) -> bool { first == "add" || first == "fill" || first == "pad" || first == "refuse" || first == "clash" }
+priv fn has_replies(first: str) -> bool {
+    first == "add" || first == "add_slowly" || first == "fill" || first == "pad" || first == "refuse" || first == "clash"
+}
 
 /// Whether a query changes something, or would if it worked.
 priv fn changes(first: str) -> bool {
     has_replies(first) || first == "flush" || first == "change" || first == "open" || first == "undo" || first == "unsure" || first == "full" || first == "empty"
         || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "shut" || first == "hold" || first == "files"
+        || first == "hang"
 }
 
 /// The write queries, in the order that a real one works in.

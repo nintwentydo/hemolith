@@ -47,7 +47,8 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
         },
     }
     if send_around(fd, mut c, body.view_of(), "", std.sys.Clock.now() + LAST_PIECE_NS, shared) != .All {
-        if worked { outcome.code = "saved_but_client_left" }
+        // Nothing was saved by one that only looks.
+        if worked { outcome.code = if only_looks(ready.wanted) { client_left().code } else { "saved_but_client_left" } }
         return false
     }
     if !ready.keep { linger(fd, mut c, LINGER_MS, shared) }
