@@ -49,13 +49,14 @@ priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) needs { std.s
             a.sum.add(x) catch { e => fail sum_refused(mut r, e, true, NOWHERE) }
         },
         .Min | .Max => {
+            if !(cell is .Text(_) | .Bytes(_)) {
+                // Nothing to pay for, or to copy.
+                if a.known == 1 || is_better(a, order_cells(cell, b"", a.best, b"")) { a.best = cell }
+                return
+            }
             let size = bytes_of(p, r, cell).len()
             pay_for_bytes(mut r, size)?
-            if a.known > 1 {
-                let o = order_cells(cell, bytes_of(p, r, cell), a.best, a.best_bytes)
-                let better = if a.what is .Min { o is .Less } else { o is .Greater }
-                if !better { return }
-            }
+            if a.known > 1 && !is_better(a, order_cells(cell, bytes_of(p, r, cell), a.best, a.best_bytes)) { return }
             a.best = cell
             let_go(mut r, a.best_bytes.len())
             // A long value's room isn't kept for a short one, because only the length is counted.
@@ -65,6 +66,10 @@ priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) needs { std.s
         },
     }
 }
+
+/// Whether a value that compares like this with the best one so far beats it.
+@inline
+priv fn is_better(a: Adder, o: Ordering) -> bool { if a.what is .Min { o is .Less } else { o is .Greater } }
 
 /// Why there's no total.
 @derive(Copy)

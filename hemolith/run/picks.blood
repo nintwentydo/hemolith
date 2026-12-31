@@ -1,0 +1,110 @@
+// Taking everything that a group and its totals want out of a row at once.
+//
+// Working out a key or a total means opening the row, finding a field and checking it. Most of them are nothing but a field, as in `group by kind`
+// or `sum(stock)`. So [[pick_out]] opens the row once and takes all of those fields out together. Anything else is worked out as usual, next to them.
+//
+// **Picking only reads.** If anything about a row is out of the ordinary, it says no, and then the row goes the long way as if nobody had tried.
+// The README has a table of what's out of the ordinary.
+//
+// **A field is paid for where it's used,** the same as if it had been worked out there. So a request costs the same and stops at the same place,
+// whichever way its rows go.
+namespace hemolith.run
+
+/// Whether rows may be picked, and how many went each way. Tests turn it off, and count.
+priv struct Picking { priv on: bool, priv picked: u64 = 0, priv others: u64 = 0 }
+
+/// The fields to pick, and what the row in hand has in them.
+priv struct Picks {
+    priv fields: Vec<Picked>,
+    /// Where each key and each total has its field in `fields`, or [[NOTHING]] if it has to be worked out.
+    priv keys: Vec<u32>,
+    priv totals: Vec<u32>,
+    /// Whether every key is a field. Then `identity` is the bytes that stand for the row's group, and `long` is how many of them are its long values.
+    priv has_group: bool,
+    priv identity: Vec<u8>,
+    priv long: u64,
+}
+
+@derive(Copy)
+priv struct Picked {
+    priv field: u32,
+    priv cell: Cell,
+    /// How many bytes had to be checked.
+    priv looked_at: u64,
+}
+
+priv fn new_picks(p: Plan, r: Runner, s: ReadStep) -> Picks {
+    let x = Picks { fields: [], keys: [], totals: [], has_group: false, identity: [], long: 0 }
+    if !r.picking.on { return x }
+    for i in 0..s.group.len() { x.keys.push(add_pick(mut x.fields, p, s.group[i])) }
+    for t in s.first_total..s.end_total { x.totals.push(add_pick(mut x.fields, p, p.totals[t.to_u64()].value)) }
+    x.has_group = !x.keys.is_empty() && !x.keys.contains(NOTHING)
+    x
+}
+
+/// Gives where the field will be. Two that want the same one share it.
+priv fn add_pick(mut fields: Vec<Picked>, p: Plan, value: u32) -> u32 {
+    if value == NOTHING { return NOTHING }
+    let .Own { level: 0, field } = p.nodes[value.to_u64()].op else { return NOTHING }
+    for i in 0..fields.len() { if fields[i].field == field { return i.to_u32() } }
+    fields.push(Picked { field, cell: .Missing, looked_at: 0 })
+    (fields.len() - 1).to_u32()
+}
+
+/// Takes the fields out of the row in hand. False means that the row has to go the long way.
+@inline
+priv fn pick_out(p: Plan, r: Runner, mut x: Picks) -> bool {
+    if x.fields.is_empty() { return false }
+    let spot = r.spots[0]
+    if spot.buffer == NOTHING { return false }
+    let .Some(row) = hemolith.value.Row.open(row_at(r, spot.buffer, spot.item)) else { return false }
+    for i in 0..x.fields.len() {
+        let f: view PlanField = p.fields[x.fields[i].field.to_u64()]
+        let slot = f.slot.to_u64()
+        let looked_at: u64 = 0
+        let cell: Cell = match cell_of(row, f, slot, Stretch { buffer: spot.buffer, start: spot.item, end: slot.to_u32() }, mut looked_at) {
+            .Here(found) => found,
+            .Missing => .Missing,
+            .NotYet => p.constants.items[f.before.to_u64()],
+            .Damaged => return false,
+        }
+        x.fields[i].cell = cell
+        x.fields[i].looked_at = looked_at
+    }
+    !x.has_group || identify(p, r, mut x)
+}
+
+/// Puts together the bytes that stand for the row's group. As in [[place_cells]], there has to be room for them first.
+@inline
+priv fn identify(p: Plan, r: Runner, mut x: Picks) -> bool {
+    let long: u64 = 0
+    for i in 0..x.keys.len() { long += bytes_of(p, r, x.fields[x.keys[i].to_u64()].cell).len() }
+    if bytes_held(r) + 2 * long > r.memory { return false }
+    x.long = long
+    x.identity.clear()
+    for i in 0..x.keys.len() {
+        let cell = x.fields[x.keys[i].to_u64()].cell
+        push_identity(mut x.identity, cell, bytes_of(p, r, cell)) catch { hemolith.value.Error { .. } => return false }
+    }
+    true
+}
+
+/// A field that's been picked. It costs what [[eval]] would have taken.
+@inline
+priv fn use_pick(mut r: Runner, x: Picks, at: u32) -> Cell needs { std.sys.Clock } fails { Stop } {
+    let found = x.fields[at.to_u64()]
+    pay_for_bytes(mut r, BYTES_PER_PART)?
+    if found.looked_at > 0 { pay_for_bytes(mut r, found.looked_at)? }
+    found.cell
+}
+
+/// Finds the group of a row that's been picked, or makes a new one, and leaves the row's keys in `row`. The same as [[loose_all]] and then
+/// [[place_cells]].
+@inline
+priv fn place_picked(mut r: Runner, mut seen: Seen, mut x: Picks, mut row: Vec<Cell>) -> (u64, bool) needs { std.sys.Clock } fails { Stop } {
+    for i in 0..x.keys.len() { row.push(use_pick(mut r, x, x.keys[i])?) }
+    pay_for_bytes(mut r, x.long)?
+    let found = place_identity(mut r, mut seen, x.identity, x.long)?
+    if x.identity.len() > MOST_UNCOUNTED { x.identity = [] }
+    found
+}

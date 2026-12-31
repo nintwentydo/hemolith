@@ -10,12 +10,33 @@ priv struct Seen {
     priv hashes: Vec<u64>,
     /// One more than the number of what's there, or 0 for nothing. Never more than half full.
     priv slots: Vec<u32>,
+    /// One more than the number of whatever came up last in each [[lately_place]], or 0. Rows that go together often come close together, and
+    /// this finds them without the slow hash. Empty if nobody wants it.
+    priv lately: Vec<u32>,
 }
 
-priv fn new_seen() -> Seen { Seen { bytes: [], ends: [], hashes: [], slots: [] } }
+priv fn new_seen() -> Seen { Seen { bytes: [], ends: [], hashes: [], slots: [], lately: [] } }
+
+priv const LATELY: u64 = 256
+
+/// Where to look for something that came up lately. It's only a guess, so what's there still has to be compared. Someone who picks values that all
+/// want one place gets the slow hash each time, and nothing worse.
+@inline
+priv fn lately_place(identity: [u8]) -> u64 { std.hash.wyhash(identity, 0) & (LATELY - 1) }
 
 /// Puts something in, unless it's there already. Gives its number, and whether it's new.
+@inline
 priv fn place(mut s: Seen, key: std.crypto.SipKey, identity: [u8]) -> (u64, bool) {
+    if s.lately.is_empty() { return place_slowly(mut s, key, identity) }
+    let guess = lately_place(identity)
+    let number = s.lately[guess].to_u64()
+    if number > 0 && seen_bytes(s, number - 1) == identity { return (number - 1, false) }
+    let found = place_slowly(mut s, key, identity)
+    s.lately[guess] = (found.0 + 1).to_u32()
+    found
+}
+
+priv fn place_slowly(mut s: Seen, key: std.crypto.SipKey, identity: [u8]) -> (u64, bool) {
     if (s.ends.len() + 1) * 2 > s.slots.len() { grow_seen(mut s) }
     let hash = key.hash13(identity)
     let last = s.slots.len() - 1
@@ -62,12 +83,18 @@ priv fn place_cells(p: Plan, mut r: Runner, mut s: Seen, cells: [Cell]) -> (u64,
     for i in 0..cells.len() {
         push_identity(mut identity, cells[i], bytes_of(p, r, cells[i])) catch { hemolith.value.Error { .. } => fail wrong_kind(mut r) }
     }
-    let (number, is_new) = place(mut s, r.hash_key, identity)
-    let size = identity.len()
+    let found = place_identity(mut r, mut s, identity, long)?
     // This buffer isn't counted, so a big one isn't kept.
-    if size <= MOST_UNCOUNTED { r.identity = move identity }
-    pay_for_bytes(mut r, size - long)?
-    if is_new { hold_other(mut r, size + SEEN_EXTRA)? }
+    if identity.len() <= MOST_UNCOUNTED { r.identity = move identity }
+    found
+}
+
+/// Puts in the bytes that stand for some cells. `long` is how many of them have been paid for.
+@inline
+priv fn place_identity(mut r: Runner, mut s: Seen, identity: [u8], long: u64) -> (u64, bool) needs { std.sys.Clock } fails { Stop } {
+    let (number, is_new) = place(mut s, r.hash_key, identity)
+    pay_for_bytes(mut r, identity.len() - long)?
+    if is_new { hold_other(mut r, identity.len() + SEEN_EXTRA)? }
     (number, is_new)
 }
 

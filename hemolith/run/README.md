@@ -96,6 +96,45 @@ are easy to break:
   there, as in `author.id = $x`, without asking for that right. If it read the table
   anyway, the work and the time would say whether the row is there.
 
+### Grouping and adding up
+
+Most keys and totals are nothing but a field, as in `group by kind` or `sum(stock)`. For
+those, each row is opened once and all its fields are taken out together. We call that
+picking. Anything else goes the long way: each part of it opens the row and works out its
+own value. `picks.blood` does the picking, and `gather` in `select.blood` chooses for
+each row.
+
+Picking only reads. So if a row has to go the long way after all, nothing has changed yet:
+no work is counted, no memory is taken, and no group or total is touched. A field that's been
+picked is paid for at the moment when the long way would have read it. That's why both
+ways give the same answer or the same refusal, for the same work.
+
+This is what happens to a row that's out of the ordinary:
+
+| What's unusual | Which way it goes | Why that's safe |
+| --- | --- | --- |
+| A value is missing | picked | Both ways read a field with the same function, `cell_of`. |
+| The row is older than the field | picked | Both take the value that the field gives to older rows. |
+| A total gets too big for its type | picked | Sums are kept in 256 bits, so they can't overflow on the way. Whether the end result fits is only checked when something reads it, and that code is shared. |
+| Long text that's stored outside the row's page | picked | The storage puts the whole row together before the runner sees it. |
+| There isn't enough memory left for a long key | the long way | That's checked before a byte is copied. The long way then refuses at its usual place. |
+| The row is damaged | the long way | The long way finds the damage and refuses. |
+| A field is damaged, and a key or a total wants it | the long way | The same. If only a total that has failed already wants it, neither way refuses. |
+| A field is damaged, and nothing wants it | picked | Neither way looks at it, so neither can tell. |
+| The login can't read the row's table | neither | The request is refused before it runs. A reference that's used as a key is only an ID, so the row it points at isn't read. |
+| Nobody has read the row's bytes yet | the long way | The long way fetches them when it needs them. |
+| A total has failed already, by dividing by zero for example | that part goes the long way | Only something that's worked out can fail. A total of a plain field can't, so there's nothing to check for one that's picked. |
+| The same request changed the row earlier | picked | The storage gives the row as it is now, and nothing is remembered from one statement to the next. |
+| A key or a total is more than a field, such as `sum(a * b)`, `author.name` or `id` | that part goes the long way | The plain fields beside it are still picked. If one key isn't plain, all the keys go the long way. |
+
+Two things help both keys that are fields and keys that aren't. The place of each of the
+latest groups is remembered, because rows of one group often come close together. It's
+only a guess, so the whole key is still compared. And `min` and `max` compare short values
+without copying them.
+
+`check_plainly` turns picking off, and `picks_tests.blood` counts how many rows went each
+way.
+
 `checks/shortcuts.py` makes up requests and compares the answers with shortcuts, without
 them, and from the Python reference. `checks/plant_mistakes.py` breaks each shortcut on
 purpose and makes sure that a check notices.
@@ -202,7 +241,7 @@ blood bench hemolith/run
 | `sight.blood` | what a login can see |
 | `ready.blood`, `plan.blood` | a request that has been checked |
 | `choose.blood`, `lead.blood`, `explain.blood` | choosing how to read, and saying so in words |
-| `runner.blood`, `loops.blood`, `turns.blood`, `select.blood`, `between.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
+| `runner.blood`, `loops.blood`, `turns.blood`, `select.blood`, `picks.blood`, `between.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
 | `evaluate.blood`, `cell.blood`, `adder.blood`, `keeper.blood`, `seen.blood` | values, totals, sorting and repeats |
 | `answer.blood`, `error.blood` | what goes in and what comes out |
 | `memory.blood` and the other `memory_*.blood` | the in-memory layer |

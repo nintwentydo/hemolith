@@ -14,6 +14,10 @@ both ways, tables with nothing in them, and a few rows with nearly all of the li
     blood build hemolith.conform.main --release -o ./conform
     python3 hemolith/run/checks/shortcuts.py ./conform --count 25000 --seed 1
 
+Requests that group and add up can be held against SQL as well, with --sql sqlite or --sql postgres.
+
+    python3 hemolith/run/checks/shortcuts.py ./conform --only grouped --sql sqlite --count 5000
+
 `conformance/generate.py` makes requests of every kind. This one only makes the kinds that a shortcut is for.
 """
 
@@ -32,16 +36,39 @@ HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[3]))
 
 from conformance import generate                                                                        # noqa: E402
-from conformance.generate import Asked, Case, Checks, Database, Different, Refused, Trouble, as_question, row_id, shrink, t  # noqa: E402
+from conformance.generate import VALUES, Asked, Case, Checks, Database, Different, Refused, Trouble, as_question, row_id, shrink, t  # noqa: E402
 from conformance.reader import Codes                                                                    # noqa: E402
 
 
-class Shapes:
-    """Makes one kind of table and many requests about it."""
+# A field of each kind, for grouping and adding up, with some values that are easy to mix up. An empty text isn't a missing one, 1.0 is 1.00, and
+# 0 is -0.
+GOODS = {
+    "kind": ("text", ["a", "a", "ab", "b", "", "1", "'"]),
+    "size": ("int", ["0", "1", "1", "2", "3", "-1", "9223372036854775807", "-9223372036854775808"]),
+    "price": ("decimal(2)", ["0", "1", "1.00", "1.5", "-1.50", "2.25"]),
+    "rate": ("float", [0.0, -0.0, 0.5, 0.5, 1.0, 2.25, -1.5]),
+    "flag": ("boolean", [True, False]),
+    "colour": ("enum ('red', 'green', 'blue')", ["red", "green", "blue"]),
+    "day": ("date", VALUES["date"]),
+    "moment": ("timestamp", VALUES["timestamp"]),
+    "clock": ("time", VALUES["time"]),
+    "raw": ("bytes", VALUES["bytes"]),
+    "data": ("json", VALUES["json"]),
+}
+NUMBERS = ("size", "price", "rate")
 
-    def __init__(self, seed):
+# The ones that are named more often are made more often.
+SHAPES = (*["grouped"] * 3, *["of_friends"] * 2, *["joined"] * 2, "reaching", *["feed"] * 3, *["newest"] * 2, "pair_of_ends", *["lists"] * 2, *["through"] * 3, *["afterwards"] * 2,
+          *["deleted"] * 2, *["beside"] * 2)
+
+
+class Shapes:
+    """Makes one kind of table and many requests about it. `only` names the one shape that's wanted."""
+
+    def __init__(self, seed, only=None):
         self.rng = random.Random(seed)
         self.params = {}
+        self.only = only
 
     def chance(self, x):
         return self.rng.random() < x
@@ -66,10 +93,12 @@ class Shapes:
             f"create table Post (author references Person {'optional ' if self.loose else ''}inverse posts, at int{' optional' if self.chance(0.4) else ''}, "
             f"score int optional, kind text, about references Person optional)",
             f"create table Liked (post references Post inverse likes, person references Person inverse liked, m int{', unique (post, person)' if self.chance(0.6) else ''})",
+            f"create table Goods ({', '.join(f'{name} {kind} optional' for name, (kind, _) in GOODS.items())}, maker references Person optional, "
+            "about references Person | Post optional)",
         ]
         indexes = []
         for index in ["Post (author, at desc)", "Post (author, at)", "Post (at)", "Post (at desc, score)", "Post (kind, at)", "Post (author, kind, at desc)",
-                      "Post (about, at)", "Person (name)", "Person (n)", "Liked (person, m desc)", "Liked (m)", "Link (w)"]:
+                      "Post (about, at)", "Person (name)", "Person (n)", "Goods (kind)", "Goods (size desc)", "Liked (person, m desc)", "Liked (m)", "Link (w)"]:
             if self.chance(0.3):
                 table, fields = index[:-1].split(" (")
                 indexes.append(t.CreateIndex(0, 0, None, 0, table, 0, tuple(fields.split(", "))))
@@ -89,7 +118,7 @@ class Shapes:
 
         def anyone():
             return r.choice(busy) if busy and self.chance(0.35) else r.choice(people)
-        rows = {"Person": [], "Link": [], "Post": [], "Liked": []}
+        rows = {"Person": [], "Link": [], "Post": [], "Liked": [], "Goods": []}
         for i, id in enumerate(people):
             rows["Person"].append({"id": id, "name": self.pick("ann", "bob", cat, f"p{i}", f"p{i}"), "n": self.pick(None, "0", "1", "2", "3"),
                                    "boss": None if self.chance(0.4) else r.choice(people)})
@@ -116,6 +145,15 @@ class Shapes:
                     continue
                 pairs.add(key)
                 rows["Liked"].append({"id": id, "post": key[0], "person": key[1], "m": str(r.randrange(6))})
+        # Few values, so that most rows have company, or many. Some fields are missing nearly everywhere.
+        some = {name: r.sample(values, self.pick(1, 2, len(values))) for name, (_, values) in GOODS.items()}
+        gaps = {name: self.pick(0, 0.2, 0.2, 0.9) for name in GOODS}
+        ends = [*people, *(p["id"] for p in rows["Post"])]
+        for id in ids(self.pick(0, 1, 2, 5, 12, 12, 30, 30)):
+            row = {name: None if self.chance(gaps[name]) else r.choice(values) for name, values in some.items()}
+            about = r.choice(ends) if ends and self.chance(0.8) else None
+            rows["Goods"].append({"id": id, **row, "maker": anyone() if people and self.chance(0.8) else None,
+                                  "about": about and {"table": "Person" if about in people else "Post", "id": about}})
         self.rows = rows
         self.people = people
         return (*(x for text in tables for x in t.parse(text)), *indexes), rows
@@ -187,8 +225,7 @@ class Shapes:
 
     def request(self):
         self.params = {}
-        make = self.pick(self.of_friends, self.of_friends, self.joined, self.joined, self.reaching, self.feed, self.feed, self.feed, self.newest, self.newest, self.pair_of_ends,
-                         self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted, self.beside, self.beside)
+        make = getattr(self, self.only or self.pick(*SHAPES))
         text = make()
         return tuple(t.parse(text))
 
@@ -336,6 +373,43 @@ class Shapes:
         order = self.tail(columns, "id")
         return self.pick(f"select id as i, {columns} from {table} where {where}{order}", f"select count(*) as n from {table} where {where}", f"select sum({columns}) as s, count(*) as n from {table} where {where}",
                          f"update {table} set {columns} = 4 where {where}; select id as i, {columns} from {table}")
+
+    def total(self, name):
+        """A total of one field."""
+        if name == "data":
+            return "count(data)"
+        ways = [f"count(distinct {name})"]
+        if name not in ("maker", "about"):
+            ways += [f"count({name})", f"min({name})", f"max({name})"]
+        if name in NUMBERS:
+            ways += [f"sum({name})", f"sum({name})", f"avg({name})"]
+        return self.rng.choice(ways)
+
+    def grouped(self):
+        """Groups and totals of plain fields, sometimes beside something that has to be worked out."""
+        fields = [*GOODS, "maker", "about"]
+        before = []
+        if self.chance(0.25):       # Rows that this request has changed.
+            before = self.rng.sample(["update Goods set size = 4, kind = 'ab' where flag", "delete from Goods where size = 1", "insert into Goods set kind = 'a', size = 2, price = 1.5",
+                                      "update Goods set maker = null where size is null"], self.pick(1, 2))
+        keys = self.rng.sample([x for x in fields if x != "data"], self.pick(0, 1, 1, 1, 2, 2, 3))
+        if keys and self.chance(0.2):
+            keys.append(self.pick("size + 1", "maker.name", "size is null", "6 / size", "kind < 'b'", keys[0]))
+        totals = [self.total(self.rng.choice(fields)) for _ in range(self.pick(1, 2, 3, 4))]
+        if self.chance(0.5):
+            totals.append("count(*)")
+        if self.chance(0.3):
+            totals.append(self.pick("sum(size * 2)", "sum(price * size)", "sum(6 / size)", "max(size + 1)", "count(distinct maker.name)", "sum(all maker.n)", "count(distinct kind < 'b')"))
+        self.rng.shuffle(totals)
+        columns = [f"{k}.id" if k in ("maker", "about") else k for k in keys if self.chance(0.9)] + totals
+        extra = [lambda: self.simple("size"), lambda: self.risky("size"), lambda: "flag", lambda: "kind != ''", lambda: "maker.n > 0", lambda: "rate >= 0.5"]
+        having = ""
+        if keys and self.chance(0.3):
+            having = " having " + self.wheres(self.pick("count(*) > 1", "max(size) > 0", "count(distinct kind) = 1", "sum(size) > 0 or count(*) > 0", "count(*) > 0 or sum(6 / size) > 0"))
+        order = [f"c{i}" for i, c in enumerate(columns) if not c.startswith("about")]
+        text = (f"select {', '.join(f'{c} as c{i}' for i, c in enumerate(columns))} from Goods{self.where(extra=extra)}"
+                + (f" group by {', '.join(keys)}" if keys else "") + having + (self.tail(*order, likely=0.5) if keys else ""))
+        return "; ".join([*before, text])
 
     def afterwards(self):
         """Something that reads what earlier steps of the same request did, before they've been made good."""
@@ -485,7 +559,7 @@ class Kept:
 class Two(Checks):
     """Asks Hemolith with shortcuts, without them, giving up on them and sticking to them, and compares each with the reference."""
 
-    def __init__(self, program, codes):
+    def __init__(self, program, codes, sql=None):
         super().__init__(program, codes=codes)
         self.plain = Checks(f"{program} --no-shortcuts", codes=codes)
         self.wary = Checks(f"{program} --wary", codes=codes)
@@ -495,9 +569,12 @@ class Two(Checks):
             checks.program = Kept(checks.program)
         self.reference = (None, None, None, None, None)
         self.troubles = []
+        self.sql = Checks(sql) if sql else None
 
     def close(self):
         super().close()
+        if self.sql:
+            self.sql.close()
         self.plain.close()
         self.wary.close()
         self.stubborn.close()
@@ -565,6 +642,11 @@ class Two(Checks):
             raise Different("They don't agree. " + ". ".join(f"{how}: {what}" for how, what in found.items()))
         return found["With shortcuts"]
 
+    def check_sql(self, case):
+        """Whether SQL gives the same answer as the reference, which Hemolith has already been held against."""
+        plain = without_indexes(case)
+        return self.sql.compare_sql(plain, self.ask(plain))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -575,16 +657,19 @@ def main():
     parser.add_argument("--stop-after", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=0, help="start no more requests after this long")
     parser.add_argument("--quick", action="store_true", help="only ask the reference when Hemolith's four answers aren't exactly the same")
+    parser.add_argument("--only", metavar="SHAPE", choices=sorted(set(SHAPES)), help="only make this shape of request, such as grouped")
+    parser.add_argument("--sql", choices=("sqlite", "postgres"), help="hold the answers of grouped requests against this too")
     parser.add_argument("--show", type=int, default=0, help="print this many requests, and ask nothing")
     options = parser.parse_args()
-    shapes = Shapes(options.seed)
+    shapes = Shapes(options.seed, options.only)
     if options.show:
         for n in range(options.show):
             if n % 10 == 0:
                 shapes.data()
             print("; ".join(generate.write(s) for s in shapes.request()))
         return 0
-    checks = Two(options.program, Codes.read(options.codes))
+    checks = Two(options.program, Codes.read(options.codes), options.sql)
+    by_sql = collections.Counter()
     outcomes, codes, filled, found = collections.Counter(), collections.Counter(), 0, 0
     began = time.time()
     try:
@@ -597,6 +682,8 @@ def main():
             try:
                 outcome = checks.quickly(case) if options.quick else checks.check(case)
                 outcomes[outcome] += 1
+                if options.sql and len(case.request) == 1 and "from Goods" in case.text and outcome != "too much for the reference":
+                    by_sql[checks.check_sql(case)] += 1
                 asked = checks.ask(case) if n % 10 == 0 else None
                 if asked:
                     codes[asked.code] += 1
@@ -621,6 +708,8 @@ def main():
     finally:
         checks.close()
     print(f"{outcomes.total()} requests in {time.time() - began:.0f} s: {dict(outcomes)}")
+    if by_sql:
+        print(f"{by_sql.total()} of them went to {options.sql}: {dict(by_sql)}")
     if checks.troubles:
         print(f"{len(checks.troubles)} were asked twice, because the program broke the first time: {collections.Counter(checks.troubles)}")
     print(f"Of every tenth one, {filled} gave rows. Refusals: {dict(codes)}")
