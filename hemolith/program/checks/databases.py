@@ -259,6 +259,17 @@ def damaged_files(program):
             print(f"  both logs are written over after a normal stop: it opened with {rows[0]} of 21 rows")
         except Refused as e:
             check(False, f"both logs are written over after a normal stop, when nobody needs them any more: {e}")
+        # Now the newest save is in the log again, and the last tidy-up is still from that stop. Opening without this row would be a loss that nobody hears about.
+        c.ask("insert into Order set number = 51", database="bad")
+        server.stop(signal.SIGKILL)
+        both_logs()
+        server.start()
+        c = server.client()
+        try:
+            check(False, f"a row was saved after a normal stop and a new start, then the server was killed and both logs were written over: it opened, with {c.value('select count(*) as n from Order', database='bad')} of 22 rows")
+        except Refused as e:
+            check(e.code == "database_unavailable" and "log is damaged" in str(e), f"a save after a normal stop, and then both logs are written over: {e}")
+            print(f"  the same after one more save and a kill: {e.error['message']}")
         c.manage("remove_database", database="bad")
         check(server.stop() == 0, "it didn't stop")
 
