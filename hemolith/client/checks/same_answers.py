@@ -134,6 +134,8 @@ def everything_else(rng):
         yield f'{{"bytes":"{b.hex()}"}}', "bytes", b
     yield f'{{"id":"{ID}"}}', "id", RowId(ID)
     yield f'{{"table":"Post","id":"{ID}"}}', "table_and_id", RowId(ID, "Post")
+    # A saved JSON null and a missing value look the same in an answer, so this is what a client gets today.
+    yield '{"json":null}', "json", None
     documents = ['{"b": 1.10, "a": [1e300, 9223372036854775807, "\\u00e9"], "A": null}', "[]", "{}", '""', '"x"', "5", "-0.0", "1.0", "1E+2", "true", "[ 1 , 2 ]", '{"":{"":[]}}',
                  "[" * 100 + "]" * 100, '["]","}","\\"","\\\\"]', '"\u2028😀"', '{"x":"\\ud83d\\ude00"}']
     for d in documents:
@@ -345,6 +347,9 @@ def cases():
         yield Case(f"{kind} {text}", reply(one_value(kind, text)))
     for kind in ("money", "vector(3)", "list(int, money)"):
         yield Case(f"a type from later, {kind}", reply(one_value(kind, "null")), says=kind, code="unknown_column_type")
+    # A message can leave out the end of these, and asking again still can't help.
+    for name, kind in (("a long name", "money" * 120), ("a longer name", "money" * 2_000), ("many parts", "list(" + "text, " * 34 + "money)")):
+        yield Case(f"a type from later, with {name}", reply(one_value(kind, "null")), says=kind[:20], code="unknown_column_type")
     for i in range(1, len(SMALL) + 1):
         yield Case(f"chunks of {i}", chunked(SMALL, i), SMALL_READ, pieces=i % 7 + 1 if i < 20 else 0)
     whole = chunked(SMALL, 50)
@@ -578,6 +583,94 @@ def check_odd_answers(command, folder, only):
     return both, unclear
 
 
+CHUNKED = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+WAIT = b"HTTP/1.1 100 Continue\r\n\r\n"
+
+
+def endless(start, more):
+    """A reply that starts well and never ends. `more` is sent over and over."""
+    body = more * (4_000 // len(more) + 1)
+    return chunked(start, 1_000, ending=b"%x\r\n%b\r\n" % (len(body), body)), b"%x\r\n%b\r\n" % (len(body), body)
+
+
+ENDLESS = {
+    "rows": endless(SMALL[:SMALL.index("[2,null]")], b'[1,"12.50"],'),
+    "a text": endless(one_value("text", '"').split('"]]')[0], b"abc"),
+    "spaces after the answer": endless(SMALL, b" "),
+    "an unknown field": endless(SMALL[:-1].replace(',"complete":true', ',"new":['), b"[1],"),
+    "an error message": (endless('{"error":{"code":"no","message":"', b"abc")[0].replace(b"200 OK", b"400 No"), endless("", b"abc")[1]),
+    "headers": (CHUNKED[:-2], b"X-New: abc\r\n" * 300),
+    "waits": (WAIT, WAIT * 150),
+}
+ENDLESS_LIMIT = 0.8     # How long each client gets, in seconds.
+
+
+class EndlessServer:
+    """Sends one of ENDLESS, for `select endless NAME`, as fast as the client takes it. After four seconds it gives up."""
+
+    def __init__(self):
+        self.listener = socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.port, self.sent = self.listener.getsockname()[1], Counter()
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            sock, _ = self.listener.accept()
+            threading.Thread(target=self.serve, args=(sock,), daemon=True).start()
+
+    def serve(self, sock):
+        until = time.monotonic() + 4
+        try:
+            with sock:
+                held = b""
+                while b"select endless " not in held or not held.endswith(b"}"):
+                    piece = sock.recv(65_536)
+                    if not piece:
+                        return
+                    held += piece
+                kind = re.search(rb"select endless ([^\"]*)", held)[1].decode()
+                first, more = ENDLESS[kind]
+                named = b"\r\nHemolith-Request: " + re.search(rb"(?i)hemolith-request: *([^\r\n]*)", held)[1]
+                sock.sendall(first if kind == "waits" else first.replace(b"\r\n", named + b"\r\n", 1))
+                while time.monotonic() < until:
+                    sock.sendall(more)
+                    self.sent[kind] += 1
+        except OSError:
+            pass
+
+
+def check_endless(command, folder):
+    """A server that never stops sending can't keep a client past its time limit."""
+    server, failures, count = EndlessServer(), [], Counter()
+    both = Both(server.port, "x", command, folder, total_ms=int(ENDLESS_LIMIT * 1000), time_limit_ms=500, extra_wait_ms=300, threads=1)
+    both.python.timeout = ENDLESS_LIMIT
+    for kind in ENDLESS:
+        body = json.dumps({"database": "shop", "query": f"select endless {kind}"})
+        for do in ("read", "read_each", "write"):
+            for who in ("Python", "Blood"):
+                if who == "Python" and do == "read_each":
+                    continue
+                count[f"replies that never end ({who})"] += 1
+                # The machine can freeze for longer than this, so only the quickest of three has to be in time.
+                quickest = math.inf
+                for _ in range(3):
+                    started = time.monotonic()
+                    try:
+                        found = both.python.whole(body.encode(), writes=do == "write") if who == "Python" else both.blood.ask(do, body)
+                    except (typed.Unsure, typed.NotRun, typed.Refused) as e:
+                        found = e
+                    if not matches(found, None, do == "write"):
+                        failures.append(f"{who}: a {do} should have no answer when it gets {kind} without an end, and it gave {str(found)[:300]}")
+                    quickest = min(quickest, time.monotonic() - started)
+                    if quickest < ENDLESS_LIMIT + 0.5:
+                        break
+                else:
+                    failures.append(f"{who}: a {do} went on for {quickest:.1f} s when it got {kind} without an end, and its limit is {ENDLESS_LIMIT} s")
+    both.close()
+    failures += [f"The server never sent endless {kind}" for kind in ENDLESS if not server.sent[kind]]
+    return failures + both.failures, count
+
+
 def check_short_total(both, command, folder):
     """A total time that one try doesn't fit in has to be refused when the driver starts, by name."""
     driver = Driver(command, "127.0.0.1:1", "ann", "x", folder, total_ms=700)
@@ -626,7 +719,11 @@ def check(stand_in, command, folder, only=None, seed=1):
             both.close()
             failures += both.failures
             count += both.count
-    if only not in ("values", "shapes"):
+    if only in (None, "endless"):
+        found, checked = check_endless(command, folder)
+        failures += found
+        count += checked
+    if only not in ("values", "shapes", "endless"):
         both, unclear = check_odd_answers(command, folder, None if only == "odd" else only)
         failures += both.failures
         count += both.count
@@ -639,20 +736,20 @@ def check(stand_in, command, folder, only=None, seed=1):
 
 # Mistakes in stub_driver.py, and which part has to notice each.
 CAUGHT_BY = {"rounds": "values", "loses_places": "values", "empty_is_missing": "values", "sorts_json": "values", "short_answer": "odd", "ignores_http_end": "odd",
-             "reads_a_change": "odd", "trusts_nameless": "odd"}
+             "reads_a_change": "odd", "trusts_nameless": "odd", "ignores_time": "endless"}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_arguments(parser)
-    parser.add_argument("--only", metavar="WORDS", help="`values`, `shapes`, `odd`, or part of the name of an odd reply")
+    parser.add_argument("--only", metavar="WORDS", help="`values`, `shapes`, `odd`, `endless`, or part of the name of an odd reply")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--mistakes", action="store_true", help="check that planted mistakes are noticed")
     options, started = parser.parse_args(), time.monotonic()
     if options.only and options.mistakes:
         parser.error("--only doesn't go with --mistakes")
-    if options.only not in (None, "values", "shapes", "odd") and not any(options.only in case.name for case in cases()):
-        parser.error(f"no odd reply has {options.only!r} in its name, and it isn't `values`, `shapes` or `odd`")
+    if options.only not in (None, "values", "shapes", "odd", "endless") and not any(options.only in case.name for case in cases()):
+        parser.error(f"no odd reply has {options.only!r} in its name, and it isn't `values`, `shapes`, `odd` or `endless`")
     if options.mistakes:
         options.driver = "stub"
     with ready(options) as (stand_in, command, folder):

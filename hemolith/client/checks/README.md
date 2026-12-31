@@ -16,7 +16,7 @@ Each builds the stand-in and the Blood driver, which takes about a minute, and e
 | Script | What it checks | Time |
 | --- | --- | --- |
 | `histories.py` | A write never happens twice, and the client never says that a write failed when it may have worked. | 7 minutes |
-| `same_answers.py` | Every value comes back exactly as it was sent, and the Blood and Python clients agree. | 40 seconds |
+| `same_answers.py` | Every value comes back exactly as it was sent, and the Blood and Python clients agree. It also sends replies that are wrong, or that never end. | 2 minutes |
 | `conformance_check.py` | The questions in `conformance/` give the same results over HTTP as without it. | 2 minutes |
 | `readme.py` | The examples on this page work. | 2 minutes |
 | `speed.py` | How much time each client adds. It checks nothing. | 1 minute |
@@ -30,7 +30,7 @@ python3 histories.py --mistakes
 python3 same_answers.py --mistakes
 ```
 
-The first takes about 12 minutes, because it plants 17 mistakes one at a time. Try one yourself instead. This one takes a `busy` on the second try as the answer for the first. The check should notice, and list the rules that it broke:
+The first takes about 20 minutes, because it plants every mistake one at a time. Try one yourself instead. This one takes a `busy` on the second try as the answer for the first. The check should notice, and list the rules that it broke:
 
 ```sh
 python3 histories.py --mistakes --only-mistake trusts_busy --only later_refusals
@@ -56,6 +56,8 @@ A failure in a random history names its seed, as in `[history 18/45 …]`. To ru
 python3 histories.py --only histories --seed 18 --histories 50
 ```
 
+A reply that doesn't say which request it's for could be an old one. So for a write it never counts, whatever it says, and the client has to ask again.
+
 ## Asking `conformance/` questions of a server
 
 `conformance_target.py` is a program that `conformance/run.py --target` can start. It needs a way to make an empty database, which the server doesn't have yet. `make_empty_database` in that file is the one place to change.
@@ -67,14 +69,21 @@ python3 conformance_check.py
 python3 conformance_check.py --mistakes
 ```
 
-Nobody can ask which end of a two-way link was saved first. `conformance_check.py` takes them in either order, and `run.py --target` doesn't, so two questions fail there.
+The first asks the questions in `conformance/`, and a few more from `questions/` that are about how a request is sent. The second plants mistakes in the server. It only counts one as noticed if the server says that it really made it.
+
+Nobody can ask which end of a two-way link was saved first. `conformance_check.py` takes each new link either way round. `run.py --target` doesn't, so a question fails there if a new link has the bigger ID first. `conformance_check.py` lists the ones that do.
+
+An object with only a `table` and an `id` can be a row or JSON, and a request has to say which. `conformance_target.py` looks at where the parameter stands, as someone writing the query would. A row fits on either side of a comparison, and in a field that references a table. Anywhere else, it's sent as JSON.
 
 ## What these don't check
 
 - **The server stopping and starting.** The stand-in forgets its total and its write IDs when it stops, so nothing could be counted.
 - **Real queries.** The stand-in only knows a few made-up ones.
 - **Encryption.** Neither client has any.
+- **A JSON `null`.** In a `json` column it looks the same as a missing value, so neither client can tell them apart. `same_answers.py` has a case that shows it.
+- **A table that nobody asked for.** The server has no way to list its tables. `conformance_target.py` asks about each one that a request tried to make, even a request that was refused. If a server made one with any other name, nothing would notice.
+- **A `float` that goes into a `json` field.** `conformance_server.py` takes one, and the wire format doesn't say whether Hemolith does. One question in `conformance/` uses the same parameter for both.
 
 ## If the machine freezes
 
-On a busy machine, a program that sleeps for 0.05 seconds can wake up seconds late. That would look like a slow client. So `histories.py` watches every processor, and asks the stand-in a small question straight, over and over. If something froze during a request, it leaves out what depends on time, and says how many endings that was. A scene that lost one that way runs again. If it's more than 2 in 100, the run fails.
+On a busy machine, a program that sleeps for 0.05 seconds can wake up seconds late. That would look like a slow client. So `histories.py` watches every processor, and asks the stand-in a small question straight, over and over. If something froze during a request, it leaves out what depends on time, and says how many endings that was. A scene that lost one that way runs again. If that's more than 5 endings and more than 2 in 100, the run fails. The 5 are there because one freeze can hide a few endings, and that shouldn't fail a short run.

@@ -41,8 +41,8 @@ def main():
                 print(f"- {example}: skipped, because there's no conformance/ here")
                 continue
             if words[1] in ("histories.py", "same_answers.py"):
-                words += ["--stand-in", str(stand_in), "--driver", " ".join(map(str, command)), *SHORTER.get(example, "").split()]
-            ended = subprocess.run([sys.executable, *words[1:]], cwd=HERE, capture_output=True, text=True, timeout=600)
+                words += ["--stand-in", str(stand_in), "--driver", "stub" if options.driver == "stub" else " ".join(map(str, command)), *SHORTER.get(example, "").split()]
+            ended = subprocess.run([sys.executable, *words[1:]], cwd=HERE, capture_output=True, text=True, timeout=1_800)
             ran += 1
             good = ended.returncode == 0
             wrong += not good

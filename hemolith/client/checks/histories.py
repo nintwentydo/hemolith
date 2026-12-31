@@ -842,10 +842,13 @@ def report(endings, runs):
         print("\nIn the histories, the proxy did this: " + ", ".join(f"{k} {n:,}" for k, n in endings["what the proxy did"].most_common()))
 
 
+FEW = 5         # One freeze can hide this many endings, so a short run may leave them out even if they're more than 2 in 100.
+
+
 def too_vague(endings):
     """A client that says `unknown` to everything would break no other rule, and a busy machine can hide things."""
     skipped = endings["too busy"]
-    if skipped["yes"] > 5 and skipped["yes"] * 50 > skipped["no"]:
+    if skipped["yes"] > FEW and skipped["yes"] * 50 > skipped["no"]:
         yield "time", f"The machine was too busy to check {skipped['yes']} endings of {skipped['no']}, so this proves too little"
     for group, least in (("rough", 60), ("awful", 25)):
         counts = endings.get(group)
