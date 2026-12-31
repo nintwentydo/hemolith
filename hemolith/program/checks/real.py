@@ -72,17 +72,18 @@ def build(source=WORKSPACE, into=None, entry="hemolith.program.main"):
 class Real:
     """A server with a folder of its own, that can be stopped, killed and started again. Use it in a `with`."""
 
-    def __init__(self, program, databases=("shop",), plug=False, slow=None, there=None, pretend_mb=None, **settings):
+    def __init__(self, program, databases=("shop",), plug=False, slow=None, there=None, pretend_mb=None, disk_mb=None, **settings):
         """`there` is a folder that a server has been set up in already, as (the folder it's in, everyone's passwords).
 
-        With `pretend_mb`, the server is told that the computer has that much memory. It can still use more."""
+        With `pretend_mb`, the server is told that the computer has that much memory. It can still use more. With `disk_mb`, each start
+        gets a disk of that size with a copy of the folder on it. It's in memory, and it's gone when the server stops."""
         self.program, self.settings = Path(program).resolve(), settings
         self.folder = there[0] if there else Path(tempfile.mkdtemp(prefix="hemolith-real-", dir=os.environ.get("CHECK_FOLDER"))).resolve()
         self.data, self.process, self.starts = self.folder / "data", None, 0
         # With this, a kill can also take away what wasn't flushed, and `fail_flush` works. See plug.c.
         self.plug, self.sectors_lost = plug_c.build(self.folder) if plug or slow else None, 0
         self.slow = slow  # such as (2000, "databases/"), and then each flush in there takes 2 seconds longer
-        self.env, self.is_mine, self.pretend_mb = {}, not there, pretend_mb
+        self.env, self.is_mine, self.pretend_mb, self.disk_mb = {}, not there, pretend_mb, disk_mb
         # Set `pipe` before a start, and what the server says comes through a pipe. Nobody reads it any more once `is_stuck` is set.
         self.pipe, self.is_stuck = None, False
         if there:
@@ -118,6 +119,8 @@ class Real:
                 (self.folder / "meminfo").write_text(f"MemTotal: {self.pretend_mb * 1024} kB\n")
                 # Only this server sees it, because it gets its own view of what's mounted where.
                 before = ["unshare", "--map-root-user", "--mount", "sh", "-c", 'mount --bind "$0" /proc/meminfo && exec "$@"', str(self.folder / "meminfo")]
+            if self.disk_mb is not None:
+                before = ["unshare", "--map-root-user", "--mount", "sh", "-c", f'mkdir -p "$0.disk" && mount -t tmpfs -o size={self.disk_mb}m none "$0.disk" && cp -a "$0/." "$0.disk" && mount --bind "$0.disk" "$0" && exec "$@"', str(self.data)]
             # If this script is killed, its server goes too. Only the server gets these variables, because `setpriv` can't run with the plug.
             self.process = subprocess.Popen([*before, "setpriv", "--pdeathsig", "KILL", "env", *(f"{k}={v}" for k, v in env.items()), self.program, "serve", self.data, "port=0",
                                              *(f"{k}={v}" for k, v in self.settings.items())], stdout=out, stderr=out)
