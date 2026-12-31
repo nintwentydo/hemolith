@@ -101,6 +101,7 @@ priv fn refused(e: hemolith.run.Error, text: str, row_limit: Option<u64>) -> hem
     // `run` says what to do now. The words for the same trouble before a write would be wrong, because they say that nothing changed.
     // A write ID that is too old has its own code, and its words never say that.
     let r = if e.maybe_done && !(e.kind is .WriteExpired) { hemolith.wire.Error.new(.Broken, code_of(e), e.message).with_maybe_done() } else { in_other_words(e, row_limit) }
+    let r = if e.misfits is .Some(m) { r.with_misfits(hemolith.wire.Misfits { table: m.table.clone(), count: m.count, first: m.first.clone(), pairs: [(c.lowest, c.repeat) for c in m.pairs] }) } else { r }
     if e.at is .Some(span) { r.with_position(place(text, span)) } else { r }
 }
 
@@ -134,10 +135,10 @@ priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolit
             "disk_full" => hemolith.wire.disk_full(message),
             "write_too_large" => hemolith.wire.Error.new(.Limit, code, message),
             "database_stopped" => shut_for_now("This database"),
-            "change_needs_every_row" => hemolith.wire.Error.new(.BadRequest, code, "This has to read every row of a table that already has some, and Hemolith can't do that yet. Nothing was changed."),
             _ => hemolith.wire.Error.new(.Broken, code, message),
         },
-        _ => hemolith.wire.Error.new(kind_of(e.kind), e.code(), message),
+        // When it's about rows that are saved already, the same request can work once they've changed.
+        _ => hemolith.wire.Error.new(if e.misfits.is_some() { .Conflict } else { kind_of(e.kind) }, e.code(), message),
     }
 }
 
