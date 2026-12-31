@@ -216,7 +216,7 @@ def main():
                 if what is not stuck:
                     h.look()
                 return went
-            except (*both.GONE, Refused) as e:
+            except (*both.GONE, Refused, SystemExit) as e:  # The last one is a server that didn't start.
                 raise Bad(f"{type(e).__name__} {e}\n         The server's log ends with: {h.server.log()[-600:]}") from None
             finally:
                 h.close()
