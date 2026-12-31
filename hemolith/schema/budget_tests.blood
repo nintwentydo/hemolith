@@ -71,6 +71,11 @@ priv fn looks_for_names() -> Vec<Heavy> fails { Error } {
         heavy("a text index by name", worded, [.DropIndex(.Named("w$i")) for i in 0..1_000u64], 1_000 * 1_000 / 2)?,
         heavy("a text index by its field", worded, [.DropTextIndex { table: "T", field: "f${999 - i}" } for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000 / 2)?,
         heavy("an index by its field", indexed, [.DropIndex(.On { table: "T", fields: [NewIndexField { name: "f${999 - i}" }] }) for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000)?,
+        // Its name was used before, so this looks at every table and every index to see whether it's free again.
+        heavy("an index's old name", both(small_tables(1_000), [.CreateIndex { table: "A$i", index: NewIndex { name: .Some("i$i"), fields: [NewIndexField { name: "n" }] } } for i in 0..999u64]),
+            over(500, [.CreateIndex { table: "A999", index: NewIndex { name: .Some("i"), fields: [NewIndexField { name: "n" }] } }, .DropIndex(.On { table: "A999", fields: [NewIndexField { name: "n" }] })]), 500 * (2 * 1_000 + 1_000 + 999 + UNITS_PER_THING))?,
+        // All but the first of these look at every text index.
+        heavy("a text index's old name", worded, over(500, [.CreateTextIndex { table: "T", name: .Some("w"), field: "f0" }, .DropIndex(.Named("w"))]), 500 * (3 * 1_000 + UNITS_PER_THING) - 1_000)?,
         // The first one goes each time, so all the others move.
         heavy("the indexes after one that goes", indexed, [.DropIndex(.On { table: "T", fields: [NewIndexField { name: "f$i" }] }) for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000 / 2)?,
         heavy("an index on more fields than the others", paired, over(20, on_all), 20 * (2 * 30 * 30 + 870 + UNITS_PER_THING))?,
@@ -190,14 +195,14 @@ priv fn check_counted(lists: Vec<Heavy>) {
     let wrong: Vec<str> = []
     for h in lists {
         let left = u64.MAX
-        let result = try apply_within(h.old, h.changes, 0, mut left)
+        let result = try apply_within(h.old, h.changes, 0, mut left) { true }
         let used = u64.MAX - left
         if result is .Err(e) { wrong.push("${h.name} is refused: ${e.code()}") }
         if used < h.least { wrong.push("${h.name} takes $used units, and has to take ${h.least}") }
         // If it counted far more than there is, small requests would be refused.
         if used > 3 * h.least { wrong.push("${h.name} takes $used units, and ${h.least} would do") }
         let short = used - 1
-        if !((try apply_within(h.old, h.changes, 0, mut short)) is .Err(Error { kind: .TooMuchWork, .. })) || short != 0 { wrong.push("${h.name} can take more than its limit") }
+        if !((try apply_within(h.old, h.changes, 0, mut short) { true }) is .Err(Error { kind: .TooMuchWork, .. })) || short != 0 { wrong.push("${h.name} can take more than its limit") }
     }
     if !wrong.is_empty() { dbg(std.text.join(wrong, "\n")) }
     assert wrong.is_empty()
@@ -206,6 +211,19 @@ priv fn check_counted(lists: Vec<Heavy>) {
 test "looking for a name counts, whatever it's the name of" { check_counted(looks_for_names()?) }
 
 test "looking for what uses something counts" { check_counted(looks_for_uses()?) }
+
+/// The printed structure of a database with thousands of tables has to load in one request.
+test "a new index's name costs next to nothing, however many there are" {
+    let tables = small_tables(1_000)
+    let used: Vec<u64> = []
+    for is_named in [false, true] {
+        let changes = both(tables, [.CreateIndex { table: "A$i", index: NewIndex { name: if is_named { .Some("i$i") } else { .None }, fields: [NewIndexField { name: "n" }] } } for i in 0..1_000u64])
+        let left = u64.MAX
+        let _ = apply_within(Schema.new(), changes, 0, mut left) { true }?
+        used.push(u64.MAX - left)
+    }
+    assert used[1] < used[0] + 10 * 1_000
+}
 
 test "moving a field to another type counts" { check_counted(moves()?) }
 
@@ -227,12 +245,12 @@ test "a list that makes too many notes, numbers or steps is refused before it ha
     for h in lists {
         let before = std.perf.heap_bytes()
         let left = limit
-        assert (try apply_within(h.old, h.changes, 0, mut left)) is .Err(Error { kind: .TooMuchWork, .. })
+        assert (try apply_within(h.old, h.changes, 0, mut left) { true }) is .Err(Error { kind: .TooMuchWork, .. })
         let whole = std.perf.heap_bytes() - before
         let before = std.perf.heap_bytes()
         let left = limit
         // Looking for the first change that's wrong makes no steps, and everything else.
-        assert first_refused(h.old, h.changes, 0, mut left) is .Some(Error { kind: .TooMuchWork, .. }) || h.name == "dropped choices"
+        assert (first_refused(h.old, h.changes, 0, mut left) { true }) is .Some(Error { kind: .TooMuchWork, .. }) || h.name == "dropped choices"
         let looked = std.perf.heap_bytes() - before
         if whole > 200_000_000 || looked > 200_000_000 { dbg("${h.name} took $whole bytes, and $looked to look for a mistake") }
         assert whole <= 200_000_000 && looked <= 200_000_000
