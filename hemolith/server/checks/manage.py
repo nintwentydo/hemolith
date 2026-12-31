@@ -774,7 +774,9 @@ def begun(server, path, name, password, body):
     # The server only says this once the login has worked.
     got = b""
     while not got.endswith(b"\r\n\r\n"):
-        got += s.recv(1)
+        piece = s.recv(1)
+        expect(piece, f"it closed after {got}")
+        got += piece
     expect(got.startswith(b"HTTP/1.1 100 "), f"it wasn't let in: {got}")
     return s
 
