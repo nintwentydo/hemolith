@@ -270,7 +270,7 @@ MISTAKES = [
     ("a new table can't be given to anyone until someone has used it", E + "answer.blood",
      "                if asked.restructures { learn_now(o, mut s) }\n", "", ("together.py", "--only", "made again")),
     ("a refusal from before a write runs isn't kept", E + "answer.blood",
-     "        .None => keep_refusal(asked, key, asked.refusal.clone() ?? never())?,", "        .None => .Ok(refusal_bytes(asked.refusal.clone() ?? never())),", ("again.py",)),
+     "        .None => keep_refusal(asked, key, asked.refusal.clone() ?? never())?,", "        .None => Result<Vec<u8>, hemolith.run.Error>.Ok(refusal_bytes(asked.refusal.clone() ?? never())),", ("again.py",)),
     ("a refusal waits for its turn past its time limit", "hemolith/run/run.blood",
      "refuse_write(key, e, Cutoff { until: q.limits.until, stop: q.stop }, encode)?", "refuse_write(key, e, Cutoff { stop: q.stop }, encode)?", ("again.py",)),
     ("a refusal waits for its turn when nobody wants it any more", "hemolith/run/run.blood",

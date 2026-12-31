@@ -161,6 +161,14 @@ test "a write that's stopped before anybody looked for an earlier copy keeps the
                 assert e.message.contains("If you sent this write before, that one may have worked, so send it again with the same ID") == has_id
             }
         }
+        // Once somebody has looked, there's no earlier copy to warn about, and the reason's own words say what to do.
+        let answer = hemolith.wire.AnswerWriter.new()
+        let asks: u64 = 0
+        let .Some(e) = (try answer_request(o, Options {}, work(who, .Query, "insert into Thing set n = 1", .Some(id_number(4)), std.u64.MAX), std.sync.Atomic.new(false), mut answer) { mut _ =>
+            asks += 1
+            if asks == 1 { .None } else { .Some(hemolith.wire.Error.new(.Limit, "reply_too_big", "Select less at the end of it.")) }
+        }).err() else { assert false; return }
+        assert e.code == "reply_too_big" && e.message == "Select less at the end of it." && !e.maybe_done()
         close_opened(move o)
     }
 }
