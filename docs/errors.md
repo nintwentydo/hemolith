@@ -4,7 +4,7 @@
 
 A program needs four rules for most of this page:
 
-1. If `maybe_done` is `true`, the change may have happened. Send it again with the same `write_id` to find out. Without one, or if a table below says **look first**, [look at the data](changes.md#what-an-error-tells-you).
+1. If `maybe_done` is `true`, the change may have happened. Send it again with the same `write_id` to find out. Without one, or if a table below says **look first**, [look at the data](changes.md#when-you-cant-ask).
 2. If the code is one of the [busy ones](#busy), wait a second and send the same thing again, with the same `write_id`.
 3. If the code is [about your data](#about-your-data), tell the person who's using your app, or change what you send. **Read [when to use a new ID](changes.md#what-an-error-tells-you) first.**
 4. Anything else is a mistake to fix in the app, or a job for whoever runs the server.
@@ -23,7 +23,7 @@ A right query can get these, depending on what's saved. An app should expect the
 | `bad_value` | A value doesn't fit its field, such as a date that doesn't exist or a decimal with too many places. | Fix the value. Hemolith doesn't round. |
 | `not_one` | `one` found no row, or more than one. | Often this means "it's gone" or "somebody got there first". |
 | `missing_row` | A reference points at a row that isn't there. | Check the ID. |
-| `delete_blocked` | Other rows still point at what would go. In `details`, `blockers` has the table and field they're in, how many there are, and the ID of the first. `hidden_blockers` is `true` if there are more in tables that this login can't use. | Delete or change those first. |
+| `delete_blocked` | Other rows still point at what would go. In `details`, `blockers` has the table and field they're in, how many there are, and the IDs of a few in `first`. `hidden_blockers` is `true` if there are more in tables that this login can't read. | Delete or change those first. |
 | `id_taken` | This table has already used that ID. | Make a new one. |
 | `key_too_long` | A value is too long for an index or a unique rule. | Shorten it. |
 | `number_overflow` | The result of a sum is too big. | Change the sum, or use smaller numbers. |
@@ -119,7 +119,7 @@ These have a `position`.
 | `null_needs_optional` | `on delete set null` is on a field that isn't optional. | Make it `optional`, or choose [another rule](tables.md#what-happens-on-a-delete). |
 | `not_reference` | That only works on a reference. | See [references](tables.md#references). |
 | `cannot_convert`, `converted_twice` | The values can't become the new type. | Add a new field, and copy them across. |
-| `numbers_ran_out`, `slots_ran_out` | The table or the database has had as many fields or tables as it can. The ones you've dropped count too. | Make a new one. |
+| `numbers_ran_out`, `slots_ran_out` | The table or the database has had as many fields or tables as it can. The ones you've dropped count too, and a change of type can use one up. | Make a new one. |
 
 ## The request itself
 
@@ -133,8 +133,8 @@ These have a `position`.
 | `not_read_only` | `read_only` was `true`, and the query changes something. | If it should only read, fix the query. If you do want the change, leave out `read_only`. |
 | `bad_write_id` | The `write_id` isn't a UUIDv7. | Make one with a library. |
 | `write_id_too_new` | Its time is more than a day ahead. | Check the clock. |
-| `write_id_too_old` | It's so old that the server has forgotten it. **Nobody knows whether it happened.** | Look first, then send it with a new ID if it isn't there. |
-| `write_id_reused` | The same ID came with something else before. **That write may have happened.** | Look first. Use a new ID for each change. |
+| `write_id_too_old` | It's so old that the server can't tell whether it came before. **Nobody knows whether the change happened.** | [Look first](changes.md#when-you-cant-ask). |
+| `write_id_reused` | The same ID came with something else before. **That write may have happened.** | [Look first](changes.md#when-you-cant-ask). Use a new ID for each change. |
 | `time_limit_too_long` | It asks for more time than the server allows. | Ask for less. |
 | `wrong_content_type`, `compressed_body`, `body_too_big` | The body isn't plain JSON, or is too big. | See [limits](http.md#limits). |
 | `unknown_path`, `wrong_method`, `bad_target` | There's no such address, or it takes another method. | See [addresses](http.md#addresses). |
@@ -158,7 +158,7 @@ These have a `position`.
 | --- | --- | --- |
 | `unknown_action`, `bad_permission`, `too_many_listed` | The request isn't written the right way. | See [every action](users.md#every-action). |
 | `name_taken`, `name_empty`, `name_too_long` | The name won't do. | Choose another, of up to 128 bytes. |
-| `password_too_short`, `password_too_long` | The password won't do. | Leave it out, and Hemolith makes one. |
+| `password_too_short`, `password_too_long` | The password won't do. | Send another. For anybody's but your own, you can leave it out, and Hemolith makes one. |
 | `unknown_user`, `unknown_role` | There's none, or this manager can't see it. | Look at the lists. |
 | `last_admin` | It would remove the last admin. | Make another one first. |
 | `not_a_manager`, `maker_cannot_hand_out` | That user can't hand out roles, or its manager can't hand out this one. | See [managers](users.md#managers). |
@@ -167,7 +167,7 @@ These have a `position`.
 
 | Code | What happened | What to do |
 | --- | --- | --- |
-| `out_of_time` | It ran past its time limit. | Narrow it down, add an index, or send a longer `time_limit_ms`. |
+| `out_of_time` | It ran past its time limit. A change may only have been waiting for others. | Send a longer `time_limit_ms`, or narrow it down, or add an index. A change that had a `write_id` [keeps it](changes.md#adding-a-lot-of-rows). |
 | `work_limit`, `memory_limit` | It needs more work or memory than one request may use. | Narrow it down, or do it in parts. |
 | `too_many_rows` | The answer has more rows than `row_limit` or the server's own limit. | Use `limit`. |
 | `row_too_long` | A row you're saving is only just too big, once its references are counted. One that's further over gets `bad_value`. | See [limits](http.md#limits). Split it over two tables. |
@@ -198,10 +198,10 @@ Someone has to look at the server, and [its log](server.md#the-log) says more.
 | `maybe_saved`, `database_stopped` | The disk failed while a change was being saved. **Nobody knows whether it happened.** | Send it again with the same `write_id`, or look. Then check the disk. |
 | `disk_full` | The disk is full. | Make room on the disk. A small delete may still work. |
 | `disk_error` | The disk refused something. | Check the disk. |
-| `not_saved` | A change to the users, the roles or the list of databases couldn't be saved. If `maybe_done` is `true`, nobody knows whether it was. | Check the disk, and look before you send it again. |
-| `damaged_reply` | This change came before, but the saved answer to it is damaged. **Nobody knows how it went.** | Look first, then send it with a new ID if it isn't there. |
+| `not_saved` | A change to the users, the roles or the list of databases couldn't be saved. If `maybe_done` is `true`, nobody knows whether it was. | Check the disk, and [look at the lists](users.md#if-you-dont-hear-back) before you send it again. |
+| `damaged_reply` | A saved answer to an earlier change is damaged. **Nobody knows whether your change happened.** | [Look first](changes.md#when-you-cant-ask). |
 | `damaged`, `damaged_page` | Something that was saved makes no sense any more. | Don't write to it. Keep a copy of the folder. |
-| `saved_without_answer` | **The change happened,** but the server couldn't write its answer. | Look first. |
+| `saved_without_answer` | **The change happened,** but the server couldn't write its answer. | Don't send it again. |
 | `broken_answer`, `broken_storage`, `no_users`, `impossible` | That's a mistake in Hemolith. | Please report it. |
 | `random_failed`, `no_randomness` | The computer gave no random numbers. | Restart the server. |
 | `file_full` | The database has as many pages as it can ever have. | Split it into two databases. |

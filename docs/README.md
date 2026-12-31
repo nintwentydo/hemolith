@@ -60,6 +60,6 @@ A block like the ones above is the text of a request, and the table under it is 
 [Start here](start.md) makes its own small database. The other pages use a bigger one, with five warehouses, six shipments and three inspections. To try them yourself:
 
 1. Make a new database for the page, so that one page's changes don't get in another's way.
-2. Send it the text of [shipments.txt](checks/shipments.txt). It's in three parts with `---` between them. Send each part as a request of its own.
+2. Send it the text of [shipments.txt](checks/shipments.txt). It's in parts, with `---` between them. Send every part, each as a request of its own.
 
 They're all run against a real server, by `docs/checks/guide.py`, and their answers compared with what's on the page.

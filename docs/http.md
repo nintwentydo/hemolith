@@ -31,7 +31,7 @@ Send `Content-Type: application/json`, and an object with these fields:
 | `query` | yes | The text, with one or more statements |
 | `parameters` | no | An object with a value for each `$name` in the text. Leave the `$` off here. |
 | `write_id` | no | A UUIDv7 that makes a change [safe to send again](changes.md#if-you-dont-hear-back) |
-| `time_limit_ms` | no | How long it may take, in milliseconds |
+| `time_limit_ms` | no | How long it may take, in milliseconds. That includes waiting for others. |
 | `row_limit` | no | Refuse if the answer has more rows than this. It never cuts an answer short. |
 | `read_only` | no | `true` refuses the request if anything in it would change data |
 
@@ -127,7 +127,7 @@ All of them at once:
 
 ## Limits
 
-A request that goes over one gets an error, and none of it happens. Time is the exception: it can run out while a change is being saved, and then the error has [`maybe_done`](changes.md#what-an-error-tells-you). The ones with a plain name are [settings](server.md#settings), which whoever runs the server can change.
+A request that goes over one is refused, and that try changes nothing. Time is different, because it can run out just as a change is being saved. So go by [the marks](changes.md#what-an-error-tells-you), as with any error. The ones with a plain name are [settings](server.md#settings), which whoever runs the server can change.
 
 | Limit | Value | Name |
 | --- | --- | --- |
@@ -145,7 +145,7 @@ A request that goes over one gets an error, and none of it happens. Time is the 
 | Answer to a write with a `write_id` | 1 MB | `hemolith.wire.MAX_SAVED_BYTES` |
 | One saved value | 1 MB | `hemolith.value.MAX_VALUE_BYTES` |
 | One saved row | 1,114,112 bytes | `hemolith.value.MAX_ROW_BYTES` |
-| Fields in a table, counting the ones you've dropped | 4,096 | `hemolith.schema.MAX_SLOTS` |
+| Fields in a table. Ones you've dropped still count, and a change of type can use another. | 4,096 | `hemolith.schema.MAX_SLOTS` |
 | Name of a table or field | 63 letters | `hemolith.schema.MAX_NAME_BYTES` |
 | Name of a user, role or database | 128 bytes | `hemolith.access.MAX_NAME_BYTES` |
 | Shortest password | 20 characters | `hemolith.access.MIN_PASSWORD_CHARACTERS` |
@@ -155,7 +155,7 @@ A request that goes over one gets an error, and none of it happens. Time is the 
 - **Keep connections open and use them again.** Send the next request after you have the whole answer to the last one.
 - **Don't close your sending side early.** The server takes that as leaving, and stops the request. A change may still have happened.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and requests from web pages are refused.
-- **Give every write a `write_id`,** and send it again only if it has one.
-- You can name each request with a `Hemolith-Request` header, of up to 64 letters, digits and hyphens. The answer has the same one, so you can be sure which request it belongs to. It's missing if the server couldn't read the request's headers, or had no room for the connection.
+- **Give every write a `write_id`,** and send it again only if it has one. Changes to users, roles and databases can't have one, and [have rules of their own](users.md#if-you-dont-hear-back).
+- You can name each request with a `Hemolith-Request` header, of 1 to 64 letters from A to Z, digits and hyphens. The answer has the same one, so you can be sure which request it belongs to. It's missing if the name won't do, if the server couldn't read the headers, or if it had no room for the connection.
 
 `hemolith/wire/README.md` in the repository has the rest of the detail, such as every status.

@@ -11,7 +11,7 @@ Hemolith is made for everyday reading and writing in apps, and for following lin
 | What | What to do for now |
 | --- | --- |
 | Exports, and copying a database while the server runs | [Stop the server and copy its folder](server.md#backups). |
-| Adding an index or a rule to a table with rows, or changing a field's type | [Plan them before you add data](structure.md). |
+| Adding an index or a rule to a table with rows, and most changes to a field's type there | [Plan them before you add data](structure.md). |
 | Printing the structure | Keep your structure commands in a file. |
 | A command-line tool, and client libraries | Use HTTP. |
 | Searching in text, and comparing vectors | Use something else beside it. |
@@ -29,7 +29,7 @@ Hemolith is made for everyday reading and writing in apps, and for following lin
 
 - **More than one computer.** One server runs on one machine. There are no copies that follow along.
 - **SQL or Cypher.** There's one language for tables and routes, and it's neither of those.
-- **Transactions that stay open over several requests.** A transaction is one request, with as many steps as you like.
+- **Transactions that stay open over several requests.** A transaction is one request, which can have thousands of steps.
 - **Permissions on single rows or fields.** Which person sees which row is up to your app.
 - **Big analytical queries.** They work, but nothing is tuned for them.
 - **Files.** Keep photos and videos somewhere else, and save where they are. One value can be up to 1 MB.

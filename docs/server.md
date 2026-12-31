@@ -36,7 +36,7 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `host_name` | none | A name that the server can be reached by. You can give it more than once. See [other computers](#other-computers). |
 | `unprotected_address` | none | Another address to listen on, in place of `127.0.0.1`. See [other computers](#other-computers). |
 
-These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`, `max_body_bytes`, `max_structure_body_bytes`, `max_manage_body_bytes`, `max_bodies_bytes`, `structures_running`, `max_reading_bytes`, `reading_bytes_per_byte`, `query_reading_bytes`, `structure_reading_bytes`, `small_reading_bytes`, `head_time_ms`, `request_time_ms`, `idle_time_ms`, `first_piece_bytes`, `piece_bytes`, `stop_time_ms` and `log_mb`. `hemolith/server/settings.blood` says what each one does. `machine_restarted` is only for [a disk that keeps failing](#a-disk-that-keeps-failing).
+These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`, `max_body_bytes`, `max_structure_body_bytes`, `max_manage_body_bytes`, `max_bodies_bytes`, `structures_running`, `max_reading_bytes`, `reading_bytes_per_byte`, `query_reading_bytes`, `structure_reading_bytes`, `small_reading_bytes`, `head_time_ms`, `request_time_ms`, `idle_time_ms`, `first_piece_bytes`, `piece_bytes`, `stop_time_ms` and `log_mb`. `hemolith/server/settings.blood` says what each one does.
 
 ## Memory
 
@@ -84,9 +84,9 @@ Start the server again. It finishes what was saved but not yet tidied up, and th
 **For now, the only backup is a copy of the folder, made while the server is stopped.** This sets up a small server and makes a copy:
 
 ```sh
-cd $(mktemp -d)
-PASSWORD=$(hemolith setup data ann)
-hemolith create-database data shipping
+cd "$(mktemp -d)" &&
+PASSWORD=$(hemolith setup data ann) &&
+hemolith create-database data shipping &&
 cp -a data copy && hemolith databases copy
 ```
 
@@ -134,13 +134,4 @@ One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again.
 - **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `maybe_done`.
-
-### A disk that keeps failing
-
-This part is only for a database whose message in the log says that the disk keeps failing, and names `machine_restarted=yes`. The server won't open that one at all. That protects what was saved: Linux can show a program something that never got to the disk, and only a restart of the computer clears that up.
-
-1. Stop the server. Check the disk, and copy the folder somewhere safe if you can.
-2. Restart the computer. Starting only the server again isn't enough.
-3. Start the server once with `machine_restarted=yes`. From then on, start it without.
-
-Don't say `machine_restarted=yes` if it isn't true. The server could then lose what was saved.
+- **Its disk fails just as you remove it.** The answer has `maybe_done`, because nobody knows yet whether it's gone. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.

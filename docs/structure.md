@@ -73,7 +73,7 @@ Refused: table_in_use
 Warehouse can't be dropped, because Shipment.origin points to it.
 ```
 
-## Every command
+## The commands
 
 | Command | On a table with rows |
 | --- | --- |

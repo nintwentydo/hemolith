@@ -11,8 +11,8 @@ Copy each block into a terminal, in order. You need Linux, [Blood](https://blood
 From the top folder of the repository:
 
 ```sh
-TRIAL=$(mktemp -d)
-blood build hemolith.program.main --release -o $TRIAL/hemolith
+TRIAL=$(mktemp -d) &&
+blood build hemolith.program.main --release -o "$TRIAL/hemolith"
 ```
 
 `mktemp` makes a new, empty folder for this page, so nothing of yours is touched.
@@ -22,7 +22,7 @@ blood build hemolith.program.main --release -o $TRIAL/hemolith
 Make a folder for the data, and the first admin. Hemolith makes the password and shows it once. This keeps it for the rest of the page:
 
 ```sh
-cd $TRIAL
+cd "$TRIAL" &&
 PASSWORD=$(./hemolith setup data ann)
 ```
 
@@ -81,7 +81,7 @@ END
 - `inverse departures` gives the way back a name, so a warehouse has `departures`.
 - `from origin to destination` says that a shipment is also a link, and which way it goes.
 
-`"complete":true` means that the whole request worked. If something goes wrong there's an `error` instead, and it says [whether anything could have changed](changes.md#what-an-error-tells-you).
+`"complete":true` means that the whole request worked. If something goes wrong there's an `error` instead, and it says [whether anything could have changed](changes.md#what-an-error-tells-you). If nothing comes back at all, nobody knows whether a change was made. An app has [a way to find out](changes.md#if-you-dont-hear-back).
 
 ## Add some rows
 
@@ -199,7 +199,7 @@ To remove the example too:
 
 ```sh
 cd
-rm -r $TRIAL
+rm -r -- "$TRIAL"
 ```
 
 ## What next
