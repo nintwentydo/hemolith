@@ -59,13 +59,13 @@ priv fn wanted_order(p: Plan, order: [SortKey], columns: [u32], level: u32, can_
 
 /// Whether it's safe to leave a row out before all of its columns are worked out: only the first few rows are wanted, and nothing that's
 /// left out could have been refused.
-priv fn can_be_lazy(p: Plan, order: [SortKey], columns: [u32], limited: bool, changed: bool) -> bool {
+priv fn can_be_lazy(p: Plan, order: [SortKey], columns: [u32], limited: bool, may_miss: bool) -> bool {
     if !limited || order.is_empty() { return false }
-    for i in 0..columns.len() { if !is_safe(p, columns[i], changed) { return false } }
+    for i in 0..columns.len() { if !is_safe(p, columns[i], may_miss) { return false } }
     for i in 0..order.len() {
         let node = order[i].value
         if p.nodes[node.to_u64()].op is .Heading(_) { continue }
-        if !is_safe(p, node, changed) || has_heading(p, node) { return false }
+        if !is_safe(p, node, may_miss) || has_heading(p, node) { return false }
     }
     true
 }
@@ -104,7 +104,7 @@ priv fn count_indexes(mut c: Checker, q: Asked, source: Source) needs { std.sys.
 /// row of the source passes anyway.
 priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move filters: Vec<u32>, settled: [u32], wanted: Order, reads_rows: bool) -> u32 needs { std.sys.Clock } fails { Stop } {
     count_indexes(mut c, q, source)?
-    let safe: Vec<bool> = [is_safe(c.plan, f, c.changed) for f in filters]
+    let safe: Vec<bool> = [is_safe(c.plan, f, c.may_miss) for f in filters]
     let all_safe = true
     for ok in safe { if !ok { all_safe = false } }
     let way: Way = .All
@@ -128,18 +128,18 @@ priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move
 
 /// Whether working something out for one row more, or one row fewer, could change whether the request
 /// is refused. A `one` that's the same for every row has been looked up by then, so it's safe.
-priv fn is_safe(p: Plan, id: u32, changed: bool) -> bool {
+priv fn is_safe(p: Plan, id: u32, may_miss: bool) -> bool {
     let node = p.nodes[id.to_u64()]
     if !node.can_fail { return true }
     match node.op {
         .Small(s) => return node.reads == NOTHING && p.smalls[s.to_u64()].work is .One,
         .Compare { .. } | .IsNull { .. } | .Not(_) | .Every { .. } | .Either { .. } | .WithTable(_) => {},
-        .Through { .. } | .ThroughId(_) => if changed { return false },
+        .Through { .. } | .ThroughId(_) => if may_miss { return false },
         _ => return false,
     }
     let inside: Vec<u32> = []
     parts(p, id, mut inside)
-    for i in 0..inside.len() { if !is_safe(p, inside[i], changed) { return false } }
+    for i in 0..inside.len() { if !is_safe(p, inside[i], may_miss) { return false } }
     true
 }
 
@@ -440,7 +440,7 @@ priv fn pin_ends(mut c: Checker, q: Asked, move source: Source, filters: Vec<u32
         .Routes(found) => {
             let r = move found
             let all_safe = true
-            for i in 0..filters.len() { if !is_safe(c.plan, filters[i], c.changed) { all_safe = false } }
+            for i in 0..filters.len() { if !is_safe(c.plan, filters[i], c.may_miss) { all_safe = false } }
             let (starts, about_start) = pin_one(mut c, q, .Start, r.start.table, filters, all_safe)?
             let (ends, about_end) = pin_one(mut c, q, .End, r.end.table, filters, all_safe)?
             // Pinning an end means finding every row it can be first. If the other end has only a few, it's quicker to ask about the routes.
@@ -466,7 +466,7 @@ priv fn pin_ends(mut c: Checker, q: Asked, move source: Source, filters: Vec<u32
 priv fn hop_limits(c: Checker, filters: Vec<u32>) -> Vec<Edge> {
     let found: Vec<Edge> = []
     for i in 0..filters.len() {
-        if !is_safe(c.plan, filters[i], c.changed) { break }
+        if !is_safe(c.plan, filters[i], c.may_miss) { break }
         let .Compare { op, left, right } = c.plan.nodes[filters[i].to_u64()].op else { continue }
         if says_hops(c.plan, left, right) {
             if op is .LessEqual | .Less | .Equal { found.push(Edge { value: right, included: !(op is .Less) }) }
@@ -487,7 +487,7 @@ priv fn pin_one(mut c: Checker, q: Asked, part: RoutePart, table: u32, filters: 
     let settled: Vec<u32> = []
     let missing: std.Map<u32, bool> = std.Map.new()
     for i in 0..filters.len() {
-        if !is_safe(c.plan, filters[i], c.changed) { break }
+        if !is_safe(c.plan, filters[i], c.may_miss) { break }
         if c.plan.nodes[filters[i].to_u64()].reads == NOTHING { continue }
         // A route it can't answer for isn't kept, but the filters after it still see it.
         if !all_safe && !is_known(c.plan, q, filters[i], mut missing) { continue }

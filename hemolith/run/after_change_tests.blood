@@ -1,0 +1,135 @@
+/// Shortcuts after a change in the same request. They stay while every reference points at a row that's there, and go once one might not.
+///
+/// `checks/shortcuts.py` asks many more of these, and compares them with something that isn't written in Blood.
+namespace hemolith.run
+
+test "shortcuts: a change that leaves every row in place keeps the ones after it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        let (hub, quiet) = (crowd_id(1), crowd_id(160))
+        assert say(store, "create table Club (name text, about references Club optional on delete set null);
+            create table Member (club references Club on delete cascade, person references Person)", Params.new(), anything).starts_with("changed")
+        let looks = [
+            "select at, author.name as who from Post where author = $hub order by at desc limit 2",
+            "select id, author.name as who from Post order by score, at limit 3",
+            "select at from Post where author.name = 'p7' order by at desc, id limit 3",
+            "select name from Person where exists(friends where id = $quiet) order by name",
+            "select count(*) as n from paths(Link, 2) where start.id = $quiet and end.id != $quiet",
+            "select count(*) as n from reachable(Link) where start.name = 'p160' and hops < 3",
+            "select exists(friends where id = $hub) as x from Person where id = $quiet",
+            "update Post set score = 1 where author.name = 'p7'; select at from Post where author.name = 'p7' order by at, id",
+        ]
+        // An ID can only be used once, so each NEW is another one.
+        let news: u64 = 9_100
+        for (change, few) in [
+            ("insert into Club set name = 'z'", 0u64),
+            ("insert into Post set author = $hub, at = 250", 1),
+            ("insert into Person set id = NEW, name = NEW, boss = $quiet; insert into Post set author = NEW, at = 250", 2),
+            ("update Post set author = $quiet where author = $quiet", 1),
+            // Nothing can point at a post, so no link can be left behind.
+            ("insert into Post set id = NEW, at = 1; delete from Post where id = NEW", 0),
+            // This deletes a member and clears a reference too.
+            ("insert into Club set id = NEW, name = 'old'; insert into Member set club = NEW, person = $quiet; insert into Club set name = 'y', about = NEW; delete from Club where id = NEW", 4),
+        ] {
+            for look in looks {
+                news += 2
+                let alone = rows_looked_at(store, change.replace("NEW", crowd_id(news)))?
+                let by_itself = rows_looked_at(store, look)?
+                let together = rows_looked_at(store, "${change.replace("NEW", crowd_id(news + 1))}; $look")?
+                if together > alone + by_itself + few + 8 { dbg("$change; $look read $together rows. By themselves they read $alone and $by_itself.") }
+                assert together <= alone + by_itself + few + 8
+            }
+        }
+    }
+}
+
+priv const LEFT_SETUP: str = "
+    create table Team (name text);
+    create table Person (name text unique, team references Team optional on delete cascade, boss references Person optional inverse staff);
+    create table Post (author references Person inverse posts, about references Person optional, at int, score int optional);
+    create index on Post (at desc)"
+
+/// Three people who each have a post. The first one's is the oldest, so what's wanted is always found before it.
+priv fn left_setup() -> str {
+    let parts: Vec<str> = [LEFT_SETUP.clone(), "insert into Team set id = ${crowd_id(50)}, name = 't'"]
+    for i in 1..=3u64 {
+        let team = if i == 1 { ", team = ${crowd_id(50)}" } else { "" }
+        parts.push("insert into Person set id = ${crowd_id(i)}, name = 'p$i'$team")
+    }
+    for i in 1..=3u64 { parts.push("insert into Post set author = ${crowd_id(i)}, about = ${crowd_id(3)}, at = $i") }
+    std.text.join(parts, "; ")
+}
+
+test "shortcuts: a step that may leave something pointing at a missing row ends them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let gone = crowd_id(9)
+        let comes = "insert into Person set id = $gone, name = 'late'"
+        let setup = left_setup()
+        for (change, repair) in [
+            ("insert into Post set author = $gone, at = 0", comes.clone()),
+            ("insert into Post set author = ${crowd_id(2)}, about = $gone, at = 0", comes.clone()),
+            ("insert into Post set author = $gone, about = ${crowd_id(2)}, at = 0", comes.clone()),
+            ("insert into Person set id = ${crowd_id(8)}, name = 'p8', boss = $gone", comes.clone()),
+            ("update Post set author = $gone where at = 1", comes.clone()),
+            ("update Post set author = ${crowd_id(2)}, about = $gone where at = 1", comes.clone()),
+            ("update Post set about = $gone, author = ${crowd_id(2)} where at = 1", comes.clone()),
+            ("update Person set boss = $gone where name = 'p1'", comes.clone()),
+            ("delete from Person where id = ${crowd_id(1)}", "delete from Post where at = 1"),
+            ("delete from Person where id = ${crowd_id(1)}", "update Post set author = ${crowd_id(2)} where at = 1"),
+            // It deletes the person too, and nothing deletes the post.
+            ("delete from Team where name = 't'", "delete from Post where at = 1"),
+        ] {
+            // Without anything between them, the request goes through. So only the step that reads can refuse it.
+            let through = both_say_afresh(setup, "$change; $repair; select count(*) as n from Post", Params.new())?
+            if !through.starts_with("changed") { dbg("$change; $repair: $through") }
+            assert through.starts_with("changed")
+            for path in ["author", "about", "boss"] {
+                let is_left = if path == "boss" { change.contains("boss") } else { !change.contains("boss") && (path == "author") != change.contains("about = $gone") }
+                let (table, at, last) = if path == "boss" { ("Person", "name", "order by name desc limit 1") } else { ("Post", "at", "order by at desc limit 1") }
+                for look in [
+                    "select $at, $path.name as who from $table $last",
+                    "select $at from $table where $path.name = 'p3'",
+                    "select count(*) as n from $table where $path.name = 'p3' and $at is not null",
+                    "select count(*) as n from $table where exists($path.staff where name = 'p2')",
+                    "update $table set $path = $path where $path.name = 'p3'",
+                    "delete from $table where $path.name = 'p44'",
+                    "insert into Team set name = 'n'; select $at, $path.name as who from $table $last",
+                ] {
+                    // One more before the change, which can have its shortcuts, so that a plan chosen too early would show.
+                    for before in ["", "insert into Team set name = 'm'; select at, author.name as who from Post order by at desc limit 1; "] {
+                        let said = both_say_afresh(setup, "$before$change; $look; $repair; select count(*) as n from Post", Params.new())?
+                        if said.starts_with("missing_row") != is_left { dbg("$before$change; $look: $said") }
+                        assert said.starts_with("missing_row") == is_left
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Finding out whether a row is there takes work that the plain way doesn't need.
+test "shortcuts: a limit that's enough for a change and a look without them is enough with them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let again: u64 = 0
+        for text in [
+            "insert into Post set author = one(Person where name = 'p3'), at = 1; select at from Post where author.town.name = 't3' order by at desc limit 2",
+            "update Post set author = one(Person where name = 'p4') where at < 9; delete from Post where author.name = 'p5'",
+            "update Post set author = author where true; update Post set score = 5 where author.town.name = 't3'",
+            "delete from Link where true; insert into Link set id = ${crowd_id(900)}, a = one(Person where name = 'p1'), b = one(Person where name = 'p2'); update Post set score = 7 where exists(author.friends where name = 'p2')",
+        ] {
+            let least = enough_to_change(text)?
+            let (plain, _) = changed_with(text, .OnlyPlainly, least)?
+            assert !plain.starts_with("work_limit")
+            for work in [least, least + 1, least + 7, least * 5 / 4, least * 2, least * 10] {
+                let (said, runs) = changed_with(text, .Both, work)?
+                if said != plain { dbg("$text with $work: ${said.len()} bytes, not ${plain.len()}") }
+                assert said == plain
+                if runs > 1 { again += 1 }
+            }
+        }
+        // Otherwise this proves nothing.
+        if again == 0 { dbg("Nothing had to start over.") }
+        assert again > 0
+    }
+}

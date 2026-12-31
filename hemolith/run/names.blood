@@ -108,7 +108,8 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
         count_tables(mut c, tables.len(), at)?
         for i in 0..tables.len() { might_name(mut c, tables[i]) }
         // It holds the table and the ID itself, so this reads as little as the ID of any other reference.
-        let node = add_over(mut c, .ThroughId(base.node), at, base.node, c.changed)
+        let gone = could_miss(mut c)
+        let node = add_over(mut c, .ThroughId(base.node), at, base.node, gone)
         return .Value(Found { node, kind: .TableAndId(tables.clone()), is_route: false, soft: .No, at })
     }
     if tables.len() != 1 && !is_id {
@@ -117,7 +118,8 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
     if c.in_rule && !(c.plan.nodes[base.node.to_u64()].op is .Row(_)) {
         fail refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't follow ${quoted(q, at)}.")
     }
-    let gone = c.changed
+    // The statement's own row is always there.
+    let gone = !(c.plan.nodes[base.node.to_u64()].op is .Row(_)) && could_miss(mut c)
     if is_id {
         // A reference holds the ID itself, so this reads nothing from the table it points at. After a change,
         // the row might be gone, and then it does look, but only for a login that can read that table.

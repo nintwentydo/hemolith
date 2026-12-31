@@ -56,8 +56,8 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
 
     let ones = early_ones(c.plan, first_node)
     let columns_safe = true
-    for i in 0..columns.len() { if !is_safe(c.plan, columns[i], c.changed) { columns_safe = false } }
-    let lazy = c.shortcuts && !s.distinct && can_be_lazy(c.plan, order, columns, limit.is_some(), c.changed)
+    for i in 0..columns.len() { if !is_safe(c.plan, columns[i], c.may_miss) { columns_safe = false } }
+    let lazy = c.shortcuts && !s.distinct && can_be_lazy(c.plan, order, columns, limit.is_some(), c.may_miss)
     // An index is only worth reading in order if the rows come out one by one.
     let wanted = if gathers { any_order() } else { wanted_order(c.plan, order, columns, 0, limit.is_some() && columns_safe, lazy) }
     let settled: Vec<u32> = []

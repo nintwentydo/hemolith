@@ -94,8 +94,9 @@ priv fn finds_few(p: Plan, q: Asked, n: u32) -> bool {
 
 /// Puts a better way in ahead of `way`, if a filter gives one.
 priv fn from_afar(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool, on: std.Map<u16, SlotClues>, wanted: Order, move way: Way) -> Way needs { std.sys.Clock } fails { Stop } {
-    // After a change, a reference can point at a row that's gone, and then there's more to it.
-    if c.changed || c.leads >= MOST_LEADS || c.leads_tried >= MOST_LEADS_TRIED || c.lead_effort >= MOST_LEAD_EFFORT || filters.is_empty() || is_tight(c.plan, t, way) { return move way }
+    // If a reference can point at a row that's gone, there's more to it.
+    if c.leads >= MOST_LEADS || c.leads_tried >= MOST_LEADS_TRIED || c.lead_effort >= MOST_LEAD_EFFORT || filters.is_empty() || is_tight(c.plan, t, way) { return move way }
+    if could_miss(mut c) { return move way }
     c.leads += 1
     c.leads_tried += 1
     let found = find_lead(mut c, q, t.number, level, filters, safe)?
@@ -248,7 +249,7 @@ priv fn plain_of(p: Plan, r: Runner, way: view Way) -> view Way from { p, way } 
 
 /// Finds the rows that another loop leads to, and gives this loop their numbers. Gives false if there are too many for that to pay.
 priv fn start_lead(p: Plan, mut r: Runner, n: u32, table: u32, lead: Lead) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
-    if r.changed { return false }
+    if r.may_miss { return false }
     let most = share_of(mut r, table, 16, 1_024)?
     let level = p.loops[lead.from.to_u64()].level.to_u64()
     let found: Vec<u64> = []
@@ -300,7 +301,7 @@ priv fn share_of(mut r: Runner, table: u32, one_in: u64, least: u64) -> u64 need
 
 /// Finds the rows that this loop's rows can point at, and sets out from the first. Gives false if there are too many for that to pay.
 priv fn start_each(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32, each: Each) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
-    if r.changed { return false }
+    if r.may_miss { return false }
     let i = n.to_u64()
     let most = share_of(mut r, table, 8, 64)?
     let level = p.loops[each.from.to_u64()].level.to_u64()

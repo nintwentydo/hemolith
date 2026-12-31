@@ -74,8 +74,8 @@ priv fn choose_first(p: Plan, mut r: Runner, mut t: Turns) {
         _ => false,
     }
     r.states[i].declined = false
-    if r.changed || r.allowed is .OnlyPlainly | .OnlyByLead {
-        r.states[i].going = if r.changed || r.allowed is .OnlyPlainly { .Plainly } else { .ByLead }
+    if r.may_miss || r.allowed is .OnlyPlainly | .OnlyByLead {
+        r.states[i].going = if r.may_miss || r.allowed is .OnlyPlainly { .Plainly } else { .ByLead }
         t.has_choice = false
         return
     }

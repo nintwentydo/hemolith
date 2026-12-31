@@ -9,7 +9,8 @@ It makes random tables, rows and requests, all of them shaped so that a shortcut
   - the reference in `conformance/`, which is written in Python and has no shortcuts
 
 All of them have to agree. The rows have missing values, links from a row to itself, several links between the same two rows, links that go
-both ways, tables with nothing in them, and a few rows with nearly all of the links.
+both ways, tables with nothing in them, and a few rows with nearly all of the links. Many requests have several steps, and leave a reference to a
+missing row for a while, or until the end.
 
     blood build hemolith.conform.main --release -o ./conform
     python3 hemolith/run/checks/shortcuts.py ./conform --count 25000 --seed 1
@@ -56,16 +57,20 @@ class Shapes:
         self.both = self.chance(0.6)
         self.one_link = self.chance(0.45)
         self.loose = self.chance(0.4)        # whether a post can have no author
+
+        def rule(can_be_missing):
+            """What happens to a reference when its row is deleted. Without a rule, the delete is refused at the end."""
+            return self.pick("", "", "", " on delete cascade", " on delete set null" if can_be_missing else " on delete cascade")
         between = "between a and b inverse friends" if self.both else "from a to b"
-        ends = ("a references Person, b references Person" if self.both else
-                "a references Person inverse following, b references Person inverse followers")
+        ends = (f"a references Person{rule(False)}, b references Person{rule(False)}" if self.both else
+                f"a references Person{rule(False)} inverse following, b references Person{rule(False)} inverse followers")
         unique = self.pick("unique (a, b)", "unique (b, a)") if self.one_link else ""
         tables = [
-            "create table Person (name text, n int optional, boss references Person optional inverse staff)",
-            f"create table Link ({ends}, w int optional, by references Person optional, {', '.join(x for x in (unique, between) if x)})",
-            f"create table Post (author references Person {'optional ' if self.loose else ''}inverse posts, at int{' optional' if self.chance(0.4) else ''}, "
-            f"score int optional, kind text, about references Person optional)",
-            f"create table Liked (post references Post inverse likes, person references Person inverse liked, m int{', unique (post, person)' if self.chance(0.6) else ''})",
+            f"create table Person (name text, n int optional, boss references Person optional{rule(True)} inverse staff)",
+            f"create table Link ({ends}, w int optional, by references Person optional{rule(True)}, {', '.join(x for x in (unique, between) if x)})",
+            f"create table Post (author references Person{' optional' if self.loose else ''}{rule(self.loose)} inverse posts, at int{' optional' if self.chance(0.4) else ''}, "
+            f"score int optional, kind text, about references Person optional{rule(True)})",
+            f"create table Liked (post references Post{rule(False)} inverse likes, person references Person{rule(False)} inverse liked, m int{', unique (post, person)' if self.chance(0.6) else ''})",
         ]
         indexes = []
         for index in ["Post (author, at desc)", "Post (author, at)", "Post (at)", "Post (at desc, score)", "Post (kind, at)", "Post (author, kind, at desc)",
@@ -188,7 +193,8 @@ class Shapes:
     def request(self):
         self.params = {}
         make = self.pick(self.of_friends, self.of_friends, self.joined, self.joined, self.reaching, self.feed, self.feed, self.feed, self.newest, self.newest, self.pair_of_ends,
-                         self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted, self.beside, self.beside)
+                         self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted, self.beside, self.beside,
+                         self.several, self.several, self.several, self.several, self.several)
         text = make()
         return tuple(t.parse(text))
 
@@ -354,6 +360,78 @@ class Shapes:
                           f"update Person set n = 9 where exists({self.linked('')})", f"update Post set score = 8 where exists({self.linked('author')})", "update Person set n = count(posts where at > 4) where true")
         seen = self.pick("select id as i, n from Person", "select id as i, score, at from Post", self.of_friends(), self.feed(), self.joined())
         return "; ".join(x for x in (breaks[0], looks, breaks[1], seen) if x)
+
+    def several(self):
+        """Several changes, with something between them that a shortcut is for. Now and then one leaves a reference to a missing row, and a later step
+        may put that right. If none does, every step has to find the same rows as it would by itself."""
+        new = [row_id(9_000 + i) for i in range(3)]
+        added, wanted, gone, n = set(), set(), [], 9_100
+        trouble = self.pick(0, 0, 0.1, 0.25)         # how often a step points at someone who isn't there
+
+        def who():
+            if self.chance(trouble) or not self.people:
+                id = self.pick(*new, *gone)
+                wanted.add(id)
+                return f"'{id}'"
+            return f"'{self.pick(*added)}'" if added and self.chance(0.3) else self.pick(f"'{self.pick(*self.people)}'", f"'{self.pick(*self.people)}'", self.param(self.pick(*self.people)))
+
+        def fresh():
+            nonlocal n
+            n += 1
+            return row_id(n)
+
+        def add_person():
+            left = [x for x in new if x not in added and x not in gone]      # An ID can't be used again, even once its row is gone.
+            if not left:
+                return add_post()
+            id = self.pick(*left)
+            boss = self.pick("", f", boss = '{id}'", f", boss = {who()}", f", boss = {who()}")
+            added.add(id)
+            return f"insert into Person set id = '{id}', name = {self.pick(repr('ann'), repr('p3'), repr('new'))}, n = {self.pick(1, 2, 3)}{boss}"
+
+        def add_post():
+            return f"insert into Post set id = '{fresh()}', author = {who()}, at = {self.pick(1, 2, 3, 99)}, kind = 'x'{self.pick('', f', about = {who()}')}"
+
+        def delete_person():
+            id = self.pick(*(self.people or new), *added)
+            gone.append(id)
+            added.discard(id)
+            return f"delete from Person where id = '{id}'"
+
+        def change():
+            make = self.pick(add_person, add_post, add_post, lambda: f"insert into Link set id = '{fresh()}', a = {who()}, b = {who()}, w = {self.pick(1, 2)}",
+                             lambda: f"insert into Liked set id = '{fresh()}', post = {self.id_of('Post')}, person = {who()}, m = 2",
+                             lambda: f"update Post set author = {who()} where at < {self.pick(1, 3, 9)}", lambda: f"update Post set about = {who()} where {self.simple('score')}",
+                             lambda: f"update Person set boss = {self.pick(who(), who(), 'boss.boss')} where {self.simple('n')}", lambda: f"update Link set b = {who()} where a = {self.person(whole=True)}" if not self.both else
+                             f"update Link set b = {who()} where w = {self.pick(1, 2)}", lambda: f"update Person set n = 2 where name = 'ann'", lambda: f"delete from Liked where m = {self.pick(1, 2, 3)}",
+                             lambda: f"delete from Link where w = {self.pick(1, 2)}", lambda: f"delete from Post where at = {self.pick(1, 2, 3)}", *([delete_person] if self.chance(max(trouble, 0.1) * 2) else []))
+            return make()
+
+        def look():
+            how = self.pick(self.of_friends, self.joined, self.reaching, self.feed, self.feed, self.newest, self.newest, self.through, self.through, self.lists, self.beside, self.busy_change, self.busy_change)
+            return how()
+        steps = []
+        for _ in range(self.pick(1, 1, 2, 2, 3)):
+            steps += [change() for _ in range(self.pick(1, 1, 2))]
+            if self.chance(0.6):
+                steps.append(look())
+        # Most requests that leave something pointing at a missing row are refused at the end, and then there's little to compare.
+        if self.chance(0.7):
+            other = f"'{self.people[-1]}'" if self.people else f"'{new[0]}'"
+            for id in sorted(wanted - added):
+                if id not in gone and id not in self.people:
+                    steps.append(f"insert into Person set id = '{id}', name = 'late', n = 1")
+            for id in gone if self.chance(0.6) else []:
+                steps += [f"update {name} set {to} = {other} where {to} = '{id}'" for name, to in (("Post", "author"), ("Post", "about"), ("Person", "boss"), ("Liked", "person"), ("Link", "a"), ("Link", "b"), ("Link", "by"))]
+        steps.append(look())
+        return "; ".join(steps)
+
+    def busy_change(self):
+        """A change that finds its rows through a reference."""
+        by = self.pick(f"author.name = {self.pick(repr('ann'), repr('p3'), repr('new'))}", f"exists({self.linked('author', 'about')})", f"author.boss = {self.person(whole=True)}", f"author.n = {self.pick(1, 2)}")
+        values = self.pick("score = 3", "score = author.n", "about = author.boss", "score = count(author.posts)", "about = author")
+        return self.pick(f"update Post set {values} where {by}", f"update Post set {values} where {by}", f"delete from Post where {by}",
+                         f"delete from Liked where post.author.name = {self.pick(repr('ann'), repr('p3'))}")
 
     def deleted(self):
         """Deletes some rows in one of many ways, and goes on to use the same IDs. Until the request ends, other rows can still point at them."""

@@ -22,7 +22,7 @@ priv struct Near {
 /// Points a loop at the row that `value` gives, once for each link between it and the row that `found` is. Gives false if the loop has to
 /// go through all of the links after all.
 ///
-/// Nothing in the request may have changed any rows yet, so each link still has both of its ends.
+/// Only call it if no reference can point at a missing row, so that each link still has both of its ends.
 priv fn start_between(p: Plan, mut r: Runner, n: u32, l: Loop, found: Cell, value: u32) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
     let .Pair { a, index, rows, rule, .. } = l.source else { return false }
     let other = loose(p, mut r, value)?
