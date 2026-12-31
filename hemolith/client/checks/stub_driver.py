@@ -54,6 +54,22 @@ MISTAKES = {
     "sorts_json": "reads JSON and writes it again",
 }
 
+# The same for users, roles and databases. managing.py plants these.
+MANAGING_MISTAKES = {
+    "change_again": "sends a change again when nobody knows what became of it",
+    "change_cut_is_refusal": "says that a change that was cut off didn't happen",
+    "change_trusts_nameless": "takes a refusal that doesn't say which change it's for",
+    "change_trusts_500": "says that a change didn't happen when the server isn't sure",
+    "change_any_reply": "takes the answer to another request",
+    "change_any_password": "takes any text for a password that was made",
+    "change_shows_reply": "puts what came back in its error",
+    "change_kept": "sends a change on a connection that was used before",
+    "change_gives_up": "doesn't send a change again when the server was busy, and surely did nothing",
+    "change_sounds_sure": "doesn't say that a change may have happened",
+    "list_unknown": "says that nobody knows what a list changed",
+    "list_once": "gives up on a list after one try",
+}
+
 AGAIN = {408, 502, 503, 504}
 
 
@@ -176,6 +192,47 @@ class Stub:
         finally:
             self.give_back(self_client)
 
+    def manage(self, request):
+        """What came back, with the number of tries. A change is only sent again if the last try surely did nothing."""
+        asked = json.loads(request)
+        is_list = asked["action"].startswith("list_")
+        one_try = (self.settings["time_limit_ms"] + self.settings["extra_wait_ms"]) / 1000
+        until = time.monotonic() + max(self.settings["total_ms"] / 1000, one_try)
+        wait, tries, client = self.settings["first_wait_ms"], 0, self.client()
+        client.checks_reply = self.mistake != "change_any_reply"
+        client.needs_name = self.mistake != "change_trusts_nameless"
+        client.trusts_500 = self.mistake == "change_trusts_500"
+        client.any_password = self.mistake == "change_any_password"
+        client.keeps_for_changes = self.mistake == "change_kept"
+        try:
+            while True:
+                tries += 1
+                client.timeout = min(until - time.monotonic(), one_try)
+                after = 0
+                try:
+                    return client.manage(**asked), tries
+                except Refused as e:
+                    last, retry, after = Ended("refused", e.code, e.message, tries), e.status in (408, 503) and e.code in typed.SOON, (e.retry_after or 0) * 1000
+                    retry = retry and (is_list or self.mistake != "change_gives_up")
+                except NotRun as e:
+                    last, retry = Ended("no_answer", e.code, "The change didn't happen. No answer came.", tries), True
+                except Unsure as e:
+                    said = f"{e}: {client.last.last_piece!r}" if self.mistake == "change_shows_reply" else str(e)
+                    last, retry = Ended("no_answer" if is_list else "unknown", e.code, said, tries), is_list or self.mistake == "change_again"
+                    if self.mistake == "change_cut_is_refusal" and not is_list:
+                        last.outcome = "no_answer"
+                    if self.mistake == "change_sounds_sure" and not is_list:
+                        last.message = "Something went wrong."
+                    if self.mistake == "list_unknown" and is_list:
+                        last.outcome = "unknown"
+                pause = max(after, random.uniform(wait / 2, wait)) / 1000
+                wait = min(wait * 2, self.settings["longest_wait_ms"])
+                if not retry or tries >= self.settings["tries"] or time.monotonic() + pause >= until or is_list and self.mistake == "list_once":
+                    raise last
+                time.sleep(pause)
+        finally:
+            self.give_back(client)
+
     def one(self, client, do, request, until, progress, rows):
         """One try. Each row goes on `rows`, and `progress` counts the ones that the app has been given."""
         path = "/structure" if do == "structure" else "/query"
@@ -200,6 +257,12 @@ def v7():
 def line_for(stub, line):
     parts = typed.members_of(line)
     number, do = int(parts["id"]), json.loads(parts["do"])
+    if do == "manage":
+        try:
+            found, _ = stub.manage(parts["request"])
+        except Ended as e:
+            return json.dumps({"id": number, "tries": e.tries, "outcome": e.outcome, "code": e.code, "message": e.message})
+        return json.dumps({"id": number, "outcome": "worked", "answer": found | {"complete": True}})
     try:
         answer, write_id, tries = stub.run(do, parts["request"])
     except Ended as e:
@@ -219,8 +282,8 @@ def main(args):
     mistake = None
     if args and args[0] == "--mistake":
         mistake, args = args[1], args[2:]
-        if mistake not in MISTAKES:
-            raise SystemExit(f"There's no mistake called {mistake}. They are: {', '.join(MISTAKES)}")
+        if mistake not in MISTAKES | MANAGING_MISTAKES:
+            raise SystemExit(f"There's no mistake called {mistake}. They are: {', '.join(MISTAKES | MANAGING_MISTAKES)}")
     if len(args) < 3:
         raise SystemExit(__doc__)
     settings = {}
