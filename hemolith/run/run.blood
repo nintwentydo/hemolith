@@ -80,8 +80,8 @@ pub fn change_request<T>(q: Question, mut known: Structure, may: Need -> bool, e
 /// refused then, only cut short.
 /// So send the error, but never save it, and sending the write again with the same ID can still work.
 ///
-/// `maybe_done` in that error is false only if the storage has said that no copy of this write came
-/// before. Until then an earlier copy could have worked and its reply been lost.
+/// `maybe_done` in that error speaks for this try alone. It's false if this one surely changed nothing, even when an earlier copy
+/// could have worked and its reply been lost. If nothing has looked for one yet, the message says so.
 ///
 /// Every refusal is saved, even one from the check, because of `may`, or for going past `limits.work`,
 /// `limits.memory` or `limits.rows`. If it weren't, two copies of a write could be told "no" and "yes". Once one
@@ -95,10 +95,10 @@ pub fn change_request<T>(q: Question, mut known: Structure, may: Need -> bool, e
 /// if the login can see less by then. It isn't news to that login, and nobody else can get it, because
 /// the fingerprint in `key` has to cover the login.
 pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may: Need -> bool, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
-    look_up(mut known) catch { e => fail nobody_knows(e, true) }
+    look_up(mut known) catch { e => fail before_its_turn(e) }
     let ready = check_within(q, known, may) catch { e => {
         // Nothing has asked yet whether this write came before.
-        if e.kind is .TimeLimit | .Stopped { fail nobody_knows(e, true) }
+        if e.kind is .TimeLimit | .Stopped { fail before_its_turn(e) }
         return refuse_write(key, e, encode)?
     } }
     change_once(ready, q.limits, q.stop, key, encode)?
@@ -207,7 +207,7 @@ priv fn change_once(ready: Ready, limits: Limits, stop: Option<view std.sync.Ato
 
 /// [[change_as]] for a write that has an ID. If `again` says how to make it again, there's no reply yet, and nothing is on record.
 priv fn change_once_as(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, key: WriteKey, encode: Result<Done, Error> -> Vec<u8>, allowed: Allowed, mut again: Option<Allowed>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
-    Changes.begin(ready.known.id, Cutoff { until: limits.until, stop }) catch { e => fail nobody_knows(change_error(e, ready.known.schema, ready.unseen, NOWHERE), true) }
+    Changes.begin(ready.known.id, Cutoff { until: limits.until, stop }) catch { e => fail before_its_turn(change_error(e, ready.known.schema, ready.unseen, NOWHERE)) }
     let before = try Changes.earlier(key)
     match move before {
         .Ok(.New) => {},
@@ -220,7 +220,7 @@ priv fn change_once_as(ready: Ready, limits: Limits, stop: Option<view std.sync.
             let why = change_error(e, ready.known.schema, ready.unseen, NOWHERE)
             // A bad ID is the app's mistake, so it's a reply like any other.
             if why.kind is .BadWriteId { return encode(.Err(why)) }
-            fail nobody_knows(why, true)
+            fail before_its_turn(why)
         },
     }
     // From here on, no copy of this write came before.
