@@ -87,8 +87,8 @@ def is_running(server):
 
 
 def leave(server, make, way, clients, after=0.0):
-    """Every client sends its request and leaves. Gives back how those requests ended, and how many clients surely left within `after`
-    and half as much again. With `after` they go one at a time, so that no request has to wait for another one."""
+    """Every client sends its request and leaves. Gives back how those requests ended, and how many clients surely left within
+    twice `after`. With `after` they go one at a time, so that no request has to wait for another one."""
     before, in_time = ends(server), 0
     login = server.client("ann").login
     at_once = 1 if after else 8
@@ -104,7 +104,7 @@ def leave(server, make, way, clients, after=0.0):
             time.sleep(after)
             for s, began in group:
                 WAYS[way](s)
-                in_time += time.monotonic() - began < after * 1.5
+                in_time += time.monotonic() - began < after * 2
         until = time.monotonic() + 60
         while sum((ends(server) - before).values()) < n + len(group):
             need(time.monotonic() < until, f"only {ends(server) - before} of {n + len(group)} requests have ended")
@@ -142,7 +142,8 @@ def make_tables(server):
 
 def run(server, clients, rows):
     hold = make_tables(server)
-    # Quick enough to be a write that takes about this long, and slow enough for a client to leave during it.
+    # Quick enough to be a write that takes about this long, and slow enough for a client to leave during it. The machine can be twice as
+    # quick a moment later, when the other checks on it are done. So they leave early enough that even then the write isn't over.
     part = rows_for(hold, 0.03)
 
     def write(note, **more):
@@ -151,7 +152,7 @@ def run(server, clients, rows):
     for kind, more in (("left half way", dict), ("left half way, ID", lambda: {"write_id": uuid7()})):
         for way in WAYS:
             before = hold.value("select n from One")
-            found, in_time = leave(server, lambda login, i: request(login, SLOW_WRITE, **more()), way, clients, after=part / 3)
+            found, in_time = leave(server, lambda login, i: request(login, SLOW_WRITE, **more()), way, clients, after=part / 6)
             rows.append((kind, way, found, hold.value("select n from One") - before, clients - in_time))
     for way in WAYS:
         found, _ = leave(server, lambda login, i: request(login, f"select n, note from Done where n = {i}"), way, clients)
