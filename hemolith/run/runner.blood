@@ -1,0 +1,633 @@
+// What a request holds while it runs: the row at each level, values it has to keep, and its limits.
+namespace hemolith.run
+
+priv struct Runner {
+    /// The row at each level.
+    priv spots: Vec<Spot>,
+    /// Tables whose rows this login can't read, for what a refusal says.
+    priv unseen: Vec<u32>,
+    /// One for each of `Plan.loops`.
+    priv states: Vec<LoopState>,
+    /// The loops whose buffers the memory limit has been told about.
+    priv counted: Vec<u32>,
+    priv followed: Followed,
+    /// Values that only have to last until the row they were worked out for is done.
+    priv short: Held,
+    /// Answers of small tables that are the same for every row: one place for each of `Plan.smalls`.
+    priv known: Vec<Option<Cell>>,
+    priv known_values: Held,
+    /// The keys of every group, one group after the other.
+    priv keys: Held,
+    priv key_width: u64,
+    /// The totals of every group, one group after the other.
+    priv adders: Vec<Adder>,
+    priv first_total: u32,
+    priv total_width: u64,
+    /// The group being read.
+    priv group: u64,
+    /// The columns of the row being worked out, for `order by`.
+    priv columns: Vec<Cell>,
+    /// Long values and lists of the answer.
+    priv out: Held,
+    /// A row that's about to be written.
+    priv new_row: Vec<u8>,
+    /// The bytes that stand for some cells in a set.
+    priv identity: Vec<u8>,
+    priv routes: RouteBatch,
+    /// The statement's own loop, if it goes through routes.
+    priv route_loop: u32,
+    /// Why it was refused. Every function passes back a [[Stop]], and this is what it means.
+    priv problem: Option<Error>,
+    priv work_left: u64,
+    /// Bytes that haven't added up to a unit of work yet.
+    priv unpaid: u64,
+    /// The most bytes it may hold.
+    priv memory: u64,
+    /// Bytes held by things that don't count their own, and that end before their statement does.
+    priv other_bytes: u64,
+    /// Bytes in the buffers of loops, which last until their statement ends.
+    priv loop_bytes: u64,
+    priv cutoff: Cutoff,
+    /// Rows until the clock is looked at again.
+    priv next_look: u64,
+    /// Off for tests.
+    priv shortcuts: bool,
+    /// Whether this request has changed any rows. If so, a reference can point at a row that's gone.
+    priv changed: bool,
+    /// Keeps anyone from choosing values that make a set slow.
+    priv hash_key: std.crypto.SipKey,
+}
+
+/// The row at a level: which one it is, and where its bytes are.
+@derive(Copy)
+priv struct Spot {
+    priv table: u32,
+    priv number: u64,
+    priv id: std.Uuid,
+    /// [[NOTHING]] if its bytes haven't been read.
+    priv buffer: u32,
+    priv item: u32,
+}
+
+priv const EMPTY_SPOT: Spot = Spot { table: 0, number: 0, id: std.Uuid { hi: 0, lo: 0 }, buffer: NOTHING, item: 0 }
+
+priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>) -> Runner from { stop } needs { std.sys.Random } fails { Error } {
+    let zero: [u8; 16] = [0u8; 16]
+    let hash_key = std.crypto.SipKey.from_bytes(zero)
+    if r.has_sets {
+        hash_key = std.crypto.SipKey.random() catch { _ => fail refusal(.Storage("no_randomness"), .None, "The system didn't give any randomness.") }
+    }
+    let states: Vec<LoopState> = Vec.with_capacity(r.plan.loops.len())
+    for _ in 0..r.plan.loops.len() { states.push(new_state()) }
+    Runner {
+        spots: Vec.filled(r.levels, EMPTY_SPOT),
+        unseen: r.unseen.clone(),
+        states,
+        counted: [],
+        followed: new_followed(limits.memory),
+        short: new_held(SHORT_LIVED),
+        known: Vec.filled(r.plan.smalls.len(), Option<Cell>.None),
+        known_values: new_held(KNOWN),
+        keys: new_held(GROUP_KEYS),
+        key_width: 0,
+        adders: [],
+        first_total: 0,
+        total_width: 0,
+        group: 0,
+        columns: [],
+        out: new_held(OUTPUT),
+        new_row: [],
+        identity: [],
+        routes: new_route_batch(),
+        route_loop: NOTHING,
+        problem: .None,
+        work_left: limits.work,
+        unpaid: 0,
+        memory: std.num.min(limits.memory, MOST_MEMORY),
+        other_bytes: 0,
+        loop_bytes: 0,
+        cutoff: Cutoff { until: limits.until, stop },
+        next_look: 0,
+        shortcuts: r.shortcuts,
+        changed: false,
+        hash_key,
+    }
+}
+
+// --- Refusing ---
+
+/// Keeps the reason, and gives back the short version to fail with.
+@cold
+priv fn stop(mut r: Runner, kind: Error.Kind, at: hemolith.query.Span, move message: str) -> Stop {
+    r.problem = .Some(refusal(kind, if at == NOWHERE { .None } else { .Some(at) }, message))
+    .Refused
+}
+
+@cold
+priv fn read_failed(mut r: Runner, e: ReadError) -> Stop {
+    r.problem = .Some(storage_error(e))
+    .Refused
+}
+
+@cold
+priv fn storage_error(e: ReadError) -> Error {
+    let more = if e.detail.is_empty() { "" } else { " ${e.detail}" }
+    refusal(.Storage(e.code.clone()), .None, "The storage couldn't do it: ${e.code} at ${e.at}.$more")
+}
+
+@cold
+priv fn damaged(mut r: Runner) -> Stop {
+    stop(mut r, .Damaged, NOWHERE, "A saved row makes no sense, so there's no safe answer. The data is damaged.")
+}
+
+/// For a value of a type that the checker should never have let through. Treating it as missing would give
+/// a wrong answer that looks right.
+@cold
+priv fn wrong_kind(mut r: Runner) -> Stop {
+    stop(mut r, .Damaged, NOWHERE, "A value turned up that isn't of the type it should be, so there's no safe answer.")
+}
+
+/// Turns down a sum. `fixed` says whether the answer's places come from its type.
+@cold
+priv fn sum_refused(mut r: Runner, e: hemolith.value.Error, fixed: bool, at: hemolith.query.Span) -> Stop {
+    match e.kind {
+        .DivideByZero => stop(mut r, .DivideByZero, at, "This divides by zero."),
+        .Inexact if !fixed => stop(mut r, .Inexact, at, "The exact result needs more digits than a decimal has, and Hemolith doesn't round."),
+        .Damaged => damaged(mut r),
+        .Underflow => stop(mut r, .Underflow, at, e.message()),
+        _ => stop(mut r, .NumberOverflow, at, "The result is too big."),
+    }
+}
+
+/// Whether carrying on can't make sense of anything, so this beats every other reason.
+priv fn is_final(kind: Error.Kind) -> bool {
+    kind is .WorkLimit | .MemoryLimit | .TimeLimit | .Stopped | .RowLimit | .Damaged | .Storage(_)
+}
+
+/// Takes the reason something was refused, to keep it until the steps before it are done for every row. `from`
+/// is where it set out, and anything it held since then has gone.
+///
+/// Steps are refused in the order the request reads, not the order they happen to run in: `where`
+/// first, then groups, `having`, columns and `order by`.
+priv fn hold_back(mut r: Runner, from: Mark) -> Error fails { Stop } {
+    r.other_bytes = from.other
+    let found = std.mem.replace(mut r.problem, .None)
+    let .Some(e) = move found else { fail .Refused }
+    if is_final(e.kind) {
+        r.problem = .Some(move e)
+        fail .Refused
+    }
+    e
+}
+
+priv fn raise(mut r: Runner, move held: Option<Error>) fails { Stop } {
+    if held.is_some() {
+        r.problem = move held
+        fail .Refused
+    }
+}
+
+// --- Limits ---
+
+/// The most that a memory limit can be. Rows and values that are kept have 32-bit numbers, and each takes more
+/// than 8 bytes, so this is too little for them to run out.
+priv const MOST_MEMORY: u64 = 0x8_0000_0000
+
+@inline
+priv fn spend(mut r: Runner, units: u64) fails { Stop } {
+    if units > r.work_left { fail out_of_work(mut r) }
+    r.work_left -= units
+}
+
+@cold
+priv fn out_of_work(mut r: Runner) -> Stop {
+    r.work_left = 0
+    stop(mut r, .WorkLimit, NOWHERE, "This request needs too much work. Nothing was changed or returned. Narrow it down with where, or add an index.")
+}
+
+/// How many bytes cost as much as a row, when they're copied, compared or hashed.
+priv const BYTES_PER_UNIT: u64 = 1_024
+
+/// Working out a part of an expression costs as much as this many bytes. A request can have tens of thousands of
+/// parts, and it works them out for every row.
+priv const BYTES_PER_PART: u64 = 16
+
+/// Counts bytes that are copied, compared or hashed. A value can be a megabyte long, and a list has no limit
+/// but memory, so they can't cost the same as a number.
+@inline
+priv fn pay_for_bytes(mut r: Runner, bytes: u64) needs { std.sys.Clock } fails { Stop } {
+    r.unpaid += bytes
+    if r.unpaid >= BYTES_PER_UNIT { pay_up(mut r)? }
+}
+
+priv fn pay_up(mut r: Runner) needs { std.sys.Clock } fails { Stop } {
+    let units = r.unpaid / BYTES_PER_UNIT
+    r.unpaid %= BYTES_PER_UNIT
+    check_time(mut r, units)?
+    spend(mut r, units)?
+}
+
+/// How many rows go by before the clock is looked at.
+priv const ROWS_PER_LOOK: u64 = 1_024
+
+/// Sees whether the request has to give up. It looks at the clock only now and then. `rows` is how many have
+/// gone by since the last call.
+priv fn check_time(mut r: Runner, rows: u64) needs { std.sys.Clock } fails { Stop } {
+    if is_stopped(r.cutoff) { fail give_way(mut r) }
+    if rows < r.next_look {
+        r.next_look -= rows
+        return
+    }
+    r.next_look = ROWS_PER_LOOK
+    if is_late(r.cutoff) { fail out_of_time(mut r) }
+}
+
+/// For what [[Cutoff.check]] fails with.
+@cold
+priv fn cut_off(mut r: Runner, e: ChangeError) -> Stop { if e is .Stopped { give_way(mut r) } else { out_of_time(mut r) } }
+
+@cold
+priv fn took_too_long() -> Error { refusal(.TimeLimit, .None, "This request took too long. Nothing was changed or returned.") }
+
+@cold
+priv fn was_stopped() -> Error { refusal(.Stopped, .None, "This request was stopped. Nothing was changed or returned.") }
+
+@cold
+priv fn out_of_time(mut r: Runner) -> Stop {
+    r.problem = .Some(took_too_long())
+    .Refused
+}
+
+@cold
+priv fn give_way(mut r: Runner) -> Stop {
+    r.problem = .Some(was_stopped())
+    .Refused
+}
+
+@inline
+priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of<Cell>() }
+
+/// Bytes held by everything that can grow with the number of rows.
+priv fn bytes_held(r: Runner) -> u64 {
+    weight(r.short) + weight(r.known_values) + weight(r.keys) + weight(r.out) + r.new_row.len()
+        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes + r.loop_bytes
+}
+
+@inline
+priv fn check_memory(mut r: Runner) fails { Stop } {
+    if bytes_held(r) > r.memory { fail out_of_memory(mut r) }
+}
+
+@cold
+priv fn out_of_memory(mut r: Runner) -> Stop {
+    stop(mut r, .MemoryLimit, NOWHERE, "This request needs too much memory. Nothing was changed or returned. Ask for fewer rows at once.")
+}
+
+/// Counts bytes that something else holds, such as a list of rows being sorted.
+priv fn hold_other(mut r: Runner, bytes: u64) fails { Stop } {
+    r.other_bytes += bytes
+    check_memory(mut r)?
+}
+
+priv fn let_go(mut r: Runner, bytes: u64) { r.other_bytes = r.other_bytes.saturating_sub(bytes) }
+
+// --- Bytes ---
+
+/// The bytes of a long value, or none for a short one.
+@inline
+priv fn bytes_of(p: Plan, r: Runner, cell: Cell) -> [u8] from { p, r } {
+    match cell {
+        .Text(at) => stretch(p, r, at),
+        .Bytes(at) => stretch(p, r, at),
+        .Json(at) => stretch(p, r, at),
+        _ => r.identity[0..0],
+    }
+}
+
+priv fn stretch(p: Plan, r: Runner, at: Stretch) -> [u8] from { p, r } {
+    if at.buffer < CONSTANTS || at.buffer == FOLLOWED || at.buffer == NEW_ROW {
+        // In a row, a stretch is an item and a slot.
+        return field_bytes(row_at(r, at.buffer, at.start), at.end.to_u64())
+    }
+    if at.buffer == CONSTANTS { return lend(p.constants, at) }
+    if at.buffer == BEST { return r.adders[at.start.to_u64()].best_bytes }
+    lend(held_of(r, at.buffer), at)
+}
+
+priv fn held_of(r: Runner, buffer: u32) -> view Held from { r } {
+    if buffer == OUTPUT { return r.out }
+    if buffer == GROUP_KEYS { return r.keys }
+    if buffer == KNOWN { return r.known_values }
+    r.short
+}
+
+@inline
+priv fn row_at(r: Runner, buffer: u32, item: u32) -> [u8] from { r } {
+    if buffer < CONSTANTS { return r.states[buffer.to_u64()].batch.row(item.to_u64()) }
+    if buffer == NEW_ROW { return r.new_row }
+    r.followed.batch.row(item.to_u64())
+}
+
+/// A field that has already been read once, so it's there and makes sense.
+@inline
+priv fn field_bytes(row: [u8], slot: u64) -> [u8] from { row } {
+    let .Some(opened) = hemolith.value.Row.open(row) else { return row[0..0] }
+    match opened.bytes(slot) {
+        .Here(b) => b,
+        _ => row[0..0],
+    }
+}
+
+// --- Reading fields ---
+
+/// Reads a field of a row. A row that's older than the field has what the field's `before` says.
+@inline
+priv fn read_field(p: Plan, mut r: Runner, buffer: u32, item: u32, field: u32) -> Cell needs { std.sys.Clock } fails { Stop } {
+    let f: view PlanField = p.fields[field.to_u64()]
+    let slot = f.slot.to_u64()
+    let looked_at: u64 = 0
+    let found = cell_in(row_at(r, buffer, item), f, slot, Stretch { buffer, start: item, end: slot.to_u32() }, mut looked_at)
+    if looked_at > 0 { pay_for_bytes(mut r, looked_at)? }
+    match found {
+        .Here(cell) => cell,
+        .Missing => .Missing,
+        .NotYet => p.constants.items[f.before.to_u64()],
+        .Damaged => fail damaged(mut r),
+    }
+}
+
+/// `looked_at` is how many bytes it had to go through. Text is checked each time, and it can be long.
+@inline
+priv fn cell_in(bytes: [u8], f: PlanField, slot: u64, at: Stretch, mut looked_at: u64) -> hemolith.value.Read<Cell> {
+    let .Some(row) = hemolith.value.Row.open(bytes) else { return .Damaged }
+    match f.kind {
+        .Int => row.int(slot).map { x => Cell.Int(x) },
+        .Text => {
+            let read = row.text(slot)
+            if read is .Here(b) { looked_at = b.len() }
+            read.map { _ => Cell.Text(at) }
+        },
+        .Reference(targets) => row.reference(slot, targets).map { x => Cell.Ref(x) },
+        .Bool => row.bool(slot).map { x => Cell.Bool(x) },
+        .Enum(number) => row.choice(slot).map { x => Cell.Enum(hemolith.value.EnumChoice { enum_type: number, choice: x }) },
+        .Decimal(places) => row.decimal(slot, places).map { x => Cell.Decimal(x) },
+        .Timestamp => row.timestamp(slot).map { x => Cell.Timestamp(x) },
+        .Date => row.date(slot).map { x => Cell.Date(x) },
+        .Time => row.time(slot).map { x => Cell.Time(x) },
+        .Float => row.float(slot).map { x => Cell.Float(x) },
+        .Bytes => row.bytes(slot).map { _ => Cell.Bytes(at) },
+        .Json => {
+            let read = row.text(slot)
+            if read is .Here(b) { looked_at = b.len() }
+            read.map { _ => Cell.Json(at) }
+        },
+    }
+}
+
+// --- Keeping values ---
+
+@derive(Copy)
+priv enum Keep { Short, Known, Keys, Out }
+
+/// Copies a value so that it outlives the row it came from. A list takes its items with it.
+priv fn keep(p: Plan, mut r: Runner, cell: Cell, place: Keep) -> Cell needs { std.sys.Clock } fails { Stop } {
+    match cell {
+        .Text(at) => .Text(keep_bytes(p, mut r, at, place)?),
+        .Bytes(at) => .Bytes(keep_bytes(p, mut r, at, place)?),
+        .Json(at) => .Json(keep_bytes(p, mut r, at, place)?),
+        .List(at) => .List(keep_list(p, mut r, at, place)?),
+        _ => cell,
+    }
+}
+
+priv fn take_held(mut r: Runner, place: Keep) -> Held {
+    match place {
+        .Short => std.mem.replace(mut r.short, new_held(SHORT_LIVED)),
+        .Known => std.mem.replace(mut r.known_values, new_held(KNOWN)),
+        .Keys => std.mem.replace(mut r.keys, new_held(GROUP_KEYS)),
+        .Out => std.mem.replace(mut r.out, new_held(OUTPUT)),
+    }
+}
+
+priv fn put_held(mut r: Runner, place: Keep, move h: Held) {
+    match place {
+        .Short => r.short = move h,
+        .Known => r.known_values = move h,
+        .Keys => r.keys = move h,
+        .Out => r.out = move h,
+    }
+}
+
+priv fn number_of_held(place: Keep) -> u32 {
+    match place {
+        .Short => SHORT_LIVED,
+        .Known => KNOWN,
+        .Keys => GROUP_KEYS,
+        .Out => OUTPUT,
+    }
+}
+
+priv fn keep_bytes(p: Plan, mut r: Runner, at: Stretch, place: Keep) -> Stretch needs { std.sys.Clock } fails { Stop } {
+    if at.buffer == number_of_held(place) { return at }
+    // Taken out while it's written, because the bytes come from somewhere else in the runner.
+    let h = take_held(mut r, place)
+    let bytes = stretch(p, r, at)
+    let size = bytes.len()
+    let fits = has_place(h.bytes.len(), size)
+    let kept = at
+    if fits { kept = hold_bytes(mut h, bytes) }
+    put_held(mut r, place, move h)
+    if !fits { fail out_of_memory(mut r) }
+    check_memory(mut r)?
+    pay_for_bytes(mut r, size)?
+    kept
+}
+
+priv const MOST_HELD_BYTES: u64 = 0xffff_0000
+
+/// Whether a buffer that holds this much has room for more. Places in one are 32 bits, and a request can be
+/// allowed more memory than that.
+@inline
+priv fn has_place(held: u64, more: u64) -> bool { held.saturating_add(more) < MOST_HELD_BYTES }
+
+priv fn keep_list(p: Plan, mut r: Runner, at: ListPlace, place: Keep) -> ListPlace needs { std.sys.Clock } fails { Stop } {
+    if at.buffer == number_of_held(place) { return at }
+    let count = at.count * at.width
+    pay_for_bytes(mut r, count * std.mem.size_of<Cell>())?
+    let cells: Vec<Cell> = Vec.with_capacity(count)
+    for i in 0..count { cells.push(keep(p, mut r, held_of(r, at.buffer).items[at.first + i], place)?) }
+    let h = take_held(mut r, place)
+    let first = h.items.len()
+    h.items.append_cloned(cells)
+    put_held(mut r, place, move h)
+    check_memory(mut r)?
+    ListPlace { first, count: at.count, width: at.width, buffer: number_of_held(place) }
+}
+
+/// Where the short-lived values are up to, so that whatever comes after can be dropped.
+@derive(Copy)
+priv struct Mark {
+    priv items: u64,
+    priv bytes: u64,
+    /// What `other_bytes` was. Only [[hold_back]] uses it, because what a step holds can outlast a row.
+    priv other: u64 = 0,
+}
+
+@inline
+priv fn mark(r: Runner) -> Mark { Mark { items: r.short.items.len(), bytes: r.short.bytes.len(), other: r.other_bytes } }
+
+@inline
+priv fn release(mut r: Runner, to: Mark) {
+    if r.short.bytes.len() > to.bytes { r.short.bytes.truncate(to.bytes) }
+    if r.short.items.len() > to.items { r.short.items.truncate(to.items) }
+}
+
+// --- Rows reached by following a reference ---
+
+/// Rows that were reached through a reference, kept because the next row often points at the same one.
+priv struct Followed {
+    priv batch: RowBatch,
+    priv rows: Vec<hemolith.value.RowRef>,
+    /// Where a row could be, by a few bits of its ID and of its number. An entry can be out of date, so
+    /// it's always checked. Empty until there are enough rows to need it.
+    priv by_id: Vec<u32>,
+    priv by_number: Vec<u32>,
+    /// How many bytes to keep for later rows.
+    priv most_bytes: u64,
+}
+
+priv const PLACES: u64 = 1_024
+/// With this many rows or fewer, it's faster to look at them all.
+priv const FEW_FOLLOWED: u64 = 8
+priv const MOST_FOLLOWED: u64 = 4_096
+priv const MOST_FOLLOWED_BYTES: u64 = 1_048_576
+
+/// Rows are only kept to save reading them again, so they can't take up most of what a request may use.
+priv fn new_followed(memory: u64) -> Followed { Followed { batch: RowBatch.new(), rows: [], by_id: [], by_number: [], most_bytes: std.num.min(memory / 8, MOST_FOLLOWED_BYTES) } }
+
+@inline
+priv fn id_place(to: hemolith.value.RowRef) -> u64 { (to.id.lo ^ (to.id.lo >> 32)) & (PLACES - 1) }
+
+priv fn find_followed(f: Followed, to: hemolith.value.RowRef) -> Option<u32> {
+    let n = f.rows.len()
+    if f.by_id.is_empty() {
+        for i in 0..n { if f.rows[i] == to { return .Some(i.to_u32()) } }
+        return .None
+    }
+    let i = f.by_id[id_place(to)]
+    if i.to_u64() < n && f.rows[i.to_u64()] == to { return .Some(i) }
+    .None
+}
+
+priv fn find_numbered(f: Followed, table: u32, number: u64) -> Option<u32> {
+    let n = f.rows.len()
+    if f.by_number.is_empty() {
+        for i in 0..n { if f.rows[i].table == table && f.batch.number(i) == number { return .Some(i.to_u32()) } }
+        return .None
+    }
+    let i = f.by_number[number & (PLACES - 1)].to_u64()
+    if i < n && f.rows[i].table == table && f.batch.number(i) == number { return .Some(i.to_u32()) }
+    .None
+}
+
+/// Notes a row that was just added to the batch.
+priv fn note_followed(mut f: Followed, table: u32) -> u32 {
+    let i = f.rows.len()
+    f.rows.push(hemolith.value.RowRef { table, id: f.batch.id(i) })
+    if i == FEW_FOLLOWED && f.by_id.is_empty() {
+        f.by_id = Vec.filled(PLACES, NOTHING)
+        f.by_number = Vec.filled(PLACES, NOTHING)
+        for j in 0..i { f.place(j) }
+    }
+    if !f.by_id.is_empty() { f.place(i) }
+    i.to_u32()
+}
+
+priv fn Followed.place(mut f: Followed, i: u64) {
+    f.by_id[id_place(f.rows[i])] = i.to_u32()
+    f.by_number[f.batch.number(i) & (PLACES - 1)] = i.to_u32()
+}
+
+/// Drops the rows after the first `len`, if there are too many to keep.
+@inline
+priv fn trim_followed(mut f: Followed, len: u64) {
+    if f.rows.len() > MOST_FOLLOWED || f.batch.bytes.len() > f.most_bytes {
+        f.rows.truncate(len)
+        cut(mut f.batch, len)
+    }
+}
+
+priv fn empty_followed(mut f: Followed) {
+    f.rows.clear()
+    cut(mut f.batch, 0)
+}
+
+/// The row a reference points at, as an item of `followed`.
+priv fn follow_row(mut r: Runner, to: hemolith.value.RowRef, at: hemolith.query.Span) -> u32 needs { Rows, std.sys.Clock } fails { Stop } {
+    if find_followed(r.followed, to) is .Some(i) { return i }
+    spend(mut r, 1)?
+    let before = r.followed.batch.len()
+    make_room(mut r.followed.batch, 1)
+    Rows.find(to.table, [to.id], mut r.followed.batch) catch { e => fail read_failed(mut r, e) }
+    if r.followed.batch.len() != before + 1 { fail broken_storage(mut r) }
+    check_time(mut r, 1 + r.followed.batch.row(before).len() / BYTES_PER_UNIT)?
+    if !r.followed.batch.is_here(before) {
+        cut(mut r.followed.batch, before)
+        fail stop(mut r, .MissingRow, at, "This reads a row that isn't there. An earlier step may have deleted it, or a later one may still have to add it.")
+    }
+    let item = note_followed(mut r.followed, to.table)
+    check_memory(mut r)?
+    item
+}
+
+/// The row with a number, as an item of `followed`. `.None` if there isn't one.
+priv fn numbered_row(mut r: Runner, table: u32, number: u64) -> Option<u32> needs { Rows, std.sys.Clock } fails { Stop } {
+    if find_numbered(r.followed, table, number) is .Some(i) { return .Some(i) }
+    spend(mut r, 1)?
+    let before = r.followed.batch.len()
+    make_room(mut r.followed.batch, 1)
+    Rows.get(table, [number], mut r.followed.batch) catch { e => fail read_failed(mut r, e) }
+    if r.followed.batch.len() != before + 1 { fail broken_storage(mut r) }
+    check_time(mut r, 1 + r.followed.batch.row(before).len() / BYTES_PER_UNIT)?
+    if !r.followed.batch.is_here(before) {
+        cut(mut r.followed.batch, before)
+        return .None
+    }
+    let item = note_followed(mut r.followed, table)
+    check_memory(mut r)?
+    .Some(item)
+}
+
+@cold
+priv fn broken_storage(mut r: Runner) -> Stop {
+    stop(mut r, .Storage("broken_storage"), NOWHERE, "The storage gave back something other than what it was asked for.")
+}
+
+/// Lets go of what a statement needed, once it's done. No other statement has the same loops.
+priv fn end_step(mut r: Runner) {
+    while r.counted.try_pop() is .Some(n) {
+        r.states[n.to_u64()] = new_state()
+    }
+    r.loop_bytes = 0
+    end_walk(mut r.routes)
+    drop_adders(mut r)
+    for i in 0..r.known.len() { r.known[i] = .None }
+    empty_held(mut r.known_values)
+    empty_held(mut r.keys)
+    empty_held(mut r.out)
+    empty_followed(mut r.followed)
+}
+
+priv fn empty_held(mut h: Held) {
+    h.items.clear()
+    h.bytes.clear()
+}
+
+/// Forgets everything that was read, because a statement has changed the rows.
+priv fn forget(mut r: Runner) {
+    empty_followed(mut r.followed)
+    for i in 0..r.known.len() { r.known[i] = .None }
+    r.known_values.items.clear()
+    r.known_values.bytes.clear()
+    release(mut r, Mark { items: 0, bytes: 0 })
+}

@@ -1,0 +1,195 @@
+// Running a `select`.
+//
+// The steps are `where`, groups, `having`, columns, `distinct`, `order by`, then `offset` and `limit`.
+// Rows go through all of them one at a time, but a refusal is still the one that the steps would give if
+// each finished every row before the next began.
+namespace hemolith.run
+
+priv fn look_up_ones(p: Plan, mut r: Runner, ones: [u32]) needs { Rows, std.sys.Clock } fails { Stop } {
+    for i in 0..ones.len() { let _ = eval(p, mut r, ones[i])? }
+}
+
+/// Runs one read. The rows are left in the keeper, and the numbers of the ones wanted come back in order.
+priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keeper, Vec<u32>) needs { Rows, std.sys.Clock } fails { Stop } {
+    look_up_ones(p, mut r, s.ones)?
+    r.out.items.clear()
+    r.out.bytes.clear()
+    r.group = 0
+    let groups: u64 = 0
+    if s.gathers { groups = gather(p, mut r, s)? } else { start(p, mut r, s.body)? }
+
+    let k = new_keeper(s.columns.len(), s.order.len(), s.limit, s.offset)
+    if s.stops_early && !s.gathers { expect(p, mut r, s.body, k.most) }
+    let seen = new_seen()
+    let refused: Phase = .Neither
+    let why: Option<Error> = .None
+    let start_of_row = mark(r)
+    let row: Vec<Cell> = Vec.with_capacity(k.stride)
+    let turn: u64 = 0
+    while !(s.stops_early && k.count >= k.most) {
+        release(mut r, start_of_row)
+        if s.gathers {
+            if turn >= groups { break }
+            r.group = turn
+            turn += 1
+            check_time(mut r, 1)?
+            if s.having is .Some(wish) {
+                match eval(p, mut r, wish)? {
+                    .Bool(true) => {},
+                    .Bool(false) | .Missing => continue,
+                    _ => fail wrong_kind(mut r),
+                }
+            }
+        } else if !next(p, mut r, s.body)? { break }
+        if refused is .Values { continue }
+        row.clear()
+        let from = mark(r)
+        if (try eval_all(p, mut r, s.columns, mut row)) is .Err(_) {
+            why = .Some(hold_back(mut r, from)?)
+            refused = .Values
+            continue
+        }
+        if s.distinct {
+            let (_, is_new) = place_cells(p, mut r, mut seen, row)?
+            if !is_new { continue }
+        }
+        if !(refused is .Neither) { continue }
+        if !s.order.is_empty() {
+            r.columns.clear()
+            for i in 0..row.len() { r.columns.push(row[i]) }
+            let from = mark(r)
+            if (try eval_keys(p, mut r, s.order, mut row)) is .Err(_) {
+                why = .Some(hold_back(mut r, from)?)
+                refused = .Order
+                continue
+            }
+        }
+        if is_wanted(k, p, mut r, s.order, row)? {
+            keep_row(mut k, p, mut r, s.order, row, .Out, Mark { items: 0, bytes: 0 })?
+            if k.most > most_rows.saturating_add(s.offset) && k.count > most_rows.saturating_add(s.offset) { fail too_many_rows(mut r, most_rows) }
+        }
+    }
+    raise(mut r, move why)?
+    let_go(mut r, seen_weight(seen))
+    release(mut r, start_of_row)
+    let rows = sorted_rows(k, p, mut r, s.order)?
+    if rows.len() > k.most { rows.truncate(k.most) }
+    if rows.len() > s.offset && rows.len() - s.offset > most_rows { fail too_many_rows(mut r, most_rows) }
+    (k, rows)
+}
+
+@cold
+priv fn too_many_rows(mut r: Runner, most: u64) -> Stop {
+    stop(mut r, .RowLimit, NOWHERE, "The answer has more than $most rows, which is the most one request can get. Ask for fewer with limit.")
+}
+
+/// Makes the answer out of what a read kept.
+priv fn make_answer(mut r: Runner, s: ReadStep, schema: hemolith.schema.Schema, move k: Keeper, rows: Vec<u32>) -> Answer fails { Stop } {
+    let columns: Vec<Column> = s.headings.clone()
+    let enums: Vec<hemolith.schema.EnumType> = []
+    for i in 0..columns.len() { add_enums(schema, columns[i].kind, mut enums) }
+    let count = rows.len().saturating_sub(s.offset)
+    let cells: Vec<Cell> = if s.order.is_empty() && s.offset == 0 && k.count == count {
+        move k.cells
+    } else {
+        let picked: Vec<Cell> = Vec.with_capacity(count * k.width)
+        for i in 0..count {
+            let at = rows[s.offset + i].to_u64() * k.stride
+            for j in 0..k.width { picked.push(k.cells[at + j]) }
+        }
+        picked
+    }
+    let held = take_held(mut r, .Out)
+    let a = Answer { columns, cells, held, enums, rows: count }
+    if !choices_exist(a) { fail damaged(mut r) }
+    a
+}
+
+priv fn add_enums(schema: hemolith.schema.Schema, kind: Type, mut out: Vec<hemolith.schema.EnumType>) {
+    match kind {
+        .Enum(number) => {
+            for i in 0..out.len() { if out[i].number == number { return } }
+            if schema.enum_type(number) is .Some(e) { out.push(e.to_owned()) }
+        },
+        .List(items) => for i in 0..items.len() { add_enums(schema, items[i], mut out) },
+        _ => {},
+    }
+}
+
+/// Whether every choice in an answer is one that its enum has.
+priv fn choices_exist(a: Answer) -> bool {
+    if a.enums.is_empty() { return true }
+    for i in 0..a.cells.len() { if a.cells[i] is .Enum(c) { if find_choice(a, c) is .None { return false } } }
+    for i in 0..a.held.items.len() { if a.held.items[i] is .Enum(c) { if find_choice(a, c) is .None { return false } } }
+    true
+}
+
+// --- Groups ---
+
+/// Puts every row in its group and adds it to the group's totals. Gives the number of groups.
+priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys.Clock } fails { Stop } {
+    r.first_total = s.first_total
+    r.total_width = (s.end_total - s.first_total).to_u64()
+    r.key_width = s.group.len()
+    let count: u64 = 0
+    if s.group.is_empty() {
+        // With no groups to make, there's one, and it's there even if no row is.
+        add_group(p, mut r, s)?
+        count = 1
+    }
+    let seen = new_seen()
+    let why: Option<Error> = .None
+    let row: Vec<Cell> = []
+    start(p, mut r, s.body)?
+    while next(p, mut r, s.body)? {
+        if why.is_some() { continue }
+        let group: u64 = 0
+        if !s.group.is_empty() {
+            let before = mark(r)
+            row.clear()
+            if (try eval_all(p, mut r, s.group, mut row)) is .Err(_) {
+                why = .Some(hold_back(mut r, before)?)
+                continue
+            }
+            let (number, is_new) = place_cells(p, mut r, mut seen, row)?
+            group = number
+            if is_new {
+                for i in 0..row.len() {
+                    let kept = keep(p, mut r, row[i], .Keys)?
+                    r.keys.items.push(kept)
+                }
+                add_group(p, mut r, s)?
+                count += 1
+            }
+            release(mut r, before)
+        }
+        if r.total_width == 0 { continue }
+        // Taken out while they're added to, because working out a value uses the runner.
+        let adders = std.mem.replace(mut r.adders, [])
+        let result = try add_to_group(p, mut r, mut adders, group * r.total_width, s)
+        r.adders = move adders
+        result?
+    }
+    raise(mut r, move why)?
+    let_go(mut r, seen_weight(seen))
+    count
+}
+
+priv fn add_group(p: Plan, mut r: Runner, s: ReadStep) fails { Stop } {
+    for t in s.first_total..s.end_total {
+        let total: view PlanTotal = p.totals[t.to_u64()]
+        let a = new_adder(mut r, total.what, total.distinct, total.kind, total.places)?
+        r.adders.push(move a)
+    }
+    check_memory(mut r)?
+}
+
+priv fn add_to_group(p: Plan, mut r: Runner, mut adders: Vec<Adder>, first: u64, s: ReadStep) needs { Rows, std.sys.Clock } fails { Stop } {
+    let at = first
+    // A `count(*)` has nothing to work out.
+    pay_for_bytes(mut r, (s.end_total - s.first_total).to_u64() * BYTES_PER_PART)?
+    for t in s.first_total..s.end_total {
+        add_value(mut adders[at], p, mut r, p.totals[t.to_u64()].value)?
+        at += 1
+    }
+}

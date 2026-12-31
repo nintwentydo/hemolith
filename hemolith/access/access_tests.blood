@@ -538,3 +538,16 @@ test "no error shows a password or a hash" {
         assert saved.contains("una") && !saved.contains(a_password("una"))
     }
 }
+
+test "the kind of a login is what its user is now" {
+    provide { CountingUp(1) } {
+        let c = cast()?
+        assert [c.state.kind(l) for l in [c.root, c.max, c.una, c.sam]] == [Option.Some(Kind.Admin), .Some(.Manager), .Some(.Ordinary), .Some(.Ordinary)]
+        // A manager's own users go with it.
+        let _ = c.state.remove_user(c.root, "max")?
+        assert [c.state.kind(l) for l in [c.root, c.max, c.una, c.sam]] == [Option.Some(Kind.Admin), .None, .None, .Some(.Ordinary)]
+        // Someone new with the same name is someone else.
+        let _ = taken(c.state.create_user(c.root, "max", .Admin, [], .Some(a_password("max")))?)
+        assert c.state.kind(c.max).is_none()
+    }
+}

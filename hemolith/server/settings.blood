@@ -25,6 +25,8 @@ pub struct Settings {
     pub max_body_bytes: u64 = 8_388_608
     /// To `/structure`. Text gets longer when it's put in JSON.
     pub max_structure_body_bytes: u64 = 16_777_216
+    /// To `/manage`.
+    pub max_manage_body_bytes: u64 = 1_048_576
     /// Memory for the bodies of all requests together. One of 8 MiB counts as 27 MB, because the text and
     /// the parameters read out of it count too.
     pub max_bodies_bytes: u64 = 268_435_456
@@ -71,11 +73,12 @@ priv const LARGEST_BYTES: u64 = 1_099_511_627_776
 
 /// The address to listen on, once every setting makes sense.
 priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
-    // The two body limits come first, because others are worked out from them.
+    // The body limits come first, because others are worked out from them.
     let ranges: [(str, u64, u64, u64)] = [
         ("connections", s.connections, 1, 10_000), ("running", s.running, 1, 10_000), ("turn_wait_ms", s.turn_wait_ms, 0, LONGEST_MS),
         ("max_head_bytes", s.max_head_bytes, 256, 1_048_576), ("max_headers", s.max_headers, 4, 1_000),
         ("max_body_bytes", s.max_body_bytes, 1, 1_073_741_824), ("max_structure_body_bytes", s.max_structure_body_bytes, 1, 1_073_741_824),
+        ("max_manage_body_bytes", s.max_manage_body_bytes, 1, 1_073_741_824),
         // Every request that's within its own limit has to fit in what they share. Otherwise it would be
         // told to try again for ever.
         // In chunks, that's the body, the start of a line, and as much again as one read can bring.
@@ -101,9 +104,11 @@ priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
 }
 
 /// The limit on one body.
-priv fn body_limit(s: Settings, kind: RequestKind) -> u64 { match kind { .Query => s.max_body_bytes, .Structure => s.max_structure_body_bytes } }
+priv fn body_limit(s: Settings, path: Path) -> u64 {
+    match path { .Query => s.max_body_bytes, .Structure => s.max_structure_body_bytes, .Manage => s.max_manage_body_bytes }
+}
 
-priv fn largest_body(s: Settings) -> u64 { std.num.max(s.max_body_bytes, s.max_structure_body_bytes) }
+priv fn largest_body(s: Settings) -> u64 { std.num.max(std.num.max(s.max_body_bytes, s.max_structure_body_bytes), s.max_manage_body_bytes) }
 
 priv fn is_host_name(name: [u8]) -> bool {
     if name.is_empty() || name.len() > 253 { return false }

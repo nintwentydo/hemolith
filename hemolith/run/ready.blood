@@ -1,0 +1,175 @@
+/// A request that's been checked: every name found, every type settled, and the steps chosen.
+namespace hemolith.run
+
+/// Something a request does to a table, for checking permissions.
+@derive(Copy, Eq, Show)
+pub struct Need {
+    pub action: Action,
+    /// 0 for `Structure`, which is about the whole database.
+    pub table: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action { Read, Add, Change, Delete, Structure }
+
+/// It only makes sense with the schema it was checked against, and holds on to it.
+pub struct Ready {
+    priv plan: Plan,
+    priv steps: Vec<Step>,
+    priv needs: Vec<Need>,
+    /// Tables that a refusal could be about once it runs.
+    priv named: Vec<u32>,
+    /// The ones of those whose rows the login can't read.
+    priv unseen: Vec<u32>,
+    priv known: view Structure,
+    /// The enum types and tables that messages and answers need, once the structure has changed.
+    priv next: Option<hemolith.schema.Schema>,
+    priv changes: bool,
+    priv shortcuts: bool,
+    /// How many levels of rows it has.
+    priv levels: u64,
+    /// Whether anything in it needs a set, for `distinct` or groups.
+    priv has_sets: bool,
+}
+
+/// Checks a request before anything runs, and makes sure that the login behind it may do all of it.
+///
+/// `text` is what was parsed. `now` is the moment the request started, in microseconds since 1970, and
+/// it's what `now()` gives. `may` says whether the login may do something to a table, or to the structure.
+/// It has to give the same answer each time it's asked. [[anything]] is for when there's no login.
+///
+/// Every statement is checked before any of them runs, so a mistake in the last one beats a failure in
+/// the first.
+///
+/// **A refusal never says whether there's a table that the login can't use.** It's the refusal there'd be
+/// without that table, and it takes as long. See `sight.blood`.
+pub fn check(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
+    let effort: u64 = 0
+    check_as(request, text, known, params, now, true, may, mut effort)?
+}
+
+/// [[check]], with every shortcut turned off: it looks at every row and follows every route. The answers
+/// have to be the same. It's for tests that make sure of that.
+pub fn check_plainly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
+    let effort: u64 = 0
+    check_as(request, text, known, params, now, false, may, mut effort)?
+}
+
+/// Allows everything, for when nobody's logged in, such as in a test.
+pub fn anything(_: Need) -> bool { true }
+
+/// `effort` goes up by what checking took, whether or not the request is refused.
+priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, shortcuts: bool, may: Need -> bool, mut effort: u64) -> Ready from { known } fails { Error } {
+    let may_restructure = may(Need { action: .Structure, table: 0 })
+    // It's checked once, and only as this login sees it. Checking it any other way as well, even without using
+    // what comes out, would take longer for a hidden table than for one that isn't there.
+    let hidden = if may_restructure { [] } else { hidden_tables(known.schema, may) }
+    let c = new_checker(shortcuts)
+    let result = try statements(mut c, Asked { request, text, everything: known.schema, hidden, may_restructure, params, now })
+    effort += MOST_EFFORT - c.effort_left
+    let ready = make_ready(move c, move result, known, shortcuts)?
+    let seen: Vec<Need> = [n for n in ready.needs if !has_number(hidden, n.table)]
+    if first_refused(seen, may) is .Some(need) { fail not_allowed(need, ready.schema()) }
+    if seen.len() != ready.needs.len() {
+        fail refusal(.MissingPermission, .None, "This delete also reaches rows in a table that this login can't use, so it isn't allowed. Nothing was changed.")
+    }
+    allowed(move ready, may)
+}
+
+/// Notes what a refusal can't show this login, once the request runs.
+priv fn allowed(move ready: Ready, may: Need -> bool) -> Ready {
+    let r = move ready
+    for i in 0..r.named.len() { if !may(Need { action: .Read, table: r.named[i] }) { r.unseen.push(r.named[i]) } }
+    move r
+}
+
+priv fn make_ready(move c: Checker, move result: Result<(Vec<Step>, Option<hemolith.schema.Schema>), Stop>, known: view Structure, shortcuts: bool) -> Ready from { known } fails { Error } {
+    match move result {
+        .Ok((steps, next)) => {
+            let changes = false
+            for i in 0..steps.len() { if !(steps[i] is .Read(_)) { changes = true } }
+            let Checker { plan, needs, named, .. } = move c
+            // A check looks at a row at level 0, even when nothing else has one.
+            let levels: u64 = 1
+            for i in 0..plan.loops.len() { levels = std.num.max(levels, plan.loops[i].level.to_u64() + 1) }
+            let has_sets = uses_sets(plan, steps)
+            Ready { plan, steps, needs, named, unseen: [], known, next, changes, shortcuts, levels, has_sets }
+        },
+        .Err(_) => {
+            let Checker { problem, .. } = move c
+            fail move problem ?? refusal(.Unsupported, .None, "This request can't be run.")
+        },
+    }
+}
+
+priv fn uses_sets(p: Plan, steps: Vec<Step>) -> bool {
+    for i in 0..p.smalls.len() { if p.smalls[i].distinct { return true } }
+    for i in 0..p.totals.len() { if p.totals[i].distinct { return true } }
+    for i in 0..steps.len() { if steps[i] is .Read(s) { if s.distinct || !s.group.is_empty() { return true } } }
+    false
+}
+
+priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.schema.Schema>) fails { Stop } {
+    let request = given.request
+    let steps: Vec<Step> = []
+    let next: Option<hemolith.schema.Schema> = .None
+    let at: u64 = 0
+    while at < request.statements.len() {
+        c.levels.clear()
+        c.totals = .Fine
+        let newer: Option<hemolith.schema.Schema> = .None
+        {
+            let latest: view hemolith.schema.Schema = if next is .Some(made) { made } else { given.everything }
+            let q = Asked { everything: latest, ..given }
+            if is_structure(request.statements[at]) {
+                // Commands that follow each other are made together, so new tables can point at each other.
+                let end = at + 1
+                while end < request.statements.len() && is_structure(request.statements[end]) { end += 1 }
+                let step = structure(mut c, q, request.statements[at..end])?
+                newer = .Some(step.next.clone())
+                steps.push(.Structure(move step))
+                at = end
+            } else {
+                steps.push(statement(mut c, q, request.statements[at])?)
+                at += 1
+            }
+        }
+        if newer.is_some() { next = move newer }
+    }
+    (steps, next)
+}
+
+priv fn statement(mut c: Checker, q: Asked, s: hemolith.query.Statement) -> Step fails { Stop } {
+    match s {
+        .Select(found) => .Read(select(mut c, q, found)?),
+        .Insert { table, sets } => {
+            let step = insert(mut c, q, table, sets)?
+            c.changed = true
+            .Insert(move step)
+        },
+        .Update { one, table, sets, filter } => {
+            let step = update(mut c, q, one, table, sets, filter)?
+            c.changed = true
+            .Update(move step)
+        },
+        .Delete { one, table, filter } => {
+            let step = delete(mut c, q, one, table, filter)?
+            c.changed = true
+            .Delete(move step)
+        },
+        _ => fail refuse(mut c, .Unsupported, NOWHERE, "That can't be run here."),
+    }
+}
+
+/// Whether it needs [[Changes]]. If not, use [[read]].
+pub fn Ready.changes(r: Ready) -> bool { r.changes }
+
+/// Every table the request touches and what it does there, each once. That includes tables that a path
+/// goes through and tables that a delete could reach.
+pub fn Ready.needs(r: Ready) -> [Need] from { r } { r.needs }
+
+/// The schema once the request has run. It's only different if the request changes the structure.
+pub fn Ready.schema(r: Ready) -> view hemolith.schema.Schema from { r } {
+    if r.next is .Some(made) { return made }
+    r.known.schema
+}

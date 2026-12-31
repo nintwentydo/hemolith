@@ -97,6 +97,19 @@ priv fn is_gone(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>) ->
     false
 }
 
+/// Whether the client is surely still there. [[has_left]] can miss one that sent a lot before it left. A goodbye comes after
+/// all of that, so this reads it first. A client that has sent too much to read gets a no, because there's no telling.
+priv fn still_waits(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Net } {
+    while c.rx.len() < READ_BYTES {
+        let got = try std.sys.Net.recv_upto(fd, mut c.rx, 4096)
+        match got {
+            .Ok(n) => { if n == 0 { return false } },
+            .Err(e) => { if !e.kind.is_interrupted() { return e.kind is .WouldBlock } },
+        }
+    }
+    false
+}
+
 /// Says there's nothing more to come, then drops what the client is still sending for up to `ms`. Closing
 /// straight away while bytes are arriving can make the client lose the answer.
 priv fn linger(fd: std.os.Fd, mut c: Conn, ms: u64, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

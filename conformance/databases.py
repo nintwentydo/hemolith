@@ -19,7 +19,7 @@ from fractions import Fraction
 from .compare import split_type
 from .reference import text as t
 
-CONTAINER, IMAGE = "hemolith-conformance", "postgres:18-alpine"
+SHARED, IMAGE = "hemolith-conformance", "postgres:18-alpine"
 
 
 class SqlError(Exception):
@@ -153,35 +153,57 @@ class SQLite:
             self.forget(key)
 
 
+def docker(*args):
+    return subprocess.run(["docker", *args], capture_output=True, text=True)
+
+
 class Postgres:
-    """One psql session inside a container. It has no network, so nothing outside can reach it."""
+    """One psql session inside a container. It has no network, so nothing outside can reach it. Each run has a container of its
+    own, and `keep` uses one that everyone shares and nobody here removes."""
     name = "Postgres"
     types = {"int": "bigint", "float": "double precision", "decimal": "numeric", "boolean": "boolean", "bytes": "bytea",
              "json": "json", "date": "date", "time": "time", "timestamp": "timestamptz", "text": 'text collate "C"'}
+    settings = ("--rm", "--network", "none", "--memory", "1g", "-e", f"POSTGRES_PASSWORD={secrets.token_hex(16)}")
 
     def __init__(self, keep=False):
-        self.keep, self.loaded = keep, {}
+        self.keep, self.loaded, self.holding, self.psql = keep, {}, None, None
+        self.container = SHARED if keep else f"{SHARED}-{secrets.token_hex(6)}"
         self.mark, self.null = f"done-{secrets.token_hex(8)}", f"null-{secrets.token_hex(8)}"
-        self.start()
-        self.psql = subprocess.Popen(
-            ["docker", "exec", "-i", CONTAINER, "psql", "-X", "-q", "-U", "postgres", "--csv", "-P", f"null={self.null}"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self.lines = queue.Queue()
-        threading.Thread(target=self.listen, daemon=True).start()
-        self.send("set timezone to 'UTC'")
-        self.send("set statement_timeout to '20s'")
+        try:
+            self.share() if keep else self.start()
+            self.wait()
+            self.psql = subprocess.Popen(
+                ["docker", "exec", "-i", self.container, "psql", "-X", "-q", "-U", "postgres", "--csv", "-P", f"null={self.null}"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.lines = queue.Queue()
+            threading.Thread(target=self.listen, daemon=True).start()
+            self.send("set timezone to 'UTC'")
+            self.send("set statement_timeout to '20s'")
+        except BaseException:       # Ctrl-C too. Nobody else would remove it.
+            self.close()
+            raise
 
-    def start(self):
-        def docker(*args):
-            return subprocess.run(["docker", *args], capture_output=True, text=True)
-        if docker("inspect", CONTAINER).returncode:
-            made = docker("run", "-d", "--rm", "--name", CONTAINER, "--network", "none", "--memory", "1g",
-                          "-e", f"POSTGRES_PASSWORD={secrets.token_hex(16)}", IMAGE, "-c", "fsync=off")
+    def share(self):
+        if docker("inspect", self.container).returncode:
+            made = docker("run", "-d", "--name", self.container, *self.settings, IMAGE, "-c", "fsync=off")
             if made.returncode and "already in use" not in made.stderr:     # Another run might have just started it.
                 raise SqlError(f"Postgres didn't start. {made.stderr.strip()}")
+
+    def start(self):
+        """The container stops once nothing holds its input open, and then Docker removes it. So it goes away with this process,
+        even if that's killed and never reaches `close`."""
+        made = docker("create", "-i", "--name", self.container, *self.settings, "--entrypoint", "sh", IMAGE,
+                      "-c", "docker-entrypoint.sh postgres -c fsync=off & cat")
+        if made.returncode:
+            raise SqlError(f"Postgres didn't start. {made.stderr.strip()}")
+        # In a session of its own, so Ctrl-C doesn't reach it before `close` does.
+        self.holding = subprocess.Popen(["docker", "start", "-ai", self.container], stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def wait(self):
         for _ in range(300):
             # The first server only sets things up, and it listens on a socket. The real one listens on TCP.
-            if docker("exec", CONTAINER, "pg_isready", "-q", "-h", "127.0.0.1").returncode == 0:
+            if docker("exec", self.container, "pg_isready", "-q", "-h", "127.0.0.1").returncode == 0:
                 return
             time.sleep(0.1)
         raise SqlError("Postgres didn't start within 30 seconds.")
@@ -262,11 +284,15 @@ class Postgres:
             self.send(f"drop schema {self.loaded.pop(key)} cascade")
 
     def close(self):
-        self.psql.stdin.close()
-        self.psql.wait()
-        self.psql.stdout.close()
+        if self.psql:
+            self.psql.stdin.close()
+            self.psql.wait()
+            self.psql.stdout.close()
         if not self.keep:
-            subprocess.run(["docker", "rm", "-f", "-v", CONTAINER], capture_output=True)
+            docker("rm", "-f", "-v", self.container)
+        if self.holding:
+            self.holding.stdin.close()
+            self.holding.wait()
 
 
 # Turning what comes back into the forms format.md gives. A value that doesn't fit is left alone, so it fails.

@@ -42,6 +42,10 @@ pub service Links {
     /// Adds the rows that have at least one link that way, in strictly ascending row number,
     /// under the same rules. A walk calls this when nothing is pinned on the side it starts from.
     fn rows(way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { SourceError }
+
+    /// Called when a walk has been busy for a while without reading anything. Fail to end the walk. It's
+    /// for a source that can be told to give up, so most have no use for it.
+    fn keep_going() fails { SourceError } {}
 }
 
 /// Where a source puts the links it reads.

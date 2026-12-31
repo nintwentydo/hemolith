@@ -1,0 +1,600 @@
+// Checking expressions: what type each one has, and which don't go together.
+namespace hemolith.run
+
+/// Checks an expression that has to be one value or one row.
+priv fn expression(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found fails { Stop } {
+    let found = loose_expression(mut c, q, id)?
+    match found.soft {
+        .Choice => fail refuse(mut c, .TypeMismatch, found.at, "${said(q, found.at)} is an enum's choice, and nothing here says which enum. Compare it with a field, or save it in one."),
+        .Named => fail refuse(mut c, .TypeMismatch, found.at, "${said(q, found.at)} is a row's ID with its table. It can only be compared with a reference or an ID, or saved in one."),
+        _ => {},
+    }
+    found
+}
+
+/// [[expression]] for the few places that can give a choice its enum, or take a row that names its table.
+priv fn loose_expression(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found fails { Stop } {
+    let at = q.request.span(id)
+    match q.request.expr(id) {
+        .Literal(l) => literal(mut c, q, l, at)?,
+        .Parameter(name) => {
+            if c.in_rule { fail refuse(mut c, .BadRule, at, "A check is saved with the table, so it can't use ${said(q, at)}.") }
+            param(mut c, q, name, at)?
+        },
+        .Field(p) => {
+            let found = path(mut c, q, p)?
+            one_value(mut c, q, move found, .None)?
+        },
+        .Negate(inner) => negate(mut c, q, inner, at)?,
+        .Math { .. } => arithmetic(mut c, q, id)?,
+        .Compare { op, left, right } => compare(mut c, q, op, left, right, at)?,
+        .IsNull { value, negated } => {
+            let found = loose_expression(mut c, q, value)?
+            if found.is_route || found.kind is .List(_) {
+                fail refuse(mut c, .TypeMismatch, found.at, "'${said(q, found.at)}' is never missing, so there's nothing to test.")
+            }
+            let node = add_over(mut c, .IsNull { value: found.node, negated }, at, found.node, false)
+            truth(node, at)
+        },
+        .Not(inner) => {
+            let found = condition(mut c, q, inner)?
+            let node = add_over(mut c, .Not(found), at, found, false)
+            truth(node, at)
+        },
+        .And(list) => {
+            let (first, count) = conditions(mut c, q, list, true)?
+            let node = add_list(mut c, .Every { first, count }, at, first, count)
+            truth(node, at)
+        },
+        .Or(list) => {
+            let (first, count) = conditions(mut c, q, list, false)?
+            let node = add_list(mut c, .Either { first, count }, at, first, count)
+            truth(node, at)
+        },
+        .Now => {
+            if c.in_rule { fail not_in_rule(mut c, "now", at) }
+            fail refuse(mut c, .Unsupported, at, "now() only works as a starting value for a timestamp. Pass the time as a parameter.")
+        },
+        .Exists(_) | .One { .. } | .CountAll | .CountRows { .. } | .Total { .. } | .List { .. } => call(mut c, q, id)?,
+    }
+}
+
+priv fn truth(node: u32, at: hemolith.query.Span) -> Found { Found { node, kind: .Bool, is_route: false, soft: .No, at } }
+
+@cold
+priv fn not_in_rule(mut c: Checker, name: str, at: hemolith.query.Span) -> Stop {
+    refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't use $name(…).")
+}
+
+/// The conditions of a run of `and`, or of `or`. Brackets inside a run change nothing, so a run in brackets
+/// joins the one around it.
+priv fn conditions(mut c: Checker, q: Asked, list: hemolith.query.ExprList, all: bool) -> (u32, u32) fails { Stop } {
+    let ids = q.request.list(list)
+    let found: Vec<u32> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let node = condition(mut c, q, ids[i])?
+        match c.plan.nodes[node.to_u64()].op {
+            .Every { first, count } if all => for j in first..first + count { found.push(c.plan.lists[j.to_u64()]) },
+            .Either { first, count } if !all => for j in first..first + count { found.push(c.plan.lists[j.to_u64()]) },
+            _ => found.push(node),
+        }
+    }
+    let first = c.plan.lists.len().to_u32()
+    for node in found { c.plan.lists.push(node) }
+    (first, found.len().to_u32())
+}
+
+priv fn add_list(mut c: Checker, op: Op, at: hemolith.query.Span, first: u32, count: u32) -> u32 {
+    let reads = NOTHING
+    let can_fail = false
+    let depth: u32 = 0
+    for i in first..first + count {
+        let part = c.plan.nodes[c.plan.lists[i.to_u64()].to_u64()]
+        reads = std.num.min(reads, part.reads)
+        can_fail = can_fail || part.can_fail
+        depth = std.num.max(depth, part.depth)
+    }
+    add_deep(mut c, Node { op, at, reads, can_fail, depth: depth + 1 })
+}
+
+/// Checks something that has to be true or false.
+priv fn condition(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 fails { Stop } {
+    let found = expression(mut c, q, id)?
+    if found.is_route || found.kind is .Row(_) {
+        fail refuse(mut c, .WholeRow, found.at, "'${said(q, found.at)}' is a whole row, not true or false. Compare it with something.")
+    }
+    if found.kind is .Null && !(found.soft is .Param) && c.plan.nodes[found.node.to_u64()].op is .Constant(_) {
+        fail refuse(mut c, .TypeMismatch, found.at, "null is neither true nor false. To test for a missing value, say is null.")
+    }
+    if !(found.kind is .Bool | .Null) {
+        fail refuse(mut c, .TypeMismatch, found.at, "'${said(q, found.at)}' is ${a_type(q, found)}, not true or false. Compare it with something.")
+    }
+    found.node
+}
+
+// --- Constants ---
+
+priv fn literal(mut c: Checker, q: Asked, l: hemolith.query.Literal, at: hemolith.query.Span) -> Found fails { Stop } {
+    match l {
+        .Null => constant(mut c, .Missing, .Null, .No, at)?,
+        .Bool(x) => constant(mut c, .Bool(x), .Bool, .No, at)?,
+        .Int(x) => constant(mut c, .Int(x), .Int, .Number, at)?,
+        .Decimal(d) => {
+            let x = hemolith.value.read_decimal(d.text()) catch {
+                e => fail refuse(mut c, .BadValue, at, "${said(q, at)} is too big for a decimal. ${e.message()}")
+            }
+            constant(mut c, .Decimal(x), .Decimal(.Some(x.scale())), .Number, at)?
+        },
+        .Float(x) => constant(mut c, .Float(x), .Float, .Number, at)?,
+        .Text(text) => constant(mut c, .Text(text.clone()), .Text, .Quoted, at)?,
+        .Date(d) => constant(mut c, .Date(std.time.days_from_civil(d).to_i32()), .Date, .No, at)?,
+        .Time(t) => {
+            let seconds = t.hour.to_i64() * 3600 + t.minute.to_i64() * 60 + t.second.to_i64()
+            constant(mut c, .Time(seconds * 1_000_000 + t.nano.to_i64() / 1000), .Time, .No, at)?
+        },
+        .Timestamp { micros } => constant(mut c, .Timestamp(micros), .Timestamp, .No, at)?,
+        .Bytes(bytes) => constant(mut c, .Bytes(bytes.clone()), .Bytes, .No, at)?,
+        .Json(text) => {
+            let v = hemolith.value.read_json(text) catch { e => fail refuse(mut c, .BadValue, at, e.message()) }
+            no_bare_null(mut c, text, at)?
+            constant(mut c, v, .Json, .No, at)?
+        },
+        // It doesn't know its table until it meets one.
+        .Uuid { high, low } => {
+            let id = std.Uuid { hi: high, lo: low }
+            check_id(mut c, id, at)?
+            constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)?
+        },
+    }
+}
+
+priv fn check_id(mut c: Checker, id: std.Uuid, at: hemolith.query.Span) fails { Stop } {
+    if !hemolith.value.is_v7(id) { fail refuse(mut c, .BadValue, at, "'${id.text()}' isn't a row's ID. An ID is a UUIDv7.") }
+}
+
+priv fn param(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.query.Span) -> Found fails { Stop } {
+    let (_, place) = param_place(q.params, name.text)
+    let .Some(number) = place else {
+        fail refuse(mut c, .UnknownParam, at, "There's no value for $$${name.text}. ${suggest(name.text, q.params.names)}")
+    }
+    let sent: view Param = q.params.values[number]
+    // Only the ones that can be long are remembered.
+    let long: Option<(Type, Soft)> = match sent {
+        .Text(_) => .Some((.Text, .Param)),
+        .Json(_) | .Exact(.Json(_)) => .Some((.Json, .Param)),
+        .Exact(.Text(_)) => .Some((.Text, .No)),
+        .Exact(.Bytes(_)) => .Some((.Bytes, .No)),
+        .Choice(_) => .Some((.Enum(NOTHING), .Choice)),
+        _ => .None,
+    }
+    if long is .Some((kind, soft)) {
+        if made_before(mut c, number.to_u32(), .Param, kind, soft, at) is .Some(known) { return known }
+        let found = new_param(mut c, q, name, sent, at)?
+        note_copy(mut c, number.to_u32(), .Param, found.node)
+        return found
+    }
+    new_param(mut c, q, name, sent, at)?
+}
+
+/// A parameter that the request hasn't named before, or one that's short enough to copy again.
+priv fn new_param(mut c: Checker, q: Asked, name: hemolith.query.Name, sent: Param, at: hemolith.query.Span) -> Found fails { Stop } {
+    match sent {
+        .Missing => constant(mut c, .Missing, .Null, .Param, at)?,
+        .Bool(x) => constant(mut c, .Bool(x), .Bool, .Param, at)?,
+        .Int(x) => constant(mut c, .Int(x), .Int, .Number, at)?,
+        .Float(x) => {
+            let y = hemolith.value.finite(x) catch { e => fail refuse(mut c, .BadValue, at, "$$${name.text} doesn't work. ${e.message()}") }
+            constant(mut c, .Float(y), .Float, .Number, at)?
+        },
+        .Text(text) => constant(mut c, .Text(text.clone()), .Text, .Param, at)?,
+        .Json(text) => {
+            no_bare_null(mut c, text, at)?
+            let owned = text.clone()
+            let read = try hemolith.value.read_json(owned)
+            match move read {
+                .Ok(v) => constant(mut c, v, .Json, .Param, at)?,
+                .Err(e) => fail refuse(mut c, .BadValue, at, "$$${name.text} doesn't work. ${e.message()}"),
+            }
+        },
+        .Exact(v) => exact_param(mut c, name.text, v, at)?,
+        .Choice(text) => constant(mut c, .Text(text.clone()), .Enum(NOTHING), .Choice, at)?,
+        .Row { table, id } => {
+            if table is .Some(sent_name) {
+                let wanted = sent_name.clone()
+                let .Some(t) = seen_table_named(q, wanted) else {
+                    fail refuse(mut c, .UnknownTable, at, "$$${name.text} is a row of '${shorten(wanted)}', and there's no table called that. ${suggest(wanted, seen_tables(q))}")
+                }
+                check_id(mut c, id, at)?
+                constant(mut c, .Reference(hemolith.value.RowRef { table: t.number, id }), .Id([t.number]), .Named, at)?
+            } else {
+                check_id(mut c, id, at)?
+                constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)?
+            }
+        },
+        .Unusable(why) => fail refuse(mut c, .BadValue, at, "The value of $$${name.text} $why."),
+    }
+}
+
+/// A parameter that came with its type. It acts like the same value written out in the request.
+priv fn exact_param(mut c: Checker, name: str, v: hemolith.value.Value, at: hemolith.query.Span) -> Found fails { Stop } {
+    let (kind, field, soft): (Type, hemolith.value.FieldType, Soft) = match v {
+        .Text(_) => (.Text, .Text, .No),
+        .Bytes(_) => (.Bytes, .Bytes, .No),
+        .Date(_) => (.Date, .Date, .No),
+        .Time(_) => (.Time, .Time, .No),
+        .Timestamp(_) => (.Timestamp, .Timestamp, .No),
+        .Decimal(x) => (.Decimal(.Some(x.scale())), .Decimal(x.scale()), .Number),
+        .Json(j) => {
+            no_bare_null(mut c, j.text(), at)?
+            (.Json, .Json, .Param)
+        },
+        // `Params.set` has already turned the first four into plain ones.
+        .Missing | .Bool(_) | .Int(_) | .Float(_) | .Enum(_) | .Reference(_) => fail refuse(mut c, .BadValue, at, "$$$name was sent in a form that doesn't work here."),
+    }
+    // Whoever made it might not have checked its range or its length.
+    let checked = hemolith.value.fit(v, field) catch { e => fail refuse(mut c, .BadValue, at, "$$$name doesn't work. ${e.message()}") }
+    constant(mut c, checked, kind, soft, at)?
+}
+
+priv fn is_bare_null(text: str) -> bool { text.trim() == "null" }
+
+/// A missing field and a JSON null would look the same in an answer, so JSON can't be only a null.
+priv fn no_bare_null(mut c: Checker, text: str, at: hemolith.query.Span) fails { Stop } {
+    if is_bare_null(text) {
+        fail refuse(mut c, .BadValue, at, "JSON can't be a bare null here. Leave the field out if it's missing, or write null without quotes.")
+    }
+}
+
+/// The text a constant holds, if it's still text.
+priv fn constant_text(c: Checker, node: u32) -> Option<str> {
+    let .Constant(at) = c.plan.nodes[node.to_u64()].op else { return .None }
+    match c.plan.constants.items[at.to_u64()] {
+        .Text(place) => .Some(std.text.from_utf8_lossy(lend(c.plan.constants, place))),
+        _ => .None,
+    }
+}
+
+priv fn constant_cell(c: Checker, node: u32) -> Option<Cell> {
+    let .Constant(at) = c.plan.nodes[node.to_u64()].op else { return .None }
+    .Some(c.plan.constants.items[at.to_u64()])
+}
+
+priv fn is_text(c: Checker, node: u32) -> bool { constant_cell(c, node) is .Some(.Text(_)) }
+
+/// Reads a constant's text as another type, unless a long one has already been read that way.
+priv fn read_constant(mut c: Checker, q: Asked, node: u32, other: Type, at: hemolith.query.Span) -> Found fails { Stop } {
+    let .Constant(from) = c.plan.nodes[node.to_u64()].op else { fail refuse(mut c, .TypeMismatch, at, "${said(q, at)} isn't text.") }
+    let how: Option<Making> = match other { .Json => .Some(.Json), .Bytes => .Some(.Bytes), _ => .None }
+    if how is .Some(way) { if made_before(mut c, from, way, other, .No, at) is .Some(known) { return known } }
+    let text = constant_text(c, node) ?? ""
+    take_effort(mut c, text.len() / BYTES_PER_EFFORT, at)?
+    if other is .Json { no_bare_null(mut c, text, at)? }
+    let found = read_as(mut c, q, text, other, at)?
+    if how is .Some(way) { note_copy(mut c, from, way, found.node) }
+    found
+}
+
+/// Lets a quoted literal, a parameter or a number take the type of what it meets.
+priv fn meet(mut c: Checker, q: Asked, move f: Found, other: Type) -> Found fails { Stop } {
+    if f.soft is .No { return f }
+    if f.soft is .Choice {
+        let .Enum(number) = other else { return f }
+        if number == NOTHING || !is_text(c, f.node) { return f }
+        return read_constant(mut c, q, f.node, other, f.at)?
+    }
+    if f.soft is .Named {
+        let .Id(own) = f.kind else { return f }
+        // It keeps its one table, whatever else the reference can name.
+        let kind: Type = match other {
+            .Row(ts) if share_one(own, ts) => .Row(own.clone()),
+            .Id(ts) if share_one(own, ts) => .Id(own.clone()),
+            _ => return f,
+        }
+        return Found { node: f.node, kind, is_route: false, soft: .No, at: f.at }
+    }
+    if f.kind is .Text {
+        if is_text(c, f.node) {
+            let wants_text = match other {
+                .Date | .Time | .Timestamp | .Bytes | .Id(_) => true,
+                .Enum(number) => number != NOTHING,
+                .Row(tables) => tables.len() == 1,
+                _ => false,
+            }
+            if wants_text { return read_constant(mut c, q, f.node, other, f.at)? }
+            if f.soft is .Param && other is .Int | .Decimal(_) {
+                return number_from_text(mut c, q, move f, other is .Decimal(_))?
+            }
+        }
+        return f
+    }
+    if f.kind is .Id(own) {
+        if own.is_empty() && constant_cell(c, f.node) is .Some(.Ref(to)) {
+            let tables: Vec<u32> = match other {
+                .Id(ts) => ts.clone(),
+                .Row(ts) => ts.clone(),
+                _ => return f,
+            }
+            if other is .Row(_) && tables.len() != 1 { return f }
+            let table = if tables.is_empty() { 0 } else { tables[0] }
+            return constant(mut c, .Reference(hemolith.value.RowRef { table, id: to.id }), other.clone(), .No, f.at)?
+        }
+        return f
+    }
+    if other is .Float && f.kind is .Int | .Decimal(_) { return to_float(mut c, move f)? }
+    f
+}
+
+/// The nearest float to a number that was written out or sent, or to a sum of them.
+priv fn to_float(mut c: Checker, move f: Found) -> Found fails { Stop } {
+    let ready: Option<f64> = match constant_cell(c, f.node) {
+        .Some(.Int(x)) => .Some(x.to_f64()),
+        .Some(.Decimal(x)) => .Some(x.to_f64()),
+        _ => .None,
+    }
+    if ready is .Some(x) { return constant(mut c, .Float(if x == 0.0f64 { 0.0f64 } else { x }), .Float, .No, f.at)? }
+    let node = add_over(mut c, .ToFloat(f.node), f.at, f.node, true)
+    Found { node, kind: .Float, is_route: false, soft: .No, at: f.at }
+}
+
+/// How many choices of an enum type count as one comparison, when something looks for one of them.
+priv const CHOICES_PER_EFFORT: u64 = 16
+
+/// Reads text as the type it meets, such as a date or an enum's choice.
+priv fn read_as(mut c: Checker, q: Asked, text: str, other: Type, at: hemolith.query.Span) -> Found fails { Stop } {
+    let words = shorten(text)
+    match other {
+        .Enum(number) => {
+            // It goes through all of them.
+            if q.everything.enum_type(number) is .Some(e) { take_effort(mut c, e.choices.len() / CHOICES_PER_EFFORT, at)? }
+            let choice = q.everything.choice(number, text) catch {
+                e => {
+                    let choices = choice_names(q.everything, number)
+                    let _ = e
+                    fail refuse(mut c, .BadValue, at, "'$words' isn't one of the choices, which are $choices. ${suggestion_only(text, q.everything, number)}")
+                },
+            }
+            constant(mut c, .Enum(choice), other.clone(), .No, at)?
+        },
+        .Id(tables) | .Row(tables) => {
+            let id = hemolith.value.read_uuid(text) catch {
+                _ => fail refuse(mut c, .BadValue, at, "'$words' isn't a row's ID. An ID is a UUIDv7.")
+            }
+            if !hemolith.value.is_v7(id) { fail refuse(mut c, .BadValue, at, "'$words' isn't a row's ID. An ID is a UUIDv7.") }
+            let table = if tables.is_empty() { 0 } else { tables[0] }
+            constant(mut c, .Reference(hemolith.value.RowRef { table, id }), other.clone(), .No, at)?
+        },
+        _ => {
+            let (kind, example): (hemolith.value.FieldType, str) = match other {
+                .Date => (.Date, "'2026-12-31'"),
+                .Time => (.Time, "'09:30:00'"),
+                .Timestamp => (.Timestamp, "'2026-12-31T09:30:00Z', with its time zone"),
+                .Json => (.Json, "'{\"a\": 1}'"),
+                _ => (.Bytes, "'00ff', in hex"),
+            }
+            let v = hemolith.value.read_text(text, kind) catch {
+                e => fail refuse(mut c, .BadValue, at, "'$words' isn't ${a_kind(q, other)}. ${e.message()} Write one like $example.")
+            }
+            constant(mut c, v, other.clone(), .No, at)?
+        },
+    }
+}
+
+priv fn choice_names(s: hemolith.schema.Schema, number: u32) -> str {
+    let .Some(e) = s.enum_type(number) else { return "gone" }
+    let names: Vec<str> = []
+    for i in 0..e.choices.len() {
+        if i == MOST_CHOICES_SHOWN {
+            names.push("…")
+            break
+        }
+        names.push(e.choices[i].text.clone())
+    }
+    std.text.join(names, ", ")
+}
+
+priv fn suggestion_only(text: str, s: hemolith.schema.Schema, number: u32) -> str {
+    let .Some(e) = s.enum_type(number) else { return "" }
+    let names: Vec<str> = [choice.text.clone() for choice in e.choices]
+    if nearest(text, names) is .Some(meant) { "Did you mean '$meant'?" } else { "" }
+}
+
+/// Exact numbers travel as text, so a text parameter can be one.
+priv fn number_from_text(mut c: Checker, q: Asked, move f: Found, beside_decimal: bool) -> Found fails { Stop } {
+    let .Some(text) = constant_text(c, f.node) else { return f }
+    take_effort(mut c, text.len() / BYTES_PER_EFFORT, f.at)?
+    if (try hemolith.value.read_int(text)) is .Ok(whole) { return constant(mut c, .Int(whole), .Int, .No, f.at)? }
+    if text.contains(".") || beside_decimal {
+        if (try hemolith.value.read_decimal(text)) is .Ok(x) { return constant(mut c, .Decimal(x), .Decimal(.Some(x.scale())), .No, f.at)? }
+    }
+    fail refuse(mut c, .BadValue, f.at, "${said(q, f.at)} is '${shorten(text)}', which isn't a number that fits here.")
+}
+
+// --- Arithmetic ---
+
+/// Checks something that has to be a number.
+priv fn number(mut c: Checker, q: Asked, move f: Found, doing: str) -> Found fails { Stop } {
+    plain(mut c, q, f, doing)?
+    let found = if f.kind is .Text && f.soft is .Param { number_from_text(mut c, q, move f, false)? } else { move f }
+    if !is_number(found.kind) && !(found.kind is .Null) {
+        fail refuse(mut c, .TypeMismatch, found.at, "'${said(q, found.at)}' is ${a_type(q, found)}, and $doing needs a number.")
+    }
+    found
+}
+
+priv fn negate(mut c: Checker, q: Asked, inner: hemolith.query.ExprId, at: hemolith.query.Span) -> Found fails { Stop } {
+    let inside = expression(mut c, q, inner)?
+    let value = number(mut c, q, move inside, "'-'")?
+    // The lowest int has no opposite. Nothing else can go wrong.
+    let node = add_over(mut c, .Negate(value.node), at, value.node, value.kind is .Int)
+    let soft: Soft = if value.soft is .Number | .Numbers { .Numbers } else { .No }
+    Found { node, kind: value.kind, is_route: false, soft, at }
+}
+
+/// One operator of a run such as `a + b - c`, and what's on its right.
+@derive(Copy)
+priv struct Link { priv op: hemolith.query.MathOp, priv right: hemolith.query.ExprId, priv at: hemolith.query.Span }
+
+/// Checks a whole run of `+` and `-`, or of `*` and `/`, together. One float in the run makes the plain
+/// numbers beside it floats too, so the run has to be seen as a whole.
+priv fn arithmetic(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found fails { Stop } {
+    let links: Vec<Link> = []
+    let first = id
+    while true {
+        let .Math { op, left, right } = q.request.expr(first) else { break }
+        // Brackets around the start of a run change nothing, because it goes from the left anyway.
+        if !links.is_empty() && is_product(op) != is_product(links[0].op) { break }
+        links.push(Link { op, right, at: q.request.span(first) })
+        first = left
+    }
+    links.reverse()
+    let values: Vec<Found> = []
+    let head = expression(mut c, q, first)?
+    plain(mut c, q, head, "a sum")?
+    values.push(move head)
+    for i in 0..links.len() {
+        let next = expression(mut c, q, links[i].right)?
+        plain(mut c, q, next, "a sum")?
+        values.push(move next)
+    }
+    let any_float = false
+    let any_decimal = false
+    for i in 0..values.len() {
+        if values[i].kind is .Float { any_float = true }
+        if values[i].kind is .Decimal(_) { any_decimal = true }
+    }
+    let ready: Vec<Found> = Vec.with_capacity(values.len())
+    let i: u64 = 0
+    for v in move values {
+        let sign = sign_of(links[if i == 0 { 0 } else { i - 1 }].op)
+        let value = if any_float {
+            meet(mut c, q, move v, .Float)?
+        } else if v.kind is .Text && v.soft is .Param {
+            number_from_text(mut c, q, move v, any_decimal)?
+        } else {
+            move v
+        }
+        if any_float && value.kind is .Text && value.soft is .Param {
+            fail refuse(mut c, .TypeMismatch, value.at, "${said(q, value.at)} is text, and '$sign' here works with floats. Send a number, such as 1.5, with no quotes around it.")
+        }
+        ready.push(number(mut c, q, move value, "'$sign'")?)
+        i += 1
+    }
+    let all_numbers = true
+    for j in 0..ready.len() { if !(ready[j].soft is .Number | .Numbers) { all_numbers = false } }
+    let node = ready[0].node
+    let kind = ready[0].kind.clone()
+    for j in 0..links.len() {
+        kind = sum_type(mut c, q, links[j].op, kind, ready[j + 1].kind, ready[j + 1].at)?
+        let op: hemolith.value.Operator = match links[j].op {
+            .Add => .Add,
+            .Subtract => .Subtract,
+            .Multiply => .Multiply,
+            .Divide => .Divide,
+        }
+        // Something that's always missing gives missing, so there's nothing to go wrong.
+        node = add_pair(mut c, .Math { op, left: node, right: ready[j + 1].node, places: places_of(kind) }, links[j].at, node, ready[j + 1].node, true)
+    }
+    Found { node, kind, is_route: false, soft: if all_numbers { .Numbers } else { .No }, at: q.request.span(id) }
+}
+
+priv fn is_product(op: hemolith.query.MathOp) -> bool { op is .Multiply | .Divide }
+
+priv fn sign_of(op: hemolith.query.MathOp) -> str {
+    match op {
+        .Add => "+",
+        .Subtract => "-",
+        .Multiply => "*",
+        .Divide => "/",
+    }
+}
+
+/// The type of one step of a sum. `+` and `-` keep the larger number of places, and `*` adds them.
+priv fn sum_type(mut c: Checker, q: Asked, op: hemolith.query.MathOp, a: Type, b: Type, at: hemolith.query.Span) -> Type fails { Stop } {
+    if a is .Float || b is .Float {
+        if (a is .Float | .Null) && (b is .Float | .Null) { return .Float }
+        let exact = if a is .Float { a_kind(q, b) } else { a_kind(q, a) }
+        fail refuse(mut c, .TypeMismatch, at, "'${sign_of(op)}' can't mix a float with $exact, which is exact.")
+    }
+    if a is .Null && b is .Null { return .Null }
+    if op is .Divide { return .Decimal(.None) }
+    if a is .Null { return b.clone() }
+    if b is .Null { return a.clone() }
+    if a is .Int && b is .Int { return .Int }
+    let (.Some(x), .Some(y)) = (places_kept(a), places_kept(b)) else { return .Decimal(.None) }
+    let sum = if op is .Multiply { x + y } else { std.num.max(x, y) }
+    if sum > hemolith.value.MAX_PLACES {
+        fail refuse(mut c, .NumberOverflow, at, "Multiplying ${a_kind(q, a)} by ${a_kind(q, b)} needs $sum decimal places, and the most is ${hemolith.value.MAX_PLACES}.")
+    }
+    .Decimal(.Some(sum))
+}
+
+priv fn places_kept(t: Type) -> Option<u8> {
+    match t {
+        .Decimal(places) => places,
+        _ => .Some(0),
+    }
+}
+
+// --- Comparing ---
+
+priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemolith.query.ExprId, r: hemolith.query.ExprId, at: hemolith.query.Span) -> Found fails { Stop } {
+    let one = loose_expression(mut c, q, l)?
+    let two = loose_expression(mut c, q, r)?
+    let is_place = c.plan.nodes[one.node.to_u64()].op is .Row(_) | .Own { .. } | .OwnId(_) | .Through { .. } | .ThroughId(_) | .Part { .. }
+    if is_place && same(c.plan, q.text, one.node, two.node) {
+        fail refuse(mut c, .SameBothSides, at, "Both sides are the same '${said(q, one.at)}'. To mean a row further out, name it with as and say which one.")
+    }
+    if !(op is .Equal | .NotEqual) && (one.soft is .Named || two.soft is .Named) {
+        fail refuse(mut c, .TypeMismatch, at, "A row's ID with its table can be equal to something or not. It has no order.")
+    }
+    // Text never turns into an ID to meet a named row, because the two don't go together anyway.
+    let one_kind: Type = if one.soft is .Named && two.kind is .Text { .Null } else { one.kind.clone() }
+    let two_kind: Type = if two.soft is .Named && one.kind is .Text { .Null } else { two.kind.clone() }
+    let left = meet(mut c, q, move one, two_kind)?
+    let right = meet(mut c, q, move two, one_kind)?
+    if left.is_route || left.kind is .List(_) | .Json { fail cannot_compare(mut c, q, left) }
+    if right.is_route || right.kind is .List(_) | .Json { fail cannot_compare(mut c, q, right) }
+    // A choice or a named row that hasn't changed by now has met something that it doesn't go with.
+    let is_loose = (left.soft is .Choice | .Named) && !(right.kind is .Null) || (right.soft is .Choice | .Named) && !(left.kind is .Null)
+    if is_loose || !comparable(q.everything, left.kind, right.kind) {
+        fail refuse(mut c, .TypeMismatch, at, "Can't compare '${said(q, left.at)}', which is ${a_type(q, left)}, with '${said(q, right.at)}', which is ${a_type(q, right)}.")
+    }
+    if !(op is .Equal | .NotEqual) {
+        plain(mut c, q, left, "a comparison like this")?
+        plain(mut c, q, right, "a comparison like this")?
+    }
+    let node = add_pair(mut c, .Compare { op, left: left.node, right: right.node }, at, left.node, right.node, false)
+    truth(node, at)
+}
+
+@cold
+priv fn cannot_compare(mut c: Checker, q: Asked, f: Found) -> Stop {
+    refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, which can't be compared.")
+}
+
+priv fn comparable(s: hemolith.schema.Schema, a: Type, b: Type) -> bool {
+    match (a, b) {
+        (.Null, _) => true,
+        (_, .Null) => true,
+        (.Int, .Decimal(_)) | (.Decimal(_), .Int) | (.Int, .Int) | (.Decimal(_), .Decimal(_)) => true,
+        (.Row(x), .Row(y)) => share_one(x, y),
+        // An ID with its type in front, such as `uuid '...'`, could be from any table.
+        (.Id(x), .Id(y)) => x.is_empty() && y.is_empty() || share_one(x, y),
+        (.Enum(x), .Enum(y)) => same_choices(s, x, y),
+        (.Text, .Text) | (.Bool, .Bool) | (.Bytes, .Bytes) | (.Float, .Float) | (.Date, .Date) | (.Time, .Time) | (.Timestamp, .Timestamp) => true,
+        _ => false,
+    }
+}
+
+priv fn share_one(a: Vec<u32>, b: Vec<u32>) -> bool {
+    for table in a { if b.contains(table) { return true } }
+    false
+}
+
+/// Whether two enum types have the same choices in the same order. They're compared by number while a
+/// request runs, so the numbers have to match too.
+priv fn same_choices(s: hemolith.schema.Schema, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let (.Some(x), .Some(y)) = (s.enum_type(a), s.enum_type(b)) else { return false }
+    x.choices == y.choices
+}
