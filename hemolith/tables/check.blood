@@ -26,7 +26,7 @@ pub struct Problem {
 /// It reads everything, so it takes a while. Writes carry on, because it only looks at the moment. It doesn't look for damage in the
 /// files, beyond what it reads. [[Session.check_files]] does that.
 pub fn check(m: Moment, most: u64) -> Vec<Problem> needs { std.sys.Fs } fails { Error } {
-    let c = Checker { id: m.s.db.id, schema: m.s.plan.schema.clone(), keys: m.s.db.keys.clone(), hashes: two_keys(m.s.db.map_key), most, problems: [], limit: 0, wanted: Wanted {}, row: [] }
+    let c = Checker { id: m.s.db.id, schema: m.schema(), keys: m.s.db.keys.clone(), hashes: two_keys(m.s.db.map_key), most, problems: [], limit: 0, wanted: Wanted {}, row: [] }
     let done = try c.look(m.snapshot)
     if done is .Err(e) { fail read_error(page_fault(e)) }
     c.problems
