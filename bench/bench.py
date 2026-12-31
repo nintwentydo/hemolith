@@ -255,9 +255,10 @@ def folder_id(folder, keep=lambda name: True):
 
 
 def folder_size(path):
-    """Bytes on disk of a folder or a file, counting a clone's shared blocks as its own."""
+    """Bytes on disk of a folder or a file, counting a clone's shared blocks as its own. XFS also sets room aside after the end of a file that grows, sometimes nearly
+    as much again, and takes it back some minutes later. That isn't counted, or the same data would have another size each time."""
     files = [path] if os.path.isfile(path) else [os.path.join(root, n) for root, _, names in os.walk(path) for n in names]
-    return sum(os.lstat(p).st_blocks * 512 for p in files)
+    return sum(min(f.st_blocks * 512, (f.st_size + 4095) // 4096 * 4096) for f in map(os.lstat, files))
 
 
 def core_list(text):
@@ -320,6 +321,11 @@ class Server:
         log = self.log()
         return Trouble("stopped by itself", "its container is gone" if not state else f"exit code {state[2]}"
                        + (", because Linux killed it for going over its memory cap" if state[1] == "true" else "") + (f". The last it said: {log[-1][:200]}" if log else ""), log)
+
+    def up_for(self):
+        """Seconds since its program began."""
+        began = capture(["docker", "inspect", "-f", "{{.State.StartedAt}}", self.name]).strip()
+        return time.time() - datetime.datetime.fromisoformat(began).timestamp()
 
     def log(self):
         said = capture(["docker", "logs", "--tail", "20", self.name], check=False, stderr=subprocess.STDOUT)
@@ -604,10 +610,9 @@ class Bench:
         found["seconds"] = round(time.time() - began)
         # Hemolith leaves its log as it is when it stops, and goes through it at every start. Each timing starts from a copy, so clear it once, here
         for _ in range(2 if db.get("start_clears_log") else 0):
-            began = time.time()
-            with self.server(db, data, self.args.work_cores, **how):
-                found["start_seconds"] = round(time.time() - began, 1)
-        self.run["databases"][db["name"]]["load"] = found | {"bytes": folder_size(data)}
+            with self.server(db, data, self.args.work_cores, **how) as server:
+                found["up_after"] = round(server.up_for(), 1)
+        self.run["databases"][db["name"]]["load"] = found | {"files": folder_size(data)}
         self.is_loaded.add(data)
 
     def check(self, db, plant=None):
@@ -826,8 +831,9 @@ def notes_on(m):
     # Its cores can also be full of other programs' work. SQLite's own work is in the client's figure
     if m["client_cores_allowed"] and max(most("client_cores"), most("client_cores_busy")) > 0.8 * m["client_cores_allowed"] and m["database"] != "sqlite":
         out.append("the client's cores were full, so it may have been the limit")
-    if (others := most("other_cores", "stolen_cores")) > 0.4:
-        out.append(f"other programs took up to {others:.1f} of the timing cores")
+    if most("other_cores", "stolen_cores") > 0.4:
+        took = (("other programs", most("other_cores")), ("the computer that this virtual machine runs on", most("stolen_cores")))
+        out.append(" and ".join(f"{who} took up to {n:.1f}" for who, n in took if n >= 0.05) + " of the timing cores")
     if most("frozen_seconds"):
         out.append(f"the machine froze for {most('frozen_seconds'):.1f} s")
     if m.get("thrown_away"):
@@ -1023,9 +1029,12 @@ def page(run, before=None):
                 *table(["", *dbs], [[f"{w}, {n}", *(left(new.get((db, w, n))) for db in dbs)] for w, n in ends])]
     loads = [(f"{db}{when}", r["databases"][db]["load"]) for db in dbs for when, r in ((" before", before), (" now" if before else "", run)) if r and (r["databases"].get(db) or {}).get("load")]
     if loads:
+        # Older tools counted more in both, under these older names. Beside a new one, that would look like a change
+        other_way = lambda x, older: "counted in another way" if older in x else "–"
         out += ["**Loading.** Other programs may have been busy, so this is only a rough guide.", "",
                 *table(["", "seconds", "MB on disk", "stops of a second or more", "seconds to start again"],
-                       [[name, x["seconds"], round(x["bytes"] / 1e6), "nobody counted" if x.get("stops") is None else len(x["stops"]), x.get("start_seconds", "–")] for name, x in loads])]
+                       [[name, x["seconds"], round(x["files"] / 1e6) if "files" in x else other_way(x, "bytes"), "nobody counted" if x.get("stops") is None else len(x["stops"]),
+                         x.get("up_after", other_way(x, "start_seconds"))] for name, x in loads])]
     out += ["**What to know about each database:**", ""]
     if run["options"]:
         out += [f"- **This run had {', '.join(run['options'])}.** What's said here about a setting is about the usual one."]

@@ -237,11 +237,15 @@ tools check for themselves that a program, container or folder is their own befo
 - **The times are what an app sees,** so the client's own work is in them. Postgres's statements are prepared once, and Hemolith gets the text of the question
   each time. The page says so for each database.
 - Requests that **failed** are always shown.
-- **The client's cores were full** means that over 80% of them were busy, with the client or with other programs. The database could have gone faster.
+- **The client's cores were full** means that over 80% of them were busy, whoever used them. The database could have gone faster.
 - **Void** means don't use the number. The note says why.
 - **Still speeding up** means requests were still getting cheaper when timing began, so the real speed is probably higher. For writes, it can also
   mean the disk got faster or slower.
-- **Other programs took** some of the timing cores means the number may be too low.
+- **Other programs took** some of the timing cores, or **the computer that this virtual machine runs on took** some: the number may be too low. The second is
+  time that the virtual machine wanted and didn't get. Nothing inside it can show who did.
+- **MB on disk** leaves out the room that XFS sets aside after the end of a file that grows. XFS takes that back by itself, some minutes later.
+- **Seconds to start again** begin when the server's program does, so Docker's own time isn't in them. Pages from before 1 January 2027 counted both of these in
+  another way.
 - **`flush_us`** in `results.json` is how long the disk took to flush one small write just before that workload. The disk is shared, so compare it before you
   compare two write results.
 - **Ran out of orders** means the last repeat stopped early, so it was left out.

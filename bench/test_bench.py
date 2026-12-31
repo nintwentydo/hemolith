@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import datetime
 import io
 import itertools
 import json
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -497,6 +499,11 @@ elif sys.argv[1] == "rm" and sys.argv[-1] == "abc":
             time.sleep(0.8)
             self.assertFalse(os.path.exists(made))
 
+    def test_starting_is_counted_from_when_the_program_began(self):
+        began = datetime.datetime.fromtimestamp(time.time() - 90, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f789Z")  # Docker says it with nanoseconds
+        self.docker(f"print({began!r} if sys.argv[1:] == ['inspect', '-f', '{{{{.State.StartedAt}}}}', 'x'] else 'what?')")
+        self.assertAlmostEqual(bench.Server("x").up_for(), 90, delta=5)
+
     def test_only_our_own_containers_are_removed(self):
         self.patch(bench.time, "sleep")
         asked, mine = os.path.join(self.dir, "asked"), f"ps -aq --filter label=baselines.run={bench.RUN}"
@@ -619,6 +626,16 @@ sys.exit(sys.argv[1] == "rm" and not {works})
             was[bench.folder_id(self.dir)] = bench.folder_id(self.dir, lambda n: n == "a")
         self.assertEqual((len(was), len(set(was.values()))), (3, 2))
 
+    def test_room_that_is_only_set_aside_is_not_counted(self):
+        path = os.path.join(self.dir, "log")
+        bench.write(path, "x" * 5000)
+        subprocess.run(["fallocate", "--keep-size", "--length", "1M", path], check=True)
+        self.assertGreaterEqual(os.lstat(path).st_blocks * 512, 1 << 20)  # it has the room, or this shows nothing
+        self.assertEqual((bench.folder_size(path), bench.folder_size(self.dir)), (8192, 8192))
+        with open(os.path.join(self.dir, "holes"), "wb") as f:
+            f.truncate(1 << 20)  # and a file can also have less than its length
+        self.assertEqual(bench.folder_size(self.dir), 8192)
+
 
 WORKLOADS = ["order_by_id", "customer_by_email", "customer_orders", "insert_order", "place_order", "update_order", "delete_order", "mixed", "products_by_category", "friends_of_friends",
              "reachable_3", "shortest_route", "filtered_route", "friend_feed"]
@@ -669,7 +686,10 @@ class Worth(unittest.TestCase):
         self.assertIn("the client's cores were full", notes(repeats=busy(client_cores=3.3)))
         self.assertIn("the client's cores were full", notes(repeats=busy(client_cores_busy=3.3)))  # somebody else's work on its cores
         self.assertNotIn("the client's cores were full", notes(repeats=busy(client_cores=3.3, client_cores_busy=3.3), database="sqlite"))
-        self.assertIn("other programs took up to 0.5 of the timing cores", notes(repeats=busy(other_cores=0.3, stolen_cores=0.2)))
+        self.assertEqual("other programs took up to 0.5 of the timing cores", notes(repeats=busy(other_cores=0.5, stolen_cores=0.04)))
+        self.assertEqual("the computer that this virtual machine runs on took up to 0.8 of the timing cores", notes(repeats=busy(other_cores=0.04, stolen_cores=0.8)))
+        self.assertEqual("other programs took up to 0.3 and the computer that this virtual machine runs on took up to 0.2 of the timing cores",
+                         notes(repeats=busy(other_cores=0.3, stolen_cores=0.2)))  # neither is much alone
         self.assertEqual("", notes(repeats=busy(other_cores=0.3) + busy(stolen_cores=0.3)))  # never more than 0.3 at once
         self.assertIn("the machine froze for 0.5 s", notes(repeats=busy(frozen_seconds=0.5)))
         self.assertIn("2 frozen repeats were done again. Counting those too, the median is 60", notes([100, 102], thrown_away=[{"requests": 5, "per_second": 20}] * 2))
@@ -714,7 +734,7 @@ def a_run(speed=100, dbs=("hemolith", "postgres"), counts=(1, 8), **changes):
     run = {"started": "2026-12-31T00:00:00+00:00", "finished": "2026-12-31T01:00:00+00:00", "size": "small", "preset": "again", "limit": 10, "clients": list(counts), "options": [], "server_cores": "4-7",
            "client_cores": "8-15", "machine": {"processor": "P", "cores": 56, "memory_gb": 101, "kernel": "6", "file_system": "xfs"}, "failed": [], "writes": WRITES, "client": "c", "data": "d", "questions": "q",
            "program": {"id": "i", "commit": "0123456789abcdef"},
-           "databases": {db: {"label": db.title(), "image": "i", "settings_files": "s", "notes": [], "cannot": {}, "embedded": False, "asked": f"{db} is asked nicely", "isolation": "some", "load": {"seconds": 9, "bytes": 5e6, "stops": []},
+           "databases": {db: {"label": db.title(), "image": "i", "settings_files": "s", "notes": [], "cannot": {}, "embedded": False, "asked": f"{db} is asked nicely", "isolation": "some", "load": {"seconds": 9, "files": 5e6, "stops": []},
                               "check": {"marked": [], "refused": 6}, "flushes": {"commits": 599, "flushes": 600}} for db in dbs},
            "wanted": {db: ["order_by_id", "insert_order"] for db in dbs}}
     run["results"] = [measurement([speed], database=db, workload=w, clients=n) for db in dbs for w in run["wanted"][db] for n in counts]
@@ -756,6 +776,15 @@ class Page(unittest.TestCase):
         self.assertNotIn("Careful", text)
         self.assertNotIn("Not compared", text)
         self.assertNotIn("chance", text)
+
+    def test_sizes_and_starts_that_were_counted_in_another_way_are_not_shown(self):
+        now, before = a_run(), a_run()
+        now["databases"]["hemolith"]["load"] = {"seconds": 111, "files": 1_597_554_688, "stops": [{}], "up_after": 0.6}
+        before["databases"]["hemolith"]["load"] = {"seconds": 122, "bytes": 1_716_596_736, "stops": [], "start_seconds": 2.1}
+        text, _ = bench.page(now, before)
+        self.assertEqual(rows_of(text, "hemolith now"), [["hemolith now", "111", "1598", "1", "0.6"]])
+        self.assertEqual(rows_of(text, "hemolith before"), [["hemolith before", "122", "counted in another way", "0", "counted in another way"]])
+        self.assertEqual(rows_of(text, "postgres now"), [["postgres now", "9", "5", "0", "–"]])  # nobody timed how it starts
 
     def test_after_a_failed_request_there_is_no_verdict(self):
         for which in ("now", "before"):
@@ -1285,15 +1314,19 @@ class Steps(AStep):
         self.assertEqual(self.fails("has the wrong rows", self.b.load, self.db), "totals are off by {'orders': -1}")
 
     def test_the_same_server_is_loaded_once_for_both_ways_to_ask_it(self):
+        self.db = self.db | {"start_clears_log": True}
         by_hand, asked = self.db | {"name": "hemolith-by-hand", "same_server_as": "hemolith"}, []
         bench.write(os.path.join(self.b.pool, "totals.json"), '{"orders": 5}')
         self.b.run["databases"]["hemolith-by-hand"] = {}
         self.b.ask = lambda db, command, *a, **k: asked.append((db["name"], command)) or ({"orders": 5} if command == "totals" else {})
+        ups = iter([9.0, 0.61])  # the first start clears the log, so only the second one counts
+        self.b.server = lambda *a, **k: contextlib.nullcontext(types.SimpleNamespace(up_for=lambda: next(ups)))
         self.assertEqual(self.b.loaded(by_hand), self.b.loaded(self.db))
         self.b.load(self.db)
         self.b.load(by_hand)
         self.assertEqual(asked, [("hemolith", "load"), ("hemolith", "totals")])
         self.assertEqual([bool(d.get("load")) for d in self.b.run["databases"].values()], [True, False])
+        self.assertEqual({k: self.b.run["databases"]["hemolith"]["load"].get(k) for k in ("up_after", "files")}, {"up_after": 0.6, "files": 0})  # these folders are empty
         self.b.size = "small"  # and if it comes first, or alone, it loads them itself
         os.makedirs(self.b.pool)
         bench.write(os.path.join(self.b.pool, "totals.json"), '{"orders": 6}')
