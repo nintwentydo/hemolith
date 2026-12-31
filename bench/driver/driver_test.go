@@ -1,18 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -115,6 +120,21 @@ func TestScatterVisitsEverythingOnce(t *testing.T) {
 }
 
 func TestItemsAreSortedAndDifferent(t *testing.T) {
+	if short := itemsAskingForTooMuch(t); short < 120 || short > 290 {
+		t.Errorf("%d in 20,000 ask for too much, expected about 200", short)
+	}
+	// Accepting such an order is a mistake that we plant. A slow server gets to few orders, so then there are more of them.
+	usual := shortEvery
+	defer func() { shortEvery = usual }()
+	if _, err := plantMistake(context.Background(), nil, "oversell"); err != nil {
+		t.Fatal(err)
+	}
+	if short := itemsAskingForTooMuch(t); short < 1800 || short > 2200 {
+		t.Errorf("%d in 20,000 ask for too much with the mistake planted, expected about 2,000", short)
+	}
+}
+
+func itemsAskingForTooMuch(t *testing.T) int {
 	w := newWorker(&Work{prices: make([]int64, 8)}, nil, 0, 1, 3)
 	short := 0
 	for range 20_000 {
@@ -131,9 +151,7 @@ func TestItemsAreSortedAndDifferent(t *testing.T) {
 			}
 		}
 	}
-	if short < 120 || short > 290 {
-		t.Errorf("%d in 20,000 ask for too much, expected about 200", short)
-	}
+	return short
 }
 
 func TestChecksNoticeWrongAnswers(t *testing.T) {
@@ -296,6 +314,43 @@ type countingDB struct {
 
 func (d *countingDB) Client(context.Context) (Client, error) { d.opened.Add(1); return nil, nil }
 
+type warmDB struct {
+	DB
+	mu    sync.Mutex
+	asked map[*warmClient]bool
+}
+
+type warmClient struct {
+	Client
+	db *warmDB
+}
+
+func (d *warmDB) Client(context.Context) (Client, error) { return &warmClient{db: d}, nil }
+
+func (c *warmClient) OrderByID(context.Context, int64) (Order, bool, error) {
+	c.db.mu.Lock()
+	defer c.db.mu.Unlock()
+	c.db.asked[c] = true
+	return Order{}, false, nil
+}
+
+// Figures with one client can only be compared if both runs had warmed up the same way, whatever else was timed.
+func TestEveryRunWarmsUpWithAsManyClients(t *testing.T) {
+	defer func(f *os.File) { os.Stdin = f }(os.Stdin)
+	os.Stdin, _ = os.Open(os.DevNull) // so it's never told to go
+	work := &Work{pool: &Pool{}}
+	work.pool.Orders.Rows = make([]Point[int64], 1)
+	for _, counts := range [][]int{{1}, {1, 8, 32}} {
+		db := &warmDB{asked: map[*warmClient]bool{}}
+		if err := timeAll(context.Background(), &Bench{db: db, work: work}, []string{"order_by_id"}, counts, 1, 0, 0, 0, t.TempDir(), "", 4); err == nil || !strings.Contains(err.Error(), "told to stop") {
+			t.Fatal(err)
+		}
+		if len(db.asked) != 32 {
+			t.Errorf("with %v to time, %d clients warmed it up", counts, len(db.asked))
+		}
+	}
+}
+
 func TestPlantingNeedsSomethingToBreak(t *testing.T) {
 	q := map[string]string{"a": "ORDER BY id DESC"}
 	if err := change(q, "id DESC", "id ASC", "a"); err != nil || q["a"] != "ORDER BY id ASC" {
@@ -381,21 +436,27 @@ type deaf struct {
 	DB
 	clients atomic.Int64
 	answers bool // whether it still answers on another connection
+	takes   time.Duration
+	early   atomic.Int64 // how many questions about friends it answers before it stops
 }
 
 type deafClient struct {
 	Client
+	db    *deaf
 	never bool
 }
 
 func (d *deaf) Client(context.Context) (Client, error) {
-	return &deafClient{never: d.clients.Add(1) == 1}, nil
+	return &deafClient{db: d, never: d.clients.Add(1) == 1}, nil
 }
+
+func (d *deaf) Retries() int64 { return 0 }
 
 func (d *deaf) Settings(ctx context.Context) (map[string]string, error) {
 	if !d.answers {
 		<-ctx.Done()
 	}
+	time.Sleep(d.takes)
 	return nil, ctx.Err()
 }
 
@@ -404,6 +465,19 @@ func (c *deafClient) OrderByID(ctx context.Context, _ int64) (Order, bool, error
 		<-ctx.Done()
 	}
 	return Order{}, false, ctx.Err()
+}
+
+func (c *deafClient) Reachable3(ctx context.Context, _ int64) (int64, error) {
+	if c.db.early.Add(-1) >= 0 {
+		return 0, nil
+	}
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (c *deafClient) DeleteOrder(context.Context, int64) (bool, error) {
+	time.Sleep(time.Millisecond)
+	return true, nil
 }
 
 func (c *deafClient) Close() error { return nil }
@@ -416,21 +490,262 @@ func TestARequestWithNoAnswerIsCounted(t *testing.T) {
 	work.pool.Orders.Rows = make([]Point[int64], 1)
 	b := &Bench{name: "deaf", db: &deaf{answers: true}, work: work, limit: time.Second}
 	began := time.Now()
-	ts, _, err := b.burst(context.Background(), "order_by_id", 2, 20*time.Millisecond)
+	s, err := b.burst(context.Background(), "order_by_id", 2, 20*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if took := time.Since(began); took < 150*time.Millisecond || took > 5*time.Second {
 		t.Errorf("it gave up after %v", took)
 	}
-	first, second := ts[0], ts[1]
+	first, second := s.tallies[0], s.tallies[1]
 	if first.timeouts+second.timeouts != 1 || first.errors+second.errors != 1 {
 		t.Errorf("one request got no answer, and it counted %d and %d timeouts, %d and %d errors", first.timeouts, second.timeouts, first.errors, second.errors)
 	}
 	for _, answers := range []bool{true, false} {
 		b.db = &deaf{answers: answers}
-		if said := b.stillThere(context.Background()); strings.HasPrefix(said, "but another connection got its answer") != answers {
+		if said, there := b.stillThere(context.Background()); there != answers || strings.HasPrefix(said, "but another connection got its answer") != answers {
 			t.Errorf("when the server answers is %v, it says: %s", answers, said)
 		}
+	}
+}
+
+// Asking whether the server is still there takes time too, but by then nobody is waiting for an answer to a question.
+func TestLookingAtTheServerIsNotAStop(t *testing.T) {
+	work := &Work{pool: &Pool{Reach: make([]PoolRow[int64], 1)}}
+	b := &Bench{db: &deaf{answers: true, takes: 1200 * time.Millisecond}, work: work, limit: 10 * time.Millisecond}
+	began := time.Now()
+	s, err := b.burst(context.Background(), "reachable_3", 1, 20*time.Millisecond)
+	if err != nil || s.tallies[0].timeouts == 0 || time.Since(began) < time.Second {
+		t.Fatalf("it never looked: %v, %d timeouts after %v", err, s.tallies[0].timeouts, time.Since(began))
+	}
+	if len(s.stops) > 0 {
+		t.Errorf("it took that for a stop: %v", s.stops)
+	}
+}
+
+// A repeat that ran out of orders is shorter than the others, so it's left out.
+func TestOnlyWholeRepeatsCount(t *testing.T) {
+	for _, c := range []struct {
+		orders int64
+		whole  bool
+	}{{150, true}, {10, false}} {
+		b := &Bench{db: &deaf{}, work: &Work{pool: &Pool{}, orders: c.orders}, limit: time.Second}
+		m, err := b.measure(context.Background(), "delete_order", 1, 100, 0, 40*time.Millisecond, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.StoppedEarly || m.Repeats == nil || (len(m.Repeats) > 0) != c.whole || m.Errors > 0 {
+			t.Fatalf("with %d orders: %+v", c.orders, m)
+		}
+		for _, r := range m.Repeats {
+			if r.Seconds < 0.04 {
+				t.Errorf("a repeat of %v s counts", r.Seconds)
+			}
+		}
+	}
+}
+
+func TestHemolithRowsOneAtATime(t *testing.T) {
+	read := func(status int, text string) (out []string, err error) {
+		err = readRows(strings.NewReader(text), status, func(r hemolithRow) error {
+			out = append(out, string(bytes.Join(func() (b [][]byte) {
+				for _, v := range r {
+					b = append(b, v)
+				}
+				return
+			}(), []byte(" "))))
+			return nil
+		})
+		return
+	}
+	got, err := read(200, `{"columns":[{"name":"n","type":"int"}],"rows":[[1,"a"],[2,[3,4]]],"changed":0,"complete":true}`)
+	if err != nil || !slices.Equal(got, []string{`1 "a"`, "2 [3,4]"}) {
+		t.Fatal(got, err)
+	}
+	if got, err := read(200, `{"columns":[],"rows":[],"changed":0,"complete":true}`); err != nil || len(got) != 0 {
+		t.Fatal(got, err)
+	}
+	// None of these is a whole answer, however many good rows came first.
+	for _, c := range []struct {
+		status int
+		text   string
+	}{
+		{200, `{"rows":[[1]],"changed":0,"complete":false}`},
+		{200, `{"rows":[[1]],"changed":0}`},
+		{200, `{"rows":[[1],[2]`},
+		{200, `{"rows":[[1]],"complete":true`},
+		{200, `{"rows":[[1]],"complete":false,"error":{"code":"time_limit","message":"too long"}}`},
+		{400, `{"error":{"code":"syntax","message":"no"}}`},
+		{500, `{"rows":[],"complete":true}`},
+		{200, ``},
+		{200, `[]`},
+	} {
+		if _, err := read(c.status, c.text); err == nil {
+			t.Errorf("status %d with %s passed for a whole answer", c.status, c.text)
+		}
+	}
+	var refused *hemolithError
+	if _, err := read(200, `{"rows":[[1]],"complete":false,"error":{"code":"time_limit","message":"too long"}}`); !errors.As(err, &refused) || refused.Code != "time_limit" {
+		t.Error(err)
+	}
+}
+
+func TestAServerThatStopsAnsweringIsNoticed(t *testing.T) {
+	if os.Getenv("STOPS_ANSWERING") != "" {
+		quiet = 300 * time.Millisecond
+		_, _, _, _, err := askPool([]Client{nil}, []PoolRow[int64]{{}, {}}, t.TempDir(), "x", func(Client, PoolRow[int64]) (any, string, error) {
+			time.Sleep(10 * time.Second)
+			return nil, "", nil
+		})
+		t.Fatal("it waited", err)
+	}
+	c := exec.Command(os.Args[0], "-test.run=TestAServerThatStopsAnsweringIsNoticed")
+	c.Env = append(os.Environ(), "STOPS_ANSWERING=1")
+	began := time.Now()
+	out, err := c.CombinedOutput()
+	var ended *exec.ExitError
+	if !errors.As(err, &ended) || ended.ExitCode() != exitHung || time.Since(began) > 8*time.Second {
+		t.Fatalf("%v after %v: %s", err, time.Since(began), out)
+	}
+}
+
+// The short commands have no limit for each request, so a server that hangs would hold them up until bench.py gave up on them.
+func TestAShortCommandEndsWhenTheServerHangs(t *testing.T) {
+	if command := os.Getenv("HANGS_IN"); command != "" {
+		register(Spec{Name: "hangs"}, func(context.Context, Config) (DB, error) { select {} })
+		t.Fatal("it went on", run(command, []string{"-db", "hangs", "-quiet", "0.3"}))
+	}
+	for _, command := range []string{"settings", "rules", "readback"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		c := exec.CommandContext(ctx, os.Args[0], "-test.run=TestAShortCommandEndsWhenTheServerHangs")
+		c.Env = append(os.Environ(), "HANGS_IN="+command)
+		out, err := c.CombinedOutput()
+		cancel()
+		if c.ProcessState.ExitCode() != exitHung || !strings.Contains(string(out), command+": no answer") {
+			t.Fatalf("%s: %v: %s", command, err, out)
+		}
+	}
+}
+
+// A server that hangs while it's timed answers nobody. That isn't a slow request, so the timing ends, and there's no figure that only looks slow.
+func TestAServerThatIsGoneWhileItIsTimedIsNoticed(t *testing.T) {
+	if os.Getenv("GONE") != "" {
+		lateAfter, lookFor = 50*time.Millisecond, 100*time.Millisecond
+		work := &Work{pool: &Pool{}}
+		work.pool.Orders.Rows, work.pool.Reach = make([]Point[int64], 1), make([]PoolRow[int64], 1)
+		db := &deaf{}
+		workload, early := strings.CutSuffix(os.Getenv("GONE"), " after one answer")
+		if early {
+			db.early.Store(1)
+		}
+		b := &Bench{name: "deaf", db: db, work: work, limit: 10 * time.Millisecond}
+		_, err := b.burst(context.Background(), workload, 1, 20*time.Millisecond)
+		t.Fatal("it went on", err)
+	}
+	// Each request about friends has a limit of its own, so none of them is ever late
+	for _, workload := range []string{"order_by_id", "reachable_3", "reachable_3 after one answer"} {
+		c := exec.Command(os.Args[0], "-test.run=TestAServerThatIsGoneWhileItIsTimedIsNoticed")
+		c.Env = append(os.Environ(), "GONE="+workload)
+		out, err := c.CombinedOutput()
+		var ended *exec.ExitError
+		if !errors.As(err, &ended) || ended.ExitCode() != exitHung || !strings.Contains(string(out), "the server has stopped answering") {
+			t.Fatalf("%s: %v: %s", workload, err, out)
+		}
+	}
+}
+
+func TestPlantedMistakesHappenOnASlowServer(t *testing.T) {
+	c := &plantedClient{p: &plantedDB{name: "half-order"}}
+	var made []int
+	for i := 1; i <= 400; i++ {
+		if c.now("half-order", 200) {
+			made = append(made, i)
+		}
+		if c.now("lost-write", 1) {
+			t.Fatal("a mistake that wasn't asked for")
+		}
+	}
+	if fmt.Sprint(made) != "[10 200 400]" {
+		t.Fatalf("mistakes at %v", made)
+	}
+}
+
+func TestATableThatFailsStopsTheOthers(t *testing.T) {
+	why := errors.New("orders: out_of_time")
+	waits := func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Second):
+			return nil
+		}
+	}
+	began := time.Now()
+	fails := func(context.Context) error { return why }
+	if err := untilOneFails(context.Background(), []func(context.Context) error{waits, fails, waits}); err != why {
+		t.Fatalf("got %v, and not why the first one failed", err)
+	}
+	if time.Since(began) > 10*time.Second {
+		t.Fatal("it waited for the others")
+	}
+	fine := func(context.Context) error { return nil }
+	if err := untilOneFails(context.Background(), []func(context.Context) error{fine, fine}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStops(t *testing.T) {
+	near := func(got, want float64) bool { return math.Abs(got-want) < 0.4 }
+	beats := make([]beat, 2)
+	told := 0
+	finish := watchForStops("no such disk", beats, func(Stop) { told++ })
+	pause := func(d time.Duration, client int) {
+		time.Sleep(d)
+		beats[client].now(time.Now())
+	}
+	pause(100*time.Millisecond, 0)
+	pause(600*time.Millisecond, 1) // too short to count
+	pause(600*time.Millisecond, 0) // the first client waited 1.2 s, but the second one got an answer meanwhile
+	pause(1500*time.Millisecond, 1)
+	time.Sleep(1200 * time.Millisecond) // it ends while nobody gets an answer
+	found := finish()
+	if len(found) != 2 || told != 2 || !near(found[0].Seconds, 1.5) || !near(found[1].Seconds, 1.2) || found[0].Disk != nil {
+		t.Fatalf("found %v, and told of %d", found, told)
+	}
+	busy := diskCounters{time.Unix(100, 0), 0, 0, 0}.until(diskCounters{time.Unix(102, 0), 4e6, 8e6, time.Second})
+	if *busy != (DiskUse{0.5, 2e6, 4e6}) {
+		t.Fatalf("the disk's figures are %v", *busy)
+	}
+}
+
+func TestWrongAnswerStaysWhenTheDiskIsFull(t *testing.T) {
+	out := t.TempDir()
+	if err := os.Symlink("/dev/full", filepath.Join(out, "order_by_id.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	_, wrong, first, _, err := askPool([]Client{nil}, []PoolRow[int64]{{N1: 1}}, out, "order_by_id", func(Client, PoolRow[int64]) (any, string, error) {
+		return 99, "not what it should be", nil
+	})
+	if wrong != 1 || first == "" || !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("%d wrong, the first %q, and the failure is %v", wrong, first, err)
+	}
+}
+
+func TestWrongAnswerStaysWhenALaterQuestionFails(t *testing.T) {
+	rows := []PoolRow[int64]{{N1: 1}, {N1: 2}}
+	_, wrong, first, _, err := askPool([]Client{nil}, rows, t.TempDir(), "order_by_id", func(_ Client, r PoolRow[int64]) (any, string, error) {
+		if r.N1 == 1 {
+			return 99, "not what it should be", nil
+		}
+		return nil, "", errors.New("connection failed")
+	})
+	if wrong != 1 || first == "" || err == nil {
+		t.Fatalf("%d wrong, the first %q, and the failure is %v", wrong, first, err)
+	}
+	failed := func(Client, PoolRow[int64]) (any, string, error) {
+		return nil, "it says why here too", errors.New("connection failed")
+	}
+	if _, wrong, _, _, _ = askPool([]Client{nil}, rows, t.TempDir(), "order_by_id", failed); wrong != 0 {
+		t.Fatal("a question that got no answer counts as a wrong answer")
 	}
 }

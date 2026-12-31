@@ -32,11 +32,11 @@ After each, this is what has to be true:
   - Meanwhile `other` and `/health` answered, also while a disk hung, and nobody waited much longer than their time limit.
   - The server only ever ended because this ended it.
   - Someone's links to another disk stay when their database is removed, and the log says so.
+  - The server starts while one database's disk hangs, and the others work.
 
-Four things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
+Three things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
 
   - A write that's being saved waits for a hanging disk without end.
-  - While one database's disk hangs, the server can't start at all.
   - A write that was still waiting for its turn when the disk failed or hung gets `maybe_done`, though it surely wasn't saved.
   - After being killed seven times in a row at one moment of opening, a server refuses to start or to open a database, and blames the disk.
 
@@ -87,6 +87,7 @@ from talk import Crashed, Program  # noqa: E402
 
 SLACK = 2.0        # seconds past its time limit that an answer may come, because this machine can stand still for a moment
 # What a server can say about a write when a disk is in trouble. Anything else is for something that these clients never do.
+UP, PARTLY_UP = (200, b'{"status":"up"}'), (200, b'{"status":"partly_up"}')
 TROUBLE = {"not_saved", "maybe_saved", "database_stopped", "database_unavailable", "disk_full", "out_of_time", "too_busy", "damaged_page"}
 # What it says about a name that's there already, or isn't.
 NAMES = {"create_role": "name_taken", "create_database": "name_taken", "remove_role": "unknown_role", "remove_database": "unknown_database"}
@@ -155,9 +156,14 @@ class Disks:
             self.memory = mmap.mmap(f.fileno(), 0)
         self.all = Fields(self.memory, 0, self.CONTROL)
         self.disks = [Fields(self.memory, 8 * (len(self.CONTROL) + i * len(self.DISK)), self.DISK) for i in range(3)]
-        self.paths = SPLITS[split]["paths"]
         self.broke = [NONE] * 3  # the last fault that each was given, even if it's mended since
-        for d, names in enumerate(self.paths):
+        self.put(SPLITS[split]["paths"])
+
+    def put(self, paths):
+        """What's on each disk. Only before the server starts."""
+        self.paths, texts = paths, 8 * (len(self.CONTROL) + 3 * len(self.DISK))
+        self.memory[texts:] = bytes(3 * 16 * 240)
+        for d, names in enumerate(paths):
             for i, name in enumerate(names):
                 struct.pack_into("240s", self.memory, texts + (d * 16 + i) * 240, name.encode())
 
@@ -835,18 +841,22 @@ class Case:
             self.is_healthy()
             time.sleep(0.01)
 
-    def is_healthy(self):
-        started = time.monotonic()
+    def health(self):
         plain = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=30)
         try:
             plain.request("GET", "/health")
             answer = plain.getresponse()
-            got = answer.read()
+            return answer.status, answer.read()
         finally:
             plain.close()
-        # While it ends, it can say so.
-        if (answer.status, got.strip()) != (200, b'{"status":"up"}') and not self.is_ending:
-            self.problem(f"/health said {answer.status} {got}")
+
+    def is_healthy(self):
+        started = time.monotonic()
+        said = self.health()
+        # It says that something can't be used, and only a disk that has failed or hangs can be the reason. While it ends, it can say so.
+        right = [UP, PARTLY_UP] if self.disks.struck((0, 1, 2)) else [UP]
+        if said not in right and not self.is_ending:
+            self.problem(f"/health said {said}, and it should be one of {right}")
         self.took(started, ())
 
     def works_beside(self):
@@ -936,7 +946,12 @@ class Case:
     def start(self):
         self.disks.forget()
         self.is_ending = False
-        self.server.start()
+        self.server.start(waits=False)
+        # On a busy machine it can listen before every database is open.
+        until = time.monotonic() + 60
+        while self.health() != UP and not self.disks.struck((0, 1, 2)) and self.server.is_opening():
+            need(time.monotonic() < until, f"no disk has failed, and after a minute it's still opening a database: {self.server.log()[-600:]}")
+            time.sleep(0.02)
 
     def break_after(self, steps, i, fault, **how):
         self.disks.break_it(i, fault, start=self.disks.all.step + steps, **how)
@@ -1026,6 +1041,8 @@ class Case:
             for action in ("create_database", "remove_database"):
                 need(self.names.change(c, self.judge, action, "after") == "yes", f"after all that, {self.names.story[-1]}")
         c.close()
+        said = self.health()
+        need(forgives or said == UP, f"/health said {said} on healthy disks")
         self.is_ending = True
         code = self.server.stop()
         said = self.server.log()
@@ -1602,12 +1619,37 @@ def linked(kit):
         return "Removing a database with its log on another disk left the links there, and the log said so."
 
 
+def starts_beside(kit):
+    """The server starts while one database's disk hangs, and the others work. That one is all there once its disk is back."""
+    with ready(kit, "log | data", "known", 5, random.Random(1)) as c:
+        c.disks.break_it(1, HANG, hangs=HANG_FLUSH)
+        c.server.begin()
+        until = time.monotonic() + 30
+        while not c.disks.hanging() and time.monotonic() < until:
+            need(c.server.alive(), f"it ended while it started: {c.server.log()}")
+            time.sleep(0.01)
+        need(c.disks.hanging(), "no disk hung while it started, so this shows nothing")
+        until = time.monotonic() + c.kit.patience
+        while not c.server.find_port():
+            need(c.server.alive() and time.monotonic() < until, f"one database's disk hangs, and after {c.kit.patience} s the server still doesn't listen: {c.server.log()}")
+            time.sleep(0.01)
+        c.works_beside()
+        c.disks.mend()
+        c.kill()
+        need(c.look() == "all there", "it isn't all there")
+        return "The server started while a database's disk hung, and the others worked."
+
+
 # What's known to be wrong. These don't fail the check, and they say so once it's no longer true.
 
 def known_kills(kit, number, data, log, what):
     """Whether being killed again and again at one moment of opening makes a database refuse and blame the disk, though nothing failed. It's
-    after a new root is safe, and before the first block of the log says so."""
+    after a new root is safe, and before the first block of the log says so.
+
+    The server opens its databases side by side, so `other` could be at that same moment each time, and then it refuses too. So its disk
+    hangs until the last of these kills. Then it's only this one that can refuse."""
     with ready(kit, "log | data", "known", number, random.Random(1)) as c:
+        c.disks.put(((), (os.path.dirname(data), os.path.dirname(log)), ("data/databases/2",)))
         c.start()
         c.kill()
         # Opening after a kill takes other steps than after a clean stop, so the second time says where that moment is.
@@ -1618,21 +1660,29 @@ def known_kills(kit, number, data, log, what):
         client.close()
         c.kill()
         with open(c.journal, "rb") as f:
-            seen = [(n - before, kind, os.path.relpath(path, c.root), offset) for _, kind, path, offset, _, _, n in plug.records(f) if n > before]
+            seen = [(n, kind, os.path.relpath(path, c.root), offset) for _, kind, path, offset, _, _, n in plug.records(f) if n > before]
+        # Only the steps on its own disk count, because nobody knows how far everyone else is by then.
+        own = sorted({n for n, _, path, _ in seen if c.disks.of(path) == 1})
+        seen = [(own.index(n) + 1, kind, path, offset) for n, kind, path, offset in seen if n in own]
         root = next(n for n, kind, path, offset in seen if kind in WRITES and path == data and offset < 9 * 8192)
         step = next(n for n, kind, path, _ in seen if n > root and kind in WRITES and path.startswith(log))
         kills = 0
+        c.disks.break_it(2, HANG, hangs=HANG_WRITE | HANG_FLUSH | HANG_OPEN)
         try:
-            while kills < 8 and c.start_and_stop_at(step):
+            while kills < 8 and c.start_and_stop_at(step, 1):
                 kills += 1
         except Bad as e:
             need("it ended by itself with 1:" in str(e) and data.startswith("data/users"), f"killed {kills} times at step {step} of opening: {e}")
+        c.disks.mend()
         try:
             need(c.look() == "all there", "it isn't all there")
         except Bad as e:
             why = f"{e} {c.server.log()}"
             need(kills >= 6 and "changes keep failing to reach the disk" in why, f"killed {kills} times at step {step} of opening: {e}")
-            if not data.startswith("data/users"):
+            if data.startswith("data/users"):
+                # A server that runs without another database isn't this fault.
+                need(re.match(r"Can't open .*: the server's own small database can't be used: .*changes keep failing to reach the disk", c.server.log().splitlines()[-1]), f"only the users were hit, and: {why}")
+            else:
                 # Everyone else still has a server.
                 need(str(e).startswith("shop: "), f"only `shop` was hit, and: {e}")
                 c.kill()
@@ -1652,33 +1702,6 @@ def known_kills_users(kit):
 
 def known_kills_shop(kit):
     return known_kills(kit, 4, "data/databases/1/data", "far/1/log", "the server refuses to open a database")
-
-
-def known_start(kit):
-    """Whether one database on a hanging disk stops the whole server from starting."""
-    with ready(kit, "log | data", "known", 5, random.Random(1)) as c:
-        c.disks.break_it(1, HANG, hangs=HANG_FLUSH)
-        c.server.begin()
-        until = time.monotonic() + 30
-        while not c.disks.hanging() and time.monotonic() < until:
-            need(c.server.alive(), f"it ended while it started: {c.server.log()}")
-            time.sleep(0.01)
-        need(c.disks.hanging(), "no disk hung while it started, so this shows nothing")
-        until = time.monotonic() + c.kit.patience
-        while not c.server.find_port() and time.monotonic() < until:
-            time.sleep(0.01)
-        is_up = c.server.find_port()
-        if is_up:
-            c.works_beside()
-        c.disks.mend()
-        until = time.monotonic() + 60
-        while not c.server.find_port():
-            need(c.server.alive() and time.monotonic() < until, f"the disk came back, and it still doesn't start: {c.server.log()}")
-            time.sleep(0.01)
-        c.kill()
-        need(c.look() == "all there", "it isn't all there")
-        return None if is_up else f"the server didn't listen after {c.kit.patience} s, because it opens every database first and one was on a hanging disk", (
-            "the server starts while a database's disk hangs")
 
 
 def main():
@@ -1703,7 +1726,7 @@ def main():
     if given.every is not None and given.every < 1 or given.at_once < 1:
         options.error("--every and --at-once are 1 or more")
     kinds = {kind: count for kind, (_, count) in CASES.items() if not only or kind in only}
-    checks = (linked, known_kills_users, known_kills_shop, known_start) if (not only or "known" in only) and splits[0] == "log | data" else ()
+    checks = (linked, starts_beside, known_kills_users, known_kills_shop) if (not only or "known" in only) and splits[0] == "log | data" else ()
     if not kinds and not checks:
         options.error("the known faults are only looked at in log | data")
     stopped = []

@@ -17,7 +17,7 @@ from pathlib import Path
 
 HEAD = struct.Struct("<IIQQQ")
 SECTOR = 512
-WRITE, FLUSH, SIZE, MADE, RENAMED, REMOVED, ZEROS, CUT, NEVER = range(1, 10)
+WRITE, FLUSH, SIZE, MADE, RENAMED, REMOVED, ZEROS, CUT, NEVER, FAILED = range(1, 11)
 Change = collections.namedtuple("Change", "at kind path offset rest file")
 
 
@@ -47,6 +47,23 @@ def steps(journal):
         return max((number for *_, number in records(f)), default=0)
 
 
+def failed_flushes(journal):
+    """For each database's folder where a flush was made to fail: where the last of those is in the journal, and whether a flush of its data
+    file has worked since. If not, that database hasn't been opened again, because opening always saves a new root."""
+    last, since = {}, set()
+    with open(journal, "rb") as f:
+        for at, kind, path, began, *_ in records(f):
+            folder, name = os.path.split(path)
+            if name not in ("data", "log0", "log1"):
+                continue
+            if kind == FAILED:
+                last[folder] = at
+                since.discard(folder)
+            elif kind == FLUSH and name == "data" and folder in last and began > last[folder]:
+                since.add(folder)
+    return {folder: (at, folder in since) for folder, at in last.items()}
+
+
 def copy_of(kept):
     """A removed file that undoing may change and give back its name. One journal can be undone in several ways, each from the same file."""
     copy = f"{kept}.now"
@@ -72,7 +89,7 @@ def read_journal(journal):
     with open(journal, "rb") as f:
         never = {number for _, kind, *_, number in records(f) if kind == NEVER}
         for at, kind, path, offset, rest, length, number in records(f):
-            if kind == NEVER or kind in (MADE, RENAMED, REMOVED) and number in never:
+            if kind in (NEVER, FAILED) or kind in (MADE, RENAMED, REMOVED) and number in never:
                 continue
             if path not in ids:
                 ids[path] = next_id = next_id + 1

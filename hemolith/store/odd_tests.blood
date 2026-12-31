@@ -22,6 +22,22 @@ test "odd: what isn't there can't be opened" {
     }
 }
 
+test "odd: making it again never takes a file that someone put there in the meantime" {
+    for name in ["data.new", "log0", "log1"] {
+        provide { std.sys.MemFs } {
+            // It ended when it had only just begun.
+            std.sys.Fs.make_dir_all("/db")?
+            std.sys.Fs.write("/db/data.new", [])?
+            let mine = std.bytes.of_str("Hemolith, a database for the shop. These are my notes from Monday, and I need them.")
+            std.sys.Fs.write("/db/$name", mine)?
+            assert (try create("/db", small())) == .Err(Error.Disk { kind: .Exists })
+            assert std.sys.Fs.read("/db/$name")? == mine
+            std.sys.Fs.remove("/db/$name")?
+            create("/db", small())?
+        }
+    }
+}
+
 test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u64) {
     provide { std.sys.MemFs } {
         let finished: u64 = 0
@@ -158,6 +174,71 @@ test "odd: a cache bigger than the memory there is gets refused" {
             std.sys.Fs.write("/sys/fs/cgroup/memory.max", std.bytes.of_str("8000000\n"))?
             let r = try open<Error>("/db", small(), again)
             assert refused(move r) == .Some(.NotEnoughMemory { most: 8_000_000 })
+        }
+    }
+}
+
+test "odd: only a part of the groups can be seen, and another program's limit doesn't count" {
+    // Which part, the group this runs in, which groups have a limit, and what's left. The computer has 9,216,000 bytes.
+    let cases: Vec<(str, str, Vec<(str, str)>, u64)> = [
+        ("/", "/jobs/db", [("/jobs/db", "7000000\n")], 7_000_000),
+        ("/jobs", "/jobs/db", [("/db", "7000000\n"), ("/jobs/db", "4000000\n")], 7_000_000),
+        ("/jobs", "/jobs/db", [("", "6000000\n"), ("/db", "7000000\n")], 6_000_000),
+        ("/jobs/db", "/jobs/db", [("", "6000000\n"), ("/jobs/db", "4000000\n")], 6_000_000),
+        // It starts with the same letters, and it's another one.
+        ("/jobs", "/jobs2/db", [("", "6000000\n"), ("/db", "4000000\n"), ("2/db", "4000000\n")], 9_216_000),
+        ("/jobs", "/web/db", [("", "6000000\n"), ("/web/db", "4000000\n")], 9_216_000),
+        ("/../..", "/db", [("", "6000000\n"), ("/db", "4000000\n")], 6_000_000),
+    ]
+    for (top, mine, limits, want) in cases {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/proc/self")?
+            std.sys.Fs.write("/proc/meminfo", std.bytes.of_str("MemTotal:       9000 kB\n"))?
+            std.sys.Fs.write("/proc/self/cgroup", std.bytes.of_str("0::$mine\n"))?
+            std.sys.Fs.write("/proc/self/mountinfo", std.bytes.of_str("22 28 0:20 / /sys rw - sysfs sysfs rw\n30 22 0:27 $top /sys/fs/cgroup ro,nosuid shared:8 - cgroup2 cgroup2 rw\n31 28 0:9 /no /tmp rw - tmpfs tmpfs rw\n"))?
+            for (group, limit) in limits {
+                std.sys.Fs.make_dir_all("/sys/fs/cgroup$group")?
+                std.sys.Fs.write("/sys/fs/cgroup$group/memory.max", std.bytes.of_str(limit))?
+            }
+            std.test.assert_eq("in $mine, seeing $top", memory_here(), .Some(want))
+        }
+    }
+}
+
+test "odd: the lowest limit of the group this runs in, or any group around it, is what there is" {
+    // Which groups have a limit, and what's left. The computer has 9,216,000 bytes.
+    let cases: Vec<(str, Vec<(str, str)>, u64)> = [
+        ("0::/system.slice/db.service\n", [], 9_216_000),
+        ("0::/system.slice/db.service\n", [("/system.slice/db.service", "7000000\n")], 7_000_000),
+        ("0::/system.slice/db.service\n", [("/system.slice", "6000000\n"), ("/system.slice/db.service", "7000000\n")], 6_000_000),
+        ("0::/system.slice/db.service\n", [("/system.slice", "max\n"), ("/system.slice/db.service", "7000000\n")], 7_000_000),
+        ("0::/system.slice/db.service\n", [("/system.slice", "7000000\n"), ("/system.slice/db.service", "max\n")], 7_000_000),
+        // Another service's limit is nobody else's business.
+        ("0::/system.slice/db.service\n", [("/system.slice/web.service", "5000000\n"), ("/db.service", "5000000\n")], 9_216_000),
+        ("0::/system.slice/db.service\n", [("", "4000000\n"), ("/system.slice", "6000000\n")], 4_000_000),
+        ("0::/\n", [("", "8000000\n")], 8_000_000),
+        ("12:memory:/old\n0::/new\n", [("/old", "5000000\n"), ("/new", "7000000\n")], 7_000_000),
+        // A name can end with a space, and then it's not the one without. Nothing above the top belongs to this container.
+        ("0::/jobs/db \n", [("/jobs/db ", "7000000\n"), ("/jobs/db", "5000000\n")], 7_000_000),
+        ("0::/../db\n", [("", "8000000\n"), ("/db", "5000000\n")], 8_000_000),
+        ("0::/..\n", [("", "8000000\n")], 8_000_000),
+        // More than the computer has, and things that aren't a number.
+        ("0::/db\n", [("/db", "99999999999999999999999\n")], 9_216_000),
+        ("0::/db\n", [("/db", "\n")], 9_216_000),
+        ("0::/db\n", [("/db", "99000000\n")], 9_216_000),
+        ("", [("/db", "5000000\n")], 9_216_000),
+        ("nonsense", [("", "8000000\n")], 8_000_000),
+    ]
+    for (mine, limits, want) in cases {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/proc/self")?
+            std.sys.Fs.write("/proc/meminfo", std.bytes.of_str("MemTotal:       9000 kB\n"))?
+            std.sys.Fs.write("/proc/self/cgroup", std.bytes.of_str(mine))?
+            for (group, limit) in limits {
+                std.sys.Fs.make_dir_all("/sys/fs/cgroup$group")?
+                std.sys.Fs.write("/sys/fs/cgroup$group/memory.max", std.bytes.of_str(limit))?
+            }
+            std.test.assert_eq("in $mine with ${limits.len()} limits", memory_here(), .Some(want))
         }
     }
 }

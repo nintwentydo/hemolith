@@ -254,13 +254,15 @@ Everything in the folder can only be read by the user who ran `setup`. One progr
 
 To choose a number, take the memory you can spare, leave a good part of it for the requests, and divide the rest by the number of databases. With a smaller cache, a database that's bigger than it has to read from the disk more often.
 
+**More requests at once can take more memory.** One can hold up to 128 MB for its answer (`memory_mb`), also while somebody reads that slowly, and nothing counts them together. So the 86 that run at once (`running`) could take 11 GB if every one of them needed the most it may. With `running=64` that would be 8 GB. A short question takes less than 1 MB.
+
 If the caches of all the databases could take more than the computer or the container has, the server warns about it in its log, with both figures. It does that when it starts and when a database is made, and it goes on working.
 
 **If long loads keep stopping, try `log_mb=256`.** Every change goes to the log first. When the log is full, the server moves what's in it to the data file. If changes come in faster than that, they have to wait, and that can take minutes on a busy disk.
 
 A higher `log_mb` puts that off. In one long load here, with `cache_mb=2048`, 1024 took in three times as many rows as 64 did in the same time, and 256 did as well as 4096. More didn't help, because the changed pages have to fit in the cache too, and that was full first. It costs this:
 
-- **Time to start.** After a crash, the server goes through the whole log before it listens. With small rows, each 100 MB took about 15 seconds of processor time here, and with large texts less than half a second. The log can get to twice `log_mb` when it's busy. A normal stop doesn't clear it either.
+- **Time to start.** After a crash, the server goes through the whole log of a database before it can be used. With small rows, each 100 MB took about 15 seconds of processor time here, and with large texts less than half a second. The log can get to twice `log_mb` when it's busy. A normal stop clears it, but reading it to the end still takes a while.
 - **Disk space.** Each database has two log files, and each can grow to twice `log_mb`. They never get shorter, not even with a lower `log_mb` later. If the disk is too small for them, the server clears the log when the disk is full and goes on.
 
 It doesn't take more memory. You can change it at every start, up or down, and the most is 16384.
@@ -273,13 +275,17 @@ ulimit -n 65536
 
 ## Stopping the server
 
-`SIGTERM` or Ctrl-C stops it. It lets running requests finish for up to 10 seconds (`stop_time_ms`), closes every database and ends with 0.
+`SIGTERM` or Ctrl-C stops it. It lets running requests finish for up to 10 seconds (`stop_time_ms`), closes every database and ends with 0. Only then does the log say `Stopped`, and that's always its last line. If something went wrong, the last line says what, and it ends with 1.
+
+Before it closes them, it also moves what's in each database's log into its data file, so that the next start has less to do. It doesn't begin another one after 10 seconds. If you're in a hurry, send a second `SIGTERM`: the server gives up on running requests, and doesn't begin to clear another log. You lose nothing either way, and the next start only takes longer.
 
 If a disk doesn't answer, it doesn't wait for ever. The log says what the server is still waiting for, and then it ends with 1. That's about 5 seconds after the requests' time is up. If the disk hangs while the databases close, it's about 20 seconds, and one more for each database. A query that's in the middle of a long calculation can be cut off like this too, and so can very slow upkeep.
 
+If a disk has failed and a database couldn't be closed properly, the last line says which one, and the server ends with 1. Everything that was answered as saved is safe, but some of the latest changes may only be in that database's log files. **Keep all its files together, and don't change or remove any of them until the next start has read them.** If the log lost its end before that, nothing would notice that the newest changes are gone. The other commands say it too if it happens to them, but they end as they would have anyway.
+
 It's as safe as a crash: everything that was answered as saved is saved. A change that got no answer may be saved or not. Sending a write again is safe if it has the same write ID. For anything else, look first.
 
-A service manager has to allow for all that. With systemd and up to 20 databases, `TimeoutStopSec=60` is enough. If Linux itself is waiting for the disk, the program can stay around until the disk answers, and not even `kill -9` ends it.
+A service manager has to allow for all that. With systemd and up to 20 databases, `TimeoutStopSec=60` is enough. Add whatever you add to `stop_time_ms`. If Linux itself is waiting for the disk, the program can stay around until the disk answers, and not even `kill -9` ends it.
 
 ## If something goes wrong with a database
 
@@ -287,9 +293,9 @@ One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the server's log says why. The server tries again after 1, 10 and 60 seconds, then leaves it until the next start.
 - **Its disk fails while it's running.** The server closes it and opens it again by itself. A write that was cut off gets an error with `"maybe_done": true`. Send it again with the same write ID to find out what happened. It won't happen twice.
-- **Its disk doesn't answer at all.** Linux can't tell a disk to give up, so a request that waits for it waits as long as the disk does, whatever its time limit. Those requests can hold 48 of the 64 places that requests run in, so the other databases carry on, as long as there are connections left for them. New requests to that database soon get `too_busy`.
+- **Its disk doesn't answer at all.** Linux can't tell a disk to give up, so a request that waits for it waits as long as the disk does, whatever its time limit. Those requests can hold 65 of the 86 places that requests run in, so the other databases carry on, as long as there are connections left for them. New requests to that database soon get `too_busy`. If the server starts while the disk of a database is like that, it waits 5 seconds for it, then runs without that database. Requests to it are refused with `database_unavailable`, and the log says that it's still being opened. Once the disk answers, the database opens by itself. If four or more databases are on that disk, a healthy one can take 10 seconds or more to open. If eight or more are, the healthy ones may have to wait until it answers.
 
-The users, the roles and the list of databases are in a small database of their own. If its disk fails, logins and queries carry on, and changes to users and databases are refused with `not_saved` until it works again. The server can't start without it.
+The users, the roles and the list of databases are in a small database of their own. If its disk fails, logins and queries carry on, and changes to users and databases are refused with `not_saved` until it works again. The server can't start without it. If that disk doesn't answer at the start, or one that has a folder above the server's, the server waits for it and says nothing.
 
 If that disk fails just as you remove a database, the answer has `"maybe_done": true`, because nobody knows whether the removal was saved. Nobody can use that database until the server has found out. Then it's either there with everything in it, or gone.
 
@@ -303,5 +309,7 @@ If that disk fails just as you remove a database, the answer has `"maybe_done": 
 
 **Removing a database only deletes files that the server made.** Whatever else is in its folder stays, and so does the folder. The log says what's left and where, and you can delete it yourself. That's also what happens if:
 
-- you moved the database, part of it or all of `databases` to another disk, and left a link. Another server could be using the same files through a link of its own.
-- the removal was cut off, and what's there now doesn't look like the server's.
+- you moved the database, part of it, all of `databases` or `users` to another disk, and left a link. A copy of the server can have the same link, and still need the files.
+- a file is damaged at its start, so it doesn't look like the server's any more.
+
+**Never give two servers the same files.** If you attach one disk or folder to both, the server can't tell, and removing a database from one takes it from the other too.

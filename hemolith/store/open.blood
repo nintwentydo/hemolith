@@ -4,12 +4,14 @@ namespace hemolith.store
 /// Every file that a store can have in its folder, for whoever wants to delete one. Anything else in there is someone else's.
 pub const FILES: [str; 5] = ["data", "data.new", "log0", "log1", "lock"]
 
-/// Whether the file at `path` can be one that [[create]] made with this name, which is one of [[FILES]]. The first block with anything
+/// Whether there's a file at `path` that [[create]] can have made with this name, which is one of [[FILES]]. The first block with anything
 /// in it has to start the way that a store starts one. A file with nothing in it can be a store's too.
 ///
-/// This is for a folder where the store may not have made all of its files, or has lost some. Someone can have put a file of their own
-/// there, with one of those names.
+/// Someone can have put a file of their own there with one of those names, if the store hasn't made all of its files or has lost some.
 pub fn is_likely_own(path: str, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let there = std.sys.Fs.stat(path) catch { std.sys.IoError { kind: .NotFound, .. } => { return false }, e => fail disk_error(e) }
+    // A store only makes plain files. A link can lead to anything.
+    if there.kind != .File { return false }
     // One that this program may not read is someone else's.
     let file = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { kind: .Denied, .. } => { return false }, e => fail disk_error(e) }
     defer std.sys.Fs.close_quiet(move file)
@@ -33,7 +35,7 @@ pub fn is_likely_own(path: str, name: str) -> bool needs { std.sys.Fs } fails { 
 /// Whether a block starts the way that a store starts one in the file with this name.
 priv fn starts_as_own(b: [u8], name: str) -> bool {
     match name {
-        "data" | "data.new" => b.len >= 8 && std.bytes.load_u64_le(b, 0) == hemolith.pages.MAGIC,
+        "data" | "data.new" => hemolith.pages.starts_as_file(b),
         "log0" | "log1" => b.len >= 8 && std.bytes.load_u32_le(b, 4) == hemolith.log.MAGIC,
         _ => false,
     }
@@ -53,8 +55,11 @@ pub fn create(folder: str, options: Options) needs { std.sys.Fs } fails { Error 
     let lock = take_lock(folder)?
     defer std.sys.Fs.close_quiet(move lock)
     if exists("$folder/data")? { fail Error.AlreadyThere }
-    // `data` gets its name last. So `data.new` without it means that nobody ever finished.
+    // `data` gets its name last. So `data.new` without it means that nobody ever finished. Someone can have put theirs there since.
     if exists("$folder/data.new")? {
+        for name in ["data.new", "log0", "log1"] {
+            if exists("$folder/$name")? && !is_likely_own("$folder/$name", name)? { fail Error.Disk { kind: .Exists } }
+        }
         for name in ["log0", "log1"] { if exists("$folder/$name")? { std.sys.Fs.remove("$folder/$name") catch { e => fail disk_error(e) } } }
     }
     make_files(folder, options)?
@@ -75,6 +80,8 @@ priv fn make_files(folder: str, options: Options) needs { std.sys.Fs } fails { E
     let dir = std.path.OsPath.from_str(folder)
     std.sys.Fs.sync_dir_os(dir) catch { e => fail disk_error(e) }
     hemolith.pages.create_file(data, [0u8; 16]) catch { e => fail new_file_error(e) }
+    // The file has to start like this on the disk before there's anything else in it. That's how `is_likely_own` knows it.
+    std.sys.Fs.sync(data, .Stable) catch { e => fail disk_error(e) }
     hemolith.log.create(folder, options.log) { mark =>
         let root = hemolith.pages.SavedRoot { generation: 1, number: 0, names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST, extra: extra_bytes(mark, 0, Known { sizes: log_sizes(folder)?, reached: mark.number }) }
         hemolith.pages.write_slot(data, 0, root) catch { e => fail new_file_error(e) }
@@ -142,15 +149,54 @@ priv fn within_reason(o: Options) -> Options {
     }
 }
 
-/// How much memory this program can have, if the system says. A container can have less than the computer does.
+/// How much memory this program can have, if the system says. A container can have less than the computer does, and so can a service with
+/// a limit in systemd.
+///
+/// Linux keeps such limits on groups of programs, and a group is in another group, up to the one that has everything. Each of them can
+/// have a limit, and whichever is reached first counts. To a container, the top one it sees is usually the container. If one of them can't
+/// be read, there may be less memory than this says.
 pub fn memory_here() -> Option<u64> needs { std.sys.Fs } {
-    let computer = number_in("/proc/meminfo", "MemTotal:")
-    let container = number_in("/sys/fs/cgroup/memory.max", "")
-    match (computer, container) {
-        (.Some(kb), .Some(bytes)) => .Some(std.num.min(kb.saturating_mul(1024), bytes)),
-        (.Some(kb), .None) => .Some(kb.saturating_mul(1024)),
-        (.None, bytes) => bytes,
+    let least = std.u64.MAX
+    if number_in("/proc/meminfo", "MemTotal:") is .Some(kb) { least = kb.saturating_mul(1024) }
+    let group = group_here() ?? { return if least == std.u64.MAX { .None } else { .Some(least) } }
+    loop {
+        if number_in("/sys/fs/cgroup$group/memory.max", "") is .Some(bytes) { least = std.num.min(least, bytes) }
+        let parent = group.rfind("/") ?? { break }
+        group = group[0..parent].clone()
     }
+    if least == std.u64.MAX { .None } else { .Some(least) }
+}
+
+/// Where the group that this program is in can be found under `/sys/fs/cgroup`, such as `/system.slice/hemolith.service`. Empty for the
+/// top one, or if Linux doesn't say. `.None` if the groups that can be seen there are other programs'.
+priv fn group_here() -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/cgroup") ?? { return .Some("") }
+    let top = top_group()
+    for line in text.lines() {
+        // Lines with another number are from the older kind of groups, which work in another way.
+        if !line.starts_with("0::/") { continue }
+        // Exactly as it's there, because a name can end with a space.
+        let group = line[3..line.len()].clone()
+        // If this program was moved out of its container's groups, or the top is from outside of them, there's no telling which it's in. That
+        // goes for a top with a backslash too, because that's how Linux writes odd letters. The top one is around it then.
+        if "$group/".contains("/../") || top.starts_with("/..") || top.contains("\\") { return .Some("") }
+        if group == top { return .Some("") }
+        if top == "/" { return .Some(group) }
+        return if group.starts_with("$top/") { .Some(group[top.len()..group.len()].clone()) } else { .None }
+    }
+    .Some("")
+}
+
+/// Which group is at the top of `/sys/fs/cgroup`. It's nearly always `/`, but a container can be shown only a part.
+priv fn top_group() -> str needs { std.sys.Fs } {
+    let top = "/"
+    let text = std.sys.Fs.read_text("/proc/self/mountinfo") ?? { return top }
+    for line in text.lines() {
+        // The fourth part is the group and the fifth is where it is. The kind comes after a dash. If there are two, the later one hides the other.
+        let parts = line.split(" ")
+        if parts.len() > 4 && parts[4] == "/sys/fs/cgroup" && line.contains(" - cgroup2 ") { top = parts[3].clone() }
+    }
+    top
 }
 
 /// The number that comes after `label` in one of Linux's own files. Nothing if there's no such file or number.
