@@ -51,6 +51,13 @@ test "numbers: tables get the numbers they're given, and nothing else changes" (
     }
 }
 
+test "numbers: a text index gets a new number too" {
+    let s = apply(Schema.new(), [table("A", [field("a", .Text), field("b", .Text)]), text_on("A", "a"), text_named("words", "A", "b"), .CreateIndex { table: "A", index: index(["a"]) }], 0)?.schema
+    let done = with_numbers(s, [TableNumber { table: "A", number: 9 }], 20)?
+    assert print(done)? == print(s)?
+    assert [x.number for x in done.tables[0].text_indexes] == [21u32, 22] && done.tables[0].indexes[0].number == 20 && done.next_free() == 23
+}
+
 priv fn numbering_from(s: Schema, numbers: [TableNumber], next: u32) -> str { match try with_numbers(s, numbers, next) { .Ok(_) => "", .Err(e) => e.code() } }
 priv fn numbering(s: Schema, numbers: [TableNumber]) -> str { numbering_from(s, numbers, 1_000) }
 

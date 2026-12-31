@@ -52,7 +52,7 @@ priv fn loose_expression(mut c: Checker, q: Asked, id: hemolith.query.ExprId) ->
             if c.in_rule { fail not_in_rule(mut c, "now", at) }
             fail refuse(mut c, .Unsupported, at, "now() only works as a starting value for a timestamp. Pass the time as a parameter.")
         },
-        .Exists(_) | .One { .. } | .CountAll | .CountRows { .. } | .Total { .. } | .List { .. } => call(mut c, q, id)?,
+        .Exists(_) | .One { .. } | .CountAll | .CountRows { .. } | .Total { .. } | .List { .. } | .Search { .. } => call(mut c, q, id)?,
     }
 }
 
@@ -176,6 +176,7 @@ priv fn param(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.
         .Json(_) | .Exact(.Json(_)) => .Some((.Json, .Param)),
         .Exact(.Text(_)) => .Some((.Text, .No)),
         .Exact(.Bytes(_)) => .Some((.Bytes, .No)),
+        .Exact(.Vector(x)) => .Some((.Vector(length_of(x)), .No)),
         .Choice(_) => .Some((.Enum(NOTHING), .Choice)),
         _ => .None,
     }
@@ -255,6 +256,9 @@ priv fn exact_param(mut c: Checker, name: str, v: hemolith.value.Value, at: hemo
             no_bare_null(mut c, j.text(), at)?
             (.Json, .Json, .Param)
         },
+        // On its own, it's a vector of the length it has. Next to a field, `given_vector` has already taken it.
+        // The measure only matters there, so this is the one that takes all zeros.
+        .Vector(x) => (.Vector(length_of(x)), .Vector { length: length_of(x), measure: .Dot }, .No),
         // `Params.set` has already turned the first four into plain ones.
         .Missing | .Bool(_) | .Int(_) | .Float(_) | .Enum(_) | .Reference(_) => fail refuse(mut c, .BadValue, at, "$$$name was sent in a form that doesn't work here."),
     }
@@ -262,6 +266,9 @@ priv fn exact_param(mut c: Checker, name: str, v: hemolith.value.Value, at: hemo
     let checked = hemolith.value.fit(v, field) catch { e => fail refuse(mut c, .BadValue, at, "$$$name doesn't work. ${e.message()}") }
     constant(mut c, checked, kind, soft, at)?
 }
+
+/// How many numbers there are. One that's too long for a vector is refused later.
+priv fn length_of(numbers: [f32]) -> u32 { std.num.min(numbers.len(), std.u32.MAX.to_u64()).to_u32() }
 
 priv fn is_bare_null(text: str) -> bool { text.trim() == "null" }
 
@@ -580,8 +587,8 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
     let two_kind = two.kind.clone()
     let left = meet(mut c, q, move one, two_kind)?
     let right = meet(mut c, q, move two, one_kind)?
-    if left.is_route || left.kind is .List(_) | .Json { fail cannot_compare(mut c, q, left) }
-    if right.is_route || right.kind is .List(_) | .Json { fail cannot_compare(mut c, q, right) }
+    if left.is_route || left.kind is .List(_) | .Json | .Vector(_) { fail cannot_compare(mut c, q, left) }
+    if right.is_route || right.kind is .List(_) | .Json | .Vector(_) { fail cannot_compare(mut c, q, right) }
     // A choice or a named row that hasn't changed by now has met something that it doesn't go with.
     let is_loose = (left.soft is .Choice | .Named) && !(right.kind is .Null) || (right.soft is .Choice | .Named) && !(left.kind is .Null)
     if is_loose || !comparable(q.everything, left.kind, right.kind) {

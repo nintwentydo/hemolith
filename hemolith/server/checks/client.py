@@ -23,6 +23,10 @@ from pathlib import Path
 WORKSPACE = Path(__file__).resolve().parents[3]
 
 
+class Digits(str):
+    """A number with a point or an exponent, as it was written. It's a type of its own, so that a check can tell it from text in quotes."""
+
+
 class Refused(Exception):
     """The server answered with an error. If the answer didn't name the request, nobody knows whether a write happened,
     so then the marks say that, whatever is in `error`."""
@@ -112,7 +116,7 @@ class Client:
         return answer.status, got
 
     def ask(self, query, parameters=None, **more):
-        """A whole answer as JSON, with decimals and floats still as the digits that were sent."""
+        """A whole answer as JSON, with each float still as the digits that were sent."""
         request = {"database": "shop", "query": query, **more}
         if parameters is not None:
             request["parameters"] = parameters
@@ -121,7 +125,7 @@ class Client:
         except http.client.IncompleteRead as e:
             self.close()
             raise Incomplete(e.partial) from None
-        answer = json.loads(body, parse_float=str)
+        answer = json.loads(body, parse_float=Digits)
         if "error" in answer:
             raise Refused(status, answer["error"], self.named)
         if list(answer)[-1] != "complete" or answer["complete"] is not True:

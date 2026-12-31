@@ -34,6 +34,10 @@ def cuts(words):
     return ("cuts.py", "--only", words, "--every", "20", "--at-once", "1")
 
 
+def exporting(words):
+    return ("blood", "test", "hemolith/export", "-k", words)
+
+
 def structure(words):
     return ("structure.py", "--only", words, "--rows", "20000", "--cuts", "24")
 
@@ -124,6 +128,16 @@ MISTAKES = [
     ("someone's file called sort goes after a load that never finished", E + "folders.blood",
      "        delete_file(\"$folder/${sort_name(d.id)}\")?\n", "        delete_file(\"$folder/${sort_name(d.id)}\")?\n        delete_file(\"$folder/sort\")?\n", FOLDERS),
     ("the file that a load sorts in is never cleared up", E + "folders.blood", "        delete_file(\"$folder/${sort_name(d.id)}\")?\n", "", FOLDERS),
+    ("a load takes a structure with a text index, and builds none", "hemolith/tables/load.blood",
+     "if !t.text_indexes.is_empty() { fail", "if false { fail", exporting("hostile:")),
+    ("a text index that's lost on the way isn't noticed", "hemolith/export/same.blood", "        for x in t.text_indexes { all.push(", "        for x in t.text_indexes { if true { continue }; all.push(", exporting("same:")),
+    ("a vector that's compared in another way isn't noticed", "hemolith/export/same.blood",
+     "other => \"$other\" }", ".Vector { length, .. } => \"vector $length\", other => \"$other\" }", exporting("same:")),
+    ("an export has a vector's numbers as 64-bit floats", "hemolith/export/lines.blood", "        .Float(_) | .Vector(_) => ",
+     "        .Vector(x) => { let first = true; for n in x { out.push(if first { '[' } else { ',' }); first = false; hemolith.value.push_float(mut out, n.to_f64()) catch { _ => {} } }; out.push(']') },\n        .Float(_) => ", exporting("lines:")),
+    ("a vector is text in an export", "hemolith/export/lines.blood",
+     ("        .Float(_) | .Vector(_) => ", "        .Decimal(_) | .Date(_)"), ("        .Float(_) => ", "        .Vector(_) | .Decimal(_) | .Date(_)"), exporting("lines:")),
+    ("export.json doesn't say how a vector is compared", "hemolith/export/manifest.blood", "\"vector($length, ${measure.name()})\"", "\"vector($length)\"", ("exports.py", "--only", "files", "--rows", "50")),
     ("links are deleted as if the server had made them", E + "folders.blood", "    there.kind == .File\n", "    there.kind != .Dir\n", ("old_list.py", "--only", "mixed up")),
     ("a folder that's a mix of two databases is used and deleted", E + "folders.blood",
      "        if found.is_some() || !is_plain_file(", "        if !is_plain_file(", ("old_list.py", "--only", "mixed up")),
@@ -196,6 +210,9 @@ MISTAKES = [
      ".Value(v) => .Exact(v.clone()),", ".Value(v) => if v is .Date(_) { .Text(hemolith.value.to_text(v) ?? \"\") } else { .Exact(v.clone()) },", ("params.py",)),
     ("an enum's choice goes in as text", E + "words.blood",
      ".Choice(text) => .Choice(text.clone()),", ".Choice(text) => .Text(text.clone()),", ("params.py",)),
+    ("a vector's column is called JSON", E + "words.blood", "        .Vector(length) => .Vector(length),\n", "        .Vector(_) => .Json,\n", ("params.py",)),
+    ("the two floats whose shortest text isn't the usual one are written as usual", "hemolith/value/vector.blood",
+     "    if bits == ROUNDS_UP || bits == TAKES_ITS_TEXT {\n", "    if bits == 0 && (bits == ROUNDS_UP || bits == TAKES_ITS_TEXT) {\n", ("params.py",)),
     ("a row loses the name of its table", E + "words.blood",
      ".Row { table, id } => .Row { table: table.clone(), id },", ".Row { id, .. } => .Row { table: .None, id },", ("params.py",)),
     ("a parameter can name a table that's hidden", "hemolith/run/sight.blood",

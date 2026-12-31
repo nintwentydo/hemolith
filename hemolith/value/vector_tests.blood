@@ -1,0 +1,219 @@
+// Vectors: reading, printing, saving, and every way they're refused.
+namespace hemolith.value
+
+priv fn vector_of(length: u32, measure: Measure) -> FieldType { .Vector { length, measure } }
+
+/// What reading `s` gives, printed, or the code of the refusal.
+priv fn read_vector_as(s: str, length: u32, measure: Measure) -> str {
+    match (try read_text(s, vector_of(length, measure))) {
+        .Ok(v) => to_text(v) ?? "?",
+        .Err(e) => e.code(),
+    }
+}
+
+test "a vector comes back as its shortest text" {
+    assert read_vector_as("[0.1, -2, 3e-5]", 3, .Cosine) == "[0.1,-2.0,3e-5]"
+    assert read_vector_as("[0.123456789]", 1, .Cosine) == "[0.12345679]"
+    assert read_vector_as(" [ 1 ,\t2\n,\r3 ] ", 3, .Dot) == "[1.0,2.0,3.0]"
+    assert read_vector_as("[-0.0, 1]", 2, .Cosine) == "[0.0,1.0]"
+    assert read_vector_as("[1e-60, -1e-60, 1]", 3, .Cosine) == "[0.0,0.0,1.0]"
+    // Too small even for a 64-bit float.
+    assert read_vector_as("[1e-999, 1]", 2, .Cosine) == "[0.0,1.0]"
+    // The biggest and smallest there are.
+    assert read_vector_as("[3.4028235e38, 1e-45]", 2, .Dot) == "[3.4028235e38,1e-45]"
+}
+
+test "halves round to even" {
+    // 2^24 + 1 is halfway between two 32-bit floats, and so is 2^24 + 3.
+    assert read_vector_as("[16777217, 16777219]", 2, .Dot) == "[16777216.0,16777220.0]"
+    // The number is read as a 64-bit float first, and that lands on the halfway point.
+    assert read_vector_as("[16777217.0000000001]", 1, .Dot) == "[16777216.0]"
+    assert read_vector_as("[16777217.00001]", 1, .Dot) == "[16777218.0]"
+}
+
+test "a vector that can't be kept is refused" {
+    for bad_text in ["", "[", "]", "1", "[1", "[1,", "[1,]", "[,1]", "[1 2]", "[1],", "[1]]", "{}", "null", "[null]", "[true]", "[\"1\"]", "[[1]]", "[+1]", "[.5]", "[5.]", "[01]", "[-]", "[1e]", "[nan]", "[NaN]", "[inf]", "[Infinity]", "[0x1]", "[1_0]"] {
+        std.test.assert_eq(bad_text, read_vector_as(bad_text, 1, .Dot), "bad_vector")
+    }
+    assert read_vector_as("[]", 1, .Dot) == "vector_length"
+    assert read_vector_as("[1]", 2, .Dot) == "vector_length"
+    assert read_vector_as("[1,2,3]", 2, .Dot) == "vector_length"
+    assert read_vector_as("[3.5e38]", 1, .Dot) == "vector_overflow"
+    assert read_vector_as("[-1e999]", 1, .Dot) == "vector_overflow"
+    assert read_vector_as("[0, 0]", 2, .Cosine) == "vector_all_zeros"
+    assert read_vector_as("[0, -1e-60]", 2, .Cosine) == "vector_all_zeros"
+    assert read_vector_as("[0, 0]", 2, .Euclidean) == "[0.0,0.0]"
+    assert read_vector_as("[0, 0]", 2, .Dot) == "[0.0,0.0]"
+}
+
+test "the halfway point past the biggest float is refused, and just under it isn't" {
+    // The biggest 32-bit float is 2^128 - 2^104. Halfway to the next step is 2^128 - 2^103.
+    assert read_vector_as("[340282356779733661637539395458142568448]", 1, .Dot) == "vector_overflow"
+    assert read_vector_as("[340282356779733623858607532500980858880]", 1, .Dot) == "[3.4028235e38]"
+}
+
+test "a wrong length says both lengths" {
+    let short = try read_text("[1,2]", vector_of(3, .Dot))
+    assert short is .Err(e) && e.message() == "This vector has 2 numbers, and it needs 3."
+    let long = try read_text("[1,2,3,4,5]", vector_of(3, .Dot))
+    // It stops at the fourth, so it can't say how many there are.
+    assert long is .Err(e) && e.message() == "This vector has more than 3 numbers, and it needs 3." && e.at == 7
+    let fitted = try fit(.Vector([1.0f32, 2.0f32]), vector_of(1, .Dot))
+    assert fitted is .Err(e) && e.message() == "This vector has 2 numbers, and it needs 1."
+    let one = try fit(.Vector([1.0f32]), vector_of(2, .Dot))
+    assert one is .Err(e) && e.message() == "This vector has 1 number, and it needs 2."
+}
+
+test "nothing after the first number too many is looked at" {
+    // The rest isn't even a list, so reading on would say something else.
+    assert read_vector_as("[1,2,3,!!!", 2, .Dot) == "vector_length"
+}
+
+test "a vector of numbers is checked the same way" {
+    let kind = vector_of(2, .Cosine)
+    assert (try fit(.Vector([1.0f32, std.f32.NAN]), kind)) is .Err(e) && e.kind is .NotFinite
+    assert (try fit(.Vector([std.f32.INFINITY, 1.0f32]), kind)) is .Err(e) && e.kind is .NotFinite
+    assert (try fit(.Vector([0.0f32, -0.0f32]), kind)) is .Err(e) && e.kind is .VectorAllZeros
+    assert (try fit(.Vector([]), kind)) is .Err(e) && e.kind is .VectorLength { .. }
+    let fitted = fit(.Vector([-0.0f32, 1.0f32]), kind)?
+    assert fitted.is_same(.Vector([0.0f32, 1.0f32]))
+    assert !fitted.is_same(.Vector([-0.0f32, 1.0f32]))
+    assert !fitted.is_same(.Vector([0.0f32]))
+    assert (try fit(.Int(1), kind)) is .Err(e) && e.kind is .WrongType
+    assert (try fit(.Vector([1.0f32]), .Json)) is .Err(e) && e.kind is .WrongType
+}
+
+test "a vector can't be compared, sorted, added up or used in a key" {
+    let v = Value.Vector([1.0f32])
+    assert (try check_comparable(.Vector, .Vector)) is .Err(e) && e.kind is .NotComparable
+    assert (try compare(v, v)) is .Err(e) && e.kind is .NotComparable
+    assert (try compare(v, .Missing)) is .Err(e) && e.kind is .NotComparable
+    assert (try sort_order(.Missing, v, false)) is .Err(e) && e.kind is .NotComparable
+    for what in [Aggregate.Min, .Max] { assert (try total_kind(what, .Vector)) is .Err(e) && e.kind is .NotComparable }
+    for what in [Aggregate.Sum, .Average] { assert (try total_kind(what, .Vector)).is_err() }
+    assert total_kind(.Count, .Vector)? is .Int
+    let kind = vector_of(1, .Dot)
+    let out: Vec<u8> = [7u8]
+    assert (try push_key(mut out, v, kind, false)) is .Err(e) && e.kind is .NoKey
+    assert (try push_key(mut out, .Missing, kind, false)) is .Err(e) && e.kind is .NoKey
+    assert out == [7u8]
+    let keys: Vec<Vec<u8>> = [[1u8, 0u8, 0u8, 128u8, 63u8], [2u8]]
+    for bytes in keys {
+        let reader = KeyReader.new(bytes)
+        assert reader.next(kind, false) is .Damaged
+    }
+}
+
+priv fn row_of(v: Value, kind: FieldType) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    push_row(mut out, 1, [.Some(kind.clone())], [v.clone()])?
+    out
+}
+
+test "a row holds four bytes a number, lowest first" {
+    let kind = vector_of(2, .Cosine)
+    let bytes = row_of(.Vector([1.0f32, -2.5f32]), kind)?
+    assert bytes == [1u8, 0, 1, 8, 0, 0, 128, 63, 0, 0, 32, 192]
+    let row = Row.open(bytes).get()?
+    assert row.value(0, kind) is .Here(v) && v.is_same(.Vector([1.0f32, -2.5f32]))
+    row.check([.Some(kind.clone())])?
+    // Minus zero goes in as zero, whichever way it came.
+    assert row_of(.Vector([-0.0f32, 1.0f32]), kind)? == row_of(.Vector([0.0f32, 1.0f32]), kind)?
+}
+
+test "saving refuses what reading refuses" {
+    assert (try row_of(.Vector([1.0f32]), vector_of(2, .Dot))) is .Err(e) && e.kind is .VectorLength { .. }
+    assert (try row_of(.Vector([0.0f32]), vector_of(1, .Cosine))) is .Err(e) && e.kind is .VectorAllZeros
+    assert (try row_of(.Vector([std.f32.NAN]), vector_of(1, .Dot))) is .Err(e) && e.kind is .NotFinite
+}
+
+test "damaged vectors in a row are noticed" {
+    let kind = vector_of(2, .Cosine)
+    let good = row_of(.Vector([1.0f32, 2.0f32]), kind)?
+    for bits in [0x7f80_0000u32, 0xff80_0000, 0x7fc0_0000, 0x7f80_0001, 0xffff_ffff, 0x8000_0000] {
+        let bytes = good.clone()
+        for i in 0..4u64 { bytes[4 + i] = ((bits >> (i * 8).to_u32()) & 0xff).to_u8() }
+        let row = Row.open(bytes).get()?
+        assert row.value(0, kind) is .Damaged
+        assert (try row.check([.Some(kind.clone())])).is_err()
+    }
+    let row = Row.open(good).get()?
+    assert row.value(0, vector_of(1, .Cosine)) is .Damaged
+    assert row.value(0, vector_of(3, .Cosine)) is .Damaged
+    let zeros = row_of(.Vector([0.0f32, 0.0f32]), vector_of(2, .Dot))?
+    assert Row.open(zeros).get()?.value(0, kind) is .Damaged
+}
+
+test "any bytes at all are safe to read as a vector" (seed: u64, mut t: std.Tape) {
+    let bytes: Vec<u8> = [t.pick(256).to_u8() for _ in 0..t.pick(24)]
+    for length in 1..6u32 {
+        let kind = vector_of(length, if t.pick(2) == 0 { .Cosine } else { .Dot })
+        let out: Vec<u8> = [1u8, 0u8, 1u8, bytes.len().to_u8()]
+        out.push_bytes(bytes)
+        let row = Row.open(out).get()?
+        if row.value(0, kind) is .Here(v) {
+            // Whatever's accepted is just what saving it again would write.
+            assert row_of(v, kind)? == out
+        }
+    }
+}
+
+test "any text at all is safe to read as a vector" (seed: u64, mut t: std.Tape) {
+    let pieces = ["[", "]", ",", " ", "1", "-", "0", ".", "e", "+", "9", "1e39", "1e-50", "\u{0}", "é", "null", "\""]
+    let kind = vector_of(2, .Dot)
+    let read: u64 = 0
+    for _ in 0..400 {
+        // Half are nearly right, so that some are read.
+        let near = t.pick(2) == 0
+        let text = if near { "[1" } else { "" }
+        for _ in 0..t.pick(16) { text.push(pieces[t.pick(pieces.len())]) }
+        if near { text.push(",9]") }
+        if (try read_text(text, kind)) is .Ok(v) {
+            read += 1
+            let shown = to_text(v)?
+            assert read_text(shown, kind)?.is_same(v)
+            assert to_text(read_text(shown, kind)?)? == shown
+        }
+    }
+    assert read > 0
+}
+
+test "the two numbers whose shortest text isn't the usual one" {
+    let kind = vector_of(2, .Dot)
+    let lower: Value = .Vector([f32.from_bits(0x15ae_43fd), f32.from_bits(0x95ae_43fd)])
+    let upper: Value = .Vector([f32.from_bits(0x15ae_43fe), f32.from_bits(0x95ae_43fe)])
+    assert to_text(lower)? == "[7.0385307e-26,-7.0385307e-26]"
+    assert to_text(upper)? == "[7.038531e-26,-7.038531e-26]"
+    assert read_text(to_text(lower)?, kind)?.is_same(lower) && read_text(to_text(upper)?, kind)?.is_same(upper)
+    // Nothing shorter gives the lower one, and the ones on either side are as usual.
+    for near in ["[7.03853e-26,7.03853e-26]", "[7.03854e-26,7.03854e-26]"] { assert !read_text(near, kind)?.is_same(lower) }
+    assert to_text(.Vector([f32.from_bits(0x15ae_43fc), f32.from_bits(0x15ae_43ff)]))? == "[7.03853e-26,7.038532e-26]"
+}
+
+test "a type with a length that no vector can have is refused everywhere" {
+    for length in [0u32, 16_001, std.u32.MAX] {
+        let kind = vector_of(length, .Dot)
+        // With as many numbers as the type asks for, where there's room for them.
+        let numbers: Vec<f32> = Vec.filled(if length == std.u32.MAX { 1 } else { length.to_u64() }, 1.0f32)
+        assert (try fit(.Vector(numbers.clone()), kind)) is .Err(e) && e.kind is .BadLength && e.code() == "bad_length"
+        assert (try row_of(.Vector(numbers.clone()), kind)) is .Err(e) && e.kind is .BadLength
+        assert (try read_text("[]", kind)) is .Err(e) && e.kind is .BadLength
+        assert (try read_text("[1]", kind)) is .Err(e) && e.kind is .BadLength && e.message() == "A vector can have 1 to 16000 numbers."
+    }
+    // Bytes with exactly that many numbers in them, so that only the length is wrong.
+    let empty = row_of(.Bytes([]), .Bytes)?
+    assert Row.open(empty).get()?.value(0, vector_of(0, .Dot)) is .Damaged
+    let long = row_of(.Bytes(Vec.filled(64_004, 0u8)), .Bytes)?
+    assert Row.open(long).get()?.value(0, vector_of(16_001, .Dot)) is .Damaged
+    let fine = row_of(.Bytes(Vec.filled(64_000, 0u8)), .Bytes)?
+    assert Row.open(fine).get()?.value(0, vector_of(16_000, .Dot)) is .Here(_)
+}
+
+test "the longest vector fits, and the lengths have limits" {
+    let numbers: Vec<f32> = [(i + 1).to_f32() for i in 0..MAX_VECTOR]
+    let kind = vector_of(16_000, .Cosine)
+    let v = fit(.Vector(numbers), kind)?
+    let row = row_of(v, kind)?
+    assert Row.open(row).get()?.value(0, kind) is .Here(back) && back.is_same(v)
+    assert read_text(to_text(v)?, kind)?.is_same(v)
+}

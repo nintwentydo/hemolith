@@ -44,6 +44,7 @@ priv fn looks_for_names() -> Vec<Heavy> fails { Error } {
     let one = table("T", [field("n", .Int)])
     let named: Vec<NewIndex> = [NewIndex { name: .Some("i$i"), fields: [NewIndexField { name: "f$i" }] } for i in 0..1_000u64]
     let indexed = both([table("T", fields(1_000, .Int))], [.CreateIndex { table: "T", index: x.clone() } for x in named])
+    let worded = both([table("T", fields(1_000, .Text))], [.CreateTextIndex { table: "T", name: .Some("w$i"), field: "f$i" } for i in 0..1_000u64])
     let ruled = NewTable { name: "T", fields: fields(500, .Int), uniques: [unique(["f$i"]) for i in 0..500u64] }
     let checked = NewTable { name: "T", fields: [field("n0", .Int)], checks: [check("n0 > $i") for i in 1_000..2_000u64] }
     let enums: Vec<Change> = [type_with("E$i", ["a"]) for i in 0..1_000u64]
@@ -67,6 +68,8 @@ priv fn looks_for_names() -> Vec<Heavy> fails { Error } {
         heavy("the fields of a unique rule", [table("T", fields(1_000, .Int))], [.AddUnique { table: "T", unique: unique(["f${999 - i}" for i in 0..900u64]) }], 900 * 1_000)?,
         heavy("the fields of an index", [table("T", fields(1_000, .Int))], [.CreateIndex { table: "T", index: NewIndex { fields: [NewIndexField { name: "f$i" } for i in 0..900u64] } }], 900 * 1_000)?,
         heavy("an index by name", indexed, [.DropIndex(.Named("i$i")) for i in 0..1_000u64], 1_000 * 1_000 / 2)?,
+        heavy("a text index by name", worded, [.DropIndex(.Named("w$i")) for i in 0..1_000u64], 1_000 * 1_000 / 2)?,
+        heavy("a text index by its field", worded, [.DropTextIndex { table: "T", field: "f${999 - i}" } for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000 / 2)?,
         heavy("an index by its field", indexed, [.DropIndex(.On { table: "T", fields: [NewIndexField { name: "f${999 - i}" }] }) for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000)?,
         // The first one goes each time, so all the others move.
         heavy("the indexes after one that goes", indexed, [.DropIndex(.On { table: "T", fields: [NewIndexField { name: "f$i" }] }) for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000 / 2)?,
@@ -80,6 +83,7 @@ priv fn looks_for_names() -> Vec<Heavy> fails { Error } {
 priv fn looks_for_uses() -> Vec<Heavy> fails { Error } {
     let ruled = NewTable { name: "T", fields: fields(1_000, .Int), uniques: [unique(["f$i", "f${i + 1}"]) for i in 0..499u64] }
     let indexed = both([table("T", fields(1_000, .Int))], [.CreateIndex { table: "T", index: NewIndex { fields: [NewIndexField { name: "f$i" }, NewIndexField { name: "f${i + 1}" }] } } for i in 0..499u64])
+    let worded = both([table("T", fields(1_400, .Text))], [.CreateTextIndex { table: "T", name: .None, field: "f$i" } for i in 0..1_000u64])
     let wordy = NewTable { name: "T", fields: fields(400, .Int), checks: [long_check(4_000, i) for i in 0..5u64] }
     wordy.fields.push(field("n0", .Int))
     wordy.fields.push(field("e", .Enum("E")))
@@ -94,6 +98,7 @@ priv fn looks_for_uses() -> Vec<Heavy> fails { Error } {
     [
         heavy("unique rules on a field", [.CreateTable(ruled)], [.DropField { table: "T", field: "f$i" } for i in 500..900u64], 400 * 499 * 3 + 400 * 550)?,
         heavy("indexes on a field", indexed, [.DropField { table: "T", field: "f$i" } for i in 500..900u64], 400 * 499 * 3 + 400 * 550)?,
+        heavy("text indexes on a field", worded, [.DropField { table: "T", field: "f$i" } for i in 1_000..1_400u64], 400 * 1_000 + 400 * 1_200)?,
         heavy("checks on a field", quoting, [.DropField { table: "T", field: "f$i" } for i in 0..400u64], 400 * text)?,
         heavy("checks with a choice in them", quoting, dropped(words("c", 400)), 400 * text)?,
         heavy("checks with a choice that a new type leaves out", quoting, [type_with("F", ["c400"]), to_kind("e", .Enum("F"))], 400 * text)?,
