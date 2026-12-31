@@ -39,7 +39,8 @@ priv fn shared_for(settings: Settings, phase: u32) -> Shared {
     Shared {
         settings: settings.clone(), phase: std.sync.Atomic.new(phase), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
-        over: std.sync.Semaphore.new(0), log: new_log(), free: all_free(settings),
+        over: std.sync.Semaphore.new(0), stopping: std.sync.Semaphore.new(0), stopped: std.sync.Semaphore.new(0),
+        log: new_log(), free: all_free(settings),
     }
 }
 

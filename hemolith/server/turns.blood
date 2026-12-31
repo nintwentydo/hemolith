@@ -71,6 +71,9 @@ fn Turns.end(move t: Turns) {
 /// How many requests are running now.
 fn Turns.taken(t: Turns) -> u64 { t.all - t.line.with { mut line => line.free } }
 
+/// Which databases have turns now, and how many.
+fn Turns.shares(t: Turns) -> Vec<Share> { t.line.with { mut line => [s for s in line.shares if s.turns > 0] } }
+
 /// Where a database's share is. It makes one if there's none.
 fn Line.share_of(mut line: Line, database: u32) -> u64 {
     for i in 0..line.shares.len() { if line.shares[i].database == database { return i } }

@@ -14,6 +14,8 @@ priv struct Log {
     priv wake: std.sync.Semaphore,
     /// Set once there are no more to come.
     priv ended: std.sync.Atomic<bool>,
+    /// Has one to give once the last line is out, or nothing will take it.
+    priv written: std.sync.Semaphore,
 }
 
 priv struct Waiting {
@@ -37,7 +39,7 @@ priv const LOG_LAST_MS: u64 = 1_000
 priv const LOG_PIECE_BYTES: u64 = 4_096
 
 priv fn new_log() -> Log {
-    Log { waiting: std.sync.Mutex.new(Waiting { text: std.bytes.Bytes.with_capacity(LOG_SOON_BYTES) }), wake: std.sync.Semaphore.new(0), ended: std.sync.Atomic.new(false) }
+    Log { waiting: std.sync.Mutex.new(Waiting { text: std.bytes.Bytes.with_capacity(LOG_SOON_BYTES) }), wake: std.sync.Semaphore.new(0), ended: std.sync.Atomic.new(false), written: std.sync.Semaphore.new(0) }
 }
 
 priv fn end_log(move log: Log) {
@@ -79,6 +81,7 @@ priv fn write_lines(log: Log, started: std.sync.Atomic<u64>) needs { std.sys.Clo
         }
         if last { break }
     }
+    log.written.release(1)
     let .Some(poll) = std.mem.take(mut out.poll) else { return }
     std.sys.Poll.close(mut poll) ?? ()
 }

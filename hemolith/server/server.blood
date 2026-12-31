@@ -17,6 +17,7 @@
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
 /// | `log.blood` | the log, which nothing ever waits for |
+/// | `ending.blood` | ending when a disk doesn't answer |
 /// | `setup.blood` | making the first admin |
 ///
 /// **One thread owns each connection**, reads its requests, runs them and writes the answers. So a slow
@@ -156,8 +157,8 @@ pub struct StartError { pub message: str }
 
 /// Threads that tell a connection there's no room for it.
 priv const TURNING_AWAY: u64 = 4
-/// Those, the one that calls `upkeep`, and the one that writes the log.
-priv const OTHER_THREADS: u64 = TURNING_AWAY + 2
+/// Those, the one that calls `upkeep`, the one that writes the log, and the one that ends the program when stopping takes too long.
+priv const OTHER_THREADS: u64 = TURNING_AWAY + 3
 
 /// What every connection shares.
 priv struct Shared {
@@ -170,6 +171,9 @@ priv struct Shared {
     priv started: std.sync.Atomic<u64>,
     /// Has one to give once the last request has ended.
     priv over: std.sync.Semaphore,
+    /// Has one to give once everything has been told to stop, and another one once it has.
+    priv stopping: std.sync.Semaphore,
+    priv stopped: std.sync.Semaphore,
     priv log: Log,
     priv free: Free,
 }
@@ -186,9 +190,12 @@ priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 /// Serves until SIGINT or SIGTERM, then lets running requests finish and returns. A second signal stops
 /// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use.
 ///
+/// **If something still can't stop, this doesn't return.** A request that waits for a disk that doesn't answer is one. Five seconds after
+/// everything was told to stop, the log says what it was, and the program ends with an error. See `ending.blood`.
+///
 /// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`.
 pub fn serve(settings: Settings)
-    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { StartError } {
     let address = check_settings(settings)?
     // And this one, with one to spare.
@@ -206,7 +213,8 @@ pub fn serve(settings: Settings)
     let shared = Shared {
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
-        over: std.sync.Semaphore.new(0), log: new_log(), free: all_free(settings),
+        over: std.sync.Semaphore.new(0), stopping: std.sync.Semaphore.new(0), stopped: std.sync.Semaphore.new(0),
+        log: new_log(), free: all_free(settings),
     }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
@@ -215,6 +223,7 @@ pub fn serve(settings: Settings)
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let writer = fork { write_lines(shared.log, shared.started) }
         let upkeep = fork { keep_up(shared) }
+        let ending = fork { see_it_end(shared) }
         for _ in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
         // Blood starts a thread once a processor is free, and long queries can keep them all busy. After it has
@@ -236,9 +245,12 @@ pub fn serve(settings: Settings)
             if must_stop(std.sys.Signals.wait(signals, .Some(20 * MS)) ?? .None, shared) { break }
         }
         shared.phase.store(STOPPING, .Release)
+        shared.stopping.release(1)
         for t in move tasks { std.tasks.Task.join_ok(move t) }
         shared.over.release(1)
         std.tasks.Task.join_ok(move upkeep)
+        shared.stopped.release(1)
+        std.tasks.Task.join_ok(move ending)
         say(shared.log, "Stopped")
         shared.log.ended.store(true, .Release)
         std.tasks.Task.join_ok(move writer)

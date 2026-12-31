@@ -36,7 +36,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, st
 }
 
 priv fn start()
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (.Some(verb), .Some(folder)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else { fail Failed { text: USAGE } }
     if verb == "serve" { return serve(folder)? }
     if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
@@ -105,8 +105,19 @@ priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.
     }
 }
 
+/// How long the databases get to finish their upkeep and close, once no request is running. That's one flush for each at most, so
+/// it only takes this long when a disk doesn't answer.
+priv const CLOSE_MS: i64 = 20_000
+
+/// Ends the program if closing takes too long. The server does the same for requests.
+priv fn see_it_close(stopped: std.sync.Semaphore, closed: std.sync.Semaphore) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process } {
+    stopped.acquire(1)
+    if closed.acquire_timeout(1, std.time.millis(CLOSE_MS)) { return }
+    hemolith.server.end_anyway("Ended without closing every database, because a disk doesn't answer. Everything that was answered as saved is saved.")
+}
+
 priv fn serve(folder: str)
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (settings, options) = read_settings(folder)?
     let e = open_folder(folder, options)?
     settings.other_files = e.more_files()
@@ -121,15 +132,23 @@ priv fn serve(folder: str)
         },
     }
     let served: Option<str> = .None
+    // Has one to give once the server has stopped, and another one once every file is closed.
+    let (stopped, closed) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     scope {
-        let keepers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..KEEPERS { keepers.push_linear(fork { shared.with { e => e.look_after() } }) }
-        let ended = provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve(settings) }
-        if ended is .Err(why) { served = .Some(why.message.clone()) }
-        shared.with { e => e.stop() }
-        for k in move keepers { std.tasks.Task.join_ok(move k) }
+        let ending = fork { see_it_close(stopped, closed) }
+        scope {
+            let keepers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..KEEPERS { keepers.push_linear(fork { shared.with { e => e.look_after() } }) }
+            let ended = provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve(settings) }
+            if ended is .Err(why) { served = .Some(why.message.clone()) }
+            shared.with { e => e.stop() }
+            stopped.release(1)
+            for k in move keepers { std.tasks.Task.join_ok(move k) }
+        }
+        std.sys.Signals.close(move signals) ?? ()
+        std.sync.Shared.release_with(move shared) { move e => e.close() }
+        closed.release(1)
+        std.tasks.Task.join_ok(move ending)
     }
-    std.sys.Signals.close(move signals) ?? ()
-    std.sync.Shared.release_with(move shared) { move e => e.close() }
     if served is .Some(text) { fail Failed { text: text.clone() } }
 }
