@@ -223,7 +223,7 @@ priv fn serve(folder: str)
     }
     // Before any database is opened. Playing back the logs fills the caches, so if there isn't enough memory, Linux may stop the server in the
     // middle of that, and this is the only thing that says why.
-    if shared.with({ e => e.warning() }) is .Some(text) { hemolith.server.say_last("Warning: $text") }
+    if shared.with({ e => e.warning() }) is .Some(text) { end.say_last("Warning: $text") }
     let served: Option<str> = .None
     let (go, looked, over) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     let is_missing = std.sync.Atomic.new(false)

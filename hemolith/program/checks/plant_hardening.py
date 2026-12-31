@@ -153,7 +153,7 @@ MISTAKES = [
      [("hemolith/store/open.blood", "        if top == \"/\" { return .Some(group) }\n", "        if top == \"/\" { return .Some(\"\") }\n")],
      ("small.py", "--only", "seen"), "with a limit on its own group, the log says"),
     ("nobody says that the caches may not fit until they've been opened",
-     [("hemolith/program/program.blood", "    if shared.with({ e => e.warning() }) is .Some(text) { hemolith.server.say_last(\"Warning: $text\") }\n", "")],
+     [("hemolith/program/program.blood", "    if shared.with({ e => e.warning() }) is .Some(text) { end.say_last(\"Warning: $text\") }\n", "")],
      starting("early"), "hasn't said yet that their caches may not fit"),
 ]
 
