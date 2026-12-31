@@ -231,7 +231,7 @@ FACTS = [
     ("no table of settings", "server.md", "## Settings", "## The settings", r"one table under ## Settings", "# Settings"),
     ("a table of settings with no rows", "server.md", setting_rows(), "", r"this table has no rows", SETTINGS),
     ("a page that copies only the links", "server.md", "cp -aL data copy", "cp -a data copy", r"the commands for a backup aren't the ones", "# Settings\n\n##"),
-    ("a page that doesn't wait for the disk", "server.md", "find copy -exec sync {} + &&\n", "", r"the commands for a backup aren't the ones", "# Settings\n\n##"),
+    ("a page that doesn't wait for the disk", "server.md", "find copy -exec sync {} + && sync . &&\n", "", r"the commands for a backup aren't the ones", "# Settings\n\n##"),
     ("a wrong limit", "http.md", "| For `/query` | 8 MB | `max_body_bytes` |", "| For `/query` | 9 MB | `max_body_bytes` |", r"max_body_bytes is something else"),
     ("a wrong constant", "http.md", "| x | 10,000 | `hemolith.wire.MAX_PARAMETERS` |", "| x | 1,000 | `hemolith.wire.MAX_PARAMETERS` |", r"MAX_PARAMETERS is something else"),
     ("a limit for another address", "http.md", "| For `/structure` | 16 MB |", "| For `/query` | 16 MB |", r"max_structure_body_bytes is for /structure, and this row says: For `/query`"),

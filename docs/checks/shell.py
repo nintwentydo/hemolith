@@ -1,5 +1,6 @@
 """One bash for one page, with a home folder of its own. Its blocks run in it one after the other, as someone would paste them."""
 
+import errno
 import os
 import random
 import re
@@ -71,7 +72,9 @@ def free_port():
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", port))
-            except OSError:
+            except OSError as e:
+                if e.errno != errno.EADDRINUSE:
+                    raise
                 continue
         if port not in GIVEN:
             GIVEN.add(port)

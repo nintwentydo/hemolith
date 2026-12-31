@@ -26,6 +26,7 @@ Start the server:
 
 ```sh
 ./hemolith serve data &
+SERVER=$!
 curl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:7654/health && echo
 ```
 
@@ -96,7 +97,7 @@ The exit code of `run` says what became of the request:
 | Exit code | What it means |
 | --- | --- |
 | 0 | It worked. |
-| 1 | The server refused, and this try changed nothing. |
+| 1 | The server or the tool refused, and this try changed nothing. |
 | 2 | The command is wrong, and nothing was sent. |
 | 3 | There was no whole answer, and nothing changed. |
 | 4 | **A change may or may not have happened.** |
@@ -120,12 +121,13 @@ The tool gives every change a [`write_id`](changes.md#if-you-dont-hear-back), an
 
 **If it ends with 4, read what it says.** Usually that's to run the same command again with `--write-id` and the ID that it shows:
 
-- Run exactly the same command, down to the last space, within a day. If it had `--write-id` already, run it just as it was.
-- You get the first answer, whether the change worked or was refused. If it never happened, it happens now.
-- **Keep to the same server and database.** In another one, or in one that was made again or put back from a copy, the change happens there too.
+- Run exactly the same command, with the same input, down to the last space. Do it within a day of the time in the ID. If it had `--write-id` already, run it just as it was.
+- You get the first answer, whether the change worked or was refused. If it never happened, it can happen now.
+- **Keep to the same server and database.** In another one, or in one that was made again or put back from a copy, the change can happen there too.
 - **If it shows an ID and doesn't say to run the command again, that wouldn't help.** Look up [what the code means](changes.md#what-an-error-tells-you), and look at the data.
+- **The message can say to use a new ID if the change isn't there. That alone isn't enough to know.** Read [when you can't ask](changes.md#when-you-cant-ask) first.
 
-Ctrl+C while a change is on its way ends with 4 as well, and the change can still happen after that. If its answer had come already, it ends with 5.
+Ctrl+C while a change is on its way usually ends with 4 as well, and the change can still happen after that. If its answer had come already, it ends with 5.
 
 The tool can't always show you the ID, such as when the computer stops or something kills it. **For a change that matters, make a UUIDv7 yourself, save it, and give it with `--write-id` the first time.**
 
@@ -140,8 +142,8 @@ It never saves what you type.
 ## Stop the server
 
 ```sh
-kill $!
-wait $!
+kill $SERVER
+wait $SERVER
 ```
 
 To remove the example too:
@@ -157,7 +159,7 @@ Passwords and data would travel where anyone on the way can read them. So go thr
 
 <!-- not run: it needs another computer -->
 ```sh
-ssh -N -o ExitOnForwardFailure=yes -L 7700:127.0.0.1:7654 the-server
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7700:127.0.0.1:7654 the-server
 ```
 
 Leave that running. In another terminal, give the tool `--server 127.0.0.1:7700`.

@@ -67,4 +67,4 @@ A block like the ones above is the text of a request, and the table under it is 
 1. Make a new database for the page, so that one page's changes don't get in another's way.
 2. Send it the text of [shipments.txt](checks/shipments.txt). It's in parts, with `---` between them. Send every part, each as a request of its own.
 
-They're all run against a real server, by `docs/checks/guide.py`, and their answers compared with what's on the page.
+`docs/checks/guide.py` runs them against a real server, and compares the answers with what's on the page. It skips a few, such as the ones that need another computer.

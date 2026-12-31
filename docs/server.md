@@ -18,7 +18,7 @@ One program, one folder. Everything the server keeps is in the folder you give i
 
 Stop the server before you run any of the others. While it's running, you can make, remove and list databases [over HTTP](users.md#every-action).
 
-To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. A long read can hold it up for longer, until its own time limit.
+To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. If something takes longer, such as a disk that doesn't answer, the log says what it's waiting for. Soon after that the server ends anyway, with 1. That's [the same as after a crash](#after-a-crash): what was saved is safe. With systemd, set `TimeoutStopSec=60`, or more if you have over 20 databases.
 
 ## Settings
 
@@ -90,12 +90,12 @@ It never has a password, a value or the text of a query in it. If the log can't 
 
 Then start the server. It finishes what was saved but not yet tidied up, and then it listens.
 
-- **A change that was answered is still there,** apart from what's in [known faults](differences.md#known-faults). The server only answers once the change is on the disk.
+- **If you got a whole answer with `"complete":true`, the change is still there,** apart from what's in [known faults](differences.md#known-faults). The server only answers once the change is on the disk. An error [says what it means](changes.md#what-an-error-tells-you).
 - A change that wasn't answered happened as a whole, or not at all. If it had a [`write_id`](changes.md#if-you-dont-hear-back), send it again to find out which.
 
 ## Backups
 
-**For now, the only backup is a copy of the folder, made while the server is stopped.** To try it, make a folder with a database in it:
+**For now, the only backup is a copy of the folder, made while the server is stopped.** To try it, with `hemolith` on your `PATH`, make a folder with a database in it:
 
 ```sh
 cd "$(mktemp -d)" &&
@@ -107,7 +107,7 @@ This copies the folder, waits until the copy is on its disk, and lists what's in
 
 ```sh
 cp -aL data copy &&
-find copy -exec sync {} + &&
+find copy -exec sync {} + && sync . &&
 hemolith databases copy
 ```
 
@@ -116,11 +116,14 @@ shipping
 ```
 
 - **Stop the server first.** The files change while it runs, and a copy made then may be no good.
-- **Don't leave out `sync`.** Until it's finished, a power cut can still take the copy. If any of the three commands fails, don't trust the copy.
+- **If a database is on another disk, make sure that the disk is there.** Without it, the copy can have an older version of the database, or none.
+- **Don't leave out `sync`.** Until both have finished, a power cut can still take the copy. The `.` is the folder that the copy is in, so change it if you copy to somewhere else. If any of the commands fails, don't trust the copy.
+- **Read the whole list.** If a database can't be used, the list says so, and the command still ends as if all was well.
 - **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out.
 - **Copy to a name that isn't there yet.** If `copy` is there already, `cp` puts the new one inside it, and you'd be looking at the old one.
 - **Copy all of it, and put all of it back.** The list of databases and the users are in `users`, and the rows are in `databases`. An older `users` doesn't know the databases that were made after it.
-- **Check the copy by starting a server on it,** on another port, and asking it something you know the answer to. `hemolith databases` only shows that the files open.
+- **Check the copy by starting a server on it,** on another port. Ask each database for something that you changed just before the copy. `hemolith databases` only shows that the files open.
+- Keep your last good copy until you've done that.
 - **Keep it as private as the server.** It has every row, and a hash of everybody's password.
 - Keep it on another computer or disk. A copy can only be opened by a version that uses the same files.
 
@@ -157,5 +160,6 @@ Without that, you get `unknown_host`. The check is there so that a web page can'
 One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again.
+- **Its disk doesn't answer, and gives no error.** Requests that need it wait until it does, whatever their time limit, and new ones soon get `too_busy`. The other databases go on.
 - **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `"maybe_done":true`.
 - **Its disk fails just as you make it or remove it.** If the answer has `"maybe_done":true`, nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.

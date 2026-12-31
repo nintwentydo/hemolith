@@ -16,15 +16,15 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 | **If the server is killed, and then the end of a database's log files is overwritten, the last changes can be gone and nothing says so.** After a normal stop, the server notices. | Never change the files in the data folder. |
 | **`hemolith setup` can replace files of yours,** if they're in a folder called `users` and have the names `data.new`, `log0` or `log1`. | Give it a new folder. If the first setup is stopped partway, start again with another new one. |
 | **Nobody has cut the power to a real computer yet.** Power cuts have only been tried with a pretend disk. | Don't count on it. |
-| If a disk stops answering and gives no error, changes wait until it's back, whatever their time limit. | Check the disk. Then [find out what became of them](changes.md#if-you-dont-hear-back). |
+| If a disk stops answering and gives no error, requests that need it wait until it's back, whatever their time limit. If that happens while the server starts, no database can be used until then. | Check the disk. Then [find out what became of them](changes.md#if-you-dont-hear-back). |
 | While a lot is being saved, other changes can wait for minutes. | [Give each request more time](changes.md#adding-a-lot-of-rows). |
 | If the server's clock was far ahead and is put right, new changes can get `write_id_too_old` until it catches up. | Check the clocks. Never leave out the `write_id` to get around it. |
 | Checking a very big request can take hundreds of MB that `memory_mb` doesn't count. | [Leave room for it](server.md#memory). |
 | A route can take many times longer to find if the same request changed something first. | Ask in a request of its own, if it doesn't matter that others can change something in between. |
-| The server only listens once it has tried to open every database. After a crash or a busy time, that can take a while. | Wait. The log says when it's listening. |
-| A long read goes on after its client has left, and stopping the server can wait for it. | Wait for it, or for its time limit. |
-| A few refusals have the wrong code. With more than 32 lists inside each other, you get `broken_answer`, or `reply_too_big` for a change with a `write_id`. A row that's only just too big gets `row_too_long`, with a 503. | Use fewer lists, or a smaller row. Trying again doesn't help. |
-| Two `enum` fields with the same choices can't always be compared, if one of them once had a choice taken out. You get `type_mismatch`. | [Give the choices a name](structure.md#enum-types-with-a-name), and use it for both fields. |
+| The server only listens once it has tried to open every database. That can take a while, and not only after a crash. | Wait. The log says when it's listening. |
+| A long read goes on after its client has left. | Wait for its time limit, or [stop the server](server.md#the-commands). |
+| A few refusals have the wrong code. With more than 32 lists inside each other, you get `broken_answer`, or `reply_too_big` if the request has a `write_id`. A row that's only just too big gets `row_too_long`, with a 503. | Use fewer lists, or a smaller row. Trying again doesn't help. |
+| Two `enum` fields with the same choices can't always be compared, if one of them once had a choice taken out of the middle. You get `type_mismatch`. | [Give the choices a name](structure.md#enum-types-with-a-name), and use it for both fields. |
 
 ## Not there yet
 
