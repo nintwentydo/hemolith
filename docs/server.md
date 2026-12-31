@@ -20,7 +20,9 @@ Stop the server before you run any of the others. While it's running, you can ma
 
 The folder's name and any name you give have to be UTF-8, without the character U+FFFD. If a database's name has a line break in it, the list shows that as `\u{a}`.
 
-To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. Then it moves what's in the logs into the databases' own files, so that the next start is quicker, and ends with 0.
+To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. Then it moves what's in the logs into the databases' own files, so that the next start is quicker, closes everything and ends with 0.
+
+**The last line of its log is `Stopped` if all went well.** Otherwise the last line says what went wrong, and the server ends with 1. Nothing comes after it. If the last line is something else, the server hasn't ended yet, it was killed, or whatever takes its log was too slow for the end of it.
 
 - **If you're in a hurry,** send `SIGTERM` a second time. The server gives up on running requests, and doesn't begin to tidy up another database. You lose nothing, and only the next start takes longer.
 - **If a long read or a disk holds it up,** it doesn't wait for ever. About 5 seconds after those 10 it ends with 1, and its log says what it was waiting for. If a disk hangs while the databases close, that takes about 20 seconds, and one more for each database. It's as safe as [a crash](#after-a-crash).

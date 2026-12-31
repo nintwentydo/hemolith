@@ -16,6 +16,24 @@ priv struct Log {
     priv ended: std.sync.Atomic<bool>,
     /// Has one to give once the writer is done, whether the last lines are out or nobody took them.
     priv written: std.sync.Semaphore,
+    /// How it ended, once the writer is done.
+    priv end: LogEnd,
+}
+
+/// How the server's log ended, for whoever writes the last lines after it. Make one with [[LogEnd.new]], give it to [[serve_ready]], and
+/// say the rest with [[LogEnd.say_last]].
+pub struct LogEnd {
+    /// How many lines were left out, without a line that says so.
+    priv left_out: std.sync.Atomic<u64>,
+    /// Whether the last thing written is only a part of a line.
+    priv in_a_line: std.sync.Atomic<bool>,
+}
+
+pub fn LogEnd.new() -> LogEnd { LogEnd { left_out: std.sync.Atomic.new(0u64), in_a_line: std.sync.Atomic.new(false) } }
+
+fn LogEnd.set(end: LogEnd, left_out: u64, in_a_line: bool) {
+    end.left_out.store(left_out, .Release)
+    end.in_a_line.store(in_a_line, .Release)
 }
 
 priv struct Waiting {
@@ -39,7 +57,7 @@ priv const LOG_LAST_MS: u64 = 1_000
 priv const LOG_PIECE_BYTES: u64 = 4_096
 
 priv fn new_log() -> Log {
-    Log { waiting: std.sync.Mutex.new(Waiting { text: std.bytes.Bytes.with_capacity(LOG_SOON_BYTES) }), wake: std.sync.Semaphore.new(0), ended: std.sync.Atomic.new(false), written: std.sync.Semaphore.new(0) }
+    Log { waiting: std.sync.Mutex.new(Waiting { text: std.bytes.Bytes.with_capacity(LOG_SOON_BYTES) }), wake: std.sync.Semaphore.new(0), ended: std.sync.Atomic.new(false), written: std.sync.Semaphore.new(0), end: LogEnd.new() }
 }
 
 priv fn end_log(move log: Log) {
@@ -63,10 +81,13 @@ priv fn add_line(mut w: Waiting, line: str, most: u64) -> bool {
     true
 }
 
+priv fn left_out_line(lost: u64) -> str { "$lost lines were left out of the log, because it couldn't be written fast enough" }
+
 /// Writes lines out until the log has ended and there are none left.
 priv fn write_lines(log: Log, started: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
     let _ = started.fetch_add(1, .AcqRel)
     let out = open_out()
+    out.in_a_line = log.end.in_a_line.load(.Acquire)
     let lost: u64 = 0
     loop {
         let _ = log.wake.acquire_timeout(1, std.time.millis(LOG_PAUSE_MS))
@@ -76,12 +97,13 @@ priv fn write_lines(log: Log, started: std.sync.Atomic<u64>) needs { std.sys.Clo
         if taken.text.len() > 0 { lost += write_out(mut out, taken.text.view_of(), log) }
         lost += taken.left_out
         if lost > 0 {
-            let line = "$lost lines were left out of the log, because it couldn't be written fast enough\n"
+            let line = "${left_out_line(lost)}\n"
             if write_out(mut out, line, log) == 0 { lost = 0 }
         }
         if last { break }
     }
     if std.mem.take(mut out.poll) is .Some(poll) { std.sys.Poll.close(mut poll) ?? () }
+    log.end.set(lost, out.in_a_line)
     log.written.release(1)
 }
 

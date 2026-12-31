@@ -80,7 +80,7 @@ MISTAKES = [
        "    hemolith.server.say_last(\"Opening $folder.\")\n    let done = try hemolith.server.get_ready(settings)\n")],
      hanging("logs"), "-15"),  # Whichever end comes first: the one while the disk hangs, or the one after the new start.
     ("nothing ends the server while it closes its databases",
-     [("hemolith/program/program.blood", "            if std.sys.Clock.now() >= until { give_up() }\n", "")], starting("stopping"), "still hadn't ended"),
+     [("hemolith/program/program.blood", "            if std.sys.Clock.now() >= until {\n", "            if false {\n")], starting("stopping"), "still hadn't ended"),
     ("the server waits for every database, however long that takes",
      [("hemolith/program/program.blood", "while std.sys.Clock.now() < opened_by && !is_told {", "while !is_told {")], starting("stuck"), "stuck: "),
     ("the first save after a normal stop leaves no mark in the data file",

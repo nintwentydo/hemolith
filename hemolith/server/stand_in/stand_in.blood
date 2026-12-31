@@ -99,6 +99,8 @@ priv fn start()
     let settings = read_settings()?
     let users = load_users(path)?
     let registry = load_registry("$path.databases")?
+    let ready = hemolith.server.get_ready(settings) catch { e => fail Failed { text: e.message } }
+    defer ready.close()
     let kept = std.sync.Shared.new(Kept {
         settings: settings.clone(), users: hemolith.server.Users.new(move users), users_path: path.clone(), runs: std.sync.Atomic.new(0u64),
         registry: std.sync.Mutex.new(move registry), fates: std.sync.Mutex.new(""), files: std.sync.Mutex.new(Files {}), hold: std.sync.Mutex.new(Hold {}),
@@ -106,7 +108,8 @@ priv fn start()
         ended: std.sync.Atomic.new(0u64), upkeep: Upkeep { how: std.sync.Mutex.new((0u64, "")) },
         book: std.sync.Mutex.new(Book { path: "$path.saves", totals: Map.new<u32, u64>(), replies: Map.new<std.Uuid, SavedReply>() }), names: std.sync.Mutex.new([]),
     })
-    let served = provide { StandIn(kept), Keeps(kept) } { try hemolith.server.serve(settings) }
+    let end = hemolith.server.LogEnd.new()
+    let served = provide { StandIn(kept), Keeps(kept) } { try hemolith.server.serve_ready(settings, ready, end) }
     // In a file, because this can't wait for whatever reads the log.
     let saw = kept.with() { k => "calls=${k.upkeep.calls.load(.Acquire)} wrong=${k.upkeep.wrong.load(.Acquire)} missed=${k.ended.load(.Acquire) - k.upkeep.seen.load(.Acquire)} runs=${k.runs.load(.Acquire)}\n" }
     let noted = try add_line("$path.upkeep", saw)
@@ -124,6 +127,7 @@ priv fn start()
     }
     if served is .Err(e) { fail Failed { text: e.message.clone() } }
     if noted is .Err(_) { fail Failed { text: "What upkeep did can't be written down." } }
+    end.say_last("Stopped")
 }
 
 priv fn load_users(path: str) -> hemolith.access.State needs { std.sys.Fs, std.sys.Random } fails { Failed } {

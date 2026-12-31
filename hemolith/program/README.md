@@ -237,7 +237,7 @@ ulimit -n 65536
 
 ## Stopping the server
 
-`SIGTERM` or Ctrl-C stops it. It lets running requests finish for up to 10 seconds (`stop_time_ms`), closes every database and ends with 0.
+`SIGTERM` or Ctrl-C stops it. It lets running requests finish for up to 10 seconds (`stop_time_ms`), closes every database and ends with 0. Only then does the log say `Stopped`, and that's always its last line. If something went wrong, the last line says what, and it ends with 1.
 
 Before it closes them, it also moves what's in each database's log into its data file, so that the next start has less to do. It doesn't begin another one after 10 seconds. If you're in a hurry, send a second `SIGTERM`: the server gives up on running requests, and doesn't begin to clear another log. You lose nothing either way, and the next start only takes longer.
 

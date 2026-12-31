@@ -14,7 +14,7 @@
 /// scope {
 ///     let keeper = fork { shared.with { e => e.look_after(0) } }
 ///     // It can wait here for a while, for as long as `e.is_opening()`.
-///     provide { Databases(shared) } { hemolith.server.serve(settings) }
+///     provide { Databases(shared) } { hemolith.server.serve_ready(settings, ready, end) }
 ///     shared.with { e => e.stop(0) }
 ///     Task.join_ok(move keeper)
 /// }

@@ -80,7 +80,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
 import plug
-from real import WORKSPACE, Incomplete, Real, Refused, build, ended_well, uuid7
+from real import WORKSPACE, Incomplete, Real, Refused, build, uuid7
 
 sys.path.insert(0, str(WORKSPACE / "hemolith/tables-check"))
 from talk import Crashed, Program  # noqa: E402
@@ -1040,7 +1040,7 @@ class Case:
         self.is_ending = True
         code = self.server.stop()
         said = self.server.log()
-        need(code == 0 and ended_well(said), f"it didn't stop: {code}, {said[-300:]}")
+        need(code == 0 and said.endswith("Stopped\n"), f"it didn't stop: {code}, {said[-300:]}")
         shut = set(re.findall(r"Database (\d+) can't be opened", said))
         if not forgives:
             # On a slow machine its last upkeep can take more than a second, and then it says that it's waiting. It ended well after that.
@@ -1468,7 +1468,7 @@ def case_hangs(kit, split, number, step, rng):
             raise failed[0]
         if then == "SIGTERM":
             code = c.server.process.wait(30)
-            need(code == 0 and ended_well(c.server.log()), f"the disk came back after SIGTERM, and it ended with {code}: {c.server.log()[-300:]}")
+            need(code == 0 and c.server.log().endswith("Stopped\n"), f"the disk came back after SIGTERM, and it ended with {code}: {c.server.log()[-300:]}")
         elif then == "back":
             c.kill()
         after_faults(c, rng)

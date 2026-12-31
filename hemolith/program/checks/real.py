@@ -20,23 +20,15 @@ sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 import plug as plug_c  # noqa: E402
 from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
 
-__all__ = ["Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "ended_well", "uuid7", "WORKSPACE"]
+__all__ = ["Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
 
 # How the server's log says that something's wrong with a database, before what it is.
 TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
 # How the last line begins if a database couldn't be closed properly.
 NOT_CLOSED = "Not closed properly after trouble with the disk: "
-# What it can say between "Stopped" and that line: what happened in its last moment.
-LAST_NOTES = re.compile(r"^(Database \d+ stopped: |The server's own small database|The folder databases/\d+ stays, |Something went wrong while removing database \d+: )")
 # Lines the server writes when nothing is wrong. Anything else is worth a look. On a machine this busy with checks, the log can fall
 # behind, and then it says how much is missing.
 USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't be written fast enough|Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
-
-
-def ended_well(log):
-    """Whether these are the last lines of a normal stop: "Stopped", and after that only what happened in its last moment."""
-    lines = log.split("\n")[:-1]
-    return lines.count("Stopped") == 1 and all(LAST_NOTES.match(line) for line in lines[lines.index("Stopped") + 1:])
 
 
 def uuid7(ms=None):
@@ -181,7 +173,11 @@ class Real:
 
     def stop(self, how=signal.SIGTERM, timeout=60):
         self.process.send_signal(how)
-        return self.process.wait(timeout)
+        code = self.process.wait(timeout)
+        # People and scripts tell from the last line how it ended. With a pipe, this could still be reading.
+        if how == signal.SIGTERM and code == 0 and self.pipe is None and self.log().split("\n")[-2:] != ["Stopped", ""]:
+            raise AssertionError(f"it ended with 0, and the last line of its log isn't 'Stopped': {self.log()[-700:]}")
+        return code
 
     def journal_size(self):
         """How far the plug's journal has got. Take it before a save, for `saved`."""
@@ -209,12 +205,14 @@ class Real:
         those can be. `lasting` are the folders of the databases that are there all the time."""
         code, lines = self.stop(), self.log().split("\n")[:-1]
         said = [line for line in lines if not line.startswith("plug: failed a flush")]
-        named = set()
-        if code == 1 and said[-1:] and said[-1].startswith(NOT_CLOSED):
-            named = set(said.pop()[len(NOT_CLOSED):].partition(". ")[0].split(", "))
+        last, before, named = said[-1] if said else "", said[:-1], set()
         ended = f"it ended with {code}: {self.log()[-700:]}"
-        if (code != 0 and not named) or not ended_well("".join(f"{line}\n" for line in said)):
+        if code == 1 and last.startswith(NOT_CLOSED):
+            named = set(last[len(NOT_CLOSED):].partition(". ")[0].split(", "))
+        elif code != 0 or last != "Stopped":
             return ended
+        if any(line == "Stopped" or line.startswith(NOT_CLOSED) for line in before):
+            return f"it said something after the last line, and {ended}"
         failed = {os.path.relpath(folder, self.data): how for folder, how in plug_c.failed_flushes(self.folder / "journal").items()} if self.plug else {}
         for folder in sorted(named):
             if folder not in failed:
