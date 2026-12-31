@@ -303,3 +303,136 @@ test "round trip: writes from before the export are too old for the copy, unless
     let later = std.Uuid.v7_from(1_800_000_000_124, 0, 0)
     assert later_floor(.Some(later), now) == later
 }
+
+/// IDs that an app can make: the smallest two, the largest two, and some in between. They're written out, so that nothing here depends on
+/// the code that decides which ones are fine.
+priv const APP_IDS: [str; 7] = [
+    "ffffffff-ffff-7fff-bfff-ffffffffffff", "00000000-0000-7000-8000-000000000000", "0189a5b0-1234-7abc-9def-0123456789ab", "00000000-0000-7000-8000-000000000001",
+    "7fffffff-ffff-7fff-afff-ffffffffffff", "ffffffff-ffff-7fff-bfff-fffffffffffe", "80000000-0000-7000-b000-000000000000",
+]
+/// How many rows Hemolith makes the ID of, besides those.
+priv const MADE_IDS: u64 = 4
+
+/// Reads every row of a table in each way there is, and gives their IDs in the order of `n`. Each row points at the next, and the last one
+/// at the first.
+priv fn read_every_way(folder: str, table: str) -> Vec<std.Uuid> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, hemolith.run.ReadError } {
+    let db = hemolith.tables.open(folder, small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let count = APP_IDS.len() + MADE_IDS
+    let ids: Vec<std.Uuid> = Vec.filled(count, std.Uuid.nil())
+    let numbers: Vec<u64> = Vec.filled(count, 0)
+    {
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let .Some(t) = schema.table_named(table) else { assert false; return [] }
+        let .Some(points) = t.field_named("next") else { assert false; return [] }
+        let batch = hemolith.run.RowBatch.new()
+        provide { hemolith.tables.Tables.Stored(m) } {
+            for most in [1u64, 2, 100] {
+                let after: Option<u64> = .None
+                let seen: u64 = 0
+                while true {
+                    batch.reset(most, 1_000)
+                    let more = hemolith.run.Rows.scan(t.number, after, mut batch)?
+                    for i in 0..batch.len() {
+                        let n = n_of(batch.row(i))
+                        if most == 1 { ids[n] = batch.id(i); numbers[n] = batch.number(i) }
+                        assert batch.id(i) == ids[n] && batch.number(i) == numbers[n]
+                        after = .Some(batch.number(i))
+                        seen += 1
+                    }
+                    if !more { break }
+                }
+                assert seen == count
+            }
+            for n in 0..count {
+                assert hemolith.run.Rows.number_of(t.number, ids[n])? == .Some(numbers[n])
+                batch.reset(1, 1_000)
+                hemolith.run.Rows.get(t.number, [numbers[n]], mut batch)?
+                assert batch.id(0) == ids[n] && n_of(batch.row(0)) == n
+                let .Some(row) = hemolith.value.Row.open(batch.row(0)) else { assert false; return [] }
+                let .Here(to) = row.reference(points.slot.to_u64(), [t.number]) else { assert false; return [] }
+                assert to.id == ids[(n + 1) % count]
+                batch.reset(1, 1_000)
+                hemolith.run.Rows.find(to.table, [to.id], mut batch)?
+                assert batch.id(0) == to.id && n_of(batch.row(0)) == (n + 1) % count
+                let links = hemolith.run.NumberBatch.new()
+                links.reset(10)
+                assert !hemolith.run.Rows.links(points.index ?? 0, hemolith.run.RowAt { table: t.number, number: numbers[n] }, .None, mut links)?
+                assert links.numbers() == [numbers[(n + count - 1) % count]]
+            }
+            for backwards in [false, true] {
+                let in_order = ids.clone()
+                in_order.sort_by { a, b => if backwards { b.cmp(a) } else { a.cmp(b) } }
+                for most in [1u64, 2, 100] {
+                    let left = hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }
+                    let seen: Vec<std.Uuid> = []
+                    while true {
+                        batch.reset(most, 1_000)
+                        let more = hemolith.run.Rows.in_order(t.number, left, backwards, mut batch)?
+                        for i in 0..batch.len() {
+                            assert batch.number(i) == numbers[n_of(batch.row(i))]
+                            seen.push(batch.id(i))
+                        }
+                        if !more { break }
+                        let end = batch.id(batch.len() - 1)
+                        if backwards { left.to = .Some(end) } else { left.from = std.Uuid { hi: end.hi, lo: end.lo + 1 } }
+                    }
+                    assert seen == in_order
+                }
+            }
+        }
+        assert hemolith.tables.check(m, 20)?.is_empty()
+    }
+    // And the way a request does it.
+    for n in 0..count {
+        for wanted in ["id = '${ids[n].text()}'", "next.id = '${ids[n].text()}'", "next.next.n = $n"] {
+            let said = ask(mut s, "update $table set seen = $n where $wanted")?
+            if said != "changed 1" { dbg("$wanted: $said") }
+            assert said == "changed 1"
+        }
+    }
+    ids
+}
+
+/// The first field of a row.
+priv fn n_of(row: [u8]) -> u64 {
+    if hemolith.value.Row.open(row) is .Some(r) { if r.int(0) is .Here(n) { return n.to_u64() } }
+    std.u64.MAX
+}
+
+test "round trip: every ID that a row can have is read in every way, before a load and after it" {
+    // Not `Random.Fixed`, because that would give both databases the same key for the IDs they make.
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, At(NOON), std.sys.Random.Live } {
+        hemolith.tables.create("/db", small())?
+        {
+            let db = hemolith.tables.open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            // The rows of one table fit in its pages, and each row of the other is saved outside them.
+            for (table, words) in [("Short", "a"), ("Long", "a".repeat(20_000))] {
+                must(mut s, "create table $table (n int, seen int, words text, next references $table optional)")?
+                let count = APP_IDS.len() + MADE_IDS
+                for n in 0..count {
+                    let own = if n < APP_IDS.len() { "id = '${APP_IDS[n]}', " } else { "" }
+                    must(mut s, "insert into $table set ${own}n = $n, seen = 0, words = '$words'")?
+                }
+                for n in 0..count { must(mut s, "update $table set next = one($table where n = ${(n + 1) % count}) where n = $n")? }
+            }
+        }
+        let before = [read_every_way("/db", table)? for table in ["Short", "Long"]]
+        for ids in before {
+            for n in 0..APP_IDS.len() { assert ids[n].text() == APP_IDS[n] }
+            for n in APP_IDS.len()..ids.len() { for text in APP_IDS { assert ids[n].text() != text } }
+        }
+        let made = export_it("/db", "/out")?
+        assert made.rows == 2 * (APP_IDS.len() + MADE_IDS)
+        assert full_check("/out", "/work", small(), MEMORY)? == made
+        assert load("/out", "/new", small(), MEMORY)? == made
+        assert [read_every_way("/new", table)? for table in ["Short", "Long"]] == before
+    }
+}

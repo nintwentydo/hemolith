@@ -284,3 +284,72 @@ test "reads: a link whose key is damaged is an error, wherever the batch before 
         }
     }
 }
+
+/// Adds rows 1 to `last` to T, with those IDs and numbers, and gives T's number. Every sixth one is saved outside its page.
+priv fn fill_in_order(mut s: Session, last: u64) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        for i in 1..=last { assert put_row(m.schema(), "T", i, [("body", .Text("a".repeat(if i % 6 == 2 { 9_000 } else { 50 })))])? == i }
+        save_it()?
+    }
+    number_of_table(m.schema(), "T")
+}
+
+test "reads: a row whose ID can't be one is an error in order of ID, even if the tree of IDs has the same one" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let last: u64 = 9
+        let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let table = fill_in_order(mut s, last)?
+        for n in [1u64, 2, 5, last] {
+            let good = saved_at(s, rows_tree(table), number_key(n))?
+            let own = id_key(uid(n)).to_vec()
+            // Only zeros, only ones, another version, and the right version but not the right kind of UUID.
+            for id in [std.Uuid.nil(), std.Uuid { hi: std.u64.MAX, lo: std.u64.MAX }, std.Uuid { hi: uid(n).hi ^ 0x3000, lo: uid(n).lo }, std.Uuid { hi: uid(n).hi, lo: n }] {
+                let bad = good.clone()
+                bad.truncate(good.len() - 16)
+                push_id(mut bad, id)
+                meddle(s, rows_tree(table), number_key(n), .Some(bad))?
+                for both_have_it in [false, true] {
+                    if both_have_it {
+                        meddle(s, ids_tree(table), own, .None)?
+                        meddle(s, ids_tree(table), id_key(id), .Some(number_key(n).to_vec()))?
+                    }
+                    let m = s.start()?
+                    defer m.close()
+                    provide { Tables.Stored(m) } {
+                        for backwards in [false, true] {
+                            for rows in [1u64, 2, 100] {
+                                let batch = hemolith.run.RowBatch.new()
+                                let left = hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }
+                                let why: Option<hemolith.run.ReadError> = .None
+                                for _ in 0..last {
+                                    batch.reset(rows, 1_000_000)
+                                    match (try hemolith.run.Rows.in_order(table, left, backwards, mut batch)) {
+                                        .Err(e) => { why = .Some(e); break },
+                                        .Ok(more) => {
+                                            for i in 0..batch.len() { assert batch.number(i) != n && batch.id(i) == uid(batch.number(i)) }
+                                            if !more { break }
+                                            let end = batch.id(batch.len() - 1)
+                                            if backwards { left.to = .Some(end) } else { left.from = std.Uuid { hi: end.hi, lo: end.lo + 1 } }
+                                        },
+                                    }
+                                }
+                                if why != .Some(fault("damaged_row", n)) { dbg("row $n with the ID $id, in both $both_have_it, backwards $backwards, $rows rows: $why") }
+                                assert why == .Some(fault("damaged_row", n))
+                            }
+                        }
+                    }
+                }
+                meddle(s, ids_tree(table), id_key(id), .None)?
+                meddle(s, ids_tree(table), own, .Some(number_key(n).to_vec()))?
+                meddle(s, rows_tree(table), number_key(n), .Some(good.clone()))?
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}
