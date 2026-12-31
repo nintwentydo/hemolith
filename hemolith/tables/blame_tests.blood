@@ -75,7 +75,7 @@ priv fn see_on_both(all: Vec<Blamed>) fails { Error, hemolith.run.ReadError } {
         let requests = requests_of(b)
         let wanted: Vec<(str, Option<u64>)> = [("", .None) for _ in b.setup.split(";")]
         for (text, what) in b.asks { wanted.push((with_ids(what), unmarked(text).1)) }
-        for (layer, heard) in [("in memory", heard_in_memory(requests)?), ("stored", heard_stored(requests)?)] {
+        for (layer, heard) in [("in memory", heard_in_memory(requests)?), ("stored", provide { std.sys.MemFs } { heard_stored(requests)? })] {
             for i in 0..requests.len() { if heard[i] != wanted[i] { dbg("$layer: ${requests[i]}\n  said   ${heard[i]}\n  wanted ${wanted[i]}") } }
             assert heard == wanted
         }

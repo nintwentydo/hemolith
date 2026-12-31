@@ -6,10 +6,10 @@
 
 ## Build it
 
-The examples on this page use a server of their own. From the top folder of the repository, this builds both programs in a new folder:
+The examples on this page use a server of their own. From the top folder of the repository, this builds both programs in a new folder in your home folder:
 
 ```sh
-TRIAL=$(realpath "$(mktemp -d)") &&
+TRIAL=$(realpath "$(mktemp -d -p ~)") &&
 blood build --release hemolith/cli -o "$TRIAL/hemolith-cli" &&
 blood build hemolith.program.main --release -o "$TRIAL/hemolith"
 ```

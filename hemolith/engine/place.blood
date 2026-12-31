@@ -34,9 +34,21 @@ pub fn Engine.more_files(e: Engine) -> u64 {
     FILES_BESIDES + FILES_EACH * (shut + FILES_FOR_NEW)
 }
 
-/// Whether the caches of all the databases could take more memory than there is. It's said once at the start and once after each new
-/// database, and only a program that serves asks for it. The commands don't know which `cache_mb` the server will get.
+/// Keeps what there is to know about the disk of a database, for [[Engine.warning]]. Most are on the same one as the folder, and that was
+/// said already.
+fn Engine.look_at_disk(e: Engine, o: Opened) {
+    let .Some(text) = o.db.warning() else { return }
+    if e.own_disk != .Some(text.clone()) { e.disks.with { mut all => all.push("Database ${o.number} $text") } }
+}
+
+/// Something that didn't go wrong, and could. Each is said once, and only a program that serves asks for it:
+///
+/// - A disk that this wasn't tested on. It's said whenever something on it is opened.
+/// - The caches of all the databases could take more memory than there is. That's said after the start and after each new database. The
+///   commands don't know which `cache_mb` the server will get.
 pub fn Engine.warning(e: Engine) -> Option<str> needs { std.sys.Fs } {
+    let disk = e.disks.with { mut all => try all.remove(0) }
+    if disk is .Ok(text) { return .Some(text) }
     if !e.has_more.swap(false, .AcqRel) { return .None }
     let .Some(memory) = hemolith.store.memory_here() else { return .None }
     let count: u64 = e.places.all.with { mut all =>
@@ -172,6 +184,13 @@ priv fn close_opened(move o: Opened) needs { std.sys.Fs } {
     std.sync.Shared.release(std.sync.Mutex.into_inner(move tables))
     let _ = std.sync.Mutex.into_inner(move spare)
     db.close()
+}
+
+/// The settings for one database. The ID from the list is in its data file too, so the store refuses one that somebody copied here from another
+/// database.
+fn Engine.options_for(e: Engine, id: std.Uuid) -> hemolith.tables.Options {
+    let o = e.options.database.clone()
+    hemolith.tables.Options { store: hemolith.store.Options { id: .Some(id), ..o.store.clone() }, ..o }
 }
 
 /// Closes what a place had open, once nobody else is using it. False means that its last saves may only be in its log. See

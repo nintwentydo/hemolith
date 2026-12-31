@@ -362,11 +362,16 @@ struct CantOpen { why: str, can_pass: bool }
 
 priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, std.sys.Random } fails { CantOpen } {
     let folder = e.database_folder(number)
-    let is_right = match e.listed(number) { .Some(d) => is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why${if why is .Disk { kind: .Denied } { e.denied_too(number) } else { "" }}", can_pass: true } }, .None => false }
-    if !is_right {
+    let own: Option<std.Uuid> = match e.listed(number) {
+        .Some(d) => if is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why${if why is .Disk { kind: .Denied } { e.denied_too(number) } else { "" }}", can_pass: true } } { .Some(d.id) } else { .None },
+        .None => .None,
+    }
+    let .Some(id) = own else {
         fail CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
     }
-    open_database(folder, number, e.options.database) catch { why => fail CantOpen { why: "$why${if why is .Store { error: .Disk { kind: .Denied } } { e.denied_too(number) } else { "" }}", can_pass: can_pass(why) } }
+    let opened = open_database(folder, number, e.options_for(id)) catch { why => fail CantOpen { why: "$why${if why is .Store { error: .Disk { kind: .Denied } } { e.denied_too(number) } else { "" }}", can_pass: can_pass(why) } }
+    e.look_at_disk(opened)
+    opened
 }
 
 /// What the list says about a database.

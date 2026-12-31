@@ -71,7 +71,7 @@ priv fn pages_match(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Ass
 }
 
 test "the last page number is handed out once, and after that the file is full" {
-    let sp = Space.new()
+    let sp = Space.new(TIGHT)
     // As if everything before the last three were in use, without the memory that would take.
     sp.pages = MAX_PAGES - 3
     sp.from = MAX_PAGES - 3

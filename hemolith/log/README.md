@@ -54,8 +54,9 @@ If it fails, the log won't let go of the old records. While it runs in `finish`,
 `write_root` isn't called, and nothing is lost. The log that the `Switch` came from still saves records, but it can't switch again until
 it has been opened again.
 
-Before the store writes over an older root, it should look at `opening.root_proven()`. If that's false, the newest root might only be
-in memory after a flush that failed, so the older one has to stay until another root is safe.
+After a flush that failed, the newest root might only be in memory. `opening.root_proven()` is true if the log shows that it reached the
+disk. If that's false, the older root has to stay until another one is safe. The store doesn't rely on this: it reads its roots straight
+from the disk, and saves the newest one again every time it opens.
 
 `close` doesn't flush. A record that nobody waited for may be gone.
 
