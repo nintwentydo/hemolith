@@ -96,6 +96,12 @@ def settings():
     return found
 
 
+def most_of(name):
+    """The most that a setting can be, if hemolith/program/settings.blood has a number for it."""
+    found = re.search(rf"^priv const MOST_{name.upper()}: u64 = ([\d_]+)$", source("program/settings.blood"), re.M)
+    return found and int(found[1].replace("_", ""))
+
+
 def read_amount(text):
     """`64 MB` is (67108864, "size"), `30 seconds` is (30000, "time") and `10,000` is (10000, ""). None if it's nothing like that."""
     found = re.fullmatch(r"(\d{1,3}(?:,\d{3})+|\d+)(?: ([A-Za-z]+))?", text.strip("`* "))
@@ -242,7 +248,7 @@ def check_settings(page, report):
     if rows is None:
         return
     start = tables_under(page, "## Settings")[0].line
-    for line, (cell, default, _) in rows:
+    for line, (cell, default, about) in rows:
         name = re.fullmatch(CODE, cell)
         if not name:
             report.problem(line, f"this should be one setting, in backticks: {cell}")
@@ -250,6 +256,9 @@ def check_settings(page, report):
         see(line, name[1])
         if name[1] in known and not amount_fits(name[1], known[name[1]], default):
             report.problem(line, f"{name[1]} starts at something else", default, as_amount(name[1], known[name[1]]))
+        most, said = most_of(name[1]), re.search(r"\bat most ([\d,]+)", about, re.I)
+        if most != (said and int(said[1].replace(",", ""))):
+            report.problem(line, f"the most that {name[1]} can be is {most or 'not a number in hemolith/program/settings.blood'}", about)
     rare = [item for item in after if item.kind == "prose" and item.text.startswith("These are rarely worth changing")]
     for item in rare:
         for name in re.findall(CODE, item.text):

@@ -609,10 +609,23 @@ insert into Note set body = 'z'; select a.body, list(body from Note) as l, list(
 more: {"write_id": "NEW_ID"}
 --- ok
 create table Big (a text, b text, w references Warehouse, v references Warehouse optional)
-# The storage adds a few bytes for each reference, so a row that's only just small enough gets this instead of bad_value.
---- row_too_long
+# The storage adds a few bytes for each reference, and a row that's only just small enough still has to fit.
+--- ok
 insert into Big set a = $a, b = $b, w = one(Warehouse where name = 'Sydney'), v = one(Warehouse where name = 'Sydney')
 parameters: {"a": "LONG(x, 1000000)", "b": "LONG(y, 114050)"}
+--- bad_value
+insert into Big set a = $a, b = $b, w = one(Warehouse where name = 'Sydney'), v = one(Warehouse where name = 'Sydney')
+parameters: {"a": "LONG(x, 1000000)", "b": "LONG(y, 114112)"}
+# A new field makes an old row longer the next time it's written, and clearing its reference writes it.
+--- ok
+create table Owner (n int); create table Near (a text, b text, o references Owner optional on delete set null); insert into Owner set n = 1
+--- ok
+insert into Near set a = $a, b = $b, o = one(Owner where n = 1)
+parameters: {"a": "LONG(x, 1000000)", "b": "LONG(y, 114000)"}
+--- ok
+alter table Near add column c text default 'LONG(z, 200)'
+--- does_not_fit
+delete from Owner where n = 1
 --- row_too_big
 none: a row over 8 MB takes many requests to save. hemolith/program/checks/together.py gets it.
 --- write_too_large
@@ -690,10 +703,8 @@ mistake: a table has numbers for four quintillion rows.
 mistake: an ID has room for the time up to the year 10889.
 --- already_begun, busy, must_undo, not_begun, request_over, write_stopped, other_database, loaded_for_another_write
 mistake: one part would have to call another in the wrong order.
---- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, value_too_long, write_id_used, log_still_switching
+--- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, row_too_long, table_not_made, value_too_long, write_id_used, log_still_switching
 mistake: another part checks this first, so the storage would have to be asked for something that can't be.
---- write_id_expired
-none: the write_id would have to turn 24 hours old while the write runs.
 
 # Codes that stay inside
 

@@ -432,7 +432,7 @@ test "rebuild: a row that would be too long to save is named, and isn't cut shor
         let half = "x".repeat(500_000)
         // How long the second text can be, so that the row is saved with nothing to spare.
         let empty = row_of(schema, "T", [("a", .Text(half.clone())), ("b", .Text("y".repeat(500_000))), ("n", .Int(1))])?.len() - 500_000
-        let most = hemolith.pages.MAX_VALUE - TAIL - empty
+        let most = hemolith.value.MAX_ROW_BYTES - empty
         fill_table(mut s, "T", [(1, [("a", .Text(half.clone())), ("b", .Text("y".repeat(most))), ("n", .Int(1))])])?
         fill_table(mut s, "T", [(2, [("a", .Text(half.clone())), ("b", .Text("y".repeat(most - 40))), ("n", .Int(1))])])?
         let longer: Option<()> = try fill_table(mut s, "T", [(3, [("a", .Text(half)), ("b", .Text("y".repeat(most + 1))), ("n", .Int(1))])])

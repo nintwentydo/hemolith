@@ -29,7 +29,7 @@ from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 PACKAGE = Path("hemolith/tables")
-BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "clock:", "structure:", "check:", "log:", "stopping:", "whole:",
+BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "clock:", "structure:", "check:", "log:", "stopping:", "whole:", "large:",
            "rebuild:", "rebuild request:", "blame:", "full:")
 THE_REST = ("random:", "compare:", "saving:", "power:", "rebuild power:", "rebuild replay:")
 
@@ -88,14 +88,17 @@ MISTAKES = [
     # Unique rules
     ("a row for an older version of its table gets in", "writes.blood",
      "    if row.version != t.version { fail refused(\"old_row_version\", row.version.to_u64()) }\n", ""),
-    ("a new row that's too long gets as far as the store", "writes.blood",
-     "    push_tail(mut d.new, d.pointers, own)\n    if d.new.len() > hemolith.pages.MAX_VALUE { fail refused(\"row_too_long\", number) }\n",
-     "    push_tail(mut d.new, d.pointers, own)\n"),
-    ("a changed row that's too long gets as far as the store", "writes.blood",
-     "    push_tail(mut d.new, d.pointers, id)\n    if d.new.len() > hemolith.pages.MAX_VALUE { fail refused(\"row_too_long\", row.number) }\n",
-     "    push_tail(mut d.new, d.pointers, id)\n"),
+    ("a row that's too long gets as far as the store", "writes.blood",
+     "    if bytes.len() > hemolith.value.MAX_ROW_BYTES { fail refused(\"row_too_long\", bytes.len()) }\n", ""),
+    ("the longest rows don't fit in a tree with what's put behind them", "../pages/pages.blood",
+     "pub const MAX_VALUE: u64 = 1024 * 1024 + 128 * 1024", "pub const MAX_VALUE: u64 = 1024 * 1024 + 64 * 1024"),
     ("a row that a default makes too long is called damaged", "writes.blood",
-     "if e.kind is .TooLong { fault(\"row_too_long\", number) }", "if e.kind is .TooLong { damaged_row(number) }"),
+     "fail if e.kind is .TooLong { hemolith.run.ChangeError.RowTooLong { table: t.number, id: saved.id } } else { hemolith.run.ChangeError.Failed(damaged_row(number)) }",
+     "fail .Failed(damaged_row(number))"),
+    ("a row that gets too long is named by the row it pointed at", "writes.blood",
+     "    let out: Vec<u8> = []\n    hemolith.value.push_row(mut out, table.version, t.slots, values) catch {\n        e => fail if e.kind is .TooLong { hemolith.run.ChangeError.RowTooLong { table: t.number, id: saved.id } }",
+     "    let named = saved.id\n    for f in table.fields {\n        if f.slot != slots[0] { continue }\n        let v = value_of(row, part_of(f, false), number) catch { e => fail .Failed(e) }\n        if v is .Reference(to) { named = to.id }\n    }\n"
+     "    let out: Vec<u8> = []\n    hemolith.value.push_row(mut out, table.version, t.slots, values) catch {\n        e => fail if e.kind is .TooLong { hemolith.run.ChangeError.RowTooLong { table: t.number, id: named } }"),
     ("a row found by its ID isn't checked for that ID", "reads.blood",
      "        if batch.id(batch.len() - 1) != ids[i] { fail damaged_row(number) }\n", ""),
     ("a clash isn't looked for", "entries.blood",
@@ -157,6 +160,8 @@ MISTAKES = [
      "if work.is_gone(far_table, across.other) { 0 } else { across.other }", "across.other"),
     ("a deleted row is still a target", "reads.blood",
      "            if work.is_gone(table, number) { last = number; repeats = 0; return true }\n", ""),
+    ("a row goes into a table that isn't made yet", "writes.blood", "    if t.version == 0 { fail refused(\"table_not_made\", t.number.to_u64()) }\n", ""),
+    ("a table that's pointed at and never made is saved", "finish.blood", "if t.version == 0 { fail refused(\"table_not_made\", t.number.to_u64()) }", "let _ = t"),
     # References
     ("a reference to nothing is saved", "finish.blood",
      "            if is_first { missing = .Some((each, to)) }", "            let _ = is_first"),
@@ -198,7 +203,11 @@ MISTAKES = [
     ("finish replaces a reply that's there", "replies.blood",
      "        .Same(_) | .Different => fail refused(\"write_id_used\", 0),\n", "        .Same(_) | .Different => {},\n"),
     ("finish keeps a reply for a write that's too old", "replies.blood",
-     "        .Expired => fail refused(\"write_id_expired\", 0),\n", "        .Expired => {},\n"),
+     "        .Expired => fail .WriteExpired,\n", "        .Expired => {},\n"),
+    ("a write whose ID got too old while it ran failed because of the storage", "replies.blood",
+     "        .Expired => fail .WriteExpired,\n", "        .Expired => fail refused(\"write_expired\", 0),\n"),
+    ("a write that's told its ID is no good as it finishes hears that for good", "../run/run.blood",
+     "if e.kind is .BadWriteId | .WriteExpired {", "if e.kind is .WriteExpired {"),
     ("a refusal replaces a reply that's there", "replies.blood",
      "        if earlier is .New { save_one_reply(m, mut d, r, now)? }", "        save_one_reply(m, mut d, r, now)?"),
     ("a reply isn't in the log", "finish.blood",
@@ -342,7 +351,7 @@ MISTAKES = [
     ("a choice keeps its old number in a new type", "rebuild.blood", "enum_type: number, choice: m.to })) } }", "enum_type: number, choice: m.from })) } }"),
     ("a row that's older than a field has nothing in it once it's written again", "entries.blood",
      "        .NotYet => part.before.clone(),\n", "        .NotYet => .Missing,\n"),
-    ("a row can get too long to save", "rebuild.blood", "    finds.fresh.len() <= hemolith.pages.MAX_VALUE\n", "    true\n"),
+    ("a row that gets too long is saved as nothing", "rebuild.blood", "    if written.is_err() { return false }\n", "    let _ = written\n"),
     ("a row that doesn't fit is also counted as too long", "rebuild.blood", "    if job.rewrite is .Some(step) && fits {\n", "    if job.rewrite is .Some(step) {\n"),
     ("a pointer stays in its field's old slot", "rebuild.blood", "    move_pointers(job, mut finds.places.pointers)\n", ""),
     ("a reference that waits isn't moved", "structure.blood", "    move_pending(mut d.work, plan, new, steps, cutoff)?\n", ""),

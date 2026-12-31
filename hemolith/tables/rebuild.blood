@@ -370,7 +370,7 @@ priv fn is_against(why: hemolith.schema.Demand, v: hemolith.value.Value) -> bool
 }
 
 /// Makes the row's new bytes in `finds.fresh`, with every field written out. `size` is how much of that is the row form. False if the row
-/// would be too long to save.
+/// would be longer than a row can be. What comes after the row form always fits, as [[push_tail]] says.
 priv fn write_again(job: Redo, number: u64, saved: Saved, mut finds: Finds, mut size: u64) -> bool fails { hemolith.run.ChangeError } {
     if !read_pointers(saved.pointers, mut finds.places.pointers) { fail .Failed(damaged_row(number)) }
     move_pointers(job, mut finds.places.pointers)
@@ -379,7 +379,7 @@ priv fn write_again(job: Redo, number: u64, saved: Saved, mut finds: Finds, mut 
     if written.is_err() { return false }
     size = finds.fresh.len()
     push_tail(mut finds.fresh, finds.places.pointers, saved.id)
-    finds.fresh.len() <= hemolith.pages.MAX_VALUE
+    true
 }
 
 /// Gives each pointer the slot that its field has now. One to a row that this request deleted has to come along, or `finish` can't see
