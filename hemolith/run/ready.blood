@@ -36,6 +36,8 @@ pub struct Ready {
     priv levels: u64,
     /// Whether anything in it needs a set, for `distinct` or groups.
     priv has_sets: bool,
+    /// Whether anything in it asks what's between the two ends of a route.
+    priv reads_steps: bool,
 }
 
 /// Another way to run step number `at`.
@@ -148,13 +150,20 @@ priv fn make_ready(move c: Checker, move result: Result<Statements, Stop>, known
             let levels: u64 = 1
             for i in 0..plan.loops.len() { levels = std.num.max(levels, plan.loops[i].level.to_u64() + 1) }
             let has_sets = uses_sets(plan, steps)
-            Ready { plan, steps, quicker, needs, named, unseen: [], hidden: [], known, next, changes, shortcuts, wary: false, allowed: .Both, levels, has_sets }
+            let reads_steps = asks_about_steps(plan)
+            Ready { plan, steps, quicker, needs, named, unseen: [], hidden: [], known, next, changes, shortcuts, wary: false, allowed: .Both, levels, has_sets, reads_steps }
         },
         .Err(_) => {
             let Checker { problem, .. } = move c
             fail move problem ?? refusal(.Unsupported, .None, "This request can't be run.")
         },
     }
+}
+
+priv fn asks_about_steps(p: Plan) -> bool {
+    for i in 0..p.nodes.len() { if p.nodes[i].op is .Part { part, .. } { if part is .First | .Last { return true } } }
+    for i in 0..p.loops.len() { if p.loops[i].source is .Edges { .. } | .Nodes { .. } { return true } }
+    false
 }
 
 priv fn uses_sets(p: Plan, steps: Vec<Step>) -> bool {

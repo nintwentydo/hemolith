@@ -295,7 +295,9 @@ priv fn to_float_cell(mut r: Runner, a: Cell, at: hemolith.query.Span) -> Cell f
 priv fn passes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
     let before = mark(r)
     let unknown = false
-    for i in 0..l.rest.len() {
+    // A batch of routes has been held against the first few already.
+    let from = if l.source is .Routes(_) { r.routes.tests.len() } else { 0 }
+    for i in from..l.rest.len() {
         match eval(p, mut r, l.rest[i])? {
             .Bool(true) => {},
             .Missing => {

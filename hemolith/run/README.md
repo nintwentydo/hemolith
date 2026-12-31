@@ -77,6 +77,9 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
   reads the newest few of each friend and stops when no other post can be newer.
 - **A list that's the same for every row** is read once and kept.
 - **A walk of up to three steps** (`where hops <= 3`) never takes a fourth.
+- **Counting routes by where they end.** People who share the most friends with you are
+  `group by end` with `count(*)`, over thousands of routes. It counts them by row number,
+  and only reads the people whose count is high enough to be in the answer.
 
 Each one only chooses which rows to read. Every condition is still checked on every row,
 so a shortcut can find a row too many without harm, but never one too few. These are easy
@@ -107,8 +110,9 @@ to get wrong:
   leaves the request short of work or memory, it starts over and only goes the plain way.
   The start of an order is given up like that too. So neither can get a request refused, and
   neither makes one do more than twice the work it's allowed. If a second plan falls short,
-  the request first starts over without those, so then it's three times. `turns.blood` has
-  the details.
+  or going through routes in batches does, the request first starts over without those, so
+  then it's three times. Its time limit still counts for all of it together. `turns.blood`
+  has the details.
 - **An index isn't given up.** Finding the rows that point at one person costs a lookup and
   two units for each row, where looking at the whole table costs one for each. If nearly
   every row is wanted, a request can need up to about twice the limit that `check_plainly`

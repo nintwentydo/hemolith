@@ -108,23 +108,28 @@ pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may
 pub fn read(ready: Ready, limits: Limits) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } { read_until(ready, limits, .None)? }
 
 priv fn read_until(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
-    let is_short = false
-    match (try read_once(ready, limits, stop, ready.allowed, mut is_short)) {
-        .Ok(answer) => return move answer,
-        .Err(e) => if !is_short { fail e },
+    let allowed = ready.allowed
+    loop {
+        let again: Option<Allowed> = .None
+        match (try read_once(ready, limits, stop, allowed, mut again)) {
+            .Ok(answer) => return move answer,
+            .Err(e) => {
+                let .Some(next) = again else { fail e }
+                allowed = next
+            },
+        }
     }
-    read_once(ready, limits, stop, .OnlyPlainly, mut is_short)?
 }
 
-/// Reads everything from the start. `is_short` turns true if it failed and has to go the plain way. See [[ran_short]].
-priv fn read_once(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, allowed: Allowed, mut is_short: bool) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
+/// Reads everything from the start. `again` says how to read it again, if it has to be. By then it holds nothing any more. See [[next_try]].
+priv fn read_once(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, allowed: Allowed, mut again: Option<Allowed>) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
     let r = new_runner(ready, limits, stop)?
     r.allowed = allowed
     let result = try run_reads(ready, mut r, limits)
     match move result {
         .Ok(answer) => move answer,
         .Err(_) => {
-            is_short = ran_short(r)
+            again = next_try(r)
             fail reason(move r)
         },
     }
