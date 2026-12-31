@@ -9,6 +9,10 @@ each error code. codes.txt can be a PAGE too. `docs/checks/example/` shows how a
 Each page gets a server and a database of its own, called shipping. Its blocks run in order, and what they change stays. If a page's
 sh blocks start a server, those blocks use that one.
 
+Whatever the check can't place is a problem, so that nobody takes it for checked. A block has to be in ``` marks, less than four spaces
+in, and not in a quote or in HTML. Its answer comes right after it. A comment such as `<!-- not run: it never ends -->` is about the block
+on the next line. If a comment can't be understood, no sh block under the same heading is run.
+
 Every query is also given to the reference in conformance/, which shares nothing with Hemolith. See second.py.
 
 The settings, limits, error codes, word lists, links and words of a page are compared with the source. See facts.py. Private names that
