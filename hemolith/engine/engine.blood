@@ -36,7 +36,7 @@
 namespace hemolith.engine
 
 pub struct Options {
-    /// For each database. `store.machine_restarted` counts for the small database too, and only for the first time each is opened.
+    /// For each database.
     pub database: hemolith.tables.Options = hemolith.tables.Options {},
     /// How much one request may use. `until` isn't used, because each request has a time limit of its own.
     pub limits: hemolith.run.Limits = hemolith.run.Limits { work: 1_000_000_000, memory: 134_217_728, rows: 10_000_000, until: .None },
@@ -102,7 +102,7 @@ priv fn is_beheaded(folder: str) -> bool needs { std.sys.Fs } fails { Error } {
 pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let lock = lock_folder(folder)?
     errdefer std.sys.Fs.close_quiet(move lock)
-    let own = open_own(folder, options.database.store.machine_restarted) catch { why => { if why is .NotSetUp { if is_beheaded(folder)? { fail Error.UsersGone } }; fail why } }
+    let own = open_own(folder) catch { why => { if why is .NotSetUp { if is_beheaded(folder)? { fail Error.UsersGone } }; fail why } }
     errdefer own.close()
     let state = match own.load(USERS)? {
         .Some(bytes) => hemolith.access.State.from_bytes(bytes) catch { e => fail Error.Users { why: e } },
@@ -121,8 +121,6 @@ pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys
     }
     e.fit_places()
     e.open_all()
-    // From here on it isn't true any more.
-    e.options.database.store.machine_restarted = false
     e
 }
 
@@ -187,7 +185,7 @@ priv fn Engine.open_own_again(e: Engine) -> Own needs { std.sys.Fs, std.sys.Cloc
     let now = std.sys.Clock.now()
     let .Some(next) = e.own_tries.with { mut t => t.next } else { fail Error.OwnGivenUp }
     if now < next { fail Error.OwnWaiting }
-    match move (try open_own(e.folder, false)) {
+    match move (try open_own(e.folder)) {
         .Ok(o) => {
             e.own_tries.with { mut t => t.tries.opened(now) }
             e.own_trouble.with { mut why => why = .None }

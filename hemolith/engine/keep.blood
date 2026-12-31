@@ -218,7 +218,7 @@ priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, 
     if !is_right {
         fail CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
     }
-    open_database(folder, number, e.options.database) catch { why => fail CantOpen { why: "$why${match why { .Store { error } => way_out(error), _ => "" }}", can_pass: can_pass(why) } }
+    open_database(folder, number, e.options.database) catch { why => fail CantOpen { why: "$why", can_pass: can_pass(why) } }
 }
 
 /// What the list says about a database.

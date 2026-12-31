@@ -19,12 +19,6 @@ fn read_settings(folder: str) -> (hemolith.server.Settings, hemolith.engine.Opti
         match name {
             "unprotected_address" => { s.unprotected_address = .Some(value); continue },
             "host_name" => { s.host_names.push(value); continue },
-            // See "When a disk fails" in README.md.
-            "machine_restarted" => {
-                if value != "yes" { fail Failed { text: "Only say machine_restarted=yes, and only once, after you've restarted the computer." } }
-                o.database.store.machine_restarted = true
-                continue
-            },
             _ => (),
         }
         let n = std.text.parse_u64(value) catch { _ => fail Failed { text: "The setting $name has to be a whole number, not '$value'." } }

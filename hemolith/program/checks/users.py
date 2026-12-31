@@ -10,16 +10,13 @@ ends, and starts again.
               nor a database that's on the list and can't be used. While only the users' disk fails, another database goes on.
   no rush     A disk that fails for a moment is given time. Everyone who asks meanwhile is refused, and that must not use up the
               openings that a small database gets, because after those only a new start helps.
-  given up    When a disk has failed too often, the server refuses to go on by itself. It has to say what to do, and that has to work.
 """
 
 import argparse
 import collections
 import http.client
-import os
 import random
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -244,65 +241,6 @@ def no_rush(program, *_):
         need(server.stop() == 0, "it didn't stop")
 
 
-def until_refused(server, path, is_refused):
-    """Starts the server on a flaky disk, over and over, until it won't use what's there any more."""
-    server.fail_flush(path, always=80)
-    for i in range(300):
-        server.env["PLUG_SEED"] = str(i)
-        server.begin()
-        while server.alive() and "Listening" not in server.log():
-            time.sleep(0.005)
-        refused = is_refused()
-        server.stop(9)
-        if refused:
-            print(f"  {path} was refused after {i} starts")
-            server.mend()
-            return
-    raise Bad("it was never refused")
-
-
-def given_up(program, *_):
-    with Real(program, ("shop", "other"), plug=True) as server:
-        server.start()
-        c = server.client()
-        c.manage("create_user", user="bob", password="a-long-enough-password")
-        for name in ("shop", "other"):
-            c.ask("create table T (n int); insert into T set n = 7", database=name)
-        need(server.stop() == 0, "it didn't stop")
-
-        # The small database. Without it there's no server.
-        until_refused(server, "/users/", lambda: "machine_restarted=yes" in server.log())
-        server.begin()
-        need(server.process.wait(30) == 1, "it started, and nobody said that the computer was restarted")
-        server.settings["machine_restarted"] = "yes"
-        server.start()
-        need([u["name"] for u in server.client().manage("list_users")["users"]] == ["ann", "bob"], "users are gone")
-        del server.settings["machine_restarted"]
-        need(server.stop() == 0, "it didn't stop")
-
-        # One of the others. The rest has to go on.
-        def others_work():
-            need(server.find_port(), f"one bad database stopped the server: {server.log()}")
-            need(server.client().ask("select n from T", database="other")["rows"] == [[7]], "the other database doesn't work")
-            return "machine_restarted=yes" in server.log()
-
-        until_refused(server, "/databases/1/", others_work)
-        server.start()
-        try:
-            server.client().ask("select n from T", database="shop")
-            raise Bad("a database whose disk failed too often was opened, and nobody said that the computer was restarted")
-        except Refused as e:
-            need(e.code == "database_unavailable" and "machine_restarted=yes" in str(e), f"it doesn't say what to do: {e}")
-        need(server.stop() == 0, "it didn't stop")
-        server.settings["machine_restarted"] = "yes"
-        server.start()
-        need(server.client().ask("select n from T", database="shop")["rows"] == [[7]], "a row is gone")
-        del server.settings["machine_restarted"]
-        need(server.stop() == 0, "it didn't stop")
-        server.start()
-        need(server.client().ask("select n from T", database="shop")["rows"] == [[7]], "it only worked once")
-
-
 def main():
     options = argparse.ArgumentParser()
     options.add_argument("--program")
@@ -312,7 +250,7 @@ def main():
     options.add_argument("--only", default="")
     given = options.parse_args()
     program = Path(given.program or build()).resolve()
-    checks = (answers, no_rush, given_up)
+    checks = (answers, no_rush)
     if not any(given.only in check.__name__.replace("_", " ") for check in checks):
         sys.exit(f"nothing here is called {given.only}")
     print(f"seed {given.seed}", flush=True)

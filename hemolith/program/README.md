@@ -228,13 +228,7 @@ The users, the roles and the list of databases are in a small database of their 
 
 If that disk fails just as you remove a database, the answer has `"maybe_done": true`, because nobody knows whether the removal was saved. Nobody can use that database until the server has found out. Then it's either there with everything in it, or gone.
 
-**If the disk keeps failing,** the server refuses to open a database at all, and says that changes keep failing to reach the disk. That's to protect what was saved: Linux can show a program something that never got to the disk, and only a restart of the computer clears that up. So:
-
-1. Check the disk, and copy the folder somewhere safe if you can.
-2. Restart the computer. Starting only the server again isn't enough.
-3. Start the server once with `machine_restarted=yes`. From then on, start it without.
-
-Don't say `machine_restarted=yes` if it isn't true. The server could then build on something that was never saved, and lose what was.
+**If the disk keeps failing,** the server refuses to open a database at all, and says that changes keep failing to reach the disk. That's to protect what was saved. There's no way past it yet, so keep a copy of the folder.
 
 **If you put back a copy of the folder,** put back all of it: `users` and `databases` together, both from the same time. The list of databases is in `users`, so an older `users` doesn't know the databases that were made after it. Then:
 

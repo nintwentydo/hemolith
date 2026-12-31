@@ -123,8 +123,6 @@ MISTAKES = [
      "        batch.add_link(number, if work.is_gone(far_table, across.other) { 0 } else { across.other })\n",
      "        if number % 4 != 0 { batch.add_link(number, if work.is_gone(far_table, across.other) { 0 } else { across.other }) }\n",
      ("random_cases.py", "--seeds", "2", "--count", "150")),
-    ("someone who says the computer was restarted isn't heard", P + "settings.blood",
-     "o.database.store.machine_restarted = true", "o.database.store.machine_restarted = false", ("users.py", "--only", "given up")),
     ("a write goes ahead after its client has left", E + "answer.blood",
      "                        is_over.store(true, .Release)\n", "", ("again.py",)),
     ("a write that ran out of time can never be sent again", "hemolith/run/run.blood",
