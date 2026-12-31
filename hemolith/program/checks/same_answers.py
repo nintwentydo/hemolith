@@ -15,17 +15,18 @@ It's for a change that shouldn't change any answer.
 The two servers start with the same users and passwords. Only these may differ, and only if no request had them in it:
 
   - The `Date` header, and a time in an answer. Both have to be close to now.
-  - A new password: 32 letters and digits in a good reply to `/manage`, where the reply has its password.
+  - A new password: 32 letters and digits in a good reply to `/manage`, where the reply has its password. The request mustn't have brought one.
   - An ID that a server made up: a UUIDv7 with a time close to now. Each stands for one of the other server's from then on, and a request
-    that has it gets the other one there.
+    that has it gets the other one there. If both servers give the same one, it stands for itself.
 
-A request that ran out of time on one of them, or that found one too busy, says nothing about the build. Those are counted, and there can't
-be many. Only the reply's own error counts, not a row that looks like one.
+A reply that ran out of time on one of them, or that found one too busy, says nothing about the build. Those are counted, and there can't be
+many. Only the reply's own error counts, not a row that looks like one. If it happened to both, the two replies have to be the same.
 
 `try_same_answers.py` tries this script itself.
 """
 
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -57,8 +58,11 @@ DATE = re.compile(rb"\r\nDate: ([^\r]*)\r\n")
 LENGTH = re.compile(rb"\r\nContent-Length: (\d+)\r\n")
 NEW_PASSWORD = re.compile(rb'\{"password":"[A-Za-z0-9]{32}","complete":true\}')
 CLOSE = 3600  # seconds from now
+# These stand for what may differ. No answer can have them in it, because nobody knows what they are this time.
+NOW, NEW_ID, FRESH, RIGHT = (f"({word} {os.urandom(8).hex()})".encode() for word in ("now", "a new ID", "a new password", "right"))
+# For a row that a question names, when nobody knows its ID because an earlier step went wrong. No row has it.
+NO_ROW = "018f0000-0000-7000-8000-000000000000"
 BY_CHANCE = {"out_of_time", "too_busy", "structure_busy", "memory_busy"}
-MANAGING = {"management_busy"}
 NO_ANSWER = "NO ANSWER: "
 
 
@@ -101,16 +105,33 @@ def replies(got):
         got = rest[size:]
 
 
-def own_codes(got):
-    """The code of every reply here that is an error, or that ends in one."""
-    found = set()
-    for head, body in replies(got):
-        try:
-            answer = json.loads(attack.read_chunks(body)[0] if b"\r\nTransfer-Encoding: chunked" in head else body)
-            found.add(answer["error"]["code"])
-        except (ValueError, KeyError, TypeError, attack.Wrong):
-            pass  # It isn't whole, or it isn't an error.
-    return found
+def own_code(head, body):
+    """The code of a reply that is an error, or that ends in one."""
+    try:
+        return str(json.loads(attack.read_chunks(body)[0] if b"\r\nTransfer-Encoding: chunked" in head else body)["error"]["code"])
+    except (ValueError, KeyError, TypeError, attack.Wrong):
+        return None  # It isn't whole, or it isn't an error.
+
+
+def is_managing(got):
+    """Whether it was too busy with another change to its users or databases."""
+    return any(own_code(*reply) == "management_busy" for reply in replies(got))
+
+
+def wants_a_password(sent):
+    """Whether it's a request to `/manage` that doesn't bring a password of its own."""
+    head, _, body = sent.partition(b"\r\n\r\n")
+    try:
+        asked = json.loads(body)
+    except ValueError:
+        return False
+    return head.startswith(b"POST /manage ") and isinstance(asked, dict) and "password" not in asked
+
+
+def thought_of(sent):
+    """Every ID and time in a request, also if some of it is in capitals or written as \\u002d."""
+    plain = re.sub(rb"\\u00([0-7][0-9a-fA-F])", lambda m: bytes([int(m[1], 16)]), sent)
+    return {*ID.findall(sent), *ID.findall(plain.lower()), *TIME.findall(sent), *TIME.findall(plain.upper())}
 
 
 class Compared:
@@ -120,12 +141,17 @@ class Compared:
         self.path, self.lock, self.same_ids, self.back, self.done, self.chance = Path(path), threading.Lock(), {}, {}, 0, 0
         # Every ID and time that a client thought of.
         self.asked_with = set()
-        self.in_pieces, self.is_over = 0, False
+        # How many of them were queries. The others can come from a thread that makes databases ahead.
+        self.queries, self.in_pieces, self.is_over = 0, 0, False
 
     def problem(self, *what):
         """Why, and then what was sent, the old answer and the new one."""
         with self.path.open("a") as f:
             f.write(json.dumps(what) + "\n")
+
+    def busy(self, one_of_them):
+        with self.lock:
+            self.chance += one_of_them
 
     def for_new(self, sent):
         """The bytes for the new build, with its own IDs in them."""
@@ -137,48 +163,49 @@ class Compared:
             if self.is_over:
                 return
             self.done += 1
-            self.asked_with.update(id for id in ID.findall(sent) if id not in self.same_ids)
-            self.asked_with.update(TIME.findall(sent))
-            if old == new:
-                return
-            why = self.differ(sent, old, new)
-            if why and BY_CHANCE & (own_codes(old) | own_codes(new)):
-                self.chance += 1
-            elif why:
+            self.queries += sent.startswith(b"POST /query ")
+            self.asked_with.update(thought_of(sent) - self.same_ids.keys())
+            why, by_chance = self.differ(sent, list(replies(old)), list(replies(new)))
+            self.chance += by_chance
+            if why:
                 self.problem(why, repr(sent[:1500]), repr(old[:1500]), repr(new[:1500]))
 
-    def without_new(self, sent, answer):
-        """The answer with a word in the place of everything that may differ, and the IDs that were made up."""
-        parts, ids = [], []
+    def without_new(self, sent, head, body):
+        """The reply with a word in the place of everything that may differ, and the IDs that were made up."""
+        ids = []
 
         def id_or_word(m):
             if m[0] in self.asked_with or not is_new_id(m[0]):
                 return m[0]
             ids.append(m[0])
-            return b"(a new ID)"
+            return NEW_ID
 
-        for head, body in replies(answer):
-            head = DATE.sub(lambda m: b"\r\nDate: (now)\r\n" if is_new_date(m[1]) else m[0], head)
-            if sent.startswith(b"POST /manage ") and head.startswith(b"HTTP/1.1 200 ") and NEW_PASSWORD.fullmatch(body):
-                body = b"(a new password)"
-            timed = TIME.sub(lambda m: b"(now)" if m[0] not in self.asked_with and is_new_time(m[0]) else m[0], body)
-            # A time can be written with fewer digits, and then the length differs as well. It still has to be the body's.
-            if timed != body:
-                head = LENGTH.sub(lambda m: b"\r\nContent-Length: (right)\r\n" if int(m[1]) == len(body) else m[0], head)
-            parts += [head, ID.sub(id_or_word, timed)]
-        return b"".join(parts), ids
+        head = DATE.sub(lambda m: b"\r\nDate: " + NOW + b"\r\n" if is_new_date(m[1]) else m[0], head)
+        if head.startswith(b"HTTP/1.1 200 ") and NEW_PASSWORD.fullmatch(body) and wants_a_password(sent):
+            body = FRESH
+        timed = TIME.sub(lambda m: NOW if m[0] not in self.asked_with and is_new_time(m[0]) else m[0], body)
+        # A time can be written with fewer digits, and then the length differs as well. It still has to be the body's.
+        if timed != body:
+            head = LENGTH.sub(lambda m: b"\r\nContent-Length: " + RIGHT + b"\r\n" if int(m[1]) == len(body) else m[0], head)
+        return head + ID.sub(id_or_word, timed), ids
 
     def differ(self, sent, old, new):
-        (old_text, old_ids), (new_text, new_ids) = self.without_new(sent, old), self.without_new(sent, new)
-        if old_text != new_text:
-            return "the answers differ"
-        for a, b in zip(old_ids, new_ids, strict=True):
-            if self.same_ids.get(a, a) == b and self.back.get(b, b) == a:
+        """Why the replies on one connection aren't the same, and whether one server ran out of time or was too busy."""
+        by_chance = False
+        for a, b in zip(old, new):
+            (old_text, old_ids), (new_text, new_ids) = self.without_new(sent, *a), self.without_new(sent, *b)
+            if old_text != new_text:
+                if (own_code(*a) in BY_CHANCE) == (own_code(*b) in BY_CHANCE):
+                    return "the answers differ", by_chance
+                by_chance = True
+                if b"\r\nConnection: close\r\n" in a[0] + b[0]:
+                    return "", True  # One of them says no more here, so there's nothing to hold the rest against.
                 continue
-            if a in self.same_ids or b in self.back:
-                return "an ID stands for two"
-            self.same_ids[a], self.back[b] = b, a
-        return ""
+            for x, y in zip(old_ids, new_ids, strict=True):
+                # The same on both counts as well. Then it stands for itself from now on.
+                if self.same_ids.setdefault(x, y) != y or self.back.setdefault(y, x) != x:
+                    return "an ID stands for two", by_chance
+        return "" if len(old) == len(new) else "one of them has more replies", by_chance
 
 
 def read_answer(s):
@@ -218,7 +245,8 @@ class Both(Client):
         old, new = (read_answer(s) for s in self.open)
         # Only one of them may have been busy with another change to its users or databases. Nothing happened there, so it's asked again.
         until = time.monotonic() + self.timeout
-        while (is_busy := bool(MANAGING & own_codes(old))) != bool(MANAGING & own_codes(new)) and time.monotonic() < until:
+        self.twins.compared.busy(is_managing(old) != is_managing(new))
+        while (is_busy := is_managing(old)) != is_managing(new) and time.monotonic() < until:
             time.sleep(0.01)
             at = 0 if is_busy else 1
             self.open[at].sendall(sent[at])
@@ -282,36 +310,66 @@ def by_questions(given, compared):
     """Lets the runner ask one file of questions.
 
     A question may fail, because some can't have the reference's answer over HTTP, or need something that isn't built. What matters here is
-    that both builds said the same. But every question has to be asked, and every time something has to come back."""
+    that both builds said the same. So `ask_every_step` goes on after that, and every ask and every look at the tables has to be compared."""
     with tempfile.NamedTemporaryFile("w", suffix=".json", dir=os.environ.get("CHECK_FOLDER")) as f:
         json.dump(json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text()) | questions.OVER_HTTP, f)
         f.flush()
         ran = subprocess.run([*conformance_runner, "--file", given.here, "--target", shlex.join(map(str, adapter(given, compared))), "--codes", f.name, "--timeout", "120"], capture_output=True)
-    counts = Path(f"{compared.path}.count")
-    if counts.exists():
-        compared.done, compared.chance = json.loads(counts.read_text())
+    # Whenever the runner's program had to be started again, there's another one of these.
+    counts = collections.Counter()
+    for found in compared.path.parent.glob(f"{compared.path.name}.count*"):
+        counts.update(json.loads(found.read_text()))
+    compared.done, compared.chance = counts["done"], counts["chance"]
     said, errors = (text.decode(errors="replace") for text in (ran.stdout, ran.stderr))
     for line in said.splitlines():
         if line.startswith(NO_ANSWER):
             compared.problem(line)
-    there = len(re.findall(r"^=== ", (WORKSPACE / f"conformance/questions/{given.here}.txt").read_text(), re.M))
+    text = (WORKSPACE / f"conformance/questions/{given.here}.txt").read_text()
+    there, steps = len(re.findall(r"^=== ", text, re.M)), len(re.findall(r"^--- ask$", text, re.M))
     ended = re.search(r"^(\d+) passed, (\d+) failed(?:, (\d+) not built)?$", said, re.M)
     if not ended or ran.returncode not in (0, 1):
         compared.problem(f"the runner stopped with {ran.returncode}: {(said + errors)[-800:]}")
     elif (asked := sum(int(n or 0) for n in ended.groups())) != there:
         compared.problem(f"the runner went through {asked} questions, and there are {there}")
+    for what, wanted in ("open", there), ("ask", steps), ("dump", steps):
+        if counts[what] != wanted:
+            compared.problem(f"{counts[what]} of {wanted} were compared: {what}")
+
+
+def ask_every_step(question, target, codes, shuffle=None):
+    """In the place of the runner's own `run_question`, which leaves out the rest of a question once an answer isn't the expected one."""
+    refused, expected = target.open(question.data.schema_text, question.data.rows), conformance.run.Expected(question.data)
+    wrong = conformance.run.Wrong(f"The data set didn't load. {refused}") if refused else None
+    for step in question.steps:
+        reply, actual = target.ask(step.ask, with_ids(step.params, expected.labels)), target.dump()
+        if not wrong:
+            try:
+                conformance.run.check_reply(step, reply, expected, codes)
+                expected.follow(step, actual)
+                expected.check(actual)
+            except (conformance.run.Wrong, conformance.run.NotBuilt) as e:
+                wrong = e
+    if wrong:
+        raise wrong
+
+
+def with_ids(value, labels):
+    """What `relabel` in conformance/run.py does, also for a row whose ID nobody knows."""
+    if isinstance(value, conformance.run.Label):
+        known = labels.get(value.name, (None, value))[1]
+        return NO_ROW if isinstance(known, conformance.run.Label) else known
+    if isinstance(value, dict):
+        return {k: with_ids(v, labels) for k, v in value.items()}
+    return [with_ids(v, labels) for v in value] if isinstance(value, list) else value
 
 
 def as_runner(words):
-    """conformance/run.py, which also says when no reply came, or none that makes sense."""
+    """conformance/run.py, which asks every step, and also says when no reply came, or none that makes sense."""
     class Heard(conformance.run.Program):
-        def send(self, message):
-            try:
-                return super().send(message)
-            except conformance.run.Trouble as e:
-                print(NO_ANSWER + " ".join(str(e).split())[:800], flush=True)
-                raise
-    conformance.run.Program = Heard
+        def fail(self, why):
+            print(NO_ANSWER + " ".join(why.split())[:800], flush=True)
+            super().fail(why)
+    conformance.run.Program, conformance.run.Expected, conformance.run.run_question = Heard, questions.Pairs, ask_every_step
     return conformance.run.main(words)
 
 
@@ -320,12 +378,39 @@ def as_adapter(given):
     compared = Compared(given.adapter)
     over_http.Real = lambda program, databases, **settings: Twins(program, databases, before=given.before, compared=compared, **settings)
     sys.argv = [sys.argv[0], "--program", given.program]
-    look = compared.look
+    counts = collections.Counter()
 
-    def look_and_count(*answers):
-        look(*answers)
-        Path(f"{given.adapter}.count").write_text(json.dumps([compared.done, compared.chance]))
-    compared.look = look_and_count
+    class Counted(over_http.Target):
+        """Counts what the runner asks for, once it has an answer that was compared."""
+
+        def count(self, what, act, *words):
+            before, refused = compared.queries, None
+            try:
+                answer = act(*words)
+            except over_http.Refused as e:
+                refused = e
+            # Without any tables, there's nothing to fill or to look at.
+            if compared.queries > before or what != "ask" and not self.schema.tables:
+                counts[what] += 1
+            counts.update({"done": compared.done - counts["done"], "chance": compared.chance - counts["chance"]})
+            # The runner can kill this at any moment, and half a file would be no use to anyone.
+            half = Path(f"{given.adapter}.half-{os.getpid()}")
+            half.write_text(json.dumps(counts))
+            half.replace(f"{given.adapter}.count-{os.getpid()}")
+            if refused:
+                raise refused
+            return answer
+
+        def open(self, *words):
+            return self.count("open", super().open, *words)
+
+        def ask(self, *words):
+            return self.count("ask", super().ask, *words)
+
+        def dump(self):
+            return self.count("dump", super().dump)
+
+    over_http.Target = Counted
     over_http.main()
 
 
