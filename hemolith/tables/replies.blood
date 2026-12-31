@@ -77,7 +77,8 @@ fn keep_reply(m: Here, mut d: Desk, r: hemolith.run.SavedReply, now: i64) -> Opt
         old.push(id)
         true
     } catch { e => fail page_refusal(e) }
-    if is_bad { fail refused("damaged_reply", 0) }
+    // It's somebody else's entry, so this says nothing about the write itself.
+    if is_bad { fail refused("damaged_entry", REPLIES) }
     d.common[0].oldest = .Some(left)
     if old.is_empty() { return .None }
     let floor = old[old.len() - 1]

@@ -129,10 +129,10 @@ priv fn ask_heavy(mut s: Session, cutoff: hemolith.run.Cutoff, keep: bool) -> st
     }
 }
 
-priv fn stop_everywhere(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
-    let db = database_of([new_table("T", [int_field("n"), text_field("t")], [], .None)])?
+/// Stops [[heavy]] at each look, or at about 50 of them if there are more. `at_least` is how often it has to look, whatever it's doing.
+priv fn stop_everywhere(w: Watch, rows: u64, sort_bytes: u64, at_least: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+    let db = database_with(Options { sort_bytes, ..small() }, [new_table("T", [int_field("n"), text_field("t")], [], .None)])?
     defer db.close()
-    let rows: u64 = 3500
     many_rows(db, rows)?
     let s = db.open_session()?
     defer s.close()
@@ -140,17 +140,19 @@ priv fn stop_everywhere(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     cut_at_look(w, 0, false)
     assert ask_heavy(mut s, cutoff_of(w), false)? == "worked"
     let looks = count_in(w.looks)
-    // Once through the rows, and once through the entries of each of the two indexes.
-    assert looks >= rows / 1000 * 3
+    assert looks >= at_least
+    let tried: u64 = 0
     for by_time in [false, true] {
         for nth in 1..=looks {
+            if (nth - 1) % (looks / 50 + 1) != 0 && nth != looks { continue }
+            tried += 1
             cut_at_look(w, nth, by_time)
             let said = ask_heavy(mut s, cutoff_of(w), true)?
             let made = count_in(w.looks)
             cut_at_look(w, 0, false)
             assert said == (if by_time { "out of time" } else { "stopped" })
             assert made == (if by_time { nth } else { nth - 1 })
-            if nth % 4 == 0 { assert fingerprint(mut s)? == before }
+            if tried % 4 == 0 { assert fingerprint(mut s)? == before }
         }
     }
     assert fingerprint(mut s)? == before
@@ -159,9 +161,79 @@ priv fn stop_everywhere(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     check_all_is_well(mut s)?
 }
 
-priv fn with_stop_everywhere(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { stop_everywhere(w)? } }
+priv fn with_stop_everywhere(w: Watch, rows: u64, sort_bytes: u64, at_least: u64) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { stop_everywhere(w, rows, sort_bytes, at_least)? } }
 
-test "rebuild request: a slow change can be cut short wherever it looks, and it looks often enough" { provide { std.sys.MemFs, std.sys.Random.Fixed } { with_stop_everywhere(new_watch())? } }
+test "rebuild request: a slow change can be cut short wherever it looks, and it looks often enough" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // The sort keeps everything in memory here, so it has no reason to look. That leaves once for each thousand rows, once for each
+        // thousand of the 7,000 entries in the two indexes, and five times in between.
+        with_stop_everywhere(new_watch(), 3500, 1 << 20, 3 + 7 + 5)?
+        // Here the sort only has 2 KB, so it's on the disk all the time. It looks before each read and write: while it takes the entries, while
+        // it merges them, and while it gives them back.
+        with_stop_everywhere(new_watch(), 1800, 2048, 1_100)?
+    }
+}
+
+/// Raises the flag during the `nth` read of any file, counting from 1. 0 is never.
+priv layer CutByReading(w: Watch, nth: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if add_one(w.reads) == nth { cut_now(w, false) }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+/// Asks for a change that the saved rows won't allow, in a database that has only just been opened. Says what came of it, and how many reads
+/// it had made by then.
+priv fn ask_in_vain(w: Watch, change: hemolith.schema.Change) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let db = open("/db", Options { sort_bytes: 2048, ..small() })?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    let applied = hemolith.schema.apply(m.schema(), [change.clone()], 777)?
+    set_count(w.reads, 0)
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let done = try hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff { stop: .Some(w.stop) })
+        let reads = count_in(w.reads)
+        hemolith.run.Changes.undo()
+        hemolith.run.Changes.settle()?
+        (outcome(done), reads)
+    }
+}
+
+priv fn with_ask_in_vain(w: Watch, nth: u64, change: hemolith.schema.Change) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    set_flag(w.stop, false)
+    provide { CutByReading(w, nth) } { ask_in_vain(w, change)? }
+}
+
+/// A refusal like these can go on record, for every repeat of the write.
+test "rebuild request: a stop that comes before the rows refuse a change is what the request ends with, up to the last read" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let db = database_of([new_table("T", [int_field("n"), text_field("t"), text_field("long")], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            // Only the last two have the same `t`, so nobody knows before the end.
+            fill_table(mut s, "T", [(i + 1, [("t", .Text("${std.num.min(i, 98) + 100}")), ("long", .Text("$i".repeat(2500)))]) for i in 0u64..100])?
+            s.tidy()?
+        }
+        let w = new_watch()
+        let in_vain: Vec<(hemolith.schema.Change, str)> = [
+            (.AddUnique { table: "T", unique: hemolith.schema.NewUnique { fields: ["t"] } }, "SavedRowsClash"),
+            (.SetOptional { table: "T", field: "n", optional: false }, "DoesNotFit"),
+            (new_index("T", ["long"]), "SavedKeysTooLong"),
+        ]
+        for (change, why) in in_vain {
+            let (said, reads) = with_ask_in_vain(w, 0, change)?
+            assert said.contains(why) && reads > 5
+            for nth in 1..=reads { assert with_ask_in_vain(w, nth, change)?.0 == "stopped" }
+        }
+    }
+}
 
 /// Everything that a moment shows of `T`: each row, and the order of an index.
 priv fn all_of(m: Moment, index: u32) -> (Vec<str>, Vec<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.run.ReadError } {

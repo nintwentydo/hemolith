@@ -55,7 +55,7 @@ priv fn send_cut_within(store: MemoryStore, watch: TablesWatch, text: str, key: 
     }
     match said {
         .Ok(words) => words,
-        .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+        .Err(e) => what_became(e),
     }
 }
 
@@ -97,7 +97,7 @@ priv fn cut_everywhere(watch: TablesWatch) needs { std.sys.Random } fails { Read
                         cuts += 1
                         // Before `earlier` has answered, another copy could have worked.
                         let is_early = key.is_some() && op is .Structure | .Begin
-                        let wanted = if is_early { "nobody knows: $code" } else { "nothing changed: $code" }
+                        let wanted = if is_early { "not this time: $code" } else { "nothing changed: $code" }
                         // A short read can be done before it next looks at the clock.
                         if text == LONG_READ && what is .OutOfTime && said == whole { continue }
                         if said != wanted { dbg("$op $nth $what: $said, not $wanted") }
@@ -177,7 +177,7 @@ priv fn cut_while_replying(store: MemoryStore, watch: TablesWatch, text: str, wh
         } }
         match said {
             .Ok(bytes) => std.text.from_utf8_lossy(bytes),
-            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+            .Err(e) => what_became(e),
         }
     }
 }
@@ -220,7 +220,7 @@ priv fn write_stoppable(store: MemoryStore, text: str, key: WriteKey, ticks: vie
     provide { StoppingClock(ticks, stop, stop_at), Tables.InMemory(store) } {
         match (try change_request_once(q, key, mut known, anything) { result => std.bytes.of_str(refused_code(result)) }) {
             .Ok(bytes) => std.text.from_utf8_lossy(bytes),
-            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+            .Err(e) => what_became(e),
         }
     }
 }
@@ -260,6 +260,31 @@ test "checking a request looks at the clock and the flag as it goes" {
         }
         // It isn't worth a look for a short one.
         assert check_until(known, "select n from T where id = '${uid(1).text()}'", std.u64.MAX, std.u64.MAX) == ("fine", 0)
+    }
+}
+
+/// Working out what a list of changes does can take seconds, and it's all one call to `schema`.
+test "a long list of changes looks at the clock and the flag before each one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(std.text.join(["create table T$i (n int)" for i in 0..200u64], "; "))?
+        defer MemoryStore.release(move store)
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        let drops = std.text.join(["drop table T$i" for i in 0..200u64], "; ")
+        // With a slip after the last one, it goes through the list again to see whether something before that is wrong.
+        for (text, wanted) in [(drops.clone(), "fine"), ("$drops; alter table T0 add column n int default 1 + 1", "unknown_table")] {
+            let (said, looks) = check_until(known, text, std.u64.MAX, std.u64.MAX)
+            if said != wanted || looks < 200 { dbg("$said after $looks looks") }
+            assert said == wanted && looks >= 200
+            for at in [1u64, 2, 100, 199, looks] { assert check_until(known, text, std.u64.MAX, at) == ("time_limit", at) }
+            for at in [1u64, 2, 100, 199] { assert check_until(known, text, at, std.u64.MAX) == ("stopped", at) }
+        }
+        // The last change can be a long one. If it's time to stop by the end of it, that's the answer, and not a mistake it had. A refusal for
+        // a mistake can be saved with the write's ID, and then sending it again wouldn't help.
+        for (text, changes) in [("create table A (a int, b int); create index ix on A (a); create index ix on A (b); create table B (n int default null)", 3u64), ("drop table T0; create table B (n int default null)", 1)] {
+            assert check_until(known, text, std.u64.MAX, changes + 1).0 == "time_limit"
+            assert check_until(known, text, changes, std.u64.MAX).0 == "stopped"
+        }
     }
 }
 
@@ -329,8 +354,7 @@ test "a write that's cut short while it's checked isn't on record, so sending it
             for (words, key, wanted) in [(text.clone(), test_key(1, 1), "changed 300"), (bad.clone(), test_key(2, 2), "unknown_field")] {
                 let ticks = std.sync.Atomic.new(0u64)
                 let stop = std.sync.Atomic.new(false)
-                // Nothing has asked whether an earlier copy worked, so it can't say that nothing changed.
-                assert write_stoppable(store, words, key, ticks, stop, stop_at, until) == "nobody knows: $code"
+                assert write_stoppable(store, words, key, ticks, stop, stop_at, until) == "not this time: $code"
                 // It was the check that gave up, at its first look.
                 assert ticks.load(.Relaxed) == 1
                 // Twice, because the second one only hears what the first one did.
@@ -419,7 +443,7 @@ priv fn send_encoded(store: MemoryStore, watch: TablesWatch, text: str, encode: 
     provide { Tables.InMemory(store), WatchedTables(watch) } {
         match (try change_request(q, mut known, anything, encode)) {
             .Ok(words) => words,
-            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+            .Err(e) => what_became(e),
         }
     }
 }

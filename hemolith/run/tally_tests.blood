@@ -468,7 +468,7 @@ test "shortcuts: routes only come in batches when nothing needs to see each one"
             // A request that also changes something has other things to give up, so it never does this.
             for more in ["update Person set n = n where n = 1; $text", "$text; update Person set n = n where n = 1"] {
                 let changing = check(hemolith.query.parse(more)?, more, known, Params.new(), 0, anything)?
-                assert !new_runner(changing, PLENTY, .None)?.batches
+                assert !new_runner(changing, PLENTY, .None)?.only_reads
             }
         }
     }

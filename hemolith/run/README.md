@@ -40,8 +40,10 @@ If you want to keep the check apart from the run, use `check`, then `read` or `c
 
 - **Changes happen together or not at all.** The reply is made before the save. If
   `encode` can't make it, nothing is changed.
-- **`maybe_done` says whether anyone knows.** If it's false, the request changed
-  nothing. If it's true, the save may or may not have worked.
+- **`maybe_done` says whether anyone knows what this try did.** If it's false, this try
+  changed nothing. If it's true, the save may or may not have worked. It says nothing about
+  an earlier try with the same ID. If you never heard how that one went, keep the ID and send
+  it again.
 - **A write with an ID gets its first reply again, even if that was a refusal.** Going
   over the limit on work, memory or rows is a refusal too, so after that the app needs
   a new ID. Running out of time, being stopped and a failure of the storage aren't.
@@ -117,11 +119,13 @@ to get wrong:
   covers the whole table and the page is never full, it takes about 1.25 times as long as
   the plain way.
 - **Whatever is answered without the extra shortcuts is still answered with them.** The
-  extras are the order of ID and routes in batches, and this holds for any that's added
-  later. If a request runs short of work or memory, it starts over: without extras, then
-  without second plans, then the plain way. It skips whatever it didn't use. The extras go
-  together, so a request can lose one that was saving something because another cost too
-  much. Then it's refused as usual, though one extra alone would have been enough.
+  extras are the order of ID, routes in batches, a quick look at another table that goes on,
+  and dropping rows sooner once there are enough. A request that changes something only
+  takes the first. This holds for any extra that's added later. If a request runs short of
+  work or memory, it starts over: without extras, then without second plans, then the plain
+  way. It skips whatever it didn't use. The extras go together, so a request can lose one
+  that was saving something because another cost too much. Then it's refused as usual,
+  though the others alone would have been enough.
   So a read can do up to three times the work it's allowed, and a change up to four times.
   Its time limit still counts for all of it together. `turns.blood` has the details, and says
   how to add an extra.

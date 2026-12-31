@@ -297,6 +297,29 @@ def mixed_up(program):
             need(f"databases/{path.name} stays" in server.log(), f"it said nothing about databases/{path.name}, which it left: {server.log()}")
 
 
+def almost_made(program):
+    """The server was killed when a new database had all its files and no name yet. A command that makes another one clears those up, and
+    leaves a file that someone put beside them."""
+    with Real(program, (), slow=(150, "databases/")) as server:
+        lists = Lists(server)
+        server.start()
+        making = threading.Thread(target=lambda: server.client(timeout=60).manage("create_database", database="shop"))
+        making.start()
+        until(lambda: (server.data / "databases/1/data.new").exists(), "the first database is being made")
+        lists.keep("being made")
+        need(making.is_alive(), "it was made too fast to be caught at it, so this tests nothing")
+        making.join()
+        end(server)
+        lists.put_back("being made")
+        folder = server.data / "databases/1"
+        mark = next(folder.glob("database.*"))
+        mark.rename(folder / mark.name.replace("database.", "new."))
+        (folder / "data.new").write_text("mine")
+        ran = server.command("create-database", server.data, "other")
+        need([p.name for p in folder.iterdir()] == ["data.new"] and (folder / "data.new").read_text() == "mine", f"someone's data.new was all that should have stayed, and there's {sorted(p.name for p in folder.iterdir())}")
+        need("databases/1 stays" in ran.stderr, f"nobody said that the folder stays: {ran.stderr}")
+
+
 def old_stages(program):
     """The list has a database as being made or removed, and since then a real one has come to be in that folder."""
     with Real(program, (), slow=(150, "databases/")) as server:
@@ -390,7 +413,7 @@ def main():
     options.add_argument("--program")
     options.add_argument("--only", default="")
     given = options.parse_args()
-    checks = (newest_missing, made_by_hand, not_its_own, mixed_up, old_stages)
+    checks = (newest_missing, made_by_hand, not_its_own, mixed_up, almost_made, old_stages)
     if not any(given.only in check.__name__.replace("_", " ") for check in checks):
         sys.exit(f"nothing here is called {given.only}")
     program, problems = given.program or build(), 0

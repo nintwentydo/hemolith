@@ -34,7 +34,7 @@ pub enum Error.Kind {
     // Things in the way.
     TableInUse, TypeInUse, FieldInUse, ChoiceInUse, ChoiceInCheck,
     NumbersRanOut, SlotsRanOut,
-    /// Only from [[apply_within]] and [[first_refused]]: making the list would take more than their limit.
+    /// Only from [[apply_within]] and [[first_refused]]: making the list would take more than their limit, or `carry_on` said no.
     TooMuchWork,
     /// Only from reading or printing a value.
     BadValue(hemolith.value.Error.Kind),

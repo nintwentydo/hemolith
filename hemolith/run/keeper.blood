@@ -107,7 +107,13 @@ priv fn order_way(o: Ordering, a: Cell, b: Cell, descending: bool) -> Ordering {
     }
 }
 
+/// The fewest rows that come in before the worst of them are dropped.
+priv const FEWEST_NEW: u64 = 4
+
 /// Adds a row, and copies whatever it needs. Every so often it drops the rows that are out of the running.
+///
+/// Doing that sooner tells sooner which rows can't be wanted, and most of the time goes into rows that aren't. But it means more sorting and more
+/// copying, so it's an extra shortcut.
 priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [Cell], place: Keep, from: Mark) needs { std.sys.Clock } fails { Stop } {
     for i in 0..k.stride {
         let cell = row[i]
@@ -122,7 +128,9 @@ priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [
     k.count += 1
     hold_other(mut r, k.stride * std.mem.size_of<Cell>())?
     if order.is_empty() || k.most == std.u64.MAX { return }
-    if k.count >= k.most.saturating_mul(2).saturating_add(FIRST_ROWS) { drop_worst(mut k, p, mut r, order, place, from)? }
+    let is_soon = may_take_read_extra(r) && k.count >= k.most.saturating_add(std.num.max(k.most / 2, FEWEST_NEW))
+    if is_soon { take_extra(mut r) }
+    if is_soon || k.count >= k.most.saturating_mul(2).saturating_add(FIRST_ROWS) { drop_worst(mut k, p, mut r, order, place, from)? }
     // From here on, a row has to be better than one of these.
     if k.count == k.most && k.last is .None { k.last = .Some(worst_row(k, p, mut r, order)?) }
 }

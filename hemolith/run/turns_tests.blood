@@ -552,3 +552,95 @@ test "shortcuts: what one costs never keeps a column that can go" {
         assert least is .Some(enough) && enough > 300 && enough < 600
     }
 }
+
+priv fn feed_of(who: u64) -> str { "select at from Post where exists(author.friends where id = ${crowd_id(who)}) order by at desc, id limit 3" }
+
+test "shortcuts: a quick look goes on if it leads to few rows, and makes way if it leads to many" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Person (n int, boss references Person optional inverse staff); create table Post (author references Person inverse posts, at int);
+            create table Knows (a references Person, b references Person, between a and b inverse friends);
+            create index on Post (author, at desc); create index on Post (at desc)"]
+        // The last person has 120 staff, and they wrote the newest posts. The first has 40 friends, who all know the next one.
+        for i in 1..=800u64 { parts.push("insert into Person set id = ${crowd_id(i)}, n = $i${if i >= 680 && i < 800 { ", boss = ${crowd_id(800)}" } else { "" }}") }
+        for i in 2..=41u64 { parts.push("insert into Knows set a = ${crowd_id(1)}, b = ${crowd_id(i)}; insert into Knows set a = ${crowd_id(i)}, b = ${crowd_id(i + 1)}") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        for thousand in 0..4u64 {
+            let posts = ["insert into Post set author = ${crowd_id(i % 800 + 1)}, at = $i" for i in thousand * 1_000..thousand * 1_000 + 1_000]
+            assert say(store, std.text.join(posts, "; "), Params.new(), anything) == "changed 1000 "
+        }
+        let watch = new_watch()
+        defer end_watch(move watch)
+        for text in [
+            feed_of(1),
+            // One inside another.
+            "select n, list(at from Post where exists(author.friends where id = s.id) order by at desc, id limit 3) as l from Person as s where exists(friends where id = ${crowd_id(1)}) order by n limit 5",
+        ] {
+            let whole = went(store, watch, text, .OnlyByLead, PLENTY)?
+            let both = went(store, watch, text, .Both, PLENTY)?
+            if both.said != whole.said || both.paid != whole.paid || whole.paid <= LEAD_LOOK { dbg("$text: ${both.said} for ${both.paid}, and ${whole.said} for ${whole.paid}") }
+            // Nothing was for nothing, though it takes more than a look.
+            assert whole.said.contains("|") && both.said == whole.said && both.paid == whole.paid && whole.paid > LEAD_LOOK
+        }
+        // One in seven is on the staff. A look has time to find out that they're that many, and three of their posts turn up at once among the newest.
+        let text = "select at from Post where author.boss.id = ${crowd_id(800)} order by at desc, id limit 3"
+        let (whole, plain, both) = (went(store, watch, text, .OnlyByLead, PLENTY)?, went(store, watch, text, .PlainCutAt(PLAIN_LOOK), PLENTY)?, went(store, watch, text, .Both, PLENTY)?)
+        if both.paid > LEAD_LOOK + PLAIN_LOOK { dbg("${both.said} for ${both.paid}, ${whole.paid} from the staff and ${plain.paid} from the newest") }
+        assert whole.said == "at | 3998 | 3997 | 3996" && plain.said == whole.said && both.said == whole.said
+        assert whole.paid > LEAD_LOOK + PLAIN_LOOK && plain.paid <= PLAIN_LOOK
+        assert both.paid <= LEAD_LOOK + PLAIN_LOOK
+    }
+}
+
+/// Whether every limit that's enough without extra shortcuts is enough with them, and gives the same. It tries those around the least that's enough,
+/// and many between nothing and twice as much. Gives how often a run with them fell short, and the request started over.
+priv fn compare_limits(store: MemoryStore, watch: TablesWatch, text: str, most: u64, code: str, limits: u64 -> Limits) -> u64 needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let whole = going(store, watch, text, .WithoutExtras, PLENTY).0
+    let (low, high) = (0u64, most)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if going(store, watch, text, .WithoutExtras, limits(middle)).0 == code { low = middle } else { high = middle }
+    }
+    let tried: Vec<u64> = [high.saturating_sub(30) + i for i in 0..60u64]
+    for i in 0..120u64 { tried.push(high * i / 60) }
+    let saved: u64 = 0
+    for n in tried {
+        let (before, now) = (going(store, watch, text, .WithoutExtras, limits(n)).0, going(store, watch, text, .Both, limits(n)).0)
+        if before != code && now != before { dbg("$text with $n: $now, not $before") }
+        assert before == code || now == before
+        assert now == whole || now == code
+        if now == whole && went(store, watch, text, .Both, limits(n))?.said == code { saved += 1 }
+    }
+    saved
+}
+
+test "shortcuts: a limit that's enough without the extra ones is enough with them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        // One person of 32 wrote everything. So the search starts from few rows and leads to all of them, and the newest three are there at once.
+        let parts: Vec<str> = ["create table Person (n int unique); create table Post (author references Person inverse posts, at int); create index on Post (at desc)"]
+        for i in 1..=32u64 { parts.push("insert into Person set id = ${crowd_id(i)}, n = $i") }
+        for i in 0..2_048u64 { parts.push("insert into Post set author = ${crowd_id(1)}, at = $i") }
+        parts.push("create table T (n int, words text)")
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        // Each of these is better than all before it, and it takes a long look to see that. So dropping rows sooner costs more here.
+        for ten in 0..5u64 {
+            let rows = ["insert into T set n = $i, words = '${"a".repeat(20_000)}${99 - i}'" for i in ten * 10..ten * 10 + 10]
+            assert say(store, std.text.join(rows, "; "), Params.new(), anything) == "changed 10 "
+        }
+        let by_one = "select at from Post where author.n = 1 order by at desc, id limit 3"
+        assert went(store, watch, by_one, .Both, PLENTY)?.took_extra
+        let looked = compare_limits(store, watch, by_one, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })?
+        let (dropped, held) = (0u64, 0u64)
+        for text in ["select n from T order by words limit 1", "select n, words from T order by words limit 8", "select n from T order by words, n desc limit 12"] {
+            assert went(store, watch, text, .Both, PLENTY)?.took_extra
+            dropped += compare_limits(store, watch, text, 1_000_000, "work_limit", { work => Limits { work, ..PLENTY } })?
+            held += compare_limits(store, watch, text, 16_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })?
+        }
+        // Otherwise this proves nothing.
+        if looked < 5 || dropped < 5 { dbg("$looked looks that went on fell short, $dropped sorts ran out of work, and $held ran out of memory") }
+        assert looked >= 5 && dropped >= 5
+    }
+}

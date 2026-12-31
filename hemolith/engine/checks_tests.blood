@@ -159,7 +159,7 @@ priv layer StopsReading(count: std.sync.Atomic<u64>, after: u64): std.sys.Fs nee
     ..
 }
 
-priv fn check_until(e: Engine, count: std.sync.Atomic<u64>, after: u64) -> Vec<Checked> needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
+priv fn check_until(e: Engine, count: std.sync.Atomic<u64>, after: u64) -> Vec<Checked> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     // A direct read has to go through the same disk, or it would still work after this one stops.
     provide { StopsReading(count, after), hemolith.direct.Disk.Plain } { e.check_databases(.None)? }
 }
