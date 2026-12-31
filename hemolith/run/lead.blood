@@ -269,6 +269,7 @@ priv fn start_lead(p: Plan, mut r: Runner, n: u32, table: u32, lead: Lead) -> bo
             return false
         }
     }
+    go_on_if_few(mut r, table, found.len())?
     let cutoff = r.cutoff
     let compared: u64 = 0
     found.sort_unstable_by { a, b =>
@@ -312,6 +313,10 @@ priv fn start_each(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32, each: Ea
         r.states[i].members.push(Member { number: spot.number, id: spot.id })
         count_buffers(mut r, n)?
         if r.states[i].members.len() > most { return false }
+    }
+    if p.loops[each.from.to_u64()].source is .Table(there) {
+        let found = r.states[i].members.len()
+        go_on_if_few(mut r, there, found)?
     }
     reset(mut r, n, table, .InHand)
     r.states[i].led = .ByEach

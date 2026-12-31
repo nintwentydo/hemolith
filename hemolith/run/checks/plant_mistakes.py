@@ -209,8 +209,14 @@ MISTAKES = [
      "c.lead_effort = c.lead_effort.saturating_add(units)", "c.lead_effort = std.num.min(c.lead_effort + units, MOST_LEAD_EFFORT - 1)"),
     ("finding a row's place can't be cut short", "keeper.blood",
      "    let cost = new_sort_cost(r)\n    new.sort_unstable_by", "    let cost = SortCost { most: std.u64.MAX, cutoff: Cutoff {}, ..new_sort_cost(r) }\n    new.sort_unstable_by"),
-    ("a way that's likely better still gets a quick look first", "turns.blood",
-     "    if is_likely && !r.wary { t.looking = false }\n", ""),
+    ("a search that leads to few rows loses its quick look", "turns.blood",
+     "    if more == 0 || found > share_of(mut r, table, FEW, 0)? { return }\n", "    if more >= 0 { return }\n"),
+    ("a search that leads to most of a table goes on without letting the plain way look", "turns.blood",
+     "    if more == 0 || found > share_of(mut r, table, FEW, 0)? { return }\n", "    if more == 0 { return }\n"),
+    ("a look that became a turn costs the request nothing extra", "turns.blood",
+     "        t.given += r.look.got\n", ""),
+    ("a look inside another one ends the outer one", "turns.blood",
+     "    r.look = t.outer\n", ""),
 ]
 
 # The tests that have to notice. Most mistakes show in what a request says.
