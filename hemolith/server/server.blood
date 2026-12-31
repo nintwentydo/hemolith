@@ -191,7 +191,7 @@ priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 /// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use.
 ///
 /// **If something still can't stop, this doesn't return.** A request that waits for a disk that doesn't answer is one. Five seconds after
-/// everything was told to stop, the log says what it was, and the program ends with an error. See `ending.blood`.
+/// everything was told to stop, the log says what it was, and the program ends with 1. See `ending.blood`.
 ///
 /// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`.
 pub fn serve(settings: Settings)
@@ -222,8 +222,9 @@ pub fn serve(settings: Settings)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let writer = fork { write_lines(shared.log, shared.started) }
-        let upkeep = fork { keep_up(shared) }
+        // Before anything that can wait for a disk.
         let ending = fork { see_it_end(shared) }
+        let upkeep = fork { keep_up(shared) }
         for _ in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
         // Blood starts a thread once a processor is free, and long queries can keep them all busy. After it has

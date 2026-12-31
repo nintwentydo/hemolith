@@ -221,9 +221,11 @@ If the caches of all the databases could take more than the computer or the cont
 
 `SIGTERM` or Ctrl-C stops it. It lets running requests finish for up to 10 seconds (`stop_time_ms`), closes every database and ends with 0.
 
-If a disk doesn't answer, it doesn't wait for ever. The log says what the server is still waiting for, and then it ends with 1. That's up to 5 seconds after the requests' time is up, or 20 seconds later if the disk hangs while the databases close. It's as safe as a crash: every write that was answered as saved is saved. A write that got no answer may be saved or not, so send it again with the same write ID.
+If a disk doesn't answer, it doesn't wait for ever. The log says what the server is still waiting for, and then it ends with 1. That's about 5 seconds after the requests' time is up. If the disk hangs while the databases close, it's about 20 seconds, and one more for each database. A query that's in the middle of a long calculation can be cut off like this too.
 
-A service manager has to allow for that. With systemd, set `TimeoutStopSec` to at least 40.
+It's as safe as a crash: everything that was answered as saved is saved. A change that got no answer may be saved or not. Sending a write again is safe if it has the same write ID. For anything else, look first.
+
+A service manager has to allow for all that. With systemd and up to 20 databases, `TimeoutStopSec=60` is enough. If Linux itself is waiting for the disk, the program can stay around until the disk answers, and not even `kill -9` ends it.
 
 ## If something goes wrong with a database
 
@@ -231,7 +233,7 @@ One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the server's log says why. The server tries again after 1, 10 and 60 seconds, then leaves it until the next start.
 - **Its disk fails while it's running.** The server closes it and opens it again by itself. A write that was cut off gets an error with `"maybe_done": true`. Send it again with the same write ID to find out what happened. It won't happen twice.
-- **Its disk doesn't answer at all.** Linux can't tell a disk to give up, so a request that waits for it waits as long as the disk does, whatever its time limit. Those requests can hold at most three quarters of the places that requests run in, so the other databases carry on. New requests to that database soon get `too_busy`.
+- **Its disk doesn't answer at all.** Linux can't tell a disk to give up, so a request that waits for it waits as long as the disk does, whatever its time limit. Those requests can hold 48 of the 64 places that requests run in, so the other databases carry on. New requests to that database soon get `too_busy`.
 
 The users, the roles and the list of databases are in a small database of their own. If its disk fails, logins and queries carry on, and changes to users and databases are refused with `not_saved` until it works again. The server can't start without it.
 

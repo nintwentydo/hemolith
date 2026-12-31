@@ -147,13 +147,15 @@ priv fn wait_for_room(mut out: Out, log: Log) -> bool needs { std.sys.Clock, std
 priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs { std.sys.Clock, std.sys.Poll } {
     loop {
         // An error counts as ready, and the write finds out what it is.
-        if (std.sys.Poll.wait(mut poll, mut out.events, .Some(LOG_PAUSE_MS.to_u64() * MS)) ?? 1) > 0 { return true }
+        let is_ready = (std.sys.Poll.wait(mut poll, mut out.events, .Some(LOG_PAUSE_MS.to_u64() * MS)) ?? 1) > 0
+        // Also when it's ready. A slow reader of a full log could take many seconds otherwise.
         if log.ended.load(.Acquire) {
             let now = std.sys.Clock.now()
             let until = out.until ?? now + LOG_LAST_MS * MS
             out.until = .Some(until)
             if now >= until { return false }
         }
+        if is_ready { return true }
     }
 }
 
