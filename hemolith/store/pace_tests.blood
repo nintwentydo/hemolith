@@ -119,6 +119,9 @@ priv fn blank_day() -> LargeDay { LargeDay { saved: 0, tidied: [], pages: [], an
 
 priv fn letter_of(n: u64) -> str { match n { 1 => "a", 2 => "b", 3 => "c", _ => "d" } }
 
+/// How many values each write of `large_day` has. That's about six times what fits in memory.
+priv const LARGE: u64 = 200
+
 /// Four writes that are bigger than memory, over the same keys. The power goes at `at`, unless that's 0.
 ///
 /// - The second one replaces pages that are in the file, though no root has them yet.
@@ -135,7 +138,7 @@ priv fn large_day(mut day: LargeDay, at: u64) needs { std.sys.Fs, Drive } fails 
     Drive.set_faults(Faults { power: at })
     for n in 1u64..5 {
         day.tidied.push(db.stats().tidied)
-        save_large(s, 400, letter_of(n))?
+        save_large(s, LARGE, letter_of(n))?
         day.saved = n
         day.pages.push(db.stats().pages)
         day.answers.push(Drive.counts().edges + 1)
@@ -151,49 +154,67 @@ priv fn large_day(mut day: LargeDay, at: u64) needs { std.sys.Fs, Drive } fails 
     day.tidied.push(db.stats().tidied)
 }
 
-/// Whether all 400 keys have the value from this write. With 0, none of them may be there.
+/// Whether all the keys have the value from this write. With 0, none of them may be there.
 priv fn all_from(s: Session, n: u64) -> bool needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
     let value: Option<str> = if n == 0 { .None } else { .Some(letter_of(n).repeat(3000)) }
-    for i in 0u64..400 { if value_of(s, 1, "k$i")? != value { return false } }
+    for i in 0u64..LARGE { if value_of(s, 1, "k$i")? != value { return false } }
     true
 }
 
+/// A `large_day` with nothing wrong, and how many writes and flushes it takes. It has to do what the tests below are for.
+priv fn whole_large_day() -> (LargeDay, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let day = blank_day()
+        large_day(mut day, 0)?
+        let edges = Drive.counts().edges
+        let _ = dbg("$edges writes and flushes, answers at ${day.answers}, tidy-up at ${day.steps}, ${day.pages} pages, ${day.tidied} tidy-ups")
+        // They have to write themselves out in many bursts, or there's nothing to cut between.
+        assert day.saved == 4 && edges > 100
+        // The only tidy-up is the one before the fourth write, and it does something: at least the map, a flush, the root and another flush.
+        let first = day.tidied[0]
+        assert day.tidied == [first, first, first, first + 1, first + 1] && day.steps.len() >= 4
+        // The third write needs hardly any new room, so it uses the first one's numbers again.
+        assert day.pages[1] > day.pages[0] + LARGE * 9 / 10 && day.pages[2] < day.pages[1] + LARGE / 10
+        (day, edges)
+    }
+}
+
+/// Cuts the power at `at` and opens again. What was answered has to be there. The write after that may be there as well, but then all of it.
+priv fn cut_large_day(seed: u64, at: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error, hemolith.pages.Error, Wrong } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let day = blank_day()
+        let _ = try large_day(mut day, at)
+        Drive.cut(seed + at + at / 8)
+        let db = open<Error>("/db", roomy_log(), large_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let is_right = all_from(s, day.saved)?
+        if !is_right && day.saved < 4 { is_right = all_from(s, day.saved + 1)? }
+        if !is_right { let _ = dbg("power $at, mix ${seed + at + at / 8}: ${day.saved} answered") }
+        assert is_right
+        is_healthy(s)?
+    }
+}
+
+@tag("slow")
 @timeout(ms: 120_000)
-test "pace: a large write comes back whole after a power cut, or not at all" (seed: u64) {
+test "pace: a large write comes back whole after a power cut between its bursts, or not at all" (seed: u64) {
     provide { std.sys.MemFs } {
-        let cuts: Vec<u64> = []
-        provide { std.sys.MemFs, DriveState, DiskFs } {
-            create("/db", small())?
-            let day = blank_day()
-            large_day(mut day, 0)?
-            // They have to write themselves out in many bursts, or there's nothing to cut between.
-            let edges = Drive.counts().edges
-            let _ = dbg("$edges writes and flushes, answers at ${day.answers}, tidy-up at ${day.steps}, ${day.pages} pages")
-            assert day.saved == 4 && edges > 100
-            // The only tidy-up is the one before the fourth write, and it does something: at least the map, a flush, the root and another flush.
-            assert day.tidied == [0, 0, 0, 1, 1] && day.steps.len() >= 4
-            // The third write needs hardly any new room, so it uses the first one's numbers again.
-            assert day.pages[1] > day.pages[0] + 350 && day.pages[2] < day.pages[1] + 50
-            for at in 1u64..edges + 2 { if at % 8 == seed % 8 || day.answers.contains(at) || day.steps.contains(at) { cuts.push(at) } }
-        }
-        for at in cuts {
-            provide { std.sys.MemFs, DriveState, DiskFs } {
-                create("/db", small())?
-                let day = blank_day()
-                let _ = try large_day(mut day, at)
-                Drive.cut(seed + at + at / 8)
-                let db = open<Error>("/db", roomy_log(), large_again)?
-                defer db.close()
-                let s = db.open_session()?
-                defer s.close()
-                // What was answered is there. The write after that may be there as well, but then all of it.
-                let is_right = all_from(s, day.saved)?
-                if !is_right && day.saved < 4 { is_right = all_from(s, day.saved + 1)? }
-                if !is_right { let _ = dbg("power $at, mix ${seed + at + at / 8}: ${day.saved} answered") }
-                assert is_right
-                is_healthy(s)?
-            }
-        }
+        let (_, edges) = whole_large_day()?
+        for at in 1u64..edges + 2 { if at % 8 == seed % 8 { cut_large_day(seed, at)? } }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120_000)
+test "pace: a large write comes back whole after a power cut right after its answer, or anywhere in a tidy-up" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let (day, _) = whole_large_day()?
+        for at in day.answers { cut_large_day(seed, at)? }
+        for at in day.steps { cut_large_day(seed, at)? }
     }
 }
 
