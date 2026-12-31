@@ -152,7 +152,7 @@ priv fn reason(move r: Runner) -> Error {
 
 /// Runs a request that changes something: all of it, or none. It fails with `SchemaChanged` before it
 /// does anything if the structure isn't the one that `ready` was checked against. [[change_request]]
-/// deals with that, and says what `encode` is for.
+/// says what to do then, and what `encode` is for.
 pub fn change<T>(ready: Ready, limits: Limits, encode: (move Done) -> Option<T>) -> T needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } { change_until(ready, limits, .None, encode)? }
 
 priv fn change_until<T>(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, encode: (move Done) -> Option<T>) -> T needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
