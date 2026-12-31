@@ -12,7 +12,7 @@
 // else in that pool is freed.
 namespace hemolith.server
 
-/// The one thing that the server asks of the C library itself, because Blood has no way to do it. [[serve]] needs it. So
+/// The one thing that the server asks of the C library itself, because Blood has no way to do it. [[get_ready]] needs it. So
 /// `provide` it in `main`, and allow it in the manifest with `allow_ffi: true`. [[get_ready]] needs it too.
 ///
 /// **Nothing else should call it.** The C library doesn't expect its limits to change once a program has several threads.
@@ -52,7 +52,7 @@ priv const OWN_PIECE_BYTES: i32 = 33_554_432
 /// Limits how much freed memory the C library keeps. False if it won't. `set` is [[set_limit]].
 ///
 /// **Call it before the first thread starts.** The limits can't be set safely after that. Blood can set two of them
-/// by itself, but not any more once [[serve]] has asked how many threads there can be.
+/// by itself, but not any more once [[get_ready]] has asked how many threads there can be.
 priv fn limit_kept_memory(set: |i32, i32| -> i32) -> bool {
     set(M_ARENA_MAX, POOLS) != 0 && set(M_TRIM_THRESHOLD, KEPT_IN_EACH_BYTES) != 0
         && set(M_TOP_PAD, LEFT_IN_EACH_BYTES) != 0 && set(M_MMAP_THRESHOLD, OWN_PIECE_BYTES) != 0

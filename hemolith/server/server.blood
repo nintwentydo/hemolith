@@ -145,7 +145,7 @@ pub shareable service Database {
     ///
     /// **One thread of its own makes every call, one at a time.** The thread starts before the server listens, and
     /// calls this straight away. When the server stops, the last request ends, then this is called once more, and
-    /// then [[serve]] returns. Nothing uses the database after that.
+    /// then [[serve_ready]] returns. Nothing uses the database after that.
     ///
     /// **Requests go on while it runs, however long it takes.** Stopping waits for it, and so does giving back the
     /// memory that requests have freed.
@@ -167,7 +167,7 @@ pub struct StartError { pub message: str }
 priv const TURNING_AWAY: u64 = 4
 /// Those, the one that calls `upkeep`, the one that writes the log, and the one that ends the program when stopping takes too long.
 priv const OTHER_THREADS: u64 = TURNING_AWAY + 3
-/// The one that calls [[serve]], and room for the ones that the program around it has, such as those that look after the databases.
+/// The one that calls [[serve_ready]], and room for the ones that the program around it has, such as those that look after the databases.
 priv const THREADS_BESIDES: u64 = 12
 
 /// What every connection shares.
