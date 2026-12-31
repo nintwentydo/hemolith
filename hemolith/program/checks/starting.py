@@ -161,7 +161,8 @@ def many(base, program):
 def one_start(base, program, passwords, n, how=signal.SIGKILL):
     """How long until it listens, how long until every database can be used, and the most memory it had by then."""
     folder = base / f"start-{n}"
-    shutil.copytree(base / "many", folder)
+    # As fast as the file system can: these are about a gigabyte, and there are many starts.
+    subprocess.run(["cp", "-r", "--reflink=auto", base / "many", folder], check=True)
     server = Real(program, there=(folder, passwords), cache_mb=8, log_mb=4)
     try:
         began = time.monotonic()
@@ -192,6 +193,8 @@ def twenty(base, program, against):
     for n in range(TIMES):
         for name, which in programs if n % 2 else reversed(programs):
             found[name].append(one_start(base, which, passwords, f"{n}-{name[:4].strip()}"))
+            listened, took, most = found[name][-1]
+            print(f"  {name}: listened after {listened * 1000:.0f} ms, open after {took * 1000:.0f} ms, {most:.0f} MB", flush=True)
     # The server makes room for 3 files for each connection, 144 more, 4 for each database and 48 more databases. That has to be enough.
     few = base / "few-files"
     few.write_text(f"#!/bin/sh\nexec prlimit --nofile={3 * 200 + 144 + 4 * (MANY + 48) + 40} {program} \"$@\"\n")
