@@ -92,7 +92,7 @@ priv fn heard(status: u16, e: hemolith.wire.Error) -> Outcome {
 /// first. `hemolith/wire/README.md` says which.
 priv fn is_soon(status: u16, code: str) -> bool {
     (status == 408 || status == 503) && code != "broken_answer" && code != "not_saved" && code != "ids_run_out" && code != "random_failed"
-        && code != "no_users"
+        && code != "no_users" && code != "lost_request"
 }
 
 /// Whether sending the same write again would tell what became of it. After these it would only get the same
