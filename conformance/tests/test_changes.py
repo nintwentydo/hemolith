@@ -154,6 +154,15 @@ class Comparing(unittest.TestCase):
         code, out = run("--count", "40", "--quiet", "--seed", "5")
         self.assertEqual((code, out), (0, ""))
 
+    def test_a_default_past_int_can_be_written_again(self):
+        """9223372036854775808 can't be read without its point, and int ends just below it."""
+        for default in ("9223372036854775808.0", "-9223372036854775809.0", "9223372036854775807.0", "-9223372036854775808.0", "5.0", "5.5"):
+            for change in ("type decimal(1)", "type decimal(2)", "set optional") + (("type decimal(0)",) if default.endswith(".0") else ()):
+                made = case(f"alter table Item alter column n {change}", f"insert into Item set id = '{generate.row_id(9)}', m = 1", schema=f"create table Item (n decimal(1) default {default}, m int)", rows={})
+                with self.subTest(default, change=change):
+                    asked, _ = Checks().check(made)
+                    self.assertEqual([one.code for one in asked], [None, None])
+
     def test_a_program_with_a_mistake_is_noticed(self):
         """The program is the reference with one planted mistake. The requests are ones that mistake changes."""
         for name, *requests in [

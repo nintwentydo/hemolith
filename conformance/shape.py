@@ -364,8 +364,9 @@ class Shape:
 
 
 def fewest_digits(number):
-    """A default that has changed type, such as 5.00, in a way the new type can hold."""
+    """A default that has changed type, such as 5.00, in a way the new type can hold. A whole number that's too big for an int needs its
+    point, because without one it can't be read."""
     value = Fraction(number)
     if value.denominator == 1:
-        return str(value.numerator)
+        return str(value.numerator) + ("" if -2**63 <= value < 2**63 else ".0")
     return number.rstrip("0")
