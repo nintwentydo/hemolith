@@ -949,14 +949,20 @@ def log_limits(program):
         check(server.stop() == 0 and not server.odd_lines(), f"it said {server.odd_lines()}")
         server.settings["log_mb"] = 16_385
         server.begin()
-        check(server.process.wait(60) == 1 and "log_mb" in server.log() and "16384" in server.log(), f"with log_mb=16385 it said {server.log()}")
+        until = time.monotonic() + 60
+        while server.alive() and not server.find_port() and time.monotonic() < until:
+            time.sleep(0.02)
+        check(server.process.poll() == 1 and "log_mb" in server.log() and "16384" in server.log(), f"with log_mb=16385 it ended with {server.process.poll()} and said {server.log()}")
     with Real(program, disk_mb=150, log_mb=1024) as server:
         server.start()
         c = server.client(timeout=60)
         make(c)
         for part in range(4):
-            fill(c, 100)
+            code = refusal(fill, c, 100)
+            check(code is None, f"on a disk of 150 MB, after {part} times 100 MB of changes, a write was refused with {code}")
             look(c, f"on a disk of 150 MB, after {part + 1} times 100 MB of changes,")
+            if code:
+                break
         room = subprocess.run(["nsenter", "--preserve-credentials", "-U", "-m", "-t", str(server.process.pid), "df", "--output=pcent", str(server.data)], capture_output=True, text=True)
         check(int(room.stdout.split()[-1].rstrip("%")) > 90, f"the disk never got full, so this shows nothing: {room}")
         check(server.stop() == 0, "it didn't stop")
