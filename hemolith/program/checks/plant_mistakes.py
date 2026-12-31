@@ -36,6 +36,7 @@ def cuts(words):
 # Blood's own tests, for what can't be brought about from outside.
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
 TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
+FOLDERS = ("blood", "test", "hemolith/engine", "-k", "folders:")
 USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
 
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice. Several pieces of code go in tuples,
@@ -75,9 +76,20 @@ MISTAKES = [
     ("a file or a link where a database's folder should be is followed or deleted", E + "folders.blood",
      "    if there.kind != .Dir {", "    if false {", ("old_list.py", "--only", "not its own")),
     ("a file that someone put beside a database's own goes with it", E + "folders.blood",
-     "        for name in hemolith.store.FILES { if name != \"data.new\" || !has_had_name { delete_file(\"$folder/$name\")? } }\n", "        std.sys.Fs.remove_tree(folder) catch { why => fail disk_error(why) }\n        return .None\n", ("old_list.py", "--only", "not its own")),
+     "        for name in hemolith.store.FILES { if is_own_file(folder, name, has_had_name)? { delete_file(\"$folder/$name\")? } }\n", "        std.sys.Fs.remove_tree(folder) catch { why => fail disk_error(why) }\n        return .None\n", ("old_list.py", "--only", "not its own")),
     ("someone's file goes because it has the name of one that the server uses", E + "folders.blood",
-     "if name != \"data.new\" || !has_had_name {", "if true {", ("old_list.py", "--only", "mixed up")),
+     "    if has_had_name { return name != \"data.new\" }\n", "    if has_had_name { return true }\n", ("old_list.py", "--only", "mixed up")),
+    ("someone's file beside an unfinished database goes because of its name", E + "folders.blood",
+     "    is_plain_file(path)? && (hemolith.store.starts_as_own(path, name) catch { why => fail own_error(why) })\n", "    is_plain_file(path)?\n", FOLDERS),
+    ("any file called data.new counts as the server's", S + "open.blood",
+     "        \"data\" | \"data.new\" => b.len >= 8 && std.bytes.load_u64_le(b, 0) == hemolith.pages.MAGIC,\n", "        \"data.new\" => true,\n        \"data\" => b.len >= 8 && std.bytes.load_u64_le(b, 0) == hemolith.pages.MAGIC,\n", FOLDERS),
+    ("any log counts as the server's", S + "open.blood",
+     "b.len >= 8 && std.bytes.load_u32_le(b, 4) == hemolith.log.MAGIC", "b.len >= 8", FOLDERS),
+    ("someone's lock counts as the server's", S + "open.blood", "        _ => false,\n    }\n}\n\n/// How much of a file", "        _ => true,\n    }\n}\n\n/// How much of a file", FOLDERS),
+    ("someone's file called sort goes after a load that never finished", E + "folders.blood",
+     "        delete_file(\"$folder/${sort_name(d.id)}\")?\n", "        delete_file(\"$folder/${sort_name(d.id)}\")?\n        delete_file(\"$folder/sort\")?\n", FOLDERS),
+    ("the file that a load sorts in is never cleared up", E + "folders.blood", "        delete_file(\"$folder/${sort_name(d.id)}\")?\n", "", FOLDERS),
+    ("half-made files are taken for someone else's", S + "open.blood", "    if is_blank { return true }\n", "    if is_blank { return false }\n", FOLDERS),
     ("links are deleted as if the server had made them", E + "folders.blood", "    there.kind == .File\n", "    there.kind != .Dir\n", ("old_list.py", "--only", "mixed up")),
     ("a folder that's a mix of two databases is used and deleted", E + "folders.blood",
      "        if found.is_some() || !is_plain_file(", "        if !is_plain_file(", ("old_list.py", "--only", "mixed up")),

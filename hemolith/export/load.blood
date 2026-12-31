@@ -27,12 +27,19 @@ priv fn check_all_files(folder: str) -> Manifest needs { std.sys.Fs } fails { Er
 ///
 /// `memory` is about how many bytes to sort in memory at once.
 pub fn load(folder: str, into: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    load_sorting_in(folder, into, options, memory, "$into/${hemolith.tables.SORT_FILE}")?
+}
+
+/// The same, and `sort_file` is where to make the file to sort in. A crash can leave that one behind, so give it a path that you'd know
+/// again and that nobody else would use.
+pub fn load_sorting_in(folder: str, into: str, options: hemolith.tables.Options, memory: u64, sort_file: str) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let m = check_all_files(folder)?
     let schema = schema_in(folder, m)?
     // Making a database starts over from a half-made one, and that would overwrite these.
     let there = database_files(into)
     if !there.is_empty() { fail trouble(.Exists, "", 0, "There's already something at ${there[0].path}.") }
     let new = hemolith.tables.NewDatabase.create(into, options) catch { e => fail database_trouble(e) }
+    new.sort_in(sort_file)
     let done = try fill(new, folder, m, schema, memory)
     new.close()
     done?

@@ -819,6 +819,13 @@ def has_its_files(journal, seen):
 
 def check_leftovers(server, export):
     """Kills one more load, so that there are files of a database that never was. The next load has to remove them, and nothing else."""
+    for theirs in ((), ("sort", "data.new", "notes.txt")):
+        leave_one(server, export, theirs)
+    print("leftovers: gone at the next load, and someone else's files stayed")
+
+
+def leave_one(server, export, theirs):
+    """`theirs` are files that someone puts beside what the killed load left. Some have a name that Hemolith uses, or used."""
     folder = server.data / "databases"
     before = {p.name for p in folder.iterdir()}
     process = subprocess.Popen([server.program, "load", str(server.data), "never", str(export)], stderr=subprocess.DEVNULL)
@@ -832,14 +839,23 @@ def check_leftovers(server, export):
         check(False, "the load ended before it could be killed")
         return
     check(left, "a load that was killed left nothing, so this shows nothing")
-    works(server, "load", server.data, "next", export)
+    # It had its `data` by then, so it was done with `data.new`.
+    for name in theirs:
+        for each in left:
+            (folder / each / name).write_text("mine")
+    said = works(server, "load", server.data, "next", export)
     names = [n for n in works_text(server, "databases", server.data).split("\n") if n]
+    if theirs:
+        for each in left:
+            has = {p.name: p.read_bytes() for p in (folder / each).iterdir()} if (folder / each).exists() else {}
+            check(has == {name: b"mine" for name in theirs}, f"beside what a killed load left were {theirs}, and now there's {sorted(has)}")
+            check(f"databases/{each} stays" in said, f"nothing says that databases/{each} is still there: {said}")
+            shutil.rmtree(folder / each, ignore_errors=True)
     there = {p.name for p in folder.iterdir()}
     check(not left & there, f"a load left what an earlier one didn't finish: {sorted(left & there)}")
     check(len(there) == len(names), f"there are {len(names)} databases, and the folders are {sorted(there)}")
     works(server, "remove-database", server.data, "next")
     check(len(list(folder.iterdir())) == len(names) - 1, "a removed database left its folder")
-    print("leftovers: gone at the next load")
 
 
 def check_naming(server, export, rng, times):

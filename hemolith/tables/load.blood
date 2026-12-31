@@ -62,8 +62,8 @@ impl Show for LoadError {
     fn show(e: Self, mut s: str) { match e { .Failed { error } => s.push("$error"), .Refused { why } => s.push("$why") } }
 }
 
-/// The file to sort in, in the database's folder. It only has this name for a moment, but a crash can come in that moment. So whoever
-/// deletes a database's files deletes this one too.
+/// The file to sort in, in the database's folder, unless [[NewDatabase.sort_in]] says another. It only has its name for a moment, but a
+/// crash can come in that moment.
 pub const SORT_FILE: str = "sort"
 
 /// Every file that a database can have in its folder, finished or not.
@@ -77,15 +77,19 @@ pub fn file_names() -> Vec<str> {
 priv const FILL: u64 = 90
 
 /// The files of a new database, before there's anything in them. They aren't a database until a load has finished.
-pub linear struct NewDatabase { priv store: hemolith.store.Store, priv folder: str }
+pub linear struct NewDatabase { priv store: hemolith.store.Store, priv sort_file: str }
 
 /// Makes the files in `folder`, making the folder too if it isn't there. It refuses a folder that has a database in it already, or
 /// what's left of a load that stopped.
 pub fn NewDatabase.create(folder: str, options: Options) -> NewDatabase needs { std.sys.Fs } fails { Error } {
     hemolith.store.create(folder, options.store) catch { e => fail store_error(if is_no_room(e) { hemolith.store.Error.DiskFull } else { e }) }
     let store = open_store(folder, options.store)?
-    NewDatabase { store: move store, folder: folder.clone() }
+    NewDatabase { store: move store, sort_file: "$folder/$SORT_FILE" }
 }
+
+/// Where to make the file to sort in. After a crash, whoever clears up can only know that it's not somebody else's if nobody else could
+/// have thought of its name.
+pub fn NewDatabase.sort_in(mut n: NewDatabase, path: str) { n.sort_file = path.clone() }
 
 /// While the files are being made, a full disk comes back as trouble with a page.
 priv fn is_no_room(e: hemolith.store.Error) -> bool { e is .Page { error: hemolith.pages.Error.Disk { kind: .Other { code }, .. } } && code == std.os.ENOSPC }
@@ -143,7 +147,7 @@ priv fn sort_failure(e: hemolith.sort.Error) -> LoadError {
 pub fn NewDatabase.start(n: NewDatabase, move schema: hemolith.schema.Schema, past: Past, memory: u64) -> Loading from { n } needs { std.sys.Fs } fails { LoadError } {
     check_past(past)?
     let plan = Plan.of(1, schema)
-    let sort_file = "${n.folder}/$SORT_FILE"
+    let sort_file = n.sort_file.clone()
     let sorter = Vec.new_linear<hemolith.sort.Sorter>()
     let s = n.store.open_session() catch { e => { drop_sorters(move sorter); fail store_failure(e) } }
     let w = s.begin() catch { e => { drop_sorters(move sorter); s.close(); fail store_failure(e) } }

@@ -1,0 +1,64 @@
+/// The server only deletes files that it made, whatever else is in the folder with them.
+namespace hemolith.engine
+
+/// How far a database got before the server was killed.
+@derive(Copy, Eq, Show)
+priv enum Reached { Folder, HalfTheFiles, AllFiles }
+
+/// Leaves a database behind that never got a name, with files that someone put in its folder. Gives back their names.
+priv fn never_finished(server: str, reached: Reached, theirs: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, std.sys.IoError, hemolith.tables.Error } {
+    let e = new_server(server)?
+    defer e.close()
+    let (number, id) = e.take_number()?
+    let folder = e.database_folder(number)
+    make_folder(folder, id)?
+    if reached != .Folder {
+        let files = hemolith.tables.NewDatabase.create(folder, e.options.database)?
+        files.close()
+        std.sys.Fs.write("$folder/${sort_name(id)}", std.bytes.of_str("half"))?
+    }
+    if reached == .HalfTheFiles {
+        std.sys.Fs.rename("$folder/data", "$folder/data.new")?
+        std.sys.Fs.remove("$folder/log1")?
+    }
+    let put: Vec<str> = []
+    for name in theirs {
+        // What the server has made already can't be someone else's.
+        if std.sys.Fs.exists("$folder/$name")? { continue }
+        std.sys.Fs.write("$folder/$name", std.bytes.of_str("mine, in $name"))?
+        put.push(name.clone())
+    }
+    put.sort()
+    put
+}
+
+test "folders: clearing up after a database that was never finished takes the server's files, and nobody else's" {
+    let theirs = ["data", "data.new", "log0", "log1", "lock", "sort", "sort.1", "sort.0198b3c0-0000-7000-8000-000000000001", "notes.txt"]
+    for reached in [Reached.Folder, .HalfTheFiles, .AllFiles] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let put = never_finished("/server", reached, theirs)?
+            assert put.len() == (match reached { .Folder => 9, .HalfTheFiles => 6, .AllFiles => 5 })
+            let e = open("/server", small())?
+            defer e.close()
+            e.finish_removals()
+            let left = [f.name.clone() for f in std.sys.Fs.list("/server/databases/1")?]
+            left.sort()
+            if left != put { let _ = dbg((reached, left.clone())); assert false }
+            for name in put { assert std.sys.Fs.read_text("/server/databases/1/$name")? == "mine, in $name" }
+            let said = e.trouble() ?? ""
+            assert said.contains("databases/1 stays, because the server didn't make what's still in it")
+        }
+    }
+}
+
+test "folders: a database that was never finished goes completely if nobody put anything there" {
+    for reached in [Reached.Folder, .HalfTheFiles, .AllFiles] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let _ = never_finished("/server", reached, [])?
+            let e = open("/server", small())?
+            defer e.close()
+            e.finish_removals()
+            assert folders_in("/server")?.is_empty() && e.trouble() is .None
+        }
+    }
+}
