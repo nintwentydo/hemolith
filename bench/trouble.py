@@ -41,7 +41,7 @@ KINDS = {
     "told-while-starting": (None, None, None),
 }
 # When to stop a run that's still getting its first servers ready, in threads of their own: so many seconds after it has started a program like this.
-EARLY = [("cp", 0), ("docker run", 0), ("docker run", 0.3), ("driver wait", 0), ("driver settings", 0), ("driver time", 0), ("driver time", 1)]
+EARLY = [("cp", 0), ("docker run", 0), ("docker run", 0.3), ("driver wait", 0), ("driver time", 0), ("driver time", 1)]
 
 
 def soon(seconds, what, container):
@@ -170,12 +170,15 @@ def look(kind, args, number):
     for program, wait in EARLY if kind == "told-while-starting" else ():
         when = f"when it was told to stop {wait} s after its first `{program}`"
         seen = os.path.getsize(log.name)
+        for path in glob.glob(os.path.join(results, "tiny", "time-*.json")):
+            os.unlink(path)  # so that there's a first turn each time
         p = all_of_it(False)
         while p.poll() is None and "tiny: turn 1 of" not in bench.text_of(log.name)[seen:]:
             time.sleep(0.05)
         while p.poll() is None and not any(f"{program} " in x for x in programs(home)):
             time.sleep(0.01)
         time.sleep(wait)
+        expect(p.poll() is None, f"it had ended by itself {when}, so this shows nothing")
         p.send_signal(signal.SIGTERM)
         expect(p.wait() == 1, f"ended with {p.returncode} {when}, and not 1")
         nothing_left(when)

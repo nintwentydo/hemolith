@@ -137,26 +137,32 @@ def begin(command, **kw):
         return subprocess.Popen(command, text=True, **kw)
 
 
+def wait_for(p, seconds):
+    """Wait for a program, but never longer than this, and stop it whatever goes wrong here. `subprocess.run` can't do this: it waits for what it
+    killed, and a program that waits for the disk can't be killed."""
+    try:
+        out, err = p.communicate(timeout=seconds)
+    except BaseException:
+        p.kill()
+        raise
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+
 def run(command, check=True, capture_output=False, **kw):
-    """Run a command, but not for ever. `subprocess.run` can't do this: it waits for what it killed, and a command that waits for the disk can't be killed."""
+    """Run a command, but not for ever."""
     if capture_output:
         kw |= {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     name = os.path.basename(command[0])
     most = MOST_SECONDS["everything else" if name not in MOST_SECONDS or "build" in command[:2] else name]
-    p = begin(command, **kw)
     try:
-        out, err = p.communicate(timeout=most)
+        done = wait_for(begin(command, **kw), most)
     except subprocess.TimeoutExpired:
-        p.kill()
         what = f"`{' '.join([name, *command[1:2]])}` wasn't done after {most / 60:.0f} minutes, so the disk or Docker is stuck"
         say(f"STUCK: {what}")
         raise Trouble("wasn't tried", what) from None
-    except BaseException:
-        p.kill()
-        raise
-    if check and p.returncode:
-        raise subprocess.CalledProcessError(p.returncode, command, out, err)
-    return subprocess.CompletedProcess(command, p.returncode, out, err)
+    if check:
+        done.check_returncode()
+    return done
 
 
 def capture(command, **kw):
@@ -531,7 +537,7 @@ class Bench:
         end = time.time() + (self.start_seconds or START_SECONDS)
         while time.time() < end:
             c = self.driver_command(db, "wait", "-seconds", "3")
-            if subprocess.run(c, stderr=subprocess.DEVNULL).returncode == 0:
+            if begin(c, stderr=subprocess.DEVNULL).wait() == 0:
                 return True
             if capture(["docker", "inspect", "-f", "{{.State.Running}}", self.container(db)]).strip() != "true":
                 return False
@@ -570,7 +576,7 @@ class Bench:
     def within(self, db, command, c, **kw):
         """Run the driver, but never for longer than that command could need."""
         try:
-            return subprocess.run(c, text=True, stdout=subprocess.PIPE, timeout=self.most_seconds(command), **kw)
+            return wait_for(begin(c, stdout=subprocess.PIPE, **kw), self.most_seconds(command))
         except subprocess.TimeoutExpired:
             if db.get("embedded"):  # stopping docker's own command leaves the container running
                 remove_containers(c[c.index("--name") + 1])
