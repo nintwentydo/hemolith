@@ -328,7 +328,7 @@ BAD = [
     ("float", '"0.1"'), ("float", "1e999"), ("float", "true"), ("text", "5"), ("text", "{}"), ("text", "true"), ("enum", "5"), ("boolean", "0"), ("boolean", '"true"'),
     ("bytes", '"0"'), ("bytes", '"zz"'), ("bytes", "0"), ("date", '"2026-02-30"'), ("date", '"2026-1-1"'), ("date", '"2025-02-29"'), ("date", "20261231"), ("time", '"25:00:00"'), ("time", '"09:30:00.1234567"'),
     ("timestamp", '"2026-12-31T09:30:00"'), ("timestamp", '"2026-13-31T09:30:00Z"'), ("id", '"abc"'), ("id", f'{{"table":"Post","id":"{ID}"}}'), ("table_and_id", f'"{ID}"'), ("table_and_id", '{"table":"Post"}'), ("table_and_id", f'{{"id":"{ID}"}}'),
-    ("vector(3)", "[1,2]"), ("vector(3)", "[1,2,3,4]"), ("vector(1)", "[]"), ("vector(2)", "[1,null]"), ("vector(2)", '[1,"2"]'), ("vector(2)", "[1,true]"), ("vector(2)", "[1,[2]]"), ("vector(1)", "[1e39]"),
+    ("vector(3)", "[1,2]"), ("vector(3)", "[1,2,3,4]"), ("vector(1)", "[]"), ("vector(2)", "[1,null]"), ("vector(2)", '[1,"2"]'), ("vector(2)", "[1,true]"), ("vector(2)", "[1,[2]]"), ("vector(1)", "[1e39]"), ("vector(1)", "[1e999]"), ("vector(1)", "[-1e999]"),
     ("vector(1)", "5"), ("vector(1)", '"[5]"'), ("vector(1)", "{}"), ("vector(2)", "[1,2"), ("vector(2)", "[1,2,]"), ("vector(0)", "[]"), ("vector(01)", "[5]"), ("vector(16001)", "null"), ("vector(3, dot)", "[1,2,3]"),
     ("list(int)", "5"), ("list(int)", '["a"]'), ("list(int, text)", "[[1]]"), ("list(int, text)", '[[1,"a",2]]'), ("list(int, text)", '[1,"a"]'), ("table_and_id", '{"table":null}'),
     ("json", '"\\ud83d"'), ("json", '{"a":["\\ude00\\ud83d"]}'), ("json", '{"\\ud83d":1}'), ("table_and_id", f'{{"table":5,"id":"{ID}"}}'), ("null", "5"), ("list(int", "[]"), ("decimal(x)", '"1"'),

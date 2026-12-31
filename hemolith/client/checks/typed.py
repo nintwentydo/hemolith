@@ -220,6 +220,8 @@ def read_vector(scan, length):
             numbers.append(struct.unpack("<f", struct.pack("<f", float(text)))[0])
         except OverflowError:
             raise Bad(f"{text} is too big for a 32-bit float") from None
+        if math.isinf(numbers[-1]):     # It's too big for a 64-bit one too, and then nothing overflows.
+            raise Bad(f"{text} is too big for a 32-bit float")
         if numbers[-1] == 0 and text.startswith("-"):
             raise Bad(f"{text} has a sign, and Hemolith has only one zero")
     if len(numbers) != length:
