@@ -35,16 +35,17 @@ pub struct Settings {
     /// Memory for reading the text of all requests together. Reading takes far more than the text itself,
     /// so each one's worst case is set aside before it runs.
     pub max_reading_bytes: u64 = 1_073_741_824
-    /// What's set aside for each byte of text. The parser was tried with about 60 shapes of text. From 5,000
+    /// What's set aside for each byte of text. The parser was tried with about 70 shapes of text. From 5,000
     /// bytes up, the most it took was 160 bytes for each byte. Shorter ones took up to 0.8 MB in all, which
     /// `small_reading_bytes` covers.
     pub reading_bytes_per_byte: u64 = 200
-    /// The most to set aside for one query. The worst one took 21.7 MB, once the parser had its limits.
+    /// The most to set aside for one query. The worst one we found took 21.7 MB.
     ///
-    /// **This relies on limits that the parser doesn't have yet.** It has to refuse a query that would take
-    /// more than this. Until it does, one query of 256 KiB can take 47 MB, and only 24 MiB is set aside.
+    /// **This relies on `MAX_TOKENS` in `hemolith.query`,** the most words and symbols that a query can have. Without
+    /// that limit, one query of 256 KiB took 47 MB. So measure again if either of the parser's limits grows.
     pub query_reading_bytes: u64 = 25_165_824
-    /// The same for one structure, and it relies on the same limits. The worst one took 275 MB.
+    /// The same for one structure, which relies on `MAX_STRUCTURE_TOKENS`. The worst one we found
+    /// took 275 MB.
     pub structure_reading_bytes: u64 = 314_572_800
     /// A request that needs no more than this doesn't have to wait for the others. That can add up to
     /// this times `running`, on top of `max_reading_bytes`.
@@ -73,7 +74,7 @@ priv const LARGEST_BYTES: u64 = 1_099_511_627_776
 
 /// The address to listen on, once every setting makes sense.
 priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
-    // The body limits come first, because others are worked out from them.
+    // The limits that others are worked out from come before those, so that the message is about the one that's wrong.
     let ranges: [(str, u64, u64, u64)] = [
         ("connections", s.connections, 1, 10_000), ("running", s.running, 1, 10_000), ("turn_wait_ms", s.turn_wait_ms, 0, LONGEST_MS),
         ("max_head_bytes", s.max_head_bytes, 256, 1_048_576), ("max_headers", s.max_headers, 4, 1_000),
@@ -84,12 +85,12 @@ priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
         // In chunks, that's the body, the start of a line, and as much again as one read can bring.
         ("max_bodies_bytes", s.max_bodies_bytes, body_cost(largest_body(s).saturating_add(2 * READ_BYTES)), LARGEST_BYTES),
         ("structures_running", s.structures_running, 1, 1_000), ("reading_bytes_per_byte", s.reading_bytes_per_byte, 1, 1_000_000),
-        ("max_reading_bytes", s.max_reading_bytes, std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST_BYTES),
         ("query_reading_bytes", s.query_reading_bytes, 1, LARGEST_BYTES), ("structure_reading_bytes", s.structure_reading_bytes, 1, LARGEST_BYTES),
+        ("max_reading_bytes", s.max_reading_bytes, std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST_BYTES),
         ("small_reading_bytes", s.small_reading_bytes, 0, 1_073_741_824),
         ("head_time_ms", s.head_time_ms, 1, LONGEST_MS), ("request_time_ms", s.request_time_ms, 1, LONGEST_MS),
-        ("idle_time_ms", s.idle_time_ms, 1, LONGEST_MS), ("time_limit_ms", s.time_limit_ms, 1, s.max_time_limit_ms),
-        ("max_time_limit_ms", s.max_time_limit_ms, 1, LONGEST_MS), ("first_piece_bytes", s.first_piece_bytes, 1, 1_073_741_824),
+        ("idle_time_ms", s.idle_time_ms, 1, LONGEST_MS), ("max_time_limit_ms", s.max_time_limit_ms, 1, LONGEST_MS),
+        ("time_limit_ms", s.time_limit_ms, 1, s.max_time_limit_ms), ("first_piece_bytes", s.first_piece_bytes, 1, 1_073_741_824),
         ("piece_bytes", s.piece_bytes, 1, 1_073_741_824), ("stop_time_ms", s.stop_time_ms, 0, LONGEST_MS),
     ]
     for r in ranges {
@@ -97,7 +98,7 @@ priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
         if value < least || value > most { fail StartError { message: "The setting $name is $value. It has to be from $least to $most." } }
     }
     for name in s.host_names {
-        if !is_host_name(name) { fail StartError { message: "'${escaped(name)}' in host_names isn't a host name. Write it without a port, such as db.example.com." } }
+        if !is_host_name(name) { fail StartError { message: "The setting host_name is '${escaped(name)}', which isn't a host name. Write it without a port, such as db.example.com." } }
     }
     let text = s.unprotected_address ?? "127.0.0.1"
     std.sys.SocketAddr.parse_ip(text, s.port) catch { _ => fail StartError { message: "'${escaped(text)}' isn't an IP address to listen on." } }

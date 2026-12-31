@@ -1,0 +1,82 @@
+// How much freed memory may stay with the server.
+//
+// Each connection has a thread, and the C library keeps what a thread frees for later. By itself it makes a pool of memory
+// for almost every thread, and lets each pool keep tens of megabytes. 200 connections that had each sent 7 MB kept 2.9 GB
+// for as long as they were open.
+//
+// So [[limit_kept_memory]] makes the threads share a few pools, and has each one give memory back sooner. That happens once,
+// when the server starts. What one connection frees, the next one uses. Many small pieces can stay on top of that, and
+// [[trim]] gives most of those back.
+//
+// **This keeps little, but it isn't a promise.** Now and then the C library leaves more at the end of a pool, until something
+// else in that pool is freed.
+namespace hemolith.server
+
+/// The one thing that the server asks of the C library itself, because Blood has no way to do it. [[serve]] needs it. So
+/// `provide` it in `main`, and allow it in the manifest with `allow_ffi: true`.
+///
+/// **Nothing else should call it.** The C library doesn't expect its limits to change once a program has several threads.
+pub extern service Malloc {
+    /// Sets one of the limits of Linux's C library. It gives back 0 if it won't.
+    @target(os: "linux") fn mallopt(limit: i32, value: i32) -> i32 = "mallopt"
+}
+
+// The C library's numbers for its limits, from `malloc.h`.
+priv const M_TRIM_THRESHOLD: i32 = -1
+priv const M_TOP_PAD: i32 = -2
+priv const M_MMAP_THRESHOLD: i32 = -3
+priv const M_ARENA_MAX: i32 = -8
+
+/// How many pools of memory all the threads share. With more, more can stay. With fewer, threads that run at the same time
+/// get in each other's way. With this many, small questions from 150 connections took no more processor time than before.
+priv const POOLS: i32 = 16
+
+/// Once this much is free at the end of a pool, the C library gives some of it back to the machine.
+///
+/// **Less isn't better.** Fresh memory costs far more than memory that was kept, above all when many threads ask for it at
+/// once. We tried giving back every piece of 1 MiB or more. With 32 clients that sent 2 MB each, a request then took
+/// 24 times as long.
+priv const KEPT_IN_EACH_BYTES: i32 = 8_388_608
+
+/// How much of that stays. By itself the C library would keep next to nothing, and the next big request would have to ask for all
+/// of it again.
+///
+/// A pool also asks for this much more than it needs when it grows. Where Linux hands out 2 MB at a time, a server that has only
+/// answered small questions then takes about 30 MB instead of 5.
+priv const LEFT_IN_EACH_BYTES: i32 = 6_291_456
+
+/// A piece at least this long normally gets memory of its own if no pool has room for it, and that goes back when it's freed. This
+/// is as high as the C library goes when it picks for itself.
+priv const OWN_PIECE_BYTES: i32 = 33_554_432
+
+/// Limits how much freed memory the C library keeps, and says in the log if it won't. `set` is [[set_limit]].
+///
+/// **Call it just before the first thread starts.** The limits can't be set safely after that. Blood can set two of them
+/// by itself, but not any more once [[serve]] has asked how many threads there can be.
+priv fn limit_kept_memory(log: Log, set: |i32, i32| -> i32) {
+    let done = set(M_ARENA_MAX, POOLS) != 0 && set(M_TRIM_THRESHOLD, KEPT_IN_EACH_BYTES) != 0
+        && set(M_TOP_PAD, LEFT_IN_EACH_BYTES) != 0 && set(M_MMAP_THRESHOLD, OWN_PIECE_BYTES) != 0
+    if done { return }
+    say(log, "Warning: the C library wouldn't set every limit on the freed memory that it keeps. After big requests, the server can keep tens of megabytes for each connection.")
+}
+
+/// Sets a limit, and gives back 0 if the C library won't. Other systems than Linux look after memory in their own way.
+priv fn set_limit(limit: i32, value: i32) -> i32 needs { Malloc } { if std.os.linux() { Malloc.mallopt(limit, value) } else { 1 } }
+
+/// [[trim]] runs at most this often.
+priv const TRIM_PAUSE_NS: u64 = 1_000_000_000
+
+/// Gives freed memory back to the machine, if a request has ended since the last time. The limits above only give back what's at the
+/// end of a pool, and one small piece that's still in use can keep tens of megabytes in front of it. Those go back here, a whole
+/// page (4 KB) at a time, so a few small pieces always stay. What's at the end of a pool stays too, unless it's the main one.
+///
+/// Any request counts, because a short question can take a lot of memory to answer. [[keep_up]] asks this many times a second, so
+/// what the last request before a quiet time left behind goes back too.
+///
+/// This locks each pool while it looks through it, so a request can wait a moment.
+priv fn trim(shared: Shared, mut trimmed_at: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now.saturating_sub(trimmed_at) < TRIM_PAUSE_NS || !shared.leftovers.swap(false, .AcqRel) { return }
+    let _ = std.mem.trim_heap()
+    trimmed_at = now
+}
