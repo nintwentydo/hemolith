@@ -178,9 +178,14 @@ priv struct Went { priv said: str, priv script: Script }
 
 priv fn list_meanwhile(plan: [(u64, Meanwhile)], wants_databases: bool) -> Went needs { std.sys.Clock, std.sys.Random } fails { hemolith.access.Error } {
     let scene = a_scene(plan, wants_databases)?
-    let number = scene.with() { s => look_at(s.users) { state => match try state.log_in("boss", ROOT) { .Ok(by) => by.number(), .Err(_) => 0 } } }
-    let ready = ReadyToManage { wanted: if wants_databases { .ListDatabases } else { .ListRoles }, name: "boss", password: ROOT, number, keep: true }
-    let said = provide { Interrupted(scene) } { in_short(manage(ready, 0, { => .None })) }
+    let logged_in = scene.with() { s => look_at(s.users) { state => try state.log_in("boss", ROOT) } }
+    let said = match logged_in {
+        .Ok(by) => {
+            let ready = ReadyToManage { wanted: if wants_databases { .ListDatabases } else { .ListRoles }, by, keep: true }
+            provide { Interrupted(scene) } { in_short(manage(ready, 0, { => .None }, { _ => .None })) }
+        },
+        .Err(_) => "nothing, because boss couldn't log in",
+    }
     let script = scene.with() { s => s.script.with() { mut x => x.clone() } }
     std.sync.Shared.release_with(move scene) { move s =>
         let Scene { users, script } = move s

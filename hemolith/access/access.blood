@@ -136,9 +136,13 @@ pub enum Kind {
     Ordinary,
 }
 
-/// Proof that someone logged in. It's only a user's ID, so what it allows can change at any time.
-@derive(Copy, Eq)
-pub struct Login { priv user: u64 }
+/// Proof that someone logged in. It's only a user's ID, so what it allows can change at any time. It also remembers which
+/// of the user's passwords it came in with. See [[State.still_works]].
+@derive(Copy)
+pub struct Login { priv user: u64, priv replaced: u64 = 0 }
+
+/// Two logins are the same if they're the same user's, whichever password each came in with.
+impl std.Eq for Login { fn eq(a: Self, b: Self) -> bool { a.user == b.user } }
 
 /// The user's own number. It's never used for anyone else, even after this user is removed and someone new
 /// gets the name.
@@ -213,6 +217,9 @@ priv struct User {
     priv hash: [u8; 32],
     priv standing: Standing,
     priv roles: Vec<u64>,
+    /// How often the password has become another one, since this state was made or read. It isn't saved, because no
+    /// login lasts longer than the server runs.
+    priv replaced: u64 = 0,
 }
 
 /// Every user and role on the server.
@@ -286,13 +293,23 @@ priv fn match_login(s: State, name: str, hash: [u8; 32]) -> Login fails { Error 
     let place = std.bytes.load_u64_le(hash, 0) % std.num.max(s.users.len(), 1)
     let decoy = match s.users.get_view(place) { .Some(u) => u.id, .None => NO_ID }
     let id = known ?? decoy
-    let found = match find_user(s, id) { .Some(u) => u.hash, .None => STAND_IN_HASH }
+    let (found, replaced): ([u8; 32], u64) = match find_user(s, id) { .Some(u) => (u.hash, u.replaced), .None => (STAND_IN_HASH, 0) }
     // A decoy's hash is read but never compared, so its password doesn't work for an unknown name.
     let kept = STAND_IN_HASH
     std.crypto.ct_copy_if(if exists { 1 } else { 0 }, mut kept, found)
     // Both answers are in before either is looked at.
     let matches = std.crypto.ct_eq(hash, kept)
-    if exists && matches { Login { user: id } } else { fail Error.BadLogin }
+    if exists && matches { Login { user: id, replaced } } else { fail Error.BadLogin }
+}
+
+/// Whether this login would still get in with the password it came with. It wouldn't once the password has been replaced by
+/// another one, or the user is gone. This only compares two numbers, so it costs far less than logging in again.
+///
+/// **Only this and [[State.allowed]] look at whether the password was replaced.** Everything else in here that takes a [[Login]] only
+/// looks at whether the user is still there, and what it may do now: [[State.check]], [[State.kind]], both lists and every change. So before
+/// one of those, ask this or log in again, in the same state.
+pub fn State.still_works(s: State, by: Login) -> bool {
+    match find_user(s, by.user) { .Some(u) => u.replaced == by.replaced, .None => false }
 }
 
 /// Checks everything a request needs, in the order given. Fails with the first need that isn't
@@ -418,6 +435,8 @@ priv fn Grant.permissions(g: Grant, among: u8) -> Vec<Permission> {
 @derive(Eq, Show)
 pub struct Allowed {
     priv database: u32,
+    /// See [[State.still_works]].
+    priv login_works: bool,
     priv admin: bool,
     /// Everything allowed in the whole database, from all of the login's roles.
     priv everywhere: u8,
@@ -428,13 +447,16 @@ pub struct Allowed {
 @derive(Copy, Eq, Show)
 priv struct TableAllowed { priv table: u32, priv allowed: u8 }
 
-/// Everything this login may do in this database now. A removed user may do nothing.
+/// Everything this login may do in this database now. A removed user may do nothing, and neither may a login that came in
+/// with a password that has been replaced since. Ask [[Allowed.login_still_works]] about those.
 ///
 /// `is_table` says whether a table is still there. Dropping one leaves its permissions in the roles, and
 /// those mustn't count.
 pub fn State.allowed(s: State, by: Login, database: u32, is_table: u32 -> bool) -> Allowed {
-    let a = Allowed { database, admin: false, everywhere: 0, tables: [] }
+    let a = Allowed { database, login_works: false, admin: false, everywhere: 0, tables: [] }
     let .Some(user) = find_user(s, by.user) else { return a }
+    if user.replaced != by.replaced { return a }
+    a.login_works = true
     if user.standing is .Admin {
         a.admin = true
         return a
@@ -493,6 +515,10 @@ priv fn Allowed.allowed_on(a: Allowed, table: u32) -> u8 {
     let i = std.slice.partition_point(a.tables, { t: TableAllowed => t.table < table })
     match a.tables.get_view(i) { .Some(t) if t.table == table => t.allowed, _ => 0 }
 }
+
+/// Whether the login would still have got in at that moment, as in [[State.still_works]]. If not, everything else in here
+/// says no, and the right refusal is the one for a wrong password.
+pub fn Allowed.login_still_works(a: Allowed) -> bool { a.login_works }
 
 /// The number of the database that this is about.
 pub fn Allowed.database_number(a: Allowed) -> u32 { a.database }
@@ -555,14 +581,20 @@ pub fn State.remove_user(mut s: State, by: Login, name: str) -> Vec<str> fails {
     gone
 }
 
-/// Replaces a user's password. The old one stops working straight away.
+/// Replaces a user's password. Nobody can log in with the old one from then on. What that means for a login that came in with it
+/// before is up to whoever has it: see [[State.still_works]]. With the same password as before, nothing changes.
 /// `password` and the answer work as in [[State.create_user]].
 pub fn State.replace_password(mut s: State, by: Login, name: str, password: Option<str>) -> Option<Password>
     needs { std.sys.Random } fails { Error } {
     let boss = s.boss(by)?
     let id = s.user_for(boss, name)?.id
     let (hash, made) = choose_password(password)?
-    for u in mut s.users { if u.id == id { u.hash = hash } }
+    for u in mut s.users {
+        if u.id == id && u.hash != hash {
+            u.hash = hash
+            u.replaced += 1
+        }
+    }
     made
 }
 
