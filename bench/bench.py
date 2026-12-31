@@ -641,29 +641,59 @@ class Bench:
         return (asked.stdout.strip().splitlines() + asked.stderr.strip().splitlines() or ["it said nothing"])[0].strip()[:300]
 
     def load_one(self, db):
-        began = time.time()
-        data = self.base(db)
-        self.remove(data)
-        os.makedirs(data)
+        """Load a database, or carry on with a load that was cut off. If that doesn't work, start once more from nothing."""
+        partly = os.path.join(self.home, db["name"], "partly.json")
+        old = read_json(partly) if os.path.exists(partly) else {}
+        if db.get("resumes") and not self.args.again and os.path.isdir(self.base(db)) and old.get("depends_on") == self.depends_on("load", db):
+            try:
+                return self.load_now(db, partly, old)
+            except (Exception, SystemExit) as e:
+                say(f"{self.size}, {db['name']}: carrying on didn't work, so it's loaded from the start. It {trouble_of(e).kind}. {trouble_of(e).why}")
+        self.load_now(db, partly, None)
+
+    def load_now(self, db, partly, old):
+        """`old` is what's known about the load to carry on with, if there's one."""
+        began, data, resume = time.time(), self.base(db), old is not None
+        if resume:
+            say(f"{self.size}, {db['name']}: an earlier load was cut off after {old['seconds'] / 60:.0f} minutes. This one carries on from there")
+        else:
+            old = {"seconds": 0, "goes": 0, "programs": []}
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(partly)
+            self.remove(data)
+            os.makedirs(data)
         plain = self.plain_csv() if db.get("plain_csv") else None
-        self.prepare(db, data)
+        if not resume:
+            self.prepare(db, data)
+        took = lambda: old["seconds"] + time.time() - began
+        made = self.program_made(db)
+        programs = [p for p in old["programs"] if made and p["id"] != made["id"]] + [made]
+        if db.get("resumes"):
+            write_json(partly, {"depends_on": self.depends_on("load", db), "programs": programs, "seconds": round(took()), "goes": old["goes"] + 1})
         if plain:
             shutil.rmtree(plain)
         if db.get("embedded"):
             said = self.drive(db, "load", "-csv", "/csv", "-disk", self.disk, data=data, cores=self.args.work_cores, memory=5 << 30)
             got = json.loads(self.drive(db, "totals", data=data, cores=self.args.work_cores))
         else:
-            with self.server_for_loading(db, data):
-                said = self.drive(db, "load", "-csv", self.csv, "-disk", self.disk, cores=self.args.work_cores)
-                got = json.loads(self.drive(db, "totals", cores=self.args.work_cores))
+            try:
+                with self.server_for_loading(db, data):
+                    said = self.drive(db, "load", "-csv", self.csv, "-disk", self.disk, *(["-resume"] if resume else []), cores=self.args.work_cores)
+                    got = json.loads(self.drive(db, "totals", cores=self.args.work_cores))
+            finally:
+                if os.path.exists(partly):
+                    write_json(partly, read_json(partly) | {"seconds": round(took())})
         if wrong := self.wrong_rows(got):
+            with contextlib.suppress(FileNotFoundError):  # carrying on from wrong rows would give wrong rows again
+                os.unlink(partly)
             raise Trouble("has the wrong rows", wrong)
         size = folder_size(data)
         logs = sum(folder_size(found) for p in db.get("log_dirs") or [] for found in glob.glob(os.path.join(glob.escape(data), p)))
-        took = time.time() - began
-        say(f"{db['name']}: loaded in {took:.0f} s, {size / 1e9:.2f} GB, of which {logs / 1e9:.2f} GB is its log. Totals agree with the CSV")
+        say(f"{db['name']}: loaded in {took():.0f} s, {size / 1e9:.2f} GB, of which {logs / 1e9:.2f} GB is its log. Totals agree with the CSV")
         found = json.loads(said) if (said or "").strip() else {}  # some say when the server stopped answering for a while
-        self.mark("load", db, result={"seconds": round(took), "bytes": size, "log_bytes": logs, "totals": got, "program": self.program_made(db)} | found)
+        self.mark("load", db, result={"seconds": round(took()), "goes": old["goes"] + 1, "bytes": size, "log_bytes": logs, "totals": got, "program": made, "programs": programs} | found)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(partly)
 
     def wrong_rows(self, got):
         """What's off, if every table's rows and sums aren't exactly what the CSV files say."""
@@ -1935,6 +1965,10 @@ def program_words(made):
     return f"commit {made['commit'][:12]}" + (", with changes that weren't committed" if made.get("edited") else "") + f" (file {made['id']})"
 
 
+def in_goes(load):
+    return f", in {load['goes']} goes" if load.get("goes", 1) > 1 else ""
+
+
 def client_id():
     """Changes when the client's own code does. A result keeps it, but a new client doesn't mean everything has to be timed again."""
     return hashlib.sha256("".join(file_id(p) for p in sorted(glob.glob(os.path.join(DRIVER_DIR, "*.go"))) if not p.endswith("_test.go")).encode()).hexdigest()[:12]
@@ -2046,8 +2080,8 @@ def render(folder, spec, now):
         out += [f"## {size.capitalize()} data", "", *(summary(files, spec) if files else ["Nothing here has been timed yet.", ""])]
         if loads:
             out += ["| Loaded size | GB | of which log | Load time |", "| --- | ---: | ---: | ---: |"]
-            out += [f"| {n} | {v['bytes'] / 1e9:.2f} | {v['log_bytes'] / 1e9:.2f} | {v['seconds']} s |" for n, v in loads.items()] + [""]
-            out += [f"{n} was loaded by {program_words(v['program'])}."
+            out += [f"| {n} | {v['bytes'] / 1e9:.2f} | {v['log_bytes'] / 1e9:.2f} | {v['seconds']} s{in_goes(v)} |" for n, v in loads.items()] + [""]
+            out += [f"{n} was loaded by {', and then '.join(program_words(p) for p in v.get('programs') or [v['program']])}."
                     + (f" {program_words(v['added_up_by']).capitalize()} added up every row again, and got the same." if v.get("added_up_by") else "")
                     + (f" **A later build couldn't add up every row:** {v['not_added_up']}" if v.get("not_added_up") else "")
                     for n, v in loads.items() if v.get("program")] + [""]
@@ -2201,7 +2235,8 @@ def memory_table(files):
 
 def stops_table(files, loads):
     """Every time that no client got an answer for a while. An average hides these, and the people who are waiting don't get an average."""
-    found = [(name, "loading", "", s) for name, v in loads.items() for s in v.get("stops") or []]
+    # A load that's cut off can't tell of its stops, so only the last go's are here.
+    found = [(name, "loading" + (", the last go" if in_goes(v) else ""), "", s) for name, v in loads.items() for s in v.get("stops") or []]
     for f in files:
         for i, m in enumerate(f["measurements"]):
             # Settling comes once, before the first measurement. One client that asks something slow isn't a stop.

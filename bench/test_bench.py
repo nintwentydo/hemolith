@@ -718,6 +718,56 @@ class Failures(unittest.TestCase):
                 b.stop(db)
             self.assertEqual(removed, [b.container(db)])
 
+    def test_a_load_that_was_cut_off_carries_on(self):
+        b = self.bench(db="a", work_cores="0")
+        db = b.spec["databases"][0] | {"resumes": True, "image": "i"}
+        build, went = ["one"], []
+        b.program_made = lambda db: {"id": build[0], "commit": ""}
+        b.prepare = lambda db, data: went.append("prepare")
+        b.server_for_loading = lambda db, data: contextlib.nullcontext()
+        os.makedirs(b.pool, exist_ok=True)
+        bench.write_json(os.path.join(b.pool, "totals.json"), {"orders": 5})
+        ends = []
+
+        def drive(db, command, *args, **more):
+            if command == "load":
+                went.append("carry on" if "-resume" in args else "from the start")
+                open(os.path.join(b.base(db), went[-1]), "w").close()
+                if ends and (e := ends.pop(0)):
+                    raise e
+                return ""
+            return json.dumps({"orders": 5})
+
+        b.drive = drive
+        stop = lambda: bench.Stopped("told to stop")
+        ends[:] = [stop(), stop(), None]
+        self.assertRaises(bench.Stopped, b.load_one, db)
+        self.assertRaises(bench.Stopped, b.load_one, db)
+        self.assertTrue(os.path.exists(os.path.join(b.base(db), "from the start")))  # what was loaded is still there
+        build[0] = "two"
+        b.load_one(db)
+        self.assertEqual(went, ["prepare", "from the start", "carry on", "carry on"])
+        found = b.marker("load", "a")["result"]
+        self.assertEqual((found["goes"], [p["id"] for p in found["programs"]], found["program"]["id"]), (3, ["one", "two"], "two"))
+        went.clear()
+        b.load_one(db)  # nothing is left to carry on with
+        self.assertEqual(went, ["prepare", "from the start"])
+        # One that can't carry on starts once more from nothing. And one that rests on other data never carries on.
+        went.clear()
+        ends[:] = [stop(), bench.Trouble("never started", "other format"), None]
+        self.assertRaises(bench.Stopped, b.load_one, db)
+        b.load_one(db)
+        self.assertEqual(went, ["prepare", "from the start", "carry on", "prepare", "from the start"])
+        self.assertFalse(os.path.exists(os.path.join(b.base(db), "carry on")))
+        self.assertEqual(b.marker("load", "a")["result"]["goes"], 1)
+        went.clear()
+        ends[:] = [stop(), None]
+        self.assertRaises(bench.Stopped, b.load_one, db)
+        with open(os.path.join(b.csv, "manifest.json"), "w") as f:
+            f.write("{ }")
+        b.load_one(db)
+        self.assertEqual(went, ["prepare", "from the start"] * 2)
+
     def runs(self, b, fails):
         """Stand in for the servers. `fails` says which (database, workload) fail, and how."""
         tried = []
@@ -902,6 +952,9 @@ class Page(unittest.TestCase):
         self.assertIn("a was loaded by commit cccccccccccc (file one). Commit dddddddddddd (file two) added up every row again, and got the same.", self.page())
         bench.write_json(self.path("small", "load-a.json"), loaded | {"not_added_up": "It failed. exit code 1"})
         self.assertIn("**A later build couldn't add up every row:** It failed. exit code 1", self.page())
+        bench.write_json(self.path("small", "load-a.json"), loaded | {"goes": 2, "programs": [self.program("a", "one"), self.program("a", "two")]})
+        self.assertIn("| 9 s, in 2 goes |", self.page())
+        self.assertIn("a was loaded by commit cccccccccccc (file one), and then commit cccccccccccc (file two).", self.page())
 
     def test_stops_are_on_the_page(self):
         self.assertNotIn("Stops:", self.page())

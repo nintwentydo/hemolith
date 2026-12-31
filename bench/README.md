@@ -37,6 +37,10 @@ which build that was. `load` first has a new server answer a question, and count
 format has changed, or a sum is off, they're loaded again.
 A server that doesn't start even with nothing in it is broken, so then the files stay.
 
+**A Hemolith load that's cut off carries on** where it stopped the next time, even with another build. The page says how many goes it took, and
+which builds did it. Every row is added up at the end, as always. If it can't carry on, it starts again from nothing. The others load fast enough to
+start again.
+
 **To see that everything works,** `all --size tiny --preset try` does every step in minutes. Its page starts by saying that nobody should
 use its figures.
 

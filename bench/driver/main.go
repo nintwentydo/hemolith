@@ -78,6 +78,7 @@ func run(command string, args []string) error {
 		limit     = fs.Float64("limit", 10, "seconds before a slow request counts as failed")
 		cgroup    = fs.String("cgroup", "", "the database container's cgroup folder")
 		disk      = fs.String("disk", "", "major:minor of the disk")
+		resume    = fs.Bool("resume", false, "carry on with a load that was cut off, instead of starting with an empty database")
 		cores     = fs.String("cores", "", "the timing cores, such as 24,25,26")
 		own       = fs.String("client-cores", "", "the ones among them that only the client uses")
 		count     = fs.Int("n", 200, "how many writes")
@@ -109,7 +110,7 @@ func run(command string, args []string) error {
 	if err != nil {
 		return err
 	}
-	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1], Disk: *disk})
+	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1], Disk: *disk, Resume: *resume})
 	if err != nil {
 		return err
 	}

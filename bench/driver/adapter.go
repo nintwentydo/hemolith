@@ -107,6 +107,7 @@ type Config struct {
 	Clients  int
 	Settings string // bench/settings
 	Options  map[string]string
+	Resume   bool   // carry on with a load that was cut off
 	Disk     string // major:minor of the disk that the database is on, to see how busy it was when the server stopped answering
 }
 
@@ -137,6 +138,7 @@ type Spec struct {
 	// that has the password. The driver gets that in BENCH_PASSWORD.
 	Program      string            `json:"program,omitempty"`
 	PasswordFile string            `json:"password_file,omitempty"`
+	Resumes      bool              `json:"resumes,omitempty"` // a load that was cut off can carry on
 	Cannot       map[string]string `json:"cannot,omitempty"` // workloads it can't do yet, and why
 	Isolation    string            `json:"isolation"`
 	Notes        []string          `json:"notes,omitempty"`
