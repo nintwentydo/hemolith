@@ -724,14 +724,23 @@ class Failures(unittest.TestCase):
         build, went = ["one"], []
         b.program_made = lambda db: {"id": build[0], "commit": ""}
         b.prepare = lambda db, data: went.append("prepare")
-        b.server_for_loading = lambda db, data: contextlib.nullcontext()
+        waits = []  # whether the server may take longer to start
+        b.server_for_loading = lambda db, data, resume: contextlib.nullcontext(waits.append(resume))
         os.makedirs(b.pool, exist_ok=True)
         bench.write_json(os.path.join(b.pool, "totals.json"), {"orders": 5})
-        ends = []
+        ends, noted, partly = [], [], os.path.join(b.home, "a", "partly.json")
+
+        def said():
+            """Waits until the time so far has been written down again, as a power cut could come at any moment."""
+            before, end = os.stat(partly).st_mtime_ns, time.time() + 5
+            while time.time() < end and os.stat(partly).st_mtime_ns == before:
+                time.sleep(0.005)
+            return os.stat(partly).st_mtime_ns != before
 
         def drive(db, command, *args, **more):
             if command == "load":
                 went.append("carry on" if "-resume" in args else "from the start")
+                noted.append(said())
                 open(os.path.join(b.base(db), went[-1]), "w").close()
                 if ends and (e := ends.pop(0)):
                     raise e
@@ -741,12 +750,16 @@ class Failures(unittest.TestCase):
         b.drive = drive
         stop = lambda: bench.Stopped("told to stop")
         ends[:] = [stop(), stop(), None]
+        often = unittest.mock.patch.object(bench, "NOTE_SECONDS", 0.01)
+        often.start()
+        self.addCleanup(often.stop)
         self.assertRaises(bench.Stopped, b.load_one, db)
         self.assertRaises(bench.Stopped, b.load_one, db)
         self.assertTrue(os.path.exists(os.path.join(b.base(db), "from the start")))  # what was loaded is still there
         build[0] = "two"
         b.load_one(db)
         self.assertEqual(went, ["prepare", "from the start", "carry on", "carry on"])
+        self.assertEqual((waits, noted), ([False, True, True], [True] * 3))
         found = b.marker("load", "a")["result"]
         self.assertEqual((found["goes"], [p["id"] for p in found["programs"]], found["program"]["id"]), (3, ["one", "two"], "two"))
         went.clear()
@@ -767,6 +780,42 @@ class Failures(unittest.TestCase):
             f.write("{ }")
         b.load_one(db)
         self.assertEqual(went, ["prepare", "from the start"] * 2)
+
+    def test_a_server_setting_can_be_changed_for_one_run(self):
+        b = self.bench(db="a", opt=["log_mb=1024", "feed=plain"])
+        self.assertEqual(b.server_args({"args": ["serve", "port=1", "log_mb=64", "log_mbs=2"]}), ["serve", "port=1", "log_mb=1024", "log_mbs=2"])
+        self.assertEqual(b.server_args({}), [])
+
+    def test_a_load_that_carries_on_waits_longer_and_clears_the_log(self):
+        b = self.bench(db="a", work_cores="0", port_shift=0)
+        db = b.spec["databases"][0] | {"image": "i", "start_clears_log": True}
+        started, held = [], []
+
+        @contextlib.contextmanager
+        def server(db, data, cores, memory=None):
+            started.append(b.start_seconds or bench.START_SECONDS)
+            held.append(1)
+            yield
+            held.pop()
+
+        b.server = server
+        with b.server_for_loading(db, "x"):
+            pass
+        with b.server_for_loading(db, "x", True):
+            pass
+        self.assertEqual((started, b.start_seconds), ([bench.START_SECONDS, bench.CARRY_ON_START_SECONDS], None))
+        started.clear()
+        self.assertEqual(sorted(b.clear_log(db, "x")), ["clearing_seconds", "start_seconds"])
+        self.assertEqual((len(started), held), (2, []))
+        # The limit is what waiting for a server goes by
+        tried = []
+        b.driver_command = lambda *a: ["false"]
+        with unittest.mock.patch.object(bench, "capture", lambda *a, **k: tried.append(1) or "true"), unittest.mock.patch.object(bench, "START_SECONDS", 0):
+            self.assertFalse(b.wait_until_ready(db))
+            self.assertEqual(tried, [])
+            b.start_seconds = 0.2
+            self.assertFalse(b.wait_until_ready(db))
+            self.assertTrue(tried)
 
     def runs(self, b, fails):
         """Stand in for the servers. `fails` says which (database, workload) fail, and how."""
@@ -955,6 +1004,9 @@ class Page(unittest.TestCase):
         bench.write_json(self.path("small", "load-a.json"), loaded | {"goes": 2, "programs": [self.program("a", "one"), self.program("a", "two")]})
         self.assertIn("| 9 s, in 2 goes |", self.page())
         self.assertIn("a was loaded by commit cccccccccccc (file one), and then commit cccccccccccc (file two).", self.page())
+        self.assertNotIn("cleared", self.page())
+        bench.write_json(self.path("small", "load-a.json"), loaded | {"clearing_seconds": 57.1, "start_seconds": 0.4})
+        self.assertIn("which cleared the log in 57.1 s, and then it started in 0.4 s. Postgres does this by itself when it stops.", self.page())
 
     def test_stops_are_on_the_page(self):
         self.assertNotIn("Stops:", self.page())

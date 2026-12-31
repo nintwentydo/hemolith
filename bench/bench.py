@@ -49,6 +49,8 @@ NUMBERS = itertools.count()  # so that containers started side by side never sha
 LONGEST_TURN = 290  # seconds. The lock may be held for five minutes at most
 HUNG = 3  # how the driver ends when the server has stopped answering
 START_SECONDS = 180  # the longest a server may take to start
+NOTE_SECONDS = 20  # how often a load writes down how long it has taken, so that a power cut doesn't make it look shorter
+CARRY_ON_START_SECONDS = 3600  # and after a load was cut off, when it first has to go through its log. Giving up would throw away hours of loading
 QUIET_SECONDS = 300  # the longest it may leave every request without an answer, while it's loaded or asked every question
 # The most minutes one command of the driver may take, for each size. These are far more than any has needed. They're for a server that hangs in a
 # way the driver can't notice by itself.
@@ -133,6 +135,7 @@ class Bench:
         self.home = os.path.join(args.work, args.size)
         self.bin = os.path.join(args.work, "bin")
         self.driver = os.path.join(self.bin, "driver")
+        self.start_seconds = None  # if a server may take longer to start than usual
         self.settle_most = None  # for planting mistakes
         self.swap = 0  # the same
         self.results = args.results or os.path.join(HERE, "results", f"{args.preset}-{args.name}")
@@ -403,6 +406,11 @@ class Bench:
             with self.running(db, data, cores, extra, memory) as server:
                 yield server
 
+    def server_args(self, db):
+        """How its server starts. `--opt NAME=VALUE` changes a setting that's already there, for a second configuration."""
+        changed = {o.partition("=")[0]: o for o in self.args.opt}
+        return [changed.get(a.partition("=")[0], a) if "=" in a else a for a in db.get("args") or []]
+
     @contextlib.contextmanager
     def running(self, db, data, cores, extra, memory):
         self.stop(db)
@@ -412,10 +420,10 @@ class Bench:
         command = self.docker_args(db, data, cores, memory) + ["-d"]
         if db.get("entrypoint"):
             command += ["--entrypoint", db["entrypoint"]]
-        run(command + [self.image(db)] + (db.get("args") or []) + list(extra), stdout=subprocess.DEVNULL)
+        run(command + [self.image(db)] + self.server_args(db) + list(extra), stdout=subprocess.DEVNULL)
         try:
             if not self.wait_until_ready(db):
-                raise Trouble("never started", self.how_it_ended(db) or f"it runs, but gave no answer in {START_SECONDS} s")
+                raise Trouble("never started", self.how_it_ended(db) or f"it runs, but gave no answer in {self.start_seconds or START_SECONDS} s")
             try:
                 yield Server(self.container(db))
             except (Exception, SystemExit) as e:
@@ -442,7 +450,7 @@ class Bench:
                 + (f". The last it said: {last[0][:200]}" if last else ". It said nothing"))
 
     def wait_until_ready(self, db):
-        end = time.time() + START_SECONDS
+        end = time.time() + (self.start_seconds or START_SECONDS)
         while time.time() < end:
             c = self.driver_command(db, "wait", "-seconds", "3")
             if subprocess.run(c, stderr=subprocess.DEVNULL).returncode == 0:
@@ -668,8 +676,10 @@ class Bench:
         took = lambda: old["seconds"] + time.time() - began
         made = self.program_made(db)
         programs = [p for p in old["programs"] if made and p["id"] != made["id"]] + [made]
+        known = {"depends_on": self.depends_on("load", db), "programs": programs, "goes": old["goes"] + 1}
+        so_far = lambda: write_json(partly, known | {"seconds": round(took())})
         if db.get("resumes"):
-            write_json(partly, {"depends_on": self.depends_on("load", db), "programs": programs, "seconds": round(took()), "goes": old["goes"] + 1})
+            so_far()
         if plain:
             shutil.rmtree(plain)
         if db.get("embedded"):
@@ -677,23 +687,35 @@ class Bench:
             got = json.loads(self.drive(db, "totals", data=data, cores=self.args.work_cores))
         else:
             try:
-                with self.server_for_loading(db, data):
+                with self.server_for_loading(db, data, resume), every(NOTE_SECONDS, so_far if db.get("resumes") else None):
                     said = self.drive(db, "load", "-csv", self.csv, "-disk", self.disk, *(["-resume"] if resume else []), cores=self.args.work_cores)
                     got = json.loads(self.drive(db, "totals", cores=self.args.work_cores))
             finally:
                 if os.path.exists(partly):
-                    write_json(partly, read_json(partly) | {"seconds": round(took())})
+                    so_far()
         if wrong := self.wrong_rows(got):
             with contextlib.suppress(FileNotFoundError):  # carrying on from wrong rows would give wrong rows again
                 os.unlink(partly)
             raise Trouble("has the wrong rows", wrong)
+        seconds, cleared = took(), self.clear_log(db, data) if db.get("start_clears_log") else {}
         size = folder_size(data)
         logs = sum(folder_size(found) for p in db.get("log_dirs") or [] for found in glob.glob(os.path.join(glob.escape(data), p)))
-        say(f"{db['name']}: loaded in {took():.0f} s, {size / 1e9:.2f} GB, of which {logs / 1e9:.2f} GB is its log. Totals agree with the CSV")
+        say(f"{db['name']}: loaded in {seconds:.0f} s, {size / 1e9:.2f} GB, of which {logs / 1e9:.2f} GB is its log. Totals agree with the CSV")
         found = json.loads(said) if (said or "").strip() else {}  # some say when the server stopped answering for a while
-        self.mark("load", db, result={"seconds": round(took()), "goes": old["goes"] + 1, "bytes": size, "log_bytes": logs, "totals": got, "program": made, "programs": programs} | found)
+        self.mark("load", db, result=cleared | {"options": self.args.opt, "seconds": round(seconds), "goes": old["goes"] + 1, "bytes": size, "log_bytes": logs, "totals": got, "program": made, "programs": programs} | found)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(partly)
+
+    def clear_log(self, db, data):
+        """A database that leaves its log as it is when it stops has to go through it at every start, and each write test starts from a new copy.
+        So start it once, which clears the log, and then once more to see how long a start takes from then on."""
+        out = {}
+        for what in ("clearing_seconds", "start_seconds"):
+            began = time.time()
+            with self.server_for_loading(db, data, True):
+                out[what] = round(time.time() - began, 1)
+        say(f"{db['name']}: a start that cleared its log took {out['clearing_seconds']} s, and the next one {out['start_seconds']} s")
+        return out
 
     def wrong_rows(self, got):
         """What's off, if every table's rows and sums aren't exactly what the CSV files say."""
@@ -721,14 +743,14 @@ class Bench:
                 raise Trouble("never started", f"preparing it failed with exit code {code}. The last it said: {(said.strip().splitlines() or ['nothing'])[-1][:200]}")
 
     @contextlib.contextmanager
-    def server_for_loading(self, db, data):
-        original = self.docker_args
+    def server_for_loading(self, db, data, resume=False):
+        original, self.start_seconds = self.docker_args, CARRY_ON_START_SECONDS if resume else None
         self.docker_args = lambda *a, **k: original(*a, **k) + ["-v", f"{self.csv}:/csv:ro", "--cpus", "8"]
         try:
             with self.server(db, data, self.args.work_cores, memory=5 << 30):
                 yield
         finally:
-            self.docker_args = original
+            self.docker_args, self.start_seconds = original, None
 
     def check(self):
         """Ask every question in the pool, and let the oracle mark the answers."""
@@ -1322,6 +1344,26 @@ def do_all(args, sizes, timing=True):
     do(args, "report", sizes[0])
     say("ALL DONE, and everything worked" if not state["failed"] else f"ALL DONE, but these had failures: {'; '.join(state['failed'])}. The results page says what they were")
     return not state["failed"]
+
+
+@contextlib.contextmanager
+def every(seconds, what):
+    """Do something now and then in the background, meanwhile. Nothing at all if there's nothing to do."""
+    done = threading.Event()
+
+    def go():
+        while not done.wait(seconds):
+            what()
+
+    thread = threading.Thread(target=go, daemon=True)
+    if what:
+        thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        if what:
+            thread.join()
 
 
 @contextlib.contextmanager
@@ -2084,6 +2126,8 @@ def render(folder, spec, now):
             out += [f"{n} was loaded by {', and then '.join(program_words(p) for p in v.get('programs') or [v['program']])}."
                     + (f" {program_words(v['added_up_by']).capitalize()} added up every row again, and got the same." if v.get("added_up_by") else "")
                     + (f" **A later build couldn't add up every row:** {v['not_added_up']}" if v.get("not_added_up") else "")
+                    + (f" Stopping {n} leaves its log as it is, and every start goes through the log again. So it was started once more after loading, which cleared"
+                       f" the log in {v['clearing_seconds']} s, and then it started in {v['start_seconds']} s. Postgres does this by itself when it stops." if "start_seconds" in v else "")
                     for n, v in loads.items() if v.get("program")] + [""]
         raw_checks = {os.path.basename(p)[6:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "check-*.json")))}
         checks = {n: c["answers_checked"] for n, c in raw_checks.items()}
@@ -2323,7 +2367,7 @@ def main():
     p.add_argument("--clients", default=",".join(map(str, CLIENTS)))
     p.add_argument("--program", help="a Hemolith server that's already built, for the build step to use")
     p.add_argument("--program-commit", help="the commit that --program was built from, for the results")
-    p.add_argument("--opt", action="append", default=[], help="name=value for the adapter, such as isolation=serializable")
+    p.add_argument("--opt", action="append", default=[], help="name=value for the adapter, such as isolation=serializable, or for a setting that its server starts with, such as log_mb=64")
     p.add_argument("--tag", default="", help="added to the database's name in the results, for a second configuration")
     p.add_argument("--server-cores", default="24-27")
     p.add_argument("--client-cores", default="28-31")

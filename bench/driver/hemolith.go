@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,14 +30,14 @@ func init() {
 	register(Spec{
 		Name: "hemolith", Label: "Hemolith", IsDatabase: true,
 		Image:   "debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979",
-		Program: "hemolith.program.main", PasswordFile: "password", Resumes: true,
+		Program: "hemolith.program.main", PasswordFile: "password", Resumes: true, StartClearsLog: true,
 		// `setup` makes up the admin's password and prints it once.
 		Prepare: []Step{{Entrypoint: "sh", Args: []string{"-c",
 			"/program setup /data/server bench > /data/password && /program create-database /data/server bench"}}},
 		Entrypoint: "/program",
 		// 2 GB of the 3 GB for pages, as Hemolith keeps its own instead of leaving it to Linux. The other limits only make room for adding
 		// everything up after a run, which goes through every row in one request.
-		Args:      []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "work=1000000000", "memory_mb=512", "rows=100000000"},
+		Args:      []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "log_mb=64", "work=1000000000", "memory_mb=512", "rows=100000000"},
 		LoadFiles: []string{"schema.txt"},
 		// Files here, and not folders as in the others. The server keeps its users in a database of its own.
 		LogDirs:   []string{"server/databases/*/log?", "server/users/log?"},
@@ -336,7 +337,7 @@ var hemolithTables = [][]hemolithTable{
 		{"people", "insert into Person set id = $, name = $, city = $, joined = $", []int{0}, "select id from Person where id = $v0"},
 	}, {
 		{"orders", "insert into Order set id = $, customer = $, placed_at = $, status = $, total = $, note = $", []int{0, 1}, "select id from Order where id = $v0"},
-		{"friendships", "insert into Friendship set a = $, b = $, since = $", []int{0, 1}, "select since from Friendship where a.id = $v0 and b.id = $v1"},
+		{"friendships", "insert into Friendship set a = $, b = $, since = $", []int{0, 1}, "select id from Person where id = $v0 and exists(friends where id = $v1)"},
 		{"posts", "insert into Post set id = $, author = $, created_at = $, text = $", []int{0, 1}, "select id from Post where id = $v0"},
 	}, {
 		{"order_lines", "insert into Line set order = $, line = $, product = $, quantity = $, price = $", []int{0, 2}, "select line from Line where order.id = $v0 and line = $v1"},

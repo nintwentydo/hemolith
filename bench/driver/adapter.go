@@ -136,12 +136,14 @@ type Spec struct {
 	LoadFiles  []string          `json:"load_files,omitempty"`  // its settings files that shape the loaded data. Changing one means loading again
 	// For a server that's built from this repository: its package, which goes in the container as /program, and the file under /data
 	// that has the password. The driver gets that in BENCH_PASSWORD.
-	Program      string            `json:"program,omitempty"`
-	PasswordFile string            `json:"password_file,omitempty"`
-	Resumes      bool              `json:"resumes,omitempty"` // a load that was cut off can carry on
-	Cannot       map[string]string `json:"cannot,omitempty"` // workloads it can't do yet, and why
-	Isolation    string            `json:"isolation"`
-	Notes        []string          `json:"notes,omitempty"`
+	Program      string `json:"program,omitempty"`
+	PasswordFile string `json:"password_file,omitempty"`
+	Resumes      bool   `json:"resumes,omitempty"` // a load that was cut off can carry on
+	// Stopping leaves its log as it is, and starting goes through it and clears it. So after loading it's started once more.
+	StartClearsLog bool              `json:"start_clears_log,omitempty"`
+	Cannot         map[string]string `json:"cannot,omitempty"` // workloads it can't do yet, and why
+	Isolation      string            `json:"isolation"`
+	Notes          []string          `json:"notes,omitempty"`
 }
 
 type adapter struct {
