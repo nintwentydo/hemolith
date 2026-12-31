@@ -123,6 +123,16 @@ class Readings(Case):
             "count(*)", "(max(number))", "list(name from Customer)", "exists(Customer)", "now()")))
         self.refuses("syntax", "select $n.name as a from Item", n=1)
 
+    def test_small_table_names(self):
+        self.gives("select count((Item)) as a, count(one(Customer where email = 'ana').items) as b, count((Item) where number = 1) as c from Customer where email = 'cy'", [[3, 2, 1]])
+        self.refuses("syntax", *(f"select {x} as a from Item" for x in (
+            "exists((Item))", "exists((customer).items)", "exists('Item')", "exists(1)", "exists(true)", "one((Item)).number", "list(number from (Item))",
+            "sum(number from 'Item')", "count(1 where true)", "count(one(Customer where email = 'ana').items where true)")))
+        self.refuses("unknown_function", *(f"select {x} as a from Item" for x in (
+            "exists(one(Customer).items)", "exists(count(Item))", "list(number from one(Customer).items)", "exists(now())", "exists(nothing(Item))")))
+        self.refuses("unknown_table", "select exists(nothing) as a from Item", "select list(number from nothing) as a from Item")
+        self.refuses("type_mismatch", "select exists(number) as a from Item")
+
     def test_syntax_or_unsupported(self):
         self.refuses("syntax", "select number from Item where number in (1)", "select number from Item where status like 'o'",
                      "select number from Item join Tag", "select * from Item")
