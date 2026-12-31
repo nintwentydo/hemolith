@@ -47,7 +47,7 @@ pub fn apply(s: Schema, changes: [Change], now: i64) -> Applied fails { Error } 
     }
     find_waiting(mut d)?
     check_gone(d)?
-    check_schema(d.schema, true)?
+    check_schema(d.schema)?
     let steps = find_steps(s, d)
     let Draft { schema, .. } = move d
     Applied { schema, steps }

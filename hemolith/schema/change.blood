@@ -8,7 +8,8 @@ pub enum Change {
     CreateTable(NewTable),
     /// Keeps a name and a number for a table that a later list creates. Until then only a reference can use it: its
     /// version is 0, it has no fields, and no other change finds it. It's for a request that points at a table, saves
-    /// some rows, and then makes the table. [[save]] refuses a schema that still has one.
+    /// some rows, and then makes the table. [[save]] and [[load]] take a schema that has one, because a log can hold the
+    /// structure from the middle of a request. **It's up to the caller that there's none left at the end.**
     ExpectTable(str),
     RenameTable { table: str, to: str },
     DropTable(str),

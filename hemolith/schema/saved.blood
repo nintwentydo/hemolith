@@ -45,11 +45,7 @@ pub fn save(s: Schema) -> Vec<u8> fails { Error } {
         }
     }
     put_count(mut out, s.tables.len())
-    for i in 0..s.tables.len() {
-        // Nothing could load it again.
-        if s.tables[i].version == 0 { fail impossible("a table that was expected and never made") }
-        put_saved_table(mut out, s.tables[i])?
-    }
+    for i in 0..s.tables.len() { put_saved_table(mut out, s.tables[i])? }
     out
 }
 
@@ -62,7 +58,7 @@ pub fn load(bytes: [u8]) -> Schema fails { LoadError } {
     let found = try read_schema(mut r)
     let .Ok(s) = found else { fail LoadError.Damaged { at: r.at } }
     if r.at != bytes.len() { fail LoadError.Damaged { at: r.at } }
-    check_schema(s, false) catch { e => fail LoadError.Refused(e) }
+    check_schema(s) catch { e => fail LoadError.Refused(e) }
     s
 }
 
