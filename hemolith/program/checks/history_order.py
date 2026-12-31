@@ -164,6 +164,12 @@ def judge(history, unit, found):
     # A try that surely changed nothing isn't when the unit ran.
     could = [t for t in tries if t.went != "nothing"] or tries
     unit.sent = min(t.sent for t in could)
+    if unit.write_id:
+        # What running it came to is kept with its ID, refusals too. So one that isn't settled could come out differently next time.
+        for t in tries:
+            if t.went == "nothing" and t.error["code"] not in SOON | {"write_id_reused"}:
+                found.problem(WRONG, "a refusal of a write with an ID wasn't settled", evidence(history, unit))
+                break
     if not unit.write_id and len(tries) > 1:
         raise ValueError(f"The history itself is wrong: unit {unit.number} has no write ID, and was sent {len(tries)} times.")
     if final:

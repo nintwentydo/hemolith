@@ -21,6 +21,7 @@ It runs in a network of its own, because clients that hang up leave closed conne
 """
 
 import argparse
+import gc
 import http.client
 import json
 import os
@@ -75,11 +76,21 @@ class Recorder:
         self.file.close()
 
 
+class Lost(Exception):
+    """The server has gone, and nobody will start it again."""
+
+
 class Place:
     """The server as the clients know it: whether it's up, and how to reach it."""
 
     def __init__(self, server, recorder):
-        self.server, self.recorder, self.up, self.over = server, recorder, threading.Event(), threading.Event()
+        self.server, self.recorder, self.up, self.over, self.is_lost = server, recorder, threading.Event(), threading.Event(), False
+
+    def lose(self):
+        """Ends every client. What they've heard so far is still checked."""
+        self.is_lost = True
+        self.over.set()
+        self.up.set()
 
     def began(self):
         self.server.begin()
@@ -140,6 +151,8 @@ class Someone(threading.Thread):
             self.drop(which)
             if not self.place.up.wait(PATIENCE * 2):
                 raise RuntimeError("The server wasn't up for three minutes.")
+            if self.place.is_lost:
+                raise Lost
             number, connection = self.place.server.starts, self.place.server.client(timeout=PATIENCE)
             connection.number = number  # A connection to a server that has ended would only look like testing.
             try:
@@ -200,8 +213,8 @@ class Someone(threading.Thread):
             try:
                 together.wait(PATIENCE)
                 self.send(second, 1)
-            except Exception:  # It has to fail in the client that asked for this.
-                wrong.append(traceback.format_exc())
+            except Exception as e:  # It has to fail in the client that asked for this.
+                wrong.append(e)
 
         thread = threading.Thread(target=other, daemon=True)
         thread.start()
@@ -209,7 +222,7 @@ class Someone(threading.Thread):
         self.send(first)
         thread.join()
         if wrong:
-            raise RuntimeError(wrong[0])
+            raise wrong[0]
 
     def is_over(self, unit):
         return unit.went in ("whole", "settled") or bool(unit.error) and unit.error["code"] == "write_id_reused"
@@ -280,6 +293,8 @@ class Someone(threading.Thread):
                 time.sleep(0.1)
             else:
                 self.recorder.problem(f"{self.name} still has no answer for units {[u.number for u in self.unanswered]}, after 20 more tries each.")
+        except Lost:
+            pass  # That's a problem already.
         except Exception:  # A client that crashes mustn't look like one that found nothing.
             self.recorder.problem(f"{self.name} crashed:\n{traceback.format_exc()}")
         finally:
@@ -305,12 +320,18 @@ def record(program, name, path, given, seed):
             clients = [Someone(n, seed, place, workload, module) for n in range(1, given.clients + 1)]
             for c in clients:
                 c.start()
-            break_now_and_then(place, recorder, rng, given, kills)
+            try:
+                break_now_and_then(place, recorder, rng, given, kills)
+            except BaseException:
+                place.lose()
+                raise
             place.over.set()
             for c in clients:
                 c.join(PATIENCE * 4)
                 if c.is_alive():
                     recorder.problem(f"{c.name} is still waiting, long after the end.")
+            if place.is_lost:
+                return
             # Whatever a client left behind has ended after this, so nobody else writes while everything is read once more.
             place.end("stopped", rng)
             place.start()
@@ -341,8 +362,9 @@ def break_now_and_then(place, recorder, rng, given, kills):
     while time.monotonic() < until:
         time.sleep(0.01)
         if not server.alive():
+            recorder.write(what="server", did="ended", how="lost", server=server.starts, at=time.monotonic_ns())
             recorder.problem(f"The server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
-            return
+            return place.lose()
         if not moments or time.monotonic() < moments[0]:
             continue
         moments.pop(0)
@@ -395,8 +417,13 @@ def say(history, found, took):
 
 
 def read_and_judge(path):
-    history = History.read(path)
-    return history, judge(history)
+    # Millions of small lists are made and all of them are kept, so looking for garbage takes a third of the time and finds none.
+    gc.disable()
+    try:
+        history = History.read(path)
+        return history, judge(history)
+    finally:
+        gc.enable()
 
 
 def check_folder():

@@ -27,7 +27,7 @@ sys.dont_write_bytecode = True
 import histories
 import history_ledger
 import history_lists
-from history_order import NO_ORDER, NOT_IN_TIME, WRONG, History, circular
+from history_order import NO_ORDER, NOT_IN_TIME, TOO_LITTLE, WRONG, History, circular
 
 S = 1_000_000_000
 TRIES = 20
@@ -203,6 +203,14 @@ class HandWritten(unittest.TestCase):
                 s.again(n, 3, 4, second)
                 self.expect(s, wanted, *kinds)
 
+    def test_a_refusal_that_is_not_settled(self):
+        for write_id, settled, wanted in (("w", True, "yes"), ("w", False, "no"), (None, False, "yes")):
+            with self.subTest(write_id=write_id, settled=settled):
+                s = Story()
+                s.claim(7, 100, 1, 2, seen({12: ([], [])}))
+                s.claim(7, 101, 3, 4, refusal("unique_clash", settled), write_id=write_id)
+                self.expect(s, wanted, *(["a refusal of a write with an ID wasn't settled"] if wanted == "no" else []))
+
     def test_a_repeat_with_the_first_answer_after_another_write(self):
         s = Story()
         n = s.write(1, 12, 12, 1, 2, {12: ([1], [1])}, write_id="w")
@@ -336,6 +344,20 @@ class HandWritten(unittest.TestCase):
         s = Story()
         s.lines.append({"what": "problem", "at": 5, "text": "client 3 crashed at unit 4"})
         self.expect(s, "no", "the run itself")
+
+    def test_a_run_that_did_too_little(self):
+        """A good history with hardly anything in it isn't a pass, and neither is one where nobody knows what happened."""
+        for unknown, kills, wanted in ((0, 0, {"units that happened"}), (0, 5, {"units that happened", "ends"}), (3, 0, {"units that happened", "answers"})):
+            with self.subTest(unknown=unknown, kills=kills):
+                s = Story()
+                for n in range(10):
+                    s.write(n, 12, 12, 1, *((None, None) if n < unknown else (2, refusal("stopping"))))
+                found = s.found()
+                self.assertEqual(found.problems, [])
+                histories.enough({"seconds": 20, "kills": kills}, found, history_lists.NEEDS)
+                kinds = {kind for verdict, kind, _ in found.problems if verdict == TOO_LITTLE}
+                self.assertEqual(kinds & {"units that happened", "ends", "answers"}, wanted)
+                self.assertGreaterEqual(kinds, set(history_lists.NEEDS) - {"tries with no whole answer"})
 
     def test_circles_of_a_graph(self):
         """Against going from every node to every other one, on random graphs."""
@@ -742,16 +764,39 @@ class GoodOnes(unittest.TestCase):
 class EveryOrder(unittest.TestCase):
     """Small histories where some transactions look at an old state. Trying every order says what the verdict has to be."""
 
-    def small(self, rng):
-        story, states, unknown = Story(), [({12: [[], []], 13: [[], []]}, {})], rng.choice((0, 0.1, 0.1, 0.5))
-        clients, value = [0.0] * 3, itertools.count(1)
-        times = []
+    def times(self, rng, story):
+        """When each of a few transactions was sent, ran and was answered, in the order that they ran. Three clients have one server,
+        and then another. Whatever was going on when the first one ended lost its answer. Some of those ran, and some were sent again."""
+        clients, times, kill = [0.0] * 3, [], rng.choice((99, rng.uniform(0.5, 5)))
         for _ in range(rng.randint(3, 6)):
             c = rng.randrange(3)
             sent = clients[c] + rng.random()
-            clients[c] = answered = sent + rng.random() * 2
-            times.append((rng.uniform(sent, answered), sent, answered))
-        for _, sent, answered in sorted(times):
+            answered = sent + rng.random() * 2
+            ran, again = rng.uniform(sent, answered), None
+            if sent < kill < answered:
+                if rng.random() < 0.6:
+                    again = kill + rng.random()
+                    answered = again + rng.random()
+                ran = ran if ran < kill else rng.uniform(again, answered) if again else None
+                answered = answered if again else None
+            clients[c] = max(kill, sent) if answered is None else answered
+            times.append((ran or kill, ran is not None, sent, answered, again, 1 if sent < kill else 2))
+        story.ended(1, kill)
+        return sorted(times, key=lambda t: t[0])
+
+    def tell(self, story, wants, answer, sent, answered, again, server, number=None):
+        """Writes down one transaction, with one try or two."""
+        if again:
+            answer = answer.replace('"settled":false', '"settled":true')
+            n = story.unit(wants, sent, None, None, f"w{sent}", server, number)
+            story.again(n, again, answered, answer, 2)
+        else:
+            story.unit(wants, sent, answered, None if answered is None else answer, None, server, number)
+
+    def small(self, rng):
+        story, states, unknown = Story(), [({12: [[], []], 13: [[], []]}, {})], rng.choice((0, 0.1, 0.1, 0.5))
+        value = itertools.count(1)
+        for _, has_run, sent, answered, again, server in self.times(rng, story):
             wants = {"read": {"lists": sorted(rng.sample((12, 13), rng.randint(1, 2))), "names": rng.choice(([], [7]))}}
             if rng.random() < 0.6:
                 wants["links"] = [[next(value), rng.choice((12, 13)), rng.choice((12, 13)), 5] for _ in range(rng.choice((0, 1, 1, 2)))]
@@ -761,66 +806,70 @@ class EveryOrder(unittest.TestCase):
             old = states[max(0, len(states) - 1 - rng.choice((0, 0, 0, 1, 2)))]
             answer = Pretend.run(Pretend.copy(old), wants)
             new = Pretend.copy(states[-1])
-            is_done = not answer.startswith('{"error"') and not Pretend.run(new, wants).startswith('{"error"')
+            is_done = has_run and not answer.startswith('{"error"') and not Pretend.run(new, wants).startswith('{"error"')
             fate = rng.random()
             if is_done and fate > unknown / 2:
                 states.append(new)
-            is_known = fate > unknown
-            story.unit(wants, sent, answered if is_known else None, answer if is_known else None)
+            self.tell(story, wants, answer, sent, *((answered, again) if fate > unknown else (None, None)), server)
         return story
 
     def small_ledger(self, rng):
         """The same with the ledger. What a write sees can be old, and it still takes the newest ticket."""
         story, states, unknown = Story("ledger"), [PretendLedger.empty()], rng.choice((0, 0.1, 0.4))
-        clients, times = [0.0] * 3, []
-        for _ in range(rng.randint(3, 6)):
-            c = rng.randrange(3)
-            sent = clients[c] + rng.random()
-            clients[c] = answered = sent + rng.random() * 2
-            times.append((rng.uniform(sent, answered), sent, answered))
-        for _, sent, answered in sorted(times):
+        for _, has_run, sent, answered, again, server in self.times(rng, story):
             do = rng.choice(([], ["parent", 1, 1, 1], ["parent", 1, 2, 2], ["delete parent", 1], ["delete one parent", 1], ["kid", "Child", 1, 1, 1], ["tie", 1, 1, 1, 1], ["swap"]))
             wants = {"do": [do] if do else [], "read": rng.choice((["n"], ["tables", False], ["walk", 1, 1])), "unit": story.next()}
             old = states[max(0, len(states) - 1 - rng.choice((0, 0, 0, 0, 1, 2)))]
             answer = PretendLedger.run(PretendLedger.copy(old), wants, wants["unit"])
             new, fate = PretendLedger.copy(states[-1]), rng.random()
-            is_done = not answer.startswith('{"error"') and not PretendLedger.run(new, wants, wants["unit"]).startswith('{"error"')
+            is_done = has_run and not answer.startswith('{"error"') and not PretendLedger.run(new, wants, wants["unit"]).startswith('{"error"')
             if is_done and fate > unknown / 2 and do:
                 states.append(new)
-            is_known = fate > unknown
-            story.unit(wants, sent, answered if is_known else None, answer if is_known else None, number=wants["unit"])
+            self.tell(story, wants, answer, sent, *((answered, again) if fate > unknown else (None, None)), server, wants["unit"])
         last = {"read": ["ledger"], "unit": story.next()}
-        story.unit(last, 100, 101, PretendLedger.run(states[-1], last, 0), number=last["unit"])
+        story.unit(last, 100, 101, PretendLedger.run(states[-1], last, 0), None, 2, last["unit"])
         return story
+
+    def units(self, story):
+        """Each transaction once: when it was first sent, when it was surely over, and its answer."""
+        ends = {line["server"]: line["at"] for line in story.lines if line["what"] == "server"}
+        units = {}
+        for line in story.lines:
+            if line["what"] == "try":
+                unit = units.setdefault(line["unit"], {**line, "over": None})
+                # The pretend database doesn't know who has an ID, so it never says that a refusal is settled.
+                unit["answer"] = line["answer"] and line["answer"].replace('"settled":true', '"settled":false')
+                unit["over"] = line["answered"] or ends.get(line["server"], float("inf"))
+        return list(units.values())
 
     def fits(self, units, in_time, model=Pretend, start=({12: [[], []], 13: [[], []]}, {})):
         """Whether any order gives everyone the answer they got. This knows nothing about edges or circles."""
         known = [u for u in units if u["answer"] is not None]
         maybe = [u for u in units if u["answer"] is None and any(u["wants"].get(w) for w in ("links", "claim", "do"))]
 
-        def go(state, left, optional):
+        def go(state, left, latest):
             if not any(u["answer"] is not None for u in left):
                 return True
             for u in left:
-                # In real time, nobody goes before someone who was answered before they were sent.
-                if in_time and any(v["answered"] is not None and v["answered"] < u["sent"] for v in left if v is not u):
+                # In real time, nobody comes after someone who was sent when this was over.
+                if in_time and u["over"] < latest:
                     continue
                 new = model.copy(state)
                 answer = model.run(new, u["wants"], u["wants"].get("unit"))
                 is_refused = answer.startswith('{"error"')
                 if u["answer"] is not None and answer != u["answer"]:
                     continue
-                if go(state if is_refused else new, [v for v in left if v is not u], optional):
+                if go(state if is_refused else new, [v for v in left if v is not u], max(latest, u["sent"])):
                     return True
             return False
 
-        return go(start, known + maybe, None)
+        return go(start, known + maybe, 0)
 
     def test_the_ledger_against_every_order(self):
         rng, said = random.Random(25), collections.Counter()
         for number in range(6000):
             story = self.small_ledger(rng)
-            units = story.lines[1:]
+            units = self.units(story)
             fits = {in_time: self.fits(units, in_time, PretendLedger, PretendLedger.empty()) for in_time in (True, False)}
             wanted = "yes" if fits[True] else "late" if fits[False] else "no"
             found = story.found()
@@ -834,7 +883,7 @@ class EveryOrder(unittest.TestCase):
         rng, said = random.Random(24), collections.Counter()
         for number in range(6000):
             story = self.small(rng)
-            units = story.lines[1:]
+            units = self.units(story)
             wanted = "yes" if self.fits(units, True) else "late" if self.fits(units, False) else "no"
             found = story.found()
             said[wanted] += 1
