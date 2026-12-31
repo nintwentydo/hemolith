@@ -542,7 +542,7 @@ class Side:
             case "drop check" | "drop constraint":
                 rule = bare(e.value) if e.value else table.names[e.name]
                 notes.checks = [found for found in notes.checks if found != (table.made, rule)]
-            case "add ends" if e.value.both_ways:
+            case "add ends" | "drop ends" if e.value.both_ways:
                 notes.build_again(table.made, lambda names: {e.value.a, e.value.b} <= set(names), i)
         if e.what in ("add ends", "drop ends"):
             return any(self.pair(x, names) for x in (table, new) for names in x.uniques)
@@ -627,7 +627,7 @@ class Side:
             return before != after and 1 in (len(before), len(after))
         if old == to == "enum" and names == (None, None):
             kept = [c for c in before if c in after]
-            return kept != list(after)[:len(kept)]
+            return not kept or kept != list(after)[:len(kept)]
         return (old, before) != (to, after) or names[0] != names[1]
 
     # The end of a list

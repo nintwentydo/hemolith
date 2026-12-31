@@ -120,13 +120,13 @@ class Unfit:
 
 def rewrites(old, new, named):
     """Whether another type means writing a field again in every row. A reference to several tables saves which one it is, so it
-    can take another list of them. Choices are saved by their place, so new ones can go at the end. `named` says an enum type
-    with a name is on either side, and that always counts."""
+    can take another list of them. Choices are saved by their place, so new ones can go at the end, as long as at least one stays.
+    `named` says an enum type with a name is on either side, and that always counts."""
     if old.name == new.name == "row":
         return min(len(old.tables), len(new.tables)) == 1
     if old.name == new.name == "enum" and not named:
         stay = tuple(c for c in old.choices if c in new.choices)
-        return new.choices[:len(stay)] != stay
+        return not stay or new.choices[:len(stay)] != stay
     return True
 
 
@@ -565,8 +565,9 @@ class Changer:
         if not same:
             raise Refused("bad_ends", f"Those aren't the ends of {table.name}.", e.at)
         self.drop_way(table.name, None)
+        built = self.build_again(table, partial(pair_in, table))    # Each order is a pair of its own now.
         table.ends = None
-        return self.done(e.what)
+        return self.done(e.what, lambda work: work.owing.uniques.update(built))
 
     def add_named_by(self, table, e):
         self.declarer.name_by(table, e.name, e.at)

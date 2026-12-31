@@ -1644,7 +1644,7 @@ alter table Item alter column c type decimal(2), alter column n type decimal(2)
 ~ table Item (n decimal(2), c decimal(2))
 
 === What has to be written again in every row
-why: Each first change does, so the second is refused, even to the type the field has by then. A reference to one table doesn't save which one it is. b was second and would be first, and z would push every choice along. An enum type with a name always counts, and so does a new field.
+why: Each first change does, so the second is refused, even to the type the field has by then. A reference to one table doesn't save which one it is. b was second and would be first, and z would push every choice along. With c and d, no choice stays, so none keeps its place. An enum type with a name always counts, and so does a new field.
 reading: one-rewrite
 --- schema
 create type Status as enum ('a', 'b');
@@ -1668,6 +1668,12 @@ alter table Link alter column s type enum('b', 'a'), alter column s type enum('a
 --- refuse converted_twice
 --- ask
 alter table Link alter column s type enum('z', 'a', 'b'), alter column s type enum('a', 'b')
+--- refuse converted_twice
+--- ask
+alter table Link alter column s type enum('c', 'd'), alter column s type enum('c', 'd', 'e')
+--- refuse converted_twice
+--- ask
+alter table Link alter column s drop value 'b', alter column s drop value 'a', alter column s type enum('c'), alter column s type enum('c')
 --- refuse converted_twice
 --- ask
 alter table Link alter column s type Status, alter column s type enum('a', 'b')
@@ -3975,6 +3981,43 @@ select n from Item where s = 'b'
 [2]
 --- changed 0
 --- after
+
+=== A link that stops going both ways builds its unique rule again
+why: t joins p and q. A second one between them clashes until it goes again. The rule on a and b is usually looked at when the request ends, but dropping the pair builds it again while both rows are there. The rule on k isn't on the pair, so it can wait. In the last request, u joins the same two shops the other way round. Once the link goes one way, that's another pair, so nothing clashes.
+reading: built-again, both-ways-later
+--- schema
+create table Shop (n int);
+create table Knows (a references Shop, b references Shop, k int unique, unique (a, b), between a and b)
+--- rows
+table Shop n
+p [1]
+q [2]
+table Knows a b k
+t ["@p", "@q", 1]
+--- ask
+insert into Knows set id = '019b0000-0000-7000-8000-0000000000aa', a = one(Shop where n = 1), b = one(Shop where n = 2), k = 2;
+alter table Knows drop between a and b;
+delete from Knows where k = 2
+--- refuse unique_clash
+misfits Knows 1 @t+019b0000-0000-7000-8000-0000000000aa
+--- ask
+insert into Knows set id = '019b0000-0000-7000-8000-0000000000bb', a = one(Shop where n = 1), b = one(Shop where n = 1), k = 1;
+alter table Knows drop between a and b;
+delete from Knows where a = b
+--- changed 2
+--- after
+~ table Knows (a references Shop, b references Shop, k int)
+--- ask
+alter table Knows add between a and b
+--- changed 0
+--- after
+~ table Knows (a references Shop, b references Shop, k int)
+--- ask
+insert into Knows set id = '019b0000-0000-7000-8000-0000000000cc', a = one(Shop where n = 2), b = one(Shop where n = 1), k = 2;
+alter table Knows drop between a and b
+--- changed 1
+--- after
++ Knows {"id": "019b0000-0000-7000-8000-0000000000cc", "a": "@q", "b": "@p", "k": 2}
 
 === A new type only asks the checks that name its field
 why: Item's new check is written before Shop's. In the first two requests nothing had to be asked of Shop before that, because its checks don't name n, and a new last choice leaves s as it is. So they're about Item. In the third, m is written again and a check names it, so Shop comes first. Its own check on m still holds, and the new one doesn't. In the last, an enum type with a name means that s is written again, so it's Shop for the same reason.

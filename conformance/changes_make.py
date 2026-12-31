@@ -214,9 +214,9 @@ class Maker(generate.Maker):
         return (request, kinds, culprit, code) if request else self.requested()
 
     def clash_on_the_way(self):
-        """A request with two rows that clash for a while, at least one new type before that's put right, and maybe another rule. A
-        type that leaves the rows as they are lets the unique rule wait, and any other looks at it straight away. None if nothing
-        suits it."""
+        """A request with two rows that clash for a while, a new type before that's put right, and maybe another rule. A type that
+        leaves the rows as they are lets the unique rule wait, and any other looks at it straight away. So does a link that stops
+        going both ways, which sometimes stands in for the new type. None if nothing suits it."""
         def gentle(table, word):
             """Whether a field can get another type that doesn't write its rows again."""
             kind, details = table.fields[word]
@@ -234,12 +234,17 @@ class Maker(generate.Maker):
             able = [w for w, k in x.fields.items() if k[0] != "json"]
             found += [(x, names) for w in able if x.fields[w][0] in TYPE_CHANGES for names in ((w,), (w, self.pick(able))) if len(set(names)) == len(names) and suits(x, names)]
         best = [(x, names) for x, names in found if any(gentle(x, w) for w in names)]
-        if not found:
+        pairs = [(x, names) for x, names in found if x.ends and x.ends[2] and set(x.ends[:2]) <= set(names)]
+        pairs += [(x, x.ends[:2]) for x in self.model.values() if x.ends and x.ends[2] and suits(x, x.ends[:2])]
+        if not found and not pairs:
             return None
-        table, names = self.pick(best if best and self.chance(0.75) else found)
+        table, names = self.pick(pairs if pairs and self.chance(0.6) else best if best and self.chance(0.75) else found or pairs)
         soft, params = [w for w in names if gentle(table, w)], dict(self.params)
         word = self.pick(soft if soft and self.chance(0.8) else names if self.chance(0.8) else table.fields)
-        change = self.same_values(table, word) if gentle(table, word) and self.chance(0.5) else self.new_type(table, word)
+        if table.ends and table.ends[2] and set(table.ends[:2]) <= set(names) and self.chance(0.6):
+            change = self.edit(table, "drop ends", value=t.NewEnds(*table.ends, None, 0, 0))
+        else:
+            change = self.same_values(table, word) if gentle(table, word) and self.chance(0.5) else self.new_type(table, word)
         self.last, self.stay = (table.name, word), True
         extra = self.chance(0.3) and self.pick([self.make_add_unique, self.make_add_check])()
         self.stay = False
@@ -351,7 +356,7 @@ class Maker(generate.Maker):
             return copy, t.Delete(0, 0, table.name, 0, False, about(id))
         other = self.pick(others)
         there = {w: self.as_saved(table, other, w) for w in names}
-        added = [c for c, _ in change.edits[0].value.details if c == "new"] if change and change.edits[0].value.type == "enum" else []
+        added = [c for c, _ in change.edits[0].value.details if c == "new"] if change and change.edits[0].what == "type" and change.edits[0].value.type == "enum" else []
         if added and change.edits[0].name in names and self.chance(0.6):       # A choice that's only there after the change.
             there[change.edits[0].name] = lit("text", "new")
         spoil = t.Update(0, 0, table.name, 0, False, tuple((w, 0, self.as_saved(table, row, w)) for w in names), about(other["id"]))
@@ -699,6 +704,8 @@ class Maker(generate.Maker):
             if self.chance(0.4):        # In the order they had, nothing has to be written again.
                 new.sort(key=old.index)
             new += ["new"] if self.chance(0.3) and "new" not in old else []
+            if self.chance(0.12):       # None of the choices stay, so the rows have to be missing one.
+                new = [c for c in ("late", "lost") if c not in old] or new
             return "enum", tuple((c, 0) for c in new)
         return self.to_type("enum", choices)
 
