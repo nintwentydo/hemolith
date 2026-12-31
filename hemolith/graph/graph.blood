@@ -137,6 +137,7 @@ priv fn new_walk(ask: Ask, move starts: Pin, move ends: Pin, limits: Limits) -> 
             used: new_used_links(),
             found: Found { near: 0, far: 0, hops: 0, cost: .None, has_route: false },
             source_error: .None,
+            idle: 0,
         },
         anchors,
         any_anchor,

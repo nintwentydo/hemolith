@@ -1,0 +1,464 @@
+// Tables held in memory, for tests and for the program that answers the shared questions.
+//
+// | File | What it has |
+// | --- | --- |
+// | `memory.blood` | the store, the layer over it, and how a request starts and ends |
+// | `memory_reads.blood` | what [[Rows]] asks for |
+// | `memory_rows.blood` | changing one row, with its place in each index |
+// | `memory_changes.blood` | inserts, deletes, and what [[Changes.finish]] looks at |
+// | `memory_structure.blood` | moving to a new schema |
+// | `memory_entries.blood` | the entries of one index, in order |
+namespace hemolith.run
+
+/// A database in memory. It lives until [[MemoryStore.release]], however many requests come and go.
+/// Each request sets up [[Tables.InMemory]] over it.
+///
+/// ```blood
+/// let store = MemoryStore.new()?
+/// defer MemoryStore.release(move store)
+/// let known = Structure.unknown()
+/// provide { Tables.InMemory(store) } {
+///     Rows.structure(mut known)?
+///     Changes.begin(known.id, Cutoff {})?
+/// }
+/// ```
+///
+/// Requests go one at a time, reads included. That's how each answer comes from one moment. A layer has
+/// the store to itself for as long as it's set up, and a second one waits a few seconds for it to go.
+/// Then each of its calls fails with the code `busy`.
+///
+/// Its time stands still until [[MemoryStore.read_clock]], so a test decides when a day has gone by.
+pub struct MemoryStore {
+    priv state: std.sync.Shared<std.sync.Mutex<MemState>>,
+    priv turn: std.sync.Shared<std.sync.Semaphore>,
+}
+
+/// How long a layer waits for its turn. It's long enough for any test's requests on other threads.
+priv const MEM_WAIT_SECONDS: i64 = 5
+
+/// How long a reply is kept, and how far ahead of the clock a write's ID can be.
+priv const MEM_DAY: i64 = 86_400_000_000_000
+priv const MEM_MILLISECOND: i64 = 1_000_000
+
+priv struct MemState {
+    schema: hemolith.schema.Schema,
+    structure: StructureId,
+    /// The highest number a structure has had, even one that was undone. If that number came round again,
+    /// someone who saw the undone structure would take it for the new one.
+    last_structure: u64,
+    /// In order of their numbers.
+    tables: Vec<MemTable>,
+    /// In order of their numbers.
+    indexes: Vec<MemIndex>,
+    replies: std.SecureMap<MemId, MemReply>,
+    /// The newest write ID whose reply is gone. Any ID up to this one could have had a reply.
+    newest_gone: Option<std.Uuid>,
+    ids: hemolith.value.IdMaker,
+    /// The time when someone last looked at a clock, in nanoseconds since 1970. New IDs get this time.
+    now: i64,
+    /// How many IDs it has made, so that each one gets randomness of its own.
+    ids_made: u64,
+    /// How many databases this store had before.
+    opened: u64,
+    /// People choose IDs, so nobody can be allowed to guess which ones land together in a map.
+    key: std.crypto.SipKey,
+    phase: MemPhase,
+    /// How to put back what the open request changed, last change last.
+    log: Vec<MemUndo>,
+}
+
+@derive(Copy, Eq)
+priv enum MemPhase {
+    /// No request is open.
+    Idle,
+    Open,
+    /// A change failed part way, so all that's left is to undo.
+    Failed,
+    /// Undoing failed, which can only be a mistake in this layer. Nothing can be trusted after that.
+    Lost,
+}
+
+priv struct MemTable {
+    number: u32,
+    /// Row `n` is at `n - 1`. One that's gone keeps its place, so its number and ID aren't used again.
+    rows: Vec<MemRow>,
+    /// Every ID the table has ever had.
+    numbers: std.SecureMap<MemId, u64>,
+}
+
+/// `bytes` is empty if the row is gone. No real row is.
+priv struct MemRow { id: std.Uuid, bytes: Vec<u8> }
+
+@derive(Copy, Eq)
+priv struct MemId { id: std.Uuid }
+
+impl std.SipHash for MemId {
+    @inline
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13_le(x.id.lo ^ key.hash13_le(x.id.hi, 8), 8) }
+}
+
+/// `kept` is when it was saved.
+priv struct MemReply { saved: SavedReply, kept: i64 }
+
+priv enum MemUndo {
+    /// The table's last row is new, with this number.
+    Added { table: u32, number: u64 },
+    /// What a row had before.
+    Row { table: u32, number: u64, bytes: Vec<u8> },
+    Structure(MemBefore),
+}
+
+/// The key for its maps, and the time and randomness for its IDs, are all picked here. That way
+/// [[Tables.InMemory]] needs nothing, and works in a function that has no clock.
+///
+/// Two stores made with `std.sys.Random.Fixed` can't be told apart by their [[StructureId]], because that
+/// layer gives the same bytes every time. A test with two stores has to give them different randomness.
+pub fn MemoryStore.new() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail mem_fault("no_randomness", code.to_u64()) }
+    MemoryStore {
+        state: std.sync.Shared.new_mutex(mem_empty(key, std.sys.Clock.wall().ns, 0)),
+        turn: std.sync.Shared.new(std.sync.Semaphore.new(1)),
+    }
+}
+
+/// `opened` is how many databases the store has had before this one.
+priv fn mem_empty(key: std.crypto.SipKey, now: i64, opened: u64) -> MemState {
+    MemState {
+        schema: hemolith.schema.Schema.new(),
+        structure: StructureId { opened: mem_opened(key, opened), number: 1 },
+        last_structure: 1,
+        tables: [],
+        indexes: [],
+        replies: std.SecureMap.with_key(key),
+        newest_gone: .None,
+        ids: hemolith.value.IdMaker.new(),
+        now,
+        ids_made: 0,
+        opened,
+        key,
+        phase: .Idle,
+        log: [],
+    }
+}
+
+/// A random ID for each database. The store's key is random, so this is too.
+priv fn mem_opened(key: std.crypto.SipKey, count: u64) -> std.Uuid {
+    // Counting down keeps this apart from the seeds of row IDs, which count up.
+    provide { MemRandom(key.hash13_le(u64.MAX - count, 8)) } { std.Uuid.v4() catch { std.os.Errno { .. } => std.Uuid.nil() } }
+}
+
+/// Every store has to end with this.
+pub fn MemoryStore.release(move store: MemoryStore) {
+    let MemoryStore { state, turn } = move store
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move turn)
+}
+
+/// Goes back to an empty database: no tables, no used IDs and no saved replies. A request that's open is
+/// lost.
+pub fn MemoryStore.clear(store: MemoryStore) {
+    std.sync.Shared.with_mutex(store.state) { mut s =>
+        // The next ID still sorts after every one so far.
+        let ids = std.mem.replace(mut s.ids, hemolith.value.IdMaker.new())
+        s = MemState { ids, ids_made: s.ids_made, ..mem_empty(s.key, s.now, s.opened + 1) }
+    }
+}
+
+/// Moves the store's time to the clock's. Replies to writes that are more than a day old go now.
+pub fn MemoryStore.read_clock(store: MemoryStore) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    std.sync.Shared.with_mutex(store.state) { mut s =>
+        s.now = now
+        mem_forget_old(mut s)
+    }
+}
+
+/// The schema, as the last request to finish left it.
+pub fn MemoryStore.schema(store: MemoryStore) -> hemolith.schema.Schema {
+    std.sync.Shared.with_mutex(store.state) { mut s => mem_settled_schema(s) }
+}
+
+priv fn mem_settled_schema(s: MemState) -> hemolith.schema.Schema {
+    for i in 0..s.log.len() { if s.log[i] is .Structure(before) { return before.schema.clone() } }
+    s.schema.clone()
+}
+
+/// Waits for the store, and says whether it's ours now.
+priv fn mem_enter(store: MemoryStore) -> bool {
+    std.sync.Shared.with(store.turn) { t => t.acquire_timeout(1, std.time.seconds(MEM_WAIT_SECONDS)) }
+}
+
+/// Ends a layer's turn. A request it left open is undone, so the next one finds nothing of it.
+priv fn mem_leave(store: MemoryStore, is_ours: bool) {
+    if !is_ours { return }
+    std.sync.Shared.with_mutex(store.state) { mut s => mem_undo(mut s) }
+    std.sync.Shared.with(store.turn) { t => t.release(1) }
+}
+
+/// The tables of a [[MemoryStore]].
+///
+/// Where the two services leave something open, this layer does the following:
+///
+/// - Row numbers start at 1. If there's no row at the other end of a link, `add_link` gets 0, which is
+///   never a row. That only happens in the middle of a request that deleted it, or hasn't added it yet.
+/// - [[Rows.links]] gives nothing for a row that's gone, even if something still points at it.
+/// - A key can be any length, so nothing is ever `KeyTooLong`.
+/// - Calls in the wrong order are refused with `not_begun`, `already_begun` or `must_undo`. The last is
+///   for anything but a read or an undo after a change that failed.
+/// - `finish` refuses a reply for a write ID that already has one, with `write_id_used`, and one that's
+///   too old, with `write_id_expired`.
+/// - The structure's number can go up by more than one, because one that was undone isn't used again.
+/// - Time only moves when someone calls [[MemoryStore.read_clock]]. That's for the age of saved replies. A
+///   [[Cutoff]] goes by the clock itself.
+/// - A long call looks at a cutoff's flag all the way through, but at the clock only as it starts. Blood
+///   0.0.27 can't use a service while the store is locked.
+pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clock } {
+    let is_ours: bool = mem_enter(store)
+    defer mem_leave(store, is_ours)
+
+    // No callback here can fail. Blood 0.0.27 would skip what comes after it (issue 9078), and that
+    // unlocks the store. So each gives back a `Result`.
+
+    fn structure(mut known: Structure) fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_structure(s, mut known) }
+        r?
+    }
+
+    fn scan(table: u32, after: Option<u64>, mut batch: RowBatch) -> bool fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_scan(s, table, after, mut batch) }
+        r?
+    }
+
+    fn get(table: u32, numbers: [u64], mut batch: RowBatch) fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_get(s, table, numbers, mut batch) }
+        r?
+    }
+
+    fn find(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_find(s, table, ids, mut batch) }
+        r?
+    }
+
+    fn number_of(table: u32, id: std.Uuid) -> Option<u64> fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_number_of(s, table, id) }
+        r?
+    }
+
+    fn range(index: u32, keys: KeyRange, backwards: bool, mut place: Place, mut batch: NumberBatch) -> bool fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_range(s, index, keys, backwards, mut place, mut batch) }
+        r?
+    }
+
+    fn links(index: u32, target: RowAt, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_links(s, index, target, after, mut batch) }
+        r?
+    }
+
+    fn targets(index: u32, table: u32, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_targets(s, index, table, after, mut batch) }
+        r?
+    }
+
+    fn highest(table: u32) -> Option<u64> fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        std.sync.Shared.with_mutex(store.state) { mut s => mem_highest(s, table) }
+    }
+
+    fn begin(structure: StructureId, cutoff: Cutoff) fails { ChangeError } {
+        if !is_ours { fail .Failed(mem_busy()) }
+        let seen = mem_look(cutoff)
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_begin(mut s, structure, seen) }
+        r?
+    }
+
+    fn earlier(write: WriteKey) -> Earlier fails { ChangeError } {
+        if !is_ours { fail .Failed(mem_busy()) }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_earlier(s, write) }
+        r?
+    }
+
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } {
+        if !is_ours { fail .Failed(mem_busy()) }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_insert(mut s, table, id, row) }
+        r?
+    }
+
+    fn update(table: u32, number: u64, row: [u8]) fails { ChangeError } {
+        if !is_ours { fail .Failed(mem_busy()) }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_update(mut s, table, number, row) }
+        r?
+    }
+
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError } {
+        if !is_ours { fail .Failed(mem_busy()) }
+        let seen = mem_look(cutoff)
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_delete(mut s, table, numbers, most, seen) }
+        let done = r?
+        cleared.append_copy(done.cleared)
+        done.removed
+    }
+
+    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError } {
+        if !is_ours { fail .Failed(mem_busy()) }
+        let seen = mem_look(cutoff)
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_restructure(mut s, next, steps, seen) }
+        r?
+    }
+
+    fn finish(reply: Option<SavedReply>, cutoff: Cutoff) fails { ChangeError } {
+        if !is_ours { fail .Failed(mem_busy()) }
+        let seen = mem_look(cutoff)
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_finish(mut s, reply, seen) }
+        r?
+    }
+
+    fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } {
+        if !is_ours { fail .Failed(mem_busy()) }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_keep_refusal(mut s, reply) }
+        r?
+    }
+
+    fn undo() {
+        if !is_ours { return }
+        std.sync.Shared.with_mutex(store.state) { mut s => mem_undo(mut s) }
+    }
+
+    /// Everything's as safe as it gets the moment it's in memory.
+    fn settle() fails { ChangeError } { if !is_ours { fail .Failed(mem_busy()) } }
+}
+
+/// A [[Cutoff]] for code that holds the lock, which can't use the clock.
+@derive(Copy)
+priv struct MemCutoff { is_late: bool, stop: Option<view std.sync.Atomic<bool>> }
+
+priv fn mem_look(cutoff: Cutoff) -> MemCutoff from { cutoff } needs { std.sys.Clock } { MemCutoff { is_late: is_late(cutoff), stop: cutoff.stop } }
+
+priv fn mem_check_cutoff(c: MemCutoff) fails { ChangeError } {
+    if is_stopped(Cutoff { stop: c.stop }) { fail .Stopped }
+    if c.is_late { fail .OutOfTime }
+}
+
+@cold
+priv fn mem_fault(code: str, at: u64) -> ReadError { ReadError { code: code.clone(), at } }
+
+@cold
+priv fn mem_busy() -> ReadError {
+    ReadError { code: "busy", at: 0, detail: "Another request has this store. End its layer first." }
+}
+
+/// The start of anything that changes rows. It counts as failed until the end says that it worked, so
+/// there's no way to leave early and forget.
+priv fn mem_start(mut s: MemState) fails { ChangeError } {
+    mem_need_open(s)?
+    s.phase = .Failed
+}
+
+priv fn mem_need_open(s: MemState) fails { ChangeError } {
+    match s.phase {
+        .Open => {},
+        .Idle => fail .Failed(mem_fault("not_begun", 0)),
+        .Failed => fail .Failed(mem_fault("must_undo", 0)),
+        .Lost => fail .Failed(mem_fault("undo_failed", 0)),
+    }
+}
+
+priv fn mem_begin(mut s: MemState, structure: StructureId, cutoff: MemCutoff) fails { ChangeError } {
+    if s.phase is .Lost { fail .Failed(mem_fault("undo_failed", 0)) }
+    if !(s.phase is .Idle) { fail .Failed(mem_fault("already_begun", 0)) }
+    if structure != s.structure { fail .StructureChanged }
+    mem_check_cutoff(cutoff)?
+    s.phase = .Open
+}
+
+priv fn mem_earlier(s: MemState, write: WriteKey) -> Earlier fails { ChangeError } {
+    mem_need_open(s)?
+    mem_standing(s, write)?
+}
+
+/// What's known about a write ID. An app makes an ID when it first sends the write, so the time in it says
+/// whether a missing record means that the write is new.
+priv fn mem_standing(s: MemState, write: WriteKey) -> Earlier fails { ChangeError } {
+    // The first 48 bits are milliseconds since 1970, so this can't overflow.
+    if !hemolith.value.is_v7(write.id) || (write.id.hi >> 16).to_i64() > s.now.saturating_add(MEM_DAY) / MEM_MILLISECOND { fail .BadWriteId }
+    match s.replies.get_view(MemId { id: write.id }) {
+        .Some(r) => if r.saved.write == write { .Same(r.saved.reply.clone()) } else { .Different },
+        .None => if s.newest_gone is .Some(last) && !(write.id.cmp(last) is .Greater) { .Expired } else { .New },
+    }
+}
+
+priv fn mem_forget_old(mut s: MemState) {
+    let old: Vec<MemId> = []
+    let kept = s.replies.values_view()
+    for i in 0..kept.len() { if s.now.saturating_sub(kept[i].kept) > MEM_DAY { old.push(s.replies.keys_view()[i]) } }
+    for id in old {
+        let _ = s.replies.remove(id)
+        let is_newer = if s.newest_gone is .Some(last) { id.id.cmp(last) is .Greater } else { true }
+        if is_newer { s.newest_gone = .Some(id.id) }
+    }
+}
+
+priv fn mem_structure(s: MemState, mut known: Structure) fails { ReadError } {
+    if s.phase is .Lost { fail mem_fault("undo_failed", 0) }
+    if known.id != s.structure { known = Structure { id: s.structure, schema: s.schema.clone() } }
+}
+
+priv fn mem_keep_refusal(mut s: MemState, reply: SavedReply) -> Earlier fails { ChangeError } {
+    if s.phase is .Lost { fail .Failed(mem_fault("undo_failed", 0)) }
+    if !(s.phase is .Idle) { fail .Failed(mem_fault("already_begun", 0)) }
+    let standing = mem_standing(s, reply.write)?
+    if standing is .New {
+        mem_check_reply(reply)?
+        mem_keep(mut s, reply)
+    }
+    standing
+}
+
+priv fn mem_keep(mut s: MemState, reply: SavedReply) { s.replies.insert(MemId { id: reply.write.id }, MemReply { saved: reply.clone(), kept: s.now }) }
+
+priv fn mem_check_reply(reply: SavedReply) fails { ChangeError } {
+    if reply.reply.len() > MAX_REPLY_BYTES { fail .Failed(mem_fault("reply_too_long", reply.reply.len())) }
+}
+
+priv fn mem_finish(mut s: MemState, reply: Option<SavedReply>, cutoff: MemCutoff) fails { ChangeError } {
+    mem_start(mut s)?
+    mem_check_cutoff(cutoff)?
+    if reply is .Some(r) {
+        mem_check_reply(r)?
+        // Whoever calls this asked `earlier` first. If it was missed, keeping either reply would hide
+        // that the write happened twice.
+        match mem_standing(s, r.write)? {
+            .New => {},
+            .Expired => fail .Failed(mem_fault("write_id_expired", 0)),
+            .Same(_) | .Different => fail .Failed(mem_fault("write_id_used", 0)),
+        }
+    }
+    mem_check_all(s, cutoff)?
+    if reply is .Some(r) { mem_keep(mut s, r) }
+    s.log.clear()
+    s.phase = .Idle
+}
+
+priv fn mem_undo(mut s: MemState) {
+    while !s.log.is_empty() {
+        let last = s.log.pop() catch { NotFound => break }
+        let done = match move last {
+            .Added { table, .. } => mem_forget_last(mut s, table),
+            .Row { table, number, bytes } => (try mem_set_row(mut s, table, number, move bytes)).is_ok(),
+            .Structure(before) => mem_restore(mut s, move before),
+        }
+        if !done {
+            s.phase = .Lost
+            s.log.clear()
+            return
+        }
+    }
+    if !(s.phase is .Lost) { s.phase = .Idle }
+}

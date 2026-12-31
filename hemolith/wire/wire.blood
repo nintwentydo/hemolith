@@ -9,6 +9,8 @@
 /// | `writer.blood` | an answer, written a value at a time |
 /// | `answer.blood` | an answer, read back with its types |
 /// | `error.blood` | a refusal, read and written |
+/// | `manage.blood` | a request to manage users, roles and databases, read and written |
+/// | `managed.blood` | the answer to one, written and read |
 /// | `scan.blood` | walking over JSON |
 ///
 /// **A whole answer always ends with `"complete":true`.** The writer only adds it in

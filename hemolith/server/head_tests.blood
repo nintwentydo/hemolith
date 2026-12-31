@@ -10,7 +10,7 @@ priv fn asked(request: [u8], settings: Settings) -> str {
             let checked = try check_head(request, head, h, settings)
             match checked {
                 .Ok(.Health { .. }) => "health",
-                .Ok(.Query { name, password, .. }) => "$name/$password",
+                .Ok(.Work { name, password, .. }) => "$name/$password",
                 .Err(r) => r.error.code.clone(),
             }
         },

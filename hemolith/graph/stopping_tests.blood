@@ -1,0 +1,132 @@
+// A walk calls its source every so often, even when it has nothing to read, so that a source can end it.
+namespace hemolith.graph
+
+/// Counts the times it's asked whether to go on, and fails at the one numbered `last`. With 0 it never fails.
+priv layer Links.Counting(source: SortedLinks, asked: std.sync.Atomic<u64>, last: u64): Links {
+    fn both_ways() -> bool { source.two_way }
+
+    fn links(row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { SourceError } { read_sorted_links(source, row, way, after, mut batch) }
+
+    fn rows(way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { SourceError } { read_sorted_rows(source, way, after, mut batch) }
+
+    fn keep_going() fails { SourceError } {
+        if asked.fetch_add(1, .Relaxed) + 1 == last { fail SourceError { code: "told_to_stop", at: last } }
+    }
+}
+
+priv fn count_calls(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>, work: u64, last: u64, asked: std.sync.Atomic<u64>) -> Outcome {
+    provide { Links.Counting(source, asked, last) } { walk_within(ask, starts, ends, Limits { work, memory: PLENTY.memory }, MOST_ROOM) }
+}
+
+/// Five rows that all link to each other, with a way out after row 4 and a way in before row 0. There are enough
+/// links for a route of 21 from row 10 to row 11, but none that uses each only once.
+priv fn no_way_through() -> SortedLinks {
+    let links: Vec<Link> = []
+    let ends: Vec<(u64, u64)> = []
+    for a in 10..15u64 { for b in 10..15u64 { if a != b { ends.push((a, b)) } } }
+    for pair in [(14u64, 15u64), (15, 16), (17, 18), (18, 10)] { ends.push(pair) }
+    for i in 0..ends.len() { links.push(Link { link: i + 1, start: ends[i].0, end: ends[i].1, cost: 1 }) }
+    SortedLinks.new(links, false)
+}
+
+test "a walk that has read everything still calls its source every so often" {
+    let source = no_way_through()
+    let work: u64 = 200_000
+    let used: u64 = 0
+    for last in 1..150u64 {
+        let asked = std.sync.Atomic.new(0u64)
+        let run = count_calls(source, .Paths { steps: 21 }, [10], [11], work, last, asked)
+        assert run.error == Option.Some(Error.SourceFailed(SourceError { code: "told_to_stop", at: last }))
+        assert run.briefs.is_empty()
+        // Going back a step costs no work, so the walk can do a little less than this between two calls, but never more.
+        let now = work - run.left.work
+        assert now > used && (last == 1 || now - used <= MOST_IDLE + 64)
+        used = now
+    }
+}
+
+/// Links that all cost the same, numbered in order.
+priv fn links_between(ends: Vec<(u64, u64)>, cost: i64, two_way: bool) -> SortedLinks {
+    SortedLinks.new([Link { link: i + 1, start: ends[i].0, end: ends[i].1, cost } for i in 0..ends.len()], two_way)
+}
+
+/// How often a walk calls [[Links.keep_going]] before its first answer, or before it knows that there's none.
+priv fn calls_of(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>) -> u64 {
+    let asked = std.sync.Atomic.new(0u64)
+    let went = try { first_step(source, ask, starts, ends, asked)? }
+    assert went is .Ok(_)
+    asked.load(.Relaxed)
+}
+
+priv fn first_step(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>, asked: std.sync.Atomic<u64>) -> bool fails { Error } {
+    let walk = Walk.new(ask, pin_of(starts), pin_of(ends), PLENTY)?
+    provide { Links.Counting(source, asked, 0) } { walk.next()? }
+}
+
+/// The same until there are no more answers.
+priv fn calls_to_the_end(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>) -> u64 {
+    let asked = std.sync.Atomic.new(0u64)
+    let went = try every_step(source, ask, starts, ends, asked)
+    assert went is .Ok(answers) && answers > 0
+    asked.load(.Relaxed)
+}
+
+priv fn every_step(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>, asked: std.sync.Atomic<u64>) -> u64 fails { Error } {
+    let walk = Walk.new(ask, pin_of(starts), pin_of(ends), PLENTY)?
+    let answers: u64 = 0
+    provide { Links.Counting(source, asked, 0) } { while walk.next()? { answers += 1 } }
+    answers
+}
+
+priv const WIDE: u64 = 20_000
+
+test "every loop over what a walk holds calls its source" {
+    // Row 1 leads to 20,000 rows, and each of those leads to row 2.
+    let wide: Vec<(u64, u64)> = []
+    for i in 0..WIDE { wide.push((1, 10 + i)) }
+    for i in 0..WIDE { wide.push((10 + i, 2)) }
+    let one_way = links_between(wide, 1, false)
+    let two_way = links_between(wide, 1, true)
+    // The same, but row 5 leads to those rows for less. So the walk finds a dear way to each of them first.
+    let dear: Vec<Link> = [Link { link: 1, start: 1, end: 5, cost: 1 }]
+    for i in 0..WIDE {
+        dear.push(Link { link: 100_000 + i, start: 1, end: 10 + i, cost: 1_000 })
+        dear.push(Link { link: 200_000 + i, start: 5, end: 10 + i, cost: 1 })
+        dear.push(Link { link: 300_000 + i, start: 10 + i, end: 2, cost: 1 })
+    }
+    let improving = SortedLinks.new(dear, false)
+    // 2,000 rows in a ring of free links, with one way in and one way out.
+    let ring: Vec<Link> = [Link { link: 1, start: 1, end: 10, cost: 5 }, Link { link: 2, start: 2_009, end: 2, cost: 5 }]
+    for i in 0..2_000u64 { ring.push(Link { link: 10 + i, start: 10 + i, end: 10 + (i + 1) % 2_000, cost: 0 }) }
+    let free = SortedLinks.new(ring, false)
+    let free_two_way = SortedLinks.new([Link { link: 10 + i, start: 10 + i, end: 10 + (i + 1) % 2_000, cost: 0 } for i in 0..2_000u64], true)
+    // 20,000 links in a row, which make one route. To know that it's the only one, the walk goes back over all of it.
+    let chain = links_between([(i, i + 1) for i in 1..=WIDE], 1, false)
+    let middle: Vec<u64> = [10 + i for i in 0..WIDE]
+    let nowhere: Vec<u64> = [100_000 + i for i in 0..5_000u64]
+    let wrong = false
+    // Each number is one call for every 1,024 steps. It drops if any of those loops stops calling.
+    for (name, calls, least) in [
+        ("shortest pair", calls_of(one_way, .Shortest, [1], [2]), 136u64),
+        ("shortest to two", calls_of(one_way, .Shortest, [1], [2, 999_999]), 77),
+        ("cheapest pair", calls_of(one_way, .Cheapest, [1], [2]), 372),
+        ("cheapest to two", calls_of(one_way, .Cheapest, [1], [2, 999_999]), 353),
+        ("cheapest to many", calls_of(one_way, .Cheapest, [1], middle), 345),
+        ("improving pair", calls_of(improving, .Cheapest, [1], [2]), 461),
+        ("improving to two", calls_of(improving, .Cheapest, [1], [2, 999_999]), 372),
+        ("paths", calls_of(one_way, .Paths { steps: 2 }, [1], [2]), 97),
+        ("paths to many", calls_of(one_way, .Paths { steps: 2 }, [1], nowhere), 23),
+        ("paths back up", calls_to_the_end(chain, .Paths { steps: WIDE }, [1], []), 19),
+        ("shortest round", calls_of(two_way, .Shortest, [1], [1]), 234),
+        ("cheapest round", calls_of(two_way, .Cheapest, [1], [1]), 548),
+        ("free pair", calls_of(free, .Cheapest, [1], [2]), 1957),
+        ("free round", calls_of(free, .Cheapest, [10], [10]), 1954),
+        ("free round, two way", calls_of(free_two_way, .Cheapest, [10], [10]), 3935),
+    ] {
+        if calls < least {
+            dbg("$name: $calls calls, not $least")
+            wrong = true
+        }
+    }
+    assert !wrong
+}
