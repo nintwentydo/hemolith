@@ -70,6 +70,9 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
   reads the newest few of each friend and stops when no other post can be newer.
 - **A list that's the same for every row** is read once and kept.
 - **A walk of up to three steps** (`where hops <= 3`) never takes a fourth.
+- **Counting routes by where they end.** People who share the most friends with you are
+  `group by end` with `count(*)`, over thousands of routes. It counts them by row number,
+  and only reads the people whose count is high enough to be in the answer.
 
 Each one only chooses which rows to read. Every condition is still checked on every row,
 so a shortcut can find a row too many without harm, but never one too few. Four rules
@@ -167,7 +170,7 @@ blood bench hemolith/run
 | `sight.blood` | what a login can see |
 | `ready.blood`, `plan.blood` | a request that has been checked |
 | `choose.blood`, `lead.blood`, `explain.blood` | choosing how to read, and saying so in words |
-| `runner.blood`, `loops.blood`, `turns.blood`, `select.blood`, `between.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
+| `runner.blood`, `loops.blood`, `turns.blood`, `select.blood`, `between.blood`, `walks.blood`, `tally.blood`, `small.blood`, `change.blood` | running it |
 | `evaluate.blood`, `cell.blood`, `adder.blood`, `keeper.blood`, `seen.blood` | values, totals, sorting and repeats |
 | `answer.blood`, `error.blood` | what goes in and what comes out |
 | `memory.blood` and the other `memory_*.blood` | the in-memory layer |
