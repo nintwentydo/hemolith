@@ -18,22 +18,25 @@ pub fn create(folder: str, options: Options) needs { std.sys.Fs } fails { Error 
 
 /// Refuses if there's a database here, or a file with one of its names that isn't ours to replace.
 ///
-/// `data.new` gets its name before the log's files do, and becomes `data` last. So while it's there, nobody ever finished, and the log's
-/// files are from then. Without it, they're somebody's.
+/// `data.new` says that it's ours, on the disk, before the log's files are made. It becomes `data` last. So if it says so, nobody ever
+/// finished, and the log's files are from then. Otherwise they're somebody's.
 priv fn check_free(folder: str) needs { std.sys.Fs } fails { Error } {
     if exists("$folder/data")? { fail Error.AlreadyThere }
-    let begun = exists("$folder/data.new")?
-    if begun && !is_begun("$folder/data.new")? { fail Error.AlreadyThere }
-    if !begun { for name in ["log0", "log1"] { if exists("$folder/$name")? { fail Error.AlreadyThere } } }
+    if exists("$folder/data.new")? {
+        let start = start_of("$folder/data.new")?
+        if hemolith.pages.is_ours(start) { return }
+        // The power may have gone before the first bytes got to the disk.
+        if start.any({ b => b != 0 }) { fail Error.AlreadyThere }
+    }
+    for name in ["log0", "log1"] { if exists("$folder/$name")? { fail Error.AlreadyThere } }
 }
 
-/// Whether this could be a data file that was never finished. It starts as one of ours, or the power went before that got to the disk.
-priv fn is_begun(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+/// The first 8 bytes of a file, or all of them if there are fewer.
+priv fn start_of(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let file = std.sys.Fs.open(path, .Read) catch { e => fail disk_error(e) }
     defer std.sys.Fs.close_quiet(move file)
     let size = std.sys.Fs.size(file) catch { e => fail disk_error(e) }
-    let start = std.sys.Fs.read_exact_at(file, 0, std.num.min(size, 8)) catch { e => fail disk_error(e) }
-    !start.any({ b => b != 0 }) || hemolith.pages.is_ours(start)
+    std.sys.Fs.read_exact_at(file, 0, std.num.min(size, 8)) catch { e => fail disk_error(e) }
 }
 
 /// Makes the folder, and any above it that aren't there. A folder's name is kept in the one above it, so that has to be flushed too, or a
@@ -70,6 +73,8 @@ priv fn make_files(folder: str, options: Options) needs { std.sys.Fs } fails { E
     let dir = std.path.OsPath.from_str(folder)
     std.sys.Fs.sync_dir_os(dir) catch { e => fail disk_error(e) }
     hemolith.pages.create_file(data, [0u8; 16]) catch { e => fail new_file_error(e) }
+    // From here on, `check_free` can tell that the log's files are ours.
+    std.sys.Fs.sync(data, .Stable) catch { e => fail disk_error(e) }
     hemolith.log.create(folder, options.log) { mark =>
         let root = hemolith.pages.SavedRoot { generation: 1, number: 0, names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST, extra: extra_bytes(Extra { copy: 0, mark, known: Known { sizes: log_sizes(folder)?, reached: mark.number } }) }
         hemolith.pages.write_slot(data, 0, root) catch { e => fail new_file_error(e) }
@@ -98,6 +103,9 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         errdefer std.sys.Fs.close_quiet(move lock)
         let data = std.sys.Fs.open("$folder/data", .ReadWrite) catch { std.sys.IoError { kind: .NotFound, .. } => fail Error.NotThere, e => fail disk_error(e) }
         errdefer std.sys.Fs.close_quiet(move data)
+        // `create` may have been killed between giving the file its name and making that safe. Without this, a power cut could take the name
+        // away again, and everything that's saved from here on with it.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => fail disk_error(e) }
         let found = find_root(data)?
         check_sizes(folder, found.known.sizes)?
         let cache = hemolith.cache.Cache.new(hemolith.cache.Config { bytes: options.cache_bytes, seats: options.sessions + 1 }) catch { e => fail Error.Cache { error: e } }

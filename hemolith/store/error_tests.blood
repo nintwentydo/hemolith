@@ -241,20 +241,26 @@ priv fn keeps_failing(first: u64, n: u64, times: u64, at: u64, mix: u64) -> Opti
     }
 }
 
-test "errors: however often opening fails, the last root that's really there stays" (seed: u64) {
+/// `n` is every flush that opening does.
+priv fn opening_keeps_failing(seed: u64, times: u64) {
     provide { std.sys.MemFs } {
         let first = 1 + seed % 8
         for n in 1u64..8 {
-            for times in [1u64, 2, 3, 8, 12] {
-                for at in 1u64..15 {
-                    let wrong = keeps_failing(first, n, times, at, seed + at * 8 + times * 200)
-                    if wrong is .Some(w) { let _ = dbg("flush $first fails, then flush $n ${times - 1} times, then power $at: $w") }
-                    assert wrong is .None
-                }
+            for at in 1u64..15 {
+                let wrong = keeps_failing(first, n, times, at, seed + at * 8 + times * 200)
+                if wrong is .Some(w) { let _ = dbg("flush $first fails, then flush $n ${times - 1} times, then power $at: $w") }
+                assert wrong is .None
             }
         }
     }
 }
+
+test "errors: when opening fails, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 1); opening_keeps_failing(seed, 2) }
+
+test "errors: when opening fails three times, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 3) }
+
+/// More often than there are places for a root.
+test "errors: however often opening fails, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 9) }
 
 /// The program dies at write or flush number `at` each time it opens. Nothing is wrong with the disk, so it still has to open after that.
 /// The power stays on, unless `cuts`. Gives how many times it died.

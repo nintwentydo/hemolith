@@ -138,10 +138,13 @@ MISTAKES = [
     ('refuses its own old writes on opening', 'odd:', '', [(OPEN, 'let w = s.start(base, std.u64.MAX)', 'let w = s.start(base, s.store.options.write_bytes / hemolith.pages.PAGE)')]),
 
     # Making a database.
-    ("making a database deletes somebody's log0", 'odd: making', '', [(OPEN, '    if !begun { for name', '    if begun { for name')]),
+    ("making a database deletes somebody's log0", 'odd: making', '', [(OPEN, '    for name in ["log0", "log1"] { if exists("$folder/$name")? { fail Error.AlreadyThere } }\n', '')]),
+    ("the same, when there's an empty data.new beside it", 'odd: making', '', [(OPEN, 'if hemolith.pages.is_ours(start) { return }', 'if hemolith.pages.is_ours(start) || start.is_empty() { return }')]),
+    ("makes the log's files before data.new says whose they are", 'odd: a crash', '', [(OPEN, "    // From here on, `check_free` can tell that the log's files are ours.\n    std.sys.Fs.sync(data, .Stable) catch { e => fail disk_error(e) }\n", '')]),
+    ("opening doesn't make sure of the data file's name", 'odd: a database that', '', [(OPEN, '        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => fail disk_error(e) }\n', '')]),
     ("leaves files behind when it won't make a database", 'odd: making', '', [(OPEN, '    if !exists("$folder/lock")? { check_free(folder)? }\n', '')]),
-    ("making a database takes somebody's data.new", 'odd: making', '', [(OPEN, '    if begun && !is_begun("$folder/data.new")? { fail Error.AlreadyThere }\n', '')]),
-    ("making a database gives up on its own data.new", 'odd: a crash', '', [(OPEN, 'if begun && !is_begun("$folder/data.new")? {', 'if begun {')]),
+    ("making a database takes somebody's data.new", 'odd: making', '', [(OPEN, '        if start.any({ b => b != 0 }) { fail Error.AlreadyThere }\n', '')]),
+    ("making a database gives up on its own data.new", 'odd: a crash', '', [(OPEN, 'if hemolith.pages.is_ours(start) { return }', 'if hemolith.pages.is_ours(start) { fail Error.AlreadyThere }')]),
     ("doesn't flush the folders above a new one", 'odd: the folders', '', [(OPEN, '    for (up, there) in above {\n', '    for (up, there) in above {\n        if there || !there { break }\n')]),
     ("only flushes the folder right above", 'odd: the folders', '', [(OPEN, '        if up == "." { break }\n', '        if up != "" { break }\n')]),
     ("doesn't say so if a folder above can't be flushed", 'odd: the folders', '', [(OPEN, 'if !there || e.kind != .Denied { fail disk_error(e) }', 'let _ = (there, e)')]),
@@ -249,7 +252,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     # What the third review and the kill runs found.
     ("leaves the older page waiting when its number is used again", 'threads: a page', '', [(WRITE, '    s.store.with_desk { mut d => for p in sealed.pages { forget_page(s.store, mut d, p.at.page) } }\n', '')]),
     ("a save that was waiting writes to the log after the database has stopped", 'errors: a save', '', [(WRITE, STOPPED_IN_WAIT, '    if (try log.wait')]),
-    ("closing writes after the database has stopped", 'errors: a save', '', [(STORE, 'if !core.is_stopped() { core', 'if true { core')]),
+    ("closing writes after the database has stopped", 'errors: a save', '', [(STORE, 'if !core.is_stopped() { core', 'if true { core'), (TIDY, STOPPED_IN_ROOT, '')]),
     ("a save goes in the log after the database has stopped", 'threads: a save', '', [(WRITE, STOPPED_IN_ROOM, '')]),
     ("a full disk is just an error for the first root", 'full: making', '', [(OPEN, 'root) catch { e => fail new_file_error(e) }', 'root) catch { e => fail page_error(e) }')]),
     ("a tidy-up doesn't say that its note stopped the log", 'errors: a note', '', [(TIDY, '    leave_note(store, log)?\n', '    log.note() ?? {}\n')]),

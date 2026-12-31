@@ -43,18 +43,51 @@ test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u6
     }
 }
 
-/// Somebody may have a file with one of our names in the folder. That's their file.
+/// The program is killed while it makes a database, but far enough on that somebody can open it. The next program saves something, and then
+/// the power goes. Nobody may lose that because the first one never got to its last flush.
+test "odd: a database that was only just made keeps its first save" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let opened: u64 = 0
+        for at in 1u64..40 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                Drive.set_faults(Faults { power: at })
+                let _ = try create("/db", small())
+                Drive.set_faults(Faults {})
+                Drive.all_let_go()
+                if !Drive.exists("/db/data") { continue }
+                opened += 1
+                {
+                    let db = open<Error>("/db", small(), again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    save(s, 1, "a", "first")?
+                }
+                Drive.cut(seed * 40 + at)
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert value_of(s, 1, "a")? == .Some("first")
+            }
+        }
+        assert opened > 0
+    }
+}
+
+/// Somebody may have a file with one of our names in the folder. That's their file, even if there's an empty `data.new` beside it.
 test "odd: making a database never touches a file that isn't its own" {
-    for name in ["data", "data.new", "log0", "log1"] {
+    for (name, beside) in [("data", false), ("data.new", false), ("log0", false), ("log1", false), ("log0", true), ("log1", true)] {
         provide { std.sys.MemFs, DriveState, DiskFs } {
             let theirs = std.bytes.of_str("somebody's notes")
+            if beside { std.sys.Fs.close_quiet(std.sys.Fs.open("/db/data.new", .ReadWriteCreate)?) }
             {
                 let file = std.sys.Fs.open("/db/$name", .ReadWriteCreate)?
                 defer std.sys.Fs.close_quiet(move file)
                 let _ = std.sys.Fs.write_at(file, 0, theirs)?
             }
             assert (try create("/db", small())) == .Err(Error.AlreadyThere)
-            for other in ["data", "data.new", "log0", "log1", "lock"] { assert Drive.exists("/db/$other") == (other == name) }
+            for other in ["data", "data.new", "log0", "log1", "lock"] { assert Drive.exists("/db/$other") == (other == name || (beside && other == "data.new")) }
             assert Drive.bytes(Drive.find(name), false).view_of() == theirs.view_of()
         }
     }
