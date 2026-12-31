@@ -211,6 +211,7 @@ test "nothing about an ID can change" {
         all_refused("id_fixed", [
             "alter table Person rename column id to key", "alter table Person drop column id with data", "alter table Person alter column id type int",
             "alter table Person alter column id set optional", "alter table Person alter column id drop optional", "alter table Person alter column id drop default",
+            "alter table Person alter column id add value 'x'", "alter table Person alter column id rename value 'x' to 'y'", "alter table Person alter column id drop value 'x'",
         ])?
     }
 }

@@ -257,7 +257,8 @@ priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop {
 /// fields, so `schema` would only say that it doesn't know it.
 priv fn about_id(change: hemolith.schema.Change) -> Option<(Error.Kind, str)> {
     match change {
-        .DropField { field, .. } | .RenameField { field, .. } | .SetType { field, .. } | .SetDefault { field, .. } | .SetOptional { field, .. } | .SetOnDelete { field, .. } | .SetInverse { field, .. } => {
+        .DropField { field, .. } | .RenameField { field, .. } | .SetType { field, .. } | .SetDefault { field, .. } | .SetOptional { field, .. } | .SetOnDelete { field, .. } | .SetInverse { field, .. }
+            | .AddChoice { of: .On { field, .. }, .. } | .RenameChoice { of: .On { field, .. }, .. } | .DropChoice { of: .On { field, .. }, .. } => {
             if field == "id" { return .Some((.IdFixed, "Every row keeps its ID for good, so nothing about 'id' can change.")) }
         },
         .CreateIndex { index, .. } => {
