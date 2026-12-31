@@ -57,7 +57,8 @@ test "writes that share their pages come to the same as one after the other, whi
             let made: u64 = 0
             let first = Write.begin(OnShelf { shelf: together.shelf, file }, together.names, together.number + 1)
             let parked = first.put_down()
-            for _ in 0u64..1 + t.below(8) {
+            let parts = 1 + t.below(8)
+            for i in 1u64..parts + 1 {
                 let earlier = earlier_pages(parked)
                 let part = parked.part
                 let w = parked.pick_up(OnShelf { shelf: together.shelf, file })
@@ -76,7 +77,8 @@ test "writes that share their pages come to the same as one after the other, whi
                     assert are_the_same(parked, earlier) && parked.part_pages() == 0
                 } else {
                     kept += 1
-                    assert parked.next_part() && parked.part_pages() == 0
+                    // The last one can also be saved without that.
+                    if i < parts || round % 2 == 0 { assert parked.next_part() && parked.part_pages() == 0 }
                     let again = alone.pick_up(OnShelf { shelf: apart.shelf, file })
                     let sealed = again.seal(mut apart.space)?
                     made += sealed.pages.len()
