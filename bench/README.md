@@ -20,6 +20,7 @@ small data.
 python3 bench/bench.py COMMIT --out FOLDER                                 # that commit of Hemolith beside Postgres, each on everything
 python3 bench/bench.py COMMIT --out FOLDER --before results.json           # what changed since an earlier run
 python3 bench/bench.py COMMIT --out FOLDER --db hemolith,postgres,neo4j,sqlite --preset final
+python3 bench/bench.py COMMIT --out FOLDER --db hemolith,hemolith-by-hand,postgres   # Hemolith through two clients
 ```
 
 One run does everything, from nothing to one page:
@@ -99,7 +100,8 @@ bench/driver/build.sh CACHE_FOLDER OUTPUT_FOLDER test ./...
 | --- | --- |
 | PostgreSQL 18 | Its own container. The client connects over TCP on the same machine |
 | Neo4j Community 2026.11 | The same. Community doesn't include Enterprise's faster query runtimes, so this isn't Neo4j at its fastest |
-| Hemolith | The same. Each request goes over HTTP, as JSON, with a password |
+| Hemolith | The same. Each request goes over HTTP, as JSON, with a password. The client uses Go's own HTTP and JSON libraries |
+| Hemolith, client by hand | The same server and the same requests, from a client written by hand, only for these tests. It's only timed if you ask for it |
 | SQLite 3.55 | Inside the client, in one container. **It skips the network completely**, so its short reads aren't a like-for-like comparison |
 
 The first results also have two stand-ins that aren't databases. `HTTP and JSON only` ([httpstub.go](driver/httpstub.go)) is a small server that answers from
@@ -137,6 +139,32 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 - **Stops are shown.** When no client gets an answer for a second or more, the results say when, for how long, and how busy the disk was. An average
   would hide it. With one client, a wait only counts if it's ten times the usual one, because a slow question takes as long every time.
 - **IDs are whole numbers**, because that's what an expert would pick for these three. Hemolith's IDs are UUIDv7, so its adapter makes one from each number.
+
+### Two clients for Hemolith
+
+An app waits for its client as well as for the database. `hemolith-by-hand` shows how much another client changes. It asks the same server for the same things,
+and only the client differs:
+
+- **`hemolith`** uses Go's own HTTP and JSON libraries, as anybody could today.
+- **`hemolith-by-hand`** ([hemolith_by_hand.go](driver/hemolith_by_hand.go)) writes and reads the same HTTP and JSON itself. It also gets the text of each question ready
+  beforehand, where the first one turns it into JSON every time.
+
+The gap between the two isn't all of the client's part, because the second one takes time too.
+
+**The second one isn't a library that Hemolith supports, and nobody can use it in an app.** It only knows the questions of these workloads. Whether there's ever
+a library for Go, or for any other language, is George's decision each time, and this doesn't settle it. Postgres is asked through `pgx`, a library that many
+apps use. So the first column is the one to put beside Postgres today. The second gives an idea of what a quick library could do.
+
+**It knows every answer byte for byte, apart from the values.** Another column or type, a `null`, a wrong length, an answer that stops early or has something
+after its end is an error, and never a guess. That goes for refusals too, because they say whether a write may have happened. A newer server may add a field that
+apps can ignore. Then this client stops too, and has to be changed.
+
+**Before the timing, both clients read every answer from the same bytes,** and they have to agree. They share no code for reading a value. Those answers are
+marked against the CSV files too, like everybody's. While timing, only one of them reads.
+
+**Both name every request** in a `Hemolith-Request` header, and only believe an answer with that name. Until 1 January 2027 the first one didn't.
+
+The data is loaded once for both. Each still has its answers checked, its flushes counted, and every write timed on a copy of its own.
 
 ### Differences you should know about
 
@@ -225,4 +253,4 @@ Write one file in [driver](driver/). It describes the container, and implements 
 [adapter.go](driver/adapter.go). Nothing else changes. [httpstub.go](driver/httpstub.go) is the smallest example with a server.
 
 [hemolith.go](driver/hemolith.go) is the one for Hemolith. In place of a commit, `bench.py` also takes the path of a server that's built already.
-Use `--db hemolith` to measure it alone.
+Use `--db hemolith` to measure it alone. A second way to ask the same server gives that one's name in `SameServerAs`.

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -43,7 +44,7 @@ func init() {
 		// Files here, and not folders as in the others. The server keeps its users in a database of its own.
 		LogDirs:   []string{"server/databases/*/log?", "server/users/log?"},
 		Cannot:    map[string]string{"filtered_route": "a search can't leave out links yet"},
-		Asked:     "It gets the text of each question every time, with the values beside it",
+		Asked:     "It gets the text of each question every time, with the values beside it. The client uses Go's own HTTP and JSON libraries",
 		Isolation: "serialisable (the only one it has), which is stricter than read committed",
 		Notes: []string{"Each request goes over HTTP, as JSON, with a password.",
 			"It clears its log at 256 MB (`log_mb`). **That isn't its default, which is 64.** Postgres has 8 GB here (`max_wal_size`). We loaded further from a " +
@@ -200,12 +201,21 @@ func (c *hemolithClient) send(ctx context.Context, r hemolithRequest) (*http.Res
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", c.db.login)
+	name := rand.Text()
+	req.Header.Set(requestName, name)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errUnknown, err)
 	}
+	if named := resp.Header.Values(requestName); len(named) != 1 || named[0] != name {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%w: the answer has another request's name, or none", errUnknown)
+	}
 	return resp, nil
 }
+
+// requestName is the header with a new name for each request. An answer without that name settles nothing, because it may be a late one to another request.
+const requestName = "Hemolith-Request"
 
 // eachRowOf hands over one row at a time, because an answer with 15 million of them doesn't fit in memory at once. It only counts as an answer
 // if the end says that it's whole.
@@ -298,9 +308,10 @@ func (c *hemolithClient) named(ctx context.Context, name string, v values) (hemo
 	return c.ask(ctx, hemolithRequest{Query: c.db.queries[name], Parameters: v})
 }
 
+// refusedWith says whether it was refused for this reason, and nothing can have happened.
 func refusedWith(err error, code string) bool {
 	var e *hemolithError
-	return errors.As(err, &e) && e.Code == code
+	return errors.As(err, &e) && e.Code == code && !errors.Is(err, errUnknown)
 }
 
 // ------------------------------------------------------------ the database
@@ -700,8 +711,11 @@ func (c *hemolithClient) ProductsByCategory(ctx context.Context) ([]Category, er
 func (c *hemolithClient) InsertOrder(ctx context.Context, o Order) error {
 	_, err := c.named(ctx, "insert_order", values{"id": hemolithID(o.ID), "customer": hemolithID(o.Customer), "placed_at": o.PlacedAt,
 		"status": o.Status, "total": o.Total, "note": o.Note})
-	if refusedWith(err, "missing_row") {
+	switch {
+	case refusedWith(err, "missing_row"):
 		return errNoCustomer
+	case refusedWith(err, "id_taken"):
+		return errIDTaken
 	}
 	return err
 }

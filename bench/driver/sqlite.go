@@ -690,8 +690,12 @@ func (c *liteClient) write(f func() (keep bool, err error)) error {
 		}
 	}
 	var le liteError
-	if errors.As(err, &le) && le.extended == C.SQLITE_CONSTRAINT_FOREIGNKEY {
+	errors.As(err, &le)
+	switch le.extended {
+	case C.SQLITE_CONSTRAINT_FOREIGNKEY:
 		return errNoCustomer
+	case C.SQLITE_CONSTRAINT_PRIMARYKEY:
+		return errIDTaken
 	}
 	return err
 }
