@@ -46,6 +46,7 @@ If you want to keep the check apart from the run, use `check`, then `read` or `c
   Those are never saved, so the same ID can still work.
 - **A hidden table looks like one that doesn't exist.** The code and the words are the
   same, so an error can't tell a login what it isn't allowed to know.
+  A request is only checked as its own login sees it, so a refusal takes as long either way.
 - **A plan never changes an answer.** `check_plainly` makes a request that looks at
   every row and takes no shortcuts. Its answers are the same, in the same order
   wherever the request asks for one. Without `order by`, rows can come in any order.

@@ -36,8 +36,6 @@ priv struct Checker {
     priv needs: Vec<Need>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
-    /// Tables that a parameter names. The login has to be able to see them.
-    priv mentioned: Vec<u32>,
     /// Why it was refused. Nearly every function here can refuse, and this keeps what they pass back small.
     priv problem: Option<Error>,
     /// Off for tests, which compare every answer with and without shortcuts.
@@ -138,7 +136,6 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         changed: false,
         needs: [],
         named: [],
-        mentioned: [],
         problem: .None,
         shortcuts,
         effort_left: MOST_EFFORT,

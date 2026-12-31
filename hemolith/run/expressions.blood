@@ -205,7 +205,6 @@ priv fn new_param(mut c: Checker, q: Asked, name: hemolith.query.Name, sent: Par
                     fail refuse(mut c, .UnknownTable, at, "$$${name.text} is a row of '${shorten(wanted)}', and there's no table called that. ${suggest(wanted, seen_tables(q))}")
                 }
                 check_id(mut c, id, at)?
-                c.mentioned.push(t.number)
                 constant(mut c, .Reference(hemolith.value.RowRef { table: t.number, id }), .Id([t.number]), .Named, at)?
             } else {
                 check_id(mut c, id, at)?
