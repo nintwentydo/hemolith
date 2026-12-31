@@ -206,7 +206,7 @@ class Files(unittest.TestCase):
         self.assertIn("Words and distance in one order", found)
         self.assertNotIn("Each measure puts the same rows in another order", found)
         self.assertEqual(questions.not_yet("01-design"), set())
-        with mock.patch.object(questions, "ANSWERED", {"Words and distance in one order"}):
+        with mock.patch.object(questions, "ANSWERED", questions.ANSWERED | {"Words and distance in one order"}):
             self.assertEqual(questions.not_yet("18-vectors"), found - {"Words and distance in one order"})
 
     def test_the_runner_gets_hemoliths_own_list(self):
@@ -248,10 +248,11 @@ class Asking(unittest.TestCase):
 
     def test_only_a_request_that_makes_a_text_index_can_be_marked(self):
         makes, asks = "create  text\nindex on Spot (body)", "select distance(a, '[1, 2]') as d from Spot"
-        for text, theirs, wanted in ((makes, "no_text_indexes", "not_built"), (makes, "no_text_index", "no_text_index"), (makes, "not_built", "not_built, says the server"),
-                                     (asks, "no_text_indexes", "no_text_indexes"), (asks, "not_built", "not_built, says the server")):
-            with self.subTest(text, theirs=theirs):
-                target, _ = self.target((400, json.dumps({"error": {"code": theirs, "message": "No."}})))
+        for text, status, theirs, wanted in ((makes, 400, "no_text_indexes", "not_built"), (makes, 400, "no_text_index", "no_text_index"),
+                                             (makes, 500, "no_text_indexes", "no_text_indexes"), (makes, 400, "not_built", "not_built, says the server"),
+                                             (asks, 400, "no_text_indexes", "no_text_indexes"), (asks, 400, "not_built", "not_built, says the server")):
+            with self.subTest(text, status=status, theirs=theirs):
+                target, _ = self.target((status, json.dumps({"error": {"code": theirs, "message": "No."}})))
                 with self.assertRaises(over_http.Refused) as raised:
                     target.ask(text, None)
                 self.assertEqual(over_http.refusal(raised.exception), {"error": {"code": wanted, "message": "No."}})

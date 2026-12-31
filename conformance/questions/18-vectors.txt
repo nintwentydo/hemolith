@@ -496,6 +496,12 @@ alter table Place alter column spot type vector(3, euclidean)
 alter table Place alter column spot type vector(2)
 --- refuse cannot_convert
 --- ask
+alter table Place alter column spot type vector(0)
+--- refuse bad_rule
+--- ask
+alter table Place add column gone vector(16001) optional, drop column gone
+--- refuse bad_rule
+--- ask
 alter table Place alter column spot type json
 --- refuse cannot_convert
 --- ask

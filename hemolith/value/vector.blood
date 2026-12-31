@@ -24,13 +24,13 @@ pub fn Measure.name(m: Measure) -> str {
 
 /// Whether a vector type can have this length.
 @inline
-priv fn is_length(length: u32) -> bool { length > 0 && length.to_u64() <= MAX_VECTOR }
+pub fn is_vector_length(length: u32) -> bool { length > 0 && length.to_u64() <= MAX_VECTOR }
 
 /// Reads a list of numbers, such as `[0.1, -2, 3e-5]`, written the way JSON writes one.
 ///
 /// It stops at the first number past `length`, so a long list costs no more than a right one.
 pub fn read_vector(s: [u8], length: u32, measure: Measure) -> Vec<f32> fails { Error } {
-    if !is_length(length) { fail bad(.BadLength) }
+    if !is_vector_length(length) { fail bad(.BadLength) }
     if s.len() > MAX_VALUE_BYTES { fail bad(.TooLong) }
     let most = length.to_u64()
     let numbers: Vec<f32> = []
@@ -111,7 +111,7 @@ priv fn check_numbers(numbers: [f32], length: u32, measure: Measure) fails { Err
 
 /// The rules for a vector as a whole, once each of its numbers is known to be fine.
 priv fn check_whole(numbers: [f32], length: u32, measure: Measure) fails { Error } {
-    if !is_length(length) { fail bad(.BadLength) }
+    if !is_vector_length(length) { fail bad(.BadLength) }
     if numbers.len() != length.to_u64() { fail bad(.VectorLength { length, found: numbers.len() }) }
     if measure is .Cosine && all_zeros(numbers) { fail bad(.VectorAllZeros) }
 }
@@ -135,7 +135,7 @@ pub fn Row.vector(r: Row, slot: u64, length: u32, measure: Measure) -> Read<[u8]
 }
 
 priv fn is_vector(b: [u8], length: u32, measure: Measure) -> bool {
-    if !is_length(length) || b.len() != length.to_u64() * 4 { return false }
+    if !is_vector_length(length) || b.len() != length.to_u64() * 4 { return false }
     let any: u32 = 0
     for i in 0..length.to_u64() {
         let bits = std.bytes.load_u32_le(b, i * 4)

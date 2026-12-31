@@ -109,7 +109,7 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
                 seen.insert(targets[i], true)
             }
         },
-        .Vector { length, .. } => if length == 0 || length.to_u64() > hemolith.value.MAX_VECTOR { fail about(.BadLength, t.name, f.name) },
+        .Vector { length, .. } => if !hemolith.value.is_vector_length(length) { fail about(.BadLength, t.name, f.name) },
         _ => {},
     }
     if f.kind is .Reference(_) {

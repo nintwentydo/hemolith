@@ -93,7 +93,12 @@ create text index on Page (title);
 
 test "a vector field has a length, and no default, order or index" {
     for length in [0u32, 16_001, std.u32.MAX] {
-        assert refusal([table("T", [field("v", vector(length))])])? == "bad_length all: T.v can have 1 to 16000 numbers."
+        let why = "bad_length 0: T.v can have 1 to 16000 numbers."
+        assert refusal([table("T", [field("v", vector(length))])])? == why
+        // Nothing that comes after it in the list hides it.
+        assert refusal([table("T", [field("v", vector(length)), field("a", .Int)]), .DropField { table: "T", field: "v" }])? == why
+        let s = apply(Schema.new(), [table("T", [field("v", vector(3))])], 0)?.schema
+        assert (try apply(s, [.SetType { table: "T", field: "v", kind: vector(length) }], 0)) is .Err(e) && e.kind is .BadLength
     }
     assert refusal([one(vector(1), .Vector([1.0f32]))])? == "default_not_allowed 0: T.a can't have that default. Leave the default out, and mark the field optional if it can be missing."
     let t = table("T", [field("v", vector(1))])

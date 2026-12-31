@@ -139,6 +139,20 @@ test "a vector has to have the length its column says, and only numbers" {
     assert written(w).contains(r#""type":"vector(2)"}],"rows":[[[0.5,-2.0]]],"#)
 }
 
+test "a long vector leaves no memory behind that isn't counted" {
+    let w = AnswerWriter.new()
+    w.columns([column("a", "vector(16000)")])?
+    for _ in 0..3 {
+        w.begin_row()?
+        w.vector(Vec.filled(16_000, -3.402_823_5e38f32))?
+        w.end_row()?
+    }
+    assert w.ready_len() > 600_000 && w.memory() >= w.ready_len()
+    assert w.scratch.cap() < 100
+    w.clear_ready()
+    assert w.scratch.cap() < 100
+}
+
 test "a column can't have vectors of a length that no vector has" {
     for (length, fine) in [(0u32, false), (1, true), (16_000, true), (16_001, false), (std.u32.MAX, false)] {
         for kind in [ColumnType.Vector(length), .List([.Vector(length)]), .List([.Int, .Vector(length)])] {

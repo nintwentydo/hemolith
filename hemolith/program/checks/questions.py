@@ -41,7 +41,7 @@ DIFFERENT = {
 
 # The server can't make a text index yet, so it has to refuse each question that makes one, in just the way that `over_http.NOT_YET` says. These
 # are the ones that it can answer all the same. Once it can make a text index, this fails until `not_yet` is gone.
-ANSWERED = set()
+ANSWERED = {"What a vector field can be"}      # The only text index in it is on a vector, which is refused for that.
 
 
 class Pairs(conformance.run.Expected):
