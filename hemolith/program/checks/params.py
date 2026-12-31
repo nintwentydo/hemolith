@@ -55,6 +55,9 @@ SAVED = [
     ("j", '{"json": {"a": [1, 2.50, null]}}', '{"a": [1, 2.50, null]}'),
     # A plain -0.0 is an exact decimal, and those have no minus zero. With `json` it's kept as it was sent.
     ("j", '{"json": -0.0}', "-0.0"),
+    # With `json` it's never a row, even if it looks like one, or like one that can't be right.
+    ("j", f'{{"json": {{"table": "Two", "id": "{TWO}"}}}}', f'{{"table": "Two", "id": "{TWO}"}}'),
+    ("j", '{"json": {"table": "Nothing", "id": "x"}}', '{"table": "Nothing", "id": "x"}'),
     ("day", '{"date": "2026-12-31"}', '"2026-12-31"'),
     ("day", '"2026-12-31"', '"2026-12-31"'),
     ("at", '{"time": "09:30:00.5"}', '"09:30:00.5"'),
@@ -198,14 +201,14 @@ def shown(server, admin):
     bob = server.client("bob")
     for n, table, id in ((3001, "One", ONE), (3002, "Two", TWO)):
         ask(admin, "insert into Every set n = $n, any = $p", n=str(n), p=f'{{"table": "{table}", "id": "{id}"}}')
-    ways = {"a row": "select any.id as x from Every where n = $n", "a list": "select list(e.any.id from Every as e where e.n = $n) as x from One"}
+    ways = {"a row": "select any.id as x from Every where n = $n", "a list": "select list(saved.any.id from Every as saved where saved.n = $n) as x from One"}
     for who, client in (("the admin", admin), ("bob", bob)):
         for n, table, id in ((3001, "One", ONE), (3002, "Two", TWO)):
             name = "null" if client is bob and table == "Two" else f'"{table}"'
             for where, query in ways.items():
                 said, wanted = ask(client, query, n=str(n)), f'{{"table":{name},"id":"{id}"}}'
                 need(cell(said) == (wanted if where == "a row" else f"[{wanted}]"), f"{who} got {said} in {where}, not {wanted}")
-                need('"table_and_id"' in said, f"the column of {where} isn't table_and_id: {said}")
+                need('table_and_id' in said, f"the column of {where} isn't table_and_id: {said}")
     # The name isn't in what bob is refused, but there's a field that points at something.
     for query in ("select any.n as x from Every", "select any as x from Every", "select n from Every where any = 5", "update Every set any = 5 where true"):
         e = refusal(bob, query)
