@@ -7,7 +7,7 @@ It prints its port, and stops when its standard input ends. Then it prints how m
 many databases are left.
 MISTAKES has them all, and conformance_check.py uses them to see that a wrong server fails.
 
-It's here so that conformance_target.py can be tried before Hemolith can answer real queries. It has one user, `ann`,
+It's here to try conformance_target.py without building Hemolith, and with a server that's wrong. It has one user, `ann`,
 and the only things it can manage are databases. It keeps everything in memory and does one request at a time.
 """
 
@@ -49,26 +49,29 @@ FIELDS = ("database", "query", "parameters", "write_id", "time_limit_ms", "row_l
 
 
 class Rows:
-    """The parameters of one request that were sent as `{"table": …, "id": …}`, and the ones that were used as a row.
+    """The parameters of one request that were sent as `{"table": …, "id": …}`.
 
-    The reference is told both rows and JSON in one form, and takes such an object for a row wherever one fits. Hemolith
-    is told which of the two it is. So here, JSON is never a row, and a row that nothing uses as one is an error."""
+    The reference is told both rows and JSON in one form, and takes such an object for a row unless it's set into a JSON
+    field. Hemolith is told which of the two it is. So here, JSON is never a row. And a row has to have a table that's
+    there and a good ID, even where it's only kept as JSON."""
 
-    sent, used = set(), set()
-
-
-as_a_row = Checker.reference
+    sent = set()
 
 
-def reference(self, node, kind):
-    name = node.said.removeprefix("$")
-    if name not in Rows.sent:
-        return node
-    Rows.used.add(name)
-    return as_a_row(self, node, kind)
+could_be_a_row, as_it_was = Checker.names_a_row, Checker.new_value
 
 
-Checker.reference = reference
+def names_a_row(self, tree):
+    return could_be_a_row(self, tree) and tree.name in Rows.sent
+
+
+def new_value(self, tree, wanted, scope):
+    if wanted.name == "json" and names_a_row(self, tree):
+        self.reference(tree)
+    return as_it_was(self, tree, wanted, scope)
+
+
+Checker.names_a_row, Checker.new_value = names_a_row, new_value
 
 
 class Refusal(Exception):
@@ -127,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
         if set(parts) - set(FIELDS):
             raise Refusal(400, "bad_request", "There's a field that isn't known.")
         with server.lock:
-            Rows.sent, Rows.used = set(), set()
+            Rows.sent = set()
             given = ",".join(f"{json.dumps(name)}:{for_the_reference(name, raw)}" for name, raw in parameters.items())
             if database not in server.databases:
                 raise Refusal(404, "unknown_database", "There's no database of that name.")
@@ -137,8 +140,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.leave_a_table(reference, query)
         if "error" in found:
             raise self.refusal(found["error"], query)
-        if Rows.sent - Rows.used:
-            raise Refusal(400, "type_mismatch", f"These were sent as rows, and nothing here takes a row: {sorted(Rows.sent - Rows.used)}")
         self.spoil(query, found)
         text = ""
         if "columns" in found:

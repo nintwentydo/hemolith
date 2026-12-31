@@ -77,13 +77,14 @@ def manage(client, action, **fields):
             time.sleep(e.retry_after or 1)
 
 
-def sent(raw, is_row=False):
+def sent(raw, only_json):
     """A parameter in conformance's form, as the server wants it. Both are JSON text, so no digit is lost."""
-    if is_row:
+    if could_be_a_row(raw) and not only_json:
         return raw
-    if raw[0] in "{[":
+    is_float = raw[0] in "-0123456789" and re.search("[.eE]", raw)
+    if raw[0] in "{[" or is_float and only_json:
         return f'{{"json":{raw}}}'
-    if raw[0] in "-0123456789" and re.search("[.eE]", raw):
+    if is_float:
         return f'{{"float":{raw}}}'      # Without this it would be an exact decimal.
     return raw
 
@@ -96,10 +97,10 @@ def could_be_a_row(raw):
 
 
 def params_in(tree, tables):
-    """Each parameter in a request, with whether a row fits where it stands.
+    """Each parameter in a request, with whether it's set into a JSON field there.
 
-    conformance has one form for a row and for JSON with the same two names, and says which it is by where it stands.
-    A row fits on either side of a comparison, because JSON can't be compared, and in a field that references a table."""
+    conformance has one form for a row and for JSON with the same two names. It's only JSON where it's set into a JSON
+    field, and a row everywhere else."""
     if isinstance(tree, language.Param):
         yield tree.name, False
     elif isinstance(tree, (list, tuple)):
@@ -108,13 +109,11 @@ def params_in(tree, tables):
     elif dataclasses.is_dataclass(tree):
         for part in dataclasses.fields(tree):
             value = getattr(tree, part.name)
-            if isinstance(tree, language.Compare) and isinstance(value, language.Param):
-                yield value.name, True
-            elif part.name == "sets":
+            if part.name == "sets":
                 types = {f.name: f.type for f in tables[tree.table].fields} if tree.table in tables else {}
                 for name, _, given in value:
                     if isinstance(given, language.Param):
-                        yield given.name, name == "id" or types.get(name) == "references"
+                        yield given.name, types.get(name) == "json"
                     else:
                         yield from params_in(given, tables)
             else:
@@ -133,8 +132,8 @@ class Target:
             if "ask" in parts:
                 params = typed.members_of(parts["params"], halves=True) if parts.get("params", "null") != "null" else {}
                 text = json.loads(parts["ask"])
-                rows = self.rows_among(text, params)
-                return self.ask(text, {name: sent(raw, name in rows) for name, raw in params.items()})
+                only_json = self.only_json(text) if params else ()
+                return self.ask(text, {name: sent(raw, only_json is None or name in only_json) for name, raw in params.items()})
             try:
                 return self.dump()
             except Exception:
@@ -211,21 +210,15 @@ class Target:
                 except CantParse:
                     pass        # No table can have this name.
 
-    def rows_among(self, text, params):
-        """The parameters that say which row they mean."""
-        maybe = {name for name, raw in params.items() if could_be_a_row(raw)}
-        if not maybe:
-            return maybe
+    def only_json(self, text):
+        """The parameters that only go into JSON fields. If one goes somewhere else too, a row that's there works in both.
+        None if the request can't be read, because then the server refuses it before it looks at them."""
         try:
             statements = language.parse(text)
         except CantParse:
-            return set()        # The server refuses it before it looks at them.
-        tables = self.tables | {s.table: s for s in statements if isinstance(s, language.Create)}
-        uses = {use for use in params_in(statements, tables) if use[0] in maybe}
-        both = {name for name, _ in uses if {(name, True), (name, False)} <= uses}
-        if both:
-            raise NotOverHttp(f"{sorted(both)} would have to be a row and JSON at once, and a request says which one it is.")
-        return {name for name, is_row in uses if is_row}
+            return None
+        uses = set(params_in(statements, self.tables | {s.table: s for s in statements if isinstance(s, language.Create)}))
+        return {name for name, _ in uses} - {name for name, is_json in uses if not is_json}
 
     def open(self, given):
         make_empty_database(self.client, self.made)

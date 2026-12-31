@@ -10,15 +10,17 @@ They need Python 3.13, `blood` and Linux, and nothing else. Run them from this f
 python3 histories.py
 python3 same_answers.py
 python3 managing.py
+python3 restarts.py
 ```
 
-Each builds the stand-in and the Blood driver, which takes about a minute, and ends with the number of failures. To build only once, use `--stand-in PROGRAM` and `--driver PROGRAM`.
+Each builds a server and the Blood driver first. `restarts.py` uses the real server, `hemolith/program`, and the others use the stand-in, which takes about a minute. To build only once, use `--driver PROGRAM`, and `--server PROGRAM` for the real server or `--stand-in PROGRAM` for the other one.
 
 | Script | What it checks | Time |
 | --- | --- | --- |
 | `histories.py` | A write never happens twice, and the client never says that a write failed when it may have worked. | 7 minutes |
 | `same_answers.py` | Every value comes back exactly as it was sent, and the Blood and Python clients agree. It also sends replies that are wrong, that never end, or that come too early. | 2 minutes |
 | `managing.py` | The same as `histories.py`, for users, roles and databases. No change goes out twice, what the client says matches the server's own lists, and no password shows up in an error. | 2 minutes |
+| `restarts.py` | The same two rules, while the real server is killed and started again. | 1 minute, and building the server |
 | `conformance_check.py` | The questions in `conformance/` give the same results over HTTP as without it. | 2 minutes |
 | `readme.py` | The examples on this page work. | 2 minutes |
 | `speed.py` | How much time each client adds. It checks nothing. | 1 minute |
@@ -31,6 +33,7 @@ Each builds the stand-in and the Blood driver, which takes about a minute, and e
 python3 histories.py --mistakes
 python3 same_answers.py --mistakes
 python3 managing.py --mistakes
+python3 restarts.py --mistakes
 ```
 
 The first takes about 20 minutes, because it plants every mistake one at a time. Try one yourself instead. This one takes a `busy` on the second try as the answer for the first. The check should notice, and list the rules that it broke:
@@ -85,11 +88,37 @@ Run it on a private network if the machine is shared, because it opens many conn
 unshare --map-root-user --net sh -c 'ip link set lo up && exec python3 managing.py'
 ```
 
+## How `restarts.py` works
+
+It kills the real server at a random moment while a request is on its way, and starts it again. A proxy loses many of the replies. So the client often has to ask the new server about a write that the old one finished, and that only works if the write's ID was saved with it.
+
+After each write, it counts the rows. After each `create_database`, it looks at the server's list. A write has to be there once if it worked, and not at all if it was refused. If nobody knows, sending the write again with the same ID has to settle it. A new database has no ID, so there the client may only say that nobody knows.
+
 ## Asking `conformance/` questions of a server
 
 `conformance_target.py` is a program that `conformance/run.py --target` can start. The user it logs in as has to be an admin. It makes a new database for each question, and removes the one before it. If `run.py` has to kill it, because a reply was late or can't be read, the last one stays behind. Its name starts with `conformance_`.
 
-Hemolith can't answer real queries over HTTP yet. Until then, `conformance_server.py` stands in for the server, with the reference evaluator behind it:
+This asks a real server all of them, from the top folder of this repository. [The server's own page](../../program/README.md) says more about each command.
+
+```sh
+mkdir -p -m 700 ~/hemolith-trial
+blood build hemolith.program.main --release -o ~/hemolith-trial/hemolith
+~/hemolith-trial/hemolith setup ~/hemolith-trial/data ann > ~/hemolith-trial/password.txt
+~/hemolith-trial/hemolith serve ~/hemolith-trial/data &
+curl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:7654/health && echo
+python3 conformance/run.py --codes hemolith/conform/codes.json --target \
+  "python3 hemolith/client/checks/conformance_target.py 127.0.0.1:7654 ann $HOME/hemolith-trial/password.txt"
+```
+
+Then stop the server and remove its folder:
+
+```sh
+kill $!
+wait $!
+rm -r ~/hemolith-trial
+```
+
+`conformance_server.py` is a small server with the reference evaluator behind it. It shows whether `conformance_target.py` itself is right, without building Hemolith:
 
 ```sh
 python3 conformance_check.py
@@ -100,16 +129,16 @@ The first asks the questions in `conformance/`, and a few more from `questions/`
 
 Nobody can ask which end of a two-way link was saved first. `conformance_check.py` takes each new link either way round. `run.py --target` doesn't, so a question fails there if a new link has the bigger ID first. `conformance_check.py` lists the ones that do.
 
-An object with only a `table` and an `id` can be a row or JSON, and a request has to say which. `conformance_target.py` looks at where the parameter stands, as someone writing the query would. A row fits on either side of a comparison, and in a field that references a table. Anywhere else, it's sent as JSON.
+An object with only a `table` and an `id` can be a row or JSON, and a request has to say which. `conformance_target.py` looks at where the parameter stands, as someone writing the query would. If it's only set into `json` fields, it's sent as JSON. Otherwise it's a row.
 
 ## What these don't check
 
-- **The server stopping and starting.** The stand-in forgets its total and its write IDs when it stops, so nothing could be counted.
-- **Real queries.** The stand-in only knows a few made-up ones.
+- **A power cut.** `restarts.py` kills the server, but Linux still saves what the server had written by then. `hemolith/program/checks/cuts.py` tries the rest.
+- **Real queries.** The stand-in only knows a few made-up ones. Only `conformance_target.py` and `restarts.py` send real ones.
 - **Encryption.** Neither client has any.
 - **A JSON `null`.** In a `json` column it looks the same as a missing value, so neither client can tell them apart. `same_answers.py` has a case that shows it.
 - **A table that nobody asked for.** The server has no way to list its tables. `conformance_target.py` asks about each one that a request tried to make, even a request that was refused. If a server made one with any other name, nothing would notice.
-- **A `float` that goes into a `json` field.** `conformance_server.py` takes one, and the wire format doesn't say whether Hemolith does. One question in `conformance/` uses the same parameter for both.
+- **One `-0.0` for a `json` field and a `float` field.** A request has to choose, and only `{"json": -0.0}` keeps the minus. One question in `conformance/` uses the same parameter for both, so a real server can't pass it.
 
 ## If the machine freezes
 

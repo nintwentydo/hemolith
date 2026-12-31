@@ -4,7 +4,7 @@
 
 > **Nothing is encrypted.** Blood has no encryption that's ready to rely on yet. So the tool only talks to a server on the same machine, unless you say otherwise. See [another machine](#another-machine).
 
-Hemolith isn't finished. The examples use `hemolith/server/stand_in`, a server with no database behind it that answers a few made-up queries, such as `rows 2`. A real server takes the same commands, with real queries in them.
+Hemolith isn't finished. The examples use `hemolith/server/stand_in`, a server with no database behind it that answers a few made-up queries, such as `rows 2`. [A real server](../program/README.md) takes the same commands, with real queries in them. That page has how to start one and make its first admin.
 
 ## Build it
 

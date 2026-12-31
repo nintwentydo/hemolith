@@ -6,7 +6,7 @@
 
 For any other language, [the format](../wire/README.md) has everything a client needs. For the command line, there's [a tool](../cli/README.md).
 
-Hemolith isn't finished. The examples use `hemolith/server/stand_in`, a server with no database behind it that answers a few made-up queries, such as `rows 2`. A real server takes the same calls, with real queries in them.
+Hemolith isn't finished. The examples use `hemolith/server/stand_in`, a server with no database behind it that answers a few made-up queries, such as `rows 2`. [A real server](../program/README.md) takes the same calls, with real queries in them.
 
 ## A whole program
 
