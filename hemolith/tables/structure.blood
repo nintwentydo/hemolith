@@ -85,7 +85,7 @@ priv fn unmatched(plan: Plan, other: Plan) -> Vec<u64> {
 priv fn check_empty(mut w: hemolith.store.Write, s: hemolith.store.Session, new: Plan, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     // Nothing here saves an index of words with its rows yet, and a search would miss them. The steps don't say it all, because a new table
     // has no rows to build one from.
-    if new.schema.tables.any { t => !t.text_indexes.is_empty() } { fail .Failed(hemolith.run.ReadError { code: "no_text_indexes", at: 0, detail: "Tables on the disk can't have a text index yet." }) }
+    if new.schema.tables().any({ t => !t.text_indexes.is_empty() }) { fail .Failed(hemolith.run.ReadError { code: "no_text_indexes", at: 0, detail: "Tables on the disk can't have a text index yet." }) }
     for i in 0..steps.len() {
         if !(steps[i].work is .NeedsNoRows) { continue }
         let rows = w.entries(s, rows_tree(steps[i].table)) catch { e => fail page_refusal(e) }
