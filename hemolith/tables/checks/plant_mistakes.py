@@ -287,6 +287,7 @@ MISTAKES = [
     # This one is the store's. After some saves it writes its root again, and after others it doesn't, so there are two of them.
     ("a delete can't use the space that's kept back for it", "finish.blood",
      "if (d.work.has_deletes || d.work.has_drops)", "if d.work.has_drops"),
+    ("a database has another ID than its data file", "tables.blood", "    set_up(s, store.id())?\n", "    set_up(s, id)?\n"),
     ("a database can be made over one that's there", "tables.blood",
      "    if is_set_up(s)? { fail store_error(hemolith.store.Error.AlreadyThere) }\n", ""),
     ("after a change that failed, reads can see half of it", "layer.blood",
@@ -539,7 +540,7 @@ MISTAKES = [
     # The saving test used to let this one through. Saves would save the root again for nothing, and if that failed, an app would hear that
     # nobody knows about a write that was safe.
     ("the store forgets that a tidy-up has told the root how long the log's files are", "../store/tidy.blood",
-     "        d.unsure = 0\n        d.known = known\n", "        d.unsure = 0\n        d.known = Known { sizes: d.known.sizes, reached: known.reached }\n"),
+     "        d.known = known\n        d.tidied += 1\n", "        d.known = Known { sizes: d.known.sizes, reached: known.reached }\n        d.tidied += 1\n"),
     # The structure that sessions share
     ("a shared structure is used whatever its number is", "tables.blood", "    if number == known { return .None }", "    if known != 0 { return .None }"),
     ("a newer structure is used for an older moment", "tables.blood",

@@ -209,7 +209,7 @@ test "one changed bit gives an error that names the page" {
         std.sys.Fs.write("/data", Vec.new<u8>())?
         let file = std.sys.Fs.open("/data", .ReadWrite)?
         defer std.sys.Fs.close_quiet(move file)
-        create_file(file, [3u8; 16])?
+        create_file(file, [3u8; 16], TIGHT)?
         let t = std.rand.seeded(2)
         let toy = stocked(mut t, file, 1500)?
         for i in 0u64..toy.shelf.len() { if toy.shelf[i] is .Some(p) { put_page(file, i, p.words)? } }
@@ -378,7 +378,7 @@ test "damage with the right checksum is refused, and the error names the page" {
         std.sys.Fs.write("/data", Vec.new<u8>())?
         let file = std.sys.Fs.open("/data", .ReadWrite)?
         defer std.sys.Fs.close_quiet(move file)
-        create_file(file, [3u8; 16])?
+        create_file(file, [3u8; 16], TIGHT)?
         let t = std.rand.seeded(7)
         let toy = stocked(mut t, file, 300)?
         for i in 0u64..toy.shelf.len() { if toy.shelf[i] is .Some(p) { put_page(file, i, p.words)? } }

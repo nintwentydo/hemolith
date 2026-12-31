@@ -148,8 +148,7 @@ fn is_set_up(s: hemolith.store.Session) -> bool needs { std.sys.Fs } fails { Err
 }
 
 /// Saves a new database's ID, its first key and an empty structure.
-fn set_up(s: hemolith.store.Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    let id = std.Uuid.v4() catch { _ => fail Error.NoRandomness }
+fn set_up(s: hemolith.store.Session, id: std.Uuid) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let secret = std.sys.Random.bytes(16) catch { _ => fail Error.NoRandomness }
     if secret.len() != 16 { fail Error.NoRandomness }
     let schema = hemolith.schema.save(hemolith.schema.Schema.new()) catch { _ => fail read_error(fault("bad_schema", 0)) }

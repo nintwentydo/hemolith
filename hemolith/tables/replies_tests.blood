@@ -36,7 +36,7 @@ priv fn keep_now(mut s: Session, write: hemolith.run.WriteKey, reply: u8) needs 
 }
 
 test "replies: a write gets its first reply back, refusals included" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Room for the longest reply.
         let options = small()
         options.store.write_bytes = 4_194_304
@@ -90,7 +90,7 @@ test "replies: a write gets its first reply back, refusals included" {
 }
 
 test "replies: a write ID has to be a UUIDv7 from no more than a day ahead" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let db = open("/db", small())?
         defer db.close()
@@ -119,7 +119,7 @@ test "replies: a write ID has to be a UUIDv7 from no more than a day ahead" {
 }
 
 test "replies: a floor that's damaged is never compared with" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, At(100 * HOUR) } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed, At(100 * HOUR) } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -158,7 +158,7 @@ priv layer Hurrying(from: u64): std.sys.Clock {
 
 /// It's a day old to the millisecond when it's checked. If the clock were read again to save it, it would be cleared away at once.
 test "replies: a write that's nearly too old is saved by the same time it was checked by" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         provide { At(100 * HOUR) } { create("/db", small())? }
         let db = open("/db", small())?
         defer db.close()
@@ -188,7 +188,7 @@ priv fn refuse_at_once(mut s: Session, write: hemolith.run.WriteKey) needs { std
 
 /// Nobody knows whether the refusal was kept. It changed no rows, so what the layer reads is still right.
 test "replies: reads carry on after a refusal that may not have been kept, and changes don't" {
-    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -230,7 +230,7 @@ priv fn insist(answered: std.sync.Atomic<u64>) needs { std.tasks.Tasks } { asser
 
 // Were it to queue for a turn, it would wait for the one that its own request has, and that's for ever.
 test "replies: a refusal can't be kept while a request is open, and it says so" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let answered = std.sync.Atomic.new<u64>(0)
@@ -246,7 +246,7 @@ test "replies: a refusal can't be kept while a request is open, and it says so" 
 }
 
 test "replies: one that's too old is refused, and never run again" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         provide { At(100 * HOUR) } { create("/db", small())? }
         for round in 0u64..2 {
             let db = open("/db", small())?

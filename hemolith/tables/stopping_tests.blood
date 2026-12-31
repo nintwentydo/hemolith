@@ -168,7 +168,7 @@ priv fn state_of(db: Database) -> Vec<(u64, u64, u64)> needs { std.sys.Fs } fail
 }
 
 /// A new database, closed again, with everything a [[Way]] needs.
-priv fn make_ready() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn make_ready() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let db = database_of(some_tables())?
     defer db.close()
     let s = db.open_session()?
@@ -181,7 +181,7 @@ priv fn make_ready() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
 /// What a request does when nobody cuts it short.
 priv struct Whole { said: str, looks: u64, before: Vec<(u64, u64, u64)>, after: Vec<(u64, u64, u64)> }
 
-priv fn whole_of(w: Watch, way: Way, write: Option<hemolith.run.WriteKey>) -> Whole needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+priv fn whole_of(w: Watch, way: Way, write: Option<hemolith.run.WriteKey>) -> Whole needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
     make_ready()?
     let db = open("/db", small())?
     defer db.close()
@@ -193,7 +193,7 @@ priv fn whole_of(w: Watch, way: Way, write: Option<hemolith.run.WriteKey>) -> Wh
 }
 
 /// Cuts it short at one look. Nothing may have happened, here or after opening again, and the same write has to work after that.
-priv fn cut_once(w: Watch, way: Way, write: Option<hemolith.run.WriteKey>, nth: u64, by_time: bool, whole: Whole) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+priv fn cut_once(w: Watch, way: Way, write: Option<hemolith.run.WriteKey>, nth: u64, by_time: bool, whole: Whole) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
     make_ready()?
     {
         let db = open("/db", small())?
@@ -237,25 +237,25 @@ priv fn cut_once(w: Watch, way: Way, write: Option<hemolith.run.WriteKey>, nth: 
 }
 
 /// Every look in each of these ways a request can go, with a write ID or without, by the flag and by the clock.
-priv fn cut_everywhere(w: Watch, ways: [Way], least: u64) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+priv fn cut_everywhere(w: Watch, ways: [Way], least: u64) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
     for way in ways {
         for write in [Option<hemolith.run.WriteKey>.None, .Some(write_key(0, 1, 3))] {
-            let whole = provide { std.sys.MemFs, Watching(w) } { whole_of(w, way, write)? }
+            let whole = provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { whole_of(w, way, write)? }
             if whole.looks < least { let _ = dbg("$way only looked ${whole.looks} times") }
             assert whole.looks >= least && (whole.said == "worked") == (way is .Works | .Looks)
             for by_time in [false, true] {
-                for nth in 1..=whole.looks { provide { std.sys.MemFs, Watching(w) } { cut_once(w, way, write, nth, by_time, whole)? } }
+                for nth in 1..=whole.looks { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { cut_once(w, way, write, nth, by_time, whole)? } }
             }
         }
     }
 }
 
 test "stopping: a request that works can be cut short wherever it looks, and nothing of it is left" {
-    provide { std.sys.Random.Fixed } { cut_everywhere(new_watch(), [.Works], 20)? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } { cut_everywhere(new_watch(), [.Works], 20)? }
 }
 
 test "stopping: a request that's refused or changes nothing can be cut short wherever it looks" {
-    provide { std.sys.Random.Fixed } { cut_everywhere(new_watch(), [.Clashes, .Blocked, .Looks], 3)? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } { cut_everywhere(new_watch(), [.Clashes, .Blocked, .Looks], 3)? }
 }
 
 /// Rows of `Child` whose references all point at row 1 of `P`, or that leave some of them out.
@@ -297,7 +297,7 @@ priv fn looks_at_hub(db: Database, w: Watch, cut_at: u64, by_time: bool) -> (u64
     }
 }
 
-priv fn count_the_rows(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn count_the_rows(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("Child", [ref_field("p", ["P"], .Restrict)], [], .None)])?
     defer db.close()
     let count: u64 = 12_000
@@ -317,12 +317,12 @@ priv fn count_the_rows(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
 }
 
 test "stopping: counting the rows in the way of a delete gives up partway" {
-    provide { std.sys.Random.Fixed } { with_count_the_rows(new_watch())? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } { with_count_the_rows(new_watch())? }
 }
 
-priv fn with_count_the_rows(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { count_the_rows(w)? } }
+priv fn with_count_the_rows(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { count_the_rows(w)? } }
 
-priv fn looks_to_delete(w: Watch, fields: [str]) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn looks_to_delete(w: Watch, fields: [str]) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("Child", [ref_field("one", ["P"], .Cascade), ref_field("two", ["P"], .Cascade)], [], .None)])?
     defer db.close()
     make_hub(db, 4000, fields)?
@@ -331,13 +331,13 @@ priv fn looks_to_delete(w: Watch, fields: [str]) -> u64 needs { std.sys.Fs, std.
 
 test "stopping: a delete looks while it reads links that lead to nothing new" {
     // The second reference finds only rows that the first one found already.
-    let (few, more) = provide { std.sys.Random.Fixed } { with_looks_to_delete(new_watch())? }
+    let (few, more) = provide { std.sys.MemFs, std.sys.Random.Fixed } { with_looks_to_delete(new_watch())? }
     assert few > 4000 && more >= few + 3
 }
 
-priv fn with_looks_to_delete(w: Watch) -> (u64, u64) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
-    let few = provide { std.sys.MemFs, Watching(w) } { looks_to_delete(w, ["one"])? }
-    let more = provide { std.sys.MemFs, Watching(w) } { looks_to_delete(w, ["one", "two"])? }
+priv fn with_looks_to_delete(w: Watch) -> (u64, u64) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let few = provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { looks_to_delete(w, ["one"])? }
+    let more = provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { looks_to_delete(w, ["one", "two"])? }
     (few, more)
 }
 
@@ -350,7 +350,7 @@ priv layer CutBySaving(w: Watch, by_time: bool): std.sys.Fs needs { std.sys.Fs }
     ..
 }
 
-priv fn cut_while_saving(w: Watch, by_time: bool, fails: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Shaker } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn cut_while_saving(w: Watch, by_time: bool, fails: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Shaker, hemolith.direct.Disk } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
     make_ready()?
     let key = write_key(0, 1, 3)
     {
@@ -381,11 +381,11 @@ priv fn with_cut(w: Watch, by_time: bool, db: Database, key: hemolith.run.WriteK
 
 test "stopping: once a request has been handed over to be saved, nothing cuts it short" {
     for (by_time, fails) in [(false, false), (true, false), (false, true), (true, true)] {
-        provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Random.Fixed } { with_cut_while_saving(new_watch(), by_time, fails)? }
+        provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } { with_cut_while_saving(new_watch(), by_time, fails)? }
     }
 }
 
-priv fn with_cut_while_saving(w: Watch, by_time: bool, fails: bool) needs { std.sys.Fs, std.sys.Random, Shaker } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { Watching(w) } { cut_while_saving(w, by_time, fails)? } }
+priv fn with_cut_while_saving(w: Watch, by_time: bool, fails: bool) needs { std.sys.Fs, std.sys.Random, Shaker, hemolith.direct.Disk } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { Watching(w) } { cut_while_saving(w, by_time, fails)? } }
 
 priv fn told_by(db: Database, w: Watch, key: hemolith.run.WriteKey) -> Told needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let s = db.open_session()?
@@ -395,7 +395,7 @@ priv fn told_by(db: Database, w: Watch, key: hemolith.run.WriteKey) -> Told need
     provide { Tables.Stored(m) } { told(try do_it(.Works, .Some(key), cutoff_of(w))) }
 }
 
-priv fn ask_for_no_turn(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Shaker } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn ask_for_no_turn(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Shaker, hemolith.direct.Disk } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
     make_ready()?
     let db = open("/db", small())?
     defer db.close()
@@ -418,12 +418,12 @@ priv fn ask_for_no_turn(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
 }
 
 test "stopping: a request that's been told to stop doesn't join the queue for a turn" {
-    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Random.Fixed } { with_ask_for_no_turn(new_watch())? }
+    provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } { with_ask_for_no_turn(new_watch())? }
 }
 
-priv fn with_ask_for_no_turn(w: Watch) needs { std.sys.Fs, std.sys.Random, Shaker } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { Watching(w) } { ask_for_no_turn(w)? } }
+priv fn with_ask_for_no_turn(w: Watch) needs { std.sys.Fs, std.sys.Random, Shaker, hemolith.direct.Disk } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { Watching(w) } { ask_for_no_turn(w)? } }
 
-priv fn leave_old_replies(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+priv fn leave_old_replies(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
     make_ready()?
     let db = open("/db", small())?
     defer db.close()
@@ -444,10 +444,10 @@ priv fn leave_old_replies(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.R
 }
 
 test "stopping: a write that's cut short leaves the old replies for the next one to clear" {
-    provide { std.sys.Random.Fixed } { with_leave_old_replies(new_watch())? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } { with_leave_old_replies(new_watch())? }
 }
 
-priv fn with_leave_old_replies(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } { provide { std.sys.MemFs, Watching(w) } { leave_old_replies(w)? } }
+priv fn with_leave_old_replies(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { leave_old_replies(w)? } }
 
 /// Sorts rows the way a big request does. They're cut short at the `nth` look, or never.
 priv fn sort_them(w: Watch, rows: Vec<RowKey>, nth: u64, by_time: bool) -> (Vec<RowKey>, str) needs { std.sys.Clock } {
@@ -484,7 +484,7 @@ priv fn sort_all_sizes(w: Watch) {
     }
 }
 
-priv fn save_many(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn save_many(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let db = database_of([new_table("P", [int_field("n")], [], .None)])?
     defer db.close()
     let s = db.open_session()?
@@ -509,10 +509,10 @@ priv fn save_many(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } 
 }
 
 test "stopping: building a long record can be cut short" {
-    provide { std.sys.Random.Fixed } { with_save_many(new_watch())? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } { with_save_many(new_watch())? }
 }
 
-priv fn with_save_many(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { save_many(w)? } }
+priv fn with_save_many(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { save_many(w)? } }
 
 /// The parts of a request that can go on for long.
 @derive(Copy, Eq, Show)
@@ -593,7 +593,7 @@ priv fn looks_in(m: view Moment, w: Watch, part: Long) -> (u64, u64, str) needs 
     }
 }
 
-priv fn look_at_each(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn look_at_each(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let db = database_of([
         new_table("P", [text_field("name")], [["name"]], .None),
         new_table("Hard", [ref_field("p", ["P"], .Restrict)], [], .None),
@@ -617,10 +617,10 @@ priv fn look_at_each(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random
 }
 
 test "stopping: every long part of a request looks at each row, or each tree it drops" {
-    provide { std.sys.Random.Fixed } { with_look_at_each(new_watch())? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } { with_look_at_each(new_watch())? }
 }
 
-priv fn with_look_at_each(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { look_at_each(w)? } }
+priv fn with_look_at_each(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { look_at_each(w)? } }
 
 /// How often a delete of `LONG` rows looks, and `finish` after it. Nothing points at the rows. `could_be` says whether they're from the table that
 /// many references could point at.
@@ -696,7 +696,7 @@ priv fn looks_at_parts(db: Database, w: Watch) -> u64 needs { std.sys.Fs, std.sy
 
 priv const STRANGERS: u64 = 20
 
-priv fn look_past_strangers(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn look_past_strangers(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let fields = [ref_field("r$i", ["P"], .Restrict) for i in 1..=STRANGERS]
     let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("Loose", [int_field("n")], [], .None), new_table("C", fields, [], .None),
         new_table("Held", [int_field("n")], [], .None), new_table("User", [ref_field("of", ["Held"], .Restrict)], [], .None), new_table("Part", [ref_field("whole", ["P"], .Cascade)], [], .None)])?
@@ -739,13 +739,13 @@ priv fn look_past_strangers(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys
 }
 
 test "stopping: a delete looks at each row for each reference that could point at it, and finish only at the ones it noted" {
-    provide { std.sys.Random.Fixed } { with_look_past_strangers(new_watch())? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } { with_look_past_strangers(new_watch())? }
 }
 
-priv fn with_look_past_strangers(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { look_past_strangers(w)? } }
+priv fn with_look_past_strangers(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { look_past_strangers(w)? } }
 
 /// It gives up just after it gets its turn, and nobody undoes anything.
-priv fn give_the_turn_back(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn give_the_turn_back(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
     make_ready()?
     let db = open("/db", small())?
     defer db.close()
@@ -770,10 +770,10 @@ priv fn give_the_turn_back(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.
 }
 
 test "stopping: a request that gives up once it has its turn hands it back, with nothing to undo" {
-    provide { std.sys.Random.Fixed } { with_give_the_turn_back(new_watch())? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } { with_give_the_turn_back(new_watch())? }
 }
 
-priv fn with_give_the_turn_back(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { give_the_turn_back(w)? } }
+priv fn with_give_the_turn_back(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { give_the_turn_back(w)? } }
 
 /// One request in a session of its own, up to where it's told to give up. It says so in `answered`.
 priv fn wait_and_give_up(db: Database, w: Watch, key: hemolith.run.WriteKey, answered: std.sync.Atomic<u64>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
@@ -791,7 +791,7 @@ priv fn wait_and_give_up(db: Database, w: Watch, key: hemolith.run.WriteKey, ans
 
 /// A second request waits while this one has the turn, and is cut short at one look after another. Then the first can finish, and the
 /// second can start again with the same write ID.
-priv fn give_up_waiting(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn give_up_waiting(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     make_ready()?
     let db = open("/db", small())?
     defer db.close()
@@ -828,10 +828,10 @@ priv fn give_up_waiting(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
 }
 
 test "stopping: a request that's waiting for its turn can be cut short, and start again" {
-    provide { std.sys.Random.Fixed, std.tasks.PoolTasks } { with_give_up_waiting(new_watch())? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.PoolTasks } { with_give_up_waiting(new_watch())? }
 }
 
-priv fn with_give_up_waiting(w: Watch) needs { std.sys.Random, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { give_up_waiting(w)? } }
+priv fn with_give_up_waiting(w: Watch) needs { std.sys.Random, std.tasks.Tasks, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { give_up_waiting(w)? } }
 
 /// Asks for a turn on a real clock, and runs out of time after `wait_ms`, or never if that's 0. Gives what it heard, and how many milliseconds after `until` or after the flag went up it heard it.
 priv fn wait_on_a_real_clock(db: Database, stop: std.sync.Atomic<bool>, raised: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64>, wait_ms: u64) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError } {
@@ -874,10 +874,10 @@ priv fn time_to_give_up(db: Database, by_time: bool) -> (str, u64) needs { std.s
 }
 
 test "stopping: whoever waits for a turn hears about it within 100 ms or so" {
-    provide { std.sys.Host } { provide { std.sys.MemFs, std.tasks.PoolTasks } { wait_and_see()? } }
+    provide { std.sys.Host } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.tasks.PoolTasks } { wait_and_see()? } }
 }
 
-priv fn wait_and_see() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn wait_and_see() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     make_ready()?
     let db = open("/db", small())?
     defer db.close()
@@ -919,7 +919,7 @@ priv fn begin_until(cutoff: hemolith.run.Cutoff) needs { hemolith.run.Rows, hemo
 
 /// One request is stuck in its flush, this one has the turn, and somebody waits for it. Then the flush fails, so the store stops. They
 /// hear about that while this one still has the turn, and not that anybody cut them short.
-priv fn stop_the_store(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Disk } fails { Error, hemolith.run.ChangeError } {
+priv fn stop_the_store(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Disk, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError } {
     set_count(w.wall, MORNING)
     make_it()?
     let db = open("/db", small())?
@@ -953,8 +953,8 @@ priv fn stop_the_store(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
     assert heard == wanted
 }
 
-priv fn with_stop_the_store(w: Watch) needs { std.sys.Fs, std.tasks.Tasks, Disk } fails { Error, hemolith.run.ChangeError } { provide { Watching(w), Drawn(1) } { stop_the_store(w)? } }
+priv fn with_stop_the_store(w: Watch) needs { std.sys.Fs, std.tasks.Tasks, Disk, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError } { provide { Watching(w), Drawn(1) } { stop_the_store(w)? } }
 
 test "stopping: whoever waits for a turn while the store stops hears about the store" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks, DiskState, DiskFs } { with_stop_the_store(new_watch())? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks, DiskState, DiskFs, DiskItself } { with_stop_the_store(new_watch())? }
 }

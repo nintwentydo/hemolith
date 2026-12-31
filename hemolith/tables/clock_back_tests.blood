@@ -39,7 +39,7 @@ priv fn too_far_ahead_now(mut s: Session, write: hemolith.run.WriteKey) needs { 
 }
 
 test "clock: a saved write is still found when the server's clock has gone back" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         provide { At(100 * HOUR) } { create("/db", small())? }
         let write = write_key(110, 1, 1)
         for is_new in [true, false] {
@@ -62,7 +62,7 @@ test "clock: a saved write is still found when the server's clock has gone back"
 }
 
 test "clock: a write whose reply has gone is still refused when the server's clock has gone back" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         provide { At(100 * HOUR) } { create("/db", small())? }
         let write = write_key(110, 1, 1)
         for is_new in [true, false] {
@@ -118,7 +118,7 @@ priv fn say_late_now(mut s: Session, write: hemolith.run.WriteKey, text: str, cl
 }
 
 test "clock: a write whose ID gets too old while it runs hears what a late one does, and that isn't kept" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         provide { At(100 * HOUR) } { create("/db", small())? }
         let db = provide { At(100 * HOUR) } { open("/db", small())? }
         defer db.close()
@@ -138,7 +138,7 @@ test "clock: a write whose ID gets too old while it runs hears what a late one d
 }
 
 test "clock: a write that's told its ID is no good, because the clock was wrong for a moment, can be sent again" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         provide { At(100 * HOUR) } { create("/db", small())? }
         let db = provide { At(100 * HOUR) } { open("/db", small())? }
         defer db.close()
@@ -159,7 +159,7 @@ test "clock: a write that's told its ID is no good, because the clock was wrong 
 /// that counts, whichever came first. If the higher one went first, the floor would be above a reply that's still there, and the full check
 /// says that's wrong.
 test "clock: replies go in order of their IDs, so none that's kept is below one that has gone" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         provide { At(100 * HOUR) } { create("/db", small())? }
         let db = provide { At(100 * HOUR) } { open("/db", small())? }
         defer db.close()
