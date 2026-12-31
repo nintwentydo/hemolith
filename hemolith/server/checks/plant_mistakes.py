@@ -565,6 +565,8 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "    c.answered = true\n", "", BLOOD_SOCKET),
     ("a read is taken for a write once its answer has ended", W + "writer.blood",
      "    w.ending = w.out.len()\n    match w.stage", "    w.only_reads = false\n    w.ending = w.out.len()\n    match w.stage", BLOOD_WIRE),
+    ("the log says that a list was saved", S + "manage.blood",
+     "if only_looks(ready.wanted) { client_left().code }", "if false { client_left().code }", manage("lists for nobody")),
     ("an answer counts as one that only reads until someone says otherwise", W + "writer.blood",
      "only_reads: false,", "only_reads: true,", BLOOD_WIRE),
 
