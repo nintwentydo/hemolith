@@ -50,12 +50,14 @@ pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.
 /// when a store does this by itself while the server runs. So nobody hears about it if it fails.
 ///
 /// Each one has at most a cache full of pages to write, and once it has begun it goes on to the end. So none begins after the time that
-/// [[Engine.stop]] was given.
+/// [[Engine.stop]] was given, or once [[Engine.stop_clearing]] has returned.
 ///
 /// The small database's log never gets past a few megabytes, so that one is left as it is.
 priv fn Engine.clear_logs(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
-    while std.sys.Clock.now() < e.clear_until.load(.Acquire) {
+    while true {
         let next: Option<(u32, std.sync.Shared<Opened>)> = e.places.all.with { mut all =>
+            // Whoever changes this holds the same lock, so it can't change between here and the claim.
+            if std.sys.Clock.now() >= e.clear_until.load(.Acquire) { return .None }
             for i in 0..all.len_linear() {
                 if all[i].is_claimed || all[i].is_cleared || all[i].is_removed || all[i].open.len_linear() == 0 { continue }
                 all[i].claim(std.sys.Clock.now())
@@ -93,15 +95,17 @@ pub fn Engine.finish_removals(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     for number in numbers { e.delete_files(number) }
 }
 
-/// Tells every keeper to finish. No request may be running. Until this time, by the clock, they also clear the logs. See
-/// [[Engine.clear_logs]].
+/// Tells every keeper to finish. No request may be running. Whatever a keeper is doing goes on to its end, but none takes on anything
+/// else, except that they clear the logs until this time by the clock. See [[Engine.clear_logs]].
 pub fn Engine.stop(e: Engine, clear_until: u64) {
-    e.clear_until.store(clear_until, .Release)
-    e.is_stopping.store(true, .Release)
+    e.places.all.with { mut _ =>
+        e.clear_until.store(clear_until, .Release)
+        e.is_stopping.store(true, .Release)
+    }
 }
 
 /// For someone in a hurry: no more logs are cleared. One that has begun goes on to its end.
-pub fn Engine.stop_clearing(e: Engine) { e.clear_until.store(0, .Release) }
+pub fn Engine.stop_clearing(e: Engine) { e.places.all.with { mut _ => e.clear_until.store(0, .Release) } }
 
 priv fn upkeep(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
     let s = o.db.open_session()?
@@ -156,6 +160,8 @@ pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
 /// Claims whichever place needs something first.
 fn Engine.next_job(e: Engine, now: u64) -> Job {
     e.places.all.with { mut all =>
+        // The keeper may have looked just before [[Engine.stop]].
+        if e.is_stopping.load(.Acquire) { return .Wait(0) }
         let best: Option<u64> = .None
         for i in 0..all.len_linear() {
             if all[i].is_claimed { continue }

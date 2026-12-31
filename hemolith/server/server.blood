@@ -195,13 +195,14 @@ priv const STOPPING: u32 = 2
 priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 
 /// Serves until SIGINT or SIGTERM, then lets running requests finish and returns. A second signal stops
-/// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use.
+/// them straight away, and then this returns `true`, so that the program doesn't take its time over something else either. SIGUSR1 writes
+/// a line to the log that says how much of each limit is in use.
 ///
 /// **If something still can't stop, this doesn't return.** A request that waits for a disk that doesn't answer is one. Five seconds after
 /// everything was told to stop, the log says what it was, and the program ends with 1. See `ending.blood`.
 ///
 /// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`.
-pub fn serve(settings: Settings)
+pub fn serve(settings: Settings) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { StartError } {
     let address = check_settings(settings)?
@@ -220,7 +221,7 @@ pub fn serve(settings: Settings)
     }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
-    let all_started = false
+    let (all_started, is_hurried) = (false, false)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let writer = fork { write_lines(shared.log, shared.started) }
@@ -245,7 +246,7 @@ pub fn serve(settings: Settings)
         say(shared.log, "Stopping")
         let until = std.sys.Clock.now() + settings.stop_time_ms * MS
         while shared.open.load(.Acquire) > 0 && std.sys.Clock.now() < until {
-            if must_stop(std.sys.Signals.wait(signals, .Some(20 * MS)) ?? .None, shared) { break }
+            if must_stop(std.sys.Signals.wait(signals, .Some(20 * MS)) ?? .None, shared) { is_hurried = true; break }
         }
         shared.phase.store(STOPPING, .Release)
         shared.stopping.release(1)
@@ -269,6 +270,7 @@ pub fn serve(settings: Settings)
     if !all_started {
         fail StartError { message: "This machine didn't start the ${settings.connections + OTHER_THREADS} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
     }
+    is_hurried
 }
 
 /// Does what has to be done before any threads start. [[serve]] does this itself. A program that starts threads of its own before
