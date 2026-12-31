@@ -56,6 +56,16 @@ priv fn hand_in_step(s: Session, step: u64) -> u64 needs { std.sys.Fs } fails { 
     handed?
 }
 
+/// Drops a tree that no step is about, as `hand_in_step` does. Doing the log again would go wrong, so don't open the database after it.
+priv fn hand_in_drop(s: Session, tree: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    let made = try w.drop_tree(s, tree)
+    let Write { inner, base, .. } = move w
+    let handed = try hand_in(s, move inner, base, 0, number_key(99).view_of(), .Frees)
+    made?
+    handed?
+}
+
 /// Which step a snapshot is at, once everything in it has been compared with what that step leaves.
 priv fn step_of(n: Snapshot) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { hemolith.pages.Error } {
     let out: Vec<u8> = []
@@ -273,6 +283,12 @@ test "drop: a tidy-up is due once a lot has gone since the last one" {
             assert (db.stats().tidied > tidied) == due
         }
         assert s.store.with_desk { mut d => d.cleared } == 0
+        // After a load, everything is saved already. So nothing is due either.
+        load_big_tree(s, 3)?
+        s.store.with_desk { mut d => d.cleared = MANY_CLEARED }
+        let tidied = db.stats().tidied
+        s.upkeep()?
+        assert s.store.with_desk { mut d => d.cleared } == 0 && db.stats().tidied == tidied
     }
 }
 
@@ -735,11 +751,7 @@ test "drop: a page that the disk can't read keeps its own tree and no other's" {
         let one = db.stats().live
         load_big_tree(s, 3)?
         let both = db.stats().live
-        {
-            let w = s.begin()?
-            if (try w.drop_tree(s, 3)) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
-            w.finish(s, 0, number_key(6).view_of(), .Frees)?
-        }
+        s.wait_for(hand_in_drop(s, 3)?)?
         // This one is dropped last, so it would be the first to go. Only its pages are at the start of the file.
         save_step(s, 1)?
         Drive.set_faults(Faults { unreadable: std.u64.MAX << FIRST + 3 })
@@ -750,9 +762,92 @@ test "drop: a page that the disk can't read keeps its own tree and no other's" {
             assert one > 80 && both > one * 3 / 2 && live > 20 && live <= one && may_be_left(s)
             for _ in 0u64..REST { s.upkeep()? }
         }
+        // Another one is dropped, but readers can't see that yet. So somebody who looks now only finds the one that can't be read.
+        load_big_tree(s, 3)?
+        let logged = hand_in_drop(s, 3)?
+        for _ in 0u64..3 { if s.log is .Some(log) { s.clear_dropped(log, std.u64.MAX, PART_WAIT)? } }
+        assert db.stats().live > one && s.store.with_desk({ mut d => d.rest }) == 0
+        s.wait_for(logged)?
+        for _ in 0u64..20 { s.upkeep()? }
+        assert db.stats().live <= one && may_be_left(s)
         Drive.set_faults(Faults {})
+        for _ in 0u64..REST { s.upkeep()? }
         let _ = clear_all(s)?
         assert db.stats().live < 5 && step_now(s)? == 1
+        is_healthy(s)?
+    }
+}
+
+/// Each of those can take a real disk many seconds, and `upkeep` has other things to do.
+test "drop: a call to upkeep makes one bad read at most, however many trees the disk can't read" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        let options = Options { log_limit: 1 << 40, ..tight() }
+        create("/db", options)?
+        let pages: u64 = 0
+        {
+            let db = open<Error>("/db", options, big_step_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for tree in 3u64..9 {
+                let w = s.begin()?
+                if (try w.put(s, tree, [1u8], "a small one")) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+                w.finish(s, 0, number_key(99).view_of(), .Ordinary)?
+            }
+            s.tidy()?
+            let n = s.read()?
+            defer n.close()
+            for tree in 3u64..9 { if n.tree(tree)?.root.top() is .Some(at) { assert at.page.to_u64() < 64; pages |= 1u64 << at.page.to_u64() } }
+        }
+        assert pages.popcount() == 6
+        let db = open<Error>("/db", options, big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        Drive.set_faults(Faults { unreadable: pages })
+        for tree in 3u64..9 { s.wait_for(hand_in_drop(s, tree)?)? }
+        for _ in 0u64..3 {
+            let (first, calls) = (Drive.counts().reads, 0u64)
+            while s.store.with_desk({ mut d => d.rest }) == 0 {
+                let reads = Drive.counts().reads
+                s.upkeep()?
+                calls += 1
+                assert Drive.counts().reads <= reads + 2 && calls < 20
+            }
+            assert Drive.counts().reads >= first + 6
+            for _ in 0u64..REST { s.upkeep()? }
+        }
+        Drive.set_faults(Faults {})
+        let _ = clear_all(s)?
+        assert db.stats().live < 5
+        is_healthy(s)?
+    }
+}
+
+/// Once the last tree has gone, the next one that's dropped gets the same number.
+test "drop: a tree that went after all doesn't hold up the next one with its number" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let other = db.open_session()?
+        defer other.close()
+        s.upkeep()?
+        s.wait_for(hand_in_step(s, 1)?)?
+        let most = s.store.most_unwritten / 8
+        let .Some(last) = s.look_ahead(most)? else { assert false; return }
+        // Both look at the last part. One finds damage that only shows sometimes, after the other has done it.
+        while s.look_ahead(most)? is .Some(tree) { last = tree; let _ = s.do_part(most, tree, PART_WAIT)? }
+        other.set_aside(last, .Damaged { page: 9, what: .Contents })
+        assert db.stats().live < 5
+        save_step(s, 2)?
+        s.wait_for(hand_in_step(s, 3)?)?
+        let .Some(next) = s.look_ahead(most)? else { assert false; return }
+        assert next.name == last.name && next.root != last.root
+        let _ = clear_all(s)?
+        assert db.stats().live < 5
         is_healthy(s)?
     }
 }

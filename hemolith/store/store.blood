@@ -195,9 +195,9 @@ struct Desk {
     /// This state, or one before it, may have a dropped tree that still has pages. After opening, nobody knows yet.
     dropped: Option<u64>,
     /// Dropped trees with a damaged page. They stay as they are until the database is opened again.
-    damaged: Vec<u64>,
+    damaged: Vec<hemolith.pages.Dropped>,
     /// Dropped trees that the disk couldn't read a page of. They have another turn once the others have gone.
-    unread: Vec<u64>,
+    unread: Vec<hemolith.pages.Dropped>,
     /// How many more times `clear_dropped` has to leave the disk alone. See `REST`.
     rest: u64,
     /// How many pages of dropped trees went since the last tidy-up began.

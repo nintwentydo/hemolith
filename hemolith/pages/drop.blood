@@ -13,7 +13,7 @@ pub fn Write.drop_tree<S: PageReader + std.Copy>(mut w: Write<S>, tree: u64) nee
     let from = open_tree(mut w, tree)?
     let root = w.trees[from].now
     if root.entries > 0 {
-        let name = if w.next_dropped > 0 { w.next_dropped } else if last_dropped(w.s, w.trees[0].now, [])? is .Some(last) { name_after(w, last)? } else { DROPPED }
+        let name = if w.next_dropped > 0 { w.next_dropped } else if next_to_go(w.s, w.trees[0].now, [])? is .Some(last) { name_after(w, last.name)? } else { DROPPED }
         w.next_dropped = name_after(w, name)?
         let to = open_tree(mut w, name)?
         w.trees[to].now = root
@@ -44,18 +44,14 @@ pub fn Write.drop_some<S: PageReader + std.Copy>(mut w: Write<S>, name: u64, mos
 @derive(Copy, Eq, Show)
 pub struct Dropped { pub name: u64, pub root: Root }
 
-/// The tree that was dropped last, as it is in the state that `names` leads to. It leaves out those in `skip`.
-pub fn next_to_go<S: PageReader + std.Copy>(s: S, names: Root, skip: Vec<u64>) -> Option<Dropped> needs { std.sys.Fs } fails { Error } {
-    match last_dropped(s, names, skip)? { .Some(name) => .Some(Dropped { name, root: find_tree(s, names, name)? }), .None => .None }
-}
-
-/// The highest name from `DROPPED` on that isn't in `skip`.
-priv fn last_dropped<S: PageReader + std.Copy>(s: S, names: Root, skip: Vec<u64>) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+/// The tree that was dropped last, as it is in the state that `names` leads to. It leaves out those in `skip`, unless they have changed since.
+pub fn next_to_go<S: PageReader + std.Copy>(s: S, names: Root, skip: Vec<Dropped>) -> Option<Dropped> needs { std.sys.Fs } fails { Error } {
     let c = Cursor.open(s, names, name_key(DROPPED), .None, .Backwards)
     while c.next()? {
         if c.key().len != 8 { fail damaged(names.at.page) }
         let name = std.bytes.load_u64_be(c.key(), 0)
-        if !skip.contains(name) { return .Some(name) }
+        let tree = Dropped { name, root: find_tree(s, names, name)? }
+        if !skip.contains(tree) { return .Some(tree) }
     }
     .None
 }

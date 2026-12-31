@@ -67,8 +67,8 @@ fn Session.look_ahead(s: Session, most: u64) -> Option<hemolith.pages.Dropped> n
     let n = s.read()?
     let State { number, names, .. } = n.state
     let next: Option<hemolith.pages.Dropped> = .None
-    let looking = true
-    while looking {
+    let is_unread = false
+    while true {
         next = .None
         let skip = s.store.with_desk { mut d => let both = d.damaged.clone(); both.append_copy(d.unread); both }
         let looked = try {
@@ -76,17 +76,24 @@ fn Session.look_ahead(s: Session, most: u64) -> Option<hemolith.pages.Dropped> n
             let w = hemolith.pages.Write.begin(n.reader, names, number + 1)
             if next is .Some(tree) { w.drop_some(tree.name, most)? }
         }
-        // If the trouble is in this tree, there may be another one.
-        looking = if looked is .Err(e) { s.set_aside(next, e) } else { false }
-        if looked.is_err() { next = .None }
+        let .Err(e) = looked else { break }
+        is_unread = e is .Disk { .. }
+        // Without a tree, the trouble is in the list of trees.
+        let .Some(tree) = next else { s.seat.start_afresh(); break }
+        next = .None
+        s.set_aside(tree, e)
+        // One bad read can take a disk many seconds. So the next call looks at the other trees.
+        if is_unread { n.close(); return .None }
     }
     n.close()
     if next.is_none() {
         s.store.with_desk { mut d =>
             // The disk may be able to read those later.
-            if !d.unread.is_empty() { d.unread.clear(); d.rest = REST }
-            // Those that are damaged don't count. Nobody misses anything in them, and the full check says what's wrong.
-            if d.rest == 0 && d.dropped is .Some(from) { if from <= number { d.dropped = .None } }
+            is_unread = is_unread || !d.unread.is_empty()
+            d.unread.clear()
+            // If another tree has been dropped since this state, that one doesn't have to wait. Trees that are damaged don't count. Nobody
+            // misses anything in them, and the full check says what's wrong.
+            if d.dropped is .Some(from) { if from <= number { if is_unread { d.rest = REST } else { d.dropped = .None } } }
         }
     }
     next
@@ -108,14 +115,14 @@ fn Session.do_part(s: Session, most: u64, tree: hemolith.pages.Dropped, wait: u6
     if done.is_err() || !is_same {
         s.drop_pages(move parked)
         s.store.turn.release(1)
-        if done is .Err(e) { let _ = s.set_aside(.Some(tree), e) }
+        if done is .Err(e) { s.set_aside(tree, e) }
         return .Changed
     }
     let pages = parked.replaced()
     let logged = hand_in(s, move parked, base, NO_TIME, part_record(tree.name, most), .Frees) catch {
         Error.DiskFull => return .Nothing,
         // Some damage only shows when a write gets its page numbers, such as two places that lead to one page.
-        Error.Page { error } => { let _ = s.set_aside(.Some(tree), error); return .Changed },
+        Error.Page { error } => { s.set_aside(tree, error); return .Changed },
         e => fail e,
     }
     s.store.with_desk { mut d => d.cleared += pages }
@@ -123,21 +130,15 @@ fn Session.do_part(s: Session, most: u64, tree: hemolith.pages.Dropped, wait: u6
     .Gone(pages)
 }
 
-/// What to do when a page can't be read, or makes no sense. Says whether to look for another tree.
+/// Leaves a tree out for now, because one of its pages can't be read or makes no sense.
 ///
-/// If it's damaged, its tree stays as it is until the database is opened again. If the disk couldn't read it, the next try might. So that
-/// tree has another turn once the others have gone and everything has rested a while.
-///
-/// Without a tree, the trouble is in the list of trees. If that's damaged, there's nothing to do before another one is dropped.
-priv fn Session.set_aside(s: Session, tree: Option<hemolith.pages.Dropped>, why: hemolith.pages.Error) -> bool {
+/// If it's damaged, that's until the database is opened again. If the disk couldn't read it, the next try might. So that tree has another
+/// turn once the others have gone and everything has rested a while.
+fn Session.set_aside(s: Session, tree: hemolith.pages.Dropped, why: hemolith.pages.Error) {
     // The read is over, and this session has no other. Without this, later parts would read all of their pages with the turn.
     s.seat.start_afresh()
     let is_disk = why is .Disk { .. }
-    s.store.with_desk { mut d =>
-        let .Some(t) = tree else { if is_disk { d.rest = REST }; return false }
-        if is_disk { d.unread.push(t.name) } else { d.damaged.push(t.name) }
-        true
-    }
+    s.store.with_desk { mut d => if is_disk { d.unread.push(tree) } else { d.damaged.push(tree) } }
 }
 
 /// What the store writes in the log about a part: this, then how many pages and which tree. A record of `mark_root` starts with 0.
@@ -154,7 +155,7 @@ fn do_own_again(s: Session, base: State, record: [u8]) -> hemolith.pages.Sealed 
             .Ok(sealed) => return move sealed,
             // A dropped tree that's damaged is no reason not to open. The part is left out then, so the changes after it have less room than
             // they did the first time. If the disk only couldn't read a page, the next try might.
-            .Err(e) => { if !(e is .Page { error: .Damaged { .. } }) { fail e }; s.seat.start_afresh() },
+            .Err(e) => if !(e is .Page { error: .Damaged { .. } }) { fail e },
         }
     }
     let Write { inner, .. } = s.start(base, std.u64.MAX)
