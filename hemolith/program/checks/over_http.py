@@ -28,12 +28,15 @@ from real import WORKSPACE, Real, Refused, build
 sys.path.insert(0, str(WORKSPACE))
 from conformance.reader import BadQuestion, add_tables  # noqa: E402
 from conformance.reference import text as t  # noqa: E402
+from conformance.reference.check import Checker  # noqa: E402
 from conformance.reference.errors import Refused as NotAllowed  # noqa: E402
 from conformance.reference.schema import Schema  # noqa: E402
+from conformance.reference.structure import is_change  # noqa: E402
 
-# What the server says to a request that needs something it doesn't have yet, and which requests those are. Nothing else can get that code, so
-# there it's a wrong answer like any other. `questions.py` says which questions they're in.
-NOT_YET = {"no_text_indexes": re.compile(r"\bcreate\s+text\s+index\b", re.I)}
+# What the server says to a request that would leave a text index, because it can't keep one yet. To any other request that's a wrong answer,
+# like any other code. `questions.py` says which questions they're in.
+NOT_YET = "no_text_indexes"
+MAKES_ONE = re.compile(r"\bcreate\s+text\s+index\b", re.I)
 READY = 3  # databases made ahead, because making one is slow on a busy disk
 
 
@@ -123,15 +126,60 @@ class Target:
         body = {"database": self.name, "query": text}
         if parameters:
             body["parameters"] = parameters
+        before = self.dump() if self.leaves_a_text_index(text) else None
         status, got = self.client.send(json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass"))
         answer = json.loads(got)
         if "error" in answer:
             e = Refused(status, answer["error"])
-            e.is_not_yet = status == 400 and e.code in NOT_YET and bool(NOT_YET[e.code].search(text))
+            e.is_not_yet = before is not None and status == 400 and e.code == NOT_YET and answer.keys() == {"error"}
+            if e.is_not_yet:
+                self.check_unchanged(before, text)
             raise e
         if answer.pop("complete", None) is not True:
             raise ValueError(f"an answer without its end: {got[:300]}")
         return answer
+
+    # --- what the server can't do yet ---------------------------------------------------------------
+
+    def leaves_a_text_index(self, text):
+        """Whether the reference has a text index after one of the lists of changes in this request, and has none before it. A list that's
+        refused for something else doesn't count, and neither does one that drops the index again."""
+        def has_one(schema):
+            return any(table.searched for table in schema.tables.values())
+        if not MAKES_ONE.search(text) or has_one(self.schema):
+            return False
+        try:
+            checker = Checker(self.schema.copy(), {}, text)
+            for s in t.parse(text):
+                if is_change(s):
+                    checker.statement(s)
+                    continue
+                checker.changer.end_list()
+                if has_one(checker.schema):
+                    return True
+            checker.changer.end_list()
+            return has_one(checker.schema)
+        except NotAllowed:
+            return False
+
+    def check_unchanged(self, before, text):
+        """The runner asks nothing more of a question that the server can't do yet, so this looks at what the refusal left behind."""
+        try:
+            made = add_tables(self.schema.copy(), text, changes=True).tables.keys() - self.schema.tables.keys()
+        except BadQuestion:
+            made = ()
+        for name in made:
+            try:
+                self.ask_server(f"select id from {name}")
+            except Refused as e:
+                if e.code == "unknown_table":
+                    continue
+                raise
+            raise ValueError(f"the request that makes {name} was refused, and {name} is there")
+        def in_order(dump):
+            return {name: sorted(rows, key=lambda row: row["id"]) for name, rows in dump["tables"].items()}
+        if in_order(self.dump()) != in_order(before):
+            raise ValueError(f"a request was refused, and the rows changed: {text[:300]}")
 
     # --- open -------------------------------------------------------------------------------------
 

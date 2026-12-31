@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from over_http import NOT_YET
+from over_http import MAKES_ONE
 from real import WORKSPACE, build
 
 sys.path.insert(0, str(WORKSPACE))
@@ -39,7 +39,7 @@ DIFFERENT = {
                                                                        "means JSON says so with {\"json\": …}. So it needs two."),
 }
 
-# The server can't make a text index yet, so it has to refuse each question that makes one, in just the way that `over_http.NOT_YET` says. These
+# The server can't make a text index yet, so it has to refuse each question that makes one, in just the way that `over_http.py` says. These
 # are the ones that it can answer all the same. Once it can make a text index, this fails until `not_yet` is gone.
 ANSWERED = {"What a vector field can be"}      # The only text index in it is on a vector, which is refused for that.
 
@@ -74,7 +74,7 @@ def ask_here(program, name):
 def not_yet(name):
     """The questions in a file that the server can't do yet."""
     asked = re.findall(r"^=== (.+)\n((?:(?!=== ).*\n?)*)", (WORKSPACE / f"conformance/questions/{name}.txt").read_text(), re.M)
-    return {title for title, rest in asked if any(needs.search(rest[rest.find("\n---"):]) for needs in NOT_YET.values())} - ANSWERED
+    return {title for title, rest in asked if MAKES_ONE.search(rest[rest.find("\n---"):])} - ANSWERED
 
 
 def marks(name, said):
