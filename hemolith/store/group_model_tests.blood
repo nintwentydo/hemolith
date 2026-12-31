@@ -1,0 +1,398 @@
+/// The design for writes that share their page copies, with the code taken away. `verify` tries every order there is.
+///
+/// A write takes the turn, changes something and gives the turn back. Its record isn't in the log yet, and its pages aren't finished. The
+/// next write goes on from there. Together they're a group. The first of them comes back for the turn, checks the group's pages, puts all
+/// of the records in the log in order, and flushes. Only then does anyone hear, or see any of it.
+///
+/// Each write adds itself to what's there, so a state is the set of writes in it. A record knows what its write saw. When the database is
+/// opened, every record has to find exactly that, because its change is made again by itself. Some writes are `bad`: they come out wrong,
+/// and nothing notices before their pages are checked. A bad record on the disk could never be made again, so the database wouldn't open.
+///
+/// The root is one thing here, which is safe or isn't. How it gets there has a model of its own.
+namespace hemolith.store
+
+@derive(Eq, Copy, Show)
+priv enum GroupFlaw {
+    Nothing,
+    /// A write that's refused leaves its change behind.
+    UndoLeavesSome,
+    /// A write that's refused takes its neighbours' changes with it.
+    UndoTakesAll,
+    /// A record goes in the log before anybody has checked the pages.
+    RecordBeforeCheck,
+    /// Readers get a group once it's finished, flushed or not.
+    ShownBeforeFlush,
+    /// The writes of a group hear that they're saved once it's finished.
+    ToldBeforeFlush,
+    /// A refusal doesn't wait for what it saw.
+    RefusalDoesNotWait,
+    /// A refusal waits for the log, and forgets the writes that aren't in it yet.
+    RefusalForgetsGroup,
+    /// A refusal counts even if the group it came from didn't work.
+    RefusalOutlivesGroup,
+    /// A group that didn't work leaves its changes behind.
+    FailureLeavesSome,
+    /// Whoever comes back to finish a group doesn't see that a tidy-up has done it.
+    FinishedTwice,
+    /// A tidy-up saves a root with the open group in it.
+    TidyTakesOpen,
+    /// A tidy-up waits for the open group to be saved, and has the turn meanwhile.
+    TidyWaitsWithTurn,
+}
+
+/// What became of a group.
+@derive(Eq, Hash, Copy)
+priv enum Came { Unfinished, Finished { last: u8 }, Saved, Failed }
+
+/// Some writes, and everything that's there with them.
+@derive(Eq, Hash)
+priv struct GroupOf { records: Vec<Record>, state: u16, came: Came }
+
+/// Which write it's from, and everything that was there before it.
+@derive(Eq, Hash, Copy)
+priv struct Record { id: u8, saw: u16 }
+
+@derive(Eq, Hash, Copy)
+priv enum Part {
+    Idle,
+    /// Has the turn, and has made its change.
+    Changing { id: u8, saw: u16 },
+    /// The first of its group: waits until nobody else is flushing, then for the turn.
+    Leading { group: u8, has_round: bool },
+    /// Has the turn, and puts the group's records in the log, from `next` on.
+    Adding { group: u8, next: u8 },
+    Flushing { group: u8 },
+    /// Waits for whoever leads.
+    Joined { group: u8, id: u8 },
+    /// Knows something about `saw`, and can't say so yet. It came from this group, or from what the log had up to `last`.
+    Refusing { saw: u16, group: u8, last: u8 },
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Tidies { No, Adding { group: u8, next: u8 }, Switching, Waiting { group: u8 }, Saving { state: u16, upto: u8 } }
+
+@derive(Eq, Hash)
+priv struct GStore {
+    going: GHealth,
+    writers: Vec<Part>,
+    groups: Vec<GroupOf>,
+    /// The group that others can still join, or NONE.
+    open: u8,
+    /// Whether somebody is finishing and flushing a group.
+    round: bool,
+    log: Vec<Record>,
+    flushed: u8,
+    flushing: u8,
+    /// Everything up to the last finished group, and what readers get.
+    newest: u16,
+    shown: u16,
+    root: u16,
+    log_from: u8,
+    tidying: Tidies,
+    made: u8,
+    /// Which writes come out wrong.
+    bad: u16,
+    /// Who has heard that they're saved, who has heard that they aren't, and everything that somebody has read or been told about.
+    saved: u16,
+    refused: u16,
+    known: u16,
+    writes_left: u8,
+    bad_left: u8,
+    tidies_left: u8,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum GHealth { Running, Stopped, Opened { state: u16 }, WontOpen, Differs }
+
+@derive(Eq, Copy)
+priv enum GAct {
+    Begin { who: u8, bad: bool }, Refuse { who: u8 }, Join { who: u8 }, FinishNow { who: u8 }, TakeRound { who: u8 }, Finish { who: u8 }, Add { who: u8 }, Show { who: u8 }, Hear { who: u8 },
+    FlushStarts, FlushEnds, FlushFails, Tidy, TidyAdds, TidySwitches, TidySaves, Cut { upto: u8 },
+}
+
+@derive(Copy)
+priv struct GDesign { flaw: GroupFlaw, writers: u8, writes: u8, bad: u8, tidies: u8 }
+
+priv fn bit(id: u8) -> u16 { 1u16 << id.to_u16() }
+priv fn all_of(records: Vec<Record>) -> u16 { let m: u16 = 0; for r in records { m |= bit(r.id) }; m }
+
+priv fn has_turn(p: Part) -> bool { p is .Changing { .. } | .Adding { .. } }
+priv fn turn_is_free(s: GStore) -> bool { !s.writers.any({ p => has_turn(p) }) && s.tidying is .No | .Saving { .. } }
+
+/// What the next write starts from.
+priv fn latest(s: GStore) -> u16 { if s.open == NONE { s.newest } else { s.groups[s.open.to_u64()].state } }
+
+/// The caller has the turn. A group with a bad write in it is dropped, and nobody has seen any of it.
+priv fn is_dropped(mut w: GStore, group: u8, flaw: GroupFlaw) -> bool {
+    let g = group.to_u64()
+    if w.open == group { w.open = NONE }
+    let ids = all_of(w.groups[g].records)
+    if ids & w.bad == 0 { return false }
+    w.groups[g].came = .Failed
+    w.refused |= ids
+    if flaw == .FailureLeavesSome { w.newest = w.groups[g].state }
+    true
+}
+
+/// Puts one record in the log. True once that was the last of the group.
+priv fn add_one(mut w: GStore, group: u8, next: u8, flaw: GroupFlaw) -> bool {
+    let g = group.to_u64()
+    if flaw != .RecordBeforeCheck { w.log.push(w.groups[g].records[next.to_u64()]) }
+    if next.to_u64() + 1 < w.groups[g].records.len() { return false }
+    w.groups[g].came = .Finished { last: w.log.len().to_u8() }
+    w.newest = w.groups[g].state
+    if flaw == .ShownBeforeFlush { w.shown = w.newest }
+    true
+}
+
+/// Makes every record's change again, one at a time, and says what's there then.
+priv fn open_again(w: GStore, upto: u8) -> GHealth {
+    let state = w.root
+    for i in w.log_from..upto {
+        let r = w.log[i.to_u64()]
+        if bit(r.id) & w.bad != 0 { return .WontOpen }
+        if r.saw != state { return .Differs }
+        state |= bit(r.id)
+    }
+    .Opened { state }
+}
+
+impl verify.Model<GStore, GAct> for GDesign {
+    fn init(m: Self, mut out: Vec<GStore>) {
+        out.push(GStore {
+            going: .Running, writers: Vec.filled<Part>(m.writers.to_u64(), .Idle), groups: [], open: NONE, round: false, log: [], flushed: 0, flushing: 0, newest: 0, shown: 0, root: 0, log_from: 0,
+            tidying: .No, made: 0, bad: 0, saved: 0, refused: 0, known: 0, writes_left: m.writes, bad_left: m.bad, tidies_left: m.tidies,
+        })
+    }
+
+    fn actions(m: Self, s: GStore, mut out: Vec<GAct>) {
+        if s.going is .Opened { .. } | .WontOpen | .Differs { return }
+        // Any of the records that aren't flushed can have landed, but never a later one without those before it.
+        for upto in s.flushed..s.log.len().to_u8() + 1 { out.push(.Cut { upto }) }
+        if s.going == .Stopped { return }
+        let free = turn_is_free(s)
+        for who in 0u8..s.writers.len().to_u8() {
+            match s.writers[who.to_u64()] {
+                .Idle => if free && s.writes_left > 0 {
+                    out.push(.Begin { who, bad: false })
+                    if s.bad_left > 0 { out.push(.Begin { who, bad: true }) }
+                },
+                .Changing { .. } => { out.push(.Refuse { who }); if s.open == NONE && !s.round { out.push(.FinishNow { who }) } else { out.push(.Join { who }) }; if s.open == NONE && !s.round { out.push(.Join { who }) } },
+                .Leading { has_round: false, .. } => if !s.round { out.push(.TakeRound { who }) },
+                .Leading { group, has_round: true } => if free || s.groups[group.to_u64()].came != .Unfinished { out.push(.Finish { who }) },
+                .Adding { .. } => out.push(.Add { who }),
+                .Flushing { group } => if s.groups[group.to_u64()].came is .Finished { last } { if s.flushed >= last { out.push(.Show { who }) } },
+                .Joined { .. } | .Refusing { .. } => if can_hear(s, s.writers[who.to_u64()], m.flaw) { out.push(.Hear { who }) },
+            }
+        }
+        if s.flushing == 0 && s.log.len() > s.flushed.to_u64() { out.push(.FlushStarts) }
+        if s.flushing != 0 { out.push(.FlushEnds); out.push(.FlushFails) }
+        match s.tidying {
+            .No => if free && s.tidies_left > 0 && (s.newest != s.root || s.open != NONE) { out.push(.Tidy) },
+            .Adding { .. } => out.push(.TidyAdds),
+            .Switching => if s.flushing == 0 { out.push(.TidySwitches) },
+            .Waiting { group } => if s.groups[group.to_u64()].came is .Saved | .Failed { out.push(.TidySwitches) },
+            .Saving { .. } => out.push(.TidySaves),
+        }
+    }
+
+    fn step(m: Self, s: GStore, a: GAct) -> Option<GStore> {
+        let w = s.clone()
+        let flaw = m.flaw
+        match a {
+            .Begin { who, bad } => {
+                let id = s.made
+                w.made += 1
+                w.writes_left -= 1
+                if bad { w.bad_left -= 1; w.bad |= bit(id) }
+                w.writers[who.to_u64()] = .Changing { id, saw: latest(s) }
+            },
+            .Refuse { who } => if s.writers[who.to_u64()] is .Changing { id, saw } {
+                w.refused |= bit(id)
+                if s.open == NONE {
+                    if flaw == .UndoLeavesSome { w.newest |= bit(id) }
+                } else {
+                    let g = s.open.to_u64()
+                    if flaw == .UndoLeavesSome { w.groups[g].state |= bit(id) }
+                    if flaw == .UndoTakesAll { w.groups[g].state = s.newest }
+                }
+                w.writers[who.to_u64()] = .Refusing { saw, group: if flaw == .RefusalForgetsGroup { NONE } else { s.open }, last: s.log.len().to_u8() }
+            },
+            .Join { who } => if s.writers[who.to_u64()] is .Changing { id, saw } {
+                let is_first = s.open == NONE
+                if is_first {
+                    w.open = s.groups.len().to_u8()
+                    w.groups.push(GroupOf { records: [], state: s.newest, came: .Unfinished })
+                }
+                let g = w.open.to_u64()
+                w.groups[g].records.push(Record { id, saw })
+                w.groups[g].state |= bit(id)
+                if flaw == .RecordBeforeCheck { w.log.push(Record { id, saw }) }
+                w.writers[who.to_u64()] = if is_first { .Leading { group: w.open, has_round: false } } else { .Joined { group: w.open, id } }
+            },
+            // Nobody else is about, so this is a group of one that never opens.
+            .FinishNow { who } => if s.writers[who.to_u64()] is .Changing { id, saw } {
+                let group = s.groups.len().to_u8()
+                w.groups.push(GroupOf { records: [Record { id, saw }], state: s.newest | bit(id), came: .Unfinished })
+                if is_dropped(mut w, group, flaw) { w.writers[who.to_u64()] = .Refusing { saw, group: NONE, last: s.log.len().to_u8() } } else {
+                    if flaw == .RecordBeforeCheck { w.log.push(Record { id, saw }) }
+                    w.round = true
+                    w.writers[who.to_u64()] = .Adding { group, next: 0 }
+                }
+            },
+            .TakeRound { who } => if s.writers[who.to_u64()] is .Leading { group, .. } { w.round = true; w.writers[who.to_u64()] = .Leading { group, has_round: true } },
+            .Finish { who } => if s.writers[who.to_u64()] is .Leading { group, .. } {
+                // A tidy-up may have done it.
+                let came = s.groups[group.to_u64()].came
+                if came == .Unfinished || (came is .Finished { .. } && flaw == .FinishedTwice) {
+                    if is_dropped(mut w, group, flaw) { came = .Failed } else { w.writers[who.to_u64()] = .Adding { group, next: 0 }; return .Some(w) }
+                }
+                if came == .Failed { w.round = false; w.writers[who.to_u64()] = .Idle } else { w.writers[who.to_u64()] = .Flushing { group } }
+            },
+            .Add { who } => if s.writers[who.to_u64()] is .Adding { group, next } {
+                w.writers[who.to_u64()] = if add_one(mut w, group, next, flaw) { .Flushing { group } } else { .Adding { group, next: next + 1 } }
+            },
+            .Show { who } => if s.writers[who.to_u64()] is .Flushing { group } {
+                let g = group.to_u64()
+                w.groups[g].came = .Saved
+                w.shown |= s.groups[g].state
+                w.known |= w.shown
+                w.saved |= bit(s.groups[g].records[0].id)
+                w.round = false
+                w.writers[who.to_u64()] = .Idle
+            },
+            .Hear { who } => {
+                match s.writers[who.to_u64()] {
+                    .Joined { group, id } => if s.groups[group.to_u64()].came != .Failed { w.saved |= bit(id) },
+                    .Refusing { saw, group, .. } => if group == NONE || s.groups[group.to_u64()].came != .Failed || flaw == .RefusalOutlivesGroup { w.known |= saw },
+                    _ => {},
+                }
+                w.writers[who.to_u64()] = .Idle
+            },
+            .FlushStarts => w.flushing = s.log.len().to_u8(),
+            .FlushEnds => { w.flushed = std.num.max(s.flushed, s.flushing); w.flushing = 0 },
+            // Everyone who's waiting hears that nobody knows, and nothing more happens.
+            .FlushFails => w.going = .Stopped,
+            .Tidy => {
+                w.tidies_left -= 1
+                if s.open == NONE { w.tidying = .Switching }
+                else if flaw == .TidyTakesOpen { w.newest = latest(s); w.tidying = .Switching }
+                else if flaw == .TidyWaitsWithTurn { w.tidying = .Waiting { group: s.open } }
+                else if is_dropped(mut w, s.open, flaw) { w.tidying = .Switching }
+                else { w.tidying = .Adding { group: s.open, next: 0 } }
+            },
+            .TidyAdds => if s.tidying is .Adding { group, next } { w.tidying = if add_one(mut w, group, next, flaw) { .Switching } else { .Adding { group, next: next + 1 } } },
+            // Its flush covers everything in the log. New records go to the other file.
+            .TidySwitches => {
+                w.flushed = s.log.len().to_u8()
+                w.shown = s.newest
+                w.known |= w.shown
+                w.tidying = .Saving { state: s.newest, upto: w.flushed }
+            },
+            .TidySaves => if s.tidying is .Saving { state, upto } { w.root = state; w.log_from = upto; w.tidying = .No },
+            .Cut { upto } => {
+                w.going = open_again(s, std.num.max(upto, s.log_from))
+                // Only what people know matters from here on, so everything else is the same.
+                w.known |= s.shown
+                w.writers = []
+                w.groups = []
+                w.log = []
+                w.open = NONE
+                w.round = false
+                w.tidying = .No
+                w.flushed = 0
+                w.flushing = 0
+                w.log_from = 0
+                w.newest = 0
+                w.shown = 0
+                w.root = 0
+                w.bad = 0
+                w.made = 0
+                w.writes_left = 0
+                w.bad_left = 0
+                w.tidies_left = 0
+            },
+        }
+        .Some(w)
+    }
+
+    fn check(m: Self, s: GStore, mut out: Vec<verify.FailureId>) {
+        let wrong = match s.going {
+            .WontOpen => ("opens", "a record can't be made again, so the database never opens"),
+            .Differs => ("differs", "a record was made from something that isn't there when it's made again"),
+            .Opened { state } => {
+                if s.saved & ~state != 0 { ("saved", "something that was called saved is missing") }
+                else if s.refused & state != 0 { ("refused", "something that was refused is there") }
+                else if s.known & ~state != 0 { ("known", "somebody saw something, or was told about it, and it's gone") }
+                else { ("", "") }
+            },
+            .Stopped => ("", ""),
+            .Running => {
+                let next: Vec<GAct> = []
+                m.actions(s, mut next)
+                // The power can always go. If that's all that can happen, everyone who's waiting waits for ever.
+                if !next.all({ a => a is .Cut { .. } }) || s.writers.all({ p => p == .Idle }) { ("", "") } else { ("stuck", "everybody waits for somebody else") }
+            },
+        }
+        if wrong.0 != "" { out.push(verify.FailureId.invariant(wrong.0, .Custom(wrong.1))) }
+    }
+}
+
+/// Whether what this one waits for has happened.
+priv fn can_hear(s: GStore, p: Part, flaw: GroupFlaw) -> bool {
+    let group = match p {
+        .Joined { group, .. } => group,
+        .Refusing { group, last, .. } => {
+            if flaw == .RefusalDoesNotWait || (group == NONE && s.flushed >= last) { return true }
+            if group == NONE { return false }
+            group
+        },
+        _ => return false,
+    }
+    match s.groups[group.to_u64()].came { .Saved | .Failed => true, .Finished { .. } => flaw == .ToldBeforeFlush, .Unfinished => false }
+}
+
+impl verify.Named<GAct> for GDesign {
+    fn action_name(_m: Self, a: GAct) -> str {
+        match a {
+            .Begin { who, bad } => "$who changes something${if bad { ", wrongly" } else { "" }}", .Refuse { who } => "$who is refused", .Join { who } => "$who leaves its pages open", .FinishNow { who } => "$who finishes by itself",
+            .TakeRound { who } => "$who is next to flush", .Finish { who } => "$who comes back to finish", .Add { who } => "$who adds a record", .Show { who } => "$who shows the group", .Hear { who } => "$who hears",
+            .FlushStarts => "log flush starts", .FlushEnds => "log flush ends", .FlushFails => "log flush fails", .Tidy => "tidy-up", .TidyAdds => "the tidy-up adds a record", .TidySwitches => "the log switches",
+            .TidySaves => "the root is safe", .Cut { upto } => "power cut, $upto records are there",
+        }
+    }
+}
+
+priv fn groups_hold(writers: u8, writes: u8, bad: u8, tidies: u8) needs { std.test.Asserts } {
+    let m = GDesign { flaw: .Nothing, writers, writes, bad, tidies }
+    let found = verify.spec<GDesign, GStore, GAct>(m).try_explore(.{ name: "group" })
+    let _ = dbg("$writers writers, $writes writes, $bad bad, $tidies tidy-ups: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<GAct, GDesign>(m, found.verdict)}")
+    found.verdict.assert_proved()
+}
+
+@timeout(ms: 120_000)
+test "group model: three writers make four writes, one of them bad" { groups_hold(3, 4, 1, 0) }
+
+@timeout(ms: 120_000)
+test "group model: three writers make three writes, one of them bad, with a tidy-up" { groups_hold(3, 3, 1, 1) }
+
+@timeout(ms: 120_000)
+test "group model: two writers make four writes, with two tidy-ups" { groups_hold(2, 4, 0, 2) }
+
+@timeout(ms: 120_000)
+test "group model: two writers make four writes, two of them bad, with a tidy-up" { groups_hold(2, 4, 2, 1) }
+
+test "group model: notices the planted mistakes" {
+    let all: [(GroupFlaw, str); 12] = [
+        (.UndoLeavesSome, "known"), (.UndoTakesAll, "differs"), (.RecordBeforeCheck, "opens"), (.ShownBeforeFlush, "known"), (.ToldBeforeFlush, "known"), (.RefusalDoesNotWait, "known"),
+        (.RefusalForgetsGroup, "known"), (.RefusalOutlivesGroup, "known"), (.FailureLeavesSome, "known"), (.FinishedTwice, "differs"), (.TidyTakesOpen, "known"), (.TidyWaitsWithTurn, "stuck"),
+    ]
+    let wrong: u64 = 0
+    for (flaw, breaks) in all {
+        let m = GDesign { flaw, writers: 3, writes: 3, bad: 1, tidies: 1 }
+        let found = verify.spec<GDesign, GStore, GAct>(m).try_explore(.{ name: "group" })
+        let _ = dbg("$flaw should break $breaks: ${told<GAct, GDesign>(m, found.verdict)}")
+        if !(verify.breaks("$flaw", found.verdict, .{ op: .Some(breaks.clone()) }) is .Caught { .. }) { wrong += 1 }
+    }
+    assert wrong == 0
+}

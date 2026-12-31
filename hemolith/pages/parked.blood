@@ -20,18 +20,20 @@ pub struct Parked {
     priv ups: Run,
     priv cuts: Vec<u64>,
     priv memory: Vec<Vec<u8>>,
+    priv part: u32,
+    priv before: Before,
 }
 
 /// Puts a write down. `pick_up` carries on from exactly here.
 pub fn Write.put_down<S>(move w: Write<S>) -> Parked from {} {
-    let Write { s: _, number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts, memory } = move w
-    Parked { number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts, memory }
+    let Write { s: _, number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts, memory, part, before } = move w
+    Parked { number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts, memory, part, before }
 }
 
 /// Carries on with a write. The reader has to read the same file as the one it was started with.
 pub fn Parked.pick_up<S: PageReader + std.Copy>(move p: Parked, s: S) -> Write<S> {
-    let Parked { number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts, memory } = move p
-    Write { s, number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts, memory }
+    let Parked { number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts, memory, part, before } = move p
+    Write { s, number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts, memory, part, before }
 }
 
 /// How many pages the write is holding in memory, at `PAGE` bytes each. That includes any it has emptied and kept to use again.
@@ -41,3 +43,61 @@ pub fn Parked.pick_up<S: PageReader + std.Copy>(move p: Parked, s: S) -> Write<S
 /// been used yet. New pages take that first, so both together are never more than what `begin_with` got or what this says, whichever
 /// is more.
 pub fn Parked.pages(p: Parked) -> u64 { p.drafts.len() - p.emptied }
+
+/// How many of those this part needs. It's what `pages` would say if each part had been a write of its own.
+pub fn Parked.part_pages(p: Parked) -> u64 { pages_made(p.before, p.pages()) }
+
+/// How many pages the file needs room for if the parts so far are ever made again one at a time, each as a write of its own. That's more than
+/// they take together, because each copies pages that the one before it just wrote, and long values can come and go in between. It leaves out
+/// this part until `next_part`, and it leaves out the tree of names.
+pub fn Parked.room(p: Parked) -> u64 { p.before.most }
+
+/// Keeps everything so far, whatever happens to what comes next. From here on, `undo_part` only goes back to this.
+///
+/// That's how several writes can share their pages, and one of them can still be refused. A part never changes a page that an earlier one
+/// made. It copies it first, the same as one that's in the file, so there's always something to go back to.
+///
+/// False if it can't be kept, because a page couldn't be read. Then all that's left is `undo_part`, or to drop it all.
+pub fn Parked.next_part(mut p: Parked) -> bool {
+    if p.stopped { return false }
+    begin_part(mut p.drafts, mut p.spare, mut p.emptied, p.trees, p.replaced.len(), mut p.part, mut p.before)
+    true
+}
+
+/// Takes back everything since the last `next_part`, or since the write began. The write can carry on, even if a page couldn't be read.
+///
+/// **Not for a part that was given a loaded tree.** Nothing here gives that tree's pages back.
+pub fn Parked.undo_part(mut p: Parked) {
+    for d in p.before.made { drop_draft(mut p.drafts, mut p.spare, mut p.emptied, d) }
+    p.before.made.clear()
+    p.before.left.clear()
+    for i in p.before.trees.len()..p.trees.len() { let _ = p.places.remove(p.trees[i].name) }
+    p.trees.clear()
+    p.trees.append_copy(p.before.trees)
+    p.replaced.truncate(p.before.replaced)
+    p.stopped = false
+    count_from(mut p.before, p.drafts.len() - p.emptied, p.spare.len())
+}
+
+priv fn pages_made(before: Before, pages: u64) -> u64 { (pages + before.spare).saturating_sub(before.pages + before.fewest) }
+
+/// Keeps what's there, and starts the next part.
+priv fn begin_part(mut drafts: Vec<Draft>, mut spare: Vec<u32>, mut emptied: u64, trees: Vec<Open>, replaced: u64, mut part: u32, mut before: Before) {
+    // What earlier parts had in use is still there while this one is made.
+    before.most = std.num.max(before.most, before.pages - before.spare + pages_made(before, drafts.len() - emptied))
+    for d in before.left { drop_draft(mut drafts, mut spare, mut emptied, d) }
+    before.left.clear()
+    before.made.clear()
+    before.trees.clear()
+    before.trees.append_copy(trees)
+    before.replaced = replaced
+    count_from(mut before, drafts.len() - emptied, spare.len())
+    part += 1
+}
+
+/// What this part needs is counted from here on.
+priv fn count_from(mut b: Before, pages: u64, spare: u64) {
+    b.pages = pages
+    b.spare = spare
+    b.fewest = spare
+}

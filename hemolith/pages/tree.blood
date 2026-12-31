@@ -55,6 +55,8 @@ struct Draft {
     used: bool,
     /// The page it started as a copy of, or 0. Only so that an error can name a page.
     was: u32,
+    /// Which part of the write made it. See [[Parked.next_part]].
+    part: u32,
 }
 
 priv fn damaged(page: u32) -> Error { Error.Damaged { page, what: .Contents } }

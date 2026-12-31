@@ -37,6 +37,26 @@ pub struct Write<S> {
     priv cuts: Vec<u64>,
     /// Memory for new pages, from an earlier write. There can be anything in it.
     priv memory: Vec<Vec<u8>>,
+    /// Which part this is. See [[Parked.next_part]].
+    priv part: u32,
+    priv before: Before,
+}
+
+/// How things were when this part began, so that [[Parked.undo_part]] can go back to it.
+priv struct Before {
+    /// Every tree that the earlier parts touched, as they left it.
+    trees: Vec<Open>,
+    replaced: u64,
+    /// Drafts that this part has made.
+    made: Vec<u32>,
+    /// Drafts of earlier parts that this one doesn't need any more. They're only let go of once this part is kept.
+    left: Vec<u32>,
+    /// How many pages were held, how many of those were spare, and the fewest that have been spare since.
+    pages: u64,
+    spare: u64,
+    fewest: u64,
+    /// See [[Parked.room]].
+    most: u64,
 }
 
 @derive(Copy)
@@ -86,6 +106,7 @@ pub fn Write.begin_with<S: PageReader + std.Copy>(s: S, names: Root, number: u64
     Write {
         s, number, drafts: [], spare: [], emptied: 0, replaced: [], trees: [Open { name: 0, was: names, now: names }], places: Map.new<u64, u64>(),
         stopped: false, made_long: false, loaded: Bits.new(), refused: Bits.new(), path: [], run: Run.new(), other: Run.new(), ups: Run.new(), cuts: [], memory: move memory,
+        part: 0, before: Before { trees: [Open { name: 0, was: names, now: names }], replaced: 0, made: [], left: [], pages: 0, spare: 0, fewest: 0, most: 0 },
     }
 }
 
@@ -172,23 +193,38 @@ priv fn new_draft<S>(mut w: Write<S>, rank: u64, was: u32) -> u32 {
         w.drafts[i].rank = rank.to_u8()
         w.drafts[i].was = was
         w.drafts[i].used = true
+        w.drafts[i].part = w.part
+        w.before.made.push(d)
+        w.before.fewest = std.num.min(w.before.fewest, w.spare.len())
         return d
     }
     let bytes = w.memory.try_pop() ?? Vec.with_capacity<u8>(PAGE)
     bytes.clear()
-    w.drafts.push(Draft { bytes: move bytes, rank: rank.to_u8(), used: true, was })
-    (w.drafts.len() - 1).to_u32()
+    w.drafts.push(Draft { bytes: move bytes, rank: rank.to_u8(), used: true, was, part: w.part })
+    let d = (w.drafts.len() - 1).to_u32()
+    w.before.made.push(d)
+    d
 }
 
 /// Lets go of a page that this write doesn't need any more.
 priv fn let_go<S>(mut w: Write<S>, at: PageRef, born: u64) {
     if at.page != 0 { w.replaced.push(Replaced { page: at.page, born }); return }
     let i = at.sum.to_u64()
-    if i < w.drafts.len() && w.drafts[i].used {
-        w.drafts[i].used = false
-        // A caller may still have a long value that points here. If another one took its place, that would be loaded instead.
-        if w.drafts[i].rank < 2 { w.drafts[i].bytes = []; w.emptied += 1 } else { w.spare.push(at.sum) }
-    }
+    if i >= w.drafts.len() { return }
+    // An earlier part made it, and still needs it if this one is undone.
+    if w.drafts[i].part != w.part { w.before.left.push(at.sum); return }
+    drop_draft(mut w.drafts, mut w.spare, mut w.emptied, at.sum)
+}
+
+/// Lets go of a draft that nothing points at any more.
+priv fn drop_draft(mut drafts: Vec<Draft>, mut spare: Vec<u32>, mut emptied: u64, d: u32) {
+    let i = d.to_u64()
+    if !drafts[i].used { return }
+    drafts[i].used = false
+    // It lost its memory to a page that couldn't be read, and that's been counted.
+    if drafts[i].bytes.cap() == 0 { return }
+    // A caller may still have a long value that points here. If another one took its place, that would be loaded instead.
+    if drafts[i].rank < 2 { drafts[i].bytes = []; emptied += 1 } else { spare.push(d) }
 }
 
 /// The head of a draft that holds a tree page.
@@ -214,6 +250,20 @@ priv fn copy_page<S: PageReader + std.Copy>(mut w: Write<S>, at: PageRef, level:
     let_go(mut w, at, born)
     d
 }
+
+/// Copies a tree page that an earlier part made, so that this one can change it.
+priv fn copy_draft<S>(mut w: Write<S>, at: PageRef) -> u32 {
+    let from = at.sum.to_u64()
+    let d = new_draft(mut w, w.drafts[from].rank.to_u64(), w.drafts[from].was)
+    let bytes = std.mem.take(mut w.drafts[d.to_u64()].bytes)
+    bytes.push_bytes(w.drafts[from].bytes)
+    w.drafts[d.to_u64()].bytes = move bytes
+    let_go(mut w, at, 0)
+    d
+}
+
+/// Whether this part made the page, so that it can change it.
+priv fn is_own<S>(w: Write<S>, at: PageRef) -> bool { at.page == 0 && w.drafts[at.sum.to_u64()].part == w.part }
 
 // Going down.
 
@@ -275,7 +325,7 @@ priv fn bounds<S>(w: Write<S>, k: u64, j: u64, mut low: Vec<u8>, mut high: Vec<u
     true
 }
 
-/// Makes every page on the path one of this write's own.
+/// Makes every page on the path one of this part's own.
 ///
 /// Each has to hold only keys that belong where it is. A page's keys can't belong in two places of one tree, so if a damaged tree
 /// leads to a page twice, this never lets go of it on the way to the wrong one.
@@ -286,9 +336,10 @@ priv fn own_path<S: PageReader + std.Copy>(mut w: Write<S>, t: u64) needs { std.
     let level = w.trees[t].now.level
     for k in 0u64..w.path.len() {
         let at = w.path[k].at
-        if at.page != 0 {
-            let d = private(copy_page(mut w, at, level)?)
-            if k > 0 {
+        if !is_own(w, at) {
+            let d = private(if at.page == 0 { copy_draft(mut w, at) } else { copy_page(mut w, at, level)? })
+            // An earlier part has done this already for its own.
+            if k > 0 && at.page != 0 {
                 let p = Plain { bytes: w.drafts[d.sum.to_u64()].bytes }
                 let right = bounds(w, k - 1, w.path[k - 1].index, mut low, mut high, mut ends)
                 if !right || !keys_are_in(p, low, if ends { .Some(high.view_of()) } else { .None }) { fail damaged(at.page) }
@@ -687,6 +738,8 @@ pub fn SealedBytes.into_sealed(move s: SealedBytes) -> Sealed {
 /// `seal`, for a caller that's going to copy the pages somewhere else.
 pub fn Write.seal_bytes<S: PageReader + std.Copy>(move w: Write<S>, mut space: Space) -> SealedBytes needs { std.sys.Fs } fails { Error } {
     if w.stopped { w.abandon(mut space); fail Error.WriteStopped }
+    // What the last part doesn't need any more mustn't get a number.
+    begin_part(mut w.drafts, mut w.spare, mut w.emptied, w.trees, w.replaced.len(), mut w.part, mut w.before)
     let done = Vec.filled<PageRef>(w.drafts.len(), private(0))
     let pages: Vec<NewPage> = []
     let bytes: Vec<Vec<u8>> = []

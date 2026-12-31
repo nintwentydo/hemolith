@@ -1,0 +1,153 @@
+/// Several writes that share their pages, and taking the newest of them back.
+///
+/// `apart` in here is what the trees should come to. It gets the same changes, each part as a write of its own, and leaves out those that
+/// were taken back.
+namespace hemolith.pages
+
+/// Everything in the trees that `change_from` changes, in order.
+priv fn all_in<S: PageReader + std.Copy>(w: Write<S>) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<u8> = []
+    let val: Vec<u8> = []
+    for tree in 1u64..4 {
+        out.push_u64_le(w.entries(tree)?)
+        let c = w.cursor(tree, [], .None, .Forwards)?
+        while c.next()? {
+            c.load(mut val)?
+            for part in [c.key(), val.view_of()] {
+                out.push_u64_le(part.len())
+                out.push_bytes(part)
+            }
+        }
+    }
+    out
+}
+
+/// The pages of earlier parts that are still needed, as they are now.
+priv fn earlier_pages(p: Parked) -> Vec<(u64, Vec<u8>)> {
+    [(i, p.drafts[i].bytes.clone()) for i in 0u64..p.drafts.len() if p.drafts[i].used && p.drafts[i].part != p.part]
+}
+
+/// Whether every one of those pages is still there, with the same on it.
+priv fn are_the_same(p: Parked, was: Vec<(u64, Vec<u8>)>) -> bool {
+    was.all({ page => p.drafts[page.0].used && p.drafts[page.0].bytes == page.1 })
+}
+
+/// Does the same few changes to both, and says how many.
+priv fn change_both<S: PageReader + std.Copy>(mut a: Write<S>, mut b: Write<S>, n: u64, mut t: std.rand.Rng) needs { std.sys.Fs } fails { Error } {
+    for _ in 0u64..n {
+        let x = t.next()
+        change_from(mut a, x)?
+        change_from(mut b, x)?
+    }
+}
+
+test "writes that share their pages come to the same as one after the other, whichever are taken back" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let (together, apart) = (Toy.new(), Toy.new())
+        let (undone, kept, copied, saved) = (0u64, 0u64, 0u64, 0u64)
+        for round in 0u64..14 {
+            let start = apart.number
+            // Nothing that the last root on the disk needs can be used again until there's another.
+            assert start == 0 || apart.space.hold(start)
+            let was = apart.space.pages() - apart.space.free()
+            let most = was
+            let made: u64 = 0
+            let first = Write.begin(OnShelf { shelf: together.shelf, file }, together.names, together.number + 1)
+            let parked = first.put_down()
+            for _ in 0u64..1 + t.below(8) {
+                let earlier = earlier_pages(parked)
+                let part = parked.part
+                let w = parked.pick_up(OnShelf { shelf: together.shelf, file })
+                let own = Write.begin(OnShelf { shelf: apart.shelf, file }, apart.names, apart.number + 1)
+                change_both(mut w, mut own, t.below(if round < 4 { 40 } else { 6 }), mut t)?
+                assert all_in(w)? == all_in(own)?
+                parked = w.put_down()
+                assert parked.part == part && are_the_same(parked, earlier)
+                copied += parked.before.left.len()
+                let alone = own.put_down()
+                assert parked.part_pages() == alone.pages()
+                assert parked.pages() == in_memory(parked)
+                if t.below(3) == 0 {
+                    undone += 1
+                    parked.undo_part()
+                    assert are_the_same(parked, earlier) && parked.part_pages() == 0
+                } else {
+                    kept += 1
+                    assert parked.next_part() && parked.part_pages() == 0
+                    let again = alone.pick_up(OnShelf { shelf: apart.shelf, file })
+                    let sealed = again.seal(mut apart.space)?
+                    made += sealed.pages.len()
+                    most = std.num.max(most, apart.space.pages() - apart.space.free())
+                    apart.accept(move sealed)
+                }
+                assert parked.pages() == in_memory(parked)
+                let now = parked.pick_up(OnShelf { shelf: together.shelf, file })
+                assert all_in(now)? == all_in(Write.begin(OnShelf { shelf: apart.shelf, file }, apart.names, apart.number + 1))?
+                parked = now.put_down()
+            }
+            // After a crash, each is made again by itself, and a store has to know that there's room for that. The 8 are for the tree of
+            // names, which only changes at the end.
+            assert most - was <= parked.room() + 8 && parked.room() <= made
+            let whole = parked.pick_up(OnShelf { shelf: together.shelf, file })
+            let sealed = whole.seal(mut together.space)?
+            assert sealed.pages.len() <= made
+            saved += made - sealed.pages.len()
+            together.accept(move sealed)
+            assert start == 0 || apart.space.release(start)
+            let (one, two) = (OnShelf { shelf: together.shelf, file }, OnShelf { shelf: apart.shelf, file })
+            assert all_in(Write.begin(one, together.names, together.number + 1))? == all_in(Write.begin(two, apart.names, apart.number + 1))?
+            no_problems(check_space(one, together.space, together.names, []))
+            assert together.space.live() == apart.space.live()
+        }
+        // All of these have to have happened, or this shows nothing.
+        assert undone > 5 && kept > 10 && copied > 20 && saved > 20
+    }
+}
+
+test "a part that couldn't read a page can be taken back, and the others are saved" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = stocked(mut t, file, 600)?
+        let looks = [std.sync.Atomic.new<u64>(0)]
+        let (failed, fine) = (0u64, 0u64)
+        for _ in 0u64..8 {
+            let first = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+            let parked = first.put_down()
+            let want: Vec<u8> = []
+            for _ in 0u64..8 {
+                let before = parked.pick_up(OnShelf { shelf: toy.shelf, file })
+                want = all_in(before)?
+                parked = before.put_down()
+                let earlier = earlier_pages(parked)
+                looks[0].store(0, .Relaxed)
+                // From some page on, there's nothing in memory, and the file is empty.
+                let w = parked.pick_up(Careless { shelf: toy.shelf, file, looks, fail_at: t.below(20) })
+                let done = try { for _ in 0u64..1 + t.below(6) { change_from(mut w, t.next())?; w.put(2, odd_key(t.below(600)), odd_val(t.below(600)))? } }
+                parked = w.put_down()
+                assert are_the_same(parked, earlier)
+                if done.is_ok() { fine += 1; assert parked.next_part(); continue }
+                failed += 1
+                // It can't be kept by mistake.
+                assert !parked.next_part()
+                parked.undo_part()
+                assert parked.part_pages() == 0 && parked.pages() == in_memory(parked)
+                let after = parked.pick_up(OnShelf { shelf: toy.shelf, file })
+                assert all_in(after)? == want
+                parked = after.put_down()
+            }
+            let w = parked.pick_up(OnShelf { shelf: toy.shelf, file })
+            want = all_in(w)?
+            let sealed = w.seal(mut toy.space)?
+            toy.accept(move sealed)
+            let s = OnShelf { shelf: toy.shelf, file }
+            assert all_in(Write.begin(s, toy.names, toy.number + 1))? == want
+            no_problems(check_space(s, toy.space, toy.names, []))
+        }
+        assert failed > 5 && fine > 5
+    }
+}
