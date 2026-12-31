@@ -6,10 +6,12 @@ test "calls in any order never trap, and never make a bad answer" (seed: u64) {
     let p = picker(seed * 13 + 5)
     let refused: u64 = 0
     let finished: u64 = 0
+    let dropped: u64 = 0
     for _ in 0..1500 {
         let w = AnswerWriter.new()
         let sent: Vec<u8> = []
         let kinds: Vec<Column> = []
+        let missing = false
         for _ in 0..below(mut p, 3) { kinds.push(Column { name: "a", kind: pick_type(mut p, 1) }) }
         if below(mut p, 20) > 0 { w.columns(kinds)? }
         for _ in 0..below(mut p, 40) {
@@ -17,8 +19,12 @@ test "calls in any order never trap, and never make a bad answer" (seed: u64) {
             let went = try any_call(mut w, mut p)
             if went.is_err() { refused += 1; assert w.ready_len() == before }
             if below(mut p, 10) == 0 { sent.push_bytes(w.ready()); w.clear_ready() }
+            if below(mut p, 200) == 0 { w.drop_rest(); missing = true }
         }
         let whole = try w.finish()
+        if missing { dropped += 1; assert whole.is_err() }
+        // Nothing goes after an ending, and trying doesn't change where an error would go.
+        if whole.is_ok() && below(mut p, 2) == 0 { assert (try w.finish()).is_err() }
         // Saving can fail after the answer is finished.
         let fails = whole.is_err() || below(mut p, 4) == 0
         if fails { w.finish_with_error(Error.new(.Broken, "stopped", "Stopped.")) } else { finished += 1 }
@@ -29,7 +35,7 @@ test "calls in any order never trap, and never make a bad answer" (seed: u64) {
         if got != want { std.test.fail_msg("$got: ${std.text.from_utf8_lossy(sent)}") }
     }
     // The test means nothing if it never gets anywhere.
-    assert refused > 1000 && finished > 100
+    assert refused > 1000 && finished > 100 && dropped > 50
 }
 
 priv fn any_call(mut w: AnswerWriter, mut p: Picker) fails { Error } {
@@ -175,6 +181,35 @@ test "a long row's memory goes back once it's sent or dropped, and what comes af
     let saved = Error.new(.Conflict, "clash", "No.").to_saved()?
     again.send_again(saved.view_of())?
     assert again.memory() < 1_000 && outcome(again.ready()) == "refused: clash"
+}
+
+test "once some of an answer is dropped, only an error can end it" {
+    let no = Error.new(.Busy, "no_room", "No.")
+    let saved = Error.new(.Conflict, "clash", "No.").to_saved()?
+    for begun in [false, true] {
+        let w = AnswerWriter.new()
+        let text: Vec<u8> = []
+        w.columns([column("a", "text")])?
+        long_row(mut w, 10)?
+        if begun { text.push_bytes(w.ready()); w.clear_ready() }
+        long_row(mut w, 10)?
+        w.drop_rest()
+        assert (try w.finish()).is_err() && (try w.finish_to_save()).is_err() && (try w.send_again(saved.view_of())).is_err()
+        assert (try w.begin_row()).is_err() && (try w.columns([])).is_err() && !w.has_ended()
+        w.finish_with_error(no)
+        text.push_bytes(w.ready())
+        assert outcome(text) == "refused: no_room"
+    }
+    // Once a whole ending has been taken, there's nothing left to drop, and no error can follow it.
+    let w = AnswerWriter.new()
+    w.columns([column("a", "text")])?
+    long_row(mut w, 10)?
+    w.finish()?
+    assert (try w.finish()).is_err() && outcome(w.ready()) == "whole"
+    w.clear_ready()
+    w.drop_rest()
+    w.finish_with_error(no)
+    assert w.ready_len() == 0 && w.refusal().is_none()
 }
 
 test "values take no memory of their own" {
