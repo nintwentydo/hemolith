@@ -90,6 +90,8 @@ to get wrong:
     to lose. If they're all there, the shortcuts stay.
   - A delete ends them if something still points at a row that it took. `Changes.delete` says
     so, because it has to look for that anyway.
+    A row in a table that the login can't read doesn't count, or the work would say that it's
+    there. Nothing that this login can ask goes through its links, so no answer depends on it.
   - A change to the structure always ends them, even if every row is there. Then the rows
     after it are read the slow way for nothing.
   - Once they've ended, they stay ended for the rest of the request.
