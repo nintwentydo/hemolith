@@ -15,6 +15,7 @@ priv const FAILING_REQUEST: str = "
     delete from Shop where name = 'South';
     create table Late (n int);
     insert into Late set n = 1;
+    select name from Person where name = 'Bo' order by id limit 1;
     select name, count(staff) as people, list(name from staff) as names from Shop order by name"
 
 priv fn send_watched(store: MemoryStore, watch: TablesWatch, text: str, limits: Limits, may: Need -> bool) -> Done needs { std.sys.Clock, std.sys.Random } fails { Error } {
@@ -37,6 +38,8 @@ test "whichever call to the storage fails, the request fails with that error and
             defer MemoryStore.release(move store)
             let done = send_watched(store, count, FAILING_REQUEST, PLENTY, anything)?
             assert if done.answer is .Some(a) { answer_text(a) } else { "" } == "name, people, names | 'North', 0, [] | 'West', 1, ['Ann']"
+            // Ann comes before Bo, so it asks for one row in order of ID, and then for more.
+            assert calls_of(count, .InOrder) == 2
         }
         let failed: u64 = 0
         for op in EVERY_OP {
