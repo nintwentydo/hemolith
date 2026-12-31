@@ -558,7 +558,7 @@ priv fn looks_in(m: view Moment, w: Watch, part: Long) -> (u64, u64, str) needs 
                 least = LONG
             },
             .Gone => {
-                // `finish` doesn't look for rows in the way in an index that's empty.
+                // A delete doesn't look for rows in the way in an index that's empty.
                 let _ = put_row(schema, "P", 1, [])?
                 let _ = put_row(schema, "Hard", 1, [("p", ref_to(p, 1))])?
                 cut_at_look(w, 0, false)
