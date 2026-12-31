@@ -69,6 +69,19 @@ test "an answer has to fit what was asked for" {
     for made in ["a".repeat(20), "a".repeat(1024), "!~".repeat(16)] { assert fits(new_user(.None), .Password(made.clone())) }
 }
 
+priv fn listed(kind: hemolith.wire.UserKind, hands_out: Option<Vec<str>>) -> hemolith.wire.Managed {
+    let first = hemolith.wire.UserEntry { name: "ann", kind: .Admin, roles: [], hands_out: .None, made_by: .None }
+    .Users([first, hemolith.wire.UserEntry { name: "app", kind, roles: [], hands_out: hands_out.clone(), made_by: .None }])
+}
+
+test "a list of users says what each manager can hand out" {
+    assert fits(.ListUsers, listed(.Manager, .Some([]))) && fits(.ListUsers, listed(.Manager, .Some(["orders"])))
+    assert !fits(.ListUsers, listed(.Manager, .None))
+    for kind in [hemolith.wire.UserKind.Ordinary, hemolith.wire.UserKind.Admin] {
+        assert fits(.ListUsers, listed(kind, .None)) && !fits(.ListUsers, listed(kind, .Some([])))
+    }
+}
+
 test "a request needs a database, and a change doesn't" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
         let c = Client.new(Settings { user: "ann", password: Password.new("secret") })?

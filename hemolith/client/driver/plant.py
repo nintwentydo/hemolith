@@ -48,6 +48,8 @@ PAGE = ("page", "")
 # What's planted, the file, the code to look for, what goes in its place, and the check that has to notice.
 # Some need more than one change, and those have a list of (file, code, instead).
 MISTAKES = [
+    ("a list of users can leave out what a manager hands out", L + "manage.blood",
+     "    for u in users { if (u.kind is .Manager) != u.hands_out.is_some() { return false } }\n", "", test("a list of users says what each manager can hand out")),
     # --- What to do after each try
     ("a try that nobody knows about is forgotten", L + "decide.blood",
      ".Write => s.maybe_happened = true,", ".Write => (),", test("every order")),
@@ -168,6 +170,8 @@ MISTAKES = [
      "(line.reused || work.sort != .Read)", "(line.reused || work.sort == .Write)", reply("a change that gets a refusal with no name")),
     ("a change goes on a connection that may be closing", L + "attempt.blood",
      "if work.sort == .Change { .None } else { take_idle(c) }", "take_idle(c)", reply("a change never uses a kept connection")),
+    ("a change's connection is kept", L + "attempt.blood",
+     "if keep && work.sort != .Change {", "if keep {", reply("a change's connection isn't kept")),
     ("a change is tried again when that can't help", L + "decide.blood",
      """ && code != "not_saved" && code != "ids_run_out" && code != "random_failed"
         && code != "no_users\"""", "", reply("every code in the format's table")),

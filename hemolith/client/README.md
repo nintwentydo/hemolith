@@ -254,7 +254,7 @@ Only `user` and `password` have to be there.
 | `total_ms` | 60,000 | The most time for all of them. It has to be at least `time_limit_ms` and `extra_wait_ms` together. A request with a longer limit of its own gets enough for one try. |
 | `first_wait_ms`, `longest_wait_ms` | 50, 2,000 | The waits between tries. Each can be twice as long as the one before, and is a random time between half of that and all of it. The server can ask for longer. While the server is full, they start at `longest_wait_ms` and go up to 8 times that. |
 | `most_answer_bytes` | 67,108,864 | The biggest answer that `read` holds |
-| `idle_connections`, `idle_ms` | 8, 30,000 | How many open connections to keep, and for how long |
+| `idle_connections`, `idle_ms` | 8, 30,000 | How many open connections to keep, and for how long. Each takes a place on the server. The connection that a change had is always closed |
 
 **Your password can't be printed by accident.** `Password` has no way to turn into text, and no error ever has it.
 

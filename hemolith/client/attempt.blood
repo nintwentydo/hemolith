@@ -165,7 +165,8 @@ priv fn exchange(c: Client, work: Work, id: str, until: u64, take: |std.os.Fd, m
     let keep = false
     let came = talk(link.fd, mut link.line, work, id, until, mut keep) { fd, mut line, mut body, reply_until => take(fd, mut line, mut body, reply_until) }
     if came.was_stale { drop_idle(c) }
-    if keep { keep_link(c, move link) } else { close_link(move link) }
+    // No later change could use the one that a change had, and each one kept takes a place on the server.
+    if keep && work.sort != .Change { keep_link(c, move link) } else { close_link(move link) }
     came
 }
 

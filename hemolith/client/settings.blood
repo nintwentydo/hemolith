@@ -48,7 +48,8 @@ pub fn Password.new(text: str) -> Password { Password { text: text.clone() } }
 
 /// The most any time setting can be: a day.
 priv const LONGEST_MS: u64 = 86_400_000
-/// The longest reply a write or a change can have is a little over 1 MiB, and its answer always has to fit.
+/// The longest reply that a write can have is a little over 1 MiB, and its answer always has to fit. A change can have a
+/// longer one: removing a manager gives back the name of every user it made, and nothing limits that.
 priv const LEAST_ANSWER_BYTES: u64 = 2_097_152
 
 priv fn check_settings(s: Settings) fails { Error } {

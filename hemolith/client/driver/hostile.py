@@ -74,7 +74,7 @@ class Server:
 
     def __init__(self, *steps, whole=True, host="127.0.0.1"):
         self.steps, self.whole, self.seen, self.began, self.lock = steps, whole, [], 0, threading.Lock()
-        self.accepted = 0
+        self.accepted = self.open = 0
         self.listener = socket.create_server((host, 0), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
         self.port = self.listener.getsockname()[1]
         self.address = f"[{host}]:{self.port}" if ":" in host else f"{host}:{self.port}"
@@ -87,6 +87,8 @@ class Server:
             except OSError:
                 return
             self.accepted += 1
+            with self.lock:
+                self.open += 1
             threading.Thread(target=self.serve, args=(sock, self.accepted), daemon=True).start()
 
     def serve(self, sock, number):
@@ -102,6 +104,9 @@ class Server:
                         return
             except (ConnectionError, OSError):
                 pass
+            finally:
+                with self.lock:
+                    self.open -= 1
 
 
 def reply(*a, **k):
@@ -206,6 +211,14 @@ def answered(n):
     return step
 
 
+def let_go(run):
+    """Gives the driver time to close what it won't use again, and looks at how many connections are left."""
+    until = time.monotonic() + 3
+    while run.server.open > 1 and time.monotonic() < until:
+        time.sleep(0.005)
+    run.left_open = run.server.open
+
+
 SENT_LATE = threading.Event()
 
 
@@ -302,6 +315,19 @@ def connections(n):
     def check(run):
         got = len({s[1] for s in run.server.seen})
         assert got == n, f"it used {got} connections"
+    return check
+
+
+def in_turn(*outcomes):
+    """How each one ended, where a write and a change are in one run."""
+    def check(run):
+        assert [s["outcome"] for s in run.said] == list(outcomes), f"it said {run.said}"
+    return check
+
+
+def left_open(n):
+    def check(run):
+        assert run.left_open == n, f"{run.left_open} connections were still open"
     return check
 
 
@@ -489,12 +515,15 @@ def managed_cases():
     yield "a change that's refused", Server(reply(error(False, False, "name_taken"), 409)), [CHANGE], [], both(refused("name_taken"), says("a role called 'orders'"), never_says("Odd."))
     yield "a change that's cut before all of it went", Server(hang_up, whole=False), [manage("create_user", user="app", roles=["r" * 5000] * 1000)], ["tries=2"], ends("no_answer", "lost_connection", 2)
     yield "a change with a code from a later version", Server(reply(error(False, False, "brand_new"), 409)), [CHANGE], [], both(refused("unknown_refusal"), never_says("brand_new"))
-    yield "a change never uses a kept connection", Server(reply(EMPTY)), [CHANGE, answered(1), CHANGE], [], both(ends("worked"), connections(2))
+    yield "a change never uses a kept connection", Server(OK, reply(EMPTY)), [write(), answered(1), CHANGE], [ONE], both(in_turn("worked", "worked"), connections(2))
+    # No later change would use it, so a client that only makes changes would fill the server by itself.
+    yield "a change's connection isn't kept", Server(OK, *[reply(EMPTY)] * 2, reply(error(False, False, "name_taken"), 409), OK), [write(), answered(1), CHANGE, CHANGE, CHANGE, answered(4), let_go, write()], [ONE], both(in_turn("worked", "worked", "worked", "refused", "worked"), connections(4), left_open(1))
     yield "every code in the format's table", Server(by_code), [manage("create_role", role=f"{status} {code}") for status, code, _ in CODES], ["tries=2", "longest_wait_ms=20"], as_in_the_table
     yield "every code in the format's table, when it may have happened", Server(by_code_and_unsure), [manage("create_role", role=f"{status} {code}") for status, code, _ in CODES], ["tries=2"], both(all_unsure, never_says(*SURE))
     # A list is a read.
     yield "a list that's cut", Server(hang_up, lambda p: p.reply(b'{"roles":[]', length=99), reply(b'{"roles":[],"complete":true}')), [manage("list_roles")], [], both(ends("worked"), gives({"roles": []}), sent(3))
     yield "a list that nobody answers", Server(hang_up), [manage("list_users")], ["tries=3"], ends("no_answer", "lost_connection", 3)
+    yield "a manager with nothing about what it hands out", Server(reply(b'{"users":[{"name":"m","kind":"manager","roles":[]}],"complete":true}')), [manage("list_users")], ["tries=2"], ends("no_answer", "bad_answer", 2)
     yield "a list that's the wrong one", Server(reply(b'{"users":[],"complete":true}')), [manage("list_roles")], ["tries=2"], ends("no_answer", "bad_answer", 2)
     # A password that Hemolith made.
     yield "a password that was made", Server(reply(json.dumps({"password": MADE, "complete": True}).encode())), [MAKE], [], both(ends("worked"), gives({"password": MADE}))

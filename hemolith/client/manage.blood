@@ -58,12 +58,19 @@ priv fn fits(change: hemolith.wire.Manage, found: hemolith.wire.Managed) -> bool
         .RemoveUser { user } => found is .Removed(names) && names.contains(user),
         .StopHandingOut { .. } => found is .TakenFrom(_),
         .Revoke { .. } => found is .StillAllowedBy(_),
-        .ListUsers => found is .Users(_),
+        .ListUsers => match found { .Users(users) => are_users(users), _ => false },
         .ListRoles => found is .Roles(_),
         .ListDatabases => found is .Databases(_),
         .GiveRole { .. } | .TakeRole { .. } | .AllowHandingOut { .. } | .CreateRole { .. } | .RemoveRole { .. } | .Grant { .. }
             | .CreateDatabase { .. } | .RemoveDatabase { .. } => found is .Done,
     }
+}
+
+/// Whether every manager comes with the roles that it can hand out, and nobody else does. Without that, nobody would see
+/// what a manager can give away.
+priv fn are_users(users: Vec<hemolith.wire.UserEntry>) -> bool {
+    for u in users { if (u.kind is .Manager) != u.hands_out.is_some() { return false } }
+    true
 }
 
 /// Whether Hemolith could have made this password: enough characters, and each a plain one that shows on any screen. One
