@@ -159,3 +159,108 @@ priv fn copy_words<P: Raw>(mut out: Vec<u8>, at: u64, p: P, from: u64, len: u64)
     }
     true
 }
+
+/// Where the values of some entries lie in a buffer of the caller's. `part_onto` fills it in. Use one again and again, so that reading
+/// doesn't allocate.
+pub struct Places {
+    priv marks: Vec<PlaceMark>,
+    priv longs: Vec<LongValue>,
+    /// Only for the way to the last leaf, and that leaf's first and last keys. No entries go in it.
+    priv way: Entries,
+}
+
+/// `at` is a place in the buffer, or in `longs` if the value is long.
+@derive(Copy)
+priv struct PlaceMark { number: u64, at: u64, len: u16, is_number: bool, long: bool }
+
+/// Where one value is: in the buffer, or in pages of its own if it's too long for a leaf.
+@derive(Copy, Eq, Show)
+pub enum Place { Short { at: u64, len: u64 }, Long { value: LongValue } }
+
+pub fn Places.new() -> Places { Places { marks: [], longs: [], way: Entries.new() } }
+
+pub fn Places.len(p: Places) -> u64 { p.marks.len() }
+
+pub fn Places.clear(mut p: Places) { p.back_to(0, 0) }
+
+/// Entry `i`'s key as a number, with its first byte worth the most. `.None` if the key isn't 8 bytes long. `i` has to be less than `len`.
+@inline
+pub fn Places.number(p: Places, i: u64) -> Option<u64> {
+    let m = p.marks[i]
+    if m.is_number { .Some(m.number) } else { .None }
+}
+
+/// Where entry `i`'s value is. `i` has to be less than `len`.
+@inline
+pub fn Places.value(p: Places, i: u64) -> Place {
+    let m = p.marks[i]
+    if m.long { .Long { value: p.longs[m.at] } } else { .Short { at: m.at, len: m.len.to_u64() } }
+}
+
+/// Goes back to the first `n` entries, `longs` of them long ones.
+@inline
+fn Places.back_to(mut p: Places, n: u64, longs: u64) {
+    p.marks.truncate(n)
+    p.longs.truncate(longs)
+}
+
+/// How small a part of a page some entries have to be for them to be copied one by one: less than one in this many. Timed with values of
+/// 20 to 1,900 bytes, both ways take about as long at a third of a page.
+priv const SMALL_PART: u64 = 3
+
+/// Adds the values of a leaf's entries `from` to `to` to the end of `into`, and notes where each one is. False if any of them don't make
+/// sense, and then some may have been added.
+///
+/// The whole page is copied in one go, and the values stay where they are in it. That's quicker than copying each value, because a page
+/// starts at a whole word and a value mostly doesn't. If they're only a small part of the page, just the values are copied. So nearly empty
+/// pages can't fill the buffer with nothing.
+@inline
+priv fn place_entries<P: Raw>(mut out: Places, p: P, h: Head, from: u64, to: u64, mut into: Vec<u8>) -> bool {
+    if from >= to { return true }
+    let start = into.len()
+    if h.used() * (to - from) * SMALL_PART < PAGE * h.count {
+        for n in from..to {
+            let .Some(x) = entry_of(p, h, n) else { return false }
+            let at = into.len()
+            if (!x.long && !p.copy_out(x.val, x.vlen, mut into)) || !out.note(p, h, x, at) { return false }
+        }
+        return true
+    }
+    if !p.copy_out(0, PAGE, mut into) { return false }
+    let copy = Plain { bytes: into.view_of()[start..] }
+    for n in from..to {
+        let .Some(x) = entry_of(copy, h, n) else { return false }
+        if !out.note(copy, h, x, start + x.val) { return false }
+    }
+    true
+}
+
+/// Notes an entry of a page, whose value is at `at` in the buffer if it's short.
+@inline
+priv fn Places.note<P: Raw>(mut out: Places, p: P, h: Head, x: Entry, at: u64) -> bool {
+    let is_number = h.prefix + x.klen == 8
+    let number: u64 = 0
+    if is_number {
+        let .Some(n) = number_of(p, h.prefix, x) else { return false }
+        number = n
+    }
+    if x.long {
+        let .Some(value) = long_at(p, x.val) else { return false }
+        out.marks.push(PlaceMark { number, at: out.longs.len(), len: 0, is_number, long: true })
+        out.longs.push(value)
+        return true
+    }
+    out.marks.push(PlaceMark { number, at, len: x.vlen.to_u16(), is_number, long: false })
+    true
+}
+
+/// A key of 8 bytes as a number. The first `prefix` of them are the page's, and the rest are the entry's own.
+@inline
+priv fn number_of<P: Raw>(p: P, prefix: u64, x: Entry) -> Option<u64> {
+    let .Some(shared) = p.u64_be(START) else { return .None }
+    if prefix == 8 { return .Some(shared) }
+    // There may not be 8 bytes left on the page, so step back. A key never starts near the page's start.
+    let back = if x.key + 8 > PAGE { x.key + 8 - PAGE } else { 0 }
+    let .Some(own) = p.u64_be(x.key - back) else { return .None }
+    .Some((shared & first_bytes(prefix)) | ((own << (back * 8)) >> (prefix * 8)))
+}

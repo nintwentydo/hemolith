@@ -188,6 +188,18 @@ pub fn Write.part(mut w: Write, s: Session, tree: u64, from: [u8], to: Option<[u
     done?
 }
 
+/// `Tree.part_onto`, seeing what this write has changed.
+pub fn Write.part_onto(mut w: Write, s: Session, tree: u64, from: [u8], limit: u64, full: u64, mut into: Vec<u8>, mut out: hemolith.pages.Places) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.part_onto(tree, from, limit, full, mut into, mut out)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
 /// How many entries the tree has, with this write's changes.
 pub fn Write.entries(mut w: Write, s: Session, tree: u64) -> u64 needs { std.sys.Fs } fails { hemolith.pages.Error } {
     check_reader(w, s)?
@@ -212,7 +224,7 @@ pub fn Write.under(mut w: Write, s: Session, tree: u64, prefix: [u8], mut out: h
     done?
 }
 
-/// Loads a long value that `part`, `under` or `scan` found. Do it before the write changes anything else.
+/// Loads a long value that `part`, `part_onto`, `under` or `scan` found. Do it before the write changes anything else.
 pub fn Write.load(mut w: Write, s: Session, value: hemolith.pages.LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } {
     check_reader(w, s)?
     let reader = s.reader()

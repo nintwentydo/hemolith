@@ -166,6 +166,50 @@ test "ordinary: parts, lists of trees and values added to the end agree in a sna
     }
 }
 
+test "ordinary: values read onto a buffer agree in a snapshot and a write" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for k in ["key-one1", "key-one2", "key-one3"] { save(s, 300, k, "$k!")? }
+        let n = s.read()?
+        defer n.close()
+        let t = n.tree(300)?
+        let into: Vec<u8> = [7]
+        let got = hemolith.pages.Places.new()
+        assert t.part_onto([], 2, 1000, mut into, mut got)? && values(into, got) == ["key-one1!", "key-one2!"]
+        assert !t.part_onto(b"key-one3", 2, 1000, mut into, mut got)? && values(into, got) == ["key-one3!"] && into[0] == 7
+        assert got.number(0) == .Some(std.bytes.load_u64_be(b"key-one3", 0))
+        let w = s.begin()?
+        let went = try {
+            w.put(s, 300, b"key-one0", b"new")?
+            let _ = w.delete(s, 300, b"key-one2")?
+            w.put(s, 300, b"key-one4", Vec.filled<u8>(30_000, 9).view_of())?
+        }
+        into.truncate(1)
+        let more = try w.part_onto(s, 300, [], 3, 1000, mut into, mut got)
+        let seen = values(into, got)
+        let rest = try w.part_onto(s, 300, b"key-one4", 3, 1000, mut into, mut got)
+        // A long value that only the write has.
+        let long = try {
+            let v: Vec<u8> = []
+            if got.value(0) is .Long { value } { w.load(s, value, mut v)? }
+            v.len()
+        }
+        w.give_up(s, ()).wait(s)?
+        assert went.is_ok() && more == .Ok(true) && seen == ["new", "key-one1!", "key-one3!"] && rest == .Ok(false) && long == .Ok(30_000) && into[0] == 7
+    }
+}
+
+/// Every short value that lies in `into`, as text.
+priv fn values(into: Vec<u8>, got: hemolith.pages.Places) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..got.len() { if got.value(i) is .Short { at, len } { out.push(str.from_utf8_lossy(into.view_of()[at..at + len].to_vec())) } }
+    out
+}
+
 /// Builds a tree of rows with long keys, for a write to take.
 priv fn load_rows(mut w: Write, s: Session, tree: u64, rows: u64, value: str) needs { std.sys.Fs } fails { Error } {
     let l = w.start_load(s, 100)
