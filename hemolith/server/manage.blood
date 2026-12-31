@@ -1,41 +1,49 @@
 // Doing what a request to /manage asks for, and sending the answer.
 namespace hemolith.server
 
-/// A request to `/manage` that has been read. It has the password it came with, so that the login can be checked
-/// again at the moment of the change. `number` is the login's when the request began.
-priv struct ReadyToManage { priv wanted: hemolith.wire.Manage, priv name: str, priv password: str, priv number: u64, priv keep: bool }
+/// A request to `/manage` that has been read, and who it's from. That was so when its head came, so it's checked again at the moment
+/// of the change.
+priv struct ReadyToManage { priv wanted: hemolith.wire.Manage, priv by: hemolith.access.Login, priv keep: bool }
 
 /// Does what a request to `/manage` asks for, and sends the answer. Says whether the connection can take another.
 priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let left = false
+    let body = std.bytes.Bytes.new()
     // These share the limit on how many requests run at once.
-    let done: Result<hemolith.wire.Managed, Refusal> = if take_room(mut room, NO_DATABASE, .Query, "", std.u64.MAX, shared) is .Some(e) { .Err(Refusal { status: status_of(e.refusal()), error: e }) } else {
-        manage(ready, shared.settings.turn_wait_ms * MS) {
+    let refused: Option<Refusal> = if take_room(mut room, NO_DATABASE, .Query, "", std.u64.MAX, shared) is .Some(e) { .Some(Refusal { status: status_of(e.refusal()), error: e }) } else {
+        let done = manage(ready, shared.settings.turn_wait_ms * MS, { =>
             if phase(shared) >= STOPPING { .Some(Refusal { status: 503, error: server_stopping() }) }
             else if !still_waits(fd, mut c) { left = true; .Some(Refusal { status: 0, error: client_left() }) }
             else { .None }
+        }, { managed => write_answer(managed, mut body, mut room, shared) })
+        match move done {
+            // A list, or a change of databases. That change has been made by now, but its answer is always short, so there's room for it.
+            .Ok(managed) => if body.is_empty() { write_answer(managed, mut body, mut room, shared) } else { .None },
+            .Err(why) => .Some(why),
         }
     }
+    if refused.is_some() {
+        // Saving can fail once the answer is there.
+        body = std.bytes.Bytes.new()
+        let _ = hold_answer(mut room, 0, shared)
+    }
     give_back(mut room, shared)
-    let worked = done.is_ok()
-    match done {
-        .Ok(managed) => {
-            let body = std.bytes.Bytes.with_capacity(256)
-            hemolith.wire.push_managed(mut body, managed)
+    let worked = refused.is_none()
+    match refused {
+        .None => {
             outcome.status = 200
             outcome.bytes = body.len()
             push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep: ready.keep }, c.id, std.sys.Clock.wall())
-            c.tx.push_bytes(body.view_of())
         },
-        .Err(r) => {
+        .Some(r) => {
             outcome.status = r.status
             outcome.code = r.error.code.clone()
             if left { return false }
             outcome.bytes = put_error(mut c, r.status, r.error, "", ready.keep)
         },
     }
-    if send_all(fd, mut c, std.sys.Clock.now() + LAST_PIECE_NS, shared) != .All {
+    if send_around(fd, mut c, body.view_of(), "", std.sys.Clock.now() + LAST_PIECE_NS, shared) != .All {
         // Nothing was saved by one that only looks.
         if worked { outcome.code = if only_looks(ready.wanted) { client_left().code } else { "saved_but_client_left" } }
         return false
@@ -44,13 +52,24 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
     ready.keep
 }
 
+/// Writes an answer into `body` and makes room for it, or says why there's none.
+priv fn write_answer(managed: hemolith.wire.Managed, mut body: std.bytes.Bytes, mut room: Room, shared: Shared) -> Option<Refusal> {
+    hemolith.wire.push_managed(mut body, managed)
+    if hold_answer(mut room, body.cap(), shared) { return .None }
+    let why = no_room_for_answer(body.cap(), shared.settings)
+    .Some(Refusal { status: status_of(why.refusal()), error: why })
+}
+
 /// Does what's asked for, or says why not. A change waits for its turn for up to `wait_ns`.
+///
+/// **`write` gets the answer to a change of users or roles before it's saved,** and can still refuse. Removing a manager can have a very
+/// long answer, and without room for that nothing changes.
 ///
 /// `stop` is asked once a change has its turn and before anything happens, and around the work that comes before that. A client that gave up on a new password
 /// may have asked for another one since. If this one still went ahead, it could come second, and the password that
 /// the client has would stop working.
-priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) -> Result<hemolith.wire.Managed, Refusal>
-    needs { Management, std.sys.Clock, std.sys.Random } {
+priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>, write: |hemolith.wire.Managed| -> Option<Refusal>)
+    -> Result<hemolith.wire.Managed, Refusal> needs { Management, std.sys.Clock, std.sys.Random } {
     let answer: Result<hemolith.wire.Managed, Refusal> = .Err(refusal(503, .Broken, "no_users", "The server couldn't get at its users. This request did nothing."))
     Management.with_users() { users =>
         // Before it waits, or someone who can't change anything could still hold up everyone who can.
@@ -64,7 +83,7 @@ priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) 
                 else if (try settle(users)) is .Err(why) { .Err(why) }
                 else if only_looks(ready.wanted) { look_at(users) { s => try look(s, ready) } }
                 else if changes_databases(ready.wanted) { try change_databases(users, ready) }
-                else { change_users(users) { mut s => try edit(mut s, ready) } }
+                else { change_users(users) { mut s => try edit_and_write(mut s, ready, write) } }
             }
         }
     }
@@ -77,17 +96,15 @@ priv fn changes_databases(m: hemolith.wire.Manage) -> bool { m is .CreateDatabas
 
 // --- Who's asking ---------------------------------------------------------------------------------
 
-/// Logs in again, in the state that the work is done in, and refuses whoever may not ask for this. The body can take
+/// Checks the login again, in the state that the work is done in, and refuses whoever may not ask for this. The body can take
 /// 30 seconds to arrive, and an admin could have replaced a stolen password since the server first looked.
 ///
 /// This comes before anything that's named is looked up, so the refusal is the same whatever that was.
 priv fn enter(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.access.Login fails { Refusal } {
-    let by = s.log_in(ready.name, ready.password) catch { _ => fail bad_login() }
-    // Someone else can have the same name and password by now.
-    if by.number() != ready.number { fail bad_login() }
-    let kind = s.kind(by)
+    if !s.still_works(ready.by) { fail bad_login() }
+    let kind = s.kind(ready.by)
     if kind == .Some(.Ordinary) || (needs_admin(ready.wanted) && kind != .Some(.Admin)) { fail refusal_for(.NotAllowed) }
-    by
+    ready.by
 }
 
 /// Whether only an admin can ask for this. [[hemolith.access]] says so too, but it knows nothing about databases.
@@ -147,6 +164,14 @@ priv fn settle_users() -> bool needs { Management, std.sys.Clock } {
 }
 
 // --- Users and roles ------------------------------------------------------------------------------
+
+/// Does [[edit]] and gives `write` the answer. If either refuses, the copy is thrown away.
+priv fn edit_and_write(mut s: hemolith.access.State, ready: ReadyToManage, write: |hemolith.wire.Managed| -> Option<Refusal>) -> hemolith.wire.Managed
+    needs { Management, std.sys.Random } fails { Refusal } {
+    let done = edit(mut s, ready)?
+    if write(done) is .Some(why) { fail why }
+    done
+}
 
 /// Makes one change to a copy of the users and roles. [[hemolith.access]] has the rules on who may do what.
 priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management, std.sys.Random } fails { Refusal } {

@@ -34,12 +34,17 @@ pub struct Once { pub id: std.Uuid, pub fingerprint: [u8; 32] }
 ///
 /// A refused write with an ID is saved. So a login that can't change anything never gets that far, or it
 /// could fill the disk.
+///
+/// The body can take 30 seconds to arrive, and an admin could have replaced a stolen password since the login was checked.
 priv fn look_up_rights(login: hemolith.access.Login, kind: RequestKind, request: hemolith.wire.Request) -> hemolith.access.Allowed
-    needs { Database } fails { Stopped } {
+    needs { Database, Management } fails { Stopped } {
     let name = short_name(request.database)
     // The login could have lost its permission since it sent this the first time.
     let earlier = if request.write_id.is_some() { " If this write was sent before, it may have happened then." } else { "" }
     let found = Database.allowed(login, request.database)
+    // Before anything about the database. Otherwise an old password could still find out which ones there are.
+    let works = match found { .Some(a) => a.login_still_works(), .None => still_works(login) }
+    if !works { fail .Refused(bad_login()) }
     let usable = match found { .Some(a) => a.has_any(), .None => false }
     // One refusal for both, so nobody can find out which databases there are.
     let .Some(allowed) = found else { fail unknown_database(name, earlier) }
@@ -51,6 +56,13 @@ priv fn look_up_rights(login: hemolith.access.Login, kind: RequestKind, request:
         fail refuse(403, .NotAllowed, "missing_permission", "This login can't change anything in '$name'. Reading works without a write_id.$earlier")
     }
     allowed
+}
+
+/// Whether this login would still get in with the password it came with.
+priv fn still_works(login: hemolith.access.Login) -> bool needs { Management } {
+    let works = false
+    Management.with_users() { users => works = look_at(users) { s => s.still_works(login) } }
+    works
 }
 
 priv fn unknown_database(name: str, earlier: str) -> Stopped {

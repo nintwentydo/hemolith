@@ -24,7 +24,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `/query` | `POST` | Any request. Its text can be up to 256 KB, and its body up to 8 MB. |
 | `/structure` | `POST` | The same, for text up to 8 MB that changes the structure, such as loading a whole one. The body can be up to 16 MB. One runs at a time, and the login has to be allowed to change the structure. |
 | `/manage` | `POST` | One change to users, roles or databases, or a list of them. See [managing](#managing-users-roles-and-databases). The body can be up to 1 MB. |
-| `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. |
+| `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. `HEAD` gets the same headers, and no body. |
 
 ## Headers
 
@@ -41,6 +41,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 - **Wait for the answer before you send the next request.** If you send 64 KB or more after a request to `/manage`, the server also takes it that you've left.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
+- **An answer to `HEAD` has no body, and that goes for refusals too.** There's one exception: a refusal from before the first letter of the request has arrived, because the server can't know then that it's a `HEAD`. A server with no room for another connection waits a tenth of a second for that letter, and then sends `too_many_connections` whether or not you've asked for anything. The connection closes after a refusal like that.
 
 ### Naming a request
 
@@ -167,6 +168,8 @@ Skip any field you don't know, because a newer server can add some.
 
 With a `write_id` the whole answer is always held until the write is saved.
 
+**Read answers as soon as they come.** One that you haven't read takes memory that all clients share. If too much of it is taken, a request that's writing an answer over 1 MB gets `answers_busy`. A write never gets that once it's saved, and neither does a change to users, roles or databases.
+
 ## An error
 
 ```sh
@@ -241,6 +244,9 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 **Keep that password. It's never shown again.** Hemolith makes one unless you send your own, and only keeps a hash of it.
 
 - **One request makes one change,** and all of it happens or none. An answer means it's saved, and it works for every request that starts from then on.
+- **Once you have the answer to `replace_password` or `remove_user`, the old password doesn't let anything new in.** The server also looks again at a request that it had let in before that, once all of it has arrived and once more if it had to wait for its turn. If the password has been replaced by then, it doesn't run. It gets `bad_login`, or the refusal for something else that's wrong with it.
+- **A request that has passed its last look goes on to its end, and can still save what it changes.** That look comes just before it runs, so it may only start to run after you have your answer. Replacing a password with the same one stops nothing.
+- **What a login may do in a database is looked at once,** when all of the request has arrived. If you take a role or a permission away after that, the request goes on without noticing, even if it was still waiting for its turn.
 - Only one change is made at a time. The others wait a second for their turn, and then get `management_busy`. A list only has to wait if users or roles keep changing while it's being made, or after the server's disk failed.
 - Admins can do all of this. A manager can only make ordinary users, and look after the ones it made. It can only hand out the roles that an admin put on its list, and it can't replace its own password. Everyone else is refused with `not_allowed`.
 - A manager who names a user, role or database that it can't manage gets the same answer as if there were none. There's one exception: `name_taken` tells it that a user has that name.
@@ -436,6 +442,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 422 | `too_many_parameters` | It has more than 10,000 parameters. | fix it |
 | 422 | `too_many_listed` | `roles` or `permissions` has more than 1,000 in it. | fix it |
 | 422 | `row_too_big` | One row of the answer is over 8 MB. | fix it |
+| 422 | `answer_too_big` | The part of the answer that has to go out at once takes more memory than there is for all answers. Select less in each row. | fix it |
 | 422 | `reply_too_big` | The answer to a write with a `write_id` is over 1 MB. | fix it |
 | 431 | `head_too_big` | The headers are over 16 KB, or there are more than 64. | fix it |
 | 500 | `damaged_reply` | The write came before, but its saved answer is damaged. | look first |
@@ -446,6 +453,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 503 | `too_many_bodies` | There's no room to read another request yet. | soon |
 | 503 | `structure_busy` | Another `/structure` request is running. | soon |
 | 503 | `memory_busy` | Other requests are using too much of the memory. | soon |
+| 503 | `answers_busy` | Answers that other clients haven't read yet are using too much of the memory. | soon |
 | 503 | `too_busy` | Too many requests are running, or this database has as many as one database may have. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |

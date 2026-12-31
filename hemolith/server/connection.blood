@@ -12,6 +12,16 @@ priv fn take_connections(waiting: std.sync.Channel<std.os.Fd>, shared: Shared)
     }
 }
 
+/// How long a connection that there's no room for gets to send the start of a request.
+priv const FIRST_BYTES_MS: u64 = 100
+
+/// Waits for the first letter of a request, which is enough to know a HEAD by. Empty lines can come before it, up to the size of a head.
+priv fn wait_for_letter(fd: std.os.Fd, mut c: Conn, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + FIRST_BYTES_MS * MS
+    while blank_start(c.rx.view_of()) == c.rx.len() && c.rx.len() < shared.settings.max_head_bytes
+        && receive(fd, mut c, until, STOPPING, shared) == .More {}
+}
+
 /// Tells each connection there's no room for it.
 priv fn turn_away(extra: std.sync.Channel<std.os.Fd>, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let error = hemolith.wire.Error.new(.Busy, "too_many_connections",
@@ -22,6 +32,9 @@ priv fn turn_away(extra: std.sync.Channel<std.os.Fd>, shared: Shared) needs { st
         // Nobody waits for a goodbye once everything has to stop.
         if phase(shared) >= STOPPING { std.sys.Net.close_quiet(move fd); continue }
         with_conn(move fd, shared) { fd, mut c =>
+            wait_for_letter(fd, mut c, shared)
+            // If nothing has come by now, nobody can know that a HEAD will.
+            c.head_only = asks_for_head(c.rx.view_of())
             put_error(mut c, 503, error, "", false)
             let _ = send_all(fd, mut c, std.sys.Clock.now() + 500 * MS, shared)
             linger(fd, mut c, 500, shared)
@@ -66,9 +79,8 @@ priv enum Stopped { Refused(Refusal), Left }
 
 priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let head_only = false
     let whole = false
-    let ready = try prepare(fd, mut c, started, mut room, mut whole, mut head_only, mut outcome, shared)
+    let ready = try prepare(fd, mut c, started, mut room, mut whole, mut outcome, shared)
     match move ready {
         .Ok(.Run(p)) => run_request(fd, mut c, move p, started, mut room, mut outcome, shared),
         .Ok(.Manage(p)) => run_managing(fd, mut c, move p, mut room, mut outcome, shared),
@@ -76,7 +88,7 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
             let body: str = "{\"status\":\"up\"}"
             push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep: whole }, c.id, std.sys.Clock.wall())
             outcome.status = 200
-            if !head_only { c.tx.push_str(body); outcome.bytes = body.len() }
+            if !c.head_only { c.tx.push_str(body); outcome.bytes = body.len() }
             finish_reply(fd, mut c, whole, shared)
         },
         .Err(.Left) => { outcome.code = "client_left"; false },
@@ -104,11 +116,13 @@ priv fn finish_reply(fd: std.os.Fd, mut c: Conn, keep: bool, shared: Shared) -> 
     keep
 }
 
-/// Writes an error into `c.tx` as a whole answer and gives back how long its body is.
+/// Writes an error into `c.tx` as a whole answer and gives back how much of a body it has. An answer to a HEAD has none, and says how
+/// long it would have been.
 priv fn put_error(mut c: Conn, status: u16, e: hemolith.wire.Error, allow: str, keep: bool) -> u64 needs { std.sys.Clock } {
     let body = std.bytes.Bytes.with_capacity(256)
     hemolith.wire.push_error(mut body, e)
     push_head(mut c.tx, Head { status, length: .Some(body.len()), keep, allow: allow.clone(), again: may_send_again(e.refusal()) }, c.id, std.sys.Clock.wall())
+    if c.head_only { return 0 }
     c.tx.push_bytes(body.view_of())
     body.len()
 }
@@ -125,11 +139,13 @@ priv enum Next { Health, Run(Ready), Manage(ReadyToManage) }
 
 /// Reads a request and makes every check on it. `whole` is set once the request has all arrived, if the
 /// connection can go on after it.
-priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut whole: bool, mut head_only: bool, mut outcome: Outcome,
-                shared: Shared) -> Next
-    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
+priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut whole: bool, mut outcome: Outcome, shared: Shared) -> Next
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
     let settings = shared.settings
-    let (head, end) = read_head(fd, mut c, started + settings.head_time_ms * MS, shared)?
+    let read = try read_head(fd, mut c, started + settings.head_time_ms * MS, shared)
+    // Before anything is refused, a bad head included.
+    c.head_only = asks_for_head(c.rx.view_of())
+    let (head, end) = read?
     let headers = read_headers(piece(c.rx.view_of(), head.headers))
     let id = request_id(headers) catch { r => fail .Refused(r) }
     let checked = try check_head(c.rx.view_of(), head, headers, settings)
@@ -139,13 +155,12 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
         .Health { with_body } => {
             c.rx.consume(end)
             whole = head.keep_alive && !with_body
-            head_only = head.method is .Head
             return .Health
         },
         .Work { path, name, password } => (path, name, password),
     }
-    let login = Database.log_in(name, password) catch { _ => fail refuse(401, .NotAllowed, "bad_login", "The user name or password is wrong.") }
-    outcome.user = .Some(name.clone())
+    let login = Database.log_in(name, password) catch { _ => fail .Refused(bad_login()) }
+    outcome.user = .Some(name)
     c.rx.consume(end)
     let until = started + settings.request_time_ms * MS
     if head.expect_continue && (head.chunked || c.rx.len() < head.content_length) {
@@ -161,7 +176,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
         whole = head.keep_alive
         let wanted = match move read { .Ok(wanted) => wanted, .Err(e) => fail .Refused(Refusal { status: status_of(e.refusal()), error: e }) }
         outcome.action = wanted.action()
-        return .Manage(ReadyToManage { wanted, name, password, number: login.number(), keep: head.keep_alive })
+        return .Manage(ReadyToManage { wanted, by: login, keep: head.keep_alive })
     }
     let kind: RequestKind = if path == .Structure { .Structure } else { .Query }
     let read = if head.chunked { read_chunks(fd, mut c, path, mut room, until, shared) { body => try hemolith.wire.read_request(body) }? }

@@ -7,6 +7,7 @@ test "settings that make no sense are refused by name" {
         // Each of these has to have room for the biggest request, copies included. In chunks, a body takes as much
         // again as what's read with it.
         (Settings { max_bodies_bytes: 3 * (16_777_216 + 131_072) + 1_600_000 - 1 }, "max_bodies_bytes"),
+        (Settings { max_answers_bytes: 18_874_367 }, "max_answers_bytes"),
         (Settings { max_reading_bytes: 314_572_799 }, "max_reading_bytes"),
         (Settings { max_reading_bytes: 1000, structure_reading_bytes: 1000 }, "max_reading_bytes"),
         (Settings { max_body_bytes: std.u64.MAX }, "max_body_bytes"),
@@ -19,6 +20,7 @@ test "settings that make no sense are refused by name" {
         (Settings { host_names: ["db.example.com:80"] }, "The setting host_name is"),
         (Settings { unprotected_address: .Some("everywhere") }, "everywhere"),
     ]
+    assert (try check_settings(Settings { max_answers_bytes: 18_874_368 })).is_ok()
     assert (try check_settings(Settings { max_bodies_bytes: 3 * (16_777_216 + 131_072) + 1_600_000 })).is_ok()
     for (s, name) in cases { assert (try check_settings(s)) is .Err(e) && e.message.contains(name) }
 }
