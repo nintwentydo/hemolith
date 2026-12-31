@@ -270,3 +270,26 @@ test "pace: on a full disk with nobody to tidy up, deletes still get through" {
         is_healthy(s)?
     }
 }
+
+test "pace: a file that grows is flushed soon, so that a save never has much to wait for" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        // The log's file never has to grow, because then a save has to flush the data file.
+        let options = Options { log_limit: 8_388_608, step: 65_536, log: hemolith.log.Options { first_size: 16_777_216, step: 12_288, kept_back: 8192, pending_limit: 20_480 }, ..small() }
+        create("/db", options)?
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        save(s, 1, "first", "x")?
+        s.upkeep()?
+        Drive.set_faults(Faults {})
+        let burst = db.core.burst_pages()
+        let before = db.core.with_desk { mut d => d.room }
+        for i in 0u64..200 { save(s, 1, "k$i", "x".repeat(3000))?; s.upkeep()? }
+        let grown = db.core.with_desk({ mut d => d.room }) - before
+        let flushes = Drive.counts().data
+        let _ = dbg("it grew by $grown pages of zeros, with $flushes flushes of the data file")
+        // Nothing else flushes it here: there's no tidy-up, and only the first save has to tell the root anything.
+        assert grown > 100 && db.stats().tidied == 1 && flushes >= grown / (4 * burst)
+    }
+}

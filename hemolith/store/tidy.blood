@@ -23,11 +23,13 @@ priv const TRY_EVERY: u64 = 100
 priv fn Core.flush(s: Core) needs { std.sys.Fs } fails { Error } {
     // Whoever flushed last may have lost some of this caller's pages.
     if s.is_stopped() { fail Error.Stopped }
+    // Pages are only counted once they've been written, so this flush covers all of these.
+    s.with_desk { mut d => d.unflushed = 0 }
     std.sys.Fs.sync(s.data, .Stable) catch { e => { s.stop(); fail Error.Disk { kind: e.kind } } }
 }
 
-/// Flushes the data file now and then, so that the disk never has much to do at once. The caller has the file's turn, and has just
-/// written this many pages.
+/// Flushes the data file now and then, so that the disk never has much to do at once. `pages` is how many the caller has just written, and
+/// then it has the file's turn. With 0, it only flushes if somebody else has left a burst's worth.
 fn Core.keep_pace(s: Core, pages: u64) needs { std.sys.Fs } fails { Error } {
     let due = s.with_desk { mut d =>
         d.unflushed += pages
@@ -91,7 +93,11 @@ fn Core.make_room(s: Core, top: u64, spare: u64) needs { std.sys.Fs } fails { Er
     for to in [have + (want - have + step - 1) / step * step, want] {
         if to >= full { continue }
         if s.is_stopped() { fail Error.Stopped }
-        let .Err(e) = (try write_zeros(s.data, have, to)) else { s.with_desk { mut d => d.room = to }; return }
+        let .Err(e) = (try write_zeros(s.data, have, to)) else {
+            // The next flush has to write these zeros too, whoever it's for. `upkeep` sees to it that it's seldom a write that waits for them.
+            s.with_desk { mut d => d.room = to; d.unflushed += to - have }
+            return
+        }
         // Give back what this took, so that the log can have it. Nobody has used anything past the old end.
         let cut = try std.sys.Fs.truncate(s.data, have * hemolith.pages.PAGE)
         if !is_full(e.kind) || cut.is_err() { s.stop(); fail Error.Stopped }
@@ -407,6 +413,9 @@ pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
     if stopped { fail Error.Stopped }
     s.store.with_desk { mut d => d.pace.is_overdue = false }
     if looks % LOOK_EVERY == 0 { s.look_for_room() }
+    // A file that grew has zeros to flush. A save sometimes has to flush the data file, and it shouldn't have to wait for a lot of those. A
+    // little isn't worth a flush of its own.
+    if s.store.with_desk({ mut d => d.unflushed }) >= 2 * s.store.burst_pages() { s.store.keep_pace(0)? }
     // If the next one is due straight after, writers may be short of room already.
     let tidied: u64 = 0
     while tidied < MOST_TIDIES && s.is_due(log) { s.tidy()?; tidied += 1 }
