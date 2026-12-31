@@ -37,6 +37,8 @@ After a read fails, close that session and open another. Otherwise some pages co
 
 One write runs at a time. `finish` puts its new pages in memory and its record in the log, then lets the next write start before the flush. So many writes share one flush. Only then do readers get the new state.
 
+The memory that a write made its pages in goes to the next write, but only while an earlier write isn't safe yet. It's never more than those writes have pages, more than 1 MB, or more than one write may use. So a database that nobody is writing to holds none.
+
 A **tidy-up** moves what's in memory to the data file, so that the log can start again. Reads and writes carry on. The order matters:
 
 1. Flush the log, and send new records to the log's other file.
@@ -178,6 +180,7 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | `damage:` | Damage every page and every block of the log, cut the log's files short, and make slots that can't be read or written |
 | `disks:` | Make and open a database on other file systems |
 | `wiped:` | Fill one or both of the log's files with zeros or rubbish, all of it or from any block on |
+| `memory:` | The memory that goes from one write to the next: how much of it there is, that a write that fails leaves nothing behind, and that the files are the same whatever was in it. The tests with made-up days and crowds put rubbish in it before every write |
 | `threads:` | Many writers and readers on real threads, with power cuts and failed flushes, and with far less memory than data |
 | `model:` | Try every order of events in the design, with two writers sharing flushes |
 | `reuse:` | The same for one page number that's used again while a tidy-up writes |
