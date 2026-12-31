@@ -14,8 +14,9 @@ pub fn Schema.choice(s: Schema, enum_type: u32, text: str) -> hemolith.value.Enu
 /// How a choice is written, or `.None` if there's no such choice.
 pub fn Schema.choice_text(s: Schema, choice: hemolith.value.EnumChoice) -> Option<view str> from { s } {
     let .Some(e) = s.enum_type(choice.enum_type) else { return .None }
-    for i in 0..e.choices.len() { if e.choices[i].number == choice.choice { return .Some(e.choices[i].text) } }
-    .None
+    // They're in order of number, because a new one always comes last. A type can have thousands.
+    let at = std.slice.partition_point(e.choices) { c => c.number < choice.choice }
+    if at < e.choices.len() && e.choices[at].number == choice.choice { .Some(e.choices[at].text) } else { .None }
 }
 
 /// Reads any value the way its field writes it. A reference that could be to several tables says

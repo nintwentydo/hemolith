@@ -38,7 +38,7 @@ priv fn any_change_to(schema: hemolith.schema.Schema, t: hemolith.schema.Table, 
     let table = t.name.clone()
     let f = t.fields[d.pick(t.fields.len())]
     let field = f.name.clone()
-    let what = d.pick(12)
+    let what = d.pick(20)
     // Long text goes in this one, and the tables in memory take a key of any length.
     if field == "body" && (what == 7 || what == 8) { return [] }
     match what {
@@ -74,7 +74,83 @@ priv fn any_change_to(schema: hemolith.schema.Schema, t: hemolith.schema.Table, 
             }
         },
         10 => if f.kind is .Reference(_) { [.SetType { table, field, kind: .Reference(any_tables(schema, mut d)) }] } else { [.RenameField { table, field, to: field_to(t, mut next_name) }] },
-        _ => { next_name += 1; [.RenameTable { table, to: "R$next_name" }] },
+        11 => { next_name += 1; [.RenameTable { table, to: "R$next_name" }] },
+        12 => {
+            next_name += 1
+            let kinds: Vec<hemolith.schema.NewType> = [.Decimal(d.pick(3).to_u8()), .Choices(["a", "b", "c"]), .Float]
+            let kind = kinds[d.pick(3)].clone()
+            let default: Option<hemolith.schema.NewDefault> = if kind is .Choices(_) && d.chance(50) { .Some(.Value(.Text("b"))) } else if kind is .Decimal(_) && d.chance(50) { .Some(.Value(.Int(3))) } else { .None }
+            [.AddField { table, field: hemolith.schema.NewField { name: "f$next_name", kind, optional: true, default } }]
+        },
+        // Rows can have something in the field that goes.
+        13 => if f.kind is .Enum(e) { any_choices(schema, e, table, field, mut d, mut next_name) } else { [.SetOptional { table, field, optional: false }] },
+        14 => if f.kind is .Reference(targets) { [.SetType { table, field, kind: .Reference([name_in(schema, targets[d.pick(targets.len())])]) }] } else { other_type(schema, t, mut d) },
+        // A rule asks for a look at the rows without saying at what. Nothing here reads what it says.
+        18 | 19 => {
+            next_name += 1
+            let all: Vec<hemolith.schema.Change> = [.AddCheck { table: table.clone(), check: hemolith.schema.Check { name: .None, text: "$next_name > 0" } }]
+            for c in any_change_to(schema, t, mut d, mut next_name) { all.push(c.clone()) }
+            all
+        },
+        _ => other_type(schema, t, mut d),
+    }
+}
+
+/// Turns one of a table's fields into another type that it can become. Some of its values may not fit.
+priv fn other_type(schema: hemolith.schema.Schema, t: hemolith.schema.Table, mut d: Dice) -> Vec<hemolith.schema.Change> {
+    let able = [i for i in 0..t.fields.len() if t.fields[i].kind is .Int | .Decimal(_) | .Enum(_)]
+    if able.is_empty() { return [] }
+    let f = t.fields[able[d.pick(able.len())]]
+    let kind: hemolith.schema.NewType = match f.kind {
+        .Int => if d.chance(80) { .Decimal(d.pick(4).to_u8()) } else { .Float },
+        .Decimal(_) => if d.chance(50) { .Int } else { .Decimal(d.pick(4).to_u8()) },
+        .Enum(e) => {
+            // The same ones in another order, now and then with one missing or one more.
+            let texts: Vec<str> = if schema.enum_type(e) is .Some(x) { [c.text.clone() for c in x.choices] } else { [] }
+            for i in 0..texts.len() { texts.swap(i, d.pick(texts.len())) }
+            if texts.len() > 1 && d.chance(30) { texts.truncate(texts.len() - 1) }
+            if d.chance(30) { texts.push("more${d.pick(1000)}") }
+            .Choices(texts)
+        },
+        _ => return [],
+    }
+    [.SetType { table: t.name.clone(), field: f.name.clone(), kind }]
+}
+
+/// Changes to the choices themselves. Two can swap names.
+priv fn any_choices(schema: hemolith.schema.Schema, number: u32, table: str, field: str, mut d: Dice, mut next_name: u64) -> Vec<hemolith.schema.Change> {
+    let .Some(e) = schema.enum_type(number) else { return [] }
+    let of: hemolith.schema.EnumName = .On { table: table.clone(), field: field.clone() }
+    let one = e.choices[d.pick(e.choices.len())].text.clone()
+    let two = e.choices[d.pick(e.choices.len())].text.clone()
+    next_name += 1
+    match d.pick(3) {
+        0 => [.DropChoice { of, choice: one }],
+        1 => [.AddChoice { of, choice: "c$next_name" }],
+        _ => {
+            if one == two { return [] }
+            [.RenameChoice { of: of.clone(), choice: one.clone(), to: "swap" }, .RenameChoice { of: of.clone(), choice: two.clone(), to: one }, .RenameChoice { of, choice: "swap", to: two }]
+        },
+    }
+}
+
+/// A value for the kinds of field that a table only gets from a change. A decimal is often whole, so that turning it into another type
+/// works about as often as not.
+priv fn any_other(schema: hemolith.schema.Schema, kind: hemolith.value.FieldType, mut d: Dice) -> hemolith.value.Value {
+    match kind {
+        .Decimal(places) => {
+            let text = "${d.pick(12)}"
+            if places > 0 && d.chance(4) { text.push(".5") }
+            match (try hemolith.value.read_text(text, kind)) { .Ok(v) => v, .Err(_) => .Missing }
+        },
+        .Float => .Float(d.pick(12).to_f64()),
+        .Enum(e) => {
+            let .Some(x) = schema.enum_type(e) else { return .Missing }
+            if x.choices.is_empty() { return .Missing }
+            // Mostly the first ones, so that there's one nobody has.
+            .Enum(hemolith.value.EnumChoice { enum_type: e, choice: x.choices[std.num.min(d.pick(x.choices.len()), d.pick(x.choices.len()))].number })
+        },
+        _ => .Missing,
     }
 }
 
@@ -107,4 +183,11 @@ priv fn any_change(schema: hemolith.schema.Schema, mut d: Dice, mut next_name: u
     // Two at once, now and then.
     if d.chance(20) { for c in any_change_to(schema, t, mut d, mut next_name) { all.push(c.clone()) } }
     all
+}
+
+/// Whether a change is one that has to go through the rows of a table, if it has any. Other ends for `table` give no step.
+priv fn asks_for_rows(old: hemolith.schema.Schema, a: hemolith.schema.Applied, table: u32) -> bool {
+    if a.steps.any({ x => x.work is .CheckRows { .. } | .Rewrite { .. } | .BuildIndex { .. } | .BuildUnique { .. } }) { return true }
+    if old.table(table) is .Some(x) { if a.schema.table(table) is .Some(y) { return x.ends != y.ends } }
+    false
 }

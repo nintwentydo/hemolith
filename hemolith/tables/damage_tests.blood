@@ -1,0 +1,313 @@
+/// Reads of trees with a damaged index, where the pages make sense one by one and not together. Each way of reading a range has to say
+/// so. If it gave the rows it found, some would be missing, and nobody could tell.
+namespace hemolith.tables
+
+/// How many entries each tree here has. It's more than a part begins with, so that some parts end just where the two leaves meet.
+priv const SPREAD: u64 = 80
+
+/// The number of the first page made here, far past the end of the file.
+priv const FIRST_PAGE: u32 = 100_000
+
+/// What's wrong with a tree that has two leaves.
+@derive(Copy, Eq, Show)
+priv enum Harm {
+    Nothing,
+    /// The two entries where the leaves meet have changed places. The branch goes by what the second leaf starts with, so the first one
+    /// has a key that belongs in the second.
+    TooHigh,
+    /// The same two have changed places, and the branch goes by what the first leaf ends with. So the second one has a key that belongs in the first.
+    TooLow,
+    /// All the entries are in order, but the branch says that the second leaf starts with what the first one ends with.
+    Early,
+    /// All the entries are in order, but the branch says that the second leaf starts with its second entry.
+    Late,
+}
+
+/// A page with these entries, in the cache as if it had been read from the file. All the keys have one length, and all the values.
+priv fn shelve(r: hemolith.store.Reader, page: u32, level: u64, keys: [Vec<u8>], values: [Vec<u8>]) -> hemolith.pages.PageRef needs { std.test.Asserts } {
+    let (kw, vw) = (keys[0].len(), values[0].len())
+    let vals = std.num.min((hemolith.pages.PAGE - keys.len() * vw) / 8 * 8, hemolith.pages.PAGE - 8)
+    assert 24 + keys.len() * kw <= vals
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(0x3154_6D48 | (level << 32) | (keys.len() << 48))
+    bytes.push_u64_le(1)
+    bytes.push_u64_le((kw << 16) | (vw << 32) | (vals << 48))
+    for k in keys { assert k.len() == kw; bytes.push_bytes(k) }
+    bytes.resize_u8(vals, 0)
+    for v in values { assert v.len() == vw; bytes.push_bytes(v) }
+    bytes.resize_u8(hemolith.pages.PAGE, 0)
+    let at = hemolith.pages.PageRef { page, sum: hemolith.pages.checksum(bytes) }
+    let .Some(words) = hemolith.pages.PageWords.from_bytes(bytes) else { std.test.fail_msg("no page"); return at }
+    // The cache only takes a page that somebody has looked for and not found.
+    assert !is_kept(r, at)
+    hemolith.pages.PageReader.keep(r, at, words.as_view())
+    assert is_kept(r, at)
+    at
+}
+
+priv fn is_kept(r: hemolith.store.Reader, at: hemolith.pages.PageRef) -> bool { hemolith.pages.PageReader.look(r, at, { _ => }) }
+
+/// Makes the open request read this tree as two leaves, the first with `cut` entries. Gives the pages it's made of.
+priv fn put_in_two(m: Moment, tree: u64, spot: u64, cut: u64, harm: Harm, mut page: u32) -> [hemolith.pages.PageRef; 3]
+    needs { std.sys.Fs, std.test.Asserts } fails { hemolith.pages.Error } {
+    let found = m.snapshot.tree(tree)?
+    let keys: Vec<Vec<u8>> = []
+    let values: Vec<Vec<u8>> = []
+    let all = found.cursor([], .None, .Forwards)
+    while all.next()? {
+        keys.push(all.key().to_vec())
+        match all.value() { .Short { bytes } => values.push(bytes.to_vec()), .Long { .. } => std.test.fail_msg("a long value") }
+    }
+    assert keys.len() == SPREAD
+    if harm == .TooHigh || harm == .TooLow { keys.swap(cut - 1, cut); values.swap(cut - 1, cut) }
+    let meets = match harm { .TooLow | .Early => keys[cut - 1].clone(), .Late => keys[cut + 1].clone(), _ => keys[cut].clone() }
+    let a = shelve(found.reader, page, 0, keys.view_of()[..cut], values.view_of()[..cut])
+    let b = shelve(found.reader, page + 1, 0, keys.view_of()[cut..], values.view_of()[cut..])
+    let below: Vec<Vec<u8>> = []
+    for p in [a, b] {
+        let to: Vec<u8> = []
+        to.push_u32_le(p.page)
+        to.push_u32_le(p.sum)
+        below.push(to)
+    }
+    let top = shelve(found.reader, page + 2, 1, [keys[0].clone(), meets], below)
+    page += 3
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le(top.page)
+    bytes.push_u32_le(top.sum)
+    bytes.push_u64_le(SPREAD)
+    bytes.push(1)
+    let .Some(root) = hemolith.pages.Root.from_bytes(bytes) else { std.test.fail_msg("no root"); return [a, b, top] }
+    m.s.desk.with { mut d =>
+        let now = d[0].trees.moment
+        let roots = Vec.filled(spot + 1, Found { moment: now.wrapping_sub(1), root })
+        roots[spot] = Found { moment: now, root }
+        d[0].trees.roots = roots
+    }
+    [a, b, top]
+}
+
+/// Goes through a tree with leaves that meet at every place and in every way, with room for different numbers at a time. `read` gives
+/// all that there is, by going on for as long as it's told that there's more. `page` is the first page number that nothing has used in
+/// this database. The cache doesn't take another page with the same number.
+priv fn try_every_place(m: Moment, tree: u64, spot: u64, mut page: u32, want: [u64], read: u64 -> Result<Vec<u64>, hemolith.run.ReadError>)
+    needs { std.sys.Fs, std.test.Asserts } fails { hemolith.pages.Error } {
+    let r = m.snapshot.tree(META)?.reader
+    // The leaves can't meet before the second entry, because then the first leaf would start after the branch says.
+    for cut in 2..SPREAD {
+        for harm in [Harm.Nothing, .TooHigh, .TooLow, .Early, .Late] {
+            // It has no second entry.
+            if harm == .Late && cut + 1 == SPREAD { continue }
+            let pages = put_in_two(m, tree, spot, cut, harm, mut page)?
+            for room in [1u64, 2, 3, 16, 63, 64, 65, 100] {
+                let what = "$cut in the first leaf, $harm, room for $room"
+                match read(room) {
+                    .Ok(got) => if harm != .Nothing || got != want { std.test.fail_msg("$what: it gave ${got.len()} of ${want.len()}, and no error") },
+                    .Err(e) => if harm == .Nothing || e.code != "damaged_page" { std.test.fail_msg("$what: ${e.code}") },
+                }
+            }
+            // If the cache had let go of a page, the file wouldn't have it either, and that would look like damage too.
+            for p in pages { assert is_kept(r, p) }
+        }
+    }
+}
+
+/// A database where `SPREAD` rows of C point at the first P, and each row of D points at a P of its own. All of them have the same `n`.
+priv fn spread_out() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let o = small()
+    o.store.cache_bytes = 67_108_864
+    create("/db", o)?
+    let db = open("/db", o)?
+    errdefer db.close()
+    {
+        let s = db.open_session()?
+        defer s.close()
+        restructure_now(mut s, [
+            new_table("P", [int_field("n")], [], .None), new_table("C", [int_field("n"), ref_field("p", ["P"], .Restrict)], [], .None),
+            new_table("D", [int_field("n"), ref_field("p", ["P"], .Restrict)], [], .None), new_index("C", ["n"]),
+        ])?
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let p = number_of_table(schema, "P")
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            for i in 1..=SPREAD { let _ = put_row(schema, "P", i, [("n", .Int(5))])? }
+            for i in 1..=SPREAD {
+                let _ = put_row(schema, "C", 1000 + i, [("n", .Int(5)), ("p", ref_to(p, 1))])?
+                let _ = put_row(schema, "D", 2000 + i, [("n", .Int(5)), ("p", ref_to(p, i))])?
+            }
+            save_it()?
+        }
+    }
+    db
+}
+
+/// Where an index is in the plan.
+priv fn place_of(m: Moment, index: u32) -> u64 { m.s.plan.with({ p => p.index_at(index) }) ?? 0 }
+
+/// All the rows of a table, with room for `room` of them at a time. With room for 100 it runs out of bytes long before that.
+priv fn all_rows(table: u32, room: u64) -> Vec<u64> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let rows = hemolith.run.RowBatch.new()
+    let got: Vec<u64> = []
+    loop {
+        rows.reset(room, if room == 100 { 150 } else { 1_000_000 })
+        let more = hemolith.run.Rows.scan(table, if got.is_empty() { .None } else { .Some(got[got.len() - 1]) }, mut rows)?
+        for i in 0..rows.len() { got.push(rows.number(i)) }
+        if !more || got.len() > SPREAD { return got }
+    }
+}
+
+priv fn all_in_index(index: u32, backwards: bool, room: u64) -> Vec<u64> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let numbers = hemolith.run.NumberBatch.new()
+    let place = hemolith.run.Place {}
+    let got: Vec<u64> = []
+    loop {
+        numbers.reset(room)
+        let more = hemolith.run.Rows.range(index, everything(), backwards, mut place, mut numbers)?
+        for n in numbers.numbers() { got.push(n) }
+        if !more || got.len() > SPREAD { return got }
+    }
+}
+
+/// The links of the first row of `table`, or if `targets`, every row of it that has links.
+priv fn all_links(index: u32, table: u32, targets: bool, room: u64) -> Vec<u64> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let numbers = hemolith.run.NumberBatch.new()
+    let got: Vec<u64> = []
+    loop {
+        numbers.reset(room)
+        let after: Option<u64> = if got.is_empty() { .None } else { .Some(got[got.len() - 1]) }
+        let more = if targets { hemolith.run.Rows.targets(index, table, after, mut numbers)? } else { hemolith.run.Rows.links(index, hemolith.run.RowAt { table, number: 1 }, after, mut numbers)? }
+        for n in numbers.numbers() { got.push(n) }
+        if !more || got.len() > SPREAD { return got }
+    }
+}
+
+/// Every row that a delete would find to point at `target`. It always goes to the end, so it has no room to try. A write reads its trees
+/// in the same way, only from another place.
+priv fn all_users(m: Moment, i: u64, target: RowKey) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ReadError } {
+    let here = stand_at(m)
+    let got: Vec<u64> = []
+    // The way a layer takes the session's desk, and gives it back.
+    let d = m.s.desk.with { mut own => std.mem.replace(mut own, Vec.new_linear<Desk>()) }
+    let done = m.s.plan.with { p => try find_users(here, p, mut d[0], i, target, hemolith.run.Cutoff {}) { row => got.push(row.number); true } }
+    let old = m.s.desk.with { mut own => std.mem.replace(mut own, move d) }
+    for x in move old { drop_desk(m.s.inner, move x) }
+    match done {
+        .Ok(_) => got,
+        .Err(.Failed(e)) => fail e,
+        .Err(_) => fail fault("another_error", 0),
+    }
+}
+
+test "damage: rows read in order are never left out without an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = spread_out()?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let c = number_of_table(m.schema(), "C")
+        let page = FIRST_PAGE
+        let want = [i for i in 1..=SPREAD]
+        provide { Tables.Stored(m) } {
+            try_every_place(m, rows_tree(c), rows_spot(m.s.plan.with({ p => p.table_at(c) }) ?? 0), mut page, want, { room => try all_rows(c, room) })?
+        }
+    }
+}
+
+test "damage: an index read forwards or backwards never leaves rows out without an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = spread_out()?
+        defer db.close()
+        let page = FIRST_PAGE
+        for backwards in [false, true] {
+            let s = db.open_session()?
+            defer s.close()
+            let m = s.start()?
+            defer m.close()
+            let .Some(t) = m.schema().table_named("C") else { assert false; return }
+            let index = t.indexes[0].number
+            let want = [i for i in 1..=SPREAD]
+            if backwards { want.reverse() }
+            provide { Tables.Stored(m) } {
+                try_every_place(m, index_tree(index), m.s.plan.with({ p => p.index_spot(place_of(m, index)) }), mut page, want, { room => try all_in_index(index, backwards, room) })?
+            }
+        }
+    }
+}
+
+test "damage: the links of a row, and the rows that have links, are never left out without an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = spread_out()?
+        defer db.close()
+        let page = FIRST_PAGE
+        for targets in [false, true] {
+            let s = db.open_session()?
+            defer s.close()
+            let m = s.start()?
+            defer m.close()
+            let p = number_of_table(m.schema(), "P")
+            let index = index_of(m.schema(), if targets { "D" } else { "C" }, "p")
+            let want = [i for i in 1..=SPREAD]
+            provide { Tables.Stored(m) } {
+                try_every_place(m, links_tree(index), m.s.plan.with({ p => p.index_spot(place_of(m, index)) }), mut page, want, { room => try all_links(index, p, targets, room) })?
+            }
+        }
+    }
+}
+
+test "damage: a delete never misses a row that points at the one it deletes without an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = spread_out()?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let index = index_of(m.schema(), "C", "p")
+        let i = place_of(m, index)
+        let target = RowKey { table: number_of_table(m.schema(), "P"), number: 1 }
+        let page = FIRST_PAGE
+        let want = [i for i in 1..=SPREAD]
+        provide { Tables.Stored(m) } {
+            try_every_place(m, links_tree(index), m.s.plan.with({ p => p.index_spot(i) }), mut page, want, { _room => try all_users(m, i, target) })?
+        }
+    }
+}
+
+test "damage: two rows with the same key are never the wrong two without an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = spread_out()?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let here = stand_at(m)
+        let .Some(t) = m.schema().table_named("C") else { assert false; return }
+        let index = t.indexes[0].number
+        let i = place_of(m, index)
+        let page = FIRST_PAGE
+        let noticed: u64 = 0
+        provide { Tables.Stored(m) } {
+            for cut in 2..SPREAD {
+                for harm in [Harm.Nothing, .TooHigh, .TooLow, .Early, .Late] {
+                    if harm == .Late && cut + 1 == SPREAD { continue }
+                    let _ = put_in_two(m, index_tree(index), m.s.plan.with({ p => p.index_spot(i) }), cut, harm, mut page)?
+                    let d = m.s.desk.with { mut own => std.mem.replace(mut own, Vec.new_linear<Desk>()) }
+                    d[0].from.clear()
+                    hemolith.value.push_key(mut d[0].from, .Int(5), .Int, false) ?? ()
+                    let found = m.s.plan.with { p => try rows_with_key(here, p, mut d[0], i) }
+                    let old = m.s.desk.with { mut own => std.mem.replace(mut own, move d) }
+                    for x in move old { drop_desk(m.s.inner, move x) }
+                    // They're both in the first leaf. There's nothing wrong with that one if it's `Late`, and the second may not be read.
+                    if found is .Err(e) { assert harm != .Nothing && e is .Failed(why) && why.code == "damaged_page"; noticed += 1 }
+                    else { assert (harm == .Nothing || harm == .Late) && found == .Ok((1u64, 2u64)) }
+                }
+            }
+        }
+        assert noticed >= 3 * (SPREAD - 2)
+    }
+}

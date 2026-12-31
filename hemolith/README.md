@@ -25,6 +25,8 @@ These are used all over:
 - **`schema`** has what a database declares: tables, fields, references, indexes and checks.
 - **`access`** has users, roles, permissions and passwords.
 
+A structure change that has to go through every row is in `tables/rebuild.blood`. It uses `sort`, which sorts more than fits in memory. [Its README](sort/README.md) says how.
+
 On the other end, `cli` is the command-line tool. It uses `client`, the library, which uses `wire`.
 
 `search` isn't joined up yet. `package.blood` says exactly what each package needs.
@@ -39,6 +41,7 @@ On the other end, `cli` is the command-line tool. It uses `client`, the library,
 | The same questions, over HTTP to a real server | `python3 hemolith/program/checks/questions.py` |
 | Random requests, over HTTP to a real server | `python3 hemolith/program/checks/random_cases.py` |
 | Killing the server while it saves | `python3 hemolith/program/checks/kill.py` |
+| Structure changes on a big table, over HTTP, with power cuts and time limits | `python3 hemolith/program/checks/structure.py` |
 | Whether transactions act as if they ran one at a time, with many clients while the server is killed | `python3 hemolith/program/checks/histories.py` |
 | The rest of the real server: users, several databases, disks that fail | the other files in `program/checks/` |
 | Rows on the disk, compared with a model | `tables-check/` |
@@ -46,6 +49,6 @@ On the other end, `cli` is the command-line tool. It uses `client`, the library,
 | HTTP and logins, with made-up answers | `server/checks/` |
 | The library and the tool | `client/checks/`, `client/driver/` and `cli/checks/` |
 | Every example in the guide | `docs/checks/` |
-| Speed | [bench/README.md](../bench/README.md), and `engine-bench/` without HTTP |
+| Speed | [bench/README.md](../bench/README.md), and `engine-bench/` without HTTP. `structure-bench/` times slow structure changes beside SQLite |
 
 Most folders with checks have a script that plants mistakes in a copy of the code, such as `plant_mistakes.py`. It shows that the checks would notice. Add a mistake there when you add a check.
