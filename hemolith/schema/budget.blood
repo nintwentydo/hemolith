@@ -4,7 +4,8 @@
 // million steps. So everything here that can grow faster than the list itself takes from a budget, at the
 // very place where it's done. Nobody has to guess it ahead, so there's no way round it to forget.
 //
-// One unit is about what it takes to compare two names, which is a few nanoseconds.
+// One unit is about what it takes to compare two names. That was 7 to 20 nanoseconds in the slowest
+// lists we know of, on a busy computer.
 namespace hemolith.schema
 
 /// What a note, a number or a step counts as. Each takes memory, and a step is also saved in the log and

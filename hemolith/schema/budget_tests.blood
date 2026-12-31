@@ -233,3 +233,16 @@ test "a list that makes too many notes, numbers or steps is refused before it ha
         assert whole <= 200_000_000 && looked <= 200_000_000
     }
 }
+
+test "a long choice is only written out once, however many checks are searched for it" {
+    let quoted: Vec<str> = ["${"'".repeat(250)}$i" for i in 100..600u64]
+    let checks: Vec<Check> = [check("n0 > $i") for i in 0..500u64]
+    let before: Vec<Change> = [type_with("E", quoted), type_with("F", ["b"]), .CreateTable(NewTable { name: "T", fields: [field("n0", .Int), field("e", .Enum("E"))], checks })]
+    for change in [to_kind("e", .Enum("F")), .DropChoice { of: .Named("E"), choice: quoted[0].clone() }] {
+        let h = heavy("long choices", before, [change.clone()], 0)?
+        let bytes = std.perf.heap_bytes()
+        let _ = apply(h.old, h.changes, 0)?
+        // Each choice for each check would be 125 MB.
+        assert std.perf.heap_bytes() - bytes < 5_000_000
+    }
+}

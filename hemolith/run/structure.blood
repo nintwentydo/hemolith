@@ -208,8 +208,8 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
 /// How many names one unit of effort is, when something looks for one among many. It's what `schema` counts in.
 priv const NAMES_PER_EFFORT: u64 = 8
 
-/// How much `schema` may do before the request is too much. It's one call, so nothing looks at the clock until it's done, and even all of
-/// this takes about a second at most.
+/// How much `schema` may do before the request is too much. It's one call, so nothing looks at the clock until it's done. The slowest lists
+/// we know of took 3 seconds for all of this, on a busy computer.
 priv fn names_left(c: Checker) -> u64 { c.effort_left * NAMES_PER_EFFORT }
 
 /// Counts what it did, going by how much of [[names_left]] is still there.
