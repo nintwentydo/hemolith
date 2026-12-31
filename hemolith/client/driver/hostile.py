@@ -604,6 +604,8 @@ CASES = [
     ("a 500 that says nothing happened", Server(reply(error(False, False), 500)), [write()], [], ends("unknown", "odd", 1)),
     ("a 500 that says it's settled", Server(reply(error(True, False), 500)), [write()], [], ends("unknown", "odd", 1)),
     ("a code that never means nothing happened", Server(reply(error(False, False, "saved_without_answer"), 409)), [write()], [], both(ends("unknown", "saved_without_answer", 1), says("This write happened."), never_says("may or may not"))),
+    ("a write ID that came before with something else", Server(reply(error(False, False, "write_id_reused"), 409)), [write(write_id=OLD_ID)], [], both(ends("unknown", "write_id_reused", 1), never_says("may or may not", "This write happened"))),
+    ("a saved reply that's damaged", Server(reply(error(False, True, "damaged_reply"), 500)), [write()], [], both(ends("unknown", "damaged_reply", 1), says("may or may not have happened"), never_says("This write happened"))),
     ("settled after nobody knows", Server(hang_up, reply(SETTLED, 409)), [write()], [], ends("refused", "taken", 2)),
     ("busy after nobody knows", Server(hang_up, reply(BUSY, 503)), [write()], ["tries=2"], ends("unknown", "too_busy", 2)),
     ("busy every time", Server(reply(BUSY, 503)), [write()], ["tries=3"], ends("refused", "too_busy", 3)),

@@ -195,10 +195,15 @@ test "it only says to ask again when that would tell something" {
 test "a write that surely happened never sounds unclear" {
     for code in ["saved_without_answer", "unknown_column_type"] { assert unknown_message(code, "Why.", .Some(std.Uuid.nil())) == "This write happened. Why." }
     // The server doesn't know about these, so neither does the message.
-    for code in ["damaged_reply", "write_id_too_old", "write_id_reused", "flush_failed", "lost_connection", "bad_answer", "internal"] {
+    for code in ["damaged_reply", "write_id_too_old", "flush_failed", "lost_connection", "bad_answer", "internal"] {
         let said = unknown_message(code, "Why.", .Some(std.Uuid.nil()))
         assert said.starts_with("This write may or may not have happened. Why.") && !said.contains("This write happened")
     }
+}
+
+test "a write ID that came before with something else puts no doubt on this write" {
+    let said = hemolith.wire.write_id_reused().message
+    assert unknown_message("write_id_reused", said, .Some(std.Uuid.nil())) == said && said.contains("may have happened")
 }
 
 test "each wait doubles, up to the longest" {

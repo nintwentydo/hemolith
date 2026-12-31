@@ -335,6 +335,8 @@ priv fn final_error(ending: Ending, move came: Came, work: Work, tries: u64) -> 
 
 priv fn unknown_message(code: str, said: str, write_id: Option<std.Uuid>) -> str {
     if surely_happened(code) { return "This write happened. $said" }
+    // The server did nothing with this one. It's whatever had the ID first that may have happened, and its words say so.
+    if code == "write_id_reused" { return said.clone() }
     let start = "This write may or may not have happened. $said"
     // Sending these again gets the same reply, and the server's own words say what to do.
     if !asking_tells(code) { return start }

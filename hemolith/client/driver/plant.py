@@ -73,6 +73,8 @@ MISTAKES = [
      """code == "saved_without_answer" || code == "unknown_column_type\"""", "false", test("never sounds unclear")),
     ("a write with a damaged reply sounds sure", L + "decide.blood",
      """code == "saved_without_answer" || code == "unknown_column_type\"""", """code == "saved_without_answer" || code == "damaged_reply" || code == "unknown_column_type\"""", test("never sounds unclear")),
+    ("a used write ID puts a doubt on this write", L + "client.blood",
+     """if code == "write_id_reused" { return said.clone() }""", "", test("puts no doubt on this write")),
     ("waits don't get longer", L + "decide.blood",
      "std.num.min(wait.saturating_mul(2), longest_ms)", "std.num.min(wait, longest_ms)", test("each wait doubles")),
     ("Retry-After is ignored", L + "decide.blood",

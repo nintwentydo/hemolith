@@ -31,6 +31,8 @@ pub enum Ending {
     /// **A write or a change may or may not have happened.** To find out about a write, send exactly the same one again
     /// with the same `write_id`, within a day. It still only happens once. A change to users, roles or databases has no
     /// ID, so look at the lists.
+    ///
+    /// With the code `saved_without_answer` or `unknown_column_type`, a write surely happened, and only its answer is missing.
     Unknown,
 }
 

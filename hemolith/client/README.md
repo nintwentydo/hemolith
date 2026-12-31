@@ -184,6 +184,8 @@ Every error has an `ending`. Look at that first.
 
 The library already tries again when that could help: up to 6 times, for up to a minute. So don't put a loop of your own around it. A change to users, roles or databases is only tried again if it surely did nothing.
 
+**Two codes mean that a write surely happened, even though it ends as `.Unknown`:** `saved_without_answer` and `unknown_column_type`. Only its answer is missing. The message starts with "This write happened.", so don't send it again as a new write.
+
 **A write that meets a full server on every try ends as `.Unknown`, and not as `.Refused`.** The code is `too_many_connections`. A server with no free connection answers before it has read which request it's answering, and an old answer from a proxy would look the same. So the library waits longer between those tries, half a minute or more in all. A change to users, roles or databases ends the same way on the first try.
 
 ```blood
