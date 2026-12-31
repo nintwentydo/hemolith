@@ -479,7 +479,7 @@ class Maker:
             seen = [row[f] for table in self.model.values() for f, k in table.fields.items() if k == kind
                     for row in self.rows[table.name] if row[f] is not None]
             value = self.pick(seen) if seen and self.chance(0.75) else self.value(kind)
-            if word == "json" and self.chance(0.3):
+            if word == "json" and self.chance(0.6):
                 value = self.pick(VALUES["json"][-2:])
         else:
             rows = self.rows.get(details[0], ())
@@ -789,7 +789,7 @@ class Maker:
         fn = self.pick(["count", "count", "sum", "sum", "min", "max", "avg"])
         paths = self.paths(place)
         if fn == "count":
-            tree, kind = self.any_row() if self.chance(0.05) else self.pick([(t.Star(0, 0), ("star", ())), *paths])
+            tree, kind = self.any_row() if self.chance(0.12) else self.pick([(t.Star(0, 0), ("star", ())), *paths])
             how = "distinct" if kind[0] == "row" or kind[0] not in ("json", "star") and self.chance(0.5) else ""
             return t.Call(0, 0, fn, how, (tree,), None)
         if fn in ("min", "max"):
@@ -1295,7 +1295,7 @@ def shrink(case, checks, first=None, seconds=20):
     """Keeps cutting while the checks still find the same kind of problem. Gives the smallest case it finds, and what's wrong
     with it. `first` is the kind that was found before. If that doesn't happen again, the case stays whole, with None."""
     stop, (kind, why) = time.monotonic() + seconds, problem(case, checks)
-    if first is not None and kind != first:
+    if kind is None or first not in (None, kind):
         return case, None
     improved = True
     while improved and time.monotonic() < stop:
@@ -1303,8 +1303,8 @@ def shrink(case, checks, first=None, seconds=20):
         for new in smaller_cases(case):
             if time.monotonic() > stop:
                 break
-            if size(new) < size(case) and (found := problem(new, checks))[1] and kind in (None, found[0]):
-                case, (kind, why), improved = new, found, True
+            if size(new) < size(case) and (found := problem(new, checks))[1] and found[0] == kind:
+                case, why, improved = new, found[1], True
                 break
     return case, why
 

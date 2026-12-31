@@ -469,6 +469,18 @@ class Noticing(unittest.TestCase):
                 self.assertEqual("because it couldn't be cut down" in said, times == 2)
                 self.assertEqual("# It was cut down from this" in said, times > 2)
 
+    def test_another_problem_the_second_time_is_left_alone(self):
+        seen, output = [], io.StringIO()
+        def check(self, c):
+            self.ask(c)
+            seen.append(c)
+            raise Different("The first problem.", "one") if len(seen) == 1 else Different("Some other problem.", "two")
+        with mock.patch.object(Checks, "check", check), contextlib.redirect_stdout(output):
+            self.assertEqual(generate.main(["--count", "1", "--seed", "3"]), 1)
+        self.assertIn("# The first problem.", output.getvalue())
+        self.assertIn("because the same problem didn't come back", output.getvalue())
+        self.assertNotIn("Some other problem", output.getvalue())
+
     def test_the_first_report_stays_when_only_rows_go(self):
         whole = case("select name from Shop")
         fewer = replace(whole, rows={"Shop": whole.rows["Shop"][:1]})
@@ -612,10 +624,17 @@ class Noticing(unittest.TestCase):
         self.assertFalse([x for x in texts if "insert" in x and " id = " not in x])
 
     def test_a_wrong_sum_is_found_and_made_smaller(self):
+        """Shop 3 has two kids, itself with -2 and the new one with -9. So the sum is -11 and the greatest is -2. Only the new one has
+        no kids, because a sum of nothing is another problem: 0 and null."""
+        first, *others = ROWS["Shop"]
+        kid = {"id": generate.row_id(7), "name": "C", "cost": -9, "parent": generate.row_id(3)}
+        whole = case("select name, sum(cost from kids) + 1 as total from Shop where cost > -5 and name != 'q' order by name",
+                     rows=ROWS | {"Shop": [{**first, "parent": generate.row_id(2)}, *others, kid]})
         self.spoil(generate, "translate", lambda old: lambda text, *a, **k: old(text.replace("sum(", "max("), *a, **k))
         checks = Checks("sqlite")
         self.addCleanup(checks.close)
-        found, why = shrink(case("select name, sum(cost from kids) + 1 as total from Shop where cost > -5 and name != 'q' order by name"), checks)
+        self.assertIn("'total' should be -10, and it is -1.", str(generate.problem(whole, checks)[1]))     # Before anything is cut.
+        found, why = shrink(whole, checks)
         self.assertIn("SQLite gives another answer", why)
         self.assertLess(len(found.text), 60)
         self.assertEqual(len(found.tables), 1)
