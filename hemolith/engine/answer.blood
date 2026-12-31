@@ -116,7 +116,11 @@ priv fn try_until_done(o: Opened, mut s: hemolith.tables.Session, asked: Asked, 
 /// Fails if there really was a reason to leave off, which is what `send` says right after it. If there was none, the hint was for an earlier
 /// request, and this one has to start again. This gives what to say if there's no time left for that.
 priv fn without_reason(e: hemolith.run.Error, move reason: Option<hemolith.wire.Error>) -> hemolith.wire.Error fails { hemolith.wire.Error } {
-    if move reason is .Some(why) { fail why }
+    if move reason is .Some(why) {
+        // The reason doesn't know that an earlier copy of this write may have worked. `run` does, and says what to do.
+        if e.nobody_looked { why = hemolith.wire.Error.new(why.kind, why.code, e.message) }
+        fail why
+    }
     hemolith.wire.Error.new(.Limit, "out_of_time", e.message)
 }
 

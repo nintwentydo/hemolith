@@ -149,6 +149,9 @@ def stop(server, _):
         heard = read_all(a.socket)
         if not (heard.startswith("HTTP/1.1 503 ") and '"code":"stopping"' in heard):
             wrong.append(f"{name}, the server stops: its client heard {heard[-300:]!r}")
+        # It never had its turn, so nobody has looked whether it came before.
+        elif name == "a mistake, ID" and "If you sent this write before, that one may have worked" not in heard:
+            wrong.append(f"{name}, the server stops: it doesn't say that an earlier one may have worked: {heard[-300:]!r}")
     need(not wrong, "\n".join(wrong))
     server.start()
     check_writes(server, asked)
