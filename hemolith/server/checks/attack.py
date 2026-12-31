@@ -1868,7 +1868,7 @@ def log_has_everything(server, ann):
     code, _ = server.stop()
     after = [int(n) for n in re.findall(r"^\S+ request=(\d+) ", server.log(), re.M)]
     expect(code == 0 and sorted(after) == list(range(1, 801)), f"{len(after)} lines for 800 requests, and {before} of them before it stopped")
-    expect(server.log().endswith("\nStopped\n") and server.log().count("\nStopped\n") == 1, "something came after Stopped, which has to be the last line")
+    expect(server.log().endswith("\nStopped\n") and server.log().splitlines().count("Stopped") == 1, f"'Stopped' has to be said once, as the last line: {server.log()[-200:]!r}")
 
 
 def last_lines_wait_for_a_reader(server, ann):
