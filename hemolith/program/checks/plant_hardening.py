@@ -149,7 +149,7 @@ MISTAKES = [
      ("small.py", "--only", "seen"), "with a limit on its own group, the log says"),
     ("nobody says that the caches may not fit until they've been opened",
      [("hemolith/program/program.blood", "    if shared.with({ e => e.warning() }) is .Some(text) { hemolith.server.say_last(\"Warning: $text\") }\n", "")],
-     ("small.py", "--only", "seen"), "the log says"),
+     starting("early"), "hasn't said yet that their caches may not fit"),
 ]
 
 
