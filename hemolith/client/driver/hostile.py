@@ -630,6 +630,10 @@ CASES = [
     ("a long type from a later version", Server(reply(ROWS.replace(b'"text"', LONG_TYPE))), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("list(text, text"), never_says("newtype"))),
     ("a long type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', LONG_TYPE))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("This write happened.", "list(text, text"), never_says("may or may not"))),
     ("a type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("This write happened.", "money(2)"), never_says("may or may not"))),
+    # The same type proves nothing if the end of the answer is missing, or if it's a refusal that says so.
+    ("a type from a later version, and the answer has no end", Server(reply(b'{"columns":[{"name":"t","type":"money(2)"}]}')), [write()], ["tries=2"], both(ends("unknown", "bad_answer", 2), says("may or may not have happened"), never_says("This write happened"))),
+    ("a type from a later version, and an error after it", Server(reply(b'{"columns":[{"name":"t","type":"money(2)"}],"rows":[],' + error(True, False)[1:])), [write()], ["tries=2"], both(ends("unknown", "bad_answer", 2), says("may or may not have happened"), never_says("This write happened"))),
+    ("a refusal with the library's own code", Server(reply(error(True, False, "unknown_column_type"), 409)), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("may or may not have happened"), never_says("This write happened"))),
     ("a read with a write ID", Server(reply(ROWS)), [read(write_id=OLD_ID), read("read_each", write_id=OLD_ID)], [], both(ends("refused", "not_a_read", 0), nothing_sent)),
     # Kept connections
     ("a connection that's been kept too long", Server(OK), [write(), answered(1), pause(0.5), write()], ["idle_ms=100"], both(ends("worked"), connections(2))),

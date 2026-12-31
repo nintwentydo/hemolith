@@ -103,10 +103,11 @@ priv fn asking_tells(code: str) -> bool {
 }
 
 /// Whether a write with this code surely happened, and only its answer is missing. Its message has to start with
-/// that, because someone who only reads the start could make the change twice.
-priv fn surely_happened(code: str) -> bool {
+/// that, because someone who only reads the start could make the change twice. `by_server` is whether the code came
+/// in a refusal. The same one from the other side would prove nothing.
+priv fn surely_happened(code: str, by_server: bool) -> bool {
     // The library only finds a new type in a whole answer with status 200, and that comes once a write is saved.
-    code == "saved_without_answer" || code == "unknown_column_type"
+    if by_server { code == "saved_without_answer" } else { code == "unknown_column_type" }
 }
 
 // --- Waiting between tries ----------------------------------------------------------------------------

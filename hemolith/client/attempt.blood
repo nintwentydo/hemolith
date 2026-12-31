@@ -35,9 +35,16 @@ priv fn try_whole(c: Client, work: Work, id: str, until: u64, mut answer: Option
         // and reading them could take far more time and memory than they did to arrive.
         if ended is .Err(short) && short is .Late | .TooLong { return cut(short) }
         let read = try hemolith.wire.read_answer(held.view_of())
-        if ended.is_ok() && read is .Err(.NotValid { .. }) && unknown_type(held.view_of()) is .Some(name) { return cant_read(name) }
+        if ended.is_ok() && read is .Err(.NotValid { .. }) && says_complete(held.view_of()) && unknown_type(held.view_of()) is .Some(name) { return cant_read(name) }
         judge_answer(ended, move read, work.sort != .Read, mut answer)
     }
+}
+
+/// Whether a body says that it's all there. Something on the way can lose the end of an answer and still give a length
+/// that fits, and then a new type in it proves nothing.
+priv fn says_complete(body: [u8]) -> bool {
+    let said = try { std.json.Cursor.new(body).field("complete")?.as_bool()? }
+    said is .Ok(true)
 }
 
 /// The first type among an answer's columns that `hemolith.wire` doesn't know. `body` only has to have the

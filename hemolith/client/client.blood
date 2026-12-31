@@ -328,13 +328,13 @@ priv fn random_number() -> u64 needs { std.sys.Random } {
 priv fn final_error(ending: Ending, move came: Came, work: Work, tries: u64) -> Error {
     let Came { trouble, refusal, .. } = move came
     let (code, said) = match refusal { .Some(e) => (e.code.clone(), e.message.clone()), .None => (trouble.code.clone(), trouble.message.clone()) }
-    let message = if !(ending is .Unknown) { said } else if work.sort == .Change { unknown_change(said) } else { unknown_message(code, said, work.write_id) }
+    let message = if !(ending is .Unknown) { said } else if work.sort == .Change { unknown_change(said) } else { unknown_message(code, said, work.write_id, refusal.is_some()) }
     if tries > 1 { message.push(" It was tried $tries times.") }
     Error { ending, code, message, refusal, write_id: work.write_id, tries }
 }
 
-priv fn unknown_message(code: str, said: str, write_id: Option<std.Uuid>) -> str {
-    if surely_happened(code) { return "This write happened. $said" }
+priv fn unknown_message(code: str, said: str, write_id: Option<std.Uuid>, by_server: bool) -> str {
+    if surely_happened(code, by_server) { return "This write happened. $said" }
     // The server did nothing with this one. It's whatever had the ID first that may have happened, and its words say so.
     if code == "write_id_reused" { return said.clone() }
     let start = "This write may or may not have happened. $said"
