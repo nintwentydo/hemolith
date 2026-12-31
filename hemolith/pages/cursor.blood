@@ -138,9 +138,9 @@ pub fn Write.part<S: PageReader + std.Copy>(w: Write<S>, tree: u64, from: [u8], 
 /// Reads entries from `from` on, in order, and adds their values to the end of `into`. `out` says where each one is. True means that there
 /// are more after them.
 ///
-/// It stops at `most` entries, or at the first page that makes `into` at least `full` bytes long. But if there are any entries, it always
-/// gives one. `into` can end up a page longer than `full`, or than it was if that's already more, but no longer. To carry on, ask again
-/// from the last key with a zero byte added.
+/// It stops at `most` entries, or at the first page that makes `into`, plus the lengths of the long values found, reach `full`. But if there
+/// are any entries, it always gives one. `into` can end up a page longer than `full`, or than it was if that's already more, but no longer.
+/// To carry on, ask again from the last key with a zero byte added.
 ///
 /// It mostly copies whole pages, so `into` also gets what's between the values. They aren't always in the order of their keys, and there can
 /// be other bytes after the last one.
@@ -164,10 +164,14 @@ priv fn part_onto_from<S: PageReader + std.Copy>(src: Source<S>, root: Root, fro
     errdefer { into.truncate(start); out.clear() }
     let r = range(from, .None, .Forwards, std.num.max(most, 1))
     let aim = Aim.Key
+    // The caller loads the long values. A page can name hundreds, so they have to count, or it would copy pages that nobody has room for.
+    let apart: u64 = 0
     let next = first_at(src, root, r, mut out.way)?
     while next is .Some(at) {
+        let had = out.longs.len()
         let is_cut = place_leaf(src, at, r, aim, mut into, mut out)?
-        if out.len() > 0 && (out.len() == r.most || into.len() >= full) { return is_cut || leads_on(out.way) }
+        for i in had..out.longs.len() { apart = apart.saturating_add(out.longs[i].len) }
+        if out.len() > 0 && (out.len() == r.most || into.len().saturating_add(apart) >= full) { return is_cut || leads_on(out.way) }
         aim = .First
         next = next_at(src, root, r, mut out.way)?
     }

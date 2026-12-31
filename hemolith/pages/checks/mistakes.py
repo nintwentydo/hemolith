@@ -26,7 +26,8 @@ PLACES, CURSOR, BATCH = "hemolith/pages/entries.blood", "hemolith/pages/cursor.b
 
 LOOK = "{ p => into.truncate(had); out.back_to(n, longs); took = place_part(p, r, aim, mut into, mut out) }"
 IS_SMALL = "    if h.used() * (to - from) * SMALL_PART < PAGE * h.count {\n"
-STOPS = "        if out.len() > 0 && (out.len() == r.most || into.len() >= full) { return is_cut || leads_on(out.way) }\n"
+STOPS = "        if out.len() > 0 && (out.len() == r.most || into.len().saturating_add(apart) >= full) { return is_cut || leads_on(out.way) }\n"
+COUNTS_LONG = "        for i in had..out.longs.len() { apart = apart.saturating_add(out.longs[i].len) }\n"
 BELONGS = "    if !belongs(src, out.way, 0)? { fail damaged(src.name(at)) }\n    is_cut\n"
 OWN_PAGES = "    part_onto_from(source_of(w), root, from, most, full, mut into, mut out)?\n"
 START_ROW = "pub fn RowBatch.start_row(mut b: RowBatch) { b.bytes.truncate(b.kept) }\n"
@@ -58,8 +59,11 @@ MISTAKES = [
      "{ way.path.len() > 0 && way.path[way.path.len() - 1].index + 1 < way.path[way.path.len() - 1].count }"),
     ("a full buffer stops it before it has a row", CURSOR, STOPS, STOPS.replace("out.len() > 0 && ", "")),
     ("asking for no rows gives none", CURSOR, "std.num.max(most, 1))\n    let aim", "most)\n    let aim"),
-    ("what's in the buffer already doesn't count", CURSOR, STOPS, STOPS.replace("into.len() >= full", "into.len() - start >= full")),
-    ("the limit on bytes is never looked at", CURSOR, STOPS, STOPS.replace(" || into.len() >= full", "")),
+    ("what's in the buffer already doesn't count", CURSOR, STOPS, STOPS.replace("into.len().s", "(into.len() - start).s")),
+    ("the limit on bytes is never looked at", CURSOR, STOPS, STOPS.replace(" || into.len().saturating_add(apart) >= full", "")),
+    ("a long row only counts as the note that says where it is", CURSOR, COUNTS_LONG, ""),
+    ("only the long rows of the last page count", CURSOR, COUNTS_LONG, COUNTS_LONG.replace("        for", "        apart = 0\n        for")),
+    ("the long rows of earlier pages count again with every page", CURSOR, COUNTS_LONG, COUNTS_LONG.replace("had..", "0..")),
     ("nearly empty pages are copied whole", PLACES, IS_SMALL, "    if false {\n"),
     ("full pages are copied row by row", PLACES, IS_SMALL, "    if true {\n"),
     # Damage, and a write's own pages

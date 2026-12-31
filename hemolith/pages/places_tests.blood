@@ -42,8 +42,8 @@ priv fn rows_are<S: PageReader + std.Copy>(s: S, root: Root, w: Option<view Writ
         }
         let left = all.len() - at
         assert got.len() <= std.num.min(limit, left) && more == (got.len() < left)
-        // It only stops early if the buffer is full, and never with nothing to show for it.
-        if more { assert got.len() == limit || (got.len() > 0 && into.len() >= full) }
+        // It only stops early if the buffer is full, counting all of each long value, and never with nothing to show for it.
+        if more { assert got.len() == limit || (got.len() > 0 && into.len() + long_bytes(got) >= full) }
         assert into.view_of()[..LEAD.len()] == LEAD && into.len() <= std.num.max(full, LEAD.len()).saturating_add(PAGE)
         for i in 0..got.len() {
             assert got.number(i) == .Some(std.bytes.load_u64_be(all[at + i].key, 0))
@@ -63,6 +63,13 @@ priv fn rows_are<S: PageReader + std.Copy>(s: S, root: Root, w: Option<view Writ
         if !more { return }
         next = (got.number(got.len() - 1) ?? 0) + 1
     }
+}
+
+/// How long the long values are, all together.
+priv fn long_bytes(got: Places) -> u64 {
+    let sum: u64 = 0
+    for i in 0..got.len() { if got.value(i) is .Long { value } { sum += value.len } }
+    sum
 }
 
 /// `rows_are`, from a few places and with a few limits.
@@ -174,6 +181,58 @@ test "places: a full page is copied whole, and only the rows that are asked for 
         let size: u64 = 0
         for i in 0u64..256 { size += all[i].val.len() }
         assert into.len() == size
+    }
+}
+
+test "places: a part stops at the first page that fills the buffer, and all of a long value counts" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // No long rows, one in ten, one in a hundred that's huge, and nothing but long rows that are only just too long for a leaf.
+        for shape in 0u64..4 {
+            let toy = Toy.new()
+            let rows: u64 = if shape == 3 { 900 } else { 1500 }
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+            for i in 1..=rows {
+                let len = 20 + std.hash.mix64(seed * 10_000 + i) % 200
+                if shape == 1 && i % 10 == seed { len = 2100 + i }
+                if shape == 2 && i % 100 == seed { len = 150_000 }
+                if shape == 3 { len = 2025 + i % 7 }
+                w.put(5, name_key(i), std.rand.stream_bytes(i, len))?
+            }
+            let sealed = w.seal(mut toy.space)?
+            toy.accept(move sealed)
+            let s = OnShelf { shelf: toy.shelf, file }
+            let root = find_tree(s, toy.names, 5)?
+            let into: Vec<u8> = []
+            let got = Places.new()
+            // With room for one byte it reads a page at a time. So this is how many rows each page has, and how much they count for.
+            let pages: Vec<(u64, u64)> = []
+            let next: u64 = 1
+            loop {
+                into.clear()
+                let more = part_onto(s, root, name_key(next), std.u64.MAX, 1, mut into, mut got)?
+                pages.push((got.len(), into.len() + long_bytes(got)))
+                next += got.len()
+                if !more { break }
+            }
+            assert next == rows + 1 && pages.len() > 3
+            for full in [2u64, 5000, PAGE, PAGE + 1, 30_000, 65_536, 200_000, 1_000_000, std.u64.MAX] {
+                for start in 0..pages.len() {
+                    let first: u64 = 1
+                    for i in 0..start { first += pages[i].0 }
+                    let (count, bytes, page) = (0u64, 0u64, start)
+                    while page < pages.len() && bytes < full {
+                        count += pages[page].0
+                        bytes += pages[page].1
+                        page += 1
+                    }
+                    into.clear()
+                    assert part_onto(s, root, name_key(first), std.u64.MAX, full, mut into, mut got)? == (page < pages.len())
+                    assert got.len() == count && into.len() + long_bytes(got) == bytes
+                }
+            }
+        }
     }
 }
 
