@@ -516,7 +516,7 @@ test "numbers run out instead of starting again" {
     assert code_of(choice_more) == "numbers_ran_out"
 }
 
-test "a reference means the table that has the name at that point, or else at the end" {
+test "a reference means the table that has the name at that point, or else one that comes later" {
     let bin = table("Bin", [field("home", .Reference(["Warehouse"]))])
     let depot = table("Depot", [field("x", .Int)])
     // The table keeps its number when it's renamed, and the reference goes with it.
@@ -526,6 +526,40 @@ test "a reference means the table that has the name at that point, or else at th
     let both = table("Bin", [field("home", .Reference(["Depot", "Warehouse"]))])
     let later = apply(shop()?, [both, .RenameTable { table: "Warehouse", to: "Old" }, table("Warehouse", [field("y", .Int)]), depot], 0)?.schema
     assert print(later)?.contains("home references Depot | Old")
+}
+
+test "a reference that waits means the first table that's made with the name" {
+    let bin = table("Bin", [field("home", .Reference(["Yard"]))])
+    let (first, second) = (table("Yard", [field("x", .Int)]), table("Yard", [field("y", .Int)]))
+    let named: Change = .RenameTable { table: "Yard", to: "Old" }
+    // This is what it'd mean one change at a time. The table that has the name at the end is another one.
+    let after = apply(shop()?, [bin.clone(), first.clone(), named.clone(), second.clone()], 0)?.schema
+    assert print(after)?.contains("home references Old")
+    // One that only takes the name isn't the one that was meant, and neither is one that's gone again.
+    let taken: Change = .RenameTable { table: "Warehouse", to: "Yard" }
+    let never: Vec<Vec<Change>> = [[bin.clone()], [bin.clone(), taken.clone()], [bin.clone(), .DropField { table: "Bin", field: "home" }], [bin.clone(), .DropTable("Bin")]]
+    for i in 0..never.len() {
+        let .Err(e) = try apply(shop()?, never[i], 0) else { assert false; return }
+        assert e.code() == "unknown_table" && !e.message().contains("Did you mean Yard")
+    }
+    assert print(apply(shop()?, [bin.clone(), taken, named, second.clone()], 0)?.schema)?.contains("home references Yard")
+    assert code_of(try apply(shop()?, [bin.clone(), first, .DropTable("Yard"), second], 0)) == "table_in_use"
+    // Nothing prints a table that's still to be made, because no command could make it like that.
+    assert (try print(apply(shop()?, [bin, .ExpectTable("Yard")], 0)?.schema)).is_err()
+}
+
+test "dropping many choices that many tables use compares each step with only a few" {
+    // Comparing all 600,000 steps with each other would take hours.
+    let choices: Vec<str> = ["c$i" for i in 0..601u64]
+    let changes: Vec<Change> = [.CreateType { name: "Kind", choices }]
+    for i in 0..1_000u64 { changes.push(table("T$i", [field("k", .Enum("Kind"))])) }
+    let old = apply(Schema.new(), changes, 0)?.schema
+    let applied = apply(old, [.DropChoice { of: .Named("Kind"), choice: "c$i" } for i in 0..600u64], 0)?
+    assert applied.steps.len() == 600 * 1_000
+    for i in 0..applied.steps.len() {
+        let step = applied.steps[i]
+        assert step.change == i / 1_000 && step.table == old.tables[i % 1_000].number && step.work is .CheckRows
+    }
 }
 
 /// What a list of changes to the shop needs doing to its rows.
