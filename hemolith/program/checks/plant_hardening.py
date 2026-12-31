@@ -94,7 +94,7 @@ MISTAKES = [
      [("hemolith/program/program.blood", "is_told = ready.is_told_to_stop(1_000_000)", "is_told = false && ready.is_told_to_stop(1_000_000)")],
      starting("early"), "early: it took "),  # five seconds longer than it should
     ("a stop clears the log of only one database",
-     [("hemolith/engine/keep.blood", "        let _ = open.with { o => try clear_log(o) }\n", "        let _ = open.with { o => if o.number == 1 { try clear_log(o) } else { .Ok(()) } }\n")],
+     [("hemolith/engine/keep.blood", "        let _ = open.with { o => try clear_log(o) }\n", "        open.with { o => if o.number == 1 { let _ = try clear_log(o) } }\n")],
      starting("cleared"), "a clean stop didn't clear the logs of"),
     ("a second SIGTERM doesn't end the clearing",
      [("hemolith/program/program.blood", "if ready.is_told_to_stop(1_000_000) { shared.with { e => e.stop_clearing() } }", "let _ = ready.is_told_to_stop(1_000_000)")],
