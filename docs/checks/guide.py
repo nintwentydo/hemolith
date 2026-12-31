@@ -16,10 +16,13 @@ mustn't be in the guide come from the environment variable PRIVATE_WORDS, with |
 
 Only two kinds of made-up value can stand in for a real one:
 
-  - PASSWORD: 32 letters and digits, where a password that the server made came back. In a request it's that user's password.
-  - an ID that starts with 019: any UUIDv7. As a write_id it's a new one, because an old one is refused.
+  - PASSWORD: 32 letters and digits, where a password that the server made came back. That's the `password` in an answer from /manage, or
+    what a shell command prints that makes a user. In a request it's that user's password.
+  - an ID that starts with 019: any UUIDv7, in a column of IDs, in the server's own words, or in what a shell prints. As a write_id it's
+    a new one, because an old one is refused.
 
-Each ID always stands for the same real one on its page, and no other. So if a page shows a new row's ID and uses it later, that works.
+Anywhere else they stand for themselves. Each ID always stands for the same real one on its page, and no other. So if a page shows a new
+row's ID and uses it later, that works.
 """
 
 import argparse
@@ -52,6 +55,7 @@ MADE_ID = r"\b019[0-9a-f]{5}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]
 MADE_PASSWORD = r"\bPASSWORD\b"
 LOGIN = r"(?<=['\"])([^'\":\s$]+):PASSWORD(?=['\"])"  # as in curl -u 'ann:PASSWORD'
 A_PASSWORD = r"[A-Za-z0-9]{32}"
+MAKES_PASSWORD = re.compile(r"\bhemolith setup\b|/manage\b")  # what a sh block has in it if it can print a password
 AT_ONCE = 4
 DATABASE = "shipping"
 
@@ -60,8 +64,32 @@ class Digits(str):
     """A number in an answer, with the digits it came with."""
 
 
+def no_repeats(pairs):
+    """Python would keep the last of two fields with the same name, and say nothing about the first."""
+    found = dict(pairs)
+    if len(found) < len(pairs):
+        raise ValueError("this JSON has two fields with the same name")
+    return found
+
+
 def read_json(text):
-    return json.loads(text, parse_int=Digits, parse_float=Digits)
+    return json.loads(text, parse_int=Digits, parse_float=Digits, object_pairs_hook=no_repeats)
+
+
+def is_same(a, b):
+    """Whether two values from JSON are the same. To Python, `true` is 1."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(is_same, a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(is_same(a[name], b[name]) for name in a)
+    return a == b
+
+
+def has_ids(kind):
+    """Whether a column of this type has IDs in it."""
+    return bool(re.search(r"\bid\b|\btable_and_id\b", kind))
 
 
 def without_spaces(text):
@@ -91,7 +119,8 @@ def as_cell(kind, value):
         return "*missing*"
     if kind == "json" or isinstance(value, (list, dict, bool)):
         return written(value)
-    return str(value)
+    # Text that looks like the word for a missing value gets quotes around it, or nobody could tell them apart.
+    return f'"{value}"' if re.fullmatch(r'"*\*missing\*"*', str(value)) else str(value)
 
 
 def tidy_cell(kind, cell):
@@ -121,16 +150,21 @@ class MadeUp:
             self.real.setdefault(made[1], uuid7())
         return re.sub(MADE_ID, lambda m: self.real.setdefault(m[0], m[0]), text)
 
-    def fits(self, shown, got):
-        """Whether what came back is what the page shows, and remembers what its made-up values stood for."""
+    def fits(self, shown, got, ids=False, password=False):
+        """Whether what came back is what the page shows, and remembers what its made-up values stood for.
+
+        `ids` and `password` say whether there can be one here that the page hasn't had before.
+        """
         pattern, names, end = "", [], 0
         for made in re.finditer(f"{MADE_ID}|{MADE_PASSWORD}", shown):
             pattern += re.escape(shown[end : made.start()])
             end = made.end()
             if made[0] == "PASSWORD":
-                pattern += f"({A_PASSWORD})"
+                pattern += f"({A_PASSWORD})" if password else made[0]
             elif made[0] in self.real:
                 pattern += re.escape(self.real[made[0]])
+            elif not ids:
+                pattern += re.escape(made[0])
             elif made[0] in names:
                 pattern += rf"(?P=id{names.index(made[0])})"
             else:
@@ -143,9 +177,38 @@ class MadeUp:
         if len({*self.real.values(), *new.values()}) < len(self.real) + len(new):
             return False  # Two IDs on the page can't be the same one.
         self.real |= new
-        if "PASSWORD" in shown:
+        if password and re.search(MADE_PASSWORD, shown):
             self.new_password = next(value for value in reversed(found.groups()) if value not in new.values())
         return True
+
+    def fits_json(self, shown, got, ids=True, password=False):
+        """The same for JSON that's been read."""
+        if type(shown) is not type(got):
+            return False
+        if isinstance(shown, dict):
+            return list(shown) == list(got) and all(self.fits_json(shown[name], got[name], ids, name == "password") for name in shown)
+        if isinstance(shown, list):
+            return len(shown) == len(got) and all(self.fits_json(a, b, ids) for a, b in zip(shown, got))
+        return self.fits(shown, got, ids, password) if isinstance(shown, str) else shown == got
+
+    def fits_answer(self, shown, got):
+        """The same for the text of an answer from the server. Only spaces outside its strings don't count."""
+        try:
+            page, real = read_json(shown), read_json(got)
+        except ValueError:
+            return False
+        if not isinstance(page, dict) or not isinstance(real, dict) or list(page) != list(real):
+            return False
+        # In a row, the type says where an ID can be. Those come first, because an ID that's been seen once can be anywhere.
+        rows, real_rows = (answer.pop("rows", None) or [] if "columns" in real else [] for answer in (page, real))
+        kinds = [has_ids(column["type"]) for column in real.get("columns", [])]
+        return (len(rows) == len(real_rows) and all(len(a) == len(b) == len(kinds) and all(map(self.fits_json, a, b, kinds)) for a, b in zip(rows, real_rows))
+                and self.fits_json(page, real) and self.fits(without_spaces(shown), without_spaces(got), True, True))
+
+    def fits_printed(self, shown, got, password):
+        """The same for what a shell printed, where every space counts. A line of JSON is an answer from the server."""
+        lines = zip(shown.split("\n"), got.split("\n"))
+        return all(self.fits_answer(a, b) for a, b in lines if b.startswith("{")) and self.fits(shown, got, True, password)
 
 
 @dataclass
@@ -230,12 +293,12 @@ def differences(shown, got, made_up, any_order=False):
     if got.code:
         if not shown.code:
             return [(shown.line, "it was refused")]
-        found = [] if got.code == shown.code else [(shown.line, f"the code is {got.code}, and the page has {shown.code}")]
-        if not made_up.fits(shown.message, got.message):
-            found.append((shown.line + 1, "the message is different"))
+        found = [] if got.code == shown.code else [(shown.line + 1, f"the code is {got.code}, and the page has {shown.code}")]
+        if not made_up.fits(shown.message, got.message, ids=True):
+            found.append((shown.line + 2, "the message is different"))
         return found
     if shown.code:
-        return [(shown.line, "it wasn't refused")]
+        return [(shown.line + 1, "it wasn't refused")]
     found = []
     if shown.changed is not None and shown.changed != got.changed:
         found.append((shown.line, f"it changed {got.changed} rows, and the page says {shown.changed}"))
@@ -252,7 +315,7 @@ def differences(shown, got, made_up, any_order=False):
         page_rows.sort(key=lambda row: row[1])
         real_rows.sort()
     for (line, want), have in zip(page_rows, real_rows):
-        wrong = [name for (name, _), w, h in zip(got.columns, want, have) if not made_up.fits(w, h)]
+        wrong = [name for (name, kind), w, h in zip(got.columns, want, have) if not made_up.fits(w, h, ids=has_ids(kind))]
         if wrong or len(want) != len(have):
             found.append((line, f"this row is different, in {', '.join(wrong) or 'how many cells it has'}"))
     if len(page_rows) != len(real_rows):
@@ -264,7 +327,7 @@ def second_cell(kind, value, cell):
     """A value from the reference as a cell. It writes some floats and JSON in another way, so the same value gets the page's words."""
     if value is not None and re.search(r"\bfloat\b|\bjson\b", kind):
         try:
-            if json.loads(cell) == value:
+            if is_same(json.loads(cell, object_pairs_hook=no_repeats), value):
                 return cell
         except ValueError:
             pass
@@ -310,9 +373,7 @@ class Session:
         if shown is None:
             self.report.problem(step.line, "this is what it gave", None, got.show())
             return
-        any_order = got.rows is not None and max(len(shown.rows or []), len(got.rows)) > 1 and pages.has_any_order(step.body)
-        if any_order:
-            self.report.problem(step.line, "it shows more than one row and has no `order by`, so the rows could come in another order")
+        any_order = self.has_any_order(step.line, step.body, max(len(shown.rows or []), len(got.rows or [])))
         found = differences(shown, got, self.made_up, any_order)
         for line, what in found[:1]:
             others = "".join(f"\n  and on line {n}, {also}" for n, also in found[1:])
@@ -320,6 +381,12 @@ class Session:
         if not found and shown.changed is None and got.changed:
             self.report.note(step.line, f"it changed {got.changed} rows too, and the page doesn't say so")
         self.second_opinion(step.line, step.body, step.parameters, shown, got)
+
+    def has_any_order(self, line, query, rows):
+        if rows < 2 or not pages.has_any_order(query):
+            return False
+        self.report.problem(line, "it shows more than one row and has no `order by`, so the rows could come in another order")
+        return True
 
     # --- The second opinion ---
 
@@ -365,7 +432,7 @@ class Session:
         for members, take, is_loose in groups:
             for row in page_rows[at : at + take]:
                 cells = [tidy_cell(kind, cell) for kind, cell in zip(kinds, row)]
-                hit = next((m for m in members if len(row) == len(m) and all(self.second_made_up.fits(c, second_cell(k, v, c)) for k, v, c in zip(kinds, m, cells))), None)
+                hit = next((m for m in members if len(row) == len(m) and all(self.second_made_up.fits(c, second_cell(k, v, c), ids=has_ids(k)) for k, v, c in zip(kinds, m, cells))), None)
                 if hit is None:
                     return [f"it has {' or '.join(as_row(map(as_cell, kinds, m)) for m in members[:3])} in place of {as_row(row)}"]
                 members = [m for m in members if m is not hit]
@@ -382,7 +449,7 @@ class Session:
         got = got.decode()
         if step.shown is None:
             self.report.problem(step.line, "this is what came back", None, got)
-        elif not self.made_up.fits(without_spaces(step.shown.printed), without_spaces(got)):
+        elif not self.made_up.fits_answer(step.shown.printed, got):
             self.report.problem(step.shown.line, "the answer is different", step.shown.printed, got)
         self.remember_password(step.body)
         if step.to != "/manage":
@@ -391,6 +458,7 @@ class Session:
     def second_json(self, step, got):
         try:
             request, answer = json.loads(step.body), Outcome.read(got)
+            self.has_any_order(step.line, request["query"], len(answer.rows or []))
             shown = Outcome.read(step.shown.printed)
             parameters = {name: written(value) for name, value in read_json(step.body).get("parameters", {}).items()}
         except (ValueError, KeyError, AttributeError):
@@ -412,16 +480,19 @@ class Session:
     def sh(self, step):
         self.report.count("sh blocks")
         ran = self.shell.run(self.shell.fill_in(self.fill_in_passwords(self.made_up.fill_in(step.body))))
-        for code, command in ran.failed:
-            self.report.problem(step.line, f"this command failed with {code}: {command}", None, ran.complained or "nothing on standard error")
+        self.say_failed(step.line, ran.failed, ran.complained)
         if step.shown is None:
             if ran.printed.strip():
                 self.report.note(step.line, f"it printed something that the page doesn't show:\n{indented(ran.printed)}")
-        elif not self.made_up.fits(step.shown.printed.rstrip("\n"), ran.printed.rstrip("\n")):
+        elif not self.made_up.fits_printed(step.shown.printed.rstrip("\n"), ran.printed.rstrip("\n"), bool(MAKES_PASSWORD.search(step.body))):
             self.report.problem(step.shown.line, "it printed something else", step.shown.printed, ran.printed + (f"(and on standard error)\n{ran.complained}" if ran.complained else ""))
         self.remember_password(step.body)
         if not self.has_own_server and not self.reference.stopped and re.search(r"\b(insert into|update|delete from|create|alter|drop)\b", step.body, re.I):
             self.reference.stopped = f"The sh block on line {step.line} can change something, and the reference doesn't run those"
+
+    def say_failed(self, line, failed, complained):
+        for code, command in failed:
+            self.report.problem(line, f"this command failed with {code}: {command}", None, complained or "nothing on standard error")
 
     def fill_in_passwords(self, text):
         def login(m):
@@ -448,6 +519,8 @@ class Session:
             except (OSError, ValueError, RuntimeError) as e:
                 self.report.problem(step.line, f"the check stopped here, and ran nothing after this block: {type(e).__name__}: {e}")
                 return
+        if self.shell:
+            self.say_failed(max(step.line for step in self.page.steps if step.kind == "sh"), self.shell.failed_jobs(), "")
 
     def close(self):
         if self.shell:

@@ -688,12 +688,16 @@ mistake: every page has a checksum, so a damaged one is damaged_page. A page tha
 mistake: a table has numbers for four quintillion rows.
 --- already_begun, busy, must_undo, not_begun, request_over, write_stopped, other_database, loaded_for_another_write
 mistake: one part would have to call another in the wrong order.
---- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, value_too_long, write_id_expired, write_id_used, log_still_switching
+--- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, value_too_long, write_id_used, log_still_switching
 mistake: another part checks this first, so the storage would have to be asked for something that can't be.
+--- write_id_expired
+mistake: a client can get it, as a 503, when its write_id is nearly 24 hours old and goes over that while the write runs. The server should say write_id_too_old then.
 
 # Codes that stay inside
 
---- bad_root, bad_record, cache_too_small, too_many_seats, database_exists, database_in_use, database_not_found, disk_keeps_failing, log_bad_mark, log_damaged, log_no_such_record, log_not_all_read, log_other_version, not_a_hemolith_file, not_enough_memory, other_format_version, other_page_size
+--- bad_root
+never: when a database is opened, a client gets database_unavailable or not_saved, with this in its words. While the store saves or tidies up, the database stops instead, and that has codes of its own.
+--- bad_record, cache_too_small, too_many_seats, database_exists, database_in_use, database_not_found, disk_keeps_failing, log_bad_mark, log_damaged, log_no_such_record, log_not_all_read, log_other_version, not_a_hemolith_file, not_enough_memory, other_format_version, other_page_size
 never: it only happens when a database is opened or made. A client gets database_unavailable or not_saved, with this in its words.
 --- too_many_sessions, no_seats
 never: it's sent as too_busy.

@@ -1,7 +1,8 @@
 """Checks what the guide says about settings, limits, error codes, words and links against Hemolith's own source.
 
-Everything comes out of the code, so nothing here has to be changed when a limit or a code does. Which codes can't reach a client is
-the one thing that nobody can read from the code, so codes.txt says that, with a reason for each.
+Everything comes out of the code, so nothing here has to be changed when a limit or a code does. Two things can't be read from the code:
+which codes never reach a client, and which limits a page can leave out. codes.txt says the first and LEFT_OUT here the second, with a
+reason for each.
 """
 
 import importlib.util
@@ -11,14 +12,15 @@ import subprocess
 import sys
 from functools import cache
 from pathlib import Path
+from urllib.parse import unquote
 
 WORKSPACE = Path(__file__).resolve().parents[2]
 HEMOLITH = WORKSPACE / "hemolith"
 
 SIZES = {"KB": 1024, "MB": 1024**2, "GB": 1024**3, "byte": 1, "bytes": 1}
 TIMES = {"ms": 1, "second": 1000, "seconds": 1000, "minute": 60_000, "minutes": 60_000, "hour": 3_600_000, "hours": 3_600_000}
-# Names and passwords are counted in these.
-PLAIN = {None, "letters", "characters"}
+# In these a letter is always one byte, so a page can give the most bytes as letters.
+ONE_BYTE_LETTERS = {"hemolith.schema.MAX_NAME_BYTES", "hemolith.query.MAX_NAME_BYTES"}
 
 
 class Lost(Exception):
@@ -104,11 +106,11 @@ def read_amount(text):
         return number * SIZES[unit], "size"
     if unit in TIMES:
         return number * TIMES[unit], "time"
-    return (number, "") if unit in PLAIN else None
+    return (number, unit or "") if unit in (None, "letters", "characters") else None
 
 
 def amount_fits(name, value, text):
-    """Whether a page writes a value the way its setting or constant has it."""
+    """Whether a page writes a value the way its setting or constant has it, in units of what Hemolith counts."""
     if value is None:
         return text.strip("`* ") == "none"
     read = read_amount(text)
@@ -116,8 +118,8 @@ def amount_fits(name, value, text):
         return False
     if name.endswith("_mb") and not read[1]:
         return read[0] * SIZES["MB"] == value  # It's what someone would type.
-    wanted = "time" if name.endswith("_ms") else "size" if re.search(r"_(bytes|mb)$|_BYTES$", name) else ""
-    return read[0] == value and read[1] in ("", wanted)
+    wanted = "time" if name.endswith("_ms") else "size" if re.search(r"_(bytes|mb)$|_BYTES$", name) else "characters" if name.endswith("_CHARACTERS") else ""
+    return read[0] == value and (read[1] in ("", wanted) or read[1] == "letters" and name in ONE_BYTE_LETTERS)
 
 
 def as_amount(name, value):
@@ -163,6 +165,8 @@ def codes():
             found.setdefault(code, set()).add(where)
     readme = server_readme()
     add("wire, server or access", {code for _, code in readme.codes_in_source()[0]} | readme.FROM_VALUES)
+    if gone := readme.FROM_VALUES - set(arms("value/error.blood", "pub fn Error.code").values()):
+        raise Lost(f"hemolith.value has no {', '.join(sorted(gone))}, and FROM_VALUES in hemolith/server/checks/readme.py does")
     if readme.problems:
         raise Lost("hemolith/server/checks/readme.py doesn't understand the source any more")
     add("engine", re.findall(r'Error\.new\(\.\w+, "(\w+)"', "".join(p.read_text() for p in sources("engine"))))
@@ -208,16 +212,18 @@ def tables_under(page, heading):
 
 
 def the_table(page, report, heading, columns):
-    """The rows of the one table under a heading, as (line, cells), and what comes after it."""
+    """The rows of the one table under a heading, as (line, cells), and what comes after it. None if there's no such table."""
     under = tables_under(page, heading)
     tables = [item for item in under or [] if item.kind == "table"]
     if len(tables) != 1:
         report.problem(1, f"there has to be one table under {heading}, and there {'are' if len(tables) > 1 else 'is'} {len(tables) or 'none'}")
-        return [], []
+        return None, []
     (line, heads), *rows = tables[0].rows
     if [head for head, wanted in zip(heads, columns) if wanted and head != wanted] or len(heads) != len(columns):
         report.problem(line, "the check doesn't know these columns", " | ".join(heads), " | ".join(wanted or "(anything)" for wanted in columns))
-        return [], []
+        return None, []
+    if not rows:
+        report.problem(line, "this table has no rows")
     return rows, under[under.index(tables[0]) + 1 :]
 
 
@@ -231,8 +237,9 @@ def check_settings(page, report):
             report.problem(line, f"{name} is on line {seen[name]} too")
         seen.setdefault(name, line)
     rows, after = the_table(page, report, "## Settings", ["Setting", "If you leave it out", None])
-    if not rows:
+    if rows is None:
         return
+    start = tables_under(page, "## Settings")[0].line
     for line, (cell, default, _) in rows:
         name = re.fullmatch(CODE, cell)
         if not name:
@@ -243,15 +250,40 @@ def check_settings(page, report):
             report.problem(line, f"{name[1]} starts at something else", default, as_amount(name[1], known[name[1]]))
     rare = [item for item in after if item.kind == "prose" and item.text.startswith("These are rarely worth changing")]
     for item in rare:
-        for name in re.findall(r"`(\w+)`", item.text):
-            see(item.line, name)
+        for name in re.findall(CODE, item.text):
+            if "/" not in name:  # It's a file.
+                see(item.line, name)
     for name in sorted(set(known) - set(seen)):
-        report.problem(rows[0][0], f"the settings leave out {name}, which starts at {as_amount(name, known[name])}")
+        report.problem(start, f"the settings leave out {name}, which starts at {as_amount(name, known[name])}")
     report.count("settings", len(seen))
 
 
 # The packages whose limits someone can run into.
 LIMITED = ("wire", "query", "schema", "value", "access")
+# The settings that a request can run into. The others with a limit are about how busy the server is.
+LIMIT_SETTING = re.compile(r"max_(body|structure_body|manage_body)_bytes|(max_)?time_limit_ms|rows")
+SAYS_SO = "the refusal says what the most is"
+# The limits that the table can leave out, and why.
+LEFT_OUT = {
+    "hemolith.wire.MAX_LISTED": SAYS_SO,
+    "hemolith.wire.MAX_LIST_DEPTH": "past it the server says that it made a mistake itself, so there's nothing to tell a client yet",
+    "hemolith.query.MAX_STRUCTURE_TOKENS": "ordinary text reaches MAX_STRUCTURE_BYTES first",
+    "hemolith.query.MAX_DEPTH": SAYS_SO,
+    "hemolith.query.MAX_NAME_BYTES": "it's hemolith.schema.MAX_NAME_BYTES again",
+    "hemolith.query.MAX_DECIMAL_DIGITS": SAYS_SO,
+    "hemolith.query.MAX_DECIMAL_PLACES": SAYS_SO,
+    "hemolith.query.MAX_FLOAT_BYTES": "no float needs even half of that",
+    "hemolith.query.MAX_JSON_DEPTH": SAYS_SO,
+    "hemolith.query.MAX_ERROR_TEXT_BYTES": "nothing is refused for it",
+    "hemolith.schema.MAX_CHOICE_BYTES": SAYS_SO,
+    "hemolith.value.MIN_DATE": "it's what a date can be, and not how much of something",
+    "hemolith.value.MAX_DATE": "it's what a date can be, and not how much of something",
+    "hemolith.value.MIN_TIMESTAMP": "it's what a timestamp can be, and not how much of something",
+    "hemolith.value.MAX_TIMESTAMP": "it's what a timestamp can be, and not how much of something",
+    "hemolith.value.MAX_JSON_DEPTH": SAYS_SO,
+    "hemolith.value.MAX_SLOTS": "it's hemolith.schema.MAX_SLOTS again",
+    "hemolith.value.MAX_PLACES": "it's hemolith.query.MAX_DECIMAL_PLACES again",
+}
 
 
 def named_values(name):
@@ -267,7 +299,9 @@ def named_values(name):
 
 def check_limits(page, report):
     rows, _ = the_table(page, report, "## Limits", ["Limit", "Value", "Name"])
-    named = set()
+    if rows is None:
+        return
+    seen = {}
     for line, (_, shown, cell) in rows:
         name = re.fullmatch(CODE, cell)
         values = named_values(name[1]) if name else {}
@@ -275,26 +309,26 @@ def check_limits(page, report):
             report.problem(line, f"this should be the name of one setting or constant, in backticks: {cell}")
         elif not values:
             report.problem(line, f"there's no setting or constant called {name[1]}")
-        elif len(set(values.values())) > 1:
+        elif len(values) > 1:
             report.problem(line, f"{name[1]} is the name of several constants, so write one in full: {', '.join(f'{n} = {v}' for n, v in values.items())}")
         else:
-            value = next(iter(values.values()))
-            if not amount_fits(name[1], value, shown):
+            (full, value), = values.items()
+            if not amount_fits(full, value, shown):
                 report.problem(line, f"{name[1]} is something else", shown, as_amount(name[1], value))
-            named |= {(n.split(".")[-1], v) for n, v in values.items()}
-    if rows:
-        left = [f"hemolith.{p}.{name}" for p in LIMITED for name in constants(p)
-                if re.match("MAX_|MIN_", name) and is_public(p, name) and not any(name == n and same_value(p, name, v) for n, v in named)]
-        if left:
-            report.note(rows[0][0], f"nobody has to list these, but the table of limits doesn't have them: {', '.join(left)}")
+            if full in seen:
+                report.problem(line, f"{full} is on line {seen[full]} too")
+            seen.setdefault(full, line)
+    public = {f"hemolith.{p}.{name}" for p in LIMITED for name in constants(p) if re.match("MAX_|MIN_", name) and is_public(p, name)}
+    if gone := set(LEFT_OUT) - public:
+        raise Lost(f"LEFT_OUT in facts.py has limits that aren't in the source: {', '.join(sorted(gone))}")
+    for name, reason in LEFT_OUT.items():
+        again = re.fullmatch(r"it's hemolith\.(\w+)\.(\w+) again", reason)
+        if again and constant(*again.groups()) != constant(*name.split(".")[1:]):
+            raise Lost(f"LEFT_OUT in facts.py says of {name} that {reason}, and they're different now")
+    start = tables_under(page, "## Limits")[0].line
+    for name in sorted((public | set(filter(LIMIT_SETTING.fullmatch, settings()))) - set(LEFT_OUT) - set(seen)):
+        report.problem(start, f"the limits leave out {name}. If nobody needs it, LEFT_OUT in facts.py has to say why")
     report.count("limits", len(rows))
-
-
-def same_value(package, name, value):
-    try:
-        return constant(package, name) == value
-    except Lost:
-        return False  # It's from Blood's own library.
 
 
 @cache
@@ -311,7 +345,7 @@ def codes_on(page, report):
     found = {}
     for table in (item for item in page.items if item.kind == "table"):
         if table.rows[0][1][0] != "Code":
-            report.note(table.line, f"the first column of this table is {table.rows[0][1][0]}, not Code, so nobody looked for error codes in it")
+            report.problem(table.line, f"every table here has to start with a column called Code, and this one has {table.rows[0][1][0]}, so nobody looked for error codes in it")
             continue
         here = set()
         for line, row in table.rows[1:]:
@@ -359,6 +393,15 @@ def word_lists():
         "functions": [word.lower() for word in re.findall(r"\.(\w+)", between(grammar, "let known: [Word; 9] = [", "]"))],
         "routes": [word.lower() for word in re.findall(r"\.(\w+)", between(grammar, "let known: [Word; 4] = [", "]"))],
     }
+    # Those two are what a refusal suggests. These are what the parser itself takes.
+    calls, reads = between(source("query/calls.blood"), "priv fn call("), between(source("query/reads.blood"), "priv fn source(")
+    taken = {
+        "functions": re.findall(r"\.(\w+)", " ".join(re.findall(r"^ {8}(\.\w.*?) =>", calls, re.M))),
+        "routes": re.findall(r"\.(\w+)", re.search(r"kind is ([^)]*)\)", reads)[1]),
+    }
+    for name, words in taken.items():
+        if {word.lower() for word in words} != set(found[name]):
+            raise Lost(f"the parser takes other {name} than the ones in a refusal")
     for name, size in {"reserved-words": 19, "types": 11, "functions": 9, "routes": 4}.items():
         if len(set(found[name])) != size:
             raise Lost(f"found {len(set(found[name]))} words in the source for {name}, not {size}")
@@ -379,7 +422,12 @@ def check_lists(page, report):
             report.problem(item.line, "a paragraph or a table has to come right after this")
             continue
         text = after.text if after.kind == "prose" else "\n".join(row[0] for _, row in after.rows[1:])
-        here = [re.match(r"\W*(\w*)", code)[1] for code in re.findall(CODE, text)]
+        here = []
+        for code in re.findall(CODE, text):
+            word = re.fullmatch(r"(\w+)(?:\((.+)\)| .+)?", code)  # as in `int`, `decimal(2)` or `enum Stage`
+            here.append(word[1] if word else code)
+            if word and word[1] == "decimal" and not (word[2] and word[2].isdecimal() and int(word[2]) <= constant("query", "MAX_DECIMAL_PLACES")):
+                report.problem(after.line, f"a decimal can't have that many places: {code}")
         # The table of types can have two rows for one type, such as an enum with a name and one without.
         if after.kind == "prose" and len(set(here)) < len(here):
             report.problem(after.line, f"these are in the list twice: {', '.join(sorted({w for w in here if here.count(w) > 1}))}")
@@ -387,13 +435,18 @@ def check_lists(page, report):
         if item.text == "types":
             here = [w for w in here if w != "references"]  # It's how a field points at a row, and the source has it apart from the types.
         if set(here) != wanted:
-            report.problem(after.line, f"the list of {item.text} isn't the same as the source's", f"also has: {', '.join(sorted(set(here) - wanted)) or 'nothing'}", f"leaves out: {', '.join(sorted(wanted - set(here))) or 'nothing'}")
+            wrong = [f"{what} {', '.join(sorted(words))}" for what, words in (("leaves out", wanted - set(here)), ("also has", set(here) - wanted)) if words]
+            report.problem(after.line, f"the list of {item.text} isn't the same as the source's: it {' and '.join(wrong)}")
 
 
 # --- Links and words nobody should see ---
 
 
-LINK = re.compile(r"\]\(\s*<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)|^ {0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s.*)?$|<a\s[^>]*href=\"([^\"]*)\"", re.M)
+TITLE = r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?"""
+TO = r"(?:<([^<>\n]*)>|([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*))"
+LINK = re.compile(rf"\]\(\s*{TO}{TITLE}\s*\)|^ {{0,3}}\[[^\]]+\]:\s*{TO}{TITLE}\s*$|\b(?:href|src)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", re.M)
+# Everything that begins like a link. If LINK can't read it, that's a problem.
+LINK_START = re.compile(r"\]\(|^ {0,3}\[[^\]]+\]:|\b(?:href|src)\s*=", re.M)
 
 
 def without_code(text, with_inline=False):
@@ -435,12 +488,21 @@ def check_links(path, text, report):
     docs, away = WORKSPACE / "docs", 0
     is_here = WORKSPACE in path.parents
     place = path if is_here else docs / path.name
-    for link in LINK.finditer(without_code(text)):
+    plain = without_code(text)
+    read = {link.start(): link for link in LINK.finditer(plain)}
+    for start in LINK_START.finditer(plain):
+        if start.start() not in read:
+            report.problem(text.count("\n", 0, start.start()) + 1, "the check can't read this link. Write it as [words](page.md)")
+    names = {name.lower() for name in re.findall(r"^ {0,3}\[([^\]]+)\]:", plain, re.M)}
+    for use in re.finditer(r"\[([^\[\]]+)\]\[([^\[\]]*)\]", plain):
+        if (use[2] or use[1]).lower() not in names:
+            report.problem(text.count("\n", 0, use.start()) + 1, f"nothing says where this link goes: {use[0]}")
+    for link in read.values():
         target, line = next(part for part in link.groups() if part is not None), text.count("\n", 0, link.start()) + 1
         if re.match(r"(https?|mailto):", target):
             away += 1
             continue
-        file, _, anchor = target.partition("#")
+        file, _, anchor = unquote(target).partition("#")
         if not target or re.match(r"[a-z]+:|/", file):
             report.problem(line, f"this link can't work: ({target})")
             continue
@@ -450,7 +512,7 @@ def check_links(path, text, report):
             report.problem(line, f"this link leads nowhere: ({target})")
         elif anchor and real.suffix == ".md" and anchor not in anchors(real):
             report.problem(line, f"{real.name} has no heading for this link: ({target})")
-        elif anchor and real.suffix != ".md" and not (re.fullmatch(r"L\d+", anchor) and int(anchor[1:]) <= len(real.read_text().split("\n"))):
+        elif anchor and real.suffix != ".md" and not (re.fullmatch(r"L[1-9]\d*", anchor) and int(anchor[1:]) <= len(real.read_text().splitlines())):
             report.problem(line, f"there's no such line for this link: ({target})")
         report.count("links")
     if away:
@@ -459,8 +521,12 @@ def check_links(path, text, report):
 
 def check_words(text, report):
     """Words that belong to how Hemolith is made, and not to the guide."""
-    blank = lambda m: re.sub(r"[^\n]", " ", m[0])
-    text = re.sub(r"(?<=\])\([^)\n]*\)|(?<=\]:) *\S+|https?://\S+", blank, text)
+    whole = text
+    # Where a link goes doesn't count, because a file can be called AGENTS.md. Its title does.
+    for link in LINK.finditer(without_code(text)):
+        start, end = next(link.span(n) for n in range(1, len(link.groups()) + 1) if link[n] is not None)
+        text = text[:start] + " " * (end - start) + text[end:]
+    text = re.sub(r"https?://\S+", lambda m: " " * len(m[0]), text)
     for m in re.finditer(r"\bGeorge\b|\bagents?\b|\bslices?\b|\.planning\b", text, re.I):
         start = text.rfind("\n\n", 0, m.start()) + 1
         paragraph = text[start : (text + "\n\n").index("\n\n", m.start())]
@@ -469,11 +535,11 @@ def check_words(text, report):
         report.problem(text.count("\n", 0, m.start()) + 1, f"the guide shouldn't have the word {m[0]}")
     private = os.environ.get("PRIVATE_WORDS")
     if private:
-        for m in re.finditer(private, text, re.I):
+        for m in re.finditer(private, whole, re.I):
             if not m[0]:
                 raise ValueError("PRIVATE_WORDS fits everything. Give it as words with | between them")
             # What it was stays out of the output, because a public log could have it.
-            report.problem(text.count("\n", 0, m.start()) + 1, "this line has one of the PRIVATE_WORDS")
+            report.problem(whole.count("\n", 0, m.start()) + 1, "this line has one of the PRIVATE_WORDS")
 
 
 def check(path, page, report, entries):

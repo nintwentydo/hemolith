@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 COMMENTS = {"data", "to", "not run", "list"}
 PATHS = {"/query", "/structure", "/manage"}
+LIST_ITEM = re.compile(r"\s*(?:[-*+]|\d+[.)])\s")
 
 
 @dataclass
@@ -72,17 +73,42 @@ def read_mark(text):
         return Shown(changed=0)
     if text == "*No rows.*":
         return Shown(rows=[])
-    found = re.fullmatch(r"\*(\d[\d,]*) (row|rows) changed\.\*", text)
-    if found and (found[1] == "1") == (found[2] == "row") and found[1] != "0":
+    found = re.fullmatch(r"\*([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*) (row|rows) changed\.\*", text)
+    if found and (found[1] == "1") == (found[2] == "row"):
         return Shown(changed=int(found[1].replace(",", "")))
+    return None
+
+
+def is_nearly_mark(line):
+    """Whether a line of prose could have been meant as an answer."""
+    return re.match(r"\*(?:done|no rows|[\d,. ]+rows?)\b[^*]*\*", line.strip(), re.I)
+
+
+def hidden_block(line):
+    """What a line has in it that only works at the start of a line, or None. `line` is prose, or what's inside a quote."""
+    line = re.sub(r"`[^`]*`", "", line) if not re.match(r"\s*(`{3,}|~{3,})", line) else line
+    if "<!--" in line:
+        return "a comment"
+    if re.match(r"(?:\s*(?:>|[-*+]|\d+[.)]))*\s*(`{3,}|~{3,})", line):
+        return "a block"
+    if re.search(r"<(pre|code|samp|table|script)\b", line, re.I):
+        return "a block or a table in HTML"
+    if re.fullmatch(r"\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*", line):
+        return "a table"
     return None
 
 
 def read_items(page):
     lines, i = page.text.split("\n"), 0
     in_list = False
+
+    def hidden(n, what):
+        page.problems.append((n, what))
+        page.items.append(Item("comment", n, "", "unknown"))  # What's in there could say that a block mustn't be run.
     while i < len(lines):
         line, at = lines[i], i + 1
+        if re.match(r" {4}| {0,3}\t", line) and line.strip() and not (in_list and LIST_ITEM.match(line)):
+            page.problems.append((at, "this looks like a block, because it's four or more spaces in, and nothing checks those. Put a block between ``` marks, less than four spaces in"))
         fence = re.match(r"^( *)(`{3,}|~{3,})(.*)$", line)
         if fence:
             indent, end = len(fence[1]), i + 1
@@ -117,6 +143,8 @@ def read_items(page):
             if len(table.rows) < 2 or not all(re.fullmatch(r":?-+:?", cell) for cell in table.rows[1][1]):
                 page.problems.append((at, "this table has no line of dashes under its headings"))
             else:
+                if len(table.rows[1][1]) != len(table.rows[0][1]):
+                    page.problems.append((at + 1, f"there are dashes for {len(table.rows[1][1])} columns, and headings for {len(table.rows[0][1])}"))
                 del table.rows[1]
             for n, row in table.rows:
                 if len(row) != len(table.rows[0][1]):
@@ -128,15 +156,23 @@ def read_items(page):
             in_list = False
             i += 1
             continue
-        if re.search(r"<pre\b", line) or re.match(r"(    |\t)", line) and not in_list:
-            page.problems.append((at, "this looks like a block that isn't between ``` marks, so nothing checks it"))
         # Prose goes on until something else starts. Only a list can have indented lines in it.
         start = i
         while i < len(lines) and lines[i].strip() and not re.match(r"^ *(`{3,}|~{3,}|\||<!--)|^#{1,6} ", lines[i]):
-            in_list = bool(re.match(r"\s*([-*+]|\d+[.)])\s", lines[i])) or in_list and (lines[i].startswith(" ") or i > start)
+            in_list = bool(LIST_ITEM.match(lines[i])) or in_list and (lines[i].startswith(" ") or i > start)
             i += 1
         text = "\n".join(x.strip() for x in lines[start:i])
-        page.items.append(Item("mark" if read_mark(text) else "prose", at, text))
+        is_mark = bool(read_mark(text))
+        for n, inside in enumerate(lines[start:i] if not is_mark else [], at):
+            quote = re.match(r"(?:\s*(?:[-*+]|\d+[.)])\s)*\s*(?:>\s?)+", inside)
+            rest = inside[quote.end() :] if quote else inside
+            what = hidden_block(rest) or quote and (rest.lstrip().startswith("|") and "a table" or re.match(r" {4}|\t", rest) and "a block" or read_mark(rest.strip()) and "an answer")
+            if what:
+                hidden(n, f"{what} in a quote isn't checked. Take it out of the quote" if quote else f"this looks like {what}, and it isn't checked here. It has to be Markdown, and start on a line of its own")
+                break
+            if is_nearly_mark(rest):
+                page.problems.append((n, "this looks like an answer. Write it as *Done.*, *No rows.* or *2 rows changed.*, with an empty line before and after it"))
+        page.items.append(Item("mark" if is_mark else "prose", at, text))
 
 
 def find_answer(items, at, wanted):
@@ -164,7 +200,7 @@ def read_sql_answer(page, at):
     if item.kind == "mark":
         mark = read_mark(item.text)
         shown.changed, shown.rows = mark.changed, mark.rows
-        if mark.rows is not None:
+        if mark.rows is not None or not mark.changed:
             return shown, found + 1
         more = find_answer(items, found + 1, lambda x: x.kind == "table" or x.kind == "mark" and x.text == "*No rows.*")
         if more is None:
@@ -221,39 +257,84 @@ def has_any_order(query):
     return last.startswith("select") and not re.search(r"\border\s+by\b", last)
 
 
+def read_comments(page):
+    """What the comments say about each block, as {the block's place in page.items: {"to": …, "not run": …}}, and the blocks not to run.
+
+    A comment is about the block right under it, with nothing in between but other comments. If one can't be understood, or isn't above
+    a block, it could have been meant to stop something. So no sh block under the same heading is run then.
+    """
+    items, said, stopped, i = page.items, {}, {}, 0
+    doubts, section, sections = {}, 0, []
+    for item in items:
+        section += item.kind == "heading"
+        sections.append(section)
+    while i < len(items):
+        if items[i].kind != "comment":
+            i += 1
+            continue
+        start = i
+        while i < len(items) and items[i].kind == "comment" and (i == start or items[i].line == items[i - 1].line + 1):
+            i += 1
+        group = items[start:i]
+        block = i if i < len(items) and items[i].kind == "fence" and items[i].line == group[-1].line + 1 else None
+        unclear, about = [item.line for item in group if item.name == "unknown"], {}
+        for item in group:
+            if item.name == "data":
+                page.data.append((item.line, item.text))
+            if item.name not in ("to", "not run"):
+                continue
+            wrong = None
+            if block is None:
+                wrong = "there's no block on the next line for this comment"
+            elif item.name in about:
+                wrong = f"this block has two comments that say <!-- {item.name}: ... -->"
+            elif item.name == "to" and (items[block].name != "json" or item.text not in PATHS):
+                wrong = f"<!-- to: {item.text} --> needs a json block and one of {', '.join(sorted(PATHS))}"
+            if wrong:
+                page.problems.append((item.line, wrong))
+                unclear.append(item.line)
+            about[item.name] = item.text
+        if block is not None:
+            said[block] = about
+        if unclear:
+            doubts.setdefault(sections[start], unclear[0])
+            if block is not None:
+                stopped[block] = unclear[0]
+    for at, item in enumerate(items):
+        if item.kind == "fence" and item.name == "sh" and sections[at] in doubts and "not run" not in said.get(at, {}):
+            stopped.setdefault(at, doubts[sections[at]])
+    return said, stopped
+
+
 def read(name, text):
     page = Page(name, text)
     read_items(page)
-    items, i = page.items, 0
-    said = {}  # the comments that are waiting for their block
+    said, stopped = read_comments(page)
+    items, i, answered = page.items, 0, None  # `answered` is the place after the last answer to an sql block.
     while i < len(items):
-        item = items[i]
+        item, at = items[i], i
         i += 1
-        if item.kind == "comment" and item.name == "unknown":
-            # It could have been meant to say that the block mustn't be run.
-            if i < len(items) and items[i].kind == "fence" and items[i].line == item.line + 1:
-                page.problems.append((items[i].line, "this block wasn't run, because of the comment above it"))
-                i += 1
-            continue
-        if item.kind == "comment" and item.name in ("to", "not run"):
-            if i == len(items) or items[i].kind not in ("fence", "comment") or items[i].line != item.line + 1:
-                page.problems.append((item.line, "there's no block on the next line for this comment"))
-            else:
-                said[item.name] = item.text
-            continue
-        if item.kind == "comment" and item.name == "data":
-            page.data.append((item.line, item.text))
+        if item.kind == "mark":
+            page.problems.append((item.line, "this answer doesn't belong to a block, so nothing compares it"))
+        if item.kind == "table" and at == answered:
+            page.problems.append((item.line, "this table isn't the answer to a block, and it looks like one. If it's something else, put a sentence before it"))
         if item.kind != "fence":
             continue
-        reason, to, said = said.get("not run"), said.get("to"), {}
-        if reason is not None:
-            page.not_run.append((item.line, item.name or "plain", reason))
+        about = said.get(at, {})
+        if at in stopped:
+            page.problems.append((item.line, f"this block wasn't run, because of the comment on line {stopped[at]}"))
+            if item.name == "sql":
+                i = read_sql_answer(page, i)[1]
             continue
-        if to is not None and (item.name != "json" or to not in PATHS):
-            page.problems.append((item.line, f"<!-- to: {to} --> needs a json block and one of {', '.join(sorted(PATHS))}"))
+        if "not run" in about:
+            page.not_run.append((item.line, item.name or "plain", about["not run"]))
+            if item.name == "sql":
+                i = read_sql_answer(page, i)[1]  # Nothing gives an answer to compare it with.
+            continue
         if item.name == "sql":
             parameters = read_parameters(page, item)
             shown, i = read_sql_answer(page, i)
+            answered = i
             if shown is None:
                 page.problems.append((item.line, "there's nothing after this sql block to compare its answer with"))
             page.steps.append(Step("sql", item.line, item.text, shown, parameters))
@@ -262,13 +343,13 @@ def read(name, text):
             shown = Shown(items[found].line, printed=items[found].text) if found is not None else None
             i = i if found is None else found + 1
             page.steps.append(Step("sh", item.line, item.text, shown))
-        elif item.name == "json" and to in PATHS:
+        elif item.name == "json" and "to" in about:
             found = find_answer(items, i, lambda x: x.kind == "fence" and x.name == "json")
             if found is None:
                 page.problems.append((item.line, "there's no json block after this request with its answer"))
             shown = Shown(items[found].line, printed=items[found].text) if found is not None else None
             i = i if found is None else found + 1
-            page.steps.append(Step("json", item.line, item.text, shown, to=to))
+            page.steps.append(Step("json", item.line, item.text, shown, to=about["to"]))
         else:
             page.problems.append((item.line, f"nothing checks this {item.name or 'plain'} block. If it can't be run, put <!-- not run: REASON --> on the line above"))
     return page
