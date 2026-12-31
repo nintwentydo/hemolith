@@ -56,7 +56,7 @@ MISTAKES = [
      [("hemolith/server/turns.blood", "    if line.free > all / 4 { return line.free - all / 4 }\n", "    if line.free > 0 { return line.free }\n")],
      hanging("crowds"), "'three', which needs nothing from the disk that hangs, got too_busy"),
     ("a write is answered before it's on the disk",
-     [("hemolith/store/write.blood", "    if (try log.wait(logged)).is_err() {", "    if logged < 10 && (try log.wait(logged)).is_err() {")], hanging("crowds"), "was answered as saved"),
+     [("hemolith/store/write.blood", "    if (try log.wait(logged)).is_err() {", "    if logged < 10 && (try log.wait(logged)).is_err() {")], hanging("crowds"), " answered as saved"),
     ("nothing ends the server while a request waits for a disk",
      [("hemolith/server/ending.blood", "    std.sys.Process.exit(1)\n}\n\n/// What a server that", "}\n\n/// What a server that")], hanging("reads"), "still hadn't ended"),
     ("the server doesn't give a request the time it should",

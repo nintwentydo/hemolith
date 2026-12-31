@@ -270,6 +270,8 @@ def crowds(h):
     h.hang()
     first, second = h.crowd("one", CROWD), h.crowd("two", CROWD)
     time.sleep(LIMIT + 1)
+    early = [w.n for w in first + second if w.code == "saved"]
+    need(not early, f"{h.name}: {len(early)} writes to a database on the disk that hangs were answered as saved, such as {early[:3]}")
     held = h.still_waiting()
     need(held > 40, f"only {held} writes wait for the disk, so nothing is crowded")
     went = h.go_on("three", 6, hanging=2)
