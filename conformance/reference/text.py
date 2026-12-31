@@ -226,6 +226,7 @@ class Create(Tree):
     uniques: tuple  # (names, where)
     checks: tuple
     ends: tuple
+    named: tuple = ()      # (the field it's named by, where)
 
 
 @dataclass(frozen=True)
@@ -655,7 +656,7 @@ class Parser:
         self.need("table")
         table = self.new_name("a table")
         self.need("(")
-        fields, uniques, checks, ends = [], [], [], []
+        fields, uniques, checks, ends, named = [], [], [], [], []
         while True:
             start, word, after = self.now.at, self.now.word, self.ahead().word
             if word == "unique":
@@ -667,6 +668,9 @@ class Parser:
                 checks.append(self.check())
             elif word in ("from", "between"):
                 ends.append(self.ends())
+            elif word == "named" and after == "by" and self.ahead(2).kind == "name":
+                self.take(), self.take()
+                named.append((self.name("a field").text, start))
             elif word == "constraint":
                 self.fail("A rule can't have a name yet.")
             else:
@@ -677,7 +681,7 @@ class Parser:
         if not fields:
             self.fail("A table needs at least one field.", table.at)
         return Create(at, self.last_end, table.text, table.at, tuple(fields), tuple(uniques), tuple(checks),
-                      tuple(ends))
+                      tuple(ends), tuple(named))
 
     def index(self, at):
         name, name_at = None, self.now.at

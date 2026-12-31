@@ -1224,7 +1224,7 @@ reading: converted-default
 create table Item (n int, s enum('a', 'b') default 'b')
 --- ask
 alter table Item alter column s type enum('c', 'a')
---- refuse does_not_fit
+--- refuse choice_in_use
 --- ask
 alter table Item alter column s set default 'a', alter column s type enum('c', 'a');
 insert into Item set n = 1
@@ -1554,9 +1554,9 @@ alter table Box drop check (a < b), alter column a type float, alter column b ty
 insert into Box set a = 1.5, b = 1.5
 --- refuse check_failed
 
-=== One type change for each field in a list
+=== A field is only written again once in a list
 why: The second change would work on values that the first one had already changed, so it's refused before any row is looked at. It's the same field under a new name, and the same list whether it's one alter table or two.
-reading: structure-list
+reading: one-rewrite, structure-list
 --- schema
 create table Item (n int, c int)
 --- ask
@@ -1577,6 +1577,84 @@ alter table Item alter column c type decimal(2), alter column n type decimal(2)
 --- changed 0
 --- after
 ~ table Item (n decimal(2), c decimal(2))
+
+=== What has to be written again in every row
+why: Each first change does, so the second is refused, even to the type the field has by then. A reference to one table doesn't save which one it is. b was second and would be first, and z would push every choice along. An enum type with a name always counts, and so does a new field.
+reading: one-rewrite
+--- schema
+create type Status as enum ('a', 'b');
+create table Item (n int);
+create table Trip (n int);
+create table Link (n int, one references Item, many references Item | Trip, s enum('a', 'b'), t Status)
+--- ask
+alter table Link alter column n type float, alter column n type float
+--- refuse converted_twice
+--- ask
+alter table Link alter column one type references Trip, alter column one type references Trip
+--- refuse converted_twice
+--- ask
+alter table Link alter column one type references Item | Trip, alter column one type references Item
+--- refuse converted_twice
+--- ask
+alter table Link alter column many type references Item, alter column many type references Item | Trip
+--- refuse converted_twice
+--- ask
+alter table Link alter column s type enum('b', 'a'), alter column s type enum('a', 'b')
+--- refuse converted_twice
+--- ask
+alter table Link alter column s type enum('z', 'a', 'b'), alter column s type enum('a', 'b')
+--- refuse converted_twice
+--- ask
+alter table Link alter column s type Status, alter column s type enum('a', 'b')
+--- refuse converted_twice
+--- ask
+alter table Link alter column t type enum('a', 'b'), alter column t type enum('a', 'b', 'c')
+--- refuse converted_twice
+--- ask
+alter table Link add column m int default 1, alter column m type int
+--- refuse converted_twice
+
+=== What can be followed by another change of type
+why: None of the first changes has to write a row again. c keeps its place after a, and d goes last, so only the last change moves anything. The second change of d and of n is the first that does.
+reading: one-rewrite, same-type
+--- schema
+create type Status as enum ('a', 'b');
+create table Item (n int);
+create table Trip (n int);
+create table Note (n int);
+create table Link (n int, r references Trip | Item, d decimal(2), s enum('a', 'b', 'c'), t Status)
+--- rows
+table Item n
+i [1]
+table Link n r d s t
+x [1, "@i", "1.50", "c", "b"]
+--- ask
+alter table Link alter column r type references Trip | Note | Item, alter column r type references Item
+--- changed 0
+--- after
+~ table Link (n int, r references Item, d decimal(2), s enum('a', 'b', 'c'), t enum('a', 'b'))
+~ x {"r": "@i"}
+--- ask
+alter table Link alter column d type decimal(2), alter column d type decimal(4)
+--- changed 0
+--- after
+~ table Link (n int, r references Item, d decimal(4), s enum('a', 'b', 'c'), t enum('a', 'b'))
+~ x {"d": "1.5000"}
+--- ask
+alter table Link alter column s type enum('a', 'c', 'd'), alter column s type enum('d', 'c')
+--- changed 0
+--- after
+~ table Link (n int, r references Item, d decimal(4), s enum('d', 'c'), t enum('a', 'b'))
+--- ask
+alter table Link alter column n type int, alter column t type Status, alter column n type float, alter column t type enum('b')
+--- changed 0
+--- after
+~ table Link (n float, r references Item, d decimal(4), s enum('d', 'c'), t enum('b'))
+~ x {"n": 1}
+--- ask
+alter table Link alter column s type enum('c'), alter column s type enum('c', 'd'), alter column s type enum('d', 'e')
+--- refuse does_not_fit
+misfits Link 1 @x
 
 === A statement about rows starts a new list
 why: The update stands between the two type changes, so each is the only one in its list. 5 becomes 5.00, then 5.25, then 5.2500.
@@ -2817,12 +2895,57 @@ alter table Shop add named by name, add named by code
 --- refuse bad_rule
 --- ask
 alter table Shop add named by name, drop named by code
---- refuse unknown_rule
+--- refuse bad_rule
+--- ask
+alter table Shop drop named by code
+--- refuse bad_rule
+--- ask
+alter table Shop add named by id
+--- refuse bad_rule
 --- ask
 alter table Shop add named by name, rename column name to title, drop named by title, drop column title
 --- changed 0
 --- after
 ~ table Shop (code int, extra json optional)
+
+=== Create table can say what a table is named by
+why: Any field will do, even an optional one or JSON. A table still has one at most, and it still keeps the field from going.
+reading: named-by-words
+--- schema
+create table Note (n int, one text optional, named by one);
+create table Doc (named by body, n int, body json)
+--- ask
+alter table Note drop column one
+--- refuse field_in_use
+--- ask
+alter table Doc drop column body
+--- refuse field_in_use
+--- ask
+alter table Note add named by n
+--- refuse bad_rule
+--- ask
+create table New (n int, named by nope)
+--- refuse unknown_field
+--- ask
+create table New (n int, named by id)
+--- refuse bad_rule
+--- ask
+create table New (n int, m int, named by n, named by m)
+--- refuse bad_rule
+--- ask
+create table New (named by n)
+--- refuse syntax
+--- ask
+alter table Doc drop named by body, add named by n, drop column body
+--- changed 0
+--- after
+~ table Doc (n int)
+--- ask
+create table New (extra json);
+alter table New add named by extra
+--- changed 0
+--- after
++ table New (extra json)
 
 # Whole tables
 

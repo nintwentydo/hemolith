@@ -129,15 +129,15 @@ These come from changing the structure. The first five depend on the rows there 
 | --- | --- |
 | `loses_data` | Dropping a field or a table that has rows, without `with data` |
 | `not_empty` | A new required field with no default, in a table that has rows |
-| `does_not_fit` | A saved value that can't become the new type exactly, a missing value in a field that's now required, or a choice or a target table that a row still uses. Also a default that can't become its field's new type. |
+| `does_not_fit` | A saved value that can't become the new type exactly, a missing value in a field that's now required, or a choice or a target table that a row still uses. Also a default that can't become its field's new type, unless it's a choice. |
 | `unique_clash`, `check_failed` | As above. Saved rows break a new rule, or a check that's asked again after its field changed type. |
 | `cannot_convert` | A type that never becomes the other, even in an empty table |
-| `converted_twice` | A field that changes type twice in one list of changes, or in the list that adds it |
+| `converted_twice` | Changing a field's type after the same list of changes added it, or already had to write it again in every row |
 | `field_in_use` | Dropping a field that a check, a unique rule, an index, the ends or `named by` uses, or renaming one that a check names |
 | `table_in_use` | Dropping a table that another table can point to |
 | `type_in_use` | Dropping an enum type that a field uses |
 | `choice_in_check` | Renaming or dropping a choice that a check names, or a new type that leaves it out |
-| `choice_in_use` | Dropping a choice that's a field's default |
+| `choice_in_use` | Taking away a choice that's a field's default, with `drop value` or a new list of choices |
 | `one_end_unique` | A unique rule on only one end of a two-way link, when a table that already exists would get one. In `create table` it's `bad_rule`. |
 | `unknown_rule`, `unknown_index`, `unknown_type`, `unknown_choice` | Changing or dropping one that isn't there. A field with a type that isn't there is `syntax`. |
 

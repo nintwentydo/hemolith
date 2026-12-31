@@ -120,7 +120,19 @@ class Declarer:
             if f.default:
                 default = self.checker.starting_value(f, table.fields[f.name])
                 table.fields[f.name] = replace(table.fields[f.name], default=default)
+        for name, at in new.named:
+            self.name_by(table, name, at)
         return table
+
+    def name_by(self, table, name, at):
+        """The field a row goes by. Any type will do, because it's only for messages."""
+        if name == "id":
+            raise Refused("bad_rule", f"{table.name} can't be named by 'id'. A row without a name goes by its ID anyway.", at)
+        if name not in table.fields:
+            raise self.checker.no_field(table.name, name, table.fields, at)
+        if table.named_by:
+            raise Refused("bad_rule", f"{table.name} is already named by {table.named_by!r}.", at)
+        table.named_by = name
 
     def index(self, new):
         """An index only makes a query quicker, so nothing here reads one. It still has to make sense."""

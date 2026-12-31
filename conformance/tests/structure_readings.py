@@ -60,6 +60,24 @@ class StructureReadings:
         self.shows([["7.00"]], "alter table Shop add column c int default 7, add column e int optional; insert into Shop set n = 1",
                    "alter table Shop alter column c type decimal(2); insert into Shop set n = 2; select c from Shop where n = 2")
 
+        self.tries("choice_in_use", "alter table Item alter column s set default 'b'; alter table Item alter column s type enum('a')")
+
+    def test_one_rewrite(self):
+        """Each of these changes the type and then changes it again, first to the type it has by then."""
+        self.tries(None, "alter table Item alter column r type references Shop | Item")
+        for column, first, second, rewrites in (
+                ("c", "float", "float", True), ("c", "int", "float", False), ("d", "decimal(3)", "decimal(3)", True),
+                ("r", "references Shop | Item", "references Shop | Item", True), ("s", "enum('b', 'a')", "enum('b', 'a')", True),
+                ("s", "enum('c', 'a', 'b')", "enum('a')", True), ("s", "enum('a', 'b', 'c')", "enum('b', 'a')", False), ("s", "enum('b')", "enum('b', 'a')", False),
+                ("st", "enum('open', 'paid')", "enum('open')", True), ("s", "Status", "Status", True)):
+            self.tries("converted_twice" if rewrites else None,
+                       f"alter table Item alter column {column} drop default; alter table Item alter column {column} type {first}, alter column {column} type {second}")
+        several = "alter table Item alter column r type references Shop | Item"
+        self.tries(None, several, "alter table Item alter column r type references Bin | Shop | Item, alter column r type references Shop")
+        self.tries("converted_twice", several, "alter table Item alter column r type references Shop, alter column r type references Shop")
+        self.tries("converted_twice", "alter table Item add column e int, alter column e type int")
+        self.tries(None, "alter table Item alter column s add value 'c', alter column s rename value 'a' to 'z', alter column s type enum('b', 'z')")
+
     def test_check_after_type(self):
         self.tries("type_mismatch", "alter table Item add check (c > n)", "alter table Item alter column c type float")
         self.tries("choice_in_check", "alter table Item add check (s = 'a')", "alter table Item alter column s type enum('b')")
@@ -156,7 +174,7 @@ class StructureReadings:
     def test_drop_nothing(self):
         for change in ("alter column n drop default", "alter column n drop optional", "alter column r set optional", "alter column b drop inverse"):
             self.tries(None, f"alter table Item {change}")
-        for change in ("drop constraint x", "drop unique (n)", "drop check (n > 0)", "drop named by n"):
+        for change in ("drop constraint x", "drop unique (n)", "drop check (n > 0)"):
             self.tries("unknown_rule", f"alter table Item {change}")
         self.tries("unknown_index", "drop index x")
         self.tries("unknown_type", "drop type X")
@@ -165,7 +183,11 @@ class StructureReadings:
     def test_named_by_words(self):
         self.tries(None, "alter table Item add named by t, drop named by t, add named by n")
         self.tries("bad_rule", "alter table Item add named by t, add named by n")
-        self.tries("bad_rule", "alter table Item add named by j")
+        self.tries(None, "alter table Item add named by j")
+        for ask in ("alter table Item drop named by n", "alter table Item add named by t, drop named by n", "alter table Item add named by id",
+                    "create table New (n int, named by n, named by n)", "create table New (n int, named by n); alter table New add named by n"):
+            self.tries("bad_rule", ask)
+        self.tries(None, "create table New (named by j, n int, j json optional); alter table New drop named by j")
 
     def test_index_order(self):
         self.tries(None, "create index on Item (n, c); create index on Item (n, c desc); create index on Item (n desc, c)")

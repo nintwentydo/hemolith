@@ -118,6 +118,18 @@ class Unfit:
 UNFIT = Unfit()
 
 
+def rewrites(old, new, named):
+    """Whether another type means writing a field again in every row. A reference to several tables saves which one it is, so it
+    can take another list of them. Choices are saved by their place, so new ones can go at the end. `named` says an enum type
+    with a name is on either side, and that always counts."""
+    if old.name == new.name == "row":
+        return min(len(old.tables), len(new.tables)) == 1
+    if old.name == new.name == "enum" and not named:
+        stay = tuple(c for c in old.choices if c in new.choices)
+        return new.choices[:len(stay)] != stay
+    return True
+
+
 def convert(value, old, new):
     """A saved value in another type. Nothing is ever rounded, and a missing value stays missing."""
     if value is None or value is UNFIT or new == old:
@@ -138,7 +150,7 @@ class Changer:
 
     def __init__(self, checker):
         self.checker, self.declarer = checker, checker.declarer
-        self.fresh = set()      # (table, field) for each field this list added, or gave another type
+        self.fresh = set()      # (table, field) for each field this list added, or has to write again in every row
         self.owed = {}          # a table this list dropped, to the tables that pointed at it and have to go too
 
     @property
@@ -348,19 +360,26 @@ class Changer:
     def type(self, table, e):
         name, f = e.name, self.field(table, e.name, e.at)
         old, new = f.type, self.declarer.type(e.value)
+        named = self.declarer.enum_name(e.value)
         if old.name != new.name and (old.name, new.name) not in CONVERTS:
             raise Refused("cannot_convert", f"{table.name}.{name} is {self.checker.a(old)}, and that can't become "
                           f"{self.checker.a(new)}. Add another field and fill it in yourself.", e.at)
         if (table.name, name) in self.fresh:
-            raise Refused("converted_twice", f"This already added {name!r} or changed its type, so give it the type it "
+            raise Refused("converted_twice", f"This already added {name!r} or converted its values, so give it the type it "
                           "should end up with straight away.", e.at)
-        self.fresh.add((table.name, name))
+        if old == new and f.enum == named:
+            return self.done(e.what)
+        if rewrites(old, new, f.enum or named):
+            self.fresh.add((table.name, name))
         default = f.default if f.default is NOW else convert(f.default, old, new)
+        if default is UNFIT and new.name == "enum":
+            raise Refused("choice_in_use", f"{f.default.text!r} is the starting value of {table.name}.{name}, and the new choices "
+                          "leave it out.", e.at)
         if default is UNFIT:
             raise Refused("does_not_fit", f"The starting value of {name!r} doesn't fit {self.checker.a(new)}. Change or drop it "
                           "first.", e.at)
         back = self.back_name(table.name, name)
-        table.fields[name] = replace(f, type=new, default=default, enum=self.declarer.enum_name(e.value))
+        table.fields[name] = replace(f, type=new, default=default, enum=named)
         if back:
             self.drop_way(table.name, name)
             for target in new.tables:
@@ -531,16 +550,13 @@ class Changer:
         return self.done(e.what)
 
     def add_named_by(self, table, e):
-        self.declarer.rule_fields(table, (e.name,), e.at, "Named by")
-        if table.named_by:
-            raise Refused("bad_rule", f"{table.name} is already named by {table.named_by!r}.", e.at)
-        table.named_by = e.name
+        self.declarer.name_by(table, e.name, e.at)
         return self.done(e.what)
 
     def drop_named_by(self, table, e):
         self.field(table, e.name, e.at)
         if table.named_by != e.name:
-            raise Refused("unknown_rule", f"{table.name} isn't named by {e.name!r}.", e.at)
+            raise Refused("bad_rule", f"{table.name} isn't named by {e.name!r}.", e.at)
         table.named_by = None
         return self.done(e.what)
 

@@ -30,7 +30,8 @@ class Table(databases.Table):
 def write(tree):
     match tree:
         case t.Create():
-            return write_other(replace(tree, fields=tuple(map(plain_type, tree.fields))))
+            made = write_other(replace(tree, fields=tuple(map(plain_type, tree.fields))))
+            return made[:-1] + "".join(f", named by {name}" for name, _ in tree.named) + ")"
         case t.CreateIndex():
             return f"create index {tree.name + ' ' if tree.name else ''}on {tree.table} ({index_fields(tree)})"
         case s.CreateType():
@@ -171,6 +172,8 @@ class Shape:
                 table.checks += [check for check, _ in tree.checks]
                 for ends in tree.ends:
                     self.add_ends(table, ends)
+                for name, _ in tree.named:
+                    table.named_by = name
             case t.CreateIndex():
                 self.tables[tree.table].indexes.append((tree.name, tree.fields, tree.down))
             case s.CreateType():
@@ -331,12 +334,12 @@ class Shape:
             ends = (t.NewEnds(*table.ends, table.back.get(None), 0, 0),) if table.ends else ()
             first.append(t.Create(0, 0, table.name, 0, tuple(self.new_field(table, f) for f in table.fields),
                                   tuple((names, 0) for names in table.uniques) if alone else (),
-                                  tuple((check, 0) for check in table.checks) if alone else (), ends))
+                                  tuple((check, 0) for check in table.checks) if alone else (), ends,
+                                  ((table.named_by, 0),) if table.named_by else ()))
             indexes += [t.CreateIndex(0, 0, name, 0, table.name, 0, fields, down) for name, fields, down in table.indexes]
             called = {rule: name for name, rule in table.names.items()}
             edits = [s.Edit(0, 0, "add unique", called.get(names, ""), names=names) for names in table.uniques if not alone]
             edits += [s.Edit(0, 0, "add check", called.get(bare(check), ""), value=check) for check in table.checks if not alone]
-            edits += [s.Edit(0, 0, "add named by", table.named_by)] if table.named_by else []
             rest += [s.Alter(0, 0, table.name, 0, tuple(edits))] if edits else []
         return (*first, *indexes), tuple(rest)
 

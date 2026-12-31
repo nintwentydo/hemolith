@@ -476,7 +476,8 @@ class Side:
                 notes.rename(table.made, e.name, e.to)
             case "type":
                 self.convert(after, table, new, e.name, i, notes)
-                notes.checks.append((table.made, None))
+                if table.fields[e.name] != new.fields[e.name] or table.enums.get(e.name) != new.enums.get(e.name):
+                    notes.checks.append((table.made, None))
                 if table.fields[e.name] != new.fields[e.name]:
                     notes.build_again(table.made, lambda names: e.name in names, i)
             case "set default":
