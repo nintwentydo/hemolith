@@ -4,6 +4,7 @@
   - every curl example is run, and has to print exactly the answer that follows it
   - every request on its own is sent, and has to work
   - every row of the table of types is sent as a parameter, and has to come back as it says
+  - every action in the table of actions is sent twice, with and without each field
   - the table of codes has to have exactly the codes and statuses that are in the source
 
 Usage: readme.py [--program STAND_IN]
@@ -73,6 +74,12 @@ def codes_in_source():
         if path.parent.name == "wire":
             for code in re.findall(r'\brefuse\("(\w+)"', text) + re.findall(r'=> \("(\w+)", "The request', text):
                 found.add((400, code))
+    # What users and roles refuse has its code in one file and its status in another.
+    codes = dict(re.findall(r'^        \.(\w+)(?: \{ \.\. \})? => "(\w+)",$', (HEMOLITH / "access/access.blood").read_text(), re.M))
+    said = (HEMOLITH / "server/manage.blood").read_text().split("\npriv fn refusal_for(", 1)[1].split("// Nothing here asks for these.", 1)[0]
+    statuses = {name: int(status) for name, status in re.findall(r"^        \.(\w+)(?: \{[^}]*\})? =>\s*\((\d+), ", said, re.M)}
+    check(set(codes) - set(statuses) == {"MissingPermission", "BadBytes"}, f"these refusals have no status: {set(codes) - set(statuses)}")
+    found |= {(status, codes[name]) for name, status in statuses.items()}
     # Nobody knowing what happened is a 500, apart from the one refusal that's about an earlier try.
     found = {(500 if code in maybe_done and code != "write_id_too_old" else status, code) for status, code in found if code not in NEVER_SENT}
     return found, maybe_done, soon
@@ -101,14 +108,22 @@ def check_examples(text, server):
     ran = 0
     for i, (kind, body) in enumerate(blocks):
         if kind == "sh":
-            for name in server.names:
+            for name in server.passwords:
                 sent = name.replace("%", "%25").replace(":", "%3A")
                 body = body.replace(f"'{sent}:PASSWORD'", f"'{sent}:{server.passwords[name]}'")
             check("PASSWORD" not in body and ":7654/" in body, f"this example has a user or port I don't know:\n{body}")
             said = subprocess.run(["bash", "-c", body.replace("curl ", "curl -sS ").replace(":7654/", f":{server.port}/")], capture_output=True, text=True, timeout=10).stdout
             check(blocks[i + 1][0] == "json", "an example has no answer after it")
-            check(said == blocks[i + 1][1].strip(), f"this example:\n{body}said:\n{said}")
+            want = re.escape(blocks[i + 1][1].strip()).replace("MADE_PASSWORD", "[A-Za-z0-9]{32}")
+            check(re.fullmatch(want, said), f"this example:\n{body}said:\n{said}")
             ran += 1
+        elif kind == "json" and body.startswith('{"action"'):
+            for line in body.splitlines():
+                status, answer = server.client().post("/manage", line)
+                check(status == 200, f"this request got {status} {answer}:\n{line}")
+                if b'"password"' in answer:
+                    server.passwords[json.loads(line)["user"]] = json.loads(answer)["password"]
+                ran += 1
         elif kind == "json" and '"query"' in body:
             now = int(time.time() * 1000)
             status, answer = server.client().send(body.replace("WRITE_ID", f"{now >> 16:08x}-{now & 0xffff:04x}-7000-8000-000000000001"))
@@ -135,6 +150,52 @@ def check_types(text, server):
     print(f"      {sent} parameters sent, of {len(seen)} types")
 
 
+PERMISSIONS = [{"allow": "read", "database": "shop", "all_tables": True}]
+# What to send for each action, once `check_actions` has made what they need.
+SAMPLES = {
+    "create_user": {"user": "new"}, "replace_password": {"user": "u"}, "remove_user": {"user": "gone"}, "give_role": {"user": "u", "role": "r"}, "take_role": {"user": "u", "role": "r"},
+    "allow_handing_out": {"user": "m", "role": "r"}, "stop_handing_out": {"user": "m", "role": "r"}, "create_role": {"role": "new"}, "remove_role": {"role": "gone"},
+    "grant": {"role": "r", "permissions": PERMISSIONS}, "revoke": {"role": "r", "permissions": PERMISSIONS}, "list_users": {}, "list_roles": {}, "create_database": {"database": "new"},
+    "remove_database": {"database": "gone"}, "list_databases": {},
+}
+ANY = {"user": "u", "role": "r", "database": "shop", "kind": "manager", "roles": ["r"], "password": "a password that is long enough", "permissions": PERMISSIONS}
+
+
+def check_actions(text, server):
+    client = server.client()
+
+    def send(action, fields):
+        status, body = client.post("/manage", json.dumps({"action": action, **fields}))
+        answer = json.loads(body)
+        return answer["error"]["code"] if "error" in answer else [k for k in answer if k != "complete"]
+
+    for action, fields in [("create_role", {"role": "r"}), ("create_role", {"role": "gone"}), ("create_user", {"user": "u"}), ("create_user", {"user": "gone"}), ("create_user", {"user": "m", "kind": "manager"}), ("create_database", {"database": "gone"})]:
+        check(send(action, fields) in ([], ["password"]), f"{action} {fields} didn't work")
+    named = lambda cell: re.findall(r"`(\w+)`", cell)
+    source = set(re.findall(r'=> "(\w+)",', (HEMOLITH / "wire/manage.blood").read_text().split("pub fn Manage.action", 1)[1].split("\n}\n", 1)[0]))
+    rows = rows_under(text, "## Managing users, roles and databases")
+    check({named(row[0])[0] for row in rows} == source == set(SAMPLES), f"the table's actions, the source's and these samples differ: {source ^ {named(row[0])[0] for row in rows}}")
+    for action, needs, can_have, answer, again in rows:
+        action, needs, can_have = named(action)[0], named(needs), named(can_have)
+        sample = SAMPLES[action]
+        check(sorted(sample) == sorted(needs), f"{action} is sent with {sorted(sample)}, and the README says it needs {needs}")
+        for field in needs:
+            check(send(action, {k: v for k, v in sample.items() if k != field}) == "missing_request_field", f"{action} works without {field}")
+        for field in set(ANY) - set(needs):
+            # The body is read whole before anything happens, so a wrong name shows whether the field was fine.
+            got = send(action, {**{k: v if k == "permissions" else "" for k, v in sample.items()}, field: ANY[field]}) if sample else send(action, {field: ANY[field]})
+            check((got != "unknown_request_field") == (field in can_have), f"{action} with {field} got {got}")
+        first, second = send(action, sample), send(action, sample)
+        check(first == named(answer)[:1], f"{action} answered {first}, and the README says {answer}")
+        want = named(again) or first
+        check(second == (want[0] if named(again) else first), f"{action} sent again got {second}, and the README says {again}")
+    allowed = 0
+    for row in rows_under(text, "### Permissions"):
+        check(send("grant", {"role": "r", "permissions": [json.loads(row[0].strip("`"))]}) == [], f"{row[0]} was refused")
+        allowed += 1
+    print(f"      {len(rows)} actions sent twice, and {allowed} permissions granted")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--program")
@@ -145,6 +206,7 @@ def main():
     with Server(a.program or build(), ("ann", "sales:east")) as server:
         check_examples(text, server)
         check_types(text, server)
+        check_actions(text, server)
     print(f"{problems} problems")
     return 1 if problems else 0
 

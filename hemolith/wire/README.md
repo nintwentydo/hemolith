@@ -23,6 +23,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | --- | --- | --- |
 | `/query` | `POST` | Any request. Its text can be up to 256 KB, and its body up to 8 MB. |
 | `/structure` | `POST` | The same, for text up to 8 MB that changes the structure, such as loading a whole one. The body can be up to 16 MB. One runs at a time, and the login has to be allowed to change the structure. |
+| `/manage` | `POST` | One change to users, roles or databases, or a list of them. See [managing](#managing-users-roles-and-databases). The body can be up to 1 MB. |
 | `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. |
 
 ## Headers
@@ -36,7 +37,8 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Hemolith-Request` | Only if you like: a name for this request, of 1 to 64 letters, digits or hyphens. The answer has the same one. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
-- **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request and you get no answer. A write may still have happened.
+- **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request and you get no answer. A change may still have happened.
+- **Wait for the answer before you send the next request.** If you send 64 KB or more after a request to `/manage`, the server also takes it that you've left.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
 
@@ -216,6 +218,135 @@ A connection can break after a write is saved and before you hear about it. **To
 
 A request that only reads is always safe to send again.
 
+## Managing users, roles and databases
+
+Send one JSON object to `/manage`. It has an `action`, and the fields that go with it:
+
+```sh
+curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
+  -d '{"action": "create_user", "user": "app"}' http://127.0.0.1:7654/manage
+```
+
+```json
+{"password":"MADE_PASSWORD","complete":true}
+```
+
+**Keep that password. It's never shown again.** Hemolith makes one unless you send your own, and only keeps a hash of it.
+
+- **One request makes one change,** and all of it happens or none. An answer means it's saved, and it works for every request that starts from then on.
+- Only one change is made at a time. The others wait a second for their turn, and then get `management_busy`. A list only has to wait if users or roles keep changing while it's being made, or after the server's disk failed.
+- Admins can do all of this. A manager can only make ordinary users, and look after the ones it made. It can only hand out the roles that an admin put on its list, and it can't replace its own password. Everyone else is refused with `not_allowed`.
+- A manager who names a user, role or database that it can't manage gets the same answer as if there were none. There's one exception: `name_taken` tells it that a user has that name.
+
+| Action | Fields it needs | Fields it can have | What comes back | If you send it again |
+| --- | --- | --- | --- | --- |
+| `create_user` | `user` | `kind`, `roles`, `password` | `password`, unless you sent one | `name_taken` |
+| `replace_password` | `user` | `password` | `password`, unless you sent one | Yours again, or another new one. The last one works. For your own password, see [below](#your-own-password). |
+| `remove_user` | `user` | | `removed`: the user's name, and those of everyone a manager made, who go with it | `unknown_user` |
+| `give_role` | `user`, `role` | | | the same |
+| `take_role` | `user`, `role` | | | the same |
+| `allow_handing_out` | `user`, `role` | | | the same |
+| `stop_handing_out` | `user`, `role` | | `taken_from`: the users this manager made who had the role, and lose it | the same, with nobody in it |
+| `create_role` | `role` | | | `name_taken` |
+| `remove_role` | `role` | | | `unknown_role` |
+| `grant` | `role`, `permissions` | | | the same |
+| `revoke` | `role`, `permissions` | | `still_allowed_by`: other permissions of the role that allow the same thing | the same |
+| `list_users` | | | `users` | the same |
+| `list_roles` | | | `roles` | the same |
+| `create_database` | `database` | | | `name_taken` |
+| `remove_database` | `database` | | | `unknown_database` |
+| `list_databases` | | | `databases` | the same |
+
+| Field | What it is |
+| --- | --- |
+| `user`, `role`, `database` | A name: any text of 1 to 128 bytes |
+| `kind` | `ordinary`, `manager` or `admin`. It's `ordinary` if you leave it out, and can't be changed later. |
+| `roles` | A list of names, up to 1,000. For a manager it's what it can do itself. What it can hand out is another list. |
+| `password` | At least 20 characters, and up to 1,024 bytes |
+| `permissions` | A list of 1 to 1,000. See below. |
+
+**Removing a database can't be undone.** Requests that are using it can finish, and no new ones can start.
+
+### Permissions
+
+| Permission | What it allows |
+| --- | --- |
+| `{"allow": "read", "database": "shop", "table": "Order"}` | Reading one table. It can also be `add`, `change` or `delete`, and the last two allow reading too. |
+| `{"allow": "read", "database": "shop", "all_tables": true}` | The same for every table in the database, and those made later |
+| `{"allow": "structure", "database": "shop"}` | Changing the structure of the database |
+| `{"allow": "export", "database": "shop"}` | Exporting the database |
+| `{"allow": "export", "all_databases": true}` | Exporting every database, and those made later |
+
+You always have to say `all_tables` or `all_databases`. If you leave out how far a permission goes, it's refused.
+
+A permission belongs to a table, and not to its name. If the table is dropped, a new one with the same name starts with none. The same goes for databases.
+
+### The lists
+
+- A user is `{"name":"app","kind":"ordinary","roles":["orders"],"made_by":"keeper"}`. `made_by` is only there if a manager made it. A manager also has `hands_out`, its list of roles.
+- A role is `{"name":"orders","permissions":[…]}`. Managers see the names of the roles they can hand out, and no `permissions`.
+- They're in the order they were made. Admins get everything, and managers get only their own users.
+
+### Example: a program that makes logins
+
+A secrets manager can make a login for each app and remove it later. Give it a manager's login, so it never has to have an admin's. An admin sends these once, and gives it the password that comes back:
+
+```json
+{"action": "create_role", "role": "orders"}
+{"action": "grant", "role": "orders", "permissions": [{"allow": "add", "database": "shop", "table": "Order"}, {"allow": "read", "database": "shop", "all_tables": true}]}
+{"action": "create_user", "user": "keeper", "kind": "manager"}
+{"action": "allow_handing_out", "user": "keeper", "role": "orders"}
+```
+
+From then on it can make a user with that role, replace its password, and remove it:
+
+```sh
+curl -u 'keeper:PASSWORD' -H 'Content-Type: application/json' \
+  -d '{"action": "create_user", "user": "app-7f3a", "roles": ["orders"], "password": "made-by-the-keeper-7f3a"}' http://127.0.0.1:7654/manage
+```
+
+```json
+{"complete":true}
+```
+
+```sh
+curl -u 'keeper:PASSWORD' -H 'Content-Type: application/json' \
+  -d '{"action": "replace_password", "user": "app-7f3a", "password": "made-by-the-keeper-91cc"}' http://127.0.0.1:7654/manage
+```
+
+```json
+{"complete":true}
+```
+
+```sh
+curl -u 'keeper:PASSWORD' -H 'Content-Type: application/json' \
+  -d '{"action": "remove_user", "user": "app-7f3a"}' http://127.0.0.1:7654/manage
+```
+
+```json
+{"removed":["app-7f3a"],"complete":true}
+```
+
+### If you don't hear back
+
+There's no `write_id` here, because keeping an answer would mean keeping a password. If an answer has `maybe_done`, or none comes, the change may have happened.
+
+**If nobody else changes the same users, roles and databases, send it again.** The table above says what to expect if it had happened. Your own password is [different](#your-own-password).
+
+- **If someone else might, look at the lists first,** and only send what's still missing. A change goes by the name, so sending it again does it to whoever has that name by then. It can also undo what someone did since, such as giving back a role that was just taken away. It's safest if only one program looks after each name.
+- **`name_taken` after `create_user`:** the user may be yours from the first try. If nothing else makes users with that name, use `replace_password` to get a password that works.
+- **You may get `not_saved` for a while,** even for a list. The server doesn't know yet what's on its disk, so it can't give a sure answer. It keeps trying to find out.
+
+### Your own password
+
+**Always choose it yourself, and keep both until you know which one works.** This is for admins, because nobody else can replace their own. If Hemolith makes it and the answer gets lost, nobody has the new one, and the old one may not work any more. Then only another admin can help.
+
+If you don't hear back:
+
+1. Try the new one, with any request. If it works, you're done.
+2. If it gets `bad_login`, send the change again with the old one.
+3. If that isn't confirmed either, wait a second and go back to 1. The first try may still have been going on, or the server may have started again and found it on its disk.
+
 ## Error codes
 
 These come from the server itself and from reading the request, and a few are shared by all of Hemolith. Running a query has codes of its own, such as `unknown_field`.
@@ -239,15 +370,21 @@ These come from the server itself and from reading the request, and a few are sh
 | 400 | `json_name_twice` | A `json` parameter has the same name twice in one object. | fix it |
 | 400 | `json_int_too_big` | A `json` parameter has a whole number that doesn't fit an `int`. Put it in quotes. | fix it |
 | 400 | `json_too_many_digits` | A `json` parameter has a number that a `float` can't keep exactly. Put it in quotes. | fix it |
-| 400 | `missing_request_field` | There's no `database` or no `query`. | fix it |
-| 400 | `unknown_request_field` | It has a field that requests don't have. | fix it |
+| 400 | `missing_request_field` | There's no `database` or no `query`, or a field that the action needs is missing. | fix it |
+| 400 | `unknown_request_field` | It has a field that requests don't have, or that the action doesn't. | fix it |
 | 400 | `repeated_request_field` | It has a field twice. | fix it |
-| 400 | `bad_request_field` | A field has the wrong type, or a limit isn't above 0. | fix it |
+| 400 | `bad_request_field` | A field has the wrong type, a limit isn't above 0, or `kind` isn't one of the three. | fix it |
 | 400 | `bad_write_id` | The `write_id` isn't a UUIDv7. | fix it |
 | 400 | `write_id_too_new` | The time in the `write_id` is more than a day ahead. Check your clock. | fix it |
 | 400 | `time_limit_too_long` | The `time_limit_ms` is over the server's most. | fix it |
 | 400 | `not_supported` | It has a `transaction`. | fix it |
 | 400 | `not_read_only` | It was sent as `read_only`, and has a statement that would change something. | fix it |
+| 400 | `unknown_action` | `/manage` has no action of that name. | fix it |
+| 400 | `bad_permission` | A permission isn't one of [these](#permissions), or doesn't say how far it goes. | fix it |
+| 400 | `name_empty` | A new user, role or database has no name. | fix it |
+| 400 | `name_too_long` | A new name is over 128 bytes. | fix it |
+| 400 | `password_too_short` | A new password has under 20 characters. | fix it |
+| 400 | `password_too_long` | A new password is over 1,024 bytes. | fix it |
 | 400 | `bad_parameter` | A parameter is a list, or an object that doesn't say a type. | fix it |
 | 400 | `bad_parameter_name` | A parameter has no name, or its name starts with `$`. | fix it |
 | 400 | `repeated_parameter` | A parameter is there twice. | fix it |
@@ -266,14 +403,22 @@ These come from the server itself and from reading the request, and a few are sh
 | 401 | `bad_login` | The name or the password is wrong. It doesn't say which. | fix it |
 | 403 | `unknown_host` | The server doesn't go by the name in `Host`. | fix it |
 | 403 | `web_page` | It came from a web page. | fix it |
+| 403 | `not_allowed` | This login can't manage that. | fix it |
 | 403 | `missing_permission` | The login may not do this. If it sent the same write before, that one may have happened. | fix it |
 | 404 | `unknown_database` | There's no database of that name that this login can use. It doesn't say whether there's one it can't use. | fix it |
+| 404 | `unknown_table` | A permission names a table that the database doesn't have. | fix it |
+| 404 | `unknown_user` | There's no user of that name that this login can manage. | fix it |
+| 404 | `unknown_role` | There's no role of that name that this login can hand out. | fix it |
 | 404 | `unknown_path` | There's no such path. | fix it |
 | 405 | `wrong_method` | The path doesn't take this method. See `Allow`. | fix it |
 | 408 | `head_too_slow` | The headers took over 10 seconds to arrive. | soon |
 | 408 | `request_too_slow` | The whole request took over 30 seconds to arrive. | soon |
 | 409 | `write_id_too_old` | The `write_id` is from so long ago that the server has forgotten it. | look first |
 | 409 | `write_id_reused` | The `write_id` came before with something else: another query, parameters, database or login. That write may have happened. | look first |
+| 409 | `name_taken` | There's already a user, role or database with that name. | fix it |
+| 409 | `last_admin` | It would remove the last admin. | fix it |
+| 409 | `not_a_manager` | Only a manager can be allowed to hand out roles. | fix it |
+| 409 | `maker_cannot_hand_out` | A manager made this user, and can't hand out that role itself. | fix it |
 | 409 | `delete_blocked` | Other rows still point at what would go. See [below](#a-delete-thats-blocked). | fix it |
 | 413 | `body_too_big` | The body is over the path's limit. | fix it |
 | 415 | `wrong_content_type` | The `Content-Type` isn't `application/json`. | fix it |
@@ -282,6 +427,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 422 | `out_of_time` | It ran past its time limit. A longer `time_limit_ms` may help. | fix it |
 | 422 | `too_many_rows` | The answer has more rows than `row_limit`. | fix it |
 | 422 | `too_many_parameters` | It has more than 10,000 parameters. | fix it |
+| 422 | `too_many_listed` | `roles` or `permissions` has more than 1,000 in it. | fix it |
 | 422 | `row_too_big` | One row of the answer is over 8 MB. | fix it |
 | 422 | `reply_too_big` | The answer to a write with a `write_id` is over 1 MB. | fix it |
 | 431 | `head_too_big` | The headers are over 16 KB, or there are more than 64. | fix it |
@@ -294,7 +440,12 @@ These come from the server itself and from reading the request, and a few are sh
 | 503 | `structure_busy` | Another `/structure` request is running. | soon |
 | 503 | `memory_busy` | Other requests are using too much of the memory. | soon |
 | 503 | `too_busy` | Too many requests are running. | soon |
+| 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
+| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. This request changed nothing. | fix it |
+| 503 | `ids_run_out` | The server has used every number it has for users and roles. | fix it |
+| 503 | `random_failed` | The server's machine gave no random numbers to make a password from. | fix it |
+| 503 | `no_users` | The server couldn't get at its users. That's a mistake in Hemolith. | fix it |
 | 503 | `stopping` | The server is stopping. | soon |
 | 505 | `http_version` | It isn't HTTP/1.1. | fix it |
 | 507 | `disk_full` | The server's disk is full. Someone has to make room on it first. | fix it |
