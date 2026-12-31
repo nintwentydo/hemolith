@@ -96,8 +96,8 @@ MISTAKES = [
             [(T + "writes.blood", "            if !has_rule(plan, i, .SetNull) { continue }\n", "            if !has_rule(plan, i, .SetNull) || row.number % 3 == 0 { continue }\n")],
             LEDGER, (STATE + "the loose rows",)),
     Mistake("a request checks one version of the structure and reads another",
-            [(R + "run.blood", "    look_up(mut known)?\n    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?\n    read_until(",
-              "    if known.schema.tables().len() == 0 { look_up(mut known)? }\n    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?\n    read_until(")],
+            [(R + "run.blood", "    look_up(mut known)?\n    let ready = check_within(q, known, may)?\n    read_until(",
+              "    if known.schema.tables().len() == 0 { look_up(mut known)? }\n    let ready = check_within(q, known, may)?\n    read_until(")],
             LEDGER, (STATE + "the parents",)),
 ]
 
