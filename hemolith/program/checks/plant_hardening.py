@@ -60,7 +60,7 @@ MISTAKES = [
      [("hemolith/engine/answer.blood", "spare.pop() ?? hemolith.run.Structure.unknown()", "hemolith.run.Structure.unknown()"),
       ("hemolith/engine/answer.blood", "if spare.len() < MOST_SPARE { spare.push(known) }", "spare.push(known)")], LONG, "still growing: memory"),
     ("deleting a customer leaves some of their lines",
-     [("hemolith/tables/writes.blood", "            if !has_rule(plan, i, .Cascade) { continue }\n            // Counting", "            if !has_rule(plan, i, .Cascade) || next > 2 { continue }\n            // Counting")], LONG, " lines, and "),
+     [("hemolith/tables/writes.blood", "            if !has_rule(plan, i, .Cascade) { continue }\n            // Counting", "            if !has_rule(plan, i, .Cascade) || next > 2 { continue }\n            // Counting")], LONG, " rows in Line, and "),
     ("one database can have every turn",
      [("hemolith/server/turns.blood", "    if line.free > all / 4 { return line.free - all / 4 }\n", "    if line.free > 0 { return line.free }\n")],
      hanging("crowds"), "'three', which needs nothing from the disk that hangs, got too_busy"),
