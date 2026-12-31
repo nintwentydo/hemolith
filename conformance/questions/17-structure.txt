@@ -4660,6 +4660,381 @@ alter type Nothing rename to Nothing
 alter type Status rename to Other
 --- refuse duplicate_name
 
+=== The ends of a link only have to be right once the list ends
+why: An end has to be a required reference to one table, and both ends of a pair point at the same one. Nobody can see the link before the list ends, so x can be optional for a moment, and the two ends can move one after the other.
+reading: structure-in-turn, one-reference-end
+--- schema
+create table Person (name text);
+create table Place (name text);
+create table Road (n int, a references Place, b references Place, from a to b);
+create table Knows (n int, x references Person, y references Person, between x and y)
+--- ask
+alter table Road alter column a set optional
+--- refuse bad_ends
+--- ask
+alter table Road alter column a set optional;
+select n from Road;
+alter table Road alter column a drop optional
+--- refuse bad_ends
+--- ask
+alter table Road alter column a set optional, alter column a drop optional
+--- changed 0
+--- after
+--- ask
+alter table Knows alter column x type references Place;
+alter table Knows add column m int optional
+--- refuse bad_ends
+--- ask
+alter table Knows alter column x type references Place;
+alter table Knows alter column y type references Place
+--- changed 0
+--- after
+~ table Knows (n int, x references Place, y references Place)
+--- ask
+alter table Road drop from a to b, add from a to a;
+alter table Road drop from a to a
+--- changed 0
+--- after
+
+=== A delete rule only has to suit its field once the list ends
+why: A delete can only clear a field that's optional. The two changes can come in either order.
+reading: structure-in-turn
+--- schema
+create table Shop (n int);
+create table Item (n int, at references Shop, old references Shop optional on delete set null)
+--- rows
+table Shop n
+p [1]
+q [2]
+table Item n at old
+x [1, "@p", "@q"]
+--- ask
+alter table Item alter column at set on delete set null;
+select n from Item;
+alter table Item alter column at set optional
+--- refuse bad_field_option
+--- ask
+alter table Item alter column old drop optional, alter column n set default 1
+--- refuse bad_field_option
+--- ask
+alter table Item alter column old drop optional, alter column old set on delete restrict;
+delete from Shop where n = 2
+--- refuse delete_blocked
+blocked by Item.old 1
+--- ask
+alter table Item alter column at set on delete set null, alter column at set optional;
+delete from Shop where n = 1
+--- changed 1
+--- after
+~ table Item (n int, at references Shop optional, old references Shop optional)
+- p
+~ x {"at": null}
+
+=== The same rule can be there twice until the list ends
+why: One of the two has to go by then. It's the one that was made first. So in the last list, the rule called one stays, and its name can still be used.
+reading: structure-in-turn, rule-names
+--- schema
+create table Item (n int, m int, unique (n, m), check (n > 0));
+create index on Item (m)
+--- rows
+table Item n m
+x [1, 1]
+y [2, 1]
+--- ask
+alter table Item add unique (m, n)
+--- refuse bad_rule
+--- ask
+alter table Item add check ((n) > 0);
+select n from Item;
+alter table Item drop check (n > 0)
+--- refuse bad_rule
+--- ask
+create index on Item (m);
+create index on Item (n)
+--- refuse bad_rule
+--- ask
+create index quick on Item (m);
+drop index on Item (m);
+alter table Item add unique (n, m), drop unique (m, n), add check (n > 0), drop check (n > 0);
+insert into Item set n = 1, m = 1
+--- refuse unique_clash
+--- ask
+alter table Item add check (n > 0), drop check (n > 0);
+insert into Item set n = 0, m = 1
+--- refuse check_failed
+--- ask
+alter table Item add unique (m), add unique (m), drop unique (m)
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+alter table Item add check (m > 1), add check (m > 1), drop check (m > 1)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Item add constraint one unique (n, m), add constraint two check (n > 0), drop unique (n, m), drop check (n > 0);
+alter table Item drop constraint one, drop constraint two;
+insert into Item set n = 0, m = 1;
+insert into Item set n = 0, m = 1
+--- changed 2
+--- after
++ Item {"n": 0, "m": 1}
++ Item {"n": 0, "m": 1}
+
+=== A rule keeps its name when it's built again
+why: n gets another type, so its unique rule is built again. It's still the rule called one.
+reading: built-again, rule-names
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item add constraint one unique (n)
+--- changed 0
+--- after
+--- ask
+alter table Item alter column n type decimal(1);
+alter table Item drop constraint one;
+insert into Item set n = 1
+--- changed 1
+--- after
+~ table Item (n decimal(1))
+~ x {"n": "1.0"}
++ Item {"n": "1.0"}
+
+=== A rule on JSON only has to go before the list ends
+why: Nobody can say whether two JSON values are the same, so a rule can't use j. The same goes for one that has a field twice.
+reading: structure-in-turn, json-opaque
+--- schema
+create table Item (n int, j json optional)
+--- ask
+alter table Item add unique (n, j)
+--- refuse bad_rule
+--- ask
+create index on Item (j);
+alter table Item add column m int
+--- refuse bad_rule
+--- ask
+alter table Item add unique (n, n)
+--- refuse bad_rule
+--- ask
+alter table Item add unique (n, j), add unique (n, n), drop unique (j, n), drop unique (n, n);
+create index on Item (j);
+drop index on Item (j)
+--- changed 0
+--- after
+
+=== Two ways back can share a name until the list ends
+why: Shop can only have one thing called items once the list ends. at takes the name first, and then old gives it up. A field is different, because its name can't be in use when it's made.
+reading: structure-in-turn
+--- schema
+create table Shop (n int, size int);
+create table Item (n int, at references Shop optional, old references Shop optional inverse items)
+--- rows
+table Shop n size
+p [1, 5]
+table Item n at old
+x [1, "@p", null]
+--- ask
+alter table Item alter column at set inverse items
+--- refuse duplicate_name
+--- ask
+alter table Shop add column items int optional;
+alter table Item alter column old drop inverse
+--- refuse duplicate_name
+--- ask
+alter table Shop rename column size to items;
+alter table Item alter column old drop inverse
+--- refuse duplicate_name
+--- ask
+alter table Item alter column at set inverse size;
+alter table Item alter column n set default 1
+--- refuse duplicate_name
+--- ask
+alter table Item alter column at set inverse size;
+alter table Shop drop column size with data;
+select count(size) as n from Shop
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+~ table Shop (n int)
+--- ask
+alter table Item alter column at set inverse items, alter column old drop inverse;
+select count(items) as n from Shop
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+
+=== A reference can name a table twice until the list ends
+why: Later is on its way when at names it, and then Shop takes that name. So at has the same table twice, and it has to change before the list ends.
+reading: structure-in-turn, later-tables
+--- schema
+create table Shop (n int);
+create table Bin (n int);
+create table Item (n int, of references Shop | Bin optional)
+--- ask
+alter table Item add column at references Later | Shop optional;
+alter table Shop rename to Later
+--- refuse duplicate_name
+--- ask
+alter table Item alter column of type references Bin | Bin
+--- refuse duplicate_name
+--- ask
+alter table Item alter column of type references Bin | Bin, alter column of type references Bin | Shop
+--- changed 0
+--- after
+~ table Item (n int, of references Bin | Shop optional)
+--- ask
+alter table Item add column at references Later | Shop optional;
+alter table Shop rename to Later;
+alter table Item drop column at
+--- changed 0
+--- after
+~ table Shop to Later
+~ table Item (n int, of references Bin | Later optional)
+
+=== A pair of ends and a rule on one of them can't both stay
+why: If a link goes both ways, nobody can tell its ends apart. So a rule on x alone, or a way back from x, has to go before the list ends, or the pair does. If the list makes the table, the code is the one that create table gives.
+reading: structure-in-turn, two-way-unique, two-way-ends
+--- schema
+create table Person (name text);
+create table Knows (n int, x references Person, y references Person, between x and y)
+--- ask
+alter table Knows add unique (x), add column m int optional
+--- refuse one_end_unique
+--- ask
+create table Likes (x references Person, y references Person unique);
+alter table Likes add between x and y
+--- refuse bad_rule
+--- ask
+alter table Knows alter column x set inverse known, add column m int optional
+--- refuse end_inverse
+--- ask
+alter table Knows alter column x set inverse known, alter column x drop inverse, add unique (x), drop unique (x)
+--- changed 0
+--- after
+--- ask
+alter table Knows alter column x set inverse known, add unique (x), drop between x and y;
+select count(known) as n from Person
+--- answer
+{"n": "int"}
+--- changed 0
+--- after
+
+=== Dropping a table covers what the list took from it before
+why: Its rows go with all of their fields, so with data on the table says it all. Without that, the table is what loses data. What another table loses still counts, and so does a list that ends before the table goes.
+reading: first-problem
+--- schema
+create table Item (n int, m int);
+create table Other (n int, m int)
+--- rows
+table Item n m
+x [1, 1]
+table Other n m
+y [1, 1]
+--- ask
+alter table Item drop column m;
+drop table Item
+--- refuse loses_data
+--- ask
+alter table Item drop column m;
+select n from Item;
+drop table Item with data
+--- refuse loses_data
+--- ask
+alter table Other drop column m;
+alter table Item drop column m;
+drop table Item with data
+--- refuse loses_data
+mentions Other
+--- ask
+alter table Item drop column m;
+alter table Other drop column m;
+alter table Item add column z int optional
+--- refuse loses_data
+mentions Item
+--- ask
+alter table Item drop column m, rename to Thing;
+drop table Thing with data
+--- changed 0
+--- after
+- table Item
+
+=== A new field is judged by the change that made it required
+why: a could be missing until the third change, and b never could. So b is the first problem, even though a was added first. In the second list, a has to have a value from the second change on.
+reading: first-problem, blamed-change
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item add column first int optional, add column second int, alter column first drop optional
+--- refuse not_empty
+mentions second
+--- ask
+alter table Item add column first int optional, alter column first drop optional, add column second int
+--- refuse not_empty
+mentions first
+--- ask
+alter table Item add column first int, add column second int, alter column first set optional, alter column first drop optional
+--- refuse not_empty
+mentions second
+
+=== A default that doesn't fit comes before the rows
+why: 1.25 can't be a whole number, whatever is in the rows. So that's the problem, and not the fields and rows that would be lost or don't fit.
+reading: converted-default, first-problem
+--- schema
+create table Item (n int, d decimal(2) default 1.25)
+--- rows
+table Item n d
+x [1, "1.50"]
+--- ask
+alter table Item drop column n, alter column d type int
+--- refuse does_not_fit
+--- ask
+alter table Item drop column n, alter column d drop default, alter column d type int
+--- refuse loses_data
+--- ask
+alter table Item alter column d drop default, alter column d type int
+--- refuse does_not_fit
+misfits Item 1 @x
+
+=== A second change of type is refused before anyone asks whether it could work
+why: n is already a float in this list. Text could never come from a number, but that doesn't matter any more.
+reading: one-rewrite
+--- schema
+create table Item (n int)
+--- ask
+alter table Item alter column n type float, alter column n type text
+--- refuse converted_twice
+--- ask
+alter table Item add column m int optional, alter column m type json
+--- refuse converted_twice
+--- ask
+alter table Item alter column n type int, alter column n type text
+--- refuse cannot_convert
+
+=== A table isn't named by a field that isn't there
+why: Item is named by code. Whether n or nothing is a field makes no difference, because it isn't what the table is named by.
+reading: named-by-words
+--- schema
+create table Item (n int, code text, named by code)
+--- ask
+alter table Item drop named by n
+--- refuse bad_rule
+--- ask
+alter table Item drop named by nothing
+--- refuse bad_rule
+--- ask
+alter table Item drop named by code, add named by n
+--- changed 0
+--- after
+
 === Words that don't make a change
 why: Each one is missing something, or says something the grammar doesn't have.
 --- schema

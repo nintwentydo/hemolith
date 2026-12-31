@@ -195,10 +195,15 @@ class Checks(generate.Checks):
 
 
 def can_come_right(change, code):
-    """Whether a longer list can put right what a change is refused for by itself. It can drop a table that others point at, or take
-    the last field or choice, if more comes after that. And its checks only have to make sense at the end."""
+    """Whether a longer list can put right what a change is refused for by itself. Whether a structure is allowed is only asked at the
+    end, and so is what its checks say."""
     what = change.edits[0].what if isinstance(change, s.Alter) else change.edit.what if isinstance(change, s.AlterType) else type(change).__name__
-    return what in {"table_in_use": ("DropTable",), "type_in_use": ("DropType",), "unknown_table": ("Create", "add column", "type"), "bad_rule": ("drop column", "drop value")}.get(code, ()) or \
+    made = "Create", "add column", "type"
+    return what in {"table_in_use": ("DropTable",), "type_in_use": ("DropType",), "unknown_table": made,
+                    "bad_rule": (*made, "drop column", "drop value", "add unique", "add check", "CreateIndex"),
+                    "bad_ends": (*made, "add ends", "set optional"), "one_end_unique": (*made, "add ends", "add unique"),
+                    "end_inverse": (*made, "add ends", "set inverse"), "bad_field_option": (*made, "drop optional", "set on delete"),
+                    "duplicate_name": (*made, "add ends", "set inverse", "rename to")}.get(code, ()) or \
         code in ("unknown_field", "type_mismatch", "bad_value") and what in ("add check", "add column", "type", "Create", "add value", "drop value", "rename value")
 
 

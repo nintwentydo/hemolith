@@ -89,7 +89,7 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `too_deep` | Too many levels of nesting |
 | `unsupported` | It fits the grammar, but it's left out on purpose |
 | `unknown_table`, `unknown_field`, `unknown_function`, `unknown_param` | A name that isn't there. Where only a table or a small table will do, as in `exists(x)` or `list(y from x)`, it's `unknown_table`. |
-| `duplicate_name` | Two tables, enum types, fields, headings or aliases with one name, or a table and an enum type with the same one, or one field set twice |
+| `duplicate_name` | Two tables, enum types, fields, headings or aliases with one name, or a table and an enum type with the same one, or one field set twice, or a reference that names one table twice |
 | `reserved_name` | A word that can't be a name |
 | `long_name` | A name with more than 63 letters |
 | `type_mismatch` | Two types that don't go together, or a condition that isn't true or false |
@@ -138,7 +138,7 @@ These come from changing the structure. The first five depend on the rows there 
 | `type_in_use` | Dropping an enum type that a field still uses once the list of changes ends |
 | `choice_in_check` | Renaming or dropping a choice that a check uses, or a new type that leaves it out. A check uses a choice if that quoted text is in it. |
 | `choice_in_use` | Taking away a choice that's a field's default, with `drop value` or a new list of choices |
-| `one_end_unique` | A unique rule on only one end of a two-way link, when a table that already exists would get one. In `create table` it's `bad_rule`. |
+| `one_end_unique` | A unique rule on only one end of a two-way link, once a list of changes ends. If the same list made the table, it's `bad_rule`. |
 | `unknown_rule`, `unknown_index`, `unknown_type`, `unknown_choice` | Changing or dropping one that isn't there. A field with a type that isn't there is `syntax`. |
 
 If your program uses other names, give the runner a JSON file that translates them with `--codes`. If one of your codes stands for several of ours, give it a list:

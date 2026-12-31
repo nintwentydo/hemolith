@@ -166,8 +166,8 @@ class Maker(generate.Maker):
 
     def requested(self):
         """One request, the kinds of its changes, which one got it refused, and the code."""
-        plans = [self.clash_on_the_way] * 5 + [self.checks_in_turn] + [self.nothing_left] * 2 + [self.checks_read_later] + [self.dropped_too_early] * 4
-        made = self.chance(0.15) and self.pick(plans)()
+        plans = [self.clash_on_the_way] * 5 + [self.checks_in_turn] + [self.nothing_left] * 2 + [self.checks_read_later] + [self.dropped_too_early] * 4 + [self.not_allowed_yet] * 5
+        made = self.chance(0.2) and self.pick(plans)()
         if made:
             return made
         request, kinds, culprit, code, state = (), (), None, None, None
@@ -347,6 +347,93 @@ class Maker(generate.Maker):
                              [t.Create(0, 0, table.name, 0, (self.scalar_field("size"),), (), (), (), ())])
             steps.insert(self.rng.randint(1, len(steps)), back)
         return self.whole(steps, codes=codes)
+
+    def not_allowed_yet(self):
+        """A list that leaves a structure nobody could make in one go, and then mostly puts it right. None if nothing suits it."""
+        plans = [self.loose_end, self.cleared_but_required, self.rule_twice, self.rule_on_json, self.way_back_twice, self.rule_on_one_end,
+                 self.table_twice, self.two_kinds_of_end]
+        steps = self.pick(plans)()
+        if not steps:
+            return None
+        *first, last = filter(None, steps)
+        return self.whole((*first, *([] if self.chance(0.15) else [last])), codes=("bad_ends", "one_end_unique", "bad_rule", "end_inverse", "bad_field_option", "duplicate_name"))
+
+    def loose_end(self):
+        table = self.table(lambda x: x.ends)
+        word = table and self.pick(table.ends[:2])
+        return table and [self.edit(table, "set optional", name=word), self.edit(table, "drop optional", name=word)]
+
+    def cleared_but_required(self):
+        """A delete can only clear a field that's optional."""
+        table, word = self.field("row", fits=lambda x, w: w not in (x.ends or ()))
+        if not table:
+            return None
+        clear, keep = (self.edit(table, "set on delete", name=word, to=to) for to in ("set null", "restrict"))
+        if word in table.optional:
+            return clear, self.edit(table, "drop optional", name=word), self.pick([keep, self.edit(table, "set optional", name=word)])
+        return clear, self.pick([keep, self.edit(table, "set optional", name=word)])
+
+    def rule_twice(self):
+        """The same rule or index, perhaps with its fields the other way round. Then one of the two goes."""
+        table = self.table(lambda x: x.uniques or x.checks or x.indexes)
+        if not table:
+            return None
+        what, rule = self.pick([*(("unique", x) for x in table.uniques), *(("check", x) for x in table.checks), *(("index", x) for x in table.indexes)])
+        if what == "index":
+            return t.CreateIndex(0, 0, None, 0, table.name, 0, *rule[1:]), s.DropIndex(0, 0, None, table.name, *rule[1:])
+        if what == "check":
+            add = self.edit(table, "add check", name=self.new_rule(table), value=rule)
+            return add, self.edit(table, "drop check", value=rule)
+        add = self.edit(table, "add unique", name=self.new_rule(table), names=self.pick([rule, rule[::-1]]))
+        name = add.edits[0].name if self.chance(0.5) else ""
+        return add, self.edit(table, "drop constraint", name=name) if name else self.edit(table, "drop unique", names=rule)
+
+    def rule_on_json(self):
+        table, word = self.field("json")
+        return table and [self.edit(table, "add unique", names=(word,)), self.edit(table, "drop unique", names=(word,))]
+
+    def way_back_twice(self):
+        """One reference takes the name of another one's way back, or of a field, and then one of them gives it up."""
+        ways = [(x, w, k[1]) for x in self.model.values() for w, k in x.fields.items() if k[0] == "row" and w in x.back]
+        others = [(a, b) for a in ways for b in ways if a[:2] != b[:2] and set(a[2]) & set(b[2])]
+        if not others:
+            return None
+        (table, word, _), (other, also, _) = self.pick(others)
+        way_out = self.pick([self.edit(other, "drop inverse", name=also), self.edit(other, "set inverse", name=also, to=self.new_way()),
+                             self.edit(table, "drop inverse", name=word)])
+        return self.edit(table, "set inverse", name=word, to=other.back[also]), way_out
+
+    def rule_on_one_end(self):
+        """A link that goes both ways can't have one, and neither can one of its ends have a way back."""
+        table = self.table(lambda x: x.ends and x.ends[2])
+        if not table:
+            return None
+        a, b, _ = table.ends
+        names = self.pick([(a,), (b,), *((w, a) for w, k in table.fields.items() if w not in (a, b) and k[0] != "json")])
+        apart = self.edit(table, "drop ends", value=t.NewEnds(b, a, True, None, 0, 0))
+        if self.chance(0.4):
+            return self.edit(table, "set inverse", name=a, to=self.new_way()), self.pick([apart, self.edit(table, "drop inverse", name=a)])
+        return self.edit(table, "add unique", names=names), self.pick([apart, self.edit(table, "drop unique", names=names)])
+
+    def table_twice(self):
+        """A reference that names one table twice, which could also happen when a table gets the name another one is waiting for."""
+        table, word = self.field("row", fits=lambda x, w: len(x.fields[w][1]) > 1)
+        if table and self.chance(0.6):
+            old = table.fields[word][1]
+            return [self.edit(table, "type", name=word, value=self.new_field(word, "references", tuple((x, 0) for x in new)))
+                    for new in ((old[0], old[0]), old)]
+        target, table = self.table(), self.table(lambda x: "owner" not in {*x.fields, *x.ways})
+        if not target or not table:
+            return None
+        new = self.new_word(TABLES, self.names())
+        f = self.new_field("owner", "references", ((new, 0), (target.name, 0)), True)
+        return (self.edit(table, "add column", value=f), self.edit(target, "rename to", to=new),
+                self.edit(replace(table, name=new) if table is target else table, "drop column", name="owner"))
+
+    def two_kinds_of_end(self):
+        """The ends of a link that goes both ways point at one table, so both have to move before it's right again."""
+        table, other = self.table(lambda x: x.ends and x.ends[2]), self.table()
+        return table and [self.edit(table, "type", name=w, value=self.new_field(w, "references", ((other.name, 0),))) for w in table.ends[:2]]
 
     def nothing_left(self):
         """A list that takes a table's last field or an enum's last choice, and then mostly puts something right: a new one, or the

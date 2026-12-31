@@ -20,7 +20,7 @@ class Table(databases.Table):
     made: int = 0
     enums: dict = field(default_factory=dict)       # field to the enum type it uses
     back: dict = field(default_factory=dict)        # field to the name of the way back, and None to the name of the pair
-    names: dict = field(default_factory=dict)       # rule name to its fields, or to its check without positions
+    names: dict = field(default_factory=dict)       # rule name to its fields, or its check without positions, and how many the same come before
     indexes: list = field(default_factory=list)     # (name, fields, the ones that are desc)
     named_by: str | None = None
 
@@ -188,9 +188,9 @@ class Shape:
                 for table in self.tables.values():
                     table.enums = {f: name + " (dropped)" if name == tree.type else name for f, name in table.enums.items()}
             case s.DropIndex():
-                for table in self.tables.values():
-                    table.indexes = [i for i in table.indexes if not (i[0] == tree.name if tree.name else
-                                                                      (table.name, *i[1:]) == (tree.table, tree.fields, tree.down))]
+                table, index = next((table, i) for table in self.tables.values() for i in table.indexes
+                                    if (i[0] == tree.name if tree.name else (table.name, *i[1:]) == (tree.table, tree.fields, tree.down)))
+                table.indexes.remove(index)
             case s.AlterType(edit=e) if e.what == "rename to":
                 self.types = {e.to if name == tree.type else name: choices for name, choices in self.types.items()}
                 for table in self.tables.values():
@@ -278,13 +278,13 @@ class Shape:
                 self.set_choices(table, name, e)
             case "add unique" | "add check":
                 rule = e.names if e.what == "add unique" else bare(e.value)
-                (table.uniques if e.what == "add unique" else table.checks).append(e.names or e.value)
                 if name:
-                    table.names[name] = rule
+                    table.names[name] = rule, [*table.uniques, *map(bare, table.checks)].count(rule)
+                (table.uniques if e.what == "add unique" else table.checks).append(e.names or e.value)
             case "drop constraint":
-                self.drop_rule(table, table.names[name])
+                self.drop_rule(table, *table.names[name])
             case "drop unique":
-                self.drop_rule(table, next(names for names in table.uniques if set(names) == set(e.names)))
+                self.drop_rule(table, next(names for names in table.uniques if sorted(names) == sorted(e.names)))
             case "drop check":
                 self.drop_rule(table, bare(e.value))
             case "add ends":
@@ -298,10 +298,13 @@ class Shape:
                 table.named_by = None
 
     @staticmethod
-    def drop_rule(table, rule):
-        table.uniques = [names for names in table.uniques if names != rule]
-        table.checks = [check for check in table.checks if bare(check) != rule]
-        table.names = {name: other for name, other in table.names.items() if other != rule}
+    def drop_rule(table, rule, before=0):
+        """Drops one rule. A list can have the same one twice for a while, so `before` says how many to leave in front."""
+        for rules in (table.uniques, table.checks):
+            same = [n for n, other in enumerate(rules) if rule in (other, bare(other))]
+            if same:
+                del rules[same[before]]
+        table.names = {name: (other, n - (other == rule and n > before)) for name, (other, n) in table.names.items() if (other, n) != (rule, before)}
 
     def rename_table(self, old, new):
         self.tables = {new if name == old else name: table for name, table in self.tables.items()}
@@ -321,10 +324,9 @@ class Shape:
         for part in ("fields", "on_delete", "defaults", "enums", "back"):
             setattr(table, part, {now(name): value for name, value in getattr(table, part).items()})
         table.optional = set(map(now, table.optional))
+        table.names = {name: (all_now(rule) if rule in table.uniques else rule, n) for name, (rule, n) in table.names.items()}
         table.uniques = list(map(all_now, table.uniques))
         table.indexes = [(name, all_now(fields), all_now(down)) for name, fields, down in table.indexes]
-        table.names = {name: all_now(rule) if rule in map(tuple, table.uniques) or isinstance(rule[-1], str) else rule
-                       for name, rule in table.names.items()}
         table.ends = table.ends and (now(table.ends[0]), now(table.ends[1]), table.ends[2])
         table.named_by = now(table.named_by)
 
@@ -342,7 +344,7 @@ class Shape:
                                   tuple((check, 0) for check in table.checks) if alone else (), ends,
                                   ((table.named_by, 0),) if table.named_by else ()))
             indexes += [t.CreateIndex(0, 0, name, 0, table.name, 0, fields, down) for name, fields, down in table.indexes]
-            called = {rule: name for name, rule in table.names.items()}
+            called = {rule: name for name, (rule, _) in table.names.items()}
             edits = [s.Edit(0, 0, "add unique", called.get(names, ""), names=names) for names in table.uniques if not alone]
             edits += [s.Edit(0, 0, "add check", called.get(bare(check), ""), value=check) for check in table.checks if not alone]
             rest += [s.Alter(0, 0, table.name, 0, tuple(edits))] if edits else []

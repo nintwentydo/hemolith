@@ -85,7 +85,8 @@ def facts(schema):
     """Everything the reference knows about a structure, in a form that two databases can be compared by."""
     return {"types": schema.types, "order": list(schema.tables), "tables": {
         table.name: {"fields": list(table.fields.values()), "ways": table.ways, "uniques": table.uniques, "checks": [text for _, text in table.checks],
-                     "ends": table.ends, "indexes": table.indexes, "rule names": table.rule_names, "named by": table.named_by}
+                     "ends": table.ends, "indexes": table.indexes, "rule names": {name: rule if rule in table.uniques else rule[1:] for name, made in table.rule_names.items()
+                                                                        for rule in (*table.uniques, *table.checks) if rule.made == made}, "named by": table.named_by}
         for table in schema.tables.values()}}
 
 

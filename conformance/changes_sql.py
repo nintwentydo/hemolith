@@ -465,8 +465,9 @@ class Side:
         return old is None or replace(old, ways={}) != replace(table, ways={})
 
     def losing(self, steps, changes):
-        """Postgres drops a field or a table without asking, so this asks it for rows first. A new field has nothing to lose."""
-        started, added = {table.made: table.name for table in steps[0].tables.values()}, set()
+        """Postgres drops a field or a table without asking, so this asks it for rows first. A new field has nothing to lose, and
+        dropping a table covers whatever the list took from it before."""
+        started, added, lost = {table.made: table.name for table in steps[0].tables.values()}, set(), set()
         for shape, change in zip(steps, changes):
             table = shape.tables.get(getattr(change, "table", None))
             e = change.edits[0] if isinstance(change, s.Alter) else None
@@ -474,11 +475,14 @@ class Side:
                 added.add((table.made, e.value.name))
             elif e and e.what == "rename column" and (table.made, e.name) in added:
                 added = added - {(table.made, e.name)} | {(table.made, e.to)}
-            elif isinstance(change, s.DropTable) and not change.sure or e and e.what == "drop column" and not e.sure and (table.made, e.name) not in added:
-                if table.made in started and self.column(f"select count(*) from {quoted(started[table.made])}") != ["0"]:
-                    raise Refusal("loses_data")
-            if e and e.what == "drop column":
+            elif isinstance(change, s.DropTable):
+                (lost.discard if change.sure else lost.add)(table.made)
+            elif e and e.what == "drop column":
+                if not e.sure and (table.made, e.name) not in added:
+                    lost.add(table.made)
                 added.discard((table.made, e.name))
+        if any(self.column(f"select count(*) from {quoted(started[made])}") != ["0"] for made in lost & started.keys()):
+            raise Refusal("loses_data")
 
     def carry_out(self, before, after, change, i, notes):
         """One change to the columns and the values in them. Gives False if there was nothing to do. Rules wait until the end."""
@@ -541,8 +545,11 @@ class Side:
             case "add check":
                 notes.checks.append((table.made, bare(e.value)))
             case "drop check" | "drop constraint":
-                rule = bare(e.value) if e.value else table.names[e.name]
-                notes.checks = [found for found in notes.checks if found != (table.made, rule)]
+                rule = table.made, bare(e.value) if e.value else table.names[e.name][0]
+                if rule in notes.checks:        # Another one that says the same still has to be asked.
+                    notes.checks.remove(rule)
+                if rule[1] not in map(bare, new.checks):
+                    notes.checks = [found for found in notes.checks if found != rule]
             case "add ends" | "drop ends" if e.value.both_ways:
                 notes.build_again(table.made, lambda names: {e.value.a, e.value.b} <= set(names), i)
         if e.what in ("add ends", "drop ends"):

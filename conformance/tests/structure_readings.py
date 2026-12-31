@@ -61,6 +61,7 @@ class StructureReadings:
                    "alter table Shop alter column c type decimal(2); insert into Shop set n = 2; select c from Shop where n = 2")
 
         self.tries("choice_in_use", "alter table Item alter column s set default 'b'; alter table Item alter column s type enum('a')")
+        self.tries("does_not_fit", ROW, "alter table Item drop column c, alter column d set default 1.5, alter column d type int")
 
     def test_one_rewrite(self):
         """Each of these changes the type and then changes it again, first to the type it has by then."""
@@ -76,6 +77,7 @@ class StructureReadings:
         self.tries(None, several, "alter table Item alter column r type references Bin | Shop | Item, alter column r type references Shop")
         self.tries("converted_twice", several, "alter table Item alter column r type references Shop, alter column r type references Shop")
         self.tries("converted_twice", "alter table Item add column e int, alter column e type int")
+        self.tries("converted_twice", "alter table Item alter column c type float, alter column c type json")
         self.tries(None, "alter table Item alter column s add value 'c', alter column s rename value 'a' to 'z', alter column s type enum('b', 'z')")
 
     def test_check_after_type(self):
@@ -93,6 +95,23 @@ class StructureReadings:
         self.tries(None, "alter table Item add check (c > 0), drop check (c > 0), drop column c")
         self.tries("field_in_use", "alter table Item add check (c > 0), drop column c, drop check (c > 0)")
         self.tries("unknown_field", "alter table Item add unique (e), add column e int")
+        for start, wrong, right, code in (
+                ("select 1 as n from Shop", "alter column r drop optional, alter column r set on delete set null", "alter column r set optional", "bad_field_option"),
+                ("select 1 as n from Shop", "add unique (c), add unique (c)", "drop unique (c)", "bad_rule"),
+                ("select 1 as n from Shop", "add check (c > 0), add check (c > 0)", "drop check (c > 0)", "bad_rule"),
+                ("select 1 as n from Shop", "add unique (j, c)", "drop unique (c, j)", "bad_rule"),
+                ("select 1 as n from Shop", "add unique (c, c)", "drop unique (c, c)", "bad_rule"),
+                ("alter table Bin add column o references Shop optional inverse both", "alter column r set inverse both", "alter column r drop inverse", "duplicate_name"),
+                ("select 1 as n from Shop", "alter column r set inverse n", "alter column r drop inverse", "duplicate_name"),
+                ("alter table Item alter column r type references Shop | Bin", "alter column r type references Bin | Bin", "alter column r type references Bin | Item", "duplicate_name"),
+                ("create index on Item (c)", "drop column n; create index on Item (c); alter table Item add column n int", "add column e int; drop index on Item (c)", "bad_rule")):
+            self.tries(code, start, f"alter table Item {wrong}")
+            self.tries(None, start, f"alter table Item {wrong}; alter table Item {right}")
+            self.tries(code, start, f"alter table Item {wrong}; select n from Shop; alter table Item {right}")
+        self.tries("bad_ends", "alter table Knows add from x to y, add from y to x, drop from x to y")
+        self.tries("bad_rule", "alter table Shop add column m int, add named by n, add named by m, drop named by n")
+        self.tries("duplicate_name", "alter table Shop add column items int; alter table Item alter column r drop inverse")
+        self.tries(None, "create table New (a references Shop, b references Shop, unique (a), between a and b); alter table New drop unique (a)")
 
     def test_structure_list(self):
         twice = "alter table Item alter column c type decimal(1)", "alter table Item alter column c type decimal(2)"
@@ -170,12 +189,17 @@ class StructureReadings:
         self.tries("unique_clash", SHOPS, "alter table Knows add unique (x, y)", "alter table Knows add between x and y")
         self.tries(None, SHOPS, "alter table Knows add unique (x, y)", "alter table Knows add from x to y")
         self.tries("one_end_unique", "alter table Knows add unique (x)", "alter table Knows add between x and y")
+        self.tries("bad_rule", "create table New (x references Shop, y references Shop); alter table New add unique (x), add between x and y")
 
     def test_one_reference_end(self):
         for change in ("set optional", "type references Shop | Bin"):
             self.tries("bad_ends", f"alter table Knows add from x to y, alter column x {change}")
+            self.tries("bad_ends", f"alter table Knows add from x to y, alter column x {change}; select n from Shop; alter table Knows drop from x to y")
+            self.tries(None, f"alter table Knows add from x to y, alter column x {change}, drop from x to y")
             self.tries(None, f"alter table Knows add from x to y, drop from x to y, alter column x {change}")
         self.tries("bad_ends", "alter table Knows add between x and y, alter column x type references Bin")
+        self.tries(None, "alter table Knows add between x and y, alter column x type references Bin, alter column y type references Bin")
+        self.tries(None, "alter table Knows add from x to y, alter column x set optional, alter column x drop optional")
 
     def test_enum_types(self):
         self.tries(None, "alter type Status add value 'lost'", ROW.replace("open", "lost"))
@@ -207,6 +231,10 @@ class StructureReadings:
         self.tries("duplicate_name", "alter table Shop add constraint r unique (n), add constraint r check (n > 0)")
         self.tries(None, "alter table Shop add constraint r unique (n); alter table Bin add constraint r unique (n)")
         self.tries(None, "alter table Item add constraint r unique (n, c), drop unique (c, n), add constraint r check (n > 0), drop check (( n>0 ))")
+        for rule in ("unique (n)", "check (n > 0)"):
+            start = f"alter table Shop add {rule}", f"alter table Shop add constraint r {rule}, drop {rule}"
+            self.tries(None, *start, "alter table Shop drop constraint r")
+            self.tries("unknown_rule", *start, f"alter table Shop drop {rule}, drop {rule}")
 
     def test_drop_nothing(self):
         for change in ("alter column n drop default", "alter column n drop optional", "alter column r set optional", "alter column b drop inverse"):
@@ -221,7 +249,7 @@ class StructureReadings:
         self.tries(None, "alter table Item add named by t, drop named by t, add named by n")
         self.tries("bad_rule", "alter table Item add named by t, add named by n")
         self.tries(None, "alter table Item add named by j")
-        for ask in ("alter table Item drop named by n", "alter table Item add named by t, drop named by n", "alter table Item add named by id",
+        for ask in ("alter table Item drop named by n", "alter table Item drop named by nothing", "alter table Item add named by t, drop named by n", "alter table Item add named by id",
                     "create table New (n int, named by n, named by n)", "create table New (n int, named by n); alter table New add named by n"):
             self.tries("bad_rule", ask)
         self.tries(None, "create table New (named by j, n int, j json optional); alter table New drop named by j")
@@ -248,6 +276,11 @@ class StructureReadings:
                                    (f"{shop}add check (n > 1); {item}{check}", "check_failed", "Shop")):
             self.assertEqual(self.misfits(code, *two, asked).get("table"), table, asked)
         self.tries("loses_data", *two, f"{item}{empty}, {clash}, {unfit}, {check}; {shop}add column m int, drop column n")
+        self.tries(None, *two, "alter table Item drop column n, rename to Thing; drop table Thing with data")
+        self.tries("loses_data", *two, "alter table Item drop column n; select n from Shop; drop table Item with data")
+        for changes, field in (("add column e int optional, add column g int, alter column e drop optional", "'g'"),
+                               ("add column e int optional, alter column e drop optional, add column g int", "'e'")):
+            self.assertIn(field, self.tries("not_empty", *two, item + changes)["error"]["message"])
 
     def test_built_again(self):
         rows = [f"insert into Knows set id = '019b0000-0000-7000-8000-00000000000{x + 2 * y}', x = one(Shop where n = {x}), y = one(Shop where n = {y}), k = {k}" for x, y, k in ((1, 2, 1), (2, 1, 2), (1, 1, 1))]
