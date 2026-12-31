@@ -192,7 +192,7 @@ MISTAKES = [
     ("a write that ran out of time can never be sent again", "hemolith/run/run.blood",
      "if e.kind is .Storage(_) | .TimeLimit | .Stopped {", "if e.kind is .Storage(_) | .Stopped {", ("again.py",)),
     ("a write that ran out of time still happens", "hemolith/run/run.blood",
-     "                give_up(true)?\n                fail e\n", "                save(ready, .None, Cutoff {})?\n                fail e\n", ("again.py",)),
+     "                give_up(true)?\n                fail e\n", "                save(ready, std.Map.new(), .None, Cutoff {})?\n                fail e\n", ("again.py",)),
     ("a write with an ID says that it only reads", E + "answer.blood",
      "        if asked.work.once is .Some(once) { return write_once(", "        answer.set_only_reads()\n        if asked.work.once is .Some(once) { return write_once(",
      ("leaving.py", "--clients", "16")),

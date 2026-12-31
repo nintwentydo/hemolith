@@ -523,6 +523,7 @@ priv fn has_replies(first: str) -> bool {
 priv fn changes(first: str) -> bool {
     has_replies(first) || first == "flush" || first == "change" || first == "open" || first == "undo" || first == "unsure" || first == "full" || first == "empty"
         || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "shut" || first == "hold" || first == "files"
+        || first == "hang"
 }
 
 /// The write queries, in the order that a real one works in.

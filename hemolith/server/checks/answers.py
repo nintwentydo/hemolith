@@ -475,7 +475,7 @@ def only_reading(server):
     c.ask("add 5")
     before = c.value("total")
     for start in ("", "select "):
-        for query in ("add 1", "fill 1 100", "pad 1 1", "refuse", "clash 1", "flush 1 1 works", "change 0", "open 1 late", "empty", "table T", "drop Order", "disk n"):
+        for query in ("add 1", "fill 1 100", "pad 1 1", "refuse", "clash 1", "flush 1 1 works", "change 0", "open 1 late", "empty", "table T", "drop Order", "disk n", "hang run"):
             for write_id in (None, v7()):
                 more = {"write_id": write_id} if write_id else {}
                 body = json.dumps({"database": "shop", "query": start + query, "read_only": True, **more})
