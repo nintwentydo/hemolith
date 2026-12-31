@@ -236,16 +236,16 @@ priv fn refuse_change(mut c: Checker, a: Asking, e: hemolith.schema.Error) -> St
 /// Reading the commands has just stopped at one that's wrong in itself. A command before it can be wrong too,
 /// and only the schema package knows, so it's asked about the ones that were read. The first one is what
 /// the refusal is about.
-priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop needs { std.sys.Clock } {
+priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop {
     // If it stopped because it ran out of time or work, there's none left to look for anything else.
     if c.problem is .Some(why) { if why.kind is .WorkLimit | .TimeLimit | .Stopped { return stop } }
     // The first problem that's written down stays, so this one is put aside. If looking is too much, that's the refusal. Nobody knows then
     // whether this command is the first that's wrong.
     let found: Option<Error> = .None
     std.mem.swap(mut c.problem, mut found)
+    // The request is refused whatever this finds, so what it used doesn't have to be counted.
     let left = names_left(c)
     let earlier = hemolith.schema.first_refused(q.everything, a.changes, q.now, mut left)
-    count_names(mut c, left) catch { late => return late }
     let .Some(e) = earlier else {
         c.problem = move found
         return stop
