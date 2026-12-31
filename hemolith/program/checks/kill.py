@@ -99,6 +99,8 @@ class Writer:
             self.is_cut_off = True
             return "maybe", None
         if got.endswith(b'"complete":true}'):
+            if self.database not in failing and away:
+                self.counts["done while the other database was away"] += 1
             return "yes", got
         try:
             error = json.loads(got)["error"]
@@ -106,11 +108,11 @@ class Writer:
             self.is_cut_off = True
             return "maybe", None
         self.counts[error["code"]] += 1
-        if self.database in failing and (error["code"] == "database_unavailable" or error["maybe_done"]):
+        if self.database in failing and error["code"] in ("database_unavailable", "database_stopped", "maybe_saved"):
             self.is_away = True
             if error["code"] == "database_unavailable" and "Send it again" not in error["message"]:
                 problem(f"writer {self.w} was told that a passing problem is for good: {error}")
-        elif error["code"] not in ("stopping", "too_busy", "too_many_connections"):
+        elif error["code"] != "stopping":
             problem(f"writer {self.w} got {status} {error}")
         return ("maybe" if error["maybe_done"] else "no"), None
 
@@ -213,6 +215,8 @@ class Writer:
     def come_back(self, client):
         """The disk failed under this database, and the server didn't stop. Everything still has to be as it was promised."""
         started = time.monotonic()
+        if self.is_away:
+            away.add(self.w)
         while True:
             try:
                 self.check(client)
@@ -224,6 +228,7 @@ class Writer:
         if self.is_away:
             self.waits.append(time.monotonic() - started)
         self.is_away = False
+        away.discard(self.w)
         self.send_again(client)
 
     def run(self, server, ending):
@@ -286,6 +291,7 @@ def fail_now_and_then(server, ending, rng):
 
 
 fails = [0]
+away = set()  # the writers whose database is away because its disk failed
 
 
 def read_until_away(server, seen, ending, rng):
@@ -332,6 +338,9 @@ def main():
     writers = [Writer(w, seed, seen) for w in range(given.clients)]
     endings = collections.Counter()
     with Real(program, DATABASES, plug=given.plug or given.fail, log_mb=given.log_mb) as server:
+        if server.plug:
+            # On a fast disk, hardly any kill strikes between a write and its answer, and that's the moment that matters.
+            server.env["PLUG_SLOW"] = f"4 {server.data}"
         server.start()
         c = server.client()
         for database in DATABASES:
@@ -343,6 +352,7 @@ def main():
         while not is_last and len(problems) < 20:
             is_last = time.monotonic() >= until
             ending = threading.Event()
+            away.clear()
             threads = [threading.Thread(target=w.run, args=(server, ending)) for w in writers]
             threads += [threading.Thread(target=read, args=(server, seen, ending, random.Random(rng.random()))) for _ in range(2)]
             if given.fail:
@@ -391,7 +401,9 @@ def main():
         c.close()
         server.stop()
     if given.plug:
-        print(f"{server.sectors_lost} sectors that weren't flushed were taken away")
+        print(f"{server.sectors_lost} sectors and names that weren't flushed were taken away")
+        if server.sectors_lost < 100:
+            problem("the power cuts took hardly anything away, so this shows nothing")
     waits = sorted(t for w in writers for t in w.waits)
     if given.fail:
         print(f"{fails[0]} flushes failed. Clients waited {waits[len(waits) // 2]:.2f} s for the database, or {waits[-1]:.2f} s at most." if waits else "No flush failed.")
@@ -401,7 +413,9 @@ def main():
     print(f"seed {seed}: {sum(endings.values())} endings ({', '.join(f'{n} {k}' for k, n in endings.items())})")
     print("  " + ", ".join(f"{k}: {n}" for k, n in sorted(counts.items())))
     if not counts["maybe, and it was there"] or not counts["sent again with no answer before"]:
-        print("  Too few kills struck in the middle of a write for this to say much. Run it for longer.")
+        problem("no kill struck in the middle of a write, so this shows nothing. Run it for longer")
+    if given.fail and not counts["done while the other database was away"]:
+        problem("while one database was away, nothing was written to the other one")
     if problems:
         sys.exit(f"{len(problems)} problems")
     print("Every promise was kept.")

@@ -27,9 +27,10 @@ HERE = Path(__file__).resolve().parent
 # Codes that only a request over HTTP can get, beside the ones in hemolith/conform/codes.json.
 OVER_HTTP = {"overflow": "bad_value", "bad_utf8": "bad_value"}
 
-# Questions that can't get the same answer over HTTP, and why. They still have to fail in just the way they're expected to.
+# Questions that can't get the same answer over HTTP, and why. They still have to fail in just the way they're expected to. The rest of
+# such a question isn't asked, and `params.py` asks the same things in the way that HTTP has for them.
 DIFFERENT = {
-    "A JSON number keeps its minus, however it's sent": ("it has {", "It sends one -0.0 to a JSON field and a float. Over HTTP a plain -0.0 is an exact decimal, "
+    "A JSON number keeps its minus, however it's sent": (r'it has \{"id": "[0-9a-f-]{36}", "n": 1, "j": 0\.0, "f": 0\.0\}\.$', "It sends one -0.0 to a JSON field and a float. Over HTTP a plain -0.0 is an exact decimal, "
                                                          "which has no minus zero. An app that wants the minus sends {\"json\": -0.0}, and gets it back."),
     "Set a reference from a parameter with a table and an ID": ("The parameter 'odd' isn't a valid id", "It sends an object that only looks like a table and an ID to a JSON "
                                                                "field. Over HTTP that form is always a row, and an app that means JSON says so with {\"json\": …}."),
@@ -76,7 +77,7 @@ def marks(name, said):
         if f"=== {title}\n" not in (WORKSPACE / f"conformance/questions/{name}.txt").read_text():
             continue
         part = re.search(rf"^✗ {re.escape(title)}\n.*?(?=^✗ |^\d+ passed)", said, re.M | re.S)
-        if part and how in part[0]:
+        if part and re.search(how, part[0], re.M):
             found.update(failed=-1, different=1)
             print(f"  Different over HTTP, as expected: {title}\n    {why}")
         elif not part:

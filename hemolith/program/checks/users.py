@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Makes the disk under the users and the list of databases fail, while someone changes them. Then the server ends, and starts again.
+"""Makes the disk under the users, the list of databases or the databases themselves fail, while someone changes them. Then the server
+ends, and starts again.
 
     python3 hemolith/program/checks/users.py [--program HEMOLITH] [--seconds 40] [--at-once 4] [--seed N] [--only WORDS]
 
   answers     This keeps every state that the server's answers leave possible. "Done" and "there's no such user" both rule some out,
               and "nobody knows whether it was saved" adds one. After each ending, what's there has to be one of them: the names,
-              and that the password it should have works. A disk that failed for a while must never leave a server that doesn't start.
+              and that the password it should have works. A disk that failed for a while must never leave a server that doesn't start,
+              nor a database that's on the list and can't be used. While only the users' disk fails, another database goes on.
   no rush     A disk that fails for a moment is given time. Everyone who asks meanwhile is refused, and that must not use up the
               openings that a small database gets, because after those only a new start helps.
   given up    When a disk has failed too often, the server refuses to go on by itself. It has to say what to do, and that has to work.
@@ -69,6 +71,7 @@ class Known:
 
     def __init__(self):
         self.possible, self.story, self.counts, self.passwords = {(frozenset(), frozenset())}, [], collections.Counter(), 0
+        self.rows, self.maybe_rows = 0, 0  # in `shop`, which nobody makes or removes
 
     def note(self, what):
         self.story.append(what)
@@ -111,12 +114,32 @@ class Known:
     def look(self, client, surely=False):
         try:
             users = frozenset(u["name"] for u in client.manage("list_users")["users"]) - {"ann"}
-            databases = frozenset(client.manage("list_databases")["databases"])
+            databases = frozenset(client.manage("list_databases")["databases"]) - {"shop"}
         except Refused as e:
             need(e.code in ("not_saved", "management_busy") and not e.maybe_done and not surely, f"listing: {e}")
             self.counts["refused"] += 1
             return
         self.only([s for s in self.possible if frozenset(n for n, _ in s[0]) == users and s[1] == databases], f"the lists: {sorted(users)} and {sorted(databases)}")
+
+    def write_in_shop(self, client, may_fail):
+        try:
+            client.ask("insert into T set n = 1")
+            self.rows += 1
+            self.counts["rows in shop"] += 1
+        except Refused as e:
+            need(may_fail and e.code in ("database_unavailable", "database_stopped", "maybe_saved"), f"a write in a database whose disk works: {e}")
+            self.maybe_rows += e.maybe_done
+
+    def use_databases(self, client):
+        """After a start on a disk that works, each database on the list can be used."""
+        got = client.value("select count(*) as n from T")
+        need(self.rows <= got <= self.rows + self.maybe_rows, f"shop has {got} rows. {self.rows} writes were done, and nobody knew about {self.maybe_rows}.")
+        self.rows, self.maybe_rows = got, 0
+        for name in sorted(set(client.manage("list_databases")["databases"]) - {"shop"}):
+            table = f"T{time.monotonic_ns()}"
+            client.ask(f"create table {table} (n int); insert into {table} set n = 7", database=name)
+            need(client.value(f"select n from {table}", database=name) == 7, f"{name} doesn't keep a row")
+            self.counts["databases used"] += 1
 
     def try_passwords(self, port):
         """Which of a user's possible passwords works says which state this is."""
@@ -134,20 +157,25 @@ def a_day(server, known, rng):
     client = server.client()
     known.look(client, surely=True)
     known.try_passwords(server.port)
+    known.use_databases(client)
     known.note("— a new start")
     length = rng.randrange(6, 26)
     breaks, mends = rng.randrange(1, length), rng.randrange(2, length + 12)
+    # These say which files and folders the failing flushes are of. The second is where every database's folder is.
+    where = rng.choice(["users"] * 3 + ["databases"] * 2)
     for i in range(length):
         if i == breaks:
             odds = rng.choice([50, 90, 100, 100])
-            server.fail_flush("/users/", lose=rng.random() < 0.5, always=odds)
-            known.note(f"— {odds} in 100 flushes fail")
+            server.fail_flush(f"{server.data}/{where}", lose=rng.random() < 0.5, always=odds)
+            known.counts[f"{where} failed"] += 1
+            known.note(f"— {odds} in 100 flushes in {where} fail")
         if i == mends:
             server.mend()
             known.note("— the disk works again")
         if i > breaks and rng.random() < 0.2:
             time.sleep(rng.random() * 0.7)
         known.change(client, rng) if rng.random() < 0.85 else known.look(client)
+        known.write_in_shop(client, where == "databases" and i >= breaks)
     how = rng.choice(["kill", "plug", "stop"])
     if how != "stop" and rng.random() < 0.5:
         # So that a disk that works again only by now makes no difference to what the server said before.
@@ -168,8 +196,11 @@ def answers(program, seconds, at_once, seed):
 
     def one(number):
         rng, known, days = random.Random(seed * 1000 + number), Known(), 0
-        with Real(program, (), plug=True) as server:
+        with Real(program, plug=True) as server:
             server.env["PLUG_SEED"] = str(seed * 1000 + number)
+            server.start()
+            server.client().ask("create table T (n int)")
+            server.stop()
             try:
                 while time.monotonic() < until:
                     a_day(server, known, rng)
@@ -184,7 +215,7 @@ def answers(program, seconds, at_once, seed):
         for job in [pool.submit(one, n) for n in range(at_once)]:
             counts += job.result()
     print(f"  {dict(counts)}")
-    for what in ("nobody knew", "refused", "done", "kill", "plug", "stop"):
+    for what in ("nobody knew", "refused", "done", "kill", "plug", "stop", "rows in shop", "databases used", "users failed", "databases failed"):
         need(counts[what] > 0, f"this never happened: {what}")
 
 

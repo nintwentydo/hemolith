@@ -17,7 +17,7 @@ from pathlib import Path
 
 HEAD = struct.Struct("<IIQQQ")
 SECTOR = 512
-WRITE, FLUSH, SIZE, MADE, RENAMED, REMOVED, ZEROS = range(1, 8)
+WRITE, FLUSH, SIZE, MADE, RENAMED, REMOVED, ZEROS, CUT, NEVER = range(1, 10)
 Change = collections.namedtuple("Change", "at kind path offset rest file")
 
 
@@ -47,6 +47,15 @@ def steps(journal):
         return max((number for *_, number in records(f)), default=0)
 
 
+def copy_of(kept):
+    """A removed file that undoing may change and give back its name. One journal can be undone in several ways, each from the same file."""
+    copy = f"{kept}.now"
+    if os.path.exists(copy):
+        os.unlink(copy)
+    shutil.copyfile(kept, copy)
+    return copy
+
+
 def read_journal(journal):
     """What wasn't flushed: the changes to each file's contents, and to the names in each folder. Oldest first."""
     ids, next_id = {}, 0  # what file each path is, now
@@ -54,7 +63,10 @@ def read_journal(journal):
     kept, kept_names = collections.Counter(), collections.Counter()
     last_path = {}
     with open(journal, "rb") as f:
-        for at, kind, path, offset, rest, length, _ in records(f):
+        never = {number for _, kind, *_, number in records(f) if kind == NEVER}
+        for at, kind, path, offset, rest, length, number in records(f):
+            if kind == NEVER or kind in (MADE, RENAMED, REMOVED) and number in never:
+                continue
             if path not in ids:
                 ids[path] = next_id = next_id + 1
                 last_path[next_id] = path
@@ -64,7 +76,7 @@ def read_journal(journal):
                 kept[file] = max(kept[file], offset)
                 kept_names[path] = max(kept_names[path], offset)
                 continue
-            if kind in (WRITE, ZEROS):
+            if kind in (WRITE, ZEROS, CUT):
                 contents[file].append(Change(at, WRITE, path, offset, (rest, length, kind), file))
                 continue
             if kind == SIZE:
@@ -72,6 +84,8 @@ def read_journal(journal):
                 continue
             f.seek(rest)
             text = f.read(length).decode()
+            if kind == REMOVED and text:
+                text = copy_of(text)
             names[folder].append(Change(at, kind, path, 0, text, file))
             if kind == RENAMED:
                 ids[text] = ids.pop(path)
@@ -87,7 +101,7 @@ def read_journal(journal):
                     if c.kind == WRITE:
                         f.seek(c.rest[0])
                         old = f.read(c.rest[1])
-                        changes[i] = c._replace(rest=old if c.rest[2] == WRITE else bytes(struct.unpack("<Q", old)[0]))
+                        changes[i] = c._replace(rest=old if c.rest[2] != ZEROS else bytes(struct.unpack("<Q", old)[0]))
                 left[last_path[file]] = changes
     return left, {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}
 
@@ -122,7 +136,7 @@ def undo_name(c):
     elif c.kind == RENAMED and os.path.exists(c.rest):
         os.rename(c.rest, c.path)
     elif c.kind == REMOVED and os.path.isdir(os.path.dirname(c.path)) and not os.path.exists(c.path):
-        os.link(c.rest, c.path) if c.rest else os.mkdir(c.path)
+        os.rename(c.rest, c.path) if c.rest else os.mkdir(c.path)
 
 
 def pull(journal, rng, how=None):

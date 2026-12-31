@@ -193,8 +193,15 @@ class Target:
             for id, is_missing in self.ask_server(f"select id, {f} is null as m from {name}")["rows"]:
                 found[id][f] = None if is_missing else self.target(name, f, table.fields[f], id)
         if ends:
+            ways = {id: [] for id in found}
             for id, start, end in self.ask_server(f"select first.id as link, start.id as a, end.id as b from paths({name}, 1)")["rows"]:
-                found[id] |= dict(zip(ends, (start, end)))
+                ways[id].append((start, end))
+            for id, seen in ways.items():
+                # Each link can be followed from both ends, and the two ways have to agree.
+                there = seen[0] if seen else (None, None)
+                if sorted(seen) != sorted({there, there[::-1]}):
+                    raise ValueError(f"the link {id} in {name} can be followed these ways: {seen}")
+                found[id] |= dict(zip(ends, there))
         return list(found.values())
 
     def target(self, name, f, field, id):
