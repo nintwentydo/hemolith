@@ -163,6 +163,7 @@ MISTAKES = [
       "    let tree = newest.tree(name) catch { e => fail page_fault(e) }\n    tree.part_onto(")),
     ("only half of a scan's buffer counts towards the memory of its request", ROWS,
      ("../run/loops.blood", "    let size = s.batch.bytes.len() + s.batch.len()", "    let size = s.batch.bytes.len() / 2 + s.batch.len()")),
+    ("the memory of a request counts 32 bytes for a row that takes 40", ROWS, ("../run/loops.blood", "priv const ROW_EXTRA: u64 = 40", "priv const ROW_EXTRA: u64 = 32")),
 
     # Keys and older rows
     ("a key can be longer than the store takes", ROWS, (ENTRIES, "    if key > hemolith.pages.MAX_KEY { fail", "    if key > hemolith.pages.MAX_KEY * 2 { fail")),

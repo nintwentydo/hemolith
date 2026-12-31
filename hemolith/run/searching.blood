@@ -271,7 +271,7 @@ priv const MOST_WORD_ENTRIES: u64 = 2_000_000
 
 /// What each entry takes while rows are being found: twice its row number, how many times it has the word,
 /// and what [[count_buffers]] counts.
-priv const WORD_ENTRY_BYTES: u64 = 24 + ROW_EXTRA
+priv const WORD_ENTRY_BYTES: u64 = 24 + NUMBER_EXTRA
 
 /// Fills a loop with the numbers of the rows that have a filter's words, oldest first. Gives false if looking
 /// at every row is no more work.

@@ -180,6 +180,11 @@ test "the memory limit counts every buffer of rows" {
     }
 }
 
+test "the memory limit counts everything that a batch holds for a row" {
+    // If this fails, a batch holds more for each row than before, so change ROW_EXTRA to match.
+    assert std.mem.size_of<RowHead>() == ROW_EXTRA
+}
+
 /// The least memory that a request can do with, give or take a hundred bytes.
 priv fn least_memory(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let (low, high) = (0u64, PLENTY.memory)
