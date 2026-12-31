@@ -626,6 +626,38 @@ def gone_holds_nothing(server, ann):
                     s.close()
 
 
+def leaves_before_the_save(server, ann):
+    """A write isn't saved if its client leaves after it began and before it's saved, however short that is.
+
+    The write looks for its client, works for 40 ms, and looks again. So a client that has left within 40 ms of sending it has always
+    gone before that second look."""
+    ways, ms, asked, in_time = (lambda s: s.close(), reset, lambda s: s.shutdown(socket.SHUT_WR)), 40, 0, 0
+    before = int(server.client().value("total"))
+    for _ in range(6):
+        lines, group = len(re.findall(" request=", server.log())), []
+        for n in range(12):
+            s, more = connect(server.port), {"write_id": v7()} if n % 2 else {}
+            group.append((s, time.monotonic(), ways[n % 3]))
+            s.sendall(post(ann, query(f"add 1 {ms}", **more)))
+        # Long enough for most of them to begin.
+        time.sleep(0.01)
+        for s, sent, leave in group:
+            leave(s)
+            in_time += time.monotonic() - sent < ms / 1000
+        asked += len(group)
+        until = time.monotonic() + 10
+        while len(re.findall(" request=", server.log())) < lines + len(group):
+            expect(time.monotonic() < until, "a write never ended")
+            time.sleep(0.01)
+        for s, _, _ in group:
+            s.close()
+    saved = int(server.client().value("total")) - before
+    expect(in_time >= asked / 3, f"only {in_time} of {asked} clients left in time, so this shows nothing")
+    expect(saved <= asked - in_time, f"{saved} of {asked} writes were saved, and {in_time} clients had left before that was decided")
+    left = server.log().count(" code=client_left ")
+    expect(left == asked - saved, f"{asked - saved} writes weren't saved, and the log says of {left} that the client left")
+
+
 def ask_echo(ann, n, *extra):
     return post(ann, b'{"database":"shop","query":"echo","parameters":{"n":%d}}' % n, *extra)
 
@@ -1739,6 +1771,7 @@ SLOW_ATTACKS = [
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
     ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
+    ("a client that leaves before the save", leaves_before_the_save, {"idle_time_ms": 60_000}, 0),
     ("requests sent early", sent_early, {"idle_time_ms": 60_000}, 0),
     ("sent early while it stops", early_and_stopping, {"idle_time_ms": 60_000}, 1),
     ("the biggest body in chunks", biggest_body_in_chunks, {}, 0),

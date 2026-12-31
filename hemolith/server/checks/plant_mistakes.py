@@ -543,13 +543,17 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
     ("only the first request's memory goes back", S + "heap.blood", "!shared.leftovers.swap(false, .AcqRel) { return }", "!shared.leftovers.swap(false, .AcqRel) || trimmed_at > 0 { return }", attack("memory comes back")),
     ("memory goes back to the machine all the time", S + "heap.blood", "TRIM_PAUSE_NS: u64 = 1_000_000_000", "TRIM_PAUSE_NS: u64 = 0", BLOOD_SERVER),
 
-    # Waiting for the next request
+    # Waiting for the next request, and looking whether the client is still there
     ("a request that has arrived already waits like any other", S + "connection.blood",
      "    if c.rx.is_empty() && receive_next(", "    if receive_next(", attack("requests sent early")),
     ("a server that's stopping waits before it reads", S + "socket.blood",
      "if c.answered && phase(shared) < FINISHING && !wait(", "if c.answered && !wait(", BLOOD_SOCKET),
     ("the first request on a connection waits before it's read", S + "socket.blood",
      "if c.answered && phase(shared) < FINISHING && !wait(", "if phase(shared) < FINISHING && !wait(", BLOOD_SOCKET),
+    ("nobody looks at a quick write's client again before it's saved", S + "run.blood",
+     "if !a.only_reads() || now >= s.next_look {", "if now >= s.next_look {", attack("a client that leaves before the save")),
+    ("an answer counts as one that only reads until someone says otherwise", W + "writer.blood",
+     "only_reads: false,", "only_reads: true,", BLOOD_WIRE),
 
     # What the client is told
     ("the biggest body is told to try again for ever", S + "settings.blood",

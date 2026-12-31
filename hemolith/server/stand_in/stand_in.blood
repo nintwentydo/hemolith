@@ -34,6 +34,7 @@
 /// | `late MS N` | waits without looking at the time limit, then N rows |
 /// | `read MS PADDING` | really uses the memory that was set aside for its text, and waits, then says which path it came to and how much that was |
 /// | `add N` | adds N to a total, and gives the total. This and the next three need `add` on table 1. |
+/// | `add N MS` | the same. It looks at whether its client is there, works for MS without another look, and looks once more before it saves |
 /// | `fill N MOST` | the same, but it's refused if the total would go over MOST. It works this out before it looks for an earlier reply. |
 /// | `refuse` | always refused |
 /// | `clash N` | finishes its answer, then can't save it |
@@ -322,6 +323,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     let first = word(words, 0)
     // Before anything runs. One that can be sent again has to look for its first reply too, so `write` does it.
     if request.read_only && changes(first) && (work.once.is_none() || !has_replies(first)) { fail hemolith.wire.not_read_only() }
+    if !changes(first) { answer.set_only_reads() }
     if first == "echo" { echo(request.parameters, mut answer)? }
     else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
     else if first == "who" {
@@ -383,6 +385,10 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
         one_text(mut answer, "path", "${if kind == .Query { "query" } else { "structure" }} ${pieces.len() * 65_536}")?
     }
     else if has_replies(first) {
+        if first == "add" && words.len() > 2 {
+            tell(send(mut answer))?
+            std.sys.Clock.sleep(std.time.millis(number(words, 2)?.to_i64()))
+        }
         let written = kept.with() { k => k.book.with() { mut book => try write(mut book, work, database, words, mut answer, send) } }
         written?
         return

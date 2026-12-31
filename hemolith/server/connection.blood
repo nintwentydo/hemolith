@@ -68,7 +68,7 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
     let whole = false
     let ready = try prepare(fd, mut c, started, mut room, mut whole, mut head_only, mut outcome, shared)
     match move ready {
-        .Ok(.Run(p)) => run_request(fd, mut c, move p, mut room, mut outcome, shared),
+        .Ok(.Run(p)) => run_request(fd, mut c, move p, started, mut room, mut outcome, shared),
         .Ok(.Manage(p)) => run_managing(fd, mut c, move p, mut room, mut outcome, shared),
         .Ok(.Health) => {
             let body: str = "{\"status\":\"up\"}"

@@ -161,3 +161,10 @@ test "values take no memory of their own" {
     // `value.push_float` makes one short-lived text for each float, and nothing else takes any.
     if took > 100 { std.test.fail_msg("$took allocations for 100 rows") }
 }
+
+test "an answer is for a request that may change something, until someone says that it only reads" {
+    let w = AnswerWriter.new()
+    assert !w.only_reads()
+    w.set_only_reads()
+    assert w.only_reads()
+}

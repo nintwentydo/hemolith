@@ -60,6 +60,10 @@ pub shareable service Database {
     /// to `read_request`, `change_request` and `change_request_once` as their `may`. Never ask the users and
     /// roles again, not even for a new try, or one request could mix old permissions with new ones.
     ///
+    /// **If the request surely changes nothing, call `answer.set_only_reads()` before the first `send`.** Then `send` first looks
+    /// whether the client has left 50 ms after the request began, and every 50 ms from there. Otherwise it looks each time it's
+    /// called, so a write whose client has gone by the last `send` isn't saved. Each look is a call to Linux.
+    ///
     /// **Call `send` after each batch of rows, and at least every 100 ms while there are no rows.** It
     /// costs about as much as reading a clock when there's nothing to do. It sends what's ready once
     /// there's enough of it, and waits if the client reads slowly. If it gives back an error, undo

@@ -120,6 +120,7 @@ priv fn try_once(m: hemolith.tables.Moment, asked: Asked, mut known: hemolith.ru
         let .Some(request) = asked.request else { fail asked.refusal.clone() ?? never() }
         let q = question(asked, request)
         if asked.changes { return write(asked, q, mut known, mut answer, send)? }
+        answer.set_only_reads()
         let found = hemolith.run.read_request(q, mut known, { need => may(asked, need) }) catch { e => fail refuse(asked, e) }
         write_rows(found, mut answer, send)?
         answer.finish()?
