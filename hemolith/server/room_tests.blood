@@ -21,6 +21,13 @@ test "a body counts for more than its bytes, and most of all when it's full of s
     assert body_cost(std.u64.MAX) == std.u64.MAX
 }
 
+test "names count for more than the parameters they could be, and never for more than one JSON value can have" {
+    assert names_cost(0) == 0 && names_cost(10_000) == 0
+    assert names_cost(10_001) == 72
+    assert names_cost(110_000) == 7_200_000
+    assert names_cost(std.u64.MAX) == 174_762 * 72
+}
+
 test "each place is given out once, the lowest free one first" {
     for n in [1u64, 5, 63, 64, 65, 130] {
         let places = all_places(n)
