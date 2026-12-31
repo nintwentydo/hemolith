@@ -1,0 +1,108 @@
+/// Which root slot to write next, and writing it.
+///
+/// A root says where everything is, so the newest one that's safe must never be lost. Linux doesn't help much with that. After a flush
+/// has failed, it can go on showing a root that never reached the disk, and the next flush says that all is well. So this goes by what it
+/// has written itself since the database was opened, and never reads a slot again.
+///
+/// README.md has the whole rule and why it's enough.
+namespace hemolith.store
+
+/// How much higher the numbers of the next opening are. Then no root from an earlier one can have the same number as a new one, not even
+/// one that nobody could read when the database was opened.
+///
+/// Saving more roots than this in one go does no harm. The numbers only have to go up.
+const NEW_OPENING: u64 = 1u64 << 32
+
+/// What this run of the database knows about one slot.
+enum Slot {
+    /// There's no root in it that makes sense.
+    Free,
+    Has { root: hemolith.pages.SavedRoot },
+    /// The disk couldn't read it when the database was opened. It may have a root that's newer than all the others.
+    Unreadable,
+    /// It couldn't be written or flushed. Nothing can say what's in it now, so it isn't used again until the database is closed.
+    Failed,
+}
+
+struct Roots {
+    slots: Vec<Slot>,
+    /// Until the database is open, another slot can take the place of one that fails. After that it has to stop.
+    is_opening: bool,
+}
+
+/// The slot to save the next root in, if there's one left.
+///
+/// Two that hold the newest roots are always left alone. Of the others, one without a root goes first, and then the one with the oldest.
+///
+/// Before all of those comes one that couldn't be read, as soon as it can't matter any more what's in it. Until then it may have one of the
+/// two newest, so it's left alone too.
+fn Roots.next(r: Roots) -> Option<u64> {
+    let first = r.newest_but(.None)
+    let second = r.newest_but(first)
+    if first is .Some(a) && second is .Some(b) && r.are_enough(a, b) {
+        for i in 0u64..r.slots.len() { if r.slots[i] is .Unreadable { return .Some(i) } }
+    }
+    let best: Option<u64> = .None
+    let lowest = std.u64.MAX
+    for i in 0u64..r.slots.len() {
+        if first == .Some(i) || second == .Some(i) { continue }
+        match r.slots[i] {
+            .Free => return .Some(i),
+            .Has { root } => if root.generation < lowest { best = .Some(i); lowest = root.generation },
+            .Unreadable | .Failed => {},
+        }
+    }
+    best
+}
+
+/// The slot with the newest root, without looking at slot `but`.
+fn Roots.newest_but(r: Roots, but: Option<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let highest: u64 = 0
+    for i in 0u64..r.slots.len() {
+        if r.slots[i] is .Has { root } && but != .Some(i) && (best.is_none() || root.generation > highest) { best = .Some(i); highest = root.generation }
+    }
+    best
+}
+
+/// Whether the two newest roots that we know of can do without one that couldn't be read. That's so if they're less than one opening apart,
+/// or if `first` is what a new opening made of `second`: the same root, with a number that's exactly one opening higher.
+priv fn Roots.are_enough(r: Roots, first: u64, second: u64) -> bool {
+    let .Has { root: a } = r.slots[first] else { return false }
+    let .Has { root: b } = r.slots[second] else { return false }
+    let between = a.generation - b.generation
+    between < NEW_OPENING || (between == NEW_OPENING && a.number == b.number && a.names == b.names && a.map == b.map && a.pages == b.pages && a.extra == b.extra)
+}
+
+/// Saves a root in this many slots, each flushed before the next. Every page it needs has to be safe already. The caller has `flush_turn`,
+/// or nobody else is here.
+fn Core.save_in_slots(s: Core, root: hemolith.pages.SavedRoot, copies: u64) needs { std.sys.Fs } fails { Error } {
+    // Opening the database again would find that these numbers make no sense, so it's better to stop before that.
+    if root.generation > hemolith.pages.MOST || root.number > hemolith.pages.MOST { s.stop(); fail Error.BadRoot }
+    let left = copies
+    let why = Error.BadRoot
+    while left > 0 {
+        // It may have stopped since the last flush, and then nothing more is written.
+        if s.is_stopped() { fail Error.Stopped }
+        let (next, is_opening) = s.with_desk { mut d => (d.roots.next(), d.roots.is_opening) }
+        let .Some(slot) = next else { s.stop(); fail why }
+        let done = try s.save_in_slot(slot, root)
+        s.with_desk { mut d => d.roots.slots[slot] = if done.is_ok() { .Has { root: hemolith.pages.SavedRoot { extra: root.extra.clone(), ..root } } } else { .Failed } }
+        match done {
+            .Ok(_) => left -= 1,
+            .Err(e) => {
+                if !is_opening { s.stop(); fail e }
+                // Some file systems need new room even to write over something. Then it opens once somebody has made some.
+                why = if e is .Page { error } { write_error(error) } else { e }
+            },
+        }
+    }
+}
+
+/// Not `flush`, because that stops the store before `save_in_slots` could try another slot.
+priv fn Core.save_in_slot(s: Core, slot: u64, root: hemolith.pages.SavedRoot) needs { std.sys.Fs } fails { Error } {
+    // Pages are only counted once they've been written, so this flush covers all of these.
+    s.with_desk { mut d => d.unflushed = 0 }
+    hemolith.pages.write_slot(s.data, s.layout, slot, root) catch { e => fail page_error(e) }
+    std.sys.Fs.sync(s.data, .Stable) catch { e => fail Error.Disk { kind: e.kind } }
+}

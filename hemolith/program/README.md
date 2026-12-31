@@ -239,6 +239,8 @@ rm -r ~/hemolith-trial
 
 Everything in the folder can only be read by the user who ran `setup`. One program uses a folder at a time, so stop the server before you run any of the others. A second one is refused.
 
+**The folder has to be on ext4 or XFS.** Anywhere else, `setup`, `create-database`, `load` and `load-users` refuse, because nobody has tested what's left there after a disk has failed to save something. `allow_unproven_disk=1` at the end of any of them makes it go ahead. `serve` takes it too, for databases that are made over HTTP. It then warns about the disk each time it starts.
+
 `settings.blood` has every setting. The ones you're most likely to want:
 
 | Setting | If you leave it out | What it is |
@@ -291,7 +293,7 @@ A service manager has to allow for all that. With systemd and up to 20 databases
 
 One database in trouble doesn't stop the others.
 
-- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the server's log says why. The server tries again after 1, 10 and 60 seconds, then leaves it until the next start.
+- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the server's log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or files from another database, it doesn't try again.
 - **Its disk fails while it's running.** The server closes it and opens it again by itself. A write that was cut off gets an error with `"maybe_done": true`. Send it again with the same write ID to find out what happened. It won't happen twice.
 - **Its disk doesn't answer at all.** Linux can't tell a disk to give up, so a request that waits for it waits as long as the disk does, whatever its time limit. Those requests can hold 65 of the 86 places that requests run in, so the other databases carry on, as long as there are connections left for them. New requests to that database soon get `too_busy`. If the server starts while the disk of a database is like that, it waits 5 seconds for it, then runs without that database. Requests to it are refused with `database_unavailable`, and the log says that it's still being opened. Once the disk answers, the database opens by itself. If four or more databases are on that disk, a healthy one can take 10 seconds or more to open. If eight or more are, the healthy ones may have to wait until it answers.
 
@@ -299,17 +301,19 @@ The users, the roles and the list of databases are in a small database of their 
 
 If that disk fails just as you remove a database, the answer has `"maybe_done": true`, because nobody knows whether the removal was saved. Nobody can use that database until the server has found out. Then it's either there with everything in it, or gone.
 
-**If the disk keeps failing,** the server refuses to open a database at all, and says that changes keep failing to reach the disk. That's to protect what was saved. There's no way past it yet, so keep a copy of the folder.
+**If the disk keeps failing,** trying again does no harm on ext4 or XFS, however often a database fails to open. On any other file system [it can lose the database](../../docs/server.md#which-disks). The server tries by itself, at once the first time, so there you need backups. Once the disk works, the database opens with everything that was saved. If the server says that the start of the data file or the log is damaged, opening it could mean losing something without anyone knowing. That can also come from a place that the disk can't read just now, so start the server again before you restore a backup.
 
 **If you put back a copy of the folder,** put back all of it: `users` and `databases` together, both from the same time. The list of databases is in `users`, so an older `users` doesn't know the databases that were made after it. Then:
 
 - The server names every folder in `databases` that isn't on its list, each time it starts. It never uses one, deletes one or gives its number to a new database.
-- A database whose folder is from another one isn't opened, and neither is one whose folder is a mix of two. The log says which. So empty a folder before you copy another one there.
-- To get such a database back, stop the server and put back the `users` that goes with it.
+- A database whose folder or `data` file is from another one isn't opened. The log says which. **But nothing notices if only `log0` and `log1` are from another one,** and that ruins the database. So empty a folder before you copy another one there, and always copy all of it.
+- To get a database back that isn't on the list, stop the server and put back the `users` that goes with it. If its files are mixed up, put back a whole copy of the folder, `users` and `databases` together.
 
 **Removing a database only deletes files that the server made.** Whatever else is in its folder stays, and so does the folder. The log says what's left and where, and you can delete it yourself. That's also what happens if:
 
-- you moved the database, part of it, all of `databases` or `users` to another disk, and left a link. A copy of the server can have the same link, and still need the files.
-- a file is damaged at its start, so it doesn't look like the server's any more.
+- you moved something to another disk and left a link, and it was the database, part of it, all of `databases` or `users`, or a file in `users`. A copy of the server can have the same link, and still need the files.
+- the `data` file in there isn't this database's, such as one that you copied there from another. Then nothing in the folder goes, because the log files beside it could belong with it.
+- a log file is damaged at its start, so it doesn't look like the server's any more.
+- the disk can't read the start of a file. The server tries again at each start, and its log says so each time. Once you're sure that you don't need the database, delete its folder yourself.
 
 **Never give two servers the same files.** If you attach one disk or folder to both, the server can't tell, and removing a database from one takes it from the other too.

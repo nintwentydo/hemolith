@@ -20,7 +20,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from real import Real
+from real import ANY_DISK, Real
 
 STRUCTURE = """create table Place (name text unique, x int);
 create table Parcel (code text unique, note text, cost decimal(2), weight float optional, made timestamp, start references Place inverse leaving,
@@ -89,7 +89,7 @@ def main():
         for count in given.rows:
             export, data, second = base / "export", base / "data", base / "second"
             size = write_export(program, export, count, random.Random(count))
-            timed(front, "load", count, size, (program, "load", data, "shop", export))
+            timed(front, "load", count, size, (program, "load", data, "shop", export, ANY_DISK))
             timed(front, "export", count, size, (program, "export", data, "shop", second))
             for name in sorted(p.relative_to(export) for p in export.rglob("*.jsonl")):
                 # In pieces, because Linux counts this program's own peak of memory for each command it starts.

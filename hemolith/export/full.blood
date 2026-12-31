@@ -9,8 +9,10 @@ priv const MOST_PROBLEMS: u64 = 1
 ///
 /// The throwaway database goes in `work`, which can't be there yet and is removed at the end, with only the files that were made here. It
 /// takes about as much room as the real one, and only whoever runs this can read it.
-pub fn full_check(folder: str, work: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn full_check(folder: str, work: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     must_not_be_left(work, "a full check")?
+    // Nobody keeps this database, so any disk will do for it.
+    let options = hemolith.tables.Options { store: hemolith.store.Options { allow_unproven_disk: true, ..options.store.clone() }, ..options.clone() }
     let made: Vec<Made> = []
     made.push(make_folder(work)?)
     let done = try load_inside(folder, work, options, memory, mut made)
@@ -22,7 +24,7 @@ pub fn full_check(folder: str, work: str, options: hemolith.tables.Options, memo
 
 /// Making a database can write over a file that turns up at that moment with one of its names. So it's made in a folder that only this
 /// run knows the name of, and nobody has a file there.
-priv fn load_inside(folder: str, work: str, options: hemolith.tables.Options, memory: u64, mut made: Vec<Made>) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn load_inside(folder: str, work: str, options: hemolith.tables.Options, memory: u64, mut made: Vec<Made>) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     let name = std.Uuid.v4() catch { _ => fail database_trouble(hemolith.tables.Error.NoRandomness) }
     let inside = "$work/${name.text()}"
     made.push(make_folder(inside)?)
@@ -31,7 +33,7 @@ priv fn load_inside(folder: str, work: str, options: hemolith.tables.Options, me
     done?
 }
 
-priv fn load_and_compare(folder: str, inside: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn load_and_compare(folder: str, inside: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     let _ = load(folder, inside, options, memory)?
     let db = hemolith.tables.open(inside, options) catch { e => fail database_trouble(e) }
     let done = try check_loaded(db, folder)

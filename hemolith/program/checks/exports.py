@@ -48,7 +48,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import plug
-from real import WORKSPACE, Digits, Real, Refused, build, uuid7
+from real import ANY_DISK, WORKSPACE, Digits, Real, Refused, build, uuid7
 
 STRUCTURE = """
 create type Size as enum ('small', 'it''s "big"', 'café');
@@ -623,7 +623,7 @@ def check_older(program, old, vault):
         works(new, "load", new.data, "one", vault)
         shutil.copytree(users, copies / "before")
         # This copy is from the middle of the load, when the list has the database as half made.
-        process = subprocess.Popen([new.program, "load", str(new.data), "two", str(vault)], stderr=subprocess.DEVNULL)
+        process = subprocess.Popen([new.program, "load", str(new.data), "two", str(vault), ANY_DISK], stderr=subprocess.DEVNULL)
         while not (databases / "2").exists() and process.poll() is None:
             time.sleep(0.0005)
         process.send_signal(signal.SIGSTOP)
@@ -952,7 +952,7 @@ def check_killed(server, export, rng, times):
     for i in range(times):
         for kind in counts:
             out, name = server.folder / f"killed {i}", f"killed {i}"
-            words = ("export", server.data, "shop", out) if kind == "export" else ("load", server.data, name, export)
+            words = ("export", server.data, "shop", out) if kind == "export" else ("load", server.data, name, export, ANY_DISK)
             process = subprocess.Popen([server.program, *map(str, words)], stderr=subprocess.DEVNULL)
             time.sleep(rng.random() * took)
             process.send_signal(signal.SIGKILL)
@@ -1003,7 +1003,7 @@ def leave_one(server, export, theirs):
     """`theirs` are files that someone puts beside what the killed load left. Some have a name that Hemolith uses, or used."""
     folder = server.data / "databases"
     before = {p.name for p in folder.iterdir()}
-    process = subprocess.Popen([server.program, "load", str(server.data), "never", str(export)], stderr=subprocess.DEVNULL)
+    process = subprocess.Popen([server.program, "load", str(server.data), "never", str(export), ANY_DISK], stderr=subprocess.DEVNULL)
     while process.poll() is None and not any((p / "data").exists() for p in folder.iterdir() if p.name not in before):
         time.sleep(0.001)
     process.send_signal(signal.SIGKILL)
@@ -1045,7 +1045,7 @@ def check_naming(server, export, rng, times):
             old = {p.name for p in (server.data / "databases").iterdir()}
             # Slower flushes make the last part long enough to hit.
             env = {**os.environ, "LD_PRELOAD": str(library), "PLUG_ROOT": str(server.data), "PLUG_JOURNAL": str(journal), "PLUG_SLOW": "20 /"}
-            process = subprocess.Popen([server.program, "load", str(server.data), name, str(export)], stderr=subprocess.PIPE, env=env)
+            process = subprocess.Popen([server.program, "load", str(server.data), name, str(export), ANY_DISK], stderr=subprocess.PIPE, env=env)
             if when == "just after it's done":
                 said = process.stderr.readline()
                 check(said.startswith(b"Loaded "), f"load said: {said}")

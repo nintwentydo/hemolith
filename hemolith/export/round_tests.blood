@@ -2,7 +2,7 @@
 namespace hemolith.export
 
 test "round trip: a database with one of everything comes back the same" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         random_database("/old", seed, 300)?
         let made = export_it("/old", "/out")?
         assert made.rows > 200
@@ -20,7 +20,7 @@ test "round trip: a database with one of everything comes back the same" (seed: 
 }
 
 test "round trip: an empty database, and one with tables and no rows" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         hemolith.tables.create("/old", small())?
         assert export_it("/old", "/none")?.tables == 0
         assert full_check("/none", "/work", small(), MEMORY)?.tables == 0
@@ -31,7 +31,7 @@ test "round trip: an empty database, and one with tables and no rows" {
 }
 
 /// Exports a table with one row of `size` bytes of text, from before a field with a default of 70,000 bytes was added.
-priv fn export_grown(size: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error, std.sys.IoError } {
+priv fn export_grown(size: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error, std.sys.IoError } {
     for folder in ["/db", "/out"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
     hemolith.tables.create("/db", small())?
     {
@@ -54,7 +54,7 @@ priv fn export_grown(size: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sy
 }
 
 test "round trip: a row that a new field made too long stops the export, and one that just fits comes back" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // What a row takes besides its text: 1 for the version, 1 for the widths, 1 for the number of slots and 3 times 4 for where they
         // end. After it come 2 for the reference, 2 for how long that is, and 16 for the ID. The reference itself takes 16.
         let most = hemolith.value.MAX_ROW_BYTES - 70_000 - 15 - 20 - 16
@@ -67,7 +67,7 @@ test "round trip: a row that a new field made too long stops the export, and one
 }
 
 test "round trip: a rule about the ends of a link that goes both ways" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         hemolith.tables.create("/db", small())?
         {
             let db = hemolith.tables.open("/db", small())?
@@ -86,7 +86,7 @@ test "round trip: a rule about the ends of a link that goes both ways" {
 }
 
 test "round trip: the longest line there can be" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         hemolith.tables.create("/db", small())?
         {
             let db = hemolith.tables.open("/db", small())?
@@ -115,7 +115,7 @@ priv fn fill_with_nothing(new: hemolith.tables.NewDatabase, past: hemolith.table
 }
 
 test "round trip: a database that knows too many old keys for a load isn't exported" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // One key for each time that a database was loaded from an export of the one before. The load itself adds one more.
         for over in [false, true] {
             let keys = if over { hemolith.tables.MOST_PAST_KEYS } else { hemolith.tables.MOST_PAST_KEYS - 1 }
@@ -133,7 +133,7 @@ test "round trip: a database that knows too many old keys for a load isn't expor
 }
 
 test "round trip: the time that old writes are refused from never goes back" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // The first export came from a computer whose clock was far ahead of this one's.
         let floor = std.Uuid.v7_from(4_000_000_000_000, 5, 6)
         let new = hemolith.tables.NewDatabase.create("/db", small())?
@@ -152,7 +152,7 @@ test "round trip: the time that old writes are refused from never goes back" {
 priv fn last_part(text: str) -> str { text[text.len() - std.num.min(300, text.len())..].clone() }
 
 /// Exports a table called T with this rule, and a row that keeps it. It gives back what a full check of that says.
-priv fn with_rule(rule: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, std.sys.IoError } {
+priv fn with_rule(rule: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, std.sys.IoError } {
     for folder in ["/db", "/out"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
     hemolith.tables.create("/db", small())?
     {
@@ -172,7 +172,7 @@ priv fn with_rule(rule: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.R
 }
 
 test "round trip: the longest and the deepest rules that a table can have" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let around = "alter table T add check()".len()
         // A false answer breaks a rule, so the number of `not`s is even. Each is a level, and `b = true` is two.
         let rules = [
@@ -190,7 +190,7 @@ test "round trip: the longest and the deepest rules that a table can have" {
 }
 
 test "round trip: a new table never gets the number of one that was dropped before the export" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         hemolith.tables.create("/old", small())?
         let gone = numbered("/old", "create table Kept (a int); create table Gone (a int)", "Gone")?
         let _ = numbered("/old", "drop table Gone", "Kept")?
@@ -203,7 +203,7 @@ test "round trip: a new table never gets the number of one that was dropped befo
 }
 
 /// Runs a request in the database in a folder, and says which number a table has after it.
-priv fn numbered(folder: str, text: str, table: str) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error } {
+priv fn numbered(folder: str, text: str, table: str) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error } {
     let db = hemolith.tables.open(folder, small())?
     defer db.close()
     let s = db.open_session()?
@@ -246,7 +246,7 @@ priv fn add_each(mut l: hemolith.tables.Loading, schema: hemolith.schema.Schema)
 }
 
 test "round trip: more rows and old IDs than are read at once" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let schema = read_structure("create table T (n int);\n", [hemolith.schema.TableNumber { table: "T", number: 1 }], 2)?
         let new = hemolith.tables.NewDatabase.create("/db", small())?
         let done = try add_many(new, schema)
@@ -264,7 +264,7 @@ test "round trip: more rows and old IDs than are read at once" {
 priv fn later_write(n: u64) -> std.Uuid { std.Uuid.v7_from(4_000_000_000_000 + n, 0, 5) }
 
 test "round trip: rows from before a field was added, renamed or dropped" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         hemolith.tables.create("/db", small())?
         {
             let db = hemolith.tables.open("/db", small())?

@@ -4,7 +4,7 @@ namespace hemolith.tables
 /// Small files, so that tests fill, switch and grow them often. Not much gets sorted in memory either.
 priv fn small() -> Options {
     Options { store: hemolith.store.Options {
-        cache_bytes: 4_194_304, sessions: 8, write_bytes: 2_097_152, step: 65_536, kept_back: 32_768, log_limit: 262_144,
+        cache_bytes: 4_194_304, sessions: 8, write_bytes: 2_097_152, step: 65_536, kept_back: 32_768, log_limit: 262_144, slot_gap: 1,
         log: hemolith.log.Options { first_size: 65_536, step: 32_768, kept_back: 8192, pending_limit: 65_536 },
     }, sort_bytes: 2048 }
 }
@@ -206,7 +206,7 @@ fn Dice.pick(mut d: Dice, n: u64) -> u64 {
 fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.pick(100) < percent }
 
 /// A new database with these tables in it. It has to be closed.
-priv fn database_of(changes: [hemolith.schema.Change]) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn database_of(changes: [hemolith.schema.Change]) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     create("/db", small())?
     let db = open("/db", small())?
     errdefer db.close()

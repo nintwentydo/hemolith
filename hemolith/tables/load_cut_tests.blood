@@ -16,7 +16,7 @@ priv fn bigger_source() -> Original fails { hemolith.schema.Error, hemolith.valu
     from
 }
 
-priv fn is_whole(from: Original) -> bool needs { std.sys.Fs, std.sys.Random } {
+priv fn is_whole(from: Original) -> bool needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } {
     let whole: Option<()> = try has_just("/copy", from)
     whole.is_some()
 }
@@ -25,7 +25,7 @@ priv fn is_whole(from: Original) -> bool needs { std.sys.Fs, std.sys.Random } {
 priv const MIXES: u64 = 6
 
 /// Loads again and again, with the power going at the next step each time, just before it or just after. Gives how many steps there are.
-priv fn cut_every_load(from: Original, before: bool) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random } fails { Error, LoadError, std.sys.IoError } {
+priv fn cut_every_load(from: Original, before: bool) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error, LoadError, std.sys.IoError } {
     let (at, whole): (u64, u64) = (0, 0)
     loop {
         at += 1
@@ -56,16 +56,16 @@ priv fn cut_every_load(from: Original, before: bool) -> u64 needs { std.sim.Disk
 
 @tag("slow")
 test "load: a power cut just before any step leaves the whole database or none of it" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert cut_every_load(bigger_source()?, true)? > 50 }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert cut_every_load(bigger_source()?, true)? > 50 }
 }
 
 @tag("slow")
 test "load: a power cut just after any step leaves the whole database or none of it" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert cut_every_load(bigger_source()?, false)? > 50 }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert cut_every_load(bigger_source()?, false)? > 50 }
 }
 
 test "load: a disk that fills up at any size leaves no database" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let from = bigger_source()?
         let (full, whole): (u64, u64) = (0, 0)
         let codes: Vec<str> = []
@@ -92,7 +92,7 @@ test "load: a disk that fills up at any size leaves no database" {
 }
 
 test "load: a disk that fails at any write or flush leaves no database, or a whole one" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let from = bigger_source()?
         let (failed, whole): (u64, u64) = (0, 0)
         let at: u64 = 0

@@ -466,7 +466,7 @@ These come from the server itself, from reading the request and from opening or 
 | 503 | `too_busy` | Too many requests are running, or this database has as many as one database may have. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
-| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. This request changed nothing. | fix it |
+| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. Or it's a kind of disk where the server doesn't make databases, and then the words say so. This request changed nothing. | fix it |
 | 503 | `ids_run_out` | The server has used every number it has for users and roles. | fix it |
 | 503 | `random_failed` | The server's machine gave no random numbers to make a password from. | fix it |
 | 503 | `no_users` | The server couldn't get at its users. That's a mistake in Hemolith. | fix it |

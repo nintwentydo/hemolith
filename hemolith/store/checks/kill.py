@@ -2,11 +2,13 @@
 
 Build the program first, from the workspace root:
     blood build hemolith.store_check.main --release -o ./store_check
-Run: python3 hemolith/store/checks/kill.py ./store_check KILLS FOLDER...   (one empty folder on each disk to test)
+Run: python3 hemolith/store/checks/kill.py ./store_check KILLS FOLDER...   (one empty folder on each disk to test, all on ext4 or XFS)
 
 After each kill it works out what the database holds from the bytes of the data file and the log, and compares that with everything
 the program had told anyone, with what that many writes should have made, and with what the store itself shows afterwards. It also
 checks that the data file's own list of pages in use is exactly the pages its trees use.
+
+Before all that, it checks that the program reads the root slots straight from the disk.
 
 A kill only stops the program. Linux still holds anything that wasn't flushed, so this doesn't test a power cut.
 """
@@ -14,6 +16,7 @@ import concurrent.futures
 import importlib.util
 import os
 import random
+import resource
 import shutil
 import signal
 import struct
@@ -24,7 +27,10 @@ import time
 import zlib
 
 PAGE = 8192
-FIRST = 9
+# The start of the file has this many places, one for the header and one for each root slot.
+PLACES = 8
+# How much higher the numbers of the roots are after each opening.
+OPENING = 2 ** 32
 KEEPS, TURNS = 300, 16
 NO_TIME = -2 ** 63
 CALLERS = 6
@@ -71,13 +77,15 @@ class DataFile:
     def __init__(self, path):
         self.raw = open(path, 'rb').read()
         self.used = set()
-        assert self.raw[:8] == b'Hemolith' and self.raw[8:16] == struct.pack('<II', 1, PAGE), 'the file starts wrong'
-        assert struct.unpack_from('<I', self.raw, 32)[0] == zlib.crc32(self.raw[:32]), 'the header is damaged'
+        assert self.raw[:8] == b'Hemolith' and self.raw[8:16] == struct.pack('<II', 2, PAGE), 'the file starts wrong'
+        assert struct.unpack_from('<I', self.raw, 40)[0] == zlib.crc32(self.raw[:40]), 'the header is damaged'
+        self.slots, self.gap = struct.unpack_from('<II', self.raw, 32)
+        assert self.slots < PLACES
 
     def page(self, ref):
         """A page that something points to. Each one can only be used once."""
         number, crc = ref & 0xFFFFFFFF, ref >> 32
-        assert number >= FIRST and number not in self.used, f'page {number} is used twice, or is not for trees'
+        assert number >= PLACES * self.gap and number not in self.used, f'page {number} is used twice, or is not for trees'
         self.used.add(number)
         b = self.raw[number * PAGE:(number + 1) * PAGE]
         assert len(b) == PAGE and zlib.crc32(b) == crc, f'page {number} is damaged'
@@ -85,16 +93,19 @@ class DataFile:
 
     def newest_root(self):
         best = None
-        for slot in range(8):
-            b = self.raw[(slot + 1) * PAGE:(slot + 2) * PAGE]
+        for slot in range(self.slots):
+            at = (slot + 1) * self.gap * PAGE
+            b = self.raw[at:at + PAGE]
             if len(b) < PAGE or struct.unpack_from('<I', b, PAGE - 4)[0] != zlib.crc32(b[:PAGE - 4]):
                 continue
             magic, place, generation, number, pages = struct.unpack_from('<IIQQQ', b)
             assert magic == 0x31526D48 and place == slot, 'a root is in the wrong slot'
             size = struct.unpack_from('<H', b, 66)[0]
-            version, unsure, log_generation, log_number, log0, log1, reached = struct.unpack('<IIQQQQQ', b[68:68 + size])
-            root = dict(generation=generation, number=number, pages=pages, names=b[32:49], map=b[49:66], log=(log_generation, log_number), sizes=(log0, log1), reached=reached, unsure=unsure)
-            assert version == 1
+            version, log_generation, log_number, log0, log1, reached = struct.unpack('<IQQQQQ', b[68:68 + size])
+            root = dict(generation=generation, number=number, pages=pages, names=b[32:49], map=b[49:66], log=(log_generation, log_number), sizes=(log0, log1), reached=reached)
+            assert version == 2
+            # Two copies of the same root say the same.
+            assert best is None or generation != best['generation'] or root == best, 'two copies of a root are different'
             if best is None or generation > best['generation']:
                 best = root
         assert best, 'there is no root'
@@ -235,7 +246,8 @@ def kill_again_and_again(program, parent, seed, kills):
                 time.sleep(rnd.uniform(0.02, 0.25))
             else:
                 wait_until_open(folder + '/said', p)
-                time.sleep(rnd.uniform(0, 0.25))
+                # A load takes a while on a busy disk, so some get longer.
+                time.sleep(rnd.uniform(0, 1.5 if run % 5 == 2 else 0.25))
             early = p.poll()
             p.send_signal(signal.SIGKILL)
             p.wait()
@@ -250,6 +262,7 @@ def kill_again_and_again(program, parent, seed, kills):
         count = count_of(there)
         assert there == expected(count, there), 'the data file holds the wrong things'
         assert root['generation'] >= generation, 'the newest root is older than the one before the kill'
+        assert not opened or root['generation'] >= generation + OPENING, "the numbers of a new opening don't start higher"
         newest_load = struct.unpack('<Q', there.get((3, b'c'), bytes(8)))[0]
         assert newest_load >= copied, 'the last load has gone, and an older one is back'
         for record in records:
@@ -266,16 +279,28 @@ def kill_again_and_again(program, parent, seed, kills):
 
         counts['kills'] += 1
         counts['writes'] += count - last
-        counts['roots'] += root['generation'] - generation
+        counts['roots'] += (root['generation'] - generation) % OPENING
         counts['replayed'] += len(records)
         counts['unheard'] += count > told
         counts['before_open'] += not opened
         last, generation, copied = count, root['generation'], newest_load
     shutil.rmtree(folder)
-    # Otherwise it never looked at one.
-    assert kills < 100 or len(loads) > 2, 'there were hardly any loads'
     counts['loads'] = len(loads)
     return counts
+
+
+def read_from_disk(program, folder):
+    """How much the disk has to read when a database opens that Linux has in memory. That's only what the program reads straight from the disk."""
+    db = f'{folder}/in_memory'
+    subprocess.run([program, 'cramped', db], check=True, capture_output=True)
+    for name in os.listdir(db):
+        with open(f'{db}/{name}', 'rb') as f:
+            f.read()
+    before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock
+    subprocess.run([program, 'show', db], check=True, capture_output=True)
+    read = (resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock - before) * 512
+    shutil.rmtree(db)
+    return read
 
 
 def main():
@@ -283,6 +308,11 @@ def main():
     bad = False
     for folder in folders:
         assert os.listdir(folder) == [], f'{folder} has to be empty'
+        # The store's tests bring their own way to read, so they can't tell what a program gets.
+        kind = subprocess.run(['stat', '--file-system', '--format=%T', folder], check=True, capture_output=True, text=True).stdout.strip()
+        if kind in ('ext2/ext3', 'xfs') and (read := read_from_disk(program, folder)) < 5 * PAGE:
+            bad = True
+            print(f"BAD: it opened a database and only read {read} bytes straight from the disk, so it didn't read all five root slots there.")
     with concurrent.futures.ProcessPoolExecutor(SIDE_BY_SIDE * len(folders)) as pool:
         jobs = {f: [pool.submit(kill_again_and_again, program, f, seed, kills // SIDE_BY_SIDE) for seed in range(SIDE_BY_SIDE)] for f in folders}
         for i, folder in enumerate(folders):
@@ -294,6 +324,10 @@ def main():
                 except Exception as e:
                     bad = True
                     print(f'BAD on disk {i + 1}: {type(e).__name__}: {e}. Its files are still there.')
+            # Otherwise it hardly looked at one. On a busy disk, one part of this may only get as far as a few.
+            if total.get('kills', 0) >= 100 and total['loads'] <= 2 * SIDE_BY_SIDE:
+                bad = True
+                print(f'BAD on disk {i + 1}: there were hardly any loads.')
             print(f'disk {i + 1}: {total.get("kills", 0)} kills, {total.get("before_open", 0)} of them while opening, {total.get("writes", 0)} writes, '
                   f'{total.get("roots", 0)} new roots, {total.get("loads", 0)} different loads seen, {total.get("replayed", 0)} records after the newest root, and {total.get("unheard", 0)} times a write had landed that nobody had heard about')
     sys.exit(1 if bad else 0)

@@ -15,13 +15,13 @@ priv layer Noting(): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "setting up: every folder that has a new one in it is flushed, however many are new" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for (folder, above) in [("/one", "/"), ("/a/two", "/a /"), ("/b/c//d/three/", "/b/c//d /b/c /b /"), ("four", "."), ("e/five", "e .")] {
             // An earlier try can have made the folders, and stopped before it flushed any of them.
             for n in 0u64..3 {
                 std.sys.Fs.write("/flushed", [])?
                 // The last one is for a server that was only just made when it failed. It opens, so nobody sets it up again.
-                provide { Noting() } { if n < 2 { set_up(folder)? } else { open(folder, Options {})?.close() } }
+                provide { Noting() } { if n < 2 { set_up(folder, Options {})? } else { open(folder, Options {})?.close() } }
                 let flushed = std.sys.Fs.read_text("/flushed")?.split("\n")
                 for each in above.split(" ") { if !flushed.contains(each) { let _ = dbg((folder.clone(), each.clone(), flushed.clone())); assert false } }
             }
@@ -41,15 +41,84 @@ priv layer Failing(folder: str, kind: std.sys.IoKind): std.sys.Fs needs { std.sy
 test "setting up: a folder further up that can't be flushed stops it, unless that folder is someone else's" {
     for (above, is_own) in [("/a/b", true), ("/a", false), ("/", false)] {
         for (kind, is_fine) in [(std.sys.IoKind.Other { code: std.os.EIO }, false), (.Other { code: std.os.ENOSPC }, false), (.Denied, !is_own), (.NotPermitted, !is_own), (.Invalid, !is_own)] {
-            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-                let made = provide { Failing(above, kind) } { try set_up("/a/b") }
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let made = provide { Failing(above, kind) } { try set_up("/a/b", Options {}) }
                 // It has to say so again when it's opened, or a second try would look as if all is well.
                 let opened = provide { Failing(above, kind) } { match move (try open("/a/b", Options {})) { .Ok(e) => { e.close(); true }, .Err(_) => false } }
                 if (made is .Ok) != is_fine || opened != is_fine { let _ = dbg((above.clone(), kind, made is .Ok, opened)); assert false }
                 // Nothing is broken by it. Once the disk works again, so does the server.
-                set_up("/a/b")?
+                set_up("/a/b", Options {})?
                 open("/a/b", Options {})?.close()
             }
         }
+    }
+}
+
+test "setting up: files of someone else's stay as they are, and it says so" {
+    for name in ["data.new", "log0", "log1"] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            for folder in ["/s", "/s/users"] { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+            std.sys.Fs.write("/s/users/$name", std.bytes.of_str("My notes."))?
+            for _ in 0u64..2 {
+                let made = try set_up("/s", Options {})
+                if made is .Err(why) { assert "$why".contains(name) && "$why".contains("users") } else { assert false }
+                assert std.sys.Fs.read_text("/s/users/$name")? == "My notes."
+            }
+        }
+    }
+}
+
+/// A folder and one database in it, on a kind of file system each. Linux only knows about a folder that's there.
+priv layer Kinds(own: u64, others: u64): hemolith.direct.Disk needs { hemolith.direct.Disk } {
+    fn about(folder: str, _name: str) -> hemolith.direct.About fails { std.sys.IoError } {
+        hemolith.direct.About { kind: if folder.contains("/databases/") { others } else { own }, reads_directly: .Some(true) }
+    }
+    ..
+}
+
+/// Everything that a server warns about in its first moments.
+priv fn all_warnings(e: Engine) -> Vec<str> needs { std.sys.Fs } {
+    let said: Vec<str> = []
+    for _ in 0u64..10 { if e.warning() is .Some(text) { said.push(text) } }
+    said
+}
+
+test "disks: one that this wasn't tested on is refused, or the server warns about it at each start" {
+    let (ext4, btrfs) = (hemolith.direct.EXT4, 0x9123_683Eu64)
+    let allowed = Options {}
+    allowed.database.store.allow_unproven_disk = true
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Kinds(btrfs, btrfs), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let made = try set_up("/a", Options {})
+        if made is .Err(why) { assert "$why".contains("btrfs") && "$why".contains("allow_unproven_disk") } else { assert false }
+        assert !std.sys.Fs.exists("/a")?
+        set_up("/a", allowed)?
+        for n in 0u64..3 {
+            // Whoever starts it without the setting can go on using it, and can't make another one.
+            let e = open("/a", if n == 1 { Options {} } else { allowed })?
+            defer e.close()
+            let made = try e.create_database("number $n")
+            assert made.is_ok() == (n != 1)
+            // They're all on the same disk, so it's said once.
+            let said = all_warnings(e)
+            assert said.len() == 1 && said[0].starts_with("The folder /a is on btrfs, where Hemolith hasn't been tested.")
+        }
+    }
+    // One that's on another disk than the rest has a warning of its own.
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Kinds(ext4, btrfs), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        set_up("/a", Options {})?
+        for n in 0u64..2 {
+            let e = open("/a", allowed)?
+            defer e.close()
+            if n == 0 { e.create_database("shop")? }
+            let said = all_warnings(e)
+            assert said.len() == 1 && said[0].starts_with("Database 1 is on btrfs, where Hemolith hasn't been tested.")
+        }
+    }
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Kinds(ext4, ext4), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        set_up("/a", Options {})?
+        let e = open("/a", Options {})?
+        defer e.close()
+        e.create_database("shop")?
+        assert all_warnings(e).is_empty()
     }
 }

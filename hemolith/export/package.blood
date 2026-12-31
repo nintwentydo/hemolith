@@ -8,8 +8,9 @@ Package {
         Dep { name: "hemolith.query", caps: [] },
         Dep { name: "hemolith.run", caps: [.Clock] },
         Dep { name: "hemolith.pages", caps: [.Fs] },
-        Dep { name: "hemolith.store", caps: [.Fs, .Scheduler] },
-        Dep { name: "hemolith.tables", caps: [.Fs, .Clock, .Random, .Scheduler] },
+        Dep { name: "hemolith.direct", caps: [.Fs], allow_ffi: true },
+        Dep { name: "hemolith.store", caps: [.Fs, .Scheduler], allow_ffi: true },
+        Dep { name: "hemolith.tables", caps: [.Fs, .Clock, .Random, .Scheduler], allow_ffi: true },
         Dep { name: "decimal", source: .Blood, caps: [] },
     ]
 }

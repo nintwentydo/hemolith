@@ -2,7 +2,7 @@
 namespace hemolith.tables
 
 /// Opens the database again, so that what's there comes from the log, and runs the full check.
-priv fn check_again(before: [(u64, u64, u64)]) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.pages.Error } {
+priv fn check_again(before: [(u64, u64, u64)]) needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.pages.Error } {
     let db = open("/db", small())?
     defer db.close()
     let s = db.open_session()?
@@ -12,7 +12,7 @@ priv fn check_again(before: [(u64, u64, u64)]) needs { std.sys.Fs, std.sys.Rando
 }
 
 test "structure: a reference that waits across a change is settled by a row that comes after it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let before: Vec<(u64, u64, u64)> = []
         {
             let db = database_of([new_table("A", [int_field("n")], [], .None), new_table("B", [ref_field("a", ["A"], .Restrict), ref_field("c", ["A"], .Restrict)], [], .None)])?
@@ -43,7 +43,7 @@ test "structure: a reference that waits across a change is settled by a row that
 }
 
 test "structure: a table can go while its rows are waiting, and while rows are waiting for it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let before: Vec<(u64, u64, u64)> = []
         {
             let db = database_of([
@@ -80,7 +80,7 @@ test "structure: a table can go while its rows are waiting, and while rows are w
 }
 
 test "structure: a new reference can go on a table with rows, and old rows have nothing in it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let before: Vec<(u64, u64, u64)> = []
         {
             let db = database_of([new_table("A", [int_field("n")], [], .None)])?
@@ -118,7 +118,7 @@ test "structure: a new reference can go on a table with rows, and old rows have 
 }
 
 /// Two tables with a row each. Row 11 of `B` points at row 1 of `A` twice.
-priv fn two_rows() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn two_rows() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let db = database_of([
         new_table("A", [int_field("n"), text_field("t")], [], .None),
         new_table("B", [end_field("x", "A", .Cascade), end_field("y", "A", .Cascade), int_field("n")], [["n"]], .None),
@@ -156,7 +156,7 @@ priv fn slow_ones() -> Vec<hemolith.schema.Change> {
 
 test "structure: a change that has to go through every row works, or it's refused and changes nothing" {
     for i in 0..slow_ones().len() {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let after: Vec<(u64, u64, u64)> = []
             {
                 let db = two_rows()?
@@ -201,7 +201,7 @@ test "structure: a change that has to go through every row works, or it's refuse
 }
 
 test "structure: a text index is refused, because nothing would keep it in step with its rows" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = two_rows()?
         defer db.close()
         let s = db.open_session()?
@@ -232,7 +232,7 @@ test "structure: a text index is refused, because nothing would keep it in step 
 
 test "structure: the same changes work once a table is empty, even if its rows went a moment ago" {
     for i in 0..slow_ones().len() {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let before: Vec<(u64, u64, u64)> = []
             {
                 let db = two_rows()?
@@ -274,7 +274,7 @@ priv fn roomy() -> Options {
 }
 
 test "structure: one that's saved in pieces leaves none behind when it gets smaller" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", roomy())?
         let before: Vec<(u64, u64, u64)> = []
         {
@@ -311,7 +311,7 @@ test "structure: one that's saved in pieces leaves none behind when it gets smal
 
 /// Whoever hears these might not be allowed to know that the table is there.
 test "structure: an error about a bad one doesn't name what's in it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("Secret1", [int_field("n")], [], .None), new_table("Secret2", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?

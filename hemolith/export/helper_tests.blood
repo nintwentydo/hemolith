@@ -3,7 +3,7 @@ namespace hemolith.export
 
 /// Small files, so that tests stay quick.
 priv fn small() -> hemolith.tables.Options {
-    hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: 4_194_304, sessions: 8, write_bytes: 4_194_304, step: 65_536, kept_back: 32_768, log_limit: 4_194_304 } }
+    hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: 4_194_304, sessions: 8, write_bytes: 4_194_304, step: 65_536, kept_back: 32_768, log_limit: 4_194_304, slot_gap: 1 } }
 }
 
 priv const MEMORY: u64 = 20_000
@@ -215,7 +215,7 @@ priv fn any_rows(mut d: Dice, s: hemolith.schema.Schema, count: u64) -> Vec<NewR
 }
 
 /// Makes a database with [[EVERYTHING]] in it, some random rows, and some that are gone again.
-priv fn random_database(folder: str, seed: u64, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error } {
+priv fn random_database(folder: str, seed: u64, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error } {
     hemolith.tables.create(folder, small())?
     let db = hemolith.tables.open(folder, small())?
     defer db.close()
@@ -240,7 +240,7 @@ priv fn schema_now(mut s: hemolith.tables.Session) -> hemolith.schema.Schema nee
 }
 
 /// Exports the database in a folder as it is now.
-priv fn export_it(from: str, to: str) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, Error } {
+priv fn export_it(from: str, to: str) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, Error } {
     let db = hemolith.tables.open(from, small())?
     defer db.close()
     let s = db.open_session()?

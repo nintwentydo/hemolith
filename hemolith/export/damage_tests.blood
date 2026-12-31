@@ -2,7 +2,7 @@
 namespace hemolith.export
 
 /// Makes an export to damage, and gives its files.
-priv fn to_damage(seed: u64) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error, Error, std.sys.IoError } {
+priv fn to_damage(seed: u64) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error, Error, std.sys.IoError } {
     random_database("/db", seed, 40)?
     let _ = export_it("/db", "/out")?
     assert code_of(try quick_check("/out")) == "ok"
@@ -19,7 +19,7 @@ priv fn must_notice(file: str, now: [u8], before: [u8]) needs { std.sys.Fs } fai
 }
 
 test "damage: one bit anywhere, a cut, or a line more or less is always found" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let files = to_damage(seed)?
         let d = Dice { state: seed }
         for (file, bytes) in files {
@@ -61,7 +61,7 @@ priv fn with_lines_swapped(bytes: Vec<u8>) -> Vec<u8> {
 }
 
 test "damage: a file that's gone, swapped with another, or not a file at all" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let files = to_damage(3)?
         for i in 0..files.len() {
             let (file, bytes) = files[i]
@@ -90,7 +90,7 @@ test "damage: a file that's gone, swapped with another, or not a file at all" {
 }
 
 /// Loads the export in /out into /new, makes a change there, and says whether comparing the two notices.
-priv fn after(change: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, Error, std.sys.IoError } {
+priv fn after(change: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, Error, std.sys.IoError } {
     let _ = load("/out", "/new", small(), MEMORY)?
     let db = hemolith.tables.open("/new", small())?
     let said = {
@@ -115,7 +115,7 @@ priv fn after(change: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
 }
 
 test "damage: comparing finds a single value, row, rule or ID that differs" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         random_database("/db", 5, 40)?
         let _ = export_it("/db", "/out")?
         assert after("")? == "ok"
@@ -141,7 +141,7 @@ test "damage: comparing finds a single value, row, rule or ID that differs" {
 }
 
 test "damage: a full check compares the database that it made with the export" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         small_export()?
         assert code_of(try full_check("/out", "/work", small(), MEMORY)) == "ok"
         // One letter changes once the rows are loaded, when the last file is about to be read for the second time. Only comparing can notice.
@@ -154,7 +154,7 @@ test "damage: a full check compares the database that it made with the export" {
 }
 
 /// Takes a whole tree out of a database, behind the back of everything above the store.
-priv fn lose_a_tree(folder: str, tree: u64) needs { std.sys.Fs } fails { hemolith.store.Error } {
+priv fn lose_a_tree(folder: str, tree: u64) needs { std.sys.Fs, hemolith.direct.Disk } fails { hemolith.store.Error } {
     let store = hemolith.store.open<hemolith.store.Error>(folder, small().store) { mut _w, _s, _r => }?
     defer store.close()
     let s = store.open_session()?
@@ -166,7 +166,7 @@ priv fn lose_a_tree(folder: str, tree: u64) needs { std.sys.Fs } fails { hemolit
 }
 
 test "damage: a full check looks at the trees of the database that it made, and not only at what comes out" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         small_export()?
         let _ = load("/out", "/new", small(), MEMORY)?
         // The tree that finds people by their ID. Every row still comes out the same without it.
@@ -185,7 +185,7 @@ test "damage: a full check looks at the trees of the database that it made, and 
 }
 
 /// What the full check says about a loaded database with these files, once one byte of `data` has changed.
-priv fn after_a_byte(files: Vec<(str, Vec<u8>)>, at: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+priv fn after_a_byte(files: Vec<(str, Vec<u8>)>, at: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { std.sys.IoError } {
     // All of them, because opening a database changes more than one.
     for (name, bytes) in files {
         let now = bytes.clone()
@@ -203,7 +203,7 @@ priv fn after_a_byte(files: Vec<(str, Vec<u8>)>, at: u64) -> str needs { std.sys
 }
 
 test "damage: a full check looks at the files of the database that it made" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         random_database("/db", 3, 100)?
         let _ = export_it("/db", "/out")?
         let _ = load("/out", "/new", small(), MEMORY)?
@@ -219,7 +219,7 @@ test "damage: a full check looks at the files of the database that it made" {
 
 test "damage: comparing finds a database that knows something else about old IDs" {
     // Not `Random.Fixed`, because that would give every database the same key.
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Live } {
         small_export()?
         let _ = come_and_go("/db")?
         let _ = export_it("/db", "/first")?

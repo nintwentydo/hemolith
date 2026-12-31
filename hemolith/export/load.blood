@@ -26,7 +26,7 @@ priv fn check_all_files(folder: str) -> Manifest needs { std.sys.Fs } fails { Er
 /// `into`. Whoever called this removes it.
 ///
 /// `memory` is about how many bytes to sort in memory at once.
-pub fn load(folder: str, into: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn load(folder: str, into: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     let m = check_all_files(folder)?
     let schema = schema_in(folder, m)?
     // Making a database starts over from a half-made one, and that would overwrite these.
