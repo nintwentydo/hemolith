@@ -64,7 +64,7 @@ test "a reply is kept for a day, and a repeat after that is refused and not run 
         provide { Tables.InMemory(store) } {
             assert Changes.keep_refusal(SavedReply { write: first, reply: [3] })? == .Expired
             begin_now()?
-            assert (try Changes.finish(.Some(SavedReply { write: first, reply: [3] }), Cutoff {})) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "write_id_expired", at: 0 }))
+            assert (try Changes.finish(.Some(SavedReply { write: first, reply: [3] }), Cutoff {})) == Result<(), ChangeError>.Err(.WriteExpired)
         }
         // Neither of those kept anything.
         assert standing(store, first)? == .Expired
@@ -109,6 +109,29 @@ test "a write that's on record is found after the clock goes back" {
         set_hour(store, 60)
         assert standing(store, saved)? == .Expired && standing(store, forgotten)? == .Expired
         assert (try standing(store, WriteKey { id: write_id(111, 1), fingerprint: [1u8; 32] })) == Result<Earlier, ChangeError>.Err(.BadWriteId)
+    }
+}
+
+/// This layer forgets a reply a day after it was saved, whatever its ID says. So the one with the higher ID can go first.
+test "a reply that's kept is still given when its ID is below one that has gone" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = MemoryStore.new()?
+        defer MemoryStore.release(move store)
+        let (high, low) = (WriteKey { id: write_id(120, 1), fingerprint: [1u8; 32] }, WriteKey { id: write_id(110, 1), fingerprint: [1u8; 32] })
+        for (hour, write, reply) in [(100i64, high, 1u8), (115, low, 2)] {
+            set_hour(store, hour)
+            provide { Tables.InMemory(store) } {
+                begin_now()?
+                Changes.finish(.Some(SavedReply { write, reply: [reply] }), Cutoff {})?
+            }
+        }
+        for hour in [125i64, 80] {
+            set_hour(store, hour)
+            assert standing(store, high)? == .Expired
+            assert standing(store, low)? == .Same([2])
+            // Nobody can tell that about one that isn't on record.
+            assert standing(store, WriteKey { id: write_id(110, 2), fingerprint: [1u8; 32] })? == .Expired
+        }
     }
 }
 

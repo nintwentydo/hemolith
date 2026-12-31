@@ -97,8 +97,8 @@ impl Show for Error {
 
 /// The longest key, in bytes. The empty key is allowed, and sorts first.
 pub const MAX_KEY: u64 = 1024
-/// The longest value, in bytes: 1 MB, and 64 KB for whatever wraps it.
-pub const MAX_VALUE: u64 = 1024 * 1024 + 64 * 1024
+/// The longest value, in bytes: 1 MB, and 128 KB for whatever wraps it.
+pub const MAX_VALUE: u64 = 1024 * 1024 + 128 * 1024
 
 /// The checksum of a page's bytes.
 @inline
