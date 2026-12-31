@@ -11,7 +11,7 @@
 //                       Linux can forget a page after it couldn't be written. If it has "always 90" in it, 90 in 100 of such
 //                       flushes that have something to write fail, until the file is gone. A flush with nothing new to write works even on a
 //                       disk that's broken, and that includes the one after a flush that failed. With "after 3" as well, the
-//                       first 3 that have something to write still work.
+//                       first 3 that have something to write still work, counted once for each run of the program.
 //   PLUG_QUIET=1        Says nothing when it makes a flush fail. For when nobody reads what the server says.
 //   PLUG_SLOW=MS PATH   Each flush of a file whose path contains PATH takes this much longer, as on a disk that's busy.
 //

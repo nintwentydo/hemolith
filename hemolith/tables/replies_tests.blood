@@ -210,6 +210,41 @@ test "replies: reads carry on after a refusal that may not have been kept, and c
     }
 }
 
+/// Asks to keep a refusal while its own request is open, and again once that request has failed.
+priv fn refuse_too_early(db: Database) -> Vec<Result<hemolith.run.Earlier, hemolith.run.ChangeError>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    let refusal = hemolith.run.SavedReply { write: write_key(0, 2, 1), reply: [1] }
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let while_open = try hemolith.run.Changes.keep_refusal(refusal)
+        assert (try hemolith.run.Changes.delete(99, [1], 9, hemolith.run.Cutoff {}, mut [])).is_err()
+        [while_open, try hemolith.run.Changes.keep_refusal(refusal)]
+    }
+}
+
+/// Ends the whole test if there's no answer in half a minute.
+priv fn insist(answered: std.sync.Atomic<u64>) needs { std.tasks.Tasks } { assert wait_for(answered) }
+
+// Were it to queue for a turn, it would wait for the one that its own request has, and that's for ever.
+test "replies: a refusal can't be kept while a request is open, and it says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let answered = std.sync.Atomic.new<u64>(0)
+        scope {
+            let watcher = fork { insist(answered) }
+            let heard: Option<Vec<Result<hemolith.run.Earlier, hemolith.run.ChangeError>>> = try refuse_too_early(db)
+            answered.store(1, .Release)
+            watcher.join_ok()
+            let already = Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(refused("already_begun", 0))
+            assert heard is .Some(both_times) && both_times == [already.clone(), already]
+        }
+    }
+}
+
 test "replies: one that's too old is refused, and never run again" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         provide { At(100 * HOUR) } { create("/db", small())? }
@@ -234,6 +269,16 @@ test "replies: one that's too old is refused, and never run again" {
             }
             assert standing(mut s, 100 * HOUR, write_key(100, 5, 1))? == .Expired
             assert standing(mut s, 100 * HOUR, write_key(100, 4, 1))? == .Expired
+            {
+                // A request that never asked is still told when it finishes, and what it did is gone.
+                let m = s.start()?
+                defer m.close()
+                provide { At(100 * HOUR), Tables.Stored(m) } {
+                    begin_now()?
+                    assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(100, 4, 1), reply: [9] }), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(refused("write_id_expired", 0))
+                    hemolith.run.Changes.undo()
+                }
+            }
             assert standing(mut s, 100 * HOUR, write_key(100, 6, 1))? == .New
             assert standing(mut s, 100 * HOUR, write_key(101, 0, 1))? == .Same([2])
             check_all_is_well(mut s)?

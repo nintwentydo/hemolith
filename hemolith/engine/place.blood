@@ -34,9 +34,9 @@ pub fn Engine.more_files(e: Engine) -> u64 {
     FILES_BESIDES + FILES_EACH * (shut + FILES_FOR_NEW)
 }
 
-/// Whether the caches of all the databases could take more memory than there is. It's said after the start and after each new database,
-/// and only a program that serves asks for it. The commands don't know which `cache_mb` the server will get.
-fn Engine.warning(e: Engine) -> Option<str> needs { std.sys.Fs } {
+/// Whether the caches of all the databases could take more memory than there is. It's said once at the start and once after each new
+/// database, and only a program that serves asks for it. The commands don't know which `cache_mb` the server will get.
+pub fn Engine.warning(e: Engine) -> Option<str> needs { std.sys.Fs } {
     if !e.has_more.swap(false, .AcqRel) { return .None }
     let .Some(memory) = hemolith.store.memory_here() else { return .None }
     let count: u64 = e.places.all.with { mut all =>
@@ -51,7 +51,7 @@ fn too_much_cache(count: u64, each: u64, memory: u64) -> Option<str> {
     let most = count.saturating_mul(each)
     if most <= memory { return .None }
     let databases = if count == 1 { "1 database" } else { "$count databases" }
-    .Some("$databases with cache_mb=${each / MB} can take ${most / MB} MB of memory for busy pages, and there's ${memory / MB} MB here. Start the server with a lower cache_mb, or Linux may stop it once they're busy.")
+    .Some("$databases with cache_mb=${each / MB} can take ${most / MB} MB of memory for busy pages, and there's ${memory / MB} MB here. Start the server with a lower cache_mb, or Linux may stop it.")
 }
 
 priv const MB: u64 = 1_048_576
@@ -88,21 +88,28 @@ linear struct Place {
     health: Health,
     /// It's gone as far as anyone can tell. Its files go once nobody is using them.
     is_removed: bool,
-    /// The disk failed while its removal was being saved, so it may be gone at the next start. Nobody can use it until that's certain.
+    /// The disk failed while it was being made or removed, so nobody knows whether it exists. Nobody can use it until that's certain.
     is_in_doubt: bool,
     is_claimed: bool,
+    /// When it was claimed last, on the same clock as `next_look`.
+    claimed_at: u64,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
     next_look: u64,
     tries: Tries,
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, is_claimed: false, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, is_claimed: false, claimed_at: 0, next_look: 0, tries: Tries {} }
+}
+
+fn Place.claim(mut p: Place, now: u64) {
+    p.is_claimed = true
+    p.claimed_at = now
 }
 
 /// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.
 fn Place.why_shut(p: Place) -> Option<Health> {
-    if p.is_in_doubt { return .Some(.Waiting("the disk failed while it was being removed, so nobody knows yet whether it still exists")) }
+    if p.is_in_doubt { return .Some(.Waiting("the disk failed while it was being made or removed, so nobody knows yet whether it exists")) }
     if p.health != .Fine { return .Some(p.health.clone()) }
     if p.open.len_linear() == 0 { .Some(.Opening) } else { .None }
 }

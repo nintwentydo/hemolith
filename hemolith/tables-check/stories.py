@@ -2,6 +2,8 @@
 
 import json
 
+from runner import WENT_BACK
+
 DAY = 86_400_000
 STORIES = {}
 
@@ -163,6 +165,21 @@ def long_chains():
     events += request(delete("c700", most=-1)) + request(delete("c700"))
     events += request(change("c0", up=to("c699", "A"))) + request(delete("c350", most=-1)) + request(delete("c350"))
     return events + request(put("l1", "A", up=to("l2", "A")), put("l2", "A", up=to("l1", "A"))) + request(delete("l1", "l2"))
+
+
+@story("a row that goes for two reasons", "a row asked for twice in one delete", "a delete that cleared something")
+def rows_that_only_count_once():
+    """What a delete says it removed. Each row counts once, however many ways lead to it, and a row that's cleared doesn't count."""
+    events = restructure(table("Top", field("n", "int")),
+                         table("Low", ref("a", "Top", delete="cascade"), ref("b", "Top", delete="cascade"), ref("low", "Low", delete="cascade"),
+                               ref("c", "Top", delete="set null"), field("n", "int")))
+    events += request(*[put(f"t{i}", "Top", n=str(i)) for i in range(6)])
+    # Two ways from one row, a way from each of two rows, one that's also below another, and three that are only cleared.
+    events += request(put("same", "Low", a=to("t0", "Top"), b=to("t0", "Top")), put("both", "Low", a=to("t1", "Top"), b=to("t2", "Top")),
+                      put("under", "Low", a=to("t2", "Top"), low=to("both", "Low")), *[put(f"w{i}", "Low", c=to("t1", "Top"), n=str(i)) for i in range(3)])
+    events += request(delete("t0", "t0")) + request(delete("t1", "t2", "t1", "t2")) + request(delete("w0", "w0", "w1"))
+    # A row that's gone already doesn't count again, in the same request or a later one.
+    return events + request(delete("t3"), delete("t3", "t4"), delete("t3", "t4")) + request(delete("t3", "t5", "t5")) + request(delete("t0", "t5"))
 
 
 @story("a cascade that meets a restrict", "set null on a row that also cascades")
@@ -460,6 +477,23 @@ def old_writes():
     events += request(key="k1", print=1) + request(key="early", print=1, at=-1) + [["reopen"]] + request(key="k1", print=1)
     events += request(key="early2", print=1, at=-1) + request(key="late", print=1, at=1) + [["clock", {"ms": 10 * DAY}], ["reopen"]]
     return events + [e for i in range(0, 40, 9) for e in request(key=f"n{i}", print=1)] + request(put("r2", "A", n="2"), key="z", print=1)
+
+
+@story(*WENT_BACK, needs="expiry")
+def a_clock_that_goes_back_past_a_write():
+    """Whatever the clock says, a write that was saved is never told that its ID is no good. The app would send it again with another."""
+    events = restructure(table("A", field("n", "int"), unique=[("n",)]))
+    # One that worked, one that was refused, and one from a clock that was nearly a day ahead.
+    events += request(put("r1", "A", n="1"), key="k1", print=1) + request(put("r2", "A", n="1"), key="k2", print=1) + request(key="k3", print=1, at=DAY - 1000)
+    again = [e for k in (1, 2, 3) for e in request(key=f"k{k}", print=1) + request(key=f"k{k}", print=2)]
+    for i, back in enumerate((2000, DAY + 1000, 400 * DAY)):
+        events += [["clock", {"ms": -back}]] + again + request(key=f"never{i}", print=1, at=DAY + 1) + [["reopen"]] + again + [["clock", {"ms": back}]]
+    # Their replies go, and then the clock goes back.
+    events += [["clock", {"ms": 3 * DAY}]] + request(key="k4", print=1) + request(key="k5", print=1) + again
+    for i, back in enumerate((3 * DAY, 4 * DAY + 1000, 400 * DAY)):
+        events += [["clock", {"ms": -back}]] + again + request(key="k4", print=1) + request(key=f"nor{i}", print=1, at=9 * DAY) + [["reopen"]] + again
+        events += [["clock", {"ms": back}]]
+    return events + request(put("r3", "A", n="3"), key="k6", print=1)
 
 
 @story("a row that takes several pages")

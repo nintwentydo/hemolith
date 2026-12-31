@@ -32,12 +32,18 @@ fn make_folder(folder: str, id: std.Uuid) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.close_quiet(move file)
 }
 
+/// Whether a file with this name says whose folder it's in. Someone's own `new.txt` doesn't.
+priv fn is_mark(name: str) -> bool {
+    let id = if name.starts_with("new.") { name[4..] } else if name.starts_with("database.") { name[9..] } else { return false }
+    (try std.Uuid.parse(id)) is .Ok(_)
+}
+
 /// The mark in a folder, if it's the only one there. There's none if this isn't a folder, or if it's a link to one that's gone.
 priv fn mark_in(folder: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
     let found: Option<str> = .None
     let names = std.sys.Fs.list(folder) catch { std.sys.IoError { kind: .NotFound | .NotDir, .. } => { return .None }, why => fail disk_error(why) }
     for f in names {
-        if !f.name.starts_with("new.") && !f.name.starts_with("database.") { continue }
+        if !is_mark(f.name) { continue }
         if found.is_some() || !is_plain_file("$folder/${f.name}")? { return .None }
         found = .Some(f.name.clone())
     }

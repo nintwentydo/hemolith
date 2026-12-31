@@ -506,7 +506,8 @@ priv fn one_request(mut m: Plain, mut known: Structure, mut d: PlainDice, mut ta
 /// Sets up a layer for one request, and another to look at what it left.
 priv fn request_and_look(store: MemoryStore, mut m: Plain, mut known: Structure, mut d: PlainDice, mut tally: PlainTally) needs { std.sys.Clock } fails { ReadError, hemolith.schema.Error, hemolith.value.Error } {
     if chance(mut d, 40) {
-        plain_wait(mut m, pick(mut d, 9))
+        // Now and then the clock goes back, by up to two days.
+        if chance(mut d, 15) { m.hour = m.hour.saturating_sub(pick(mut d, 49)) } else { plain_wait(mut m, pick(mut d, 9)) }
         provide { MemClock(m.hour.to_i64() * 3_600_000_000_000) } { store.read_clock() }
     }
     provide { Tables.InMemory(store) } { one_request(mut m, mut known, mut d, mut tally)? }

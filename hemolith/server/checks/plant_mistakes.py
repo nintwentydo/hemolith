@@ -67,7 +67,7 @@ MISTAKES = [
     ("a body in chunks can be any size", S + "connection.blood",
      "mut body, body_limit(shared.settings, path)) catch", "mut body, 1_000_000_000_000) catch", attack("a chunk over the limit")),
     ("the first error ends accepting", S + "server.blood",
-     ".Err(e) => if is_early(e) { 0 } else { ACCEPT_PAUSE_NS },", ".Err(e) => { if !is_early(e) { return }; 0u64 },", attack("too many open files")),
+     ".Err(e) => if is_early(e) { 0 } else { note_taking(shared, .Some(e.kind.message())); ACCEPT_PAUSE_NS },", ".Err(e) => { if !is_early(e) { return }; 0u64 },", attack("too many open files")),
     ("a body's room is never given back", S + "room.blood",
      "    shared.free.bodies.release(room.bodies)\n", "", attack("too many bodies")),
     ("a connection's place is never given back", S + "connection.blood",
@@ -259,6 +259,28 @@ MISTAKES = [
      "        let last = log.ended.load(.Acquire)\n", "        let last = log.ended.load(.Acquire)\n        if last { break }\n", attack("a log with every request")),
     ("a closed log ends the server", S + "log.blood",
      "std.sys.Stdio.write_err_bytes_no_sigpipe(lines[at..end])", "std.sys.Stdio.write_err_bytes(lines[at..end])", attack("a log that nobody reads")),
+    ("each piece of the log leaves a file open", S + "log.blood",
+     """    let .Some(poll) = std.mem.take(mut out.poll) else { return true }
+    let has_room = wait_on(mut poll, mut out, log)
+    out.poll = .Some(poll)
+    has_room
+}
+
+priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs { std.sys.Clock, std.sys.Poll } {
+""", "    let .Some(poll) = out.poll else { return true }\n", attack("every file is closed again")),
+    # Open files
+    ("it doesn't say that it can't accept", S + "server.blood",
+     "note_taking(shared, .Some(e.kind.message())); ACCEPT_PAUSE_NS", "ACCEPT_PAUSE_NS", attack("no open files left")),
+    ("it doesn't say that it can't watch a connection", S + "connection.blood",
+     "catch { e => { note_taking(shared, .Some(e.kind.message())); return } }", "catch { std.sys.IoError { .. } => return }", BLOOD_SERVER),
+    ("it doesn't say why a connection can't be watched", S + "connection.blood",
+     ".Err(e) => .Some(e.kind.message()) })\n", ".Err(_) => .None })\n", BLOOD_SERVER),
+    ("every connection that can't be taken is a line in the log", S + "upkeep.blood",
+     "if now.saturating_sub(t.said_at) < pause { t.more += 1; return .None }", "if now.saturating_sub(t.said_at) < pause { t.more += 1 }", attack("no open files left")),
+    ("trouble that comes and goes fills the log", S + "upkeep.blood",
+     " || now.saturating_sub(t.failed_at) < t.calm_ns", "", ("blood", "hemolith/server/upkeep_tests.blood")),
+    ("a connection's files aren't all counted", S + "server.blood",
+     "let wanted = 3 * settings", "let wanted = 2 * settings", attack("the table of open files stays as long")),
     # Stopping
     # Who may do what, looked at once
     ("a dropped table's permissions still count", A,

@@ -181,7 +181,8 @@ def not_its_own(program):
                 path.rename(aside / path.name)
             # Someone moved this one to another disk. It's still the same database, so it works.
             linked.symlink_to(aside / linked.name)
-            (aside / linked.name / "precious.txt").write_text("mine")
+            for theirs in ("precious.txt", "new.txt", "database.bak"):
+                (aside / linked.name / theirs).write_text("mine")
             file.write_text("someone's file")
             (aside / "other").mkdir()
             (aside / "other/precious.txt").write_text("mine too")
@@ -210,7 +211,7 @@ def not_its_own(program):
             need(noted.is_dir() and [p.name for p in noted.iterdir()] == ["notes.txt"], f"in the folder with someone's notes there's now {sorted(p.name for p in noted.iterdir()) if noted.exists() else 'nothing'}")
             has = {name: contents(server, f"../../{aside.name}/{name}") for name in had}
             # This one was opened before it was removed, and that can change its own files. None of them may be gone.
-            need(sorted(has[linked.name]) == sorted(had[linked.name]) and has[linked.name]["precious.txt"] == b"mine", f"files that a link leads to are gone: {sorted(has[linked.name])}")
+            need(sorted(has[linked.name]) == sorted(had[linked.name]) and all(has[linked.name][theirs] == b"mine" for theirs in ("precious.txt", "new.txt", "database.bak")), f"files that a link leads to are gone: {sorted(has[linked.name])}")
             need(all(len(has[linked.name][name]) >= len(had[linked.name][name]) for name in ("data", "log0", "log1")), "files that a link leads to were made shorter")
             del has[linked.name], had[linked.name]
             changed = [f"{folder}/{name}" for folder in had for name in had[folder].keys() | has[folder].keys() if had[folder].get(name) != has[folder].get(name)]

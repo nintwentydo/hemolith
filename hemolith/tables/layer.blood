@@ -151,7 +151,8 @@ fn check_open(d: Desk) fails { hemolith.run.ChangeError } {
 /// - A request that's been told to give up does so within about a thousand entries, one row, or 50 ms of waiting for its turn. Dropping
 ///   one tree can't be stopped partway, and neither can waiting for the disk.
 /// - Calls in the wrong order are refused with `not_begun`, `already_begun` or `must_undo`. After a change that failed, that goes for
-///   reads as well, because they could see half of it.
+///   reads of rows as well, because they could see half of it. `structure` still answers then, because all it can give is the structure
+///   from before that change. Once a save has failed, it's refused as well, because the request's own structure has gone.
 /// - A session has one request at a time. A second layer over the same one is refused with `busy`.
 pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let here: Here = stand_at(m)

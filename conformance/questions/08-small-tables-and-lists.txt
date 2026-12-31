@@ -187,6 +187,122 @@ select sum(cost from departures order by cost desc limit 2) from Warehouse
 select name from Warehouse where exists(departures limit 1)
 --- refuse syntax
 
+=== A small table goes by its name
+why: Only a name fits there, or names joined by dots. All of these could be allowed later without breaking anyone. Warehouse A has three departures, and shipment 1 leaves from A.
+reading: small-table-names
+--- ask
+select exists(origin.departures) as e, count(origin.departures) as c, list(number from origin.departures order by number) as l from Shipment where number = 1
+--- answer
+{"e": "boolean", "c": "int", "l": "list(int)"}
+[true, 3, [1, 2, 3]]
+--- ask
+select exists((Warehouse)) as x from Shipment
+--- refuse syntax
+--- ask
+select exists((origin).departures) as x from Shipment
+--- refuse syntax
+--- ask
+select exists((origin.departures)) as x from Shipment
+--- refuse syntax
+--- ask
+select one((Warehouse) where name = 'E').name as x from Shipment
+--- refuse syntax
+--- ask
+select list(name from (Warehouse)) as x from Shipment
+--- refuse syntax
+--- ask
+select exists('Warehouse') as x from Shipment
+--- refuse syntax
+--- ask
+select exists(1) as x from Shipment
+--- refuse syntax
+--- ask
+select exists($t) as x from Shipment
+--- params
+{"t": "Warehouse"}
+--- refuse syntax
+--- ask
+select exists(one(Warehouse where name = 'A').departures) as x from Shipment
+--- refuse unknown_function
+--- ask
+select list(number from one(Warehouse where name = 'A').departures) as x from Shipment
+--- refuse unknown_function
+--- ask
+select exists(count(Warehouse)) as x from Shipment
+--- refuse unknown_function
+
+=== What count takes
+why: Without where, count takes any value, and one(…).departures is a small table of A's three shipments. With where, it takes a small table by name, and brackets around it change nothing. Shipments 1 and 2 leave A for B.
+reading: small-table-names, count-table
+--- ask
+select count((Warehouse)) as a, count((origin).departures) as b, count((origin.departures)) as c, count(one(Warehouse where name = 'A').departures) as d from Shipment where number = 1
+--- answer
+{"a": "int", "b": "int", "c": "int", "d": "int"}
+[5, 3, 3, 3]
+--- ask
+select count((origin.departures) where destination.name = 'B') as x from Shipment where number = 1
+--- answer
+{"x": "int"}
+[2]
+--- ask
+select count(one(Warehouse where name = 'A').departures where destination.name = 'B') as x from Shipment
+--- refuse syntax
+--- ask
+select count(1 where true) as x from Shipment
+--- refuse syntax
+--- ask
+select count(count(Warehouse) where true) as x from Shipment
+--- refuse syntax
+
+=== exists can't stop before a failure
+why: Shipment 7 costs 0, and it leaves B. Shipment 4 leaves B too and costs 1100, so exists could stop there. If it did, the answer would depend on which came first. Nothing that leaves A costs 0.
+reading: errors-before-limit
+--- ask
+select name from Warehouse where name = 'A' and exists(departures where 0 / cost = 0)
+--- answer
+{"name": "text"}
+["A"]
+--- ask
+select name from Warehouse where name = 'B' and exists(departures where 0 / cost = 0)
+--- refuse divide_by_zero
+--- ask
+select exists(Shipment where 0 / cost = 0) as x from Warehouse where name = 'A'
+--- refuse divide_by_zero
+
+=== A list's limit can't hide a failure
+why: Shipment 7 costs 0. Every row of the list is still asked about, and every value worked out, even for rows the limit cuts.
+reading: errors-before-limit
+--- ask
+select list(number from Shipment where 0 / cost = 0 limit 0) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(100 / cost from Shipment where number = 1 or number = 7 order by number limit 1) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(100 / cost from Shipment where cost < 600 order by cost limit 2 offset 1) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(number from Shipment where 0 / cost = 0 order by number limit 1) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(number from Shipment where 0 / cost = 0 limit 1) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(0 / cost from Shipment limit 0) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(number from Shipment order by 0 / cost limit 0) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(number from Shipment order by number, 0 / cost limit 1) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(0 / cost from Shipment offset 7) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(distinct 0 / cost from Shipment limit 1) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+
 === A list needs somewhere to come from
 why: list(name) alone doesn't say which rows.
 --- ask

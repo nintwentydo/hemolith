@@ -9,10 +9,11 @@
 /// Each database has its own files, so trouble in one leaves the others working.
 ///
 /// ```blood
-/// let e = open("/srv/hemolith", Options {})?
+/// let e = open_for_keepers("/srv/hemolith", Options {})?
 /// let shared = std.sync.Shared.new(move e)
 /// scope {
 ///     let keeper = fork { shared.with { e => e.look_after() } }
+///     // It can wait here for a while, for as long as `e.is_opening()`.
 ///     provide { Databases(shared) } { hemolith.server.serve(settings) }
 ///     shared.with { e => e.stop() }
 ///     Task.join_ok(move keeper)
@@ -75,7 +76,12 @@ pub struct Engine {
 
 /// How the small database has been doing, and when it may be opened again if it isn't open. With `.None` that's never.
 @derive(Copy)
-struct OwnTries { tries: Tries, next: Option<u64> }
+struct OwnTries {
+    tries: Tries,
+    next: Option<u64>,
+    /// It stopped, and nothing has worked since.
+    is_down: bool = false,
+}
 
 /// Makes a folder that a server can use, or does nothing if there's one already.
 pub fn set_up(folder: str) needs { std.sys.Fs } fails { Error } {
@@ -85,6 +91,7 @@ pub fn set_up(folder: str) needs { std.sys.Fs } fails { Error } {
     if is_beheaded(folder)? { fail Error.UsersGone }
     private_folder("$folder/databases")?
     private_folder(own_folder(folder))?
+    check_private(own_folder(folder))?
     make_own(folder)?
 }
 
@@ -99,8 +106,17 @@ priv fn is_beheaded(folder: str) -> bool needs { std.sys.Fs } fails { Error } {
 
 /// Opens everything in a folder. Only one program can have it open.
 ///
-/// A database that can't be opened doesn't stop this. Requests to it are told why, and [[Engine.trouble]] says it too.
+/// A database that can't be opened doesn't stop this. Requests to it are told why, and [[Engine.trouble]] says it too. But a disk that
+/// doesn't answer does, so a program that has keepers uses [[open_for_keepers]].
 pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let e = open_for_keepers(folder, options)?
+    e.open_all()
+    e
+}
+
+/// The same, but it leaves opening the databases to [[Engine.look_after]]. Then one whose disk doesn't answer holds nobody else up. Until a
+/// database is open, requests to it are told so. It can be removed meanwhile, and its name stays taken until then.
+pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let lock = lock_folder(folder)?
     errdefer std.sys.Fs.close_quiet(move lock)
     let own = open_own(folder) catch { why => { if why is .NotSetUp { if is_beheaded(folder)? { fail Error.UsersGone } }; fail why } }
@@ -121,7 +137,6 @@ pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys
         notes: std.sync.Mutex.new([]), has_more: std.sync.Atomic.new(true), own_trouble: std.sync.Mutex.new(.None),
     }
     e.fit_places()
-    e.open_all()
     e
 }
 
@@ -173,12 +188,13 @@ fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { s
     if done is .Err(.MaybeSaved) {
         Vec.drain_with(move taken) { move o => o.close() }
         let now = std.sys.Clock.now()
-        e.own_tries.with { mut t => t.next = .Some(t.tries.stopped(now)) }
+        e.own_tries.with { mut t => t.next = .Some(t.tries.stopped(now)); t.is_down = true }
         e.note("The server's own small database stopped, because its disk failed. It'll be opened again.")
         fail Error.MaybeSaved
     }
     let old = e.own.with { mut o => std.mem.replace(mut o, move taken) }
     Vec.drain_with(move old) { move o => o.close() }
+    if done.is_ok() { e.own_tries.with { mut t => t.is_down = false } }
     done?
 }
 
@@ -228,7 +244,7 @@ fn Engine.save_list(e: Engine, move next: DatabaseList) needs { std.sys.Fs, std.
 
 /// If a disk failed while the list was being saved, finds out which one is there now and goes by that. The caller has the turn, so this
 /// leaves it to the keepers to open a database that turns out to be there.
-fn Engine.be_sure(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.be_sure(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !e.is_unsure.load(.Acquire) { return }
     let found = e.with_own { o => try o.load_list() }?
     e.list.with { mut l => l = found }
@@ -247,7 +263,7 @@ fn Engine.fit_places(e: Engine) {
             let at: Option<u64> = .None
             for i in 0..all.len_linear() { if all[i].number == d.number { at = .Some(i) } }
             if at is .Some(i) {
-                all[i].is_in_doubt = false
+                if all[i].is_in_doubt { all[i].is_in_doubt = false; all[i].next_look = 0 }
                 if d.stage == .Ready { all[i].is_removed = false } else { gone(mut all[i]) }
             } else {
                 let p = Place.new(d.number, d.name)
@@ -343,7 +359,7 @@ pub fn Engine.create_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
 }
 
 /// Gives a prepared database its name, which is the moment it comes to be.
-priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let Prepared { number, id, opened } = move p
     e.turn.acquire(1)
     defer e.turn.release(1)
@@ -359,8 +375,15 @@ priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys
             e.keep_prepared(Prepared { number, id, opened: move opened })
             fail why
         }
-        // `be_sure` finds out whether it's there, and opens it or has its files deleted. If the list doesn't know it, its files stay.
+        // `be_sure` finds out whether it's there. Then a keeper opens it or deletes its files, and until then it leaves them alone. If the
+        // list doesn't know it, its files stay.
         close_opened(move opened)
+        if why is .MaybeSaved {
+            let place = Place.new(number, name)
+            place.is_in_doubt = true
+            place.next_look = std.u64.MAX
+            e.places.all.with { mut all => all.push_linear(move place) }
+        }
         e.is_made(number)
         fail why
     }
@@ -414,7 +437,7 @@ fn Engine.make_files(e: Engine, number: u32, id: std.Uuid) -> Opened needs { std
 
 /// Removes a database and everything in it. Once this returns, no request can start using it, even after a power cut. The ones that
 /// are using it can finish, and its files go after the last.
-pub fn Engine.remove_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+pub fn Engine.remove_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?
@@ -424,7 +447,7 @@ pub fn Engine.remove_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
 }
 
 /// The same by number. If there's no such database any more, there's nothing to do.
-fn Engine.remove_number(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.remove_number(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?
