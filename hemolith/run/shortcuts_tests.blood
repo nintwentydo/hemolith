@@ -136,6 +136,8 @@ test "shortcuts: each one reads few rows" {
             // Rows that tie on what the index has still get sorted. 144 posts have the lowest score, and each batch is four times the last.
             ("select id, at from Post where author = $hub order by at desc, id limit 2", 10),
             ("select id, score from Post order by score, id limit 2", 510),
+            // Only one post has these two, and it comes last. An index leads to it, so nobody goes looking in order of ID.
+            ("select id from Post where score = 1 and at = 0 order by id limit 5", 4),
         ] {
             let _ = all_say(store, text)
             let looks = rows_looked_at(store, text)?
