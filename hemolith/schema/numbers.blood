@@ -1,0 +1,70 @@
+namespace hemolith.schema
+
+/// The number a table should have.
+@derive(Eq, Show)
+pub struct TableNumber { pub table: str, pub number: u32 }
+
+/// Gives each table a number of its caller's choice, for loading an export.
+///
+/// **A row's ID says which table it was made for, by number.** So a database that's put back from an export has to give its tables their
+/// old numbers, or it couldn't tell that an old ID was used already.
+///
+/// `next` is what [[Schema.next_free]] said in the old database. A table that's made from now on gets that number or a later one, so it
+/// can't get the number of a table that was dropped before the export. The numbers of indexes don't matter to anyone, so they start
+/// again from `next`.
+///
+/// The schema can't have any rows yet, because their trees go by these numbers. `numbers` needs each table once, in any order. This
+/// refuses anything else with `Impossible`, so nothing in a damaged file can make a schema that breaks a rule.
+pub fn with_numbers(s: Schema, numbers: [TableNumber], next: u32) -> Schema fails { Error } {
+    if numbers.len() != s.tables.len() { fail impossible("a number for each table") }
+    if next == 0 { fail impossible("the next number to give out") }
+    let to: std.Map<u32, u32> = std.Map.new()
+    for each in numbers {
+        let at = find_table(s, each.table)?
+        if to.contains(s.tables[at].number) { fail impossible("two numbers for one table") }
+        to.insert(s.tables[at].number, each.number)
+        if each.number >= next { fail impossible("a table number that hasn't been given out") }
+    }
+    let free = Numbers { last: next - 1 }
+    let done = s.clone()
+    // In the order the tables were created, so the same structure always gets the same numbers.
+    for t in mut done.tables {
+        t.number = moved_number(to, t.number)?
+        for f in mut t.fields {
+            let kind = moved_kind(to, f.kind)?
+            f.kind = kind
+            if f.index.is_some() { f.index = .Some(free.take()?) }
+        }
+        for u in mut t.uniques { u.number = free.take()? }
+        for x in mut t.indexes { x.number = free.take()? }
+    }
+    done.tables.sort_by { a, b => a.number.cmp(b.number) }
+    done.next_number = free.take()?
+    // This also refuses 0, and the same number twice.
+    check_schema(done)?
+    done
+}
+
+/// The lowest number that no table or index has ever had. The next one that's made gets it.
+pub fn Schema.next_free(s: Schema) -> u32 { s.next_number }
+
+@derive(Copy)
+priv struct Numbers { last: u32 }
+
+priv fn Numbers.take(mut n: Numbers) -> u32 fails { Error } {
+    if n.last == u32.MAX { fail about(.NumbersRanOut, "", "") }
+    n.last += 1
+    n.last
+}
+
+priv fn moved_kind(to: std.Map<u32, u32>, kind: hemolith.value.FieldType) -> hemolith.value.FieldType fails { Error } {
+    let .Reference(targets) = kind else { return kind.clone() }
+    let moved: Vec<u32> = []
+    for target in targets { moved.push(moved_number(to, target)?) }
+    .Reference(moved)
+}
+
+priv fn moved_number(to: std.Map<u32, u32>, from: u32) -> u32 fails { Error } {
+    let .Some(number) = to.lookup(from) else { fail impossible("a reference to no table") }
+    number
+}

@@ -1,0 +1,484 @@
+/// Filling a new database all at once, for loading an export.
+///
+/// It's much faster than inserting rows one at a time, because each tree is built in order. It's also safer to stop: everything goes in
+/// one write, and the mark that makes the files a database is part of it. **So a load that stops anywhere leaves something that `open`
+/// refuses with `database_not_found`.**
+///
+/// ```blood
+/// let files = NewDatabase.create(folder, Options {})?
+/// defer files.close()
+/// let l = files.start(schema, past, 64 << 20)?
+/// l.add_id(table, id)?                 // first every row's ID, and every ID that's been used up
+/// l.add_row(table, id, row)?           // then the rows, table by table, in the same order
+/// l.finish()?                          // or l.give_up(), after any error
+/// ```
+///
+/// Rows can point at each other in any order, because every ID is known before the first row goes in. The rows of a table are numbered
+/// from 1 as they come.
+///
+/// It checks everything that the structure asks for, except two things that are up to the caller: that each value fits its field, which
+/// `hemolith.value.push_row` sees to, and the tables' `check` conditions, which only `hemolith.run` can work out.
+namespace hemolith.tables
+
+@derive(Eq)
+pub enum LoadError {
+    /// Something went wrong with the files, or with this package.
+    Failed { error: Error },
+    /// The rows and the structure don't fit each other, so this can't be a whole database.
+    Refused { why: Refusal },
+}
+
+/// What's wrong with a row.
+@derive(Eq, Show)
+pub struct Refusal {
+    /// A short name that won't change.
+    ///
+    /// | Code | What it means |
+    /// | --- | --- |
+    /// | `bad_row_id` | it isn't a UUIDv7 |
+    /// | `row_id_twice` | row `other` has the same ID, or a row that's gone did if that's 0 |
+    /// | `missing_value` | the field in `slot` has to have a value |
+    /// | `unknown_choice` | the field in `slot` has a choice that its type doesn't |
+    /// | `points_at_nothing` | the reference in `slot` is to a row that isn't there |
+    /// | `not_unique` | row `other` has the same values, which the rule `index` is against |
+    /// | `key_too_long` | the values are too long for `index` |
+    /// | `row_too_long` | the row is too long to save |
+    /// | `rows_changed` | the rows aren't the ones whose IDs came first |
+    /// | `bad_write_id` | a write ID isn't a UUIDv7, or doesn't come after the last one |
+    pub code: str,
+    /// The number of its table, or 0.
+    pub table: u32 = 0,
+    /// Which row it is, counting from 1.
+    pub number: u64 = 0,
+    pub slot: u16 = 0,
+    pub index: u32 = 0,
+    pub other: u64 = 0,
+}
+
+/// A short name for each error that won't change, for passing on to an app.
+pub fn LoadError.code(e: LoadError) -> str { match e { .Failed { error } => error.code(), .Refused { why } => why.code.clone() } }
+
+impl Show for LoadError {
+    fn show(e: Self, mut s: str) { match e { .Failed { error } => s.push("$error"), .Refused { why } => s.push("$why") } }
+}
+
+/// The file to sort in, in the database's folder. It only has this name for a moment, but a crash can come in that moment. So whoever
+/// deletes a database's files deletes this one too.
+pub const SORT_FILE: str = "sort"
+
+/// Every file that a database can have in its folder, finished or not.
+pub fn file_names() -> Vec<str> {
+    let all: Vec<str> = [SORT_FILE.clone()]
+    for name in hemolith.store.FILES { all.push(name.clone()) }
+    all
+}
+
+/// How full to make each page. It leaves a little room for rows that grow and entries that go in between.
+priv const FILL: u64 = 90
+
+/// The files of a new database, before there's anything in them. They aren't a database until a load has finished.
+pub linear struct NewDatabase { priv store: hemolith.store.Store, priv folder: str }
+
+/// Makes the files in `folder`, making the folder too if it isn't there. It refuses a folder that has a database in it already, or
+/// what's left of a load that stopped.
+pub fn NewDatabase.create(folder: str, options: Options) -> NewDatabase needs { std.sys.Fs } fails { Error } {
+    hemolith.store.create(folder, options.store) catch { e => fail store_error(if is_no_room(e) { hemolith.store.Error.DiskFull } else { e }) }
+    let store = open_store(folder, options.store)?
+    NewDatabase { store: move store, folder: folder.clone() }
+}
+
+/// While the files are being made, a full disk comes back as trouble with a page.
+priv fn is_no_room(e: hemolith.store.Error) -> bool { e is .Page { error: hemolith.pages.Error.Disk { kind: .Other { code }, .. } } && code == std.os.ENOSPC }
+
+/// Closes the files, whether or not a load has finished.
+pub fn NewDatabase.close(move n: NewDatabase) needs { std.sys.Fs } {
+    let NewDatabase { store, .. } = move n
+    store.close()
+}
+
+/// A tree that's being built.
+priv linear struct Going { tree: u64, load: hemolith.store.Load }
+
+/// How far each table has got. The two sums are of every ID so far, in order.
+priv struct Progress { ids: u64, ids_sum: std.hash.Xxh64, rows: u64, rows_sum: std.hash.Xxh64 }
+
+/// A database that's being filled. It ends with `finish` or `give_up`, and after any error only `give_up` makes sense.
+pub linear struct Loading {
+    priv s: hemolith.store.Session,
+    priv w: hemolith.store.Write,
+    priv plan: Plan,
+    priv past: Past,
+    /// The keys that made the IDs of the database that the rows came from.
+    priv old_keys: Vec<IdKey>,
+    priv progress: Vec<Progress>,
+    /// One, for the IDs and then for the entries of every index.
+    priv sorter: Vec<hemolith.sort.Sorter>,
+    priv sort_file: str,
+    priv memory: u64,
+    priv has_ids: bool,
+    /// The table whose rows are going in, and the write IDs. One of each at most.
+    priv rows: Vec<Going>,
+    priv writes: Vec<Going>,
+    priv last_write: Option<std.Uuid>,
+    priv places: Places,
+    priv pointers: Vec<Pointer>,
+    /// What the row that's going in points at, by slot.
+    priv targets: Vec<(u16, hemolith.value.RowRef)>,
+    priv saved: Vec<u8>,
+    priv value: Vec<u8>,
+}
+
+priv fn load_failure(e: Error) -> LoadError { LoadError.Failed { error: e.clone() } }
+priv fn store_failure(e: hemolith.store.Error) -> LoadError { load_failure(store_error(e)) }
+priv fn load_fault(code: str, at: u64) -> LoadError { load_failure(read_error(fault(code, at))) }
+priv fn load_refusal(why: Refusal) -> LoadError { LoadError.Refused { why: why.clone() } }
+
+/// The sort has the same words for a full disk as the store, so that whoever asks only has to know one.
+priv fn sort_failure(e: hemolith.sort.Error) -> LoadError {
+    if e is .DiskFull { store_failure(hemolith.store.Error.DiskFull) } else { load_fault(e.code(), 0) }
+}
+
+/// Starts filling the database. `past` is what the database that the rows came from knew about its IDs, and `memory` is about how many
+/// bytes to sort in memory at once.
+pub fn NewDatabase.start(n: NewDatabase, move schema: hemolith.schema.Schema, past: Past, memory: u64) -> Loading from { n } needs { std.sys.Fs } fails { LoadError } {
+    check_past(past)?
+    let plan = Plan.of(1, schema)
+    let sort_file = "${n.folder}/$SORT_FILE"
+    let sorter = Vec.new_linear<hemolith.sort.Sorter>()
+    let s = n.store.open_session() catch { e => { drop_sorters(move sorter); fail store_failure(e) } }
+    let w = s.begin() catch { e => { drop_sorters(move sorter); s.close(); fail store_failure(e) } }
+    let progress = [Progress { ids: 0, ids_sum: std.hash.Xxh64.new(0), rows: 0, rows_sum: std.hash.Xxh64.new(0) } for _ in plan.tables]
+    Loading {
+        s: move s, w: move w, plan, past: past.clone(), old_keys: keys_of(past), progress, sorter: move sorter, sort_file, memory, has_ids: false,
+        rows: Vec.new_linear<Going>(), writes: Vec.new_linear<Going>(), last_write: past.floor, places: Places {}, pointers: [], targets: [], saved: [], value: [],
+    }
+}
+
+priv fn drop_sorters(move all: Vec<hemolith.sort.Sorter>) needs { std.sys.Fs } { for s in move all { s.give_up() } }
+
+/// The most keys to bring along. Each load adds one, and every ID that an app gives a row is checked against all of them. That takes
+/// about a tenth of a millisecond for this many.
+pub const MOST_PAST_KEYS: u64 = 10_000
+
+/// The highest limit to accept for row IDs. It leaves a thousand years of new ones. After the last, a table can't have another row.
+pub const MOST_ID_LIMIT: u64 = (1 << 48) - 31_556_952_000_000
+
+priv fn check_past(past: Past) fails { LoadError } {
+    if past.keys.is_empty() || past.keys.len() > MOST_PAST_KEYS || past.id_limit > MOST_ID_LIMIT { fail load_fault("bad_past", 0) }
+    // The first is still in use. Each of the others stopped before the one that took its place, and all of them before the limit.
+    if past.keys[0].stopped != 0 { fail load_fault("bad_past", 0) }
+    let last = past.id_limit.saturating_sub(1)
+    for i in 1..past.keys.len() {
+        let stopped = past.keys[i].stopped
+        if stopped == 0 || stopped > last { fail load_fault("bad_past", i) }
+        last = stopped
+    }
+}
+
+/// The keys as the new database will know them.
+priv fn keys_of(past: Past) -> Vec<IdKey> {
+    let all: Vec<IdKey> = []
+    for k in past.keys { if stop_of(past, k) is .Some(stopped) { all.push(IdKey { key: sip_key(k.key), stopped }) } }
+    all
+}
+
+/// The last millisecond that a key can have made an ID in, or `.None` if it never made any. The one that was in use stops here.
+priv fn stop_of(past: Past, k: PastKey) -> Option<u64> {
+    if k.stopped > 0 { return .Some(k.stopped) }
+    if past.has_used_key() { .Some(past.id_limit - 1) } else { .None }
+}
+
+/// Stops, and leaves files that aren't a database.
+pub fn Loading.give_up(move l: Loading) needs { std.sys.Fs } {
+    let Loading { s, w, sorter, rows, writes, .. } = move l
+    drop_sorters(move sorter)
+    drop_going(s, move rows)
+    drop_going(s, move writes)
+    // There's nothing to know, so there's nothing to wait for.
+    let _ = w.give_up(s, ()).wait(s) ?? ()
+    s.close()
+}
+
+priv fn drop_going(s: hemolith.store.Session, move all: Vec<Going>) { for g in move all { let Going { load, .. } = move g; load.give_up(s) } }
+
+/// Adds an entry to the tree that's being built, and starts another if this one is for a new tree.
+priv fn add_entry(mut w: hemolith.store.Write, s: hemolith.store.Session, mut going: Vec<Going>, tree: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { LoadError } {
+    if going.len_linear() > 0 && going[0].tree != tree { take_tree(mut w, s, mut going)? }
+    if going.len_linear() == 0 { going.push_linear(Going { tree, load: w.start_load(s, FILL) }) }
+    going[0].load.add(s, key, value) catch { e => fail store_failure(e) }
+}
+
+/// Makes the tree that's being built part of the write, if there is one.
+priv fn take_tree(mut w: hemolith.store.Write, s: hemolith.store.Session, mut going: Vec<Going>) needs { std.sys.Fs } fails { LoadError } {
+    if going.len_linear() == 0 { return }
+    let last = going.pop_linear() catch { std.NotFound { .. } => return }
+    let Going { tree, load } = move last
+    w.take_load(s, move load, tree) catch { e => fail store_failure(e) }
+}
+
+/// Puts something in line to be sorted.
+priv fn Loading.sort_later(mut l: Loading, group: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { LoadError } {
+    if l.sorter.len_linear() == 0 { l.sorter.push_linear(hemolith.sort.Sorter.open(l.sort_file, l.memory) catch { e => fail sort_failure(e) }) }
+    l.sorter[0].add(group, key, value) catch { e => fail sort_failure(e) }
+}
+
+/// Takes what was put in line, in order.
+priv fn Loading.sorted(mut l: Loading) -> Option<hemolith.sort.Sorted> needs { std.sys.Fs } fails { LoadError } {
+    if l.sorter.len_linear() == 0 { return .None }
+    let s = l.sorter.pop_linear() catch { std.NotFound { .. } => return .None }
+    .Some(s.finish() catch { e => fail sort_failure(e) })
+}
+
+/// Adds the ID of the next row of a table. Every ID has to be in before the first row.
+pub fn Loading.add_id(mut l: Loading, table: u32, id: std.Uuid) needs { std.sys.Fs } fails { LoadError } {
+    let t = l.table_for_ids(table)?
+    let number = l.progress[t].ids + 1
+    if !hemolith.value.is_v7(id) { fail load_refusal(Refusal { code: "bad_row_id", table, number }) }
+    if number > MOST_ROWS { fail load_fault("row_numbers_ran_out", table.to_u64()) }
+    let key = id_key(id)
+    l.progress[t].ids = number
+    l.progress[t].ids_sum.update(key)
+    l.sort_later(table.to_u64(), key, number_key(number))?
+}
+
+/// Adds an ID that an app gave to a row of this table that's gone.
+pub fn Loading.add_used_id(mut l: Loading, table: u32, id: std.Uuid) needs { std.sys.Fs } fails { LoadError } {
+    let _ = l.table_for_ids(table)?
+    if !hemolith.value.is_v7(id) { fail load_refusal(Refusal { code: "bad_row_id", table }) }
+    // Nothing is kept about one of our own that's gone, so the list never has one.
+    if is_ours(l.old_keys, table, id) { fail load_refusal(Refusal { code: "used_id_is_ours", table }) }
+    l.sort_later(table.to_u64(), id_key(id), [])?
+}
+
+priv fn Loading.table_for_ids(l: Loading, table: u32) -> u64 fails { LoadError } {
+    if l.has_ids { fail load_fault("ids_after_rows", table.to_u64()) }
+    l.plan.table_at(table) ?? fail load_fault("no_such_table", table.to_u64())
+}
+
+/// Builds the trees of IDs, so that rows can find what they point at.
+priv fn Loading.build_ids(mut l: Loading) needs { std.sys.Fs } fails { LoadError } {
+    if l.has_ids { return }
+    l.has_ids = true
+    let .Some(sorted) = l.sorted()? else { return }
+    defer sorted.close()
+    let live = Vec.new_linear<Going>()
+    let used = Vec.new_linear<Going>()
+    let done = try build_id_trees(mut l.w, l.s, mut sorted, mut live, mut used)
+    // They're only still here if that failed.
+    drop_going(l.s, move live)
+    drop_going(l.s, move used)
+    done?
+}
+
+priv fn build_id_trees(mut w: hemolith.store.Write, s: hemolith.store.Session, mut sorted: hemolith.sort.Sorted, mut live: Vec<Going>, mut used: Vec<Going>) needs { std.sys.Fs } fails { LoadError } {
+    let last: Vec<u8> = []
+    let last_table: u64 = 0
+    let last_number: u64 = 0
+    loop {
+        let more = sorted.next() catch { e => fail sort_failure(e) }
+        if !more { break }
+        let table = sorted.group().to_u32()
+        let number = number_in(sorted.value()) ?? 0
+        if last_table == sorted.group() && last.view_of() == sorted.key() {
+            // The row that came first is the first of the two. If only one of them is a row, it's that one.
+            let (one, two) = if number == 0 { (last_number, 0u64) } else { (number, last_number) }
+            fail load_refusal(Refusal { code: "row_id_twice", table, number: one, other: two })
+        }
+        last.clear()
+        last.push_bytes(sorted.key())
+        last_table = sorted.group()
+        last_number = number
+        if number == 0 { add_entry(mut w, s, mut used, used_tree(table), sorted.key(), [])? }
+        else { add_entry(mut w, s, mut live, ids_tree(table), sorted.key(), sorted.value())? }
+    }
+    take_tree(mut w, s, mut live)?
+    take_tree(mut w, s, mut used)?
+}
+
+/// Adds the next row of a table, in row form and in the table's current version. All the rows of one table have to come together, and
+/// in the order that their IDs did.
+pub fn Loading.add_row(mut l: Loading, table: u32, id: std.Uuid, row: [u8]) needs { std.sys.Fs } fails { LoadError } {
+    l.build_ids()?
+    let t = l.plan.table_at(table) ?? fail load_fault("no_such_table", table.to_u64())
+    let number = l.progress[t].rows + 1
+    if number > l.progress[t].ids { fail load_refusal(Refusal { code: "rows_changed", table, number }) }
+    l.progress[t].rows = number
+    l.progress[t].rows_sum.update(id_key(id))
+    l.check_values(t, table, number, row)?
+    l.find_targets(t, table, number, row)?
+    // These are taken out and put back, because Blood can't tell that the write leaves them alone.
+    let saved = std.mem.take(mut l.saved)
+    let places = std.mem.replace(mut l.places, Places {})
+    saved.clear()
+    saved.push_bytes(row)
+    push_tail(mut saved, l.pointers.clone(), id)
+    if saved.len() > hemolith.pages.MAX_VALUE { fail load_refusal(Refusal { code: "row_too_long", table, number }) }
+    work_out(l.plan, t, number, saved, mut places) catch {
+        hemolith.run.ChangeError.KeyTooLong { index, .. } => fail load_refusal(Refusal { code: "key_too_long", table, number, index }),
+        e => fail load_failure(change_error(e)),
+    }
+    add_entry(mut l.w, l.s, mut l.rows, rows_tree(table), number_key(number), saved)?
+    for i in 0..places.marks.len() {
+        let index = places.marks[i].index
+        // An entry of a unique rule has no value, so there's room to say whether it can clash.
+        let value: [u8] = if l.plan.indexes[index].job is .Unique { if places.marks[i].is_whole { b"1" } else { b"0" } } else { places.value(i) }
+        let tree = l.plan.indexes[index].tree
+        l.sort_later(tree, places.key(i), value)?
+    }
+    l.places = places
+    l.saved = saved
+}
+
+/// Refuses a row that doesn't have the table's form, or lacks a value that it has to have.
+priv fn Loading.check_values(l: Loading, t: u64, table: u32, number: u64, bytes: [u8]) fails { LoadError } {
+    let own = l.plan.tables[t]
+    let .Some(row) = hemolith.value.Row.open(bytes) else { fail load_fault("bad_row", number) }
+    if row.version != own.version || row.slots != own.slots.len() { fail load_fault("bad_row", number) }
+    for f in l.plan.schema.tables()[t].fields {
+        match row.bytes(f.slot.to_u64()) {
+            .Here(_) => {},
+            .Missing => { if !f.optional { fail load_refusal(Refusal { code: "missing_value", table, number, slot: f.slot }) } },
+            .NotYet | .Damaged => fail load_fault("bad_row", number),
+        }
+        if !(f.kind is .Enum(_)) { continue }
+        match row.value(f.slot.to_u64(), f.kind) {
+            .Here(.Enum(choice)) => { if l.plan.schema.choice_text(choice).is_none() { fail load_refusal(Refusal { code: "unknown_choice", table, number, slot: f.slot }) } },
+            .Missing => {},
+            _ => fail load_fault("bad_row", number),
+        }
+    }
+}
+
+/// Finds the number of every row that this one points at, for `l.pointers`.
+priv fn Loading.find_targets(mut l: Loading, t: u64, table: u32, number: u64, bytes: [u8]) needs { std.sys.Fs } fails { LoadError } {
+    l.pointers.clear()
+    targets_of(l.plan, t, number, bytes, mut l.targets)?
+    for i in 0..l.targets.len() {
+        let (slot, to) = l.targets[i]
+        let is_here = l.w.get(l.s, ids_tree(to.table), id_key(to.id), mut l.value) catch { e => fail load_failure(read_error(page_fault(e))) }
+        if !is_here { fail load_refusal(Refusal { code: "points_at_nothing", table, number, slot }) }
+        let .Some(there) = number_in(l.value) else { fail load_fault("damaged_id", to.table.to_u64()) }
+        l.pointers.push(Pointer { slot, number: there })
+    }
+}
+
+priv fn targets_of(plan: Plan, t: u64, number: u64, bytes: [u8], mut out: Vec<(u16, hemolith.value.RowRef)>) fails { LoadError } {
+    out.clear()
+    let .Some(row) = hemolith.value.Row.open(bytes) else { fail load_fault("bad_row", number) }
+    for i in plan.tables[t].references {
+        let part = plan.indexes[i].parts[0]
+        let target = reference_of(row, part, number) catch { e => fail load_failure(read_error(e)) }
+        if target is .Some(to) { out.push((part.slot, to)) }
+    }
+}
+
+/// Adds the ID of a write that ran before the rows were read, in order. Sending that write again is refused, because its reply is gone.
+pub fn Loading.add_write_id(mut l: Loading, id: std.Uuid) needs { std.sys.Fs } fails { LoadError } {
+    let is_next = match l.last_write { .Some(last) => std.bytes.cmp(id_key(last), id_key(id)) is .Less, .None => true }
+    if !hemolith.value.is_v7(id) || !is_next { fail load_refusal(Refusal { code: "bad_write_id" }) }
+    l.last_write = .Some(id)
+    // No request has this fingerprint, so any that comes with the ID is told that it was used already.
+    add_entry(mut l.w, l.s, mut l.writes, REPLIES, id_key(id), [0u8; 32])?
+}
+
+/// Builds the indexes, checks what's left to check, and makes it a database. If this fails, there's no database.
+///
+/// The new one gets an ID and a key of its own, because the old one could still be running.
+pub fn Loading.finish(move l: Loading) needs { std.sys.Fs, std.sys.Random } fails { LoadError } {
+    let done = try l.complete()
+    if done is .Err(e) {
+        l.give_up()
+        fail e
+    }
+    let Loading { s, w, sorter, rows, writes, .. } = move l
+    // All three are empty by now.
+    drop_sorters(move sorter)
+    drop_going(s, move rows)
+    drop_going(s, move writes)
+    let saved = try w.finish_without_log(s)
+    s.close()
+    if saved is .Err(e) { fail store_failure(e) }
+}
+
+priv fn Loading.complete(mut l: Loading) needs { std.sys.Fs, std.sys.Random } fails { LoadError } {
+    l.build_ids()?
+    for t in 0..l.progress.len() {
+        let p = l.progress[t]
+        if p.ids != p.rows || p.ids_sum.finish() != p.rows_sum.finish() { fail load_refusal(Refusal { code: "rows_changed", table: l.plan.tables[t].number, number: p.rows }) }
+    }
+    take_tree(mut l.w, l.s, mut l.rows)?
+    take_tree(mut l.w, l.s, mut l.writes)?
+    l.build_indexes()?
+    l.write_settings()?
+}
+
+priv fn Loading.build_indexes(mut l: Loading) needs { std.sys.Fs } fails { LoadError } {
+    let .Some(sorted) = l.sorted()? else { return }
+    defer sorted.close()
+    let going = Vec.new_linear<Going>()
+    let done = try build_index_trees(l.plan, mut l.w, l.s, mut sorted, mut going)
+    drop_going(l.s, move going)
+    done?
+}
+
+priv fn build_index_trees(plan: Plan, mut w: hemolith.store.Write, s: hemolith.store.Session, mut sorted: hemolith.sort.Sorted, mut going: Vec<Going>) needs { std.sys.Fs } fails { LoadError } {
+    let last: Vec<u8> = []
+    let last_tree: u64 = 0
+    loop {
+        let more = sorted.next() catch { e => fail sort_failure(e) }
+        if !more { break }
+        let tree = sorted.group()
+        let key = sorted.key()
+        if tree >> 32 != index_tree(0) >> 32 { add_entry(mut w, s, mut going, tree, key, sorted.value())?; continue }
+        // The numbers of an index's tree and of the index are the same.
+        let i = plan.index_at((tree & 0xffff_ffff).to_u32()) ?? fail load_fault("no_such_index", tree)
+        if plan.indexes[i].job is .Unique && sorted.value() == b"1" {
+            if last_tree == tree && last.len() == key.len() && last.view_of()[..last.len() - 8] == key[..key.len() - 8] {
+                let (table, index) = (plan.tables[plan.indexes[i].table].number, plan.indexes[i].number)
+                fail load_refusal(Refusal { code: "not_unique", table, index, number: last_number(key) ?? 0, other: last_number(last) ?? 0 })
+            }
+            last.clear()
+            last.push_bytes(key)
+            last_tree = tree
+        }
+        add_entry(mut w, s, mut going, tree, key, [])?
+    }
+    take_tree(mut w, s, mut going)?
+}
+
+/// Everything the database remembers about itself. The format goes in last, and it's what makes this a database.
+priv fn Loading.write_settings(mut l: Loading) needs { std.sys.Fs, std.sys.Random } fails { LoadError } {
+    let id = std.Uuid.v4() catch { _ => fail load_failure(Error.NoRandomness) }
+    let secret = std.sys.Random.bytes(16) catch { _ => fail load_failure(Error.NoRandomness) }
+    if secret.len() != 16 { fail load_failure(Error.NoRandomness) }
+    let schema = hemolith.schema.save(l.plan.schema) catch { _ => fail load_fault("bad_schema", 0) }
+    let past = l.past.clone()
+    let next = [(l.plan.tables[t].number, l.progress[t].rows + 1) for t in 0..l.progress.len() if l.progress[t].rows > 0]
+    let done = try put_settings(mut l.w, l.s, past, next, id, secret, schema)
+    if done is .Err(e) { fail store_failure(e) }
+}
+
+priv fn put_settings(mut w: hemolith.store.Write, s: hemolith.store.Session, past: Past, next: [(u32, u64)], id: std.Uuid, secret: [u8], schema: [u8]) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    w.put(s, META, b"database", id_key(id))?
+    w.put(s, META, b"keys", next_keys(past, secret))?
+    if past.id_limit > 0 { put_number(mut w, s, b"ids", past.id_limit)? }
+    if past.floor is .Some(floor) { w.put(s, META, b"floor", id_key(floor))? }
+    for (table, number) in next { put_number(mut w, s, next_key(table), number)? }
+    save_schema(mut w, s, 1, schema)?
+    let b: Vec<u8> = []
+    b.push_u32_be(FORMAT)
+    w.put(s, META, b"format", b)?
+}
+
+/// A new key, then the old ones. The one that was in use stops at the last ID it can have made. If it never made any, it goes.
+priv fn next_keys(past: Past, secret: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(secret)
+    b.push_u64_be(0)
+    for k in past.keys {
+        let .Some(stopped) = stop_of(past, k) else { continue }
+        b.push_bytes(k.key)
+        b.push_u64_be(stopped)
+    }
+    b
+}

@@ -30,6 +30,8 @@
 /// | `record.blood` | what goes in the log, and doing it again |
 /// | `structure.blood` | moving to a new schema |
 /// | `check.blood` | the full check |
+/// | `past.blood` | what a database remembers about old IDs, for an export |
+/// | `load.blood` | filling a new database all at once, from an export |
 namespace hemolith.tables
 
 pub struct Options {
