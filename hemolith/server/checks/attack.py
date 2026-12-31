@@ -779,6 +779,8 @@ def leaves_before_the_save(server, ann):
     gone before that second look."""
     ways, ms, asked, in_time = (lambda s: s.close(), reset, lambda s: s.shutdown(socket.SHUT_WR)), 40, 0, 0
     before = int(server.client().value("total"))
+    # Its line can come a moment after its answer, and mustn't count as one of the writes.
+    soon("the first request has no line", lambda: " request=" in server.log(), 5)
     # On a busy machine, few of them may get away in time. Then it takes more of them.
     while asked < 72 or in_time < 24 and asked < 720:
         lines, group = len(re.findall(" request=", server.log())), []
@@ -2474,9 +2476,15 @@ class Hanging:
                         here.append((at, frozen, line))
             expect(here, f"no line like {want!r} {after} s after something between {first:.1f} and {last:.1f} s. These came: {self.lines}")
             left.remove(here[0])
-        # One that came after the last watch should have ended, or in such a gap, can be the next reminder.
-        left = [(at, frozen, line) for at, frozen, line in left if at <= self.ends and not any(a < at < b for a, b in self.gaps)]
-        expect(not left, f"these lines shouldn't be there: {left}")
+        # What's left can be right in one way only: it's the next reminder, and it came in such a gap or after the last watch should have ended.
+        wrong = [x for x in left if not (self.is_next(x) and (x[0] > self.ends or any(a < x[0] < b for a, b in self.gaps)))]
+        expect(not wrong, f"these lines shouldn't be there: {wrong}")
+
+    def is_next(self, line):
+        """Whether its time had come, going by what the line before it about the same thing says."""
+        about, waited = (lambda x: re.match(r"Request \d+|Upkeep", x[2])[0]), (lambda x: int(re.search(r" for (\d+) s\.", x[2])[1]))
+        before = [waited(x) for x in self.lines[:self.lines.index(line)] if about(x) == about(line)]
+        return bool(before) and waited(line) - before[-1] >= PAUSE - 1
 
     def finish(self):
         for t in self.threads:
