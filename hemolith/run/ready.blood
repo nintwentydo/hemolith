@@ -86,6 +86,7 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
 priv fn allowed(move ready: Ready, may: Need -> bool) -> Ready {
     let r = move ready
     for i in 0..r.named.len() { if !may(Need { action: .Read, table: r.named[i] }) { r.unseen.push(r.named[i]) } }
+    r.unseen.sort()
     move r
 }
 
@@ -119,7 +120,7 @@ priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.
     let request = given.request
     let steps: Vec<Step> = []
     let next: Option<hemolith.schema.Schema> = .None
-    // The numbers of tables that something points at, and a later statement makes.
+    // The numbers of tables that something points at, and a later statement makes. They go up, as in `hidden`.
     let expected: Vec<u32> = []
     let at: u64 = 0
     while at < request.statements.len() {

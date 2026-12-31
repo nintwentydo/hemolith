@@ -382,7 +382,7 @@ test "the ID in a reference never leads to a table that the login can't read" {
         for (secret, tables, change) in [
             ("x", "Payroll", "update Person set age = 31 where name = 'Bo'"), ("x".repeat(50_000), "Payroll", "update Person set age = 31 where name = 'Bo'"),
             // Any change makes it wonder whether a row is still there, even one in a table with no references.
-            ("x", "Payroll", "insert into Shop set n = 1"), ("x", "Payroll | Shop", "insert into Shop set n = 1"), ("x", "Shop | Payroll", "update Person set age = 31 where name = 'Bo'"),
+            ("x", "Payroll", "insert into Shop set n = 1"), ("x", "Payroll | Shop", "insert into Shop set n = 1"), ("x", "Shop | Payroll", "insert into Shop set n = 1"), ("x", "Shop | Payroll", "update Person set age = 31 where name = 'Bo'"),
         ] {
             let store = store_with("create table Payroll (secret text); create table Shop (n int); create table Person (name text, age int, badge references $tables optional);
                 insert into Payroll set secret = '$secret'; insert into Person set name = 'Bo', age = 30, badge = one(Payroll where secret != '')")?
@@ -542,6 +542,11 @@ test "a guess at a hidden row's ID takes the same work, right or wrong" {
     }
 }
 
+priv fn is_one_of(tables: [u32], wanted: u32) -> bool {
+    for table in tables { if table == wanted { return true } }
+    false
+}
+
 /// What it takes to refuse a request: how much checking, how often it asks what the login may do, and the refusal.
 priv fn work_to_refuse(known: Structure, text: str, params: Params, seen: [u32]) -> (u64, u64, str) needs { std.sys.Clock } {
     let .Ok(request) = try hemolith.query.parse(text) else { assert false; return (0, 0, "") }
@@ -549,7 +554,7 @@ priv fn work_to_refuse(known: Structure, text: str, params: Params, seen: [u32])
     let effort: u64 = 0
     let _ = check_as(request, text, known, params, 0, true, { need =>
         let _ = asked.fetch_add(1, .Relaxed)
-        has_number(seen, need.table)
+        is_one_of(seen, need.table)
     }, Cutoff {}, mut effort) catch { e => return (effort, asked.load(.Relaxed), "${e.code()} ${e.message}") }
     (effort, asked.load(.Relaxed), "")
 }
@@ -627,6 +632,7 @@ priv fn effort_of_delete(setup: str, hide: [str]) -> u64 needs { std.sys.Clock, 
     let known = Structure.unknown()
     provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
     let hidden: Vec<u32> = [number_of_table(known.schema, name) for name in hide]
+    hidden.sort()
     let text = "delete from T where true"
     let .Ok(request) = try hemolith.query.parse(text) else { assert false; return 0 }
     let params = Params.new()

@@ -172,6 +172,18 @@ test "shortcuts never change what comes back" (seed: u64) {
     }
 }
 
+test "an index on a field that can be missing never hides a mistake in another filter" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, o int optional, a int); create index on T (o); insert into T set n = 1, a = 0"
+        // The row has no o, so neither filter on it is false, and the last one still has to be worked out.
+        for filters in ["o = 0", "o > 2", "o = 0 and o > 2", "o > 1 and o < 3", "o > 1 and o < 3 and o = 2", "o = 0 and n = 1 and o = 0"] {
+            for text in ["select n from T where $filters and 10 / a > 7", "select n from T where 10 / a > 7 and $filters"] {
+                assert both_say_afresh(setup, text, Params.new())?.starts_with("divide_by_zero ")
+            }
+        }
+    }
+}
+
 /// [[say]] with every shortcut turned off.
 priv fn say_plainly(store: MemoryStore, request: hemolith.query.Request, text: str, params: Params) -> str needs { std.sys.Clock, std.sys.Random } {
     let known = Structure.unknown()

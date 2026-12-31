@@ -16,9 +16,10 @@ namespace hemolith.run
 
 priv fn hides(q: Asked, table: u32) -> bool { has_number(q.hidden, table) }
 
+/// `numbers` go up. A login might see only a few tables out of thousands, and this is asked for each one of them.
 priv fn has_number(numbers: [u32], wanted: u32) -> bool {
-    for n in numbers { if n == wanted { return true } }
-    false
+    let at = numbers.partition_point { n => n < wanted }
+    at < numbers.len() && numbers[at] == wanted
 }
 
 priv fn seen_table(q: Asked, number: u32) -> Option<view hemolith.schema.Table> from { q } {
@@ -85,7 +86,8 @@ priv fn find_way(q: Asked, table: u32, name: str, mut looked: u64) -> Option<hem
 /// The names of every table, for a suggestion.
 priv fn seen_tables(q: Asked) -> Vec<str> {
     let names: Vec<str> = []
-    for t in q.everything.tables() { if !hides(q, t.number) { names.push(t.name.clone()) } }
+    let next: u64 = 0
+    for t in q.everything.tables() { if !skips(q, t.number, mut next) { names.push(t.name.clone()) } }
     names
 }
 
@@ -93,8 +95,9 @@ priv fn seen_tables(q: Asked) -> Vec<str> {
 priv fn table_names(q: Asked, t: hemolith.schema.Table) -> Vec<str> {
     let names: Vec<str> = ["id"]
     for i in 0..t.fields.len() { names.push(t.fields[i].name.clone()) }
+    let next: u64 = 0
     for other in q.everything.tables() {
-        if hides(q, other.number) { continue }
+        if skips(q, other.number, mut next) { continue }
         if other.ends is .Some(.Between { a, inverse: .Some(own), .. }) {
             if other.field(a) is .Some(f) { if reaches(f.kind, t.number) { names.push(own.clone()) } }
         }
