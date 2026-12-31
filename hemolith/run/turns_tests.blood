@@ -492,8 +492,8 @@ test "shortcuts: a quick look goes on if it leads to few rows, and makes way if 
         let parts: Vec<str> = ["create table Person (n int, boss references Person optional inverse staff); create table Post (author references Person inverse posts, at int);
             create table Knows (a references Person, b references Person, between a and b inverse friends);
             create index on Post (author, at desc); create index on Post (at desc)"]
-        // The last person has 200 staff, and they wrote the newest posts. The first has 40 friends, who all know the next one.
-        for i in 1..=800u64 { parts.push("insert into Person set id = ${crowd_id(i)}, n = $i${if i >= 600 && i < 800 { ", boss = ${crowd_id(800)}" } else { "" }}") }
+        // The last person has 120 staff, and they wrote the newest posts. The first has 40 friends, who all know the next one.
+        for i in 1..=800u64 { parts.push("insert into Person set id = ${crowd_id(i)}, n = $i${if i >= 680 && i < 800 { ", boss = ${crowd_id(800)}" } else { "" }}") }
         for i in 2..=41u64 { parts.push("insert into Knows set a = ${crowd_id(1)}, b = ${crowd_id(i)}; insert into Knows set a = ${crowd_id(i)}, b = ${crowd_id(i + 1)}") }
         let store = store_with(std.text.join(parts, "; "))?
         defer MemoryStore.release(move store)
@@ -514,12 +514,12 @@ test "shortcuts: a quick look goes on if it leads to few rows, and makes way if 
             // Nothing was for nothing, though it takes more than a look.
             assert whole.said.contains("|") && both.said == whole.said && both.paid == whole.paid && whole.paid > LEAD_LOOK
         }
-        // A quarter of everyone is on the staff, so three of their posts turn up at once among the newest.
+        // One in seven is on the staff. A look has time to find out that they're that many, and three of their posts turn up at once among the newest.
         let text = "select at from Post where author.boss.id = ${crowd_id(800)} order by at desc, id limit 3"
         let (whole, plain, both) = (went(store, watch, text, .OnlyByLead, PLENTY)?, went(store, watch, text, .PlainCutAt(PLAIN_LOOK), PLENTY)?, went(store, watch, text, .Both, PLENTY)?)
         if both.paid > LEAD_LOOK + PLAIN_LOOK { dbg("${both.said} for ${both.paid}, ${whole.paid} from the staff and ${plain.paid} from the newest") }
         assert whole.said == "at | 3998 | 3997 | 3996" && plain.said == whole.said && both.said == whole.said
-        assert whole.paid > LEAD_LOOK * 2 && plain.paid <= PLAIN_LOOK
+        assert whole.paid > LEAD_LOOK + PLAIN_LOOK && plain.paid <= PLAIN_LOOK
         assert both.paid <= LEAD_LOOK + PLAIN_LOOK
     }
 }

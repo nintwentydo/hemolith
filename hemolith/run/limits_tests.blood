@@ -326,7 +326,7 @@ test "the best few of many rows are the first of all of them sorted" {
     }
 }
 
-test "the best thousands of many rows are the first of all of them sorted" {
+test "shortcuts: the best thousands of many rows are the first of all of them sorted" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table T (n int, a int)")?
         defer MemoryStore.release(move store)
@@ -353,7 +353,7 @@ test "the best thousands of many rows are the first of all of them sorted" {
     }
 }
 
-test "a row is only worked out if it's better than the best so far" {
+test "shortcuts: a row is only worked out if it's better than the best so far" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table T (n int); create table Some (n int); create table One (x int); insert into One set x = 1")?
         defer MemoryStore.release(move store)
