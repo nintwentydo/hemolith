@@ -12,7 +12,11 @@ fn run_export_command(verb: str, words: Vec<str>) -> bool
 
 priv fn run_it(verb: str, words: Vec<str>) -> bool
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    // As in `start`: Blood puts this in place of a byte that isn't UTF-8, and then the name or the path is another one than was typed.
+    let is_odd = words.any({ w => w.contains("\u{fffd}") })
     match (verb, words.len()) {
+        ("export" | "load", 3) | ("quick-check", 1) | ("full-check" | "check", 1 | 2) | ("export-users" | "load-users", 2) if is_odd =>
+            fail Failed { text: "Every name and path has to be UTF-8, without the character U+FFFD." },
         ("export", 3) => export_one(words[0], words[1], words[2])?,
         ("load", 3) => load_one(words[0], words[1], words[2])?,
         ("quick-check", 1) => quick_check(words[0])?,

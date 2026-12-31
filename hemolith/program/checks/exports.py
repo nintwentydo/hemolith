@@ -18,7 +18,7 @@ what everything else is compared with, exactly:
   older      loads and full checks beside a database that an older copy of the server's list doesn't know, or has as half made
   links      a link in every place where a command makes something. It has to leave what the link leads to alone
   in use     loads into a folder that someone uses for something else. It has to stay as it was
-  warnings   what worked and still needs saying, such as a database with no tables
+  warnings   what worked and still needs saying, such as a database with no tables. And names that aren't UTF-8, which are refused
   leftovers  files that an interrupted load left. The next load removes those, and nothing else
   own files  a changed byte in the server's own files. `check` has to notice, or nothing may be different
   killed     exports and loads killed at a random moment
@@ -704,6 +704,13 @@ def check_warnings(program, vault):
         works(new, "load", other, "empty", empty)
         check("this server has no users" in works(new, "export-users", other, lone), "export-users doesn't say that there are no users")
         check("none of them is an admin" in works(new, "load-users", other, lone), "load-users doesn't say that nobody is an admin")
+        # The program sees another name than the one that was typed.
+        odd, before = os.fsencode(new.folder) + b"/caf\xe9", sorted(p.name for p in new.folder.iterdir())
+        for words in (("export", new.data, "empty", odd), ("export", new.data, b"caf\xe9", new.folder / "x"), ("load", new.data, b"caf\xe9", empty), ("load", odd, "empty", empty), ("quick-check", odd),
+                      ("full-check", odd), ("full-check", empty, odd), ("check", odd), ("check", new.data, b"caf\xe9"), ("export-users", new.data, odd), ("load-users", new.data, odd)):
+            ran = subprocess.run([new.program, *words], capture_output=True)
+            check(ran.returncode == 1 and b"UTF-8" in ran.stderr, f"{words} isn't UTF-8, and it ended with {ran.returncode}: {ran.stderr}")
+        check(sorted(p.name for p in new.folder.iterdir()) == before, "a name that isn't UTF-8 made a file")
 
 
 def check_own_files(program, old, export, rng, times):
