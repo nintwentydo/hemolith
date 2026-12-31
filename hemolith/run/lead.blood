@@ -5,6 +5,9 @@
 // an index has those in order and only the first few are wanted, it reads the newest of each friend's and stops.
 //
 // What's found this way is never the whole story. Every filter still looks at every row, so it only has to be sure not to miss one.
+//
+// **It never starts from a table that the login can't read.** A request can name one of its rows without asking for that right, because
+// `author.id` and `author.posts` read nothing from Person. If this read Person anyway, the work, the time and the memory would say what's there.
 namespace hemolith.run
 
 /// Rows that another loop leads to.
@@ -156,7 +159,7 @@ priv fn find_each(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32
         if tried.len() == MOST_REFERENCES_TRIED { break }
         tried.push(slot)
         let target = end_table(c.plan, field)
-        if !points_one_way(c.plan, field) || hides(q, target) { continue }
+        if !points_one_way(c.plan, field) || !c.readable.contains(target) { continue }
         let .Some(own) = reference_index(c.plan, t, field) else { continue }
         let moved: Vec<u32> = []
         for j in i..filters.len() {

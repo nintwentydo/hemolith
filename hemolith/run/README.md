@@ -27,7 +27,7 @@ for row in 0..answer.row_count() { show(answer.cell(row, 0)) }
 
 - `known` is the structure you used last. Start with `Structure.unknown()`. Every call
   brings it up to date first.
-- `may` says what the login can do. It's asked about each table the request touches.
+- `may` says what the login can do. It's asked about every table, for each request.
 - `params` are the values for each `$name`. If you know a value's type, use
   `Param.Exact`, `Param.Choice` or `Param.Row`.
 - `Ready.explain` says in words how a request will run.
@@ -81,9 +81,14 @@ are easy to break:
   shortcuts that start from another row aren't taken then.
 - **A shortcut that turns out to be no help is given up.** Starting from another table is
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
-  turns with a limited amount of work, and the first to finish gives the answer. What the
-  other one did isn't counted against the request, and it's never more than the request's
-  own limit. `turns.blood` has the details.
+  turns with a limited amount of work, and the first to finish gives the answer. The
+  request only pays for what the plain way did, so a shortcut can never get it refused
+  for too much work. What shortcuts do comes out of an allowance of their own, as big as
+  the request's limit. A turn that's lost has to leave nothing behind, but the buffers of
+  one that wins do count as memory. `turns.blood` has the details.
+- **A request never starts from a table that its login can't read.** It can name a row
+  there, as in `author.id = $x`, without asking for that right. If it read the table
+  anyway, the work and the time would say whether the row is there.
 
 `checks/shortcuts.py` makes up requests and compares the answers with shortcuts, without
 them, and from the Python reference. `checks/plant_mistakes.py` breaks each shortcut on

@@ -83,8 +83,8 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
     let may_restructure = may(Need { action: .Structure, table: 0 })
     // It's checked once, and only as this login sees it. Checking it any other way as well, even without using
     // what comes out, would take longer for a hidden table than for one that isn't there.
-    let hidden = if may_restructure { [] } else { hidden_tables(known.schema, may) }
     let c = new_checker(shortcuts)
+    let hidden = hidden_tables(known.schema, may_restructure, may, mut c.readable)
     let result = try statements(mut c, Asked { request, text, everything: known.schema, hidden, may_restructure, params, now })
     effort += MOST_EFFORT - c.effort_left
     let ready = make_ready(move c, move result, known, shortcuts)?

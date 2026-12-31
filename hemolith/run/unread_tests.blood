@@ -2,7 +2,7 @@
 namespace hemolith.run
 
 /// `author.id` never asks for the right to read Person. So neither the answer nor the work may say whether the row is there.
-test "a guess at the ID of a row that a login can't read takes the same work, right or wrong" {
+test "shortcuts: a guess at the ID of a row that a login can't read takes the same work, right or wrong" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table Person (name text); create table Post (title text, author references Person inverse posts);
             insert into Person set id = '${uid(5).text()}', name = 'No posts'; insert into Person set name = 'Ann'; insert into Post set title = 'x', author = one(Person where name = 'Ann')")?
@@ -31,7 +31,7 @@ priv fn least_unread_work(store: MemoryStore, text: str, most: u64, may: Need ->
 }
 
 /// Nothing in these asks for the right to read Person. So what a Person has in it can't change the work or the memory.
-test "how long a row is that a login can't read shows nowhere" {
+test "shortcuts: how long a row is that a login can't read shows nowhere" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for ask in ["select title from Post where author = '${uid(5).text()}'", "select title from Post where author.id = '${uid(5).text()}'", "select title from Post where exists(author.posts where title = 'x')"] {
             let heard: Vec<str> = []
@@ -48,5 +48,88 @@ test "how long a row is that a login can't read shows nowhere" {
             if heard[0] != heard[1] { dbg("$ask: ${heard[0]} with a short name, ${heard[1]} with a long one") }
             assert heard[0] == heard[1]
         }
+    }
+}
+
+/// Whether a plan reads rows of a table, or links that lead to them.
+priv fn reads_table(p: Plan, table: u32) -> bool {
+    for i in 0..p.loops.len() {
+        let found = match p.loops[i].source {
+            .Table(t) => t == table,
+            .Back { table: t, .. } => t == table,
+            .Pair { table: t, rows, .. } => t == table || rows == table,
+            .Edges { table: t, .. } | .Nodes { table: t, .. } => t == table,
+            .Routes(routes) => routes.table == table || routes.start.table == table || routes.end.table == table,
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Every read that a request makes, in order, from a login that can do anything but read one table. `.None` if it isn't allowed to run. A plan
+/// that reads that table fails the test.
+priv fn reads_without(store: MemoryStore, watch: TablesWatch, text: str, name: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    let table = number_of_table(store.schema(), name)
+    reset_watch(watch)
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = check(request, text, known, Params.new(), 0, { need => need.table != table || !(need.action is .Read) }) catch { e => {
+            if e.code() == "missing_permission" { return .None }
+            fail e
+        } }
+        if reads_table(ready.plan, table) { dbg("$text reads $name") }
+        assert !reads_table(ready.plan, table)
+        if ready.changes() { return .Some("") }
+        let _ = read(ready, PLENTY)?
+    }
+    .Some("${order_of(watch)} ${rows_seen(watch)}")
+}
+
+/// The two tests above only see the work and the memory. This one makes sure that there's nothing to see: a request that's allowed never reads a
+/// table that its login can't, whatever the plan would like to start from.
+test "shortcuts: a plan never starts from a table that the login can't read" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Town (name text unique); create table Person (name text, town references Town inverse people, boss references Person optional inverse staff); create index on Person (name);
+            create table Post (author references Person inverse posts, about references Person optional, at int, score int); create index on Post (at desc); create index on Post (score); create index on Post (author, at desc);
+            create table Link (a references Person, b references Person, between a and b inverse friends); create table Liked (post references Post inverse likes, person references Person inverse liked, m int); create index on Liked (m);
+            insert into Town set name = 't'; insert into Person set id = ${crowd_id(5)}, name = 'Nobody reads this', town = one(Town); insert into Person set id = ${crowd_id(6)}, name = 'Ann', town = one(Town);
+            insert into Post set id = ${crowd_id(7)}, author = ${crowd_id(6)}, at = 1, score = 1; insert into Post set author = ${crowd_id(6)}, at = 2, score = 2; insert into Liked set post = ${crowd_id(7)}, person = ${crowd_id(6)}, m = 1")?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let names = ["Town", "Person", "Post", "Link", "Liked"]
+        let allowed: Vec<u64> = [0 for _ in names]
+        for text in [
+            "select at from Post where author.id = GUESS", "select at from Post where author.id = GUESS order by at desc limit 2", "select at from Post where GUESS = author.id and score = 1", "select at from Post where author = GUESS",
+            "select at from Post where about.id = GUESS", "select at from Post where author.id < GUESS", "select at from Post where not author.id = GUESS", "select at from Post where author.id = GUESS or about.id = GUESS",
+            "select at from Post where exists(author.posts where score = 1)", "select at from Post where exists(author.posts where at = 1) order by at desc limit 1", "select at from Post where exists(author.posts as p where p.id = ${crowd_id(7)})",
+            "select at from Post where exists(about.posts where score = 1)", "select at from Post where exists(author.liked where m = 1)", "select at from Post where exists(author.staff where name = 'Ann')",
+            "select at from Post where exists(author.friends where id = GUESS)", "select at from Post where author.name = 'Ann'", "select at from Post where author.town.name = 't' order by at desc limit 2", "select at from Post where author.town.id = GUESS",
+            "select m from Liked where post.author.id = GUESS", "select m from Liked where post.id = ${crowd_id(7)}", "select m from Liked where person.id = GUESS and post.id = ${crowd_id(7)}", "select m from Liked where exists(post.likes where m = 1)",
+            "select name from Town where exists(Post where author.id = GUESS)", "select name, count(Post where author.id = GUESS) as n, list(at from Post where author.id = GUESS order by at desc limit 1) as few from Town",
+            "select name from Person where exists(friends where id = GUESS)", "select name from Person where exists(boss.friends where id = GUESS)", "select name from Person where exists(posts where score = 1)",
+            "select count(*) as n from paths(Link, 2) where start.id = GUESS", "select end.name as e from reachable(Link) where start.town.name = 't'",
+            "update Post set score = 1 where author.id = GUESS", "update Post set score = 1 where exists(author.posts where score = 2)", "delete from Post where author.id = GUESS", "delete from Liked where post.author.id = GUESS",
+        ] {
+            let ops: Vec<str> = []
+            // Person 5 is somebody, and nothing points at them. Person 900 is nobody.
+            for id in [5u64, 900] {
+                for i in 0..names.len() {
+                    let .Some(reads) = reads_without(store, watch, text.replace("GUESS", crowd_id(id)), names[i])? else { continue }
+                    allowed[i] += 1
+                    if names[i] == "Person" { ops.push(reads) }
+                }
+            }
+            // The same reads, right or wrong.
+            if ops.len() == 2 {
+                if ops[0] != ops[1] { dbg("$text: ${ops[0]}, but ${ops[1]} for nobody") }
+                assert ops[0] == ops[1]
+            }
+        }
+        // Otherwise this proves nothing.
+        if allowed[1] < 20 { dbg("$allowed") }
+        assert allowed[1] >= 20 && allowed[2] >= 4
     }
 }
