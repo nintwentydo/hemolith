@@ -33,6 +33,7 @@ S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
 BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wire")
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
+BLOOD_SOCKET = ("blood", "hemolith/server/socket_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
 
 
@@ -541,6 +542,14 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
     ("nobody says that a request has ended", S + "connection.blood", "shared.leftovers.store(true, .Release)", "shared.leftovers.store(false, .Release)", attack("memory comes back")),
     ("only the first request's memory goes back", S + "heap.blood", "!shared.leftovers.swap(false, .AcqRel) { return }", "!shared.leftovers.swap(false, .AcqRel) || trimmed_at > 0 { return }", attack("memory comes back")),
     ("memory goes back to the machine all the time", S + "heap.blood", "TRIM_PAUSE_NS: u64 = 1_000_000_000", "TRIM_PAUSE_NS: u64 = 0", BLOOD_SERVER),
+
+    # Waiting for the next request
+    ("a request that has arrived already waits like any other", S + "connection.blood",
+     "    if c.rx.is_empty() && receive_next(", "    if receive_next(", attack("requests sent early")),
+    ("a server that's stopping waits before it reads", S + "socket.blood",
+     "if c.answered && phase(shared) < FINISHING && !wait(", "if c.answered && !wait(", BLOOD_SOCKET),
+    ("the first request on a connection waits before it's read", S + "socket.blood",
+     "if c.answered && phase(shared) < FINISHING && !wait(", "if phase(shared) < FINISHING && !wait(", BLOOD_SOCKET),
 
     # What the client is told
     ("the biggest body is told to try again for ever", S + "settings.blood",

@@ -13,6 +13,8 @@ priv struct Conn {
     /// What the client calls the request that's being answered, from its `Hemolith-Request` header. It's empty
     /// if there's no such header, or it hasn't been read yet.
     priv id: str = "",
+    /// Whether it has had an answer. See [[receive_next]].
+    priv answered: bool = false,
 }
 
 /// How waiting for bytes ended.
@@ -27,6 +29,19 @@ priv enum Sent { All, Gone, Late, Stopping }
 priv const READ_BYTES: u64 = 65_536
 /// How often a wait looks at whether the server is stopping.
 priv const LOOK_NS: u64 = 500_000_000
+
+/// Waits for the first bytes of a request, with none of it in `c.rx` yet.
+///
+/// Right after an answer the next request is hardly ever there, so looking for it first would be a wasted call to Linux, and Blood
+/// makes another one to find out why there's nothing. So this waits first. If something is there already, the wait ends at once.
+///
+/// A new connection nearly always has its request with it, and a server that's stopping has no time to wait. Both look first.
+priv fn receive_next(fd: std.os.Fd, mut c: Conn, shared: Shared) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idle = shared.settings.idle_time_ms * MS
+    let until = std.sys.Clock.now() + idle
+    if c.answered && phase(shared) < FINISHING && !wait(fd, mut c, false, idle) { return .Closed }
+    receive(fd, mut c, until, FINISHING, shared)
+}
 
 /// Waits for more bytes and adds them to `c.rx`. It gives up once the server reaches `phase_limit`.
 priv fn receive(fd: std.os.Fd, mut c: Conn, until: u64, phase_limit: u32, shared: Shared) -> Got
