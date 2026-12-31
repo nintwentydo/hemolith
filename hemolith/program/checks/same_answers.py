@@ -27,6 +27,7 @@ many. Only the reply's own error counts, not a row that looks like one. If it ha
 
 import argparse
 import collections
+import contextlib
 import datetime
 import json
 import os
@@ -232,6 +233,11 @@ class Both(Client):
         self.twins, self.timeout, self.open = twins, timeout, None
 
     def post(self, path, body, **headers):
+        # What one of these does depends on those before it, so both servers have to get them in the same order.
+        with self.twins.managing if path == "/manage" else contextlib.nullcontext():
+            return self.post_to_both(path, body)
+
+    def post_to_both(self, path, body):
         body = body.encode() if isinstance(body, str) else bytes(body)
         # A limit that one of them could just miss would only show how busy the machine is.
         body = re.sub(rb'"time_limit_ms": (1|3000)\b', b'"time_limit_ms": 60000', body)
@@ -274,6 +280,7 @@ class Twins:
 
     def __init__(self, new, databases=("shop",), before=None, compared=None, **settings):
         self.compared, self.old = compared, Real(before, databases, **settings)
+        self.managing = threading.Lock()
         compared.is_over = False
         self.copy = Path(tempfile.mkdtemp(prefix="hemolith-twin-", dir=os.environ.get("CHECK_FOLDER"))).resolve()
         shutil.copytree(self.old.folder, self.copy, dirs_exist_ok=True)
