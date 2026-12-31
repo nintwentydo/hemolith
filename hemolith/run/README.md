@@ -92,7 +92,7 @@ After that, the request says what became of it.
 
 Checking a request looks at both as well, every few milliseconds. The one thing it can't
 stop is a single change to the structure of a very large database. The slowest we've
-measured takes about 2 seconds: dropping 1,600 tables from a database with 50,000.
+measured takes 2 to 3 seconds: dropping 1,600 tables from a database with 50,000.
 
 A short request can finish just after its time is up, because it never got as far as
 looking at the clock.
