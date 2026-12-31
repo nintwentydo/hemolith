@@ -112,8 +112,11 @@ fn Work.note(mut w: Work, row: RowKey, bytes: [u8], end: End) {
 /// The number of the table this request wants to change. The caller only asks for ones that exist.
 fn table_for(plan: Plan, table: u32) -> u64 fails { hemolith.run.ChangeError } { plan.table_at(table) ?? fail refused("no_such_table", table.to_u64()) }
 
-/// Refuses bytes that aren't a row of the table as it is now. Whether each value fits is the caller's promise.
+/// Refuses bytes that aren't a row of the table as it is now. Whether each value fits is the caller's promise. A table that's only expected
+/// has no rows, because nobody knows its fields yet.
 priv fn check_new_row(t: TablePlan, bytes: [u8]) fails { hemolith.run.ChangeError } {
+    if t.version == 0 { fail refused("table_not_made", t.number.to_u64()) }
+    if bytes.len() > hemolith.value.MAX_ROW_BYTES { fail refused("row_too_long", bytes.len()) }
     let .Some(row) = hemolith.value.Row.open(bytes) else { fail refused("bad_row", 0) }
     if row.version != t.version { fail refused("old_row_version", row.version.to_u64()) }
     if row.slots != t.slots.len() { fail refused("bad_row", row.slots) }
@@ -134,7 +137,6 @@ fn insert_row(m: Here, plan: Plan, mut d: Desk, table: u32, id: Option<std.Uuid>
     d.new.clear()
     d.new.push_bytes(row)
     push_tail(mut d.new, d.pointers, own)
-    if d.new.len() > hemolith.pages.MAX_VALUE { fail refused("row_too_long", number) }
     change_row(plan, t, number, [], d.new, mut d.trees.write[0], m.s.inner, mut d.kit)?
     d.work.note(RowKey { table, number }, d.new, .Here)
     d.work.has_inserts = true
@@ -284,7 +286,6 @@ priv fn replace_row(m: Here, plan: Plan, mut d: Desk, row: RowKey, bytes: Option
     d.new.clear()
     d.new.push_bytes(bytes ?? saved.row)
     push_tail(mut d.new, d.pointers, id)
-    if d.new.len() > hemolith.pages.MAX_VALUE { fail refused("row_too_long", row.number) }
     if d.new == d.old { return }
     change_row(plan, t, row.number, d.old, d.new, mut d.trees.write[0], m.s.inner, mut d.kit)?
     d.work.note(row, d.new, .Here)
@@ -417,7 +418,7 @@ priv fn clear_references(m: Here, plan: Plan, mut d: Desk, doomed: std.SecureMap
         cutoff.check()?
         let t = table_for(plan, row.table)?
         if !load_old(m, mut d, t, row)? { fail .Failed(damaged_row(row.number)) }
-        let bytes = without(plan.tables[t], plan.schema, d.old, row.number, slots.get_cloned(row) ?? []) catch { e => fail .Failed(e) }
+        let bytes = without(plan.tables[t], plan.schema, d.old, row.number, slots.get_cloned(row) ?? [])?
         fill_pointers(m, plan, mut d, t, row.number, bytes, true)?
         replace_row(m, plan, mut d, row, .Some(bytes))?
         cleared.push(hemolith.run.RowAt { table: row.table, number: row.number })
@@ -425,18 +426,20 @@ priv fn clear_references(m: Here, plan: Plan, mut d: Desk, doomed: std.SecureMap
 }
 
 /// A row's bytes with some of its fields cleared, in the table's current version. A field that's newer than the row gets its default,
-/// so it can end up longer than it was.
-priv fn without(t: TablePlan, schema: hemolith.schema.Schema, old: [u8], number: u64, slots: [u16]) -> Vec<u8> fails { hemolith.run.ReadError } {
-    let .Some(saved) = open_saved(old) else { fail damaged_row(number) }
-    let .Some(row) = hemolith.value.Row.open(saved.row) else { fail damaged_row(number) }
-    let .Some(table) = schema.table(t.number) else { fail damaged_row(number) }
+/// so it can end up longer than it was, and longer than a row can be.
+priv fn without(t: TablePlan, schema: hemolith.schema.Schema, old: [u8], number: u64, slots: [u16]) -> Vec<u8> fails { hemolith.run.ChangeError } {
+    let .Some(saved) = open_saved(old) else { fail .Failed(damaged_row(number)) }
+    let .Some(row) = hemolith.value.Row.open(saved.row) else { fail .Failed(damaged_row(number)) }
+    let .Some(table) = schema.table(t.number) else { fail .Failed(damaged_row(number)) }
     let values: Vec<hemolith.value.Value> = [.Missing for _ in t.slots]
     for f in table.fields {
         if slots.any({ x => x == f.slot }) { continue }
-        let v = value_of(row, part_of(f, false), number)?
+        let v = value_of(row, part_of(f, false), number) catch { e => fail .Failed(e) }
         values[f.slot.to_u64()] = v
     }
     let out: Vec<u8> = []
-    hemolith.value.push_row(mut out, table.version, t.slots, values) catch { e => fail if e.kind is .TooLong { fault("row_too_long", number) } else { damaged_row(number) } }
+    hemolith.value.push_row(mut out, table.version, t.slots, values) catch {
+        e => fail if e.kind is .TooLong { hemolith.run.ChangeError.RowTooLong { table: t.number, id: saved.id } } else { hemolith.run.ChangeError.Failed(damaged_row(number)) }
+    }
     out
 }

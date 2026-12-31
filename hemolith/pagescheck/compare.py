@@ -18,7 +18,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 MAX_KEY = 1024
-MAX_VALUE = 1024 * 1024 + 64 * 1024
+MAX_VALUE = 1024 * 1024 + 128 * 1024
 TREES = [0, 1, 7, 2**64 - 1]
 # Lengths near every limit: what fits in a leaf, what fits one page, two pages, and the most there can be.
 EDGES = [0, 1, 7, 8, 9, 2015, 2016, 2017, 2031, 2032, 2033, 8175, 8176, 8177, 16351, 16352, 16353]

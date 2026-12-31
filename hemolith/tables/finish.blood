@@ -12,6 +12,9 @@ fn finish_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.S
 
 priv fn check_all(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, now: i64, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     cutoff.check()?
+    // A request can point at a table before it makes it. Nothing may be saved while one is still only expected. `hemolith.run` refuses a
+    // request like that before it starts, so this is for whatever else uses these tables.
+    if d.work.is_restructured { for t in plan.tables { if t.version == 0 { fail refused("table_not_made", t.number.to_u64()) } } }
     if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }
     check_unique(m, plan, mut d, cutoff)?
     check_references(m, plan, mut d, cutoff)?
