@@ -291,12 +291,15 @@ test "folders: a file that the server may not read stays, and the rest still goe
 }
 
 test "folders: a removed database's files stay if another server can have the same files or the same list" {
-    let cases = [
-        ("databases", "`databases` is a link, so another server can have the same files"),
-        ("users", "`users` is a link, so another server can have the same list"),
-        ("users/data", "`users/data` has another name too, so another server can have the same list"),
+    let cases: Vec<(str, bool, str)> = [
+        ("databases", true, "`databases` is a link, so another server can have the same files"),
+        ("users", true, "`users` is a link, so another server can have the same list"),
     ]
-    for (name, why) in cases {
+    for name in ["users/data", "users/log0", "users/log1"] {
+        cases.push((name.clone(), true, "`$name` is a link, so another server can have the same list"))
+        cases.push((name.clone(), false, "`$name` has another name too, so another server can have the same list"))
+    }
+    for (name, is_link, why) in cases {
         provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             {
                 let e = new_server("/server")?
@@ -304,11 +307,11 @@ test "folders: a removed database's files stay if another server can have the sa
                 e.create_database("first")?
                 let _ = e.take_number()?
             }
-            if name == "users/data" {
-                std.sys.Fs.link_os(std.path.OsPath.from_str("/server/$name"), std.path.OsPath.from_str("/far"))?
-            } else {
+            if is_link {
                 std.sys.Fs.rename("/server/$name", "/far")?
                 std.sys.Fs.symlink("/far", "/server/$name")?
+            } else {
+                std.sys.Fs.link_os(std.path.OsPath.from_str("/server/$name"), std.path.OsPath.from_str("/far"))?
             }
             let folder = if name == "databases" { "/far" } else { "/server/databases" }
             let before = files_in("$folder/1")?

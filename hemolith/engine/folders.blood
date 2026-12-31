@@ -145,9 +145,12 @@ priv fn what_is_shared(folder: str) -> Option<str> needs { std.sys.Fs } fails { 
     if !is_folder(databases)? { return .Some("`databases` is a link, so another server can have the same files") }
     let users = own_folder(std.path.parent(databases) ?? databases)
     if !is_folder(users)? { return .Some("`users` is a link, so another server can have the same list") }
-    // With `cp -al`, both servers have the same files under names of their own.
-    let list = std.sys.Fs.stat("$users/data") catch { why => fail disk_error(why) }
-    if list.nlink > 1 { return .Some("`users/data` has another name too, so another server can have the same list") }
+    for name in ["data", "log0", "log1"] {
+        let there = std.sys.Fs.stat("$users/$name") catch { why => fail disk_error(why) }
+        if there.kind != .File { return .Some("`users/$name` is a link, so another server can have the same list") }
+        // With `cp -al`, both servers have the same files under names of their own.
+        if there.nlink > 1 { return .Some("`users/$name` has another name too, so another server can have the same list") }
+    }
     .None
 }
 
