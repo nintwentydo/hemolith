@@ -111,6 +111,10 @@ class Making(unittest.TestCase):
         # A field with no choices left can go, so a list can end well with `drop column`.
         self.assertFalse(found["drop value", None] or found["alter type drop value", None])
 
+    def test_it_only_replaces_what_it_means_to(self):
+        """A method here takes the place of one with the same name in `generate.py`. When both had an `about`, sort keys came out as nothing."""
+        self.assertEqual({n for n in vars(Maker) if n in vars(generate.Maker) and not n.startswith("__")}, {"change"})
+
     def test_a_seed_always_makes_the_same_cases(self):
         """Python mixes up the order of a set of names each time it starts."""
         code = "from conformance.changes_make import Maker; m = Maker(1); print([m.case().text for _ in range(150)])"

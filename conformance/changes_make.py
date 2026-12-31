@@ -708,7 +708,7 @@ class Maker(generate.Maker):
         full = [(x, w) for x, w in found if self.rows.get(x.name)]
         return self.pick(full if full and self.chance(0.8) else found) if found else (None, None)
 
-    def about(self, what, *kinds, fits=lambda table, name: True, **more):
+    def edit_some(self, what, *kinds, fits=lambda table, name: True, **more):
         table, word = self.field(*kinds, fits=fits)
         return table and self.edit(table, what, name=word, **more)
 
@@ -902,22 +902,22 @@ class Maker(generate.Maker):
         return self.edit(table, "set default", name=word, value=self.default(kind) if easy else lit("text", "no such thing"))
 
     def make_drop_default(self):
-        return self.about("drop default", fits=lambda x, w: w in x.defaults or self.chance(0.1))
+        return self.edit_some("drop default", fits=lambda x, w: w in x.defaults or self.chance(0.1))
 
     def make_set_optional(self):
-        return self.about("set optional", fits=lambda x, w: w not in x.optional and (w not in (x.ends or ()) or self.chance(0.1)))
+        return self.edit_some("set optional", fits=lambda x, w: w not in x.optional and (w not in (x.ends or ()) or self.chance(0.1)))
 
     def make_drop_optional(self):
-        return self.about("drop optional", fits=lambda x, w: w in x.optional or self.chance(0.1))
+        return self.edit_some("drop optional", fits=lambda x, w: w in x.optional or self.chance(0.1))
 
     def make_set_on_delete(self):
-        return self.about("set on delete", "row", to=self.pick(["cascade", "restrict", "set null"]))
+        return self.edit_some("set on delete", "row", to=self.pick(["cascade", "restrict", "set null"]))
 
     def make_set_inverse(self):
-        return self.about("set inverse", "row", to=self.new_way())
+        return self.edit_some("set inverse", "row", to=self.new_way())
 
     def make_drop_inverse(self):
-        return self.about("drop inverse", "row", fits=lambda x, w: w in x.back or self.chance(0.2))
+        return self.edit_some("drop inverse", "row", fits=lambda x, w: w in x.back or self.chance(0.2))
 
     def make_set_inverse_of_a_pair(self):
         table = self.table(lambda x: x.ends and (x.ends[2] or self.chance(0.1)))
@@ -1046,10 +1046,10 @@ class Maker(generate.Maker):
         return self.drop_ends(True)
 
     def make_add_named_by(self):
-        return self.about("add named by", fits=lambda x, w: (not x.named_by or self.chance(0.1)))
+        return self.edit_some("add named by", fits=lambda x, w: (not x.named_by or self.chance(0.1)))
 
     def make_drop_named_by(self):
-        return self.about("drop named by", fits=lambda x, w: w == x.named_by)
+        return self.edit_some("drop named by", fits=lambda x, w: w == x.named_by)
 
     def index_fields(self, table):
         able = [w for w, k in table.fields.items() if k[0] != "json"] or list(table.fields)

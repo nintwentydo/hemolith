@@ -1,35 +1,42 @@
 // Choosing how to find rows: by ID, through a link, along an index, or by looking at them all.
 //
-// **A choice never changes an answer, errors included.** It only skips rows that a filter would drop
-// anyway, and every filter still looks at the rows that are left. A filter can be used for that only if
-// skipping the others can't hide an error. So `a / b > 1 and id = $x` looks at every row, because it
-// has to say so if any `b` is zero, and `id = $x and a / b > 1` finds one.
+// **A choice never changes an answer, or whether a request is refused.** It only skips rows that a filter
+// would drop anyway, and every filter still looks at the rows that are left. A filter can be used for that
+// only if skipping the others can't hide an error. So `a / b > 1 and id = $x` looks at every row, because it
+// has to say so if any `b` is zero, and `id = $x and a / b > 1` finds one. If a request breaks two rules, the
+// choice can change which of them it's told about, because the rows may come in another order.
 //
 // The rules, best first:
 //
-// 1. The row with a given ID.
+// 1. The row with a given ID, or the links between two given rows.
 // 2. The index or unique rule with the most fields that have to equal something.
 // 3. If that's a tie, one with a range on its next field, then one that gives the order asked for.
 // 4. A reference's own index.
-// 5. With a `limit`, an index that gives the order asked for, so it can stop early.
-// 6. Every row.
+// 5. The rows that a filter leads to from the other side. See `lead.blood`.
+// 6. With a `limit`, an index that gives the order asked for, or the start of it, so it can stop early.
+// 7. Every row.
 namespace hemolith.run
 
 /// The order a loop's rows are wanted in.
 priv struct Order {
-    /// Fields of its row. Empty if any order will do, or if an index can't give it.
+    /// Fields of its row. Empty if any order will do, or if an index can't help.
     priv keys: Vec<OrderField>,
-    /// Whether only the first few are wanted.
+    /// Whether only the first few are wanted, and it can stop once it has them.
     priv limited: bool,
+    /// Whether that's everything to sort by. Something that an index can't have, such as an ID, might come after them.
+    priv whole: bool,
 }
 
 @derive(Copy)
 priv struct OrderField { priv field: u32, priv descending: bool }
 
-priv fn any_order() -> Order { Order { keys: [], limited: false } }
+priv fn any_order() -> Order { Order { keys: [], limited: false, whole: true } }
 
-/// Works out whether an index could give this order. Every key has to be a field of the row itself.
-priv fn wanted_order(p: Plan, order: [SortKey], columns: [u32], level: u32, limited: bool) -> Order {
+/// Works out which part of this order an index could give. Only fields of the row itself can be in one, and nothing after the first key that
+/// isn't one is any help. If all the rows are wanted, part of an order is no help either.
+///
+/// `can_stop` is whether the loop could end once there are enough rows. `lazy` is what [[can_be_lazy]] says, which part of an order needs.
+priv fn wanted_order(p: Plan, order: [SortKey], columns: [u32], level: u32, can_stop: bool, lazy: bool) -> Order {
     let keys: Vec<OrderField> = []
     let seen: std.Map<u32, bool> = std.Map.new()
     for i in 0..order.len() {
@@ -41,10 +48,35 @@ priv fn wanted_order(p: Plan, order: [SortKey], columns: [u32], level: u32, limi
                 seen.insert(field, true)
                 keys.push(OrderField { field, descending: order[i].descending })
             },
-            _ => return any_order(),
+            _ => {
+                if keys.is_empty() || !lazy { return any_order() }
+                return Order { keys, limited: true, whole: false }
+            },
         }
     }
-    Order { keys, limited }
+    Order { keys, limited: can_stop, whole: true }
+}
+
+/// Whether it's safe to leave a row out before all of its columns are worked out: only the first few rows are wanted, and nothing that's
+/// left out could have been refused.
+priv fn can_be_lazy(p: Plan, order: [SortKey], columns: [u32], limited: bool, changed: bool) -> bool {
+    if !limited || order.is_empty() { return false }
+    for i in 0..columns.len() { if !is_safe(p, columns[i], changed) { return false } }
+    for i in 0..order.len() {
+        let node = order[i].value
+        if p.nodes[node.to_u64()].op is .Heading(_) { continue }
+        if !is_safe(p, node, changed) || has_heading(p, node) { return false }
+    }
+    true
+}
+
+/// Whether an expression reads a finished column.
+priv fn has_heading(p: Plan, id: u32) -> bool {
+    if p.nodes[id.to_u64()].op is .Heading(_) { return true }
+    let inside: Vec<u32> = []
+    parts(p, id, mut inside)
+    for i in 0..inside.len() { if has_heading(p, inside[i]) { return true } }
+    false
 }
 
 /// Counts going through the indexes of a table. It can have thousands, and so can a request have small tables. This doesn't
@@ -59,11 +91,18 @@ priv fn count_indexes(mut c: Checker, q: Asked, source: Source) needs { std.sys.
     let fields: u64 = 0
     for i in 0..t.uniques.len() { fields += t.uniques[i].fields.len() }
     for i in 0..t.indexes.len() { fields += t.indexes[i].fields.len() }
-    take_effort(mut c, fields / NAMES_PER_EFFORT, NOWHERE)?
+    let units = fields / NAMES_PER_EFFORT
+    // Only a shortcut needs this loop, and it's given up instead of the request.
+    if c.leads > 0 {
+        take_lead(mut c, units)?
+        return
+    }
+    take_effort(mut c, units, NOWHERE)?
 }
 
-/// Adds a loop to the plan, with its filters in the order they'll be tried and a way to find its rows.
-priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move filters: Vec<u32>, wanted: Order, reads_rows: bool) -> u32 needs { std.sys.Clock } fails { Stop } {
+/// Adds a loop to the plan, with its filters in the order they'll be tried and a way to find its rows. `settled` has the filters that every
+/// row of the source passes anyway.
+priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move filters: Vec<u32>, settled: [u32], wanted: Order, reads_rows: bool) -> u32 needs { std.sys.Clock } fails { Stop } {
     count_indexes(mut c, q, source)?
     let safe: Vec<bool> = [is_safe(c.plan, f, c.changed) for f in filters]
     let all_safe = true
@@ -71,14 +110,19 @@ priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move
     let way: Way = .All
     let written = filters.clone()
     if c.shortcuts {
-        way = choose(c, q, level, source, filters, safe, all_safe, wanted)
+        // If a filter can refuse the request, every row has to be looked at, however few are wanted.
+        let possible = Order { keys: wanted.keys.clone(), limited: wanted.limited && all_safe, whole: wanted.whole }
+        way = choose(mut c, q, level, source, filters, safe, all_safe, possible)?
         // It looks for the row that the reference has to point at.
         if way is .ByLink { index, .. } { for table in index_targets(q, source, index) { might_name(mut c, table) } }
         filters = cheap_first(c.plan, move filters, safe)
         // Moving them only happens among the safe ones, so this list still matches.
     }
+    let is_settled: std.Map<u32, bool> = std.Map.new()
+    for f in settled { is_settled.insert(f, true) }
+    let rest: Vec<u32> = [f for f in filters if !is_settled.contains(f)]
     let number = c.plan.loops.len().to_u32()
-    c.plan.loops.push(Loop { level, source, filters, written, safe, all_safe, way, reads_rows })
+    c.plan.loops.push(Loop { level, source, filters, rest, written, safe, all_safe, way, reads_rows })
     number
 }
 
@@ -166,6 +210,11 @@ priv fn clue(p: Plan, level: u32, op: hemolith.query.CompareOp, field: u32, valu
         .Own { level: l, field: f } if l == level => .Some(Clue { field: f, op, value }),
         .OwnId(l) if l == level => .Some(Clue { field: NOTHING, op, value }),
         .Row(l) if l == level => .Some(Clue { field: NOTHING, op, value }),
+        // `author.id = $x` says the same as `author = $x`. After a change it isn't safe to use, because then it says so if the row is gone.
+        .ThroughId(base) if op is .Equal => {
+            let .Own { level: l, field: f } = p.nodes[base.to_u64()].op else { return .None }
+            if l == level && points_one_way(p, f) { .Some(Clue { field: f, op, value }) } else { .None }
+        },
         _ => .None,
     }
 }
@@ -196,40 +245,35 @@ priv fn is_optional(p: Plan, q: Asked, field: u32) -> bool {
     found.optional
 }
 
-priv fn choose(c: Checker, q: Asked, level: u32, source: Source, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool, wanted: Order) -> Way {
+priv fn choose(mut c: Checker, q: Asked, level: u32, source: Source, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool, wanted: Order) -> Way needs { std.sys.Clock } fails { Stop } {
     let known = clues(c.plan, q, level, filters, safe, all_safe)
     let (table, link): (u32, Option<Clue>) = match source {
         .Table(t) => (t, .None),
         // The rows that point at one row are the rows whose field equals it.
         .Back { target, table: t, field, .. } => (t, .Some(Clue { field, op: .Equal, value: target })),
-        .Pair { .. } | .Edges { .. } | .Nodes { .. } | .Routes(_) => return .All,
+        .Pair { rows, .. } => (rows, .None),
+        .Edges { .. } | .Nodes { .. } | .Routes(_) => return .All,
     }
-    if link is .None {
-        for i in 0..known.len() {
-            if known[i].field == NOTHING && known[i].op is .Equal { return .ById(known[i].value) }
-        }
-    }
+    for i in 0..known.len() { if known[i].field == NOTHING && known[i].op is .Equal { return .ById(known[i].value) } }
+    if source is .Pair { .. } { return .All }
     let .Some(t) = seen_table(q, table) else { return .All }
     let on = clues_by_slot(c.plan, known)
-    let best: Option<IndexWay> = .None
-    let best_score: u64 = 0
-    for i in 0..t.uniques.len() {
-        // Both ends of a two-way link are sorted before they go in a key, so its order means nothing here.
-        if t.either_way(t.uniques[i]).is_some() { continue }
-        let fields = [hemolith.schema.IndexField { slot, descending: false } for slot in t.uniques[i].fields]
-        let (score, way) = try_index(c.plan, t, t.uniques[i].number, fields, on, link, wanted)
-        if score > best_score {
-            best_score = score
-            best = .Some(move way)
-        }
+    let way = along_index(c.plan, t, known, on, link, wanted)
+    let is_a_chance = if way is .ByIndex(w) { w.leading > 0 && !w.sorted } else { false }
+    if is_a_chance {
+        // The start of an order can end a read early, or cost more than it saves.
+        let plain = along_index(c.plan, t, known, on, link, any_order())
+        if plain is .ByLink { index, .. } { for named in index_targets(q, source, index) { might_name(mut c, named) } }
+        let number = add_way(mut c, move plain)
+        way = match move way { .ByIndex(w) => .ByIndex(IndexWay { plain: number, ..w }), other => other }
     }
-    for i in 0..t.indexes.len() {
-        let (score, way) = try_index(c.plan, t, t.indexes[i].number, t.indexes[i].fields, on, link, wanted)
-        if score > best_score {
-            best_score = score
-            best = .Some(move way)
-        }
-    }
+    if link is .Some(_) || way is .ByLink { .. } { return move way }
+    from_afar(mut c, q, t, level, filters, safe, all_safe, on, wanted, move way)?
+}
+
+/// The best way through one of the table's own indexes, or `All` if none of them is any help.
+priv fn along_index(p: Plan, t: hemolith.schema.Table, known: Vec<Clue>, on: std.Map<u16, SlotClues>, link: Option<Clue>, wanted: Order) -> Way {
+    let (best_score, best) = best_index(p, t, on, link, wanted)
     // A reference's own index already finds the rows that point at one row. Another index has to offer
     // more than that.
     if best_score <= ONE_FIELD {
@@ -238,12 +282,35 @@ priv fn choose(c: Checker, q: Asked, level: u32, source: Source, filters: Vec<u3
         for i in 0..known.len() {
             if known[i].op is .Equal && known[i].field != NOTHING && !tried.contains(known[i].field) {
                 tried.insert(known[i].field, true)
-                if reference_index(c.plan, t, known[i].field) is .Some(index) { return .ByLink { index, target: known[i].value } }
+                if reference_index(p, t, known[i].field) is .Some(index) { return .ByLink { index, target: known[i].value } }
             }
         }
     }
-    if move best is .Some(way) { return .ByIndex(move way) }
-    .All
+    if move best is .Some(found) { .ByIndex(move found) } else { .All }
+}
+
+/// The most helpful index or unique rule of a table, and its score.
+priv fn best_index(p: Plan, t: hemolith.schema.Table, on: std.Map<u16, SlotClues>, link: Option<Clue>, wanted: Order) -> (u64, Option<IndexWay>) {
+    let best: Option<IndexWay> = .None
+    let best_score: u64 = 0
+    for i in 0..t.uniques.len() {
+        // Both ends of a two-way link are sorted before they go in a key, so its order means nothing here.
+        if t.either_way(t.uniques[i]).is_some() { continue }
+        let fields = [hemolith.schema.IndexField { slot, descending: false } for slot in t.uniques[i].fields]
+        let (score, way) = try_index(p, t, t.uniques[i].number, fields, on, link, wanted)
+        if score > best_score {
+            best_score = score
+            best = .Some(move way)
+        }
+    }
+    for i in 0..t.indexes.len() {
+        let (score, way) = try_index(p, t, t.indexes[i].number, t.indexes[i].fields, on, link, wanted)
+        if score > best_score {
+            best_score = score
+            best = .Some(move way)
+        }
+    }
+    (best_score, move best)
 }
 
 /// The tables that a reference with this index can point at.
@@ -263,12 +330,13 @@ priv fn reference_index(p: Plan, t: hemolith.schema.Table, field: u32) -> Option
     f.index
 }
 
-/// The score of an index with one field that has to equal something, and nothing else to offer.
-priv const ONE_FIELD: u64 = 4
+/// The score of an index with one field that has to equal something, and nothing else to offer. A range on the next field is worth half of
+/// that, the order asked for a quarter, and the start of that order an eighth.
+priv const ONE_FIELD: u64 = 8
 
 /// How much an index helps, and how to use it. 0 is not at all.
 priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemolith.schema.IndexField], on: std.Map<u16, SlotClues>, link: Option<Clue>, wanted: Order) -> (u64, IndexWay) {
-    let way = IndexWay { index: number, equal: [], above: .None, below: .None, next: NOTHING, next_descending: false, backwards: false, sorted: false }
+    let way = IndexWay { index: number, equal: [], above: .None, below: .None, next: NOTHING, next_descending: false, backwards: false, sorted: false, leading: 0, plain: NOTHING }
     let has_link = false
     let at: u64 = 0
     while at < fields.len() {
@@ -289,14 +357,20 @@ priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemol
             way.next = clues.field
         }
         way.next_descending = fields[at].descending
-        if way.above.is_some() || way.below.is_some() { score += 2 }
+        if way.above.is_some() || way.below.is_some() { score += ONE_FIELD / 2 }
     }
     if !wanted.keys.is_empty() {
-        if gives_order(p, t, fields, at, way.equal, wanted) is .Some(backwards) {
+        let (leading, backwards) = gives_order(p, t, fields, at, way.equal, wanted)
+        if leading == wanted.keys.len() && wanted.whole {
             way.sorted = true
+            way.leading = leading
             way.backwards = backwards
             // With nothing to narrow it down, reading along an index only pays if it can stop early.
-            if score > 0 || wanted.limited { score += 1 }
+            if score > 0 || wanted.limited { score += ONE_FIELD / 4 }
+        } else if leading > 0 && wanted.limited {
+            way.leading = leading
+            way.backwards = backwards
+            score += ONE_FIELD / 8
         }
     }
     (score, way)
@@ -326,64 +400,105 @@ priv fn clues_by_slot(p: Plan, known: Vec<Clue>) -> std.Map<u16, SlotClues> {
     on
 }
 
-/// Whether the fields after the first `from` give the order asked for, and if so whether that's by
-/// reading backwards.
+/// How much of the order asked for the fields after the first `from` give, as a number of its keys, and whether that's by reading backwards.
 ///
 /// Missing values come last whichever way a request sorts. In an index they come last going forwards, so
 /// going backwards only works for a field that's never missing.
-priv fn gives_order(p: Plan, t: hemolith.schema.Table, fields: [hemolith.schema.IndexField], from: u64, equal: Vec<KeyPart>, wanted: Order) -> Option<bool> {
+priv fn gives_order(p: Plan, t: hemolith.schema.Table, fields: [hemolith.schema.IndexField], from: u64, equal: Vec<KeyPart>, wanted: Order) -> (u64, bool) {
     let at = from
     let backwards: Option<bool> = .None
+    let leading: u64 = 0
     for i in 0..wanted.keys.len() {
         let slot = p.fields[wanted.keys[i].field.to_u64()].slot
         // It's the same in every row that's read, so it can't change the order.
         let fixed = false
         for j in 0..equal.len() { if p.fields[equal[j].field.to_u64()].slot == slot { fixed = true } }
-        if fixed { continue }
-        if at >= fields.len() || fields[at].slot != slot { return .None }
+        if fixed {
+            leading += 1
+            continue
+        }
+        if at >= fields.len() || fields[at].slot != slot { break }
         let flip = fields[at].descending != wanted.keys[i].descending
         if flip {
-            let .Some(f) = t.field(slot) else { return .None }
-            if f.optional { return .None }
+            let .Some(f) = t.field(slot) else { break }
+            if f.optional { break }
         }
-        if backwards is .Some(b) { if b != flip { return .None } }
+        if backwards is .Some(b) { if b != flip { break } }
         backwards = .Some(flip)
         at += 1
+        leading += 1
     }
-    .Some(backwards ?? false)
+    (leading, backwards ?? false)
 }
 
 // --- Where routes start and end ---
 
 /// Turns filters that only look at one end of a route into a search for the rows it can start or end at,
-/// so a walk only goes from there. The filters still look at every route it finds.
-priv fn pin_ends(mut c: Checker, q: Asked, move source: Source, filters: Vec<u32>) -> Source needs { std.sys.Clock } fails { Stop } {
+/// so a walk only goes from there. Those filters have nothing left to say about the routes it finds, and they go in `settled`.
+priv fn pin_ends(mut c: Checker, q: Asked, move source: Source, filters: Vec<u32>, mut settled: Vec<u32>) -> Source needs { std.sys.Clock } fails { Stop } {
     match move source {
         .Routes(found) => {
             let r = move found
             let all_safe = true
             for i in 0..filters.len() { if !is_safe(c.plan, filters[i], c.changed) { all_safe = false } }
-            r.starts = pin_one(mut c, q, .Start, r.start.table, filters, all_safe)?
-            r.ends = pin_one(mut c, q, .End, r.end.table, filters, all_safe)?
+            let (starts, about_start) = pin_one(mut c, q, .Start, r.start.table, filters, all_safe)?
+            let (ends, about_end) = pin_one(mut c, q, .End, r.end.table, filters, all_safe)?
+            // Pinning an end means finding every row it can be first. If the other end has only a few, it's quicker to ask about the routes.
+            let few_starts = starts != NOTHING && narrows(c.plan.loops[starts.to_u64()].way)
+            let few_ends = ends != NOTHING && narrows(c.plan.loops[ends.to_u64()].way)
+            if few_starts || !few_ends {
+                r.starts = starts
+                for f in about_start { settled.push(f) }
+            }
+            if few_ends || !few_starts {
+                r.ends = ends
+                for f in about_end { settled.push(f) }
+            }
+            if r.ask is .Reachable { r.hops = hop_limits(c, filters) }
             .Routes(move r)
         },
         other => move other,
     }
 }
 
-priv fn pin_one(mut c: Checker, q: Asked, part: RoutePart, table: u32, filters: Vec<u32>, all_safe: bool) -> u32 needs { std.sys.Clock } fails { Stop } {
+/// What the filters say about the most steps a route can have. The ones after a filter that could be refused don't count, because it has to
+/// see every route.
+priv fn hop_limits(c: Checker, filters: Vec<u32>) -> Vec<Edge> {
+    let found: Vec<Edge> = []
+    for i in 0..filters.len() {
+        if !is_safe(c.plan, filters[i], c.changed) { break }
+        let .Compare { op, left, right } = c.plan.nodes[filters[i].to_u64()].op else { continue }
+        if says_hops(c.plan, left, right) {
+            if op is .LessEqual | .Less | .Equal { found.push(Edge { value: right, included: !(op is .Less) }) }
+        } else if says_hops(c.plan, right, left) {
+            if op is .GreaterEqual | .Greater | .Equal { found.push(Edge { value: left, included: !(op is .Greater) }) }
+        }
+    }
+    found
+}
+
+/// Whether this compares a route's steps with something that's the same for every route.
+priv fn says_hops(p: Plan, hops: u32, value: u32) -> bool {
+    p.nodes[hops.to_u64()].op == .Part { level: 0, part: .Hops } && p.nodes[value.to_u64()].reads == NOTHING
+}
+
+priv fn pin_one(mut c: Checker, q: Asked, part: RoutePart, table: u32, filters: Vec<u32>, all_safe: bool) -> (u32, Vec<u32>) needs { std.sys.Clock } fails { Stop } {
     let moved: Vec<u32> = []
+    let settled: Vec<u32> = []
     let missing: std.Map<u32, bool> = std.Map.new()
     for i in 0..filters.len() {
         if !is_safe(c.plan, filters[i], c.changed) { break }
         if c.plan.nodes[filters[i].to_u64()].reads == NOTHING { continue }
         // A route it can't answer for isn't kept, but the filters after it still see it.
         if !all_safe && !is_known(c.plan, q, filters[i], mut missing) { continue }
-        if move_to_row(mut c, filters[i], part) is .Some(node) { moved.push(node) }
+        if move_to_row(mut c, q, filters[i], .Part { level: 0, part })? is .Some(node) {
+            moved.push(node)
+            settled.push(filters[i])
+        }
     }
-    if moved.is_empty() { return NOTHING }
+    if moved.is_empty() { return (NOTHING, []) }
     // The walk hasn't begun when this runs, so level 0 is free for the row at this end.
-    add_loop(mut c, q, 0, .Table(table), move moved, any_order(), true)?
+    (add_loop(mut c, q, 0, .Table(table), move moved, [], any_order(), true)?, move settled)
 }
 
 /// Whether an expression always has a value, whatever row it's asked about.
@@ -402,43 +517,112 @@ priv fn is_known(p: Plan, q: Asked, id: u32, mut missing: std.Map<u32, bool>) ->
     true
 }
 
-/// Copies a condition on one end of a route as a condition on a row of its table. `.None` if it's about
-/// anything else as well.
-priv fn move_to_row(mut c: Checker, id: u32, part: RoutePart) -> Option<u32> {
+/// Copies a condition about the row that `from` leads to, such as one end of a route, as a condition on a row of its table. The copy is for
+/// a loop at the level that `from` reads. `.None` if it's about anything else as well.
+///
+/// A part that has nothing to do with that row isn't copied but shared, so whatever happens to it later happens to both.
+priv fn move_to_row(mut c: Checker, q: Asked, id: u32, from: Op) -> Option<u32> needs { std.sys.Clock } fails { Stop } {
+    let level: u32 = match from {
+        .Part { level: l, .. } => l,
+        .Own { level: l, .. } => l,
+        _ => return .None,
+    }
     let node = c.plan.nodes[id.to_u64()]
     if node.reads == NOTHING { return .Some(id) }
+    if c.leads > 0 {
+        if c.lead_effort >= MOST_LEAD_EFFORT { return .None }
+        take_lead(mut c, 1)?
+    }
     let op: Op = match node.op {
-        .Part { level: 0, part: p } => if p == part { .Row(0) } else { return .None },
+        .Part { level: l, .. } => if node.op == from { .Row(level) } else { return if l == level { .None } else { .Some(id) } },
+        .Row(l) | .OwnId(l) => return if l == level { .None } else { .Some(id) },
+        .Own { level: l, field } => {
+            if l != level { return .Some(id) }
+            let .Own { field: wanted, .. } = from else { return .None }
+            if same_field(c.plan, field, wanted) { .Row(level) } else { return .None }
+        },
         .Through { base, field } => {
-            let moved = move_to_row(mut c, base, part)?
-            if c.plan.nodes[moved.to_u64()].op is .Row(level) { .Own { level, field } } else { .Through { base: moved, field } }
+            let .Some(moved) = move_to_row(mut c, q, base, from)? else { return .None }
+            if moved == base { return .Some(id) }
+            if c.plan.nodes[moved.to_u64()].op is .Row(l) { .Own { level: l, field } } else { .Through { base: moved, field } }
         },
         .ThroughId(base) => {
-            let moved = move_to_row(mut c, base, part)?
-            if c.plan.nodes[moved.to_u64()].op is .Row(level) { .OwnId(level) } else { .ThroughId(moved) }
+            let .Some(moved) = move_to_row(mut c, q, base, from)? else { return .None }
+            if moved == base { return .Some(id) }
+            if c.plan.nodes[moved.to_u64()].op is .Row(l) { .OwnId(l) } else { .ThroughId(moved) }
         },
-        .Compare { op, left, right } => .Compare { op, left: move_to_row(mut c, left, part)?, right: move_to_row(mut c, right, part)? },
-        .IsNull { value, negated } => .IsNull { value: move_to_row(mut c, value, part)?, negated },
-        .Not(value) => .Not(move_to_row(mut c, value, part)?),
+        .Compare { op, left, right } => {
+            let .Some(a) = move_to_row(mut c, q, left, from)? else { return .None }
+            let .Some(b) = move_to_row(mut c, q, right, from)? else { return .None }
+            if a == left && b == right { return .Some(id) }
+            .Compare { op, left: a, right: b }
+        },
+        .IsNull { value, negated } => {
+            let .Some(moved) = move_to_row(mut c, q, value, from)? else { return .None }
+            if moved == value { return .Some(id) }
+            .IsNull { value: moved, negated }
+        },
+        .Not(value) => {
+            let .Some(moved) = move_to_row(mut c, q, value, from)? else { return .None }
+            if moved == value { return .Some(id) }
+            .Not(moved)
+        },
         .Every { first, count } => {
-            let start = move_list(mut c, first, count, part)?
+            let .Some(start) = move_list(mut c, q, first, count, from)? else { return .None }
+            if start == first { return .Some(id) }
             .Every { first: start, count }
         },
         .Either { first, count } => {
-            let start = move_list(mut c, first, count, part)?
+            let .Some(start) = move_list(mut c, q, first, count, from)? else { return .None }
+            if start == first { return .Some(id) }
             .Either { first: start, count }
         },
-        _ => return .None,
+        .Small(s) => {
+            if !reads_level(c.plan, id, level) { return .Some(id) }
+            let .Some(copied) = move_small(mut c, q, s, level, from)? else { return .None }
+            .Small(copied)
+        },
+        _ => return if reads_level(c.plan, id, level) { .None } else { .Some(id) },
     }
     .Some(add_deep(mut c, Node { op, ..node }))
 }
 
-priv fn move_list(mut c: Checker, first: u32, count: u32, part: RoutePart) -> Option<u32> {
+/// Copies an `exists` over a small table that hangs off the row that `from` leads to.
+priv fn move_small(mut c: Checker, q: Asked, number: u32, level: u32, from: Op) -> Option<u32> needs { std.sys.Clock } fails { Stop } {
+    let i = number.to_u64()
+    if !(c.plan.smalls[i].work is .Exists) { return .None }
+    let body = c.plan.smalls[i].body.to_u64()
+    let written = c.plan.loops[body].written.clone()
+    for f in written { if reads_level(c.plan, f, level) { return .None } }
+    let source: Source = match c.plan.loops[body].source {
+        .Back { target, table, field, index } => {
+            let .Some(moved) = move_to_row(mut c, q, target, from)? else { return .None }
+            .Back { target: moved, table, field, index }
+        },
+        .Pair { target, table, a, b, index, rows, rule } => {
+            let .Some(moved) = move_to_row(mut c, q, target, from)? else { return .None }
+            .Pair { target: moved, table, a, b, index, rows, rule }
+        },
+        _ => return .None,
+    }
+    let inside = c.plan.loops[body].level
+    let reads_rows = c.plan.loops[body].reads_rows
+    let copied = add_loop(mut c, q, inside, move source, move written, [], any_order(), reads_rows)?
+    c.plan.smalls.push(Small { work: .Exists, distinct: false, body: copied, args: [], order: [], limit: .None, offset: 0, lazy: false, limit_at: NOWHERE, offset_at: NOWHERE, words: "" })
+    .Some(c.plan.smalls.len().to_u32() - 1)
+}
+
+/// Gives back `first` if nothing had to be copied.
+priv fn move_list(mut c: Checker, q: Asked, first: u32, count: u32, from: Op) -> Option<u32> needs { std.sys.Clock } fails { Stop } {
     let moved: Vec<u32> = []
+    let is_same = true
     for i in first..first + count {
         let node = c.plan.lists[i.to_u64()]
-        moved.push(move_to_row(mut c, node, part)?)
+        let .Some(copied) = move_to_row(mut c, q, node, from)? else { return .None }
+        if copied != node { is_same = false }
+        moved.push(copied)
     }
+    if is_same { return .Some(first) }
     let start = c.plan.lists.len().to_u32()
     for node in moved { c.plan.lists.push(node) }
     .Some(start)

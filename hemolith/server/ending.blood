@@ -1,0 +1,62 @@
+// Ending when a disk doesn't answer.
+//
+// Linux can't be told to give up on a disk, so a request that waits for one can't be stopped, and neither can upkeep. If that kept the
+// server from ending, someone would have to kill it, and the log wouldn't say why. So a while after everything was told to stop, the
+// program ends anyway. For whoever sent a write it's the same as a crash. What was answered is saved, and only the database knows about
+// the rest.
+namespace hemolith.server
+
+/// How long after that the log says what the server is waiting for.
+priv const SAY_WHAT_MS: i64 = 1_000
+/// How long after that the program ends.
+priv const GIVE_UP_MS: i64 = 5_000
+/// How long the last lines of the log can take. The log can be on the disk that doesn't answer, or go to a program that has stopped
+/// reading it.
+priv const LAST_LINES_MS: i64 = 2_000
+
+/// Waits until the server has stopped. If that takes too long, this ends the program.
+priv fn see_it_end(shared: Shared) needs { std.sys.Process } {
+    let _ = shared.started.fetch_add(1, .AcqRel)
+    shared.stopping.acquire(1)
+    if shared.stopped.acquire_timeout(1, std.time.millis(SAY_WHAT_MS)) { return }
+    say(shared.log, "Still waiting for ${what_is_left(shared)}. That's a disk that doesn't answer, or a long calculation. In ${(GIVE_UP_MS - SAY_WHAT_MS) / 1000} seconds the server ends without that.")
+    if shared.stopped.acquire_timeout(1, std.time.millis(GIVE_UP_MS - SAY_WHAT_MS)) { return }
+    say(shared.log, "Ended without waiting for ${what_is_left(shared)}. A change that got no answer may be saved or not. After the next start, sending a write again is safe if it has the same write_id.")
+    // The thread that writes the log does this, because it can get stuck, and this one can't.
+    shared.log.ended.store(true, .Release)
+    let _ = shared.log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS))
+    std.sys.Process.exit(1)
+}
+
+/// What a server that should have stopped is still doing, in words for whoever runs it.
+priv fn what_is_left(shared: Shared) -> str {
+    let parts: Vec<str> = []
+    let running: u64 = 0
+    for h in shared.free.turns.shares() {
+        running += h.turns
+        parts.push(if h.database == NO_DATABASE { "${requests(h.turns)} to /manage" } else { "${requests(h.turns)} in database number ${h.database}" })
+    }
+    let others = shared.open.load(.Acquire).saturating_sub(running)
+    if others > 0 { parts.push("${others} more connection${if others == 1 { "" } else { "s" }}") }
+    if parts.is_empty() { parts.push("work of its own, such as upkeep") }
+    std.text.join(parts, ", ")
+}
+
+priv fn requests(n: u64) -> str { if n == 1 { "1 request" } else { "$n requests" } }
+
+/// Writes a line to standard error when the server's log isn't there, before the start or after the end. If nobody reads it, the line is
+/// left out after a second. If it's a file on a disk that doesn't answer, this ends the program with an error after two.
+///
+/// It starts a thread. So a program that serves can only use it after [[get_ready]], or when it's about to end anyway.
+pub fn say_last(line: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    let log = new_log()
+    let started = std.sync.Atomic.new(0u64)
+    say(log, line)
+    log.ended.store(true, .Release)
+    scope {
+        let writing = fork { write_lines(log, started) }
+        if !log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS)) { std.sys.Process.exit(1) }
+        std.tasks.Task.join_ok(move writing)
+    }
+    end_log(move log)
+}

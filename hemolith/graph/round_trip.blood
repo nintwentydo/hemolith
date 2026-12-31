@@ -16,8 +16,12 @@ priv fn find_round<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan)
     start_search(mut b.near, plan.anchor, plan.way, true, mut kit.meter)?
     b.middles.clear()
     let best: Option<D> = .None
+    let turn: u64 = 0
     while true {
         let .Some(now) = nearest(mut b.near, mut kit)? else { break }
+        // Going by steps, each turn follows the rows one step further out, and the trips it finds have at least twice that many.
+        if Distance.by_steps<D>() && turn.saturating_mul(2) > plan.most_hops { break }
+        turn += 1
         if best is .Some(total) && Distance.less<D>(total, Distance.plus<D>(now, now)) { break }
         b.near.crossings.clear()
         let _ = follow_nearest(mut b.near, mut kit)?

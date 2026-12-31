@@ -23,7 +23,7 @@ from conformance.changes_make import KINDS, NEVER_WORKS, Maker  # noqa: E402
 from conformance.changes_sql import NOTHING_THERE, Side  # noqa: E402
 from conformance.compare import difference, key  # noqa: E402
 from conformance.databases import SqlError  # noqa: E402
-from conformance.generate import Different, blockers_fit, columns, in_the_way, loose, nodes, saved, show_answer, shrink  # noqa: E402
+from conformance.generate import Different, blockers_fit, columns, in_the_way, kind_of, loose, nodes, saved, show_answer, shrink  # noqa: E402
 from conformance.reader import BadQuestion, Codes  # noqa: E402
 from conformance.reference import structure_text as s  # noqa: E402
 from conformance.reference import text as t  # noqa: E402
@@ -390,7 +390,7 @@ def main(args=None):
                 if options.quiet:
                     print(f"Found: {error}")
                     return 1
-                case, why = shrink(case, checks, cuts=cuts)
+                case, why = shrink(case, checks, kind_of(error), cuts=cuts)
                 print(as_question(case, why or str(error), options.seed, number) + "\n")
                 if found >= options.stop_after:
                     break

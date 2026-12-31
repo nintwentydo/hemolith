@@ -30,6 +30,8 @@ class State:
 
 
 class Database:
+    evaluator = Evaluator
+
     def __init__(self, most_work=MOST_WORK):
         self.state, self.most_work, self.last_id = State(), most_work, 0
 
@@ -97,7 +99,7 @@ class Work:
 
     def __init__(self, state, database):
         self.state, self.database = state, database
-        self.evaluator = Evaluator(state, database.most_work)
+        self.evaluator = database.evaluator(state, database.most_work)
         self.moment = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
         self.gone = set()
         self.owing = Owing()    # what the structure changes still have to show about the rows
