@@ -543,6 +543,14 @@ test "a reference that waits means the first table that's made with the name" {
     assert code_of(try apply(shop()?, [bin.clone(), taken.clone(), named, second.clone()], 0)) == "table_taken"
     let waits = apply(shop()?, [bin.clone(), .ExpectTable("Yard")], 0)?.schema
     assert code_of(try apply(waits, [taken.clone()], 0)) == "table_taken"
+    // Neither can an enum type. One that had the name already is in the way until it's gone, and nothing waits for that.
+    let kind: Change = .CreateType { name: "Yard", choices: ["a"] }
+    let (gone, moved): (Change, Change) = (.DropType("Yard"), .RenameType { name: "Status", to: "Yard" })
+    assert code_of(try apply(shop()?, [bin.clone(), kind.clone(), gone.clone(), second.clone()], 0)) == "table_taken"
+    assert code_of(try apply(waits, [kind.clone()], 0)) == "table_taken"
+    assert code_of(try apply(shop()?, [bin.clone(), moved, second.clone()], 0)) == "table_taken"
+    assert code_of(try apply(shop()?, [kind.clone(), bin.clone(), gone.clone(), second.clone()], 0)) == "unknown_table"
+    assert apply(shop()?, [kind, gone, bin.clone(), second.clone()], 0)?.schema.table_named("Yard").is_some()
     // Once it's made and has another name, the old one is free.
     assert apply(shop()?, [bin.clone(), first.clone(), .RenameTable { table: "Yard", to: "Old" }, taken], 0)?.schema.table_named("Yard").is_some()
     assert code_of(try apply(shop()?, [bin.clone(), first, .DropTable("Yard"), second], 0)) == "table_in_use"
@@ -655,6 +663,12 @@ test "a table that's only expected can be saved and loaded, but not used" {
         let said = try load(save(odd)?)
         if !(said is .Err(.Refused(_))) { dbg("One with a $part was loaded") }
         assert said is .Err(.Refused(_))
+    }
+    // Its name follows the same rules as any other.
+    for (name, wanted) in [("Trip", "table_taken Trip"), ("select", "reserved_name select"), ("9", "bad_name 9")] {
+        let odd = waiting.clone()
+        odd.tables[1].name = name.clone()
+        assert why_not_loaded(odd)? == wanted
     }
     // The way back is taken as soon as it's named, so the new table can't have a field with that name.
     let back = NewField { name: "to", kind: .Reference(["Stop"]), inverse: .Some("trips") }

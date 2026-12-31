@@ -35,9 +35,9 @@ priv struct GoneEnum { change: u64, number: u32, name: str, choices: Vec<Choice>
 /// `default now()` was added all get this moment, so adding one doesn't have to rewrite them.
 ///
 /// A reference means the table that has that name when its change is made. If there's no such table
-/// yet, it means the first one that's made with that name after that, and until then no other table can
-/// be renamed to it. If none is made, the list is refused, even if the field is gone by then. Only a new
-/// field can wait like this, not one that changes its type.
+/// yet, it means the first one that's made with that name after that, and until then nothing else can
+/// take the name: no other table and no enum type. If none is made, the list is refused, even if the
+/// field is gone by then. Only a new field can wait like this, not one that changes its type.
 ///
 /// ```blood
 /// let applied = apply(schema, [.RenameTable { table: "Depot", to: "Warehouse" }], now)?
@@ -73,9 +73,8 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
         .RenameTable { table, to } => {
             let at = find_table(d.schema, table)?
             if table != to {
-                check_free(d.schema, to)?
-                // A reference is waiting for a new table with this name, so nothing else can take it first.
-                if d.waited_for.contains_str(to) { fail about(.TableTaken, "", to) }
+                check_name(to)?
+                check_not_taken(d, to)?
             }
             d.schema.tables[at].name = to.clone()
         },
@@ -151,12 +150,16 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
         },
         .DropIndex(name) => drop_index(mut d.schema, name)?,
         .CreateType { name, choices } => {
-            check_free_type(d.schema, name)?
+            check_type_name(name)?
+            check_not_taken(d, name)?
             let _ = add_enum(mut d.schema, .Some(name.clone()), choices)?
         },
         .RenameType { name, to } => {
             let at = find_enum(d.schema, .Named(name.clone()))?
-            if name != to { check_free_type(d.schema, to)? }
+            if name != to {
+                check_type_name(to)?
+                check_not_taken(d, to)?
+            }
             d.schema.enums[at].name = .Some(to.clone())
         },
         .DropType(name) => {
@@ -291,9 +294,11 @@ priv fn check_free(s: Schema, name: str) fails { Error } {
     if s.table_named(name).is_some() || s.enum_named(name).is_some() { fail about(.TableTaken, "", name) }
 }
 
-priv fn check_free_type(s: Schema, name: str) fails { Error } {
-    check_type_name(name)?
-    check_free(s, name)?
+/// Whether something that isn't a new table can have a name. If a reference is waiting for a new table with that name,
+/// nothing else can take it first.
+priv fn check_not_taken(d: Draft, name: str) fails { Error } {
+    if d.waited_for.contains_str(name) { fail about(.TableTaken, "", name) }
+    check_free(d.schema, name)?
 }
 
 priv fn check_free_field(t: Table, name: str) fails { Error } {
@@ -405,6 +410,8 @@ priv fn new_kind(mut d: Draft, at: u64, slot: u16, kind: NewType) -> hemolith.va
                     targets.push(.Known(d.schema.tables[t].number))
                     known.push(d.schema.tables[t].number)
                 } else {
+                    // The table couldn't be made until the type is gone, and nothing waits for that.
+                    if d.schema.enum_named(names[i]).is_some() { fail unknown(.UnknownTable, "", names[i], table_names(d.schema)) }
                     targets.push(.Named(names[i].clone()))
                     let place = d.waited_for.ensure_str(names[i], [])
                     d.waited_for.push_at(place, d.waiting.len())
