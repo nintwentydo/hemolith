@@ -165,7 +165,7 @@ A request that goes over one is refused, and that try changes nothing. Time is d
 
 - **Keep connections open and use them again.** Send the next request after you have the whole answer to the last one.
 - **Read each answer as it comes.** Until you do, a big one takes memory that all clients share. When that runs out, others get `answers_busy`.
-- **Don't close your sending side early.** The server takes that as leaving. What it was doing can still go on until its time limit, and a change can still happen.
+- **Don't close your sending side early.** The server takes that as leaving. It stops what it was doing for you, usually within a tenth of a second, and nothing changes. A change that was already being saved still happens.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and requests from web pages are refused.
 - **Give every write a `write_id`,** and send it again only if it has one. Changes to users, roles and databases can't have one, and [have rules of their own](users.md#if-you-dont-hear-back).
 - **[Give every request a new name](#naming-a-request),** and only go by an answer that has it.

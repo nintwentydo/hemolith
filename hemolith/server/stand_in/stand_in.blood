@@ -31,7 +31,7 @@
 /// | `work MS` | keeps a processor busy, then one row |
 /// | `wait MS` | waits, then one row |
 /// | `deaf MS` | works for MS and doesn't call `send`, unless it gets a hint. If there was no reason for that, it goes on. Says how often that happened. |
-/// | `outlast MS` | the same. If something stops it, it only ends once upkeep has been called 10 more times, or after 5 seconds without that |
+/// | `outlast MS` | waits, then one row. If something stops it, it only ends once upkeep has been called 10 more times, or after 5 seconds without that |
 /// | `late MS N` | waits without looking at the time limit, then N rows |
 /// | `read MS PADDING` | really uses the memory that was set aside for its text, and waits, then says which path it came to and how much that was |
 /// | `add N` | adds N to a total, and gives the total. This and the next four need `add` on table 1. |

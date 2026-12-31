@@ -2358,13 +2358,14 @@ def stop_ends_deaf_work(server, ann):
     code, took = server.stop()
     for ms, s in asked:
         got, _ = read_all(s)
+        expect(got, f"work for {ms} ms got no answer at all")
         ((status, _, body),) = answers_in(got)
         answer = json.loads(body)
         right = answer.get("rows") == [["0"]] if ms < 2_000 else (status, answer.get("error", {}).get("code")) == (503, "stopping")
         expect(right, f"work for {ms} ms got {status} {body[:200]!r}")
         s.close()
     expect(code == 0 and took > 1.5, f"exit {code} after {took:.1f} s")
-    in_time(took < 6, f"it took {took:.1f} s to stop")
+    in_time(took < 8, f"it took {took:.1f} s to stop")
 
 
 def stop_twice(server, ann):
@@ -2704,7 +2705,7 @@ SLOW_ATTACKS = [
     ("stopping while idle", stop_when_idle, {"idle_time_ms": 60_000}, 1),
     ("stopping lets a request finish", stop_lets_a_request_finish, {}, 1),
     ("stopping ends a long request", stop_ends_a_long_request, {"stop_time_ms": 2000}, 1),
-    ("stopping ends deaf work", stop_ends_deaf_work, {"stop_time_ms": 2000}, 1),
+    ("stopping ends deaf work", stop_ends_deaf_work, {"stop_time_ms": 4000}, 1),
     ("a second signal stops it now", stop_twice, {}, 1),
 ]
 

@@ -203,7 +203,7 @@ test "hints: a request that gets one with no reason at every look ends when its 
                 assert undo(o, who, t)
                 ids += 1
                 let end = end_of(o, work(who, t.kind, t.query, id_for(t, ids), 1_000 * MS), Hints { first: 1, last: std.u64.MAX })
-                // Each wait is longer than the one before, up to 64 ms, so it starts 17 times at the most.
+                // Each wait is longer than the one before, up to 64 ms, so it starts 21 times at the most.
                 assert end.code == "out_of_time" && end.slept > 900 && end.slept <= 1_000 && end.looks <= 18 * (calm.looks + 2)
                 assert seen(o, who, t) == before
             }
