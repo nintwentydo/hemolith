@@ -1,0 +1,331 @@
+// `export.json`: what's in an export, and how to tell whether it's all there.
+//
+// It's written last, so an export without it was never finished. Its own last line has the checksum of everything above that line.
+//
+// There's only one way to write one. [[read_manifest]] writes what it read again and compares every byte, checksum included.
+namespace hemolith.export
+
+/// The form of the files that this version writes. It reads this one and every older one.
+pub const FORMAT: u64 = 1
+
+const MANIFEST: str = "export.json"
+const STRUCTURE: str = "structure.txt"
+const USED_IDS: str = "used-ids.jsonl"
+const USED_WRITE_IDS: str = "used-write-ids.jsonl"
+const ROWS: str = "rows"
+
+/// The most bytes an `export.json` can have. There are about 300 for each table.
+priv const MAX_MANIFEST: u64 = 256 << 20
+
+/// For whoever opens it to see what it is.
+priv const ABOUT: str = "This is everything in one Hemolith database at one moment. In the folder 'rows', each line of a file is one row, as JSON. 'structure.txt' has the commands that make the tables."
+
+@derive(Eq, Show, std.Json)
+struct Manifest {
+    hemolith_export: u64,
+    about: str,
+    /// What the database was called.
+    database: str,
+    /// The moment, by the clock of the machine it was on.
+    taken: str,
+    structure: Listed,
+    /// The enums that have a name, in order of their names.
+    enums: Vec<ListedEnum>,
+    /// In order of their numbers.
+    tables: Vec<ListedTable>,
+    /// No table has had this number or a later one yet. A table that was dropped isn't listed, and an old export of users can still name
+    /// it. So a new table can't have its number.
+    next_number: u32,
+    used_ids: Listed,
+    used_write_ids: Listed,
+    /// The rest is what the database knew about its own IDs. See [[hemolith.tables.Past]].
+    id_limit: u64,
+    id_keys: Vec<ListedKey>,
+    write_id_floor: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+struct Listed { file: str, lines: u64, bytes: u64, sha256: str }
+
+/// These are apart from the fields that use them, because a long one can be on thousands of fields.
+@derive(Eq, Show, std.Json)
+struct ListedEnum {
+    @std.Json(rename: "enum")
+    name: str,
+    choices: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+struct ListedTable {
+    table: str,
+    number: u32,
+    file: str,
+    rows: u64,
+    bytes: u64,
+    sha256: str,
+    fields: Vec<ListedField>,
+}
+
+/// The type of a field in short, for a script. `structure.txt` has the whole of it.
+@derive(Eq, Show, std.Json)
+struct ListedField {
+    name: str,
+    @std.Json(rename: "type")
+    kind: str,
+    optional: bool,
+    /// For an enum with a name: that name.
+    @std.Json(rename: "enum")
+    enum_name: Option<str>,
+    /// For any other enum: its choices, in order.
+    choices: Option<Vec<str>>,
+    /// For a reference: the tables it can point to.
+    to: Option<Vec<str>>,
+}
+
+@derive(Eq, Show, std.Json)
+struct ListedKey { key: str, stopped: u64 }
+
+fn Listed.of(file: str, s: Sums) -> Listed { Listed { file: file.clone(), lines: s.lines, bytes: s.bytes, sha256: s.sha256.clone() } }
+fn Listed.sums(l: Listed) -> Sums { Sums { lines: l.lines, bytes: l.bytes, sha256: l.sha256.clone() } }
+
+fn ListedTable.sums(l: ListedTable) -> Sums { Sums { lines: l.rows, bytes: l.bytes, sha256: l.sha256.clone() } }
+
+/// The number comes first, so that two names that only differ in capitals can't be one file on a Mac.
+fn file_of(number: u32, table: str) -> str { "$ROWS/$number-$table.jsonl" }
+
+fn list_table(s: hemolith.schema.Schema, t: hemolith.schema.Table, sums: Sums) -> ListedTable {
+    ListedTable {
+        table: t.name.clone(), number: t.number, file: file_of(t.number, t.name), rows: sums.lines, bytes: sums.bytes, sha256: sums.sha256.clone(),
+        fields: [list_field(s, f) for f in t.fields],
+    }
+}
+
+priv fn choices_of(e: hemolith.schema.EnumType) -> Vec<str> { [c.text.clone() for c in e.choices] }
+
+fn list_enums(s: hemolith.schema.Schema) -> Vec<ListedEnum> {
+    let all: Vec<ListedEnum> = []
+    for e in s.enums() { if e.name is .Some(name) { all.push(ListedEnum { name: name.clone(), choices: choices_of(e) }) } }
+    all.sort_by({ a, b => a.name.cmp(b.name) })
+    all
+}
+
+priv fn list_field(s: hemolith.schema.Schema, f: hemolith.schema.Field) -> ListedField {
+    let each = ListedField { name: f.name.clone(), kind: "", optional: f.optional, enum_name: .None, choices: .None, to: .None }
+    each.kind = match f.kind {
+        .Text => "text",
+        .Bool => "boolean",
+        .Bytes => "bytes",
+        .Json => "json",
+        .Enum(number) => {
+            if s.enum_type(number) is .Some(e) { if e.name is .Some(name) { each.enum_name = .Some(name.clone()) } else { each.choices = .Some(choices_of(e)) } }
+            "enum"
+        },
+        .Int => "int",
+        .Decimal(places) => "decimal($places)",
+        .Float => "float",
+        .Date => "date",
+        .Time => "time",
+        .Timestamp => "timestamp",
+        .Reference(targets) => {
+            let to: Vec<str> = []
+            for target in targets { if s.table(target) is .Some(t) { to.push(t.name.clone()) } }
+            each.to = .Some(to)
+            "reference"
+        },
+    }
+    each
+}
+
+/// The whole file, checksum and all.
+fn Manifest.to_bytes(m: Manifest) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("{\n  \"hemolith_export\": ")
+    out.push_u64(m.hemolith_export)
+    push_member(mut out, "about", m.about)
+    push_member(mut out, "database", m.database)
+    push_member(mut out, "taken", m.taken)
+    push_listed(mut out, "structure", m.structure)
+    out.push_str(",\n  \"enums\": [")
+    for i in 0..m.enums.len() {
+        out.push_str(if i == 0 { "\n    {\"enum\": " } else { ",\n    {\"enum\": " })
+        push_string(mut out, m.enums[i].name)
+        push_names(mut out, "choices", m.enums[i].choices)
+        out.push('}')
+    }
+    out.push_str(if m.enums.is_empty() { "]" } else { "\n  ]" })
+    out.push_str(",\n  \"tables\": [")
+    for i in 0..m.tables.len() {
+        out.push_str(if i == 0 { "\n    " } else { ",\n    " })
+        push_table(mut out, m.tables[i])
+    }
+    out.push_str(if m.tables.is_empty() { "]" } else { "\n  ]" })
+    out.push_str(",\n  \"next_number\": ")
+    out.push_u64(m.next_number.to_u64())
+    push_listed(mut out, "used_ids", m.used_ids)
+    push_listed(mut out, "used_write_ids", m.used_write_ids)
+    out.push_str(",\n  \"id_limit\": ")
+    out.push_u64(m.id_limit)
+    out.push_str(",\n  \"id_keys\": [")
+    for i in 0..m.id_keys.len() {
+        out.push_str(if i == 0 { "\n    " } else { ",\n    " })
+        out.push_str("{\"key\": ")
+        push_string(mut out, m.id_keys[i].key)
+        out.push_str(", \"stopped\": ")
+        out.push_u64(m.id_keys[i].stopped)
+        out.push('}')
+    }
+    out.push_str(if m.id_keys.is_empty() { "]" } else { "\n  ]" })
+    match m.write_id_floor { .Some(id) => push_member(mut out, "write_id_floor", id), .None => out.push_str(",\n  \"write_id_floor\": null") }
+    push_own_sum(mut out)
+    out
+}
+
+/// Ends a document with the checksum of every line so far.
+priv fn push_own_sum(mut out: Vec<u8>) {
+    out.push_str(",\n")
+    let sum = std.enc.hex_32(std.crypto.sha256(out))
+    out.push_str("  \"sha256\": \"")
+    out.push_str(sum)
+    out.push_str("\"\n}\n")
+}
+
+priv fn push_member(mut out: Vec<u8>, name: str, text: str) {
+    out.push_str(",\n  \"")
+    out.push_str(name)
+    out.push_str("\": ")
+    push_string(mut out, text)
+}
+
+priv fn push_listed(mut out: Vec<u8>, name: str, l: Listed) {
+    out.push_str(",\n  \"")
+    out.push_str(name)
+    out.push_str("\": {\"file\": ")
+    push_string(mut out, l.file)
+    out.push_str(", \"lines\": ")
+    push_sums(mut out, l.lines, l.bytes, l.sha256)
+    out.push('}')
+}
+
+priv fn push_sums(mut out: Vec<u8>, lines: u64, bytes: u64, sha256: str) {
+    out.push_u64(lines)
+    out.push_str(", \"bytes\": ")
+    out.push_u64(bytes)
+    out.push_str(", \"sha256\": ")
+    push_string(mut out, sha256)
+}
+
+priv fn push_table(mut out: Vec<u8>, t: ListedTable) {
+    out.push_str("{\"table\": ")
+    push_string(mut out, t.table)
+    out.push_str(", \"number\": ")
+    out.push_u64(t.number.to_u64())
+    out.push_str(", \"file\": ")
+    push_string(mut out, t.file)
+    out.push_str(", \"rows\": ")
+    push_sums(mut out, t.rows, t.bytes, t.sha256)
+    out.push_str(", \"fields\": [")
+    for i in 0..t.fields.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{\"name\": ")
+        push_string(mut out, t.fields[i].name)
+        out.push_str(", \"type\": ")
+        push_string(mut out, t.fields[i].kind)
+        out.push_str(if t.fields[i].optional { ", \"optional\": true" } else { ", \"optional\": false" })
+        if t.fields[i].enum_name is .Some(name) {
+            out.push_str(", \"enum\": ")
+            push_string(mut out, name)
+        }
+        if t.fields[i].choices is .Some(choices) { push_names(mut out, "choices", choices) }
+        if t.fields[i].to is .Some(tables) { push_names(mut out, "to", tables) }
+        out.push('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn push_names(mut out: Vec<u8>, name: str, all: [str]) {
+    out.push_str(", \"")
+    out.push_str(name)
+    out.push_str("\": [")
+    for i in 0..all.len {
+        if i > 0 { out.push_str(", ") }
+        push_string(mut out, all[i])
+    }
+    out.push(']')
+}
+
+/// Reads an `export.json`, and refuses it if it's changed at all.
+fn read_manifest(bytes: [u8]) -> Manifest fails { Error } {
+    let version = version_of(bytes, "hemolith_export") ?? fail damaged(MANIFEST, "It doesn't start the way it should.")
+    if version > FORMAT { fail trouble(.TooNew, MANIFEST, 0, "This export has form $version, and this version of Hemolith knows up to form $FORMAT. Load it with a newer Hemolith.") }
+    let m = std.json.decode_bytes<Manifest>(bytes) catch { _ => fail damaged(MANIFEST, "It isn't the way it was written.") }
+    if !std.bytes.eq(m.to_bytes(), bytes) { fail damaged(MANIFEST, "It isn't the way it was written. Its checksum doesn't match.") }
+    // The names of files come from the export, so none of them is used unless it's the name that Hemolith would have given.
+    if m.structure.file != STRUCTURE || m.used_ids.file != USED_IDS || m.used_write_ids.file != USED_WRITE_IDS { fail refused(MANIFEST, 0, "It names a file that an export doesn't have.") }
+    if read_time(m.taken).is_none() { fail refused(MANIFEST, 0, "It doesn't say when it was made.") }
+    let last: u32 = 0
+    for t in m.tables {
+        if t.number <= last || !is_word(t.table) || t.file != file_of(t.number, t.table) { fail refused(MANIFEST, 0, "Its list of tables makes no sense.") }
+        last = t.number
+    }
+    m
+}
+
+/// A time that's written the way Hemolith writes one, in microseconds since 1970.
+fn read_time(text: str) -> Option<i64> {
+    let .Ok(value) = (try hemolith.value.read_text(text, .Timestamp)) else { return .None }
+    let .Ok(own) = (try hemolith.value.to_text(value)) else { return .None }
+    if own != text { return .None }
+    match value { .Timestamp(micros) => .Some(micros), _ => .None }
+}
+
+priv fn refused(file: str, line: u64, why: str) -> Error { trouble(.Refused, file, line, why) }
+
+/// The form it says it has. That's read before anything else, because a newer one can look different after it.
+priv fn version_of(bytes: [u8], name: str) -> Option<u64> {
+    let start = std.bytes.of_str("{\n  \"$name\": ")
+    if !std.bytes.starts_with(bytes, start) { return .None }
+    let at = start.len()
+    let version: u64 = 0
+    while at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' && version < 1_000_000_000 {
+        version = version * 10 + (bytes[at] - '0').to_u64()
+        at += 1
+    }
+    if at == start.len() || at >= bytes.len || bytes[at] != ',' || version == 0 { return .None }
+    .Some(version)
+}
+
+/// A name that a table could have, so it's safe in the name of a file.
+priv fn is_word(name: str) -> bool {
+    if name.is_empty() || name.len() > hemolith.schema.MAX_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { return false }
+    }
+    true
+}
+
+/// Reads the one in a folder.
+fn open_manifest(folder: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let path = "$folder/$MANIFEST"
+    let is_here = std.sys.Fs.exists(folder) catch { e => fail disk_trouble("", e) }
+    if !is_here { fail trouble(.NotThere, "", 0, "There's nothing at $folder.") }
+    let has_one = std.sys.Fs.exists(path) catch { e => fail disk_trouble(MANIFEST, e) }
+    if !has_one { fail trouble(.Unfinished, "", 0, "There's no $MANIFEST in $folder. That file is written last, so this export was never finished, or it has lost a part.") }
+    read_manifest(read_document(path, MANIFEST, MAX_MANIFEST)?.view_of())?
+}
+
+/// Reads a file that has to be in memory all at once. `file` is what to call it.
+priv fn read_document(path: str, file: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let fd = open_plain(path, file)?
+    let bytes = std.bytes.Bytes.new()
+    let done = try read_whole(fd, file, most, mut bytes)
+    std.sys.Fs.close_quiet(move fd)
+    done?
+    bytes
+}
+
+priv fn read_whole(fd: std.os.Fd, file: str, most: u64, mut bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let size = std.sys.Fs.size(fd) catch { e => fail disk_trouble(file, e) }
+    if size > most { fail damaged(file, "It's too long.") }
+    let _ = std.sys.Fs.read_at(fd, 0, size, mut bytes) catch { e => fail disk_trouble(file, e) }
+}

@@ -56,12 +56,19 @@ def copy_of(kept):
     return copy
 
 
+def move_inside(paths, old, new):
+    """A folder got a new name, so everything in it has a new path."""
+    for path in [p for p in paths if p.startswith(old + "/") or p == old]:
+        paths[new + path[len(old):]] = paths.pop(path)
+
+
 def read_journal(journal):
-    """What wasn't flushed: the changes to each file's contents, and to the names in each folder. Oldest first."""
+    """What wasn't flushed: the changes to each file's contents, and to the names in each folder. Oldest first. Then every change of
+    a name, flushed or not."""
     ids, next_id = {}, 0  # what file each path is, now
     contents, names = collections.defaultdict(list), collections.defaultdict(list)
     kept, kept_names = collections.Counter(), collections.Counter()
-    last_path = {}
+    last_path, renames = {}, []
     with open(journal, "rb") as f:
         never = {number for _, kind, *_, number in records(f) if kind == NEVER}
         for at, kind, path, offset, rest, length, number in records(f):
@@ -88,8 +95,10 @@ def read_journal(journal):
                 text = copy_of(text)
             names[folder].append(Change(at, kind, path, 0, text, file))
             if kind == RENAMED:
-                ids[text] = ids.pop(path)
-                last_path[file] = text
+                renames.append(names[folder][-1])
+                for paths in (ids, names, kept_names):
+                    move_inside(paths, path, text)
+                last_path.update({number: now for now, number in ids.items()})
             if kind == REMOVED:
                 ids.pop(path)
                 last_path[file] = text or None
@@ -103,7 +112,7 @@ def read_journal(journal):
                         old = f.read(c.rest[1])
                         changes[i] = c._replace(rest=old if c.rest[2] != ZEROS else bytes(struct.unpack("<Q", old)[0]))
                 left[last_path[file]] = changes
-    return left, {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}
+    return left, {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}, renames
 
 
 def undo_contents(path, changes, how, rng):
@@ -127,7 +136,13 @@ def undo_contents(path, changes, how, rng):
     return gone
 
 
-def undo_name(c):
+def undo_name(c, renames):
+    """Undoes one change. `renames` are the ones that stay, oldest first. They say where the folder it was in is now."""
+    folder, name = os.path.split(c.path)
+    for r in renames:
+        if r.at > c.at and (folder + "/").startswith(r.path + "/"):
+            folder = r.rest + folder[len(r.path):]
+    c = c._replace(path=os.path.join(folder, name))
     if c.kind == MADE:
         if os.path.isdir(c.path):
             shutil.rmtree(c.path)
@@ -144,11 +159,12 @@ def pull(journal, rng, how=None):
     how = how or rng.choice(("all", "none", "some", "some"))
     if how == "none":
         return 0
-    contents, names = read_journal(journal)
+    contents, names, renames = read_journal(journal)
     gone = sum(undo_contents(path, changes, how, rng) for path, changes in contents.items())
     undone = []
     for changes in names.values():
         undone += changes if how == "all" else changes[rng.randrange(len(changes) + 1):]
+    gone_too = {c.at for c in undone}
     for c in sorted(undone, key=lambda c: -c.at):
-        undo_name(c)
+        undo_name(c, [r for r in renames if r.at not in gone_too])
     return gone + len(undone)

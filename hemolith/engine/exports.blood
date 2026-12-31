@@ -1,0 +1,326 @@
+// Exports of databases and of the users, databases made from exports, and checking the databases themselves.
+//
+// These are for commands on the machine, so none of them asks who's calling. Each one takes as long as it takes.
+namespace hemolith.engine
+
+/// How much memory to sort in while a database is being made from an export.
+priv const SORT_BYTES: u64 = 268_435_456
+
+/// Writes everything in a database to a new folder, whatever any login is allowed to see. Then it reads all of it back, to be sure that
+/// it's the way it was written.
+pub fn Engine.export_database(e: Engine, name: str, to: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let o = e.get_hold_of(name)?
+    let done = o.with { d => try export_now(d, name, to) }
+    let_go(move o)
+    let made = done?
+    let back = hemolith.export.quick_check(to) catch { why => fail not_read_back(to, why) }
+    if back != made { fail Error.Export { why: hemolith.export.Error { kind: .Different, file: "", line: 0, why: "What's in $to isn't what was written there. Don't use it." } } }
+    made
+}
+
+/// It's written and has its name, so someone could take it for a good one.
+priv fn not_read_back(to: str, why: hemolith.export.Error) -> Error {
+    let all = why.clone()
+    all.why = "${why.why} That's in what was just written to $to. Don't use it."
+    Error.Export { why: all }
+}
+
+priv fn export_now(o: Opened, name: str, to: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = o.db.open_session() catch { why => fail Error.NotMade { why } }
+    defer s.close()
+    let m = s.start() catch { why => fail Error.NotMade { why } }
+    defer m.close()
+    hemolith.export.export(m, name, to) catch { why => fail Error.Export { why } }
+}
+
+/// Finds an open database. Give it back with [[let_go]].
+fn Engine.get_hold_of(e: Engine, name: str) -> std.sync.Shared<Opened> fails { Error } {
+    match move e.places.find(name) {
+        .Open(o) => move o,
+        .Shut { health, .. } => {
+            let why = match health { .Broken(why) | .Waiting(why) => why.clone(), .Fine | .Opening => "It's being opened." }
+            fail Error.CantBeUsed { name: name.clone(), why }
+        },
+        .NotThere => fail Error.UnknownDatabase { name: name.clone() },
+    }
+}
+
+/// Makes a database from an export. If this fails, or the power goes, there's no such database, unless the error is `MaybeSaved`. The
+/// only files it ever deletes are the ones it made itself.
+pub fn Engine.load_database(e: Engine, name: str, from: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    check_name(name)?
+    let is_taken = e.list.with { mut l => l.has(name) }
+    if is_taken { fail Error.NameTaken { name: name.clone() } }
+    // An export that's damaged shouldn't use up a number.
+    let _ = hemolith.export.quick_check(from) catch { why => fail Error.Export { why } }
+    // Nothing has a name yet, so there's no database whether or not the number was saved.
+    let (number, id) = e.take_number() catch { Error.MaybeSaved => fail Error.Own { why: .Stopped }, why => fail why }
+    let made = try {
+        let all = e.load_files(number, id, from)?
+        e.name_loaded(number, id, name)?
+        all
+    }
+    if made is .Err(why) {
+        e.is_made(number)
+        // If nobody knows whether it has its name, `be_sure` finds out, and either opens it or has its files deleted. If the list
+        // doesn't know it, its files stay.
+        if !(why is .MaybeSaved | .BadList) {
+            // If the files can't go now, a keeper or the next start deletes them.
+            e.add_removed(number, "")
+            e.delete_files(number)
+        }
+    }
+    made?
+}
+
+/// Makes the files of a new database, with everything from an export in them.
+fn Engine.load_files(e: Engine, number: u32, id: std.Uuid, from: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let folder = e.database_folder(number)
+    make_folder(folder, id)?
+    let all = hemolith.export.load(from, folder, e.options_for(id), SORT_BYTES) catch { why => fail Error.Export { why } }
+    // `load` has flushed the files. This is for the names in the folder, because the file it sorted in has lost its own, and then for the
+    // folder's name.
+    flush_names(folder)?
+    flush_names("${e.folder}/databases")?
+    all
+}
+
+fn Engine.name_loaded(e: Engine, number: u32, id: std.Uuid, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let opened = open_database(e.database_folder(number), number, e.options_for(id)) catch { why => fail Error.NotMade { why } }
+    e.give_name(Prepared { number, id, opened: move opened, is_empty: false }, name)?
+    // It's on the list now. If its folder couldn't be marked as well, an older list that's put back would have it deleted. The next start
+    // sees to that, and until then this can't say that it's done.
+    let o = e.get_hold_of(name) catch { _ => fail Error.MaybeSaved }
+    let_go(move o)
+}
+
+/// What there is to say about one database, once all of it has been looked at.
+pub struct Checked {
+    /// Empty for the small one that belongs to the server.
+    pub name: str,
+    pub tables: u64,
+    /// What's wrong, in words. Empty if nothing is.
+    pub problems: Vec<str>,
+}
+
+/// The most problems to give for one database.
+priv const MOST_PROBLEMS: u64 = 20
+
+/// Checks the files of every database, or of one: that every page makes sense and none is used twice or lost, and that every index,
+/// reference and unique rule agrees with the rows. It only reads, apart from moving what's safe in the log into the data file.
+pub fn Engine.check_databases(e: Engine, only: Option<str>) -> Vec<Checked> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let all: Vec<Checked> = []
+    if only is .None { all.push(e.check_own()) }
+    let is_found = false
+    for d in e.databases() {
+        if only is .Some(name) { if d.0 != name { continue } }
+        is_found = true
+        match move (try e.get_hold_of(d.0)) {
+            .Ok(o) => {
+                all.push(o.with { x => check_opened(x, d.0) })
+                let_go(move o)
+            },
+            .Err(why) => all.push(Checked { name: d.0.clone(), tables: 0, problems: ["$why"] }),
+        }
+    }
+    if only is .Some(name) { if !is_found { fail Error.UnknownDatabase { name: name.clone() } } }
+    all
+}
+
+priv fn Engine.check_own(e: Engine) -> Checked needs { std.sys.Fs, std.sys.Clock } {
+    e.turn.acquire(1)
+    defer e.turn.release(1)
+    let found = try e.with_own { o => try o.find_problems() }
+    Checked { name: "", tables: 0, problems: match found { .Ok(problems) => problems.clone(), .Err(why) => ["$why"] } }
+}
+
+fn Own.find_problems(o: Own) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let s = o.store.open_session() catch { e => fail own_error(e) }
+    defer s.close()
+    let found = s.check() catch { e => fail own_error(e) }
+    [describe(p) for p in found]
+}
+
+priv fn describe(p: hemolith.pages.Problem) -> str { "The data file: $p" }
+
+priv fn check_opened(o: Opened, name: str) -> Checked needs { std.sys.Fs } {
+    let checked = Checked { name: name.clone(), tables: 0, problems: [] }
+    let done = try look_through(o, mut checked)
+    if done is .Err(why) { checked.problems.push("It can't be read: $why") }
+    checked
+}
+
+priv fn look_through(o: Opened, mut c: Checked) needs { std.sys.Fs } fails { hemolith.tables.Error } {
+    let s = o.db.open_session()?
+    defer s.close()
+    for p in s.check_files()? { if c.problems.len() < MOST_PROBLEMS { c.problems.push(describe(p)) } }
+    let m = s.start()?
+    defer m.close()
+    let schema = m.schema()
+    c.tables = schema.tables().len
+    for p in hemolith.tables.check(m, MOST_PROBLEMS)? {
+        let table = if schema.table(p.table) is .Some(t) { t.name.clone() } else { "the database's own records" }
+        c.problems.push(if p.number == 0 { "In $table: ${p.code}. ${p.detail}" } else { "In $table, row ${p.number}: ${p.code}. ${p.detail}" })
+    }
+}
+
+// --- Users and roles ------------------------------------------------------------------------------
+
+/// What went into an export of users.
+@derive(Copy)
+pub struct PeopleCount {
+    pub users: u64,
+    pub roles: u64,
+    /// Permissions for databases and tables that are gone. They allow nothing, so they aren't in the export.
+    pub left_out: u64,
+}
+
+/// What came out of an export of users.
+pub struct PeopleLoaded {
+    pub users: u64,
+    pub roles: u64,
+    /// Without an admin nobody can manage the server, and it doesn't start.
+    pub has_admin: bool,
+    /// The permissions that nobody has any more.
+    pub lost: Vec<Lost>,
+}
+
+/// A permission for a table that isn't in the database under that name, or that's another table now.
+@derive(Eq, Show)
+pub struct Lost { pub role: str, pub allow: str, pub database: str, pub table: str }
+
+/// Writes every user and role to a new file, with their permissions and password hashes. Databases and tables go by name.
+pub fn Engine.export_users(e: Engine, to: str) -> PeopleCount needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let all = match e.load_users()? {
+        .Some(bytes) => (hemolith.access.State.from_bytes(bytes) catch { why => fail Error.Users { why } }).everyone(),
+        .None => hemolith.access.Everyone { roles: [], users: [] },
+    }
+    let names = e.names_of_everything()?
+    let people = hemolith.export.new_people() catch { why => fail Error.Export { why } }
+    let left_out: u64 = 0
+    for r in all.roles {
+        let permissions: Vec<hemolith.export.ListedPermission> = []
+        for p in r.permissions { if with_names(p, names) is .Some(listed) { permissions.push(listed) } else { left_out += 1 } }
+        people.roles.push(hemolith.export.ListedRole { name: r.name.clone(), permissions })
+    }
+    for u in all.users {
+        let kind = match u.kind { .Admin => "admin", .Manager => "manager", .Ordinary => "ordinary" }
+        people.users.push(hemolith.export.ListedUser {
+            name: u.name.clone(), kind, made_by: u.maker.clone(), roles: u.roles.clone(), hands_out: u.hands_out.clone(), password_sha256: std.enc.hex_32(u.hash),
+        })
+    }
+    hemolith.export.write_people(people, to) catch { why => fail Error.Export { why } }
+    // What's on the disk has to be what was meant.
+    let back = hemolith.export.read_people(to) catch { why => fail not_read_back(to, why) }
+    let (_, lost) = to_everyone(back, names)?
+    if !lost.is_empty() { fail bad_permission(lost[0].role) }
+    PeopleCount { users: people.users.len(), roles: people.roles.len(), left_out }
+}
+
+/// Puts the users and roles from an export in a server that has none. Every database that a role is for has to be there already.
+///
+/// The two exports can be from different times. A permission for a table that's gone since, or that was made again, isn't given to
+/// anyone, because the new table can hold something else.
+///
+/// This engine doesn't know the users until it's opened again.
+pub fn Engine.load_people(e: Engine, from: str) -> PeopleLoaded needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if e.load_users()? is .Some(bytes) {
+        let now = hemolith.access.State.from_bytes(bytes) catch { why => fail Error.Users { why } }
+        let all = now.everyone()
+        if !all.users.is_empty() || !all.roles.is_empty() { fail Error.HasUsers }
+    }
+    let people = hemolith.export.read_people(from) catch { why => fail Error.Export { why } }
+    let (all, lost) = to_everyone(people, e.names_of_everything()?)?
+    let state = hemolith.access.State.from_everyone(all) catch { why => fail Error.Users { why } }
+    e.save_users(state.to_bytes())?
+    PeopleLoaded { users: all.users.len(), roles: all.roles.len(), has_admin: state.has_admin(), lost }
+}
+
+/// A database, and the tables in it.
+priv struct Named { number: u32, name: str, tables: Vec<hemolith.server.Numbered> }
+
+/// Fails if a database can't be opened, because then nobody can tell what its tables are called.
+priv fn Engine.names_of_everything(e: Engine) -> Vec<Named> needs { std.sys.Fs } fails { Error } {
+    let all: Vec<Named> = []
+    for d in e.databases() {
+        let o = e.get_hold_of(d.0)?
+        all.push(o.with { x => Named { number: x.number, name: d.0.clone(), tables: x.with_tables { t => [hemolith.server.Numbered { number: n.number, name: n.name.clone() } for n in t.all] } } })
+        let_go(move o)
+    }
+    all
+}
+
+/// `.None` if the database or the table is gone.
+priv fn with_names(p: hemolith.access.Permission, all: Vec<Named>) -> Option<hemolith.export.ListedPermission> {
+    match p {
+        .Rows { action, database, tables } => {
+            let d = all.find({ d => d.number == database })?
+            let l = listed(match action { .Read => "read", .Add => "add", .Change => "change", .Delete => "delete" }, d.name)
+            match tables {
+                .All => l.all_tables = .Some(true),
+                .One(number) => {
+                    l.table = .Some(d.tables.find({ t => t.number == number })?.name)
+                    l.table_number = .Some(number)
+                },
+            }
+            .Some(l)
+        },
+        .Structure { database } => .Some(listed("structure", all.find({ d => d.number == database })?.name)),
+        .Export { databases: .One(database) } => .Some(listed("export", all.find({ d => d.number == database })?.name)),
+        .Export { databases: .Every } => .Some(hemolith.export.ListedPermission { allow: "export", database: .None, all_databases: .Some(true), table: .None, table_number: .None, all_tables: .None }),
+    }
+}
+
+priv fn listed(allow: str, database: str) -> hemolith.export.ListedPermission {
+    hemolith.export.ListedPermission { allow: allow.clone(), database: .Some(database.clone()), all_databases: .None, table: .None, table_number: .None, all_tables: .None }
+}
+
+/// Also gives the permissions that have no table to be for.
+priv fn to_everyone(p: hemolith.export.People, names: Vec<Named>) -> (hemolith.access.Everyone, Vec<Lost>) fails { Error } {
+    let all = hemolith.access.Everyone { roles: [], users: [] }
+    let lost: Vec<Lost> = []
+    for r in p.roles {
+        let permissions: Vec<hemolith.access.Permission> = []
+        for l in r.permissions { match with_numbers(l, r.name, names)? { .Found(found) => permissions.push(found), .Gone(what) => lost.push(what.clone()) } }
+        all.roles.push(hemolith.access.WholeRole { name: r.name.clone(), permissions })
+    }
+    for u in p.users {
+        let kind: hemolith.access.Kind = match u.kind { "admin" => .Admin, "manager" => .Manager, "ordinary" => .Ordinary, _ => fail Error.BadPerson { name: u.name.clone(), why: "has a kind that there isn't" } }
+        let bytes = std.enc.hex_decode_vec(u.password_sha256) catch { _ => fail Error.BadPerson { name: u.name.clone(), why: "has a password hash that isn't one" } }
+        if bytes.len() != 32 { fail Error.BadPerson { name: u.name.clone(), why: "has a password hash that isn't one" } }
+        let hash: [u8; 32] = [0u8; 32]
+        for i in 0u64..32 { hash[i] = bytes[i] }
+        all.users.push(hemolith.access.WholeUser { name: u.name.clone(), kind, maker: u.made_by.clone(), roles: u.roles.clone(), hands_out: u.hands_out.clone(), hash })
+    }
+    (all, lost)
+}
+
+priv enum Match { Found(hemolith.access.Permission), Gone(Lost) }
+
+/// It refuses a permission that says less than it should, so that nothing left off by mistake allows more.
+priv fn with_numbers(l: hemolith.export.ListedPermission, role: str, names: Vec<Named>) -> Match fails { Error } {
+    if l.table.is_some() != l.table_number.is_some() { fail bad_permission(role) }
+    if l.allow == "export" && l.all_databases == .Some(true) && l.database.is_none() && l.table.is_none() && l.all_tables.is_none() { return .Found(.Export { databases: .Every }) }
+    let .Some(name) = l.database else { fail bad_permission(role) }
+    if l.all_databases.is_some() { fail bad_permission(role) }
+    let .Some(d) = names.find({ d => d.name == name }) else { fail Error.LoadFirst { role: role.clone(), database: name.clone() } }
+    if l.allow == "structure" || l.allow == "export" {
+        if l.table.is_some() || l.all_tables.is_some() { fail bad_permission(role) }
+        return .Found(if l.allow == "export" { .Export { databases: .One(d.number) } } else { .Structure { database: d.number } })
+    }
+    let action: hemolith.access.Action = match l.allow { "read" => .Read, "add" => .Add, "change" => .Change, "delete" => .Delete, _ => fail bad_permission(role) }
+    let tables: hemolith.access.Tables = match (l.table, l.all_tables) {
+        (.None, .Some(true)) => .All,
+        (.Some(table), .None) => {
+            // A database that's loaded keeps the numbers of its tables, and a table that's made again gets another one.
+            let .Some(t) = d.tables.find({ t => t.name == table && l.table_number == .Some(t.number) }) else {
+                return .Gone(Lost { role: role.clone(), allow: l.allow.clone(), database: name.clone(), table: table.clone() })
+            }
+            .One(t.number)
+        },
+        _ => fail bad_permission(role),
+    }
+    .Found(.Rows { action, database: d.number, tables })
+}
+
+priv fn bad_permission(role: str) -> Error { Error.BadPerson { name: role.clone(), why: "has a permission that makes no sense" } }

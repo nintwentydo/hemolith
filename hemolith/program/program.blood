@@ -4,6 +4,7 @@
 /// hemolith setup FOLDER NAME               # makes the first admin, and shows their password once
 /// hemolith create-database FOLDER NAME
 /// hemolith serve FOLDER [SETTING=VALUE …]
+/// hemolith export FOLDER NAME EXPORT       # and more like it, in `exports.blood`
 /// ```
 ///
 /// README.md shows how to use it from start to end. `settings.blood` has every setting.
@@ -15,6 +16,14 @@ priv const USAGE: str = "Usage:
   hemolith create-database FOLDER NAME
   hemolith remove-database FOLDER NAME     remove a database and everything in it
   hemolith databases FOLDER                list the databases
+  hemolith check FOLDER [NAME]             look for damage in the files of every database, or of one
+
+  hemolith export FOLDER NAME EXPORT       write a whole database to a new folder called EXPORT, as plain files
+  hemolith quick-check EXPORT              look for damage in an export
+  hemolith full-check EXPORT [WORK]        load an export into a throwaway database, and compare every row
+  hemolith load FOLDER NAME EXPORT         make a new database from an export
+  hemolith export-users FOLDER FILE        write every user, role, permission and password hash to a new file
+  hemolith load-users FOLDER FILE          put them in a server that has none, once its databases are loaded
 
 FOLDER is where everything is kept. Only one hemolith can use a folder at a time, so stop the server before you run any other command."
 
@@ -42,6 +51,9 @@ priv fn start()
     if folder.contains("\u{fffd}") { fail Failed { text: "The folder's name has to be UTF-8." } }
     if verb == "serve" { return serve(folder)? }
     if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
+    let words: Vec<str> = [folder.clone()]
+    while std.sys.Env.arg(words.len() + 1) is .Some(word) { words.push(word) }
+    if run_export_command(verb, words)? { return }
     let .Some(name) = std.sys.Env.arg(2) else { fail Failed { text: USAGE } }
     if std.sys.Env.arg(3).is_some() { fail Failed { text: USAGE } }
     // Blood puts this in place of a byte that isn't UTF-8. So the name could be another one than the person typed, and that one could exist.
@@ -104,7 +116,7 @@ priv fn about_unknown(folder: str, e: hemolith.engine.Engine) -> Option<str> nee
     if names.is_empty() { return .None }
     let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
     let some = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), MOST_NAMES)], ", ")
-    .Some("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
+    .Some("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. They can be what a removal had to leave, or, if someone put back an older copy of $folder/users, databases that were made after it.")
 }
 
 priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {

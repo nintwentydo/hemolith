@@ -41,7 +41,8 @@ def main():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    script = "\n".join(f"{c}echo '{MARK}'" for c in commands).replace("7654", str(port)).replace("serve data", f"serve data port={port}")
+    script = "\n".join(f"{c}echo '{MARK}'" for c in commands).replace("7654", str(port))
+    script = re.sub("serve (data|copy)", rf"serve \1 port={port}", script)
     if program:
         script = re.sub(r"^blood build .*$", f"cp '{program.resolve()}' ~/hemolith-trial/hemolith", script, flags=re.M)
     try:

@@ -1,0 +1,305 @@
+/// Whole databases out and back in.
+namespace hemolith.export
+
+test "round trip: a database with one of everything comes back the same" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        random_database("/old", seed, 300)?
+        let made = export_it("/old", "/out")?
+        assert made.rows > 200
+        assert quick_check("/out")? == made
+        assert load("/out", "/new", small(), MEMORY)? == made
+        // An export of the new one is the same, apart from the key that the new one made for itself.
+        let _ = export_it("/new", "/again")?
+        for file in files_of("/out")? {
+            if file == MANIFEST { continue }
+            assert std.sys.Fs.read("/out/$file")? == std.sys.Fs.read("/again/$file")?
+        }
+        assert full_check("/out", "/work", small(), MEMORY)? == made
+        assert !std.sys.Fs.exists("/work")?
+    }
+}
+
+test "round trip: an empty database, and one with tables and no rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        hemolith.tables.create("/old", small())?
+        assert export_it("/old", "/none")?.tables == 0
+        assert full_check("/none", "/work", small(), MEMORY)?.tables == 0
+        random_database("/other", 1, 0)?
+        assert export_it("/other", "/few")?.tables == 6
+        assert full_check("/few", "/work", small(), MEMORY)?.rows == 2
+    }
+}
+
+/// Exports a table with one row of `size` bytes of text, from before a field with a default of 70,000 bytes was added.
+priv fn export_grown(size: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error, std.sys.IoError } {
+    for folder in ["/db", "/out"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
+    hemolith.tables.create("/db", small())?
+    {
+        let db = hemolith.tables.open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        must(mut s, "create table T (long text, me references T optional)")?
+        let me = hemolith.value.Value.Reference(hemolith.value.RowRef { table: 1, id: uid(1) })
+        add(mut s, [NewRow { table: "T", id: .Some(uid(1)), values: [.Text("x".repeat(size)), me] }])?
+        must(mut s, "alter table T add column more text default '${"y".repeat(70_000)}'")?
+    }
+    let db = hemolith.tables.open("/db", small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    match (try export(m, "test", "/out")) { .Ok(_) => "ok", .Err(e) => e.message() }
+}
+
+test "round trip: a row that a new field made too long stops the export, and one that just fits comes back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // What a row takes besides its text: 1 for the version, 1 for the widths, 1 for the number of slots and 3 times 4 for where they
+        // end. After it come 2 for the reference, 2 for how long that is, and 16 for the ID. The reference itself takes 16.
+        let most = hemolith.value.MAX_ROW_BYTES - 70_000 - 15 - 20 - 16
+        assert export_grown(most)? == "ok"
+        assert full_check("/out", "/work", small(), MEMORY)?.rows == 1
+        let said = export_grown(most + 1)?
+        if !said.contains(uid(1).text()) || !said.contains("too long") { let _ = dbg(said.clone()); assert false }
+        assert !std.sys.Fs.exists("/out")? && !std.sys.Fs.exists("/out.partial")?
+    }
+}
+
+test "round trip: a rule about the ends of a link that goes both ways" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        hemolith.tables.create("/db", small())?
+        {
+            let db = hemolith.tables.open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            must(mut s, "create table P (n int); create table Knows (a references P, b references P, between a and b, check (a != b))")?
+            must(mut s, "insert into P set id = '${uid(1).text()}', n = 1; insert into P set id = '${uid(2).text()}', n = 2")?
+            must(mut s, "insert into Knows set id = '${uid(3).text()}', a = '${uid(2).text()}', b = '${uid(1).text()}'")?
+        }
+        assert export_said("/db", "/out")? == "ok"
+        assert full_check_said("/out", "/work") == "ok"
+        let e = loading_with("rows/2-Knows.jsonl", "\"b\":\"${uid(1).text()}\"", "\"b\":\"${uid(2).text()}\"")?
+        must_say(e.message(), ["line 1", "check (a != b)"])
+    }
+}
+
+test "round trip: the longest line there can be" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        hemolith.tables.create("/db", small())?
+        {
+            let db = hemolith.tables.open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            // Text that takes six times as much room in JSON, and choices that take twice as much. A choice only takes one byte in a row.
+            let fields = "t text"
+            let values: Vec<hemolith.value.Value> = [.Text("\u{1}".repeat(1_048_576))]
+            // With every field that a table can have, it's just over 8 MiB, so a limit of that size would be noticed.
+            for i in 0u64..4_095 {
+                fields.push(", e$i E")
+                values.push(.Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 0 }))
+            }
+            must(mut s, "create type E as enum ('${"\"".repeat(255)}'); create table T ($fields)")?
+            add(mut s, [NewRow { table: "T", id: .Some(uid(1)), values }])?
+        }
+        assert export_said("/db", "/out")? == "ok"
+        assert full_check_said("/out", "/work") == "ok"
+    }
+}
+
+priv fn fill_with_nothing(new: hemolith.tables.NewDatabase, past: hemolith.tables.Past) needs { std.sys.Fs, std.sys.Random } fails { hemolith.tables.LoadError } {
+    let l = new.start(hemolith.schema.Schema.new(), past, MEMORY)?
+    l.finish()?
+}
+
+test "round trip: a database that knows too many old keys for a load isn't exported" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // One key for each time that a database was loaded from an export of the one before. The load itself adds one more.
+        for over in [false, true] {
+            let keys = if over { hemolith.tables.MOST_PAST_KEYS } else { hemolith.tables.MOST_PAST_KEYS - 1 }
+            for folder in ["/db", "/out"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
+            let past = hemolith.tables.Past { keys: [], id_limit: 50_000, floor: .Some(std.Uuid.v7_from(1, 0, 0)) }
+            for i in 0..keys { past.keys.push(hemolith.tables.PastKey { key: [7; 16], stopped: if i == 0 { 0 } else { 49_000 - i } }) }
+            let new = hemolith.tables.NewDatabase.create("/db", small())?
+            let done = try fill_with_nothing(new, past)
+            new.close()
+            assert done.is_ok()
+            let said = export_said("/db", "/out")?
+            if over { must_say(said, ["A load would refuse this"]) } else { assert said == "ok" && full_check_said("/out", "/work") == "ok" }
+        }
+    }
+}
+
+test "round trip: the time that old writes are refused from never goes back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The first export came from a computer whose clock was far ahead of this one's.
+        let floor = std.Uuid.v7_from(4_000_000_000_000, 5, 6)
+        let new = hemolith.tables.NewDatabase.create("/db", small())?
+        let done = try fill_with_nothing(new, hemolith.tables.Past { keys: [hemolith.tables.PastKey { key: [7; 16], stopped: 0 }], id_limit: 0, floor: .Some(floor) })
+        new.close()
+        assert done.is_ok()
+        for (from, to) in [("/db", "/one"), ("/again", "/two")] {
+            assert export_said(from, to)? == "ok"
+            assert floor_in(open_manifest(to)?)? == floor
+            if to == "/one" { let _ = load("/one", "/again", small(), MEMORY)? }
+        }
+    }
+}
+
+/// The end of a message that can quote a very long rule.
+priv fn last_part(text: str) -> str { text[text.len() - std.num.min(300, text.len())..].clone() }
+
+/// Exports a table called T with this rule, and a row that keeps it. It gives back what a full check of that says.
+priv fn with_rule(rule: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, std.sys.IoError } {
+    for folder in ["/db", "/out"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
+    hemolith.tables.create("/db", small())?
+    {
+        let db = hemolith.tables.open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        must(mut s, "create table T (a int, b boolean, t text)")?
+        // The shortest way to add one. It's the most that a rule can have around it in a request.
+        let request = "alter table T add check($rule)"
+        if (try hemolith.query.parse(std.bytes.of_str(request))) is .Err(e) { let _ = dbg((last_part(request), e.message.clone())); assert false }
+        must(mut s, request)?
+        must(mut s, "insert into T set a = 1, b = true, t = 'x'")?
+    }
+    let said = export_said("/db", "/out")?
+    if said == "ok" { full_check_said("/out", "/work") } else { last_part(said) }
+}
+
+test "round trip: the longest and the deepest rules that a table can have" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let around = "alter table T add check()".len()
+        // A false answer breaks a rule, so the number of `not`s is even. Each is a level, and `b = true` is two.
+        let rules = [
+            "${"not ".repeat(126)}(b = true)",
+            "a${" + 0".repeat(126)} > 0",
+            // As many bytes as a request can have, and then as many words and symbols.
+            "t != '${"x".repeat(hemolith.query.MAX_TEXT_BYTES - around - 7)}'",
+            "a>0${" or b".repeat((hemolith.query.MAX_TOKENS - 20) / 2)}",
+        ]
+        for i in 0..rules.len() {
+            let said = with_rule(rules[i])?
+            if said != "ok" { let _ = dbg((i, last_part(said))); assert false }
+        }
+    }
+}
+
+test "round trip: a new table never gets the number of one that was dropped before the export" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        hemolith.tables.create("/old", small())?
+        let gone = numbered("/old", "create table Kept (a int); create table Gone (a int)", "Gone")?
+        let _ = numbered("/old", "drop table Gone", "Kept")?
+        let _ = export_it("/old", "/out")?
+        let _ = full_check("/out", "/work", small(), MEMORY)?
+        let _ = load("/out", "/new", small(), MEMORY)?
+        // An old export of users can still give a permission for the first one, by its name and number.
+        assert numbered("/new", "create table Gone (a int)", "Gone")? > gone
+    }
+}
+
+/// Runs a request in the database in a folder, and says which number a table has after it.
+priv fn numbered(folder: str, text: str, table: str) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error } {
+    let db = hemolith.tables.open(folder, small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    must(mut s, text)?
+    let schema = schema_now(mut s)?
+    if schema.table_named(table) is .Some(t) { t.number } else { 0 }
+}
+
+/// More than two batches of each.
+priv const MANY_ROWS: u64 = 2 * ROWS_AT_ONCE + 500
+priv const MANY_IDS: u64 = 2 * IDS_AT_ONCE + 500
+
+/// A line for each number, and nothing else.
+priv fn must_have(file: str, count: u64, line_of: u64 -> str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lines = std.sys.Fs.read_text(file)?.split("\n")
+    assert lines.len() == count + 1 && lines[count].is_empty()
+    for n in 0..count { assert lines[n] == line_of(n) }
+}
+
+priv fn add_many(new: hemolith.tables.NewDatabase, schema: hemolith.schema.Schema) needs { std.sys.Fs, std.sys.Random } fails { hemolith.tables.LoadError } {
+    let past = hemolith.tables.Past { keys: [hemolith.tables.PastKey { key: [7; 16], stopped: 0 }], id_limit: 0, floor: .Some(std.Uuid.v7_from(1, 0, 0)) }
+    let l = new.start(schema.clone(), past, MEMORY)?
+    let done = try add_each(mut l, schema)
+    if done.is_err() { l.give_up(); done?; return }
+    l.finish()?
+}
+
+priv fn add_each(mut l: hemolith.tables.Loading, schema: hemolith.schema.Schema) needs { std.sys.Fs } fails { hemolith.tables.LoadError } {
+    for n in 0..MANY_ROWS { l.add_id(1, uid(n))? }
+    for n in 0..MANY_IDS { l.add_used_id(1, uid(MANY_ROWS + n))? }
+    let columns = Columns.of(schema.tables()[0])
+    let r = Reading.new()
+    for n in 0..MANY_ROWS {
+        let id = columns.read(mut r, schema, std.bytes.of_str("{\"id\":\"${uid(n).text()}\",\"n\":$n}")) catch { _ => { assert false; return } }
+        l.add_row(1, id, r.row)?
+    }
+    // Later than any export here, so all of them have to be in it.
+    for n in 0..MANY_IDS { l.add_write_id(later_write(n))? }
+}
+
+test "round trip: more rows and old IDs than are read at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let schema = read_structure("create table T (n int);\n", [hemolith.schema.TableNumber { table: "T", number: 1 }], 2)?
+        let new = hemolith.tables.NewDatabase.create("/db", small())?
+        let done = try add_many(new, schema)
+        new.close()
+        assert done.is_ok()
+        let made = export_it("/db", "/out")?
+        assert made.rows == MANY_ROWS
+        must_have("/out/rows/1-T.jsonl", MANY_ROWS, { n => "{\"id\":\"${uid(n).text()}\",\"n\":$n}" })?
+        must_have("/out/$USED_IDS", MANY_IDS, { n => "{\"table\":\"T\",\"id\":\"${uid(MANY_ROWS + n).text()}\"}" })?
+        must_have("/out/$USED_WRITE_IDS", MANY_IDS, { n => "{\"id\":\"${later_write(n).text()}\"}" })?
+        assert full_check("/out", "/work", small(), MEMORY)? == made
+    }
+}
+
+priv fn later_write(n: u64) -> std.Uuid { std.Uuid.v7_from(4_000_000_000_000 + n, 0, 5) }
+
+test "round trip: rows from before a field was added, renamed or dropped" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        hemolith.tables.create("/db", small())?
+        {
+            let db = hemolith.tables.open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            must(mut s, "create type Size as enum ('small', 'big'); create table T (n int, gone text, old text)")?
+            must(mut s, "insert into T set id = '${uid(1).text()}', n = 1, gone = 'x', old = 'y'")?
+            must(mut s, "alter table T add column filled int default 5")?
+            must(mut s, "alter table T add column maybe int optional default 6")?
+            must(mut s, "alter table T add column empty int optional")?
+            must(mut s, "alter table T add column size Size default 'big'")?
+            must(mut s, "alter table T drop column gone with data")?
+            must(mut s, "alter table T rename column old to new")?
+            must(mut s, "insert into T set id = '${uid(2).text()}', n = 2, new = 'z', maybe = null, size = 'small'")?
+            must(mut s, "alter table T alter column filled set default 7")?
+            must(mut s, "alter type Size rename value 'big' to 'huge'")?
+        }
+        let _ = export_it("/db", "/out")?
+        let lines = [
+            "{\"id\":\"${uid(1).text()}\",\"n\":1,\"new\":\"y\",\"filled\":5,\"maybe\":6,\"empty\":null,\"size\":\"huge\"}",
+            "{\"id\":\"${uid(2).text()}\",\"n\":2,\"new\":\"z\",\"filled\":5,\"maybe\":null,\"empty\":null,\"size\":\"small\"}",
+        ]
+        must_have("/out/rows/1-T.jsonl", 2, { n => lines[n].clone() })?
+        assert full_check("/out", "/work", small(), MEMORY)?.rows == 2
+    }
+}
+
+test "round trip: writes from before the export are too old for the copy, unless the database had a later limit already" {
+    let now: i64 = 1_800_000_000_123_456
+    let last = std.Uuid.v7_from(1_800_000_000_123, 0xfff, std.uuid.LOW_BITS)
+    assert later_floor(.None, now) == last
+    // The usual one: an export of a database that came from an export itself.
+    assert later_floor(.Some(std.Uuid.v7_from(1_700_000_000_000, 5, 6)), now) == last
+    assert later_floor(.Some(std.Uuid.v7_from(1_800_000_000_123, 0xffe, std.uuid.LOW_BITS)), now) == last
+    let later = std.Uuid.v7_from(1_800_000_000_124, 0, 0)
+    assert later_floor(.Some(later), now) == later
+}
