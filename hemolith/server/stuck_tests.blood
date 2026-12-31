@@ -216,8 +216,8 @@ priv fn rush(p: Progress, n: u64) {
 }
 
 /// Reads a thread's notes while it rushes through its requests, until enough reads began between two changes and then met
-/// one. Only those could go wrong. Gives back how many did.
-priv fn read_in_a_rush(p: Progress, until: u64) -> u64 needs { std.sys.Clock } {
+/// one. Only those could go wrong. Gives back how many did, and how many reads found something.
+priv fn read_in_a_rush(p: Progress, until: u64) -> (u64, u64) needs { std.sys.Clock } {
     let (met, read) = (0u64, 0u64)
     while (met < 400 || read < 400) && std.sys.Clock.now() < until {
         for _ in 0..50 {
@@ -229,7 +229,7 @@ priv fn read_in_a_rush(p: Progress, until: u64) -> u64 needs { std.sys.Clock } {
             assert Noted { changes: 0, ..n } == noted_for(n.number, n.changes % 6 == 4)
         }
     }
-    met
+    (met, read)
 }
 
 // Both of these are over once enough has happened, which usually takes less than a second. It takes far longer if the two threads hardly ever
@@ -241,7 +241,7 @@ test "while a thread rushes through its requests, nobody reads a mix of two mome
     let all = [Progress {} for _ in 0..8]
     let at = std.sync.Atomic.new(0u64)
     let begun = std.sync.WaitFlag.new()
-    let in_all: u64 = 0
+    let (in_all, read_in_all) = (0u64, 0u64)
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         scope {
             let rusher = fork {
@@ -261,13 +261,17 @@ test "while a thread rushes through its requests, nobody reads a mix of two mome
                 // Threads that take turns only clash if Linux stops this one in the middle of a read, and how often that happens depends on
                 // what else is running. So there's no number to insist on, and after 3 seconds this takes what it has. Each of those says more,
                 // because the other thread gets through thousands of requests before the read goes on.
-                in_all += read_in_a_rush(all[i], std.sys.Clock.now() + 3 * SECOND)
+                let (met, read) = read_in_a_rush(all[i], std.sys.Clock.now() + 3 * SECOND)
+                in_all += met
+                read_in_all += read
             }
             at.store(all.len(), .Release)
             std.tasks.Task.join_ok(move rusher)
         }
     }
     assert in_all > 0
+    // A reader that never gives anything back can't be wrong either.
+    assert read_in_all > 0
 }
 
 @timeout(ms: 150_000)

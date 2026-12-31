@@ -99,7 +99,7 @@ There's a line for each request, with the time, the status, how long it took and
 Request 2 to /query is 17 s past its time limit. It has been in Database.run for 47 s.
 ```
 
-Nothing else ends such a request, so restart the server. Please report it too, with that line.
+**Something that's only slow can get this line too,** such as making a database on a slow disk. If the lines go on for some minutes, restart the server, because nothing else ends a request that hangs. Please report it too, with that line.
 
 The log never has a password, a value or the text of a query in it. If the log can't be written fast enough, lines are left out, and a line says how many.
 
