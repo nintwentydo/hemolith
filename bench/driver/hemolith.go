@@ -214,7 +214,9 @@ func (d *hemolithDB) Settings(ctx context.Context) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	c := d.client() // so that it's a new connection
+	defer c.Close()
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
 	}

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -372,5 +373,64 @@ func TestReadingBackNoticesEachKindOfLoss(t *testing.T) {
 	l.Sample = append(l.Sample, savedOrder{Order: Order{ID: -1}})
 	if _, _, err := readBack(context.Background(), clients, &l); err == nil {
 		t.Error("a failed read went unnoticed")
+	}
+}
+
+// deaf is a database where one client's question never gets an answer. Everything else works.
+type deaf struct {
+	DB
+	clients atomic.Int64
+	answers bool // whether it still answers on another connection
+}
+
+type deafClient struct {
+	Client
+	never bool
+}
+
+func (d *deaf) Client(context.Context) (Client, error) {
+	return &deafClient{never: d.clients.Add(1) == 1}, nil
+}
+
+func (d *deaf) Settings(ctx context.Context) (map[string]string, error) {
+	if !d.answers {
+		<-ctx.Done()
+	}
+	return nil, ctx.Err()
+}
+
+func (c *deafClient) OrderByID(ctx context.Context, _ int64) (Order, bool, error) {
+	if c.never {
+		<-ctx.Done()
+	}
+	return Order{}, false, ctx.Err()
+}
+
+func (c *deafClient) Close() error { return nil }
+
+// A short request that never gets an answer has to be counted, and the run goes on. Without its own limit it would wait for ever.
+func TestARequestWithNoAnswerIsCounted(t *testing.T) {
+	defer func(a, b time.Duration) { lateAfter, lookFor = a, b }(lateAfter, lookFor)
+	lateAfter, lookFor = 50*time.Millisecond, 100*time.Millisecond
+	work := &Work{pool: &Pool{}}
+	work.pool.Orders.Rows = make([]Point[int64], 1)
+	b := &Bench{name: "deaf", db: &deaf{answers: true}, work: work, limit: time.Second}
+	began := time.Now()
+	ts, _, err := b.burst(context.Background(), "order_by_id", 2, 20*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took < 150*time.Millisecond || took > 5*time.Second {
+		t.Errorf("it gave up after %v", took)
+	}
+	first, second := ts[0], ts[1]
+	if first.timeouts+second.timeouts != 1 || first.errors+second.errors != 1 {
+		t.Errorf("one request got no answer, and it counted %d and %d timeouts, %d and %d errors", first.timeouts, second.timeouts, first.errors, second.errors)
+	}
+	for _, answers := range []bool{true, false} {
+		b.db = &deaf{answers: answers}
+		if said := b.stillThere(context.Background()); strings.HasPrefix(said, "but another connection got its answer") != answers {
+			t.Errorf("when the server answers is %v, it says: %s", answers, said)
+		}
 	}
 }
