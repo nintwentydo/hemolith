@@ -135,7 +135,9 @@ test "a write that fails in used memory changes nothing, and the next one is rig
         let before = pages_on(toy)
         let looks = [std.sync.Atomic.new<u64>(0)]
         let failed: u64 = 0
-        for _ in 0u64..30 {
+        // About one write in three gets as far as a page that isn't there.
+        for _ in 0u64..400 {
+            if failed == 12 { break }
             looks[0].store(0, .Relaxed)
             // From some page on there's nothing in memory, and the file is empty.
             let s = Careless { shelf: toy.shelf, file, looks, fail_at: 1 + t.below(40) }
@@ -149,7 +151,7 @@ test "a write that fails in used memory changes nothing, and the next one is rig
             assert (try w.put(1, even_key(1), [1u8])) == .Err(Error.WriteStopped)
             assert (try { let _ = w.seal_bytes(mut toy.space)? }) == .Err(Error.WriteStopped)
         }
-        assert failed > 10
+        assert failed == 12
         let after = pages_on(toy)
         assert before.len() == after.len()
         for i in 0u64..before.len() { assert before[i] == after[i] }
