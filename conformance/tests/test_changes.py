@@ -261,6 +261,20 @@ class WithPostgres(unittest.TestCase):
             side.try_insert(table, t.parse("insert into Shop set extra = $p")[0], {"p": value})
             self.assertIn(there, sent[-2])
 
+    def test_a_whole_number_past_int_is_only_skipped_where_postgres_takes_it(self):
+        side, sent = self.side()
+        table = Shape.of(t.parse("create table Shop (price decimal(2), rate float, n int)")).tables["Shop"]
+        for sets, skipped in [("price = 9223372036854775808", True), ("rate = -9223372036854775809", True), ("price = 9223372036854775807", False),
+                              ("price = -9223372036854775808", False), ("price = 9223372036854775808.5", False), ("n = 9223372036854775808", False)]:
+            tree = t.parse(f"insert into Shop set {sets}")[0]
+            with self.subTest(sets):
+                sent.clear()
+                if skipped:
+                    self.assertRaisesRegex(Skip, "too big for an int", side.try_insert, table, tree, {})
+                else:
+                    side.try_insert(table, tree, {})
+                self.assertEqual(bool(sent), not skipped)
+
     def test_a_missing_row_behind_several_tables_is_skipped(self):
         side, sent = self.side()
         table = Shape.of(t.parse("create table Shop (n int, up references Shop | Item)")).tables["Shop"]

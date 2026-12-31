@@ -275,6 +275,8 @@ class Side:
             if isinstance(value, t.Param):
                 value = params[value.name]
             elif isinstance(value, t.Literal):
+                if value.kind == "number" and kind[0] in ("decimal", "float") and re.fullmatch("-?[0-9]+", value.value) and not -2**63 <= int(value.value) < 2**63:
+                    raise Skip("Postgres takes a whole number that's too big for an int")
                 value = value.value
             else:
                 raise Skip("a refused insert only goes to Postgres if its values are plain")
