@@ -1,0 +1,59 @@
+/// Databases that another version of Hemolith wrote. Normally the first page of the data file says so, and nothing further in is ever
+/// read. These are for when somebody changed how a thing is saved and forgot that.
+namespace hemolith.tables
+
+/// So whoever is here because they changed one of these: give `hemolith.pages.FORMAT` the next number too, and then change this.
+test "versions: how a structure, a record and the settings are saved goes with the data file's format" {
+    assert (hemolith.pages.FORMAT, hemolith.schema.FORMAT, FORMAT, VERSION) == (3, 2, 1, 1)
+}
+
+/// What a version can have saved in another way.
+@derive(Copy, Eq, Show)
+priv enum SavedPart { Settings, Structure, LogRecord }
+
+/// Changes the version of one part of a database that nobody has open.
+priv fn change_version(part: SavedPart, to: u8) needs { std.sys.Fs, hemolith.direct.Disk } fails { hemolith.store.Error, hemolith.pages.Error } {
+    // Whoever opened it last has moved everything out of the log.
+    let store = hemolith.store.open<hemolith.store.Error>("/db", small().store) { mut _w, _s, _r => () }?
+    defer store.close()
+    let s = store.open_session()?
+    defer s.close()
+    let w = s.begin()?
+    if part == .LogRecord { w.finish(s, 0, [to], .Ordinary)?; return }
+    let (key, at) = if part == .Settings { (text_key("format"), 3u64) } else { (piece_key(0), 0u64) }
+    let value: Vec<u8> = []
+    // The structure of a database with nothing in it still says which version it's from.
+    let changed: Option<()> = try {
+        let _ = w.get(s, META, key, mut value)?
+        value[at] = to
+        w.put(s, META, key, value)?
+    }
+    // Then nothing has changed, and the test notices that it opens.
+    if changed.is_none() { w.give_up(s, ()).wait(s)?; return }
+    w.finish_without_log(s)?
+}
+
+test "versions: a part from another version is refused, and it says what to do" {
+    let export = "Export it with the version that made it, and load that into this one"
+    let newer = "A newer version made it, so use that one"
+    for (part, to, says, code) in [
+        (SavedPart.Settings, 0u8, "what this database says about itself is in format 0, and this version of Hemolith reads format 1. $export", "other_format_version"),
+        (.Settings, 2, "what this database says about itself is in format 2, and this version of Hemolith reads format 1. $newer", "other_format_version"),
+        (.Structure, 1, "this database's structure is in format 1, and this version of Hemolith reads format 2. $export (other_schema_format at 1)", "other_schema_format"),
+        (.Structure, 3, "this database's structure is in format 3, and this version of Hemolith reads format 2. $newer (other_schema_format at 3)", "other_schema_format"),
+        (.LogRecord, 0, "a record in this database's log is in format 0, and this version of Hemolith reads format 1. $export", "other_format_version"),
+        (.LogRecord, 2, "a record in this database's log is in format 2, and this version of Hemolith reads format 1. $newer", "other_format_version"),
+    ] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            create("/db", small())?
+            open("/db", small())?.close()
+            change_version(part, to)?
+            for _ in 0u64..2 {
+                match move (try open("/db", small())) {
+                    .Ok(db) => { db.close(); std.test.fail_msg("$part $to opened") },
+                    .Err(e) => { assert "$e" == says; assert e.code() == code },
+                }
+            }
+        }
+    }
+}

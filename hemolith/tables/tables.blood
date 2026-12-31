@@ -53,8 +53,9 @@ pub struct Options {
 @derive(Eq)
 pub enum Error {
     Store { error: hemolith.store.Error },
-    /// It was written by another version of Hemolith.
-    OtherFormat { found: u32 },
+    /// `it` was written by another version of Hemolith. The data file's own format goes up with every other, so this only happens if somebody
+    /// forgot that. See [[hemolith.pages.FORMAT]].
+    OtherFormat { it: str, found: u32, reads: u32 },
     /// Something saved in it makes no sense, or couldn't be read. The code is a short name that won't change.
     Failed { error: hemolith.run.ReadError },
     /// The system gave no randomness, and a database needs some for its keys.
@@ -75,8 +76,8 @@ impl Show for Error {
     fn show(e: Self, mut s: str) {
         match e {
             .Store { error } => s.push("$error"),
-            .OtherFormat { found } => s.push("this database is in format $found, and this version of Hemolith reads format $FORMAT"),
-            .Failed { error } => s.push("${error.code} at ${error.at}. ${error.detail}"),
+            .OtherFormat { it, found, reads } => s.push(hemolith.pages.other_format(it, found, reads)),
+            .Failed { error } => s.push(if error.detail.is_empty() { "${error.code} at ${error.at}" } else { "${error.detail} (${error.code} at ${error.at})" }),
             .NoRandomness => s.push("the system didn't give any randomness"),
         }
     }

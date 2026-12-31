@@ -224,7 +224,7 @@ fn Replay.apply(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Se
 priv fn Replay.apply_all(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Session, b: [u8]) needs { std.sys.Fs } fails { Error } {
     let at: u64 = 0
     let version = next_byte(b, mut at)?
-    if version != VERSION { fail Error.OtherFormat { found: version.to_u32() } }
+    if version != VERSION { fail Error.OtherFormat { it: "a record in this database's log", found: version.to_u32(), reads: VERSION.to_u32() } }
     while at < b.len() {
         let part = next_byte(b, mut at)?
         match part {

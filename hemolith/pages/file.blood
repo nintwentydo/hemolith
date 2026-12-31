@@ -6,7 +6,10 @@ namespace hemolith.pages
 
 /// The version of the file's layout, and of the log's beside it. A new one means that old databases have to be exported and loaded again.
 ///
-/// From 3 on, every block of the log has its database's ID.
+/// **Whoever changes anything that's saved has to raise this too:** the structure, rows, indexes, the log and its records, the users or the
+/// list of databases. An older or newer program then always stops at the header, and never halfway.
+///
+/// From 3 on, every block of the log has its database's ID and the number of the opening that wrote it.
 pub const FORMAT: u32 = 3
 /// "Hemolith", as a number.
 priv const MAGIC: u64 = 0x6874_696C_6F6D_6548
