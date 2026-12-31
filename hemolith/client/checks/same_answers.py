@@ -614,6 +614,7 @@ class EndlessServer:
     def __init__(self):
         self.listener = socket.create_server(("127.0.0.1", 0), backlog=64)
         self.port, self.sent = self.listener.getsockname()[1], Counter()
+        self.serving, self.taken_for = set(), []    # Who it's sending to now, and for how long each client has taken what it sent.
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
@@ -622,7 +623,9 @@ class EndlessServer:
             threading.Thread(target=self.serve, args=(sock,), daemon=True).start()
 
     def serve(self, sock):
-        until = time.monotonic() + SENDS_FOR
+        began = last = time.monotonic()
+        until = began + SENDS_FOR
+        self.serving.add(sock)
         try:
             with sock:
                 held = b""
@@ -635,11 +638,22 @@ class EndlessServer:
                 first, more = ENDLESS[kind]
                 named = b"\r\nHemolith-Request: " + re.search(rb"(?i)hemolith-request: *([^\r\n]*)", held)[1]
                 sock.sendall(first if kind == "waits" else first.replace(b"\r\n", named + b"\r\n", 1))
-                while time.monotonic() < until:
+                while last < until:
                     sock.sendall(more)
+                    last = time.monotonic()
                     self.sent[kind] += 1
         except OSError:
             pass
+        finally:
+            self.taken_for.append(last - began)
+            self.serving.discard(sock)
+
+    def longest(self, since):
+        """The longest that any client has gone on taking what it sent, leaving out the first `since`."""
+        until = time.monotonic() + 1
+        while self.serving and time.monotonic() < until:
+            time.sleep(0.01)
+        return math.inf if self.serving else max(self.taken_for[since:], default=0.0)
 
 
 def check_endless(command, folder):
@@ -655,10 +669,12 @@ def check_endless(command, folder):
                 if who == "Python" and do == "read_each" or sum(f.startswith(who) for f in failures) >= 5:
                     continue
                 count[f"replies that never end ({who})"] += 1
-                # The machine can freeze for longer than this, so only the quickest of three has to be in time.
-                quickest = math.inf
-                for _ in range(3):
-                    started = time.monotonic()
+                # The machine can freeze for longer than this, so only the quickest of three has to be in time. It gets up to
+                # ten if the server says that it stopped reading in time. Then something else held it up, such as new memory
+                # that came late. A client that's slow over what it has already read is late every time.
+                quickest, limit = math.inf, ENDLESS_LIMIT + A_LITTLE[do]
+                for tried in range(1, 11):
+                    started, before = time.monotonic(), len(server.taken_for)
                     try:
                         found = both.python.whole(body.encode(), writes=do == "write") if who == "Python" else both.blood.ask(do, body)
                     except (typed.Unsure, typed.NotRun, typed.Refused) as e:
@@ -669,10 +685,12 @@ def check_endless(command, folder):
                     # The Blood client can stop sooner, because it only holds so much of an answer or a row. This one holds anything.
                     if quickest < ENDLESS_LIMIT * 0.9 and kind not in GIVES_UP and who == "Python":
                         failures.append(f"{who}: a {do} stopped after {quickest:.1f} s when it got {kind} without an end, so this checks nothing: {str(found)[:300]}")
-                    if quickest < ENDLESS_LIMIT + A_LITTLE[do]:
+                    if quickest < limit:
                         break
-                else:
-                    failures.append(f"{who}: a {do} went on for {quickest:.1f} s when it got {kind} without an end, and its limit is {ENDLESS_LIMIT} s")
+                    read_for = server.longest(before)
+                    if tried == 10 or tried >= 3 and read_for >= limit:
+                        failures.append(f"{who}: a {do} went on for {quickest:.1f} s when it got {kind} without an end, and its limit is {ENDLESS_LIMIT} s. It went on reading for {read_for:.1f} s")
+                        break
     both.close()
     return failures + both.failures, count
 
@@ -723,7 +741,11 @@ def check_early(command, folder):
                         found = e
                     quickest = min(quickest, time.monotonic() - started)
                     # Without a name, it says nothing about this write. The server never had all of it, so it can't have happened either.
-                    if matches(found, "body_too_big", do == "write") != named or isinstance(found, typed.Whole):
+                    if named:
+                        right = matches(found, "body_too_big", do == "write")
+                    else:
+                        right = isinstance(found, typed.NotRun) if who == "Python" else found.outcome == "no_answer"
+                    if not right:
                         failures.append(f"{who}: a {do} got an early refusal {'with' if named else 'without'} its name, and made this of it: {str(found)[:300]}")
                     if quickest < 4:
                         break
@@ -802,7 +824,7 @@ def check(stand_in, command, folder, only=None, seed=1):
 
 # Mistakes in stub_driver.py, and which part has to notice each.
 CAUGHT_BY = {"rounds": "values", "loses_places": "values", "empty_is_missing": "values", "sorts_json": "values", "short_answer": "odd", "ignores_http_end": "odd",
-             "reads_a_change": "odd", "trusts_nameless": "odd", "forgets_time": "endless", "deaf_while_sending": "endless"}
+             "reads_a_change": "odd", "trusts_nameless": "odd", "forgets_time": "endless", "early_is_refusal": "endless", "deaf_while_sending": "endless"}
 
 
 def main():
@@ -824,9 +846,12 @@ def main():
             for mistake, only in CAUGHT_BY.items():
                 failures, _, _ = check(stand_in, [*STUB, "--mistake", mistake], folder, only)
                 # Only the driver has the mistake, so the client in typed.py has to come out clean.
-                good = failures and not any(f.startswith("Python") for f in failures)
+                wrong = [f for f in failures if f.startswith("Python")]
+                good = failures and not wrong
                 missed += not good
                 print(f"{'✓' if good else '✗'} {mistake}: {len(failures)} failures, such as {failures[0][:160] if failures else 'none'}", flush=True)
+                for f in wrong[:5]:
+                    print(f"    The client without the mistake failed too: {f[:400]}", flush=True)
             return 1 if missed else 0
         failures, count, unclear = check(stand_in, command, folder, options.only, options.seed)
     print("Checked: " + ", ".join(f"{n:,} {what}" for what, n in count.items()))

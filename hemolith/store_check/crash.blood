@@ -1,0 +1,184 @@
+/// Keeps many threads saving until something kills the program, and shows what's there afterwards.
+///
+/// Everything in the database follows from how many writes there have been, so a reader that isn't written in Blood can work out what
+/// should be there. Tree 1 has a row for each of the last `KEEPS` writes, tree 2 has 16 rows that writes take turns to replace, and
+/// tree 3 has the count. Tree 4 is a copy of tree 1, made by loading it, and tree 3 also says how many writes there were by then.
+namespace hemolith.store_check
+
+priv const KEEPS: u64 = 300
+priv const TURNS: u64 = 16
+priv const COUNT: [u8; 1] = [110]
+priv const COPIED: [u8; 1] = [99]
+
+/// Small enough that memory fills up and tidy-ups come often.
+priv fn cramped(callers: u64) -> hemolith.store.Options {
+    hemolith.store.Options {
+        cache_bytes: 90_000 * (callers + 5) + 2_000_000, sessions: callers + 4, write_bytes: 1_048_576, step: 1_048_576, kept_back: 262_144, log_limit: 1_048_576,
+        log: hemolith.log.Options { first_size: 262_144, step: 262_144, kept_back: 65_536, pending_limit: 4_194_304 },
+    }
+}
+
+priv fn some_row(n: u64) -> Vec<u8> {
+    let size = [12u64, 100, 300, 900, 3000, 9000, 30_000, 500][stir(n) % 8]
+    let unit = [((n * 31 + i * (n % 7 + 1)) % 256).to_u8() for i in 0u64..251]
+    let v = Vec.with_capacity<u8>(size + 251)
+    v.push_u64_le(n)
+    while v.len() < size { v.push_bytes(unit.view_of()) }
+    v.truncate(size)
+    v
+}
+
+priv fn page_error(e: hemolith.pages.Error) -> hemolith.store.Error { hemolith.store.Error.Page { error: e } }
+
+priv fn count_from(v: Vec<u8>) -> u64 { if v.len() == 8 { std.bytes.load_u64_le(v, 0) } else { 0 } }
+
+/// Makes the change that comes next, and says which it is.
+priv fn add_next(mut w: hemolith.store.Write, s: hemolith.store.Session) -> u64 needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let v: Vec<u8> = []
+    let _ = w.get(s, 3, COUNT, mut v) catch { e => fail page_error(e) }
+    let n = count_from(v) + 1
+    let value = some_row(n)
+    w.put(s, 1, row_key(n).view_of(), value.view_of())?
+    if n > KEEPS { let _ = w.delete(s, 1, row_key(n - KEEPS).view_of())? }
+    w.put(s, 2, row_key(n % TURNS).view_of(), value.view_of())?
+    v.clear()
+    v.push_u64_le(n)
+    w.put(s, 3, COUNT, v.view_of())?
+    n
+}
+
+/// The record of a change is its number, then the row.
+priv fn next_again(mut w: hemolith.store.Write, s: hemolith.store.Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let n = add_next(mut w, s)?
+    if n != std.bytes.load_u64_le(r.bytes, 0) { fail hemolith.store.Error.BadRoot }
+}
+
+priv fn open_cramped(folder: str, callers: u64) -> hemolith.store.Store needs { std.sys.Fs } fails { hemolith.store.Error } {
+    hemolith.store.open<hemolith.store.Error>(folder, cramped(callers), next_again)?
+}
+
+priv fn count_in(s: hemolith.store.Session) -> u64 needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let n = s.read()?
+    defer n.close()
+    let v: Vec<u8> = []
+    let t = n.tree(3) catch { e => fail page_error(e) }
+    let _ = t.get(COUNT, mut v) catch { e => fail page_error(e) }
+    count_from(v)
+}
+
+/// One entry of a snapshot, or nothing in `v` if it isn't there.
+priv fn look_up(n: hemolith.store.Snapshot, tree: u64, key: [u8], mut v: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } { v.clear(); let _ = n.tree(tree)?.get(key, mut v)? }
+
+/// Adds every row of tree 1 to a load, and says how many writes the snapshot has.
+priv fn add_rows(n: hemolith.store.Snapshot, mut l: hemolith.store.Load, s: hemolith.store.Session) -> u64 needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let v: Vec<u8> = []
+    look_up(n, 3, COUNT, mut v) catch { e => fail page_error(e) }
+    let count = count_from(v)
+    for i in count.saturating_sub(KEEPS) + 1..count + 1 {
+        look_up(n, 1, row_key(i).view_of(), mut v) catch { e => fail page_error(e) }
+        l.add(s, row_key(i).view_of(), v.view_of())?
+    }
+    count
+}
+
+/// Copies tree 1 as it was before this write to tree 4, the way that an index would be built. It's more than fits in memory.
+priv fn copy_rows(mut w: hemolith.store.Write, s: hemolith.store.Session) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let n = w.settle(s)?
+    let l = w.start_load(s, 80)
+    let copied = try add_rows(n, mut l, s)
+    n.close()
+    match copied {
+        .Ok(count) => {
+            w.take_load(s, move l, 4)?
+            let v: Vec<u8> = []
+            v.push_u64_le(count)
+            w.put(s, 3, COPIED, v.view_of())?
+        },
+        .Err(e) => { l.give_up(s); fail e },
+    }
+}
+
+/// Saves the next change and says so. One in 30 is a slow structure change.
+priv fn save_next(s: hemolith.store.Session, logged: bool) needs { std.sys.Fs, std.sys.Stdio } fails { hemolith.store.Error } {
+    let w = s.begin()?
+    let made: Result<u64, hemolith.store.Error> = try { if !logged { copy_rows(mut w, s)? }; add_next(mut w, s)? }
+    match move made {
+        .Ok(n) => {
+            let record: Vec<u8> = []
+            record.push_u64_le(n)
+            record.push_bytes(some_row(n).view_of())
+            if logged { w.finish(s, 0, record.view_of(), .Ordinary)? } else { w.finish_without_log(s)? }
+            say("saved $n")
+        },
+        .Err(e) => { w.give_up(s, ()).wait(s)?; fail e },
+    }
+}
+
+/// Starts a write, looks at the count, and is turned down. The count is the answer.
+priv fn ask(s: hemolith.store.Session) needs { std.sys.Fs, std.sys.Stdio } fails { hemolith.store.Error } {
+    let w = s.begin()?
+    let v: Vec<u8> = []
+    let got = try w.get(s, 3, COUNT, mut v)
+    let n = w.give_up(s, count_from(v)).wait(s)?
+    if got is .Err(e) { fail page_error(e) }
+    say("asked $n")
+}
+
+priv fn keep_going(db: hemolith.store.Store, who: u64, callers: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { hemolith.store.Error } {
+    let s = db.open_session()?
+    defer s.close()
+    // Each run starts somewhere else, so even a short one can come to a load.
+    let i = who + count_in(s)?
+    while true {
+        i += 1
+        if who == callers { s.upkeep()?; std.tasks.sleep(std.time.millis(5)) ?? {} }
+        else if who == callers + 1 { say("seen ${count_in(s)?}") }
+        else if who == callers + 2 { if s.check()?.len() > 0 { fail hemolith.store.Error.BadRoot } }
+        else if stir(who * 91 + i) % 5 == 0 { ask(s)? }
+        else { save_next(s, stir(who * 57 + i) % 30 != 0)? }
+    }
+}
+
+/// Never stops by itself.
+priv fn run(folder: str, callers: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { hemolith.store.Error } {
+    let db = open_cramped(folder, callers)?
+    defer db.close()
+    {
+        let s = db.open_session()?
+        defer s.close()
+        say("open ${count_in(s)?}")
+    }
+    let went = std.tasks.for_n_bounded(callers + 3, callers + 3) { who => match (try keep_going(db, who, callers)) { .Ok(_) => "stopped", .Err(e) => "${e}" } }
+    std.sys.Stdio.eprintln(std.text.join(went, ", "))
+}
+
+/// Every entry of every tree: the tree, the key's length, the key, the value's length and the value.
+priv fn dump(n: hemolith.store.Snapshot, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    for name in n.trees()? {
+        let t = n.tree(name)?
+        let c = t.cursor([], .None, .Forwards)
+        let v: Vec<u8> = []
+        while c.next()? {
+            out.push_u64_le(name)
+            out.push_u32_le(c.key().len.to_u32())
+            out.push_bytes(c.key())
+            match c.value() { .Short { bytes } => { v.clear(); v.push_bytes(bytes) }, .Long { value } => t.load(value, mut v)? }
+            out.push_u32_le(v.len().to_u32())
+            out.push_bytes(v.view_of())
+        }
+    }
+}
+
+/// Writes out everything in the database.
+priv fn show(folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { hemolith.store.Error, Broken, std.sys.IoError } {
+    let db = open_cramped(folder, 1)?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    if s.check()?.len() > 0 { fail Broken.WrongAnswer }
+    let n = s.read()?
+    defer n.close()
+    let out: Vec<u8> = []
+    dump(n, mut out) catch { e => fail page_error(e) }
+    std.sys.Stdio.write_out(out.view_of())?
+}

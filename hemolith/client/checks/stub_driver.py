@@ -43,6 +43,7 @@ MISTAKES = {
     "keeps_half_sent": "uses a connection again after sending part of a request",
     "forgets_time": "only looks at the time when there's nothing to read",
     "deaf_while_sending": "doesn't notice a reply until it has sent everything",
+    "early_is_refusal": "says that the server refused a request that it never had all of",
     "trusts_nameless": "takes a reply to a write that doesn't say which request it's for",
     "other_id_worked": "gives another ID with a write that worked",
     "ignores_http_end": "takes a whole answer from HTTP that stopped too soon",
@@ -161,6 +162,8 @@ class Stub:
                     after = (e.retry_after or 0) * 1000
                 except NotRun as e:
                     last, retry, after = Ended("no_answer", e.code, str(e), tries), True, 0
+                    if self.mistake == "early_is_refusal":
+                        last, retry = Ended("refused", "wrong_reply", str(e), tries), False
                 except Unsure as e:
                     if self.mistake == "shows_reply":
                         e = Unsure(e.code, f"{e}: {self_client.last.last_piece!r}")

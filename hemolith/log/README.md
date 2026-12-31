@@ -83,8 +83,11 @@ because saving into a file that's still growing takes about twice as long. Saves
 
 **After `DiskFull`, the store should free some space and then switch files.** Trying to grow takes the last free space on the disk for a
 moment, just when the data file needs it to tidy up. So once a file couldn't grow to some size, the log refuses anything that needs that
-size straight away, until a switch or until it's opened again. It won't notice space that something else has freed. Records that fit in
-the file as it is, or that need it to grow by less, still work.
+size straight away, until a switch or until it's opened again. Records that fit in the file as it is, or that need it to grow by less,
+still work.
+
+It can't tell when something else has freed some space. `try_again` lets it find out. Call that about once a second at most, and not for
+every record.
 
 2 MB of each file is kept back. `append` won't use it, and `append_freeing` will. So when the disk is full, there's still room for the
 records that free some space, such as deletes. There's also always one block left for a note after each batch.
