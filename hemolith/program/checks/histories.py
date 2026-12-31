@@ -409,6 +409,7 @@ def judge(history):
                 found.problem(WRONG, f"nobody expected {t.error['code']}", evidence(history, unit))
                 break
     module.check(history, units, found)
+    history.ids.judge(history, found)
     count_units(units, history, found)
     found.counts[MOVES] = sum(line.get("moves", 0) for line in history.servers)
     found.counts["MB in the data file"] = max((line.get("data", 0) for line in history.servers), default=0) >> 20

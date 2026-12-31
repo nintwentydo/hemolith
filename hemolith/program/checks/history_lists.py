@@ -23,7 +23,7 @@ import copy
 import json
 import threading
 
-from history_order import AFTER, MISSED, NO_ORDER, SAW, WRONG, Order, pad_of
+from history_order import AFTER, MISSED, NO_ORDER, NOT_IN_TIME, SAW, WRONG, Order, LOST, broken_shape, open_answer, pad_of
 
 STRUCTURE = """
 create table List (k int unique, gone int, came int);
@@ -47,7 +47,7 @@ LISTS = ("list(k, gone, came, list(value, gone_at, cost from departures order by
 
 # What a run of 20 seconds or more has to have at least, or it shows nothing.
 NEEDS = {"units that happened": 300, "units that overlapped an earlier one": 100, "repeats that got the first answer again": 20, "refused with write_id_reused": 5,
-         "claims refused": 10, "links added": 200, "walks": 20, "tries with no whole answer": 10}
+         "claims refused": 10, "links added": 200, "walks": 20, "tries with no whole answer": 10, "last looks at everything": 1}
 
 
 def raises(k):
@@ -199,6 +199,11 @@ def may_be_refused_with(wants):
     return {"unique_clash"} if wants.get("claim") else set()
 
 
+def rows_changed(wants):
+    """How many rows this changes: those it puts in, and the counters it raises."""
+    return len(wants.get("members", ())) + bool(wants.get("claim")) + sum(1 + raises(a) + raises(b) for _, a, b, _ in wants.get("links", ()))
+
+
 class Reads:
     """Everything that the units saw, sorted by what they looked at."""
 
@@ -207,10 +212,13 @@ class Reads:
         self.sent, self.claimed = {}, {}  # a value -> (its unit, from, to, cost), and a claim's value -> (its unit, name)
         self.of_list = collections.defaultdict(list)  # (list, side) -> [(unit, entries)]
         self.holders = collections.defaultdict(list)  # a name -> [(unit, the value it saw, or none)]
-        self.made = {}
+        self.made = {}  # a group -> the lists it was made with
+        self.nothing = []  # the units that walked two steps and got nowhere
         self.added = collections.defaultdict(list)  # (list, side) -> the values that units meant to add
         self.last_total = None
         for unit in units.values():
+            if "make" in unit.wants and unit.state == "happened":
+                self.made[unit.wants["make"]] = [unit.wants["make"] * 10 + i for i in unit.wants["members"]]
             for value, a, b, cost in unit.wants.get("links", ()):
                 self.sent[value] = (unit, a, b, cost)
                 self.added[a, "gone"].append(value)
@@ -224,7 +232,9 @@ class Reads:
 
     def take(self, unit):
         """Takes one whole answer apart, and checks what it says about itself."""
-        rows, read = json.loads(unit.answer)["rows"], unit.wants.get("read")
+        rows, read = unit.rows, unit.wants.get("read")
+        if unit.changed != rows_changed(unit.wants):
+            self.wrong(unit, "the number of changed rows is wrong", f"It changed {rows_changed(unit.wants)}.")
         if read is None:
             if rows != [[unit.wants["make"] * 10 + unit.wants["members"][0]]]:
                 self.wrong(unit, "a write didn't see what it did itself", "It made these lists.")
@@ -237,6 +247,11 @@ class Reads:
                 there = dict(rows[0][5])
                 if any(row[5] != rows[0][5] for row in rows) or len(there) != len(rows[0][5]):
                     self.wrong(unit, "one answer doesn't agree with itself", "Every row lists the same names, and they aren't the same.")
+                if not there.keys() <= set(read["names"]):
+                    self.wrong(unit, "a name that nobody asked for", f"It asked for {read['names']} and got {there}.")
+                name, value = unit.wants.get("claim") or (None, None)
+                if name in read["names"] and there.get(name) != value:
+                    self.wrong(unit, "a write didn't see what it did itself", f"It put {value} in the name {name}, and it saw {there.get(name)}.")
                 for name in read["names"]:
                     self.holders[name].append((unit, there.get(name)))
         elif "group" in read:
@@ -260,7 +275,9 @@ class Reads:
         if not rows:
             if read["walk"] is None:
                 self.wrong(unit, "a list that was there isn't", f"List {read['from']} was made before this was sent.")
-            elif read["walk"] != 2:  # Nothing had left this list. A walk of two steps can end for want of either.
+            elif read["walk"] == 2:  # It can end for want of either step. `check` looks at that once it knows which writes happened.
+                self.nothing.append(unit)
+            else:  # Nothing had left this list.
                 self.of_list[read["from"], "gone"].append((unit, []))
             return
         total, links, lists = rows[0][-3:]
@@ -280,6 +297,8 @@ class Reads:
                 table = sorted(ends.pop((k, side), []), key=lambda e: (e[1], e[0]))
                 if table != there:
                     self.wrong(unit, "the table and its links don't agree in one answer", f"From the table, list {k} has {table} that {side}, and by its links it has {there}.")
+        if [row[0] for row in lists] != self.made.get(read["group"]):
+            self.wrong(unit, "a list that was there isn't", f"Group {read['group']} was made with lists {self.made.get(read['group'])}, and it got {[row[0] for row in lists]}.")
         if ends:
             self.wrong(unit, "the table and its links don't agree in one answer", f"The table has links of lists that aren't there: {sorted(ends)}.")
         if total != sum(link[5] for link in links):
@@ -343,11 +362,45 @@ class Reads:
                     kept.append((unit, entries))
                 else:
                     i = next(i for i, (x, y) in enumerate(zip(longest, entries)) if x != y)
-                    self.wrong(unit, "two reads of a list don't agree on what came first",
+                    # If nobody who read more of this list has it anywhere, it's gone, and something else took its place.
+                    is_gone, is_final = all(e[0] != entries[i][0] for e in longest), self.sent[entries[i][0]][0].is_final
+                    kind = f"{'a saved write' if is_final else 'something that was seen'} is gone, and another took its place" if is_gone else "two reads of a list don't agree on what came first"
+                    self.wrong(unit, kind,
                                f"At place {i + 1} of list {key[0]} ({key[1]}) it saw {entries[i]}, and {self.history.about(longest_unit)} saw {longest[i]}.", NO_ORDER)
             if longest is not None:
                 good[key] = longest, kept
         return good
+
+    def side_by_side(self, key, longest):
+        """What one write put in a list is there together, in the order that it did it. If someone only saw the start of it, that's
+        noticed as well, because the write then comes both before and after that read."""
+        first = {}
+        for i, (value, _, _) in enumerate(longest):
+            first.setdefault(self.sent[value][0].number, i)
+        for number, i in first.items():
+            unit = self.units[number]
+            if len(unit.wants["links"]) > 1:
+                own = [value for value, a, b, _ in unit.wants["links"] if (a if key[1] == "gone" else b) == key[0]]
+                there = [value for value, _, _ in longest if self.sent[value][0] is unit]
+                if there != own[: len(there)] or there != [value for value, _, _ in longest[i : i + len(there)]]:
+                    self.found.problem(WRONG, "one write's links aren't together in a list, in the order it added them",
+                                       f"It added {own} to list {key[0]} ({key[1]}), which has {[e[0] for e in longest[i : i + len(there) + 2]]} there.\n         {self.history.about(unit)}")
+
+    def two_steps(self, unit):
+        """It found no way of two steps from a list. So there can't have been one: two links, one after the other, that were both saved
+        before it was sent."""
+        def saved(value):
+            return self.sent[value][0].state == "happened" and self.sent[value][0].ended < unit.sent
+
+        out = collections.defaultdict(list)
+        for value, (_, a, b, _) in self.sent.items():
+            if a // 10 == unit.wants["read"]["group"]:
+                out[a].append((value, b))
+        start = unit.wants["read"]["from"]
+        ways = ((x, y) for x, b in out[start] if saved(x) for y, _ in out[b] if x != y and saved(y))
+        if way := next(ways, None):
+            self.wrong(unit, LOST, f"It walked two steps from list {start} and found no way, and {way[0]} and {way[1]} are one:\n         "
+                       + "\n         ".join(self.history.about(self.sent[value][0]) for value in way), NOT_IN_TIME)
 
     def own_come_last(self, key, reads):
         for unit, entries in reads:
@@ -381,12 +434,16 @@ def walk(links, start, steps):
 def check(history, units, found):
     reads = Reads(history, units, found)
     for unit in units.values():
-        if unit.state == "happened":
-            reads.take(unit)
+        if unit.state == "happened" and open_answer(history, unit, found):
+            try:
+                reads.take(unit)
+            except (ValueError, TypeError, IndexError, KeyError):
+                broken_shape(history, unit, found)
     good = reads.agree()
     order = Order(history)
     # A value that anyone saw makes its unit one that happened, in every list it wrote to.
-    for longest, _ in good.values():
+    for key, (longest, _) in good.items():
+        reads.side_by_side(key, longest)
         for value, _, _ in longest:
             see(reads.sent[value][0])
     for name, saw in reads.holders.items():
@@ -399,12 +456,19 @@ def check(history, units, found):
                     reads.wrong(unit, "a write that didn't happen was seen", f"It has the name {name}: {reads.told(claim[0])}")
                 else:
                     see(claim[0])
-    for unit in holders_by_refusal(reads):
-        see(unit)
+    # Whoever has a write ID or a name that someone was refused is one that happened too, and that can tell us about others.
+    is_news = True
+    while is_news:
+        is_news = history.ids.settle(lambda unit: not unit.wants.get("claim"))
+        for unit in list(holders_by_refusal(reads)):
+            see(unit)
+            is_news = True
     for key, (longest, those) in good.items():
         reads.own_come_last(key, those)
         list_edges(reads, order, key, longest, those)
     name_edges(reads, order)
+    for unit in reads.nothing:
+        reads.two_steps(unit)
     if reads.last_total and not found.problems:  # Otherwise some lists have been left out already.
         unit, n, total = reads.last_total
         there = [value for (_, side), (longest, _) in good.items() if side == "gone" for value, _, _ in longest]
@@ -416,6 +480,12 @@ def check(history, units, found):
     c["reads of a list"] = sum(map(len, reads.of_list.values()))
     c["walks"] = sum(u.state == "happened" and u.wants.get("read", {}).get("walk") is not None for u in units.values())
     c["claims refused"] = sum(map(was_taken, units.values()))
+    # Every name and every link, once nobody could write any more. Without that, two claims that nobody heard back from could both have
+    # got the same name, and nobody would know which.
+    over = max((u.ended for u in units.values() if u.state != "refused" and (u.wants.get("claim") or u.wants.get("links"))), default=0)
+    last = [u.wants["read"] for u in units.values() if u.rows is not None and u.sent > over and "read" in u.wants]
+    groups = {read["group"] for read in last if "group" in read and read["walk"] is None}
+    c["last looks at everything"] = int(any("every_name" in read for read in last) and any("count" in read for read in last) and groups >= reads.made.keys())
 
 
 def see(unit):
@@ -423,13 +493,13 @@ def see(unit):
 
 
 def holders_by_refusal(reads):
-    """If a name was refused, someone had it. When only one unknown unit can be that one, it happened."""
+    """If a name was refused, someone had it. The same goes for a claim that ran, whatever came of it. When only one unknown unit can be that one, it happened."""
     claims = collections.defaultdict(list)
     for unit, name in reads.claimed.values():
         claims[name].append(unit)
     for those in claims.values():
         could = [unit for unit in those if unit.state != "refused"]
-        if len(could) == 1 and could[0].state == "unknown" and any(was_taken(unit) for unit in those):
+        if len(could) == 1 and could[0].state == "unknown" and any(was_taken(unit) or may_be_taken(unit) for unit in those):
             yield could[0]
 
 
@@ -437,11 +507,17 @@ def was_taken(unit):
     return unit.state == "refused" and bool(unit.error) and unit.error["code"] == "unique_clash"
 
 
+def may_be_taken(unit):
+    """It has its write ID, and nobody heard more. So it got its name, or that was taken."""
+    return unit.state == "unknown" and unit.has_id
+
+
 def someone_of(units, name):
     """Stands for whichever of these unknown units got a name."""
     someone = copy.copy(units[0])
     someone.number, someone.client, someone.node, someone.tries = " or ".join(str(u.number) for u in units), "unknown", None, [t for u in units for t in u.tries]
-    someone.wants, someone.sent, someone.ended = {"claim": [name, "unknown"]}, min(u.sent for u in units), max(u.ended for u in units)
+    someone.wants = {"claim": [name, "unknown"]}
+    someone.set_windows([window for u in units for window in u.windows])
     return someone
 
 
@@ -472,7 +548,7 @@ def name_edges(reads, order):
         claims[name].append((unit, value))
     for name, those in claims.items():
         winners = [unit for unit, _ in those if unit.state == "happened"]
-        refused = [unit for unit, _ in those if was_taken(unit)]
+        refused = [unit for unit, _ in those if was_taken(unit) or winners and may_be_taken(unit)]
         if len(winners) > 1:
             reads.found.problem(NO_ORDER, "two writes got the same name", f"The name {name} is unique:\n         " + "\n         ".join(reads.history.about(u) for u in winners))
             continue
@@ -480,11 +556,14 @@ def name_edges(reads, order):
             unknown = [unit for unit, _ in those if unit.state == "unknown"]
             if refused and not unknown:
                 reads.found.problem(NO_ORDER, "a name was refused, and nobody has it", f"The name {name}: {reads.told(refused[0])}")
-            if not refused or not unknown:
+            ran = list(filter(may_be_taken, unknown))
+            if not (refused or ran) or not unknown:
                 continue
             # One of these got it, or nobody would have been refused. Names never go away, so that one has a place in the order,
             # whichever it is.
             winners = [someone_of(unknown, name)]
+            for unit in ran:
+                winners[0].end_by(unit.ended)
         (winner,) = winners
         for unit in refused:
             order.before(winner, unit, SAW, ("{b} was refused the name {}, which {a} got", name))

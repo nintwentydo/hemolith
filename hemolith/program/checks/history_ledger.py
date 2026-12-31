@@ -13,14 +13,15 @@ What's compared:
   1. The ledger runs 1 to n. No unit is there twice, each one that happened is there with the ticket it was told, and no other is.
   2. An answer that says which ticket was the last has to match the model after that ticket, exactly.
   3. A refusal, or a walk that found nothing, says no ticket. It has to match the model after some ticket that fits its time.
-  4. All of these places in the order have to fit real time, together.
+  4. All of these places in the order have to fit real time, together. `Times` gives each the first moment that it can have had.
 """
 
+import bisect
 import collections
 import json
 import threading
 
-from history_order import HEALTHY, NEVER, NO_ORDER, NOT_IN_TIME, WRONG, pad_of
+from history_order import HEALTHY, LOST, NEVER, NO_ORDER, NOT_IN_TIME, TOO_LITTLE, WRONG, broken_shape, evidence, first_moment, open_answer, pad_of
 
 STRUCTURE = """
 create table Clock (n int);
@@ -38,6 +39,10 @@ PARTS = 64  # The ledger's big rows are read a part at a time.
 BIG = 4  # They're this many times bigger than those of the lists, because there are far fewer of them.
 KIDS = {"Child": 8, "Loose": 5, "Strict": 3}  # Tables whose rows have a parent, and how many names each has.
 PARENTS = 6
+# How many times the server starts a write again when the structure isn't what it was checked against. That's MOST_STARTS in
+# hemolith/engine/answer.blood. It waits until a change is safe before it starts again, so each start meets another change.
+MOST_STARTS = 5
+MOST_WAYS = 3000  # how many ways to put things in order are tried
 NEEDS = {"units that happened": 300, "units that overlapped an earlier one": 100, "repeats that got the first answer again": 20, "refused with unique_clash": 10, "refused with not_one": 10,
          "refused with delete_blocked": 3, "refused with unknown_field": 3, "rows that went with their parent": 10, "changes to the structure": 10,
          "answers that say no ticket": 20, "walks": 20, "tries with no whole answer": 10}
@@ -128,9 +133,9 @@ EMPTY = State({}, {}, {}, {}, {}, None, 0)
 class No(Exception):
     """The model refuses this, with this code."""
 
-    def __init__(self, code):
+    def __init__(self, code, blockers=()):
         super().__init__(code)
-        self.code = code
+        self.code, self.blockers = code, blockers
 
 
 def without(table, *names):
@@ -162,8 +167,9 @@ def add_tie(s, value, cost, a, b):
 def delete_parent(s, name):
     if name not in s.parents:
         return s, 0
-    if any(parent == name for _, parent in s.Strict.values()):
-        raise No("delete_blocked")
+    in_the_way = sum(parent == name for _, parent in s.Strict.values())
+    if in_the_way:
+        raise No("delete_blocked", [("Strict", "parent", in_the_way)])
     child = {k: v for k, v in s.Child.items() if v[1] != name}
     ties = {k: v for k, v in s.ties.items() if name not in v[1:]}
     loose = {k: (size, None if parent == name else parent) for k, (size, parent) in s.Loose.items()}
@@ -379,12 +385,48 @@ def may_be_refused_with(wants):
     return codes.union(*(CODES.get(what, ()) for what, *_ in wants.get("do", ())))
 
 
+def is_restructure(unit):
+    return any(what in RESTRUCTURES for what, *_ in unit.wants["do"])
+
+
+def same_blockers(error, blockers):
+    """Whether a blocked delete says what's in the way: which rows and how many, with the IDs of a few."""
+    details = error.get("details") or {}
+    said = [(b["table"], b["field"], b["count"]) for b in details.get("blockers", ())]
+    ids = [b["first"] for b in details.get("blockers", ())]
+    return (said == list(blockers) and all(type(count) is int for _, _, count in said) and details.get("hidden_blockers") is False
+            and all(0 < len(set(few)) == len(few) <= count and all(type(x) is str for x in few) for few, (_, _, count) in zip(ids, said)))
+
+
+# What each part of an answer about whole tables is about, so that a complaint can say where it went wrong.
+PARTS_OF = {"tables": ("the clock", "the parents", "the children", "the loose rows", "the strict rows", "the ties"),
+            "ends": ("the clock", None, "the children", "the children", "the loose rows", "the ties", "the ties")}
+ENDS_OF_ONE = ("the parents", "the children", "the loose rows", "the strict rows", "the ties", "the ties")
+
+
+def where_it_differs(read, got, wanted):
+    """The first part of an answer that isn't as it should be."""
+    if read[0] not in PARTS_OF or len(got) != 1 or len(got[0]) != len(wanted[0]):
+        return "the clock" if read[0] == "n" else f"the {read[0]}" if read[0] != "walk" else "a walk"
+    at = next(i for i, (x, y) in enumerate(zip(got[0], wanted[0])) if x != y)
+    if PARTS_OF[read[0]][at]:
+        return PARTS_OF[read[0]][at]
+    if [row[0] for row in got[0][at]] != [row[0] for row in wanted[0][at]]:
+        return "the parents"
+    return next(ENDS_OF_ONE[i] for x, y in zip(got[0][at], wanted[0][at]) for i in range(len(ENDS_OF_ONE)) if x[i] != y[i])
+
+
+def same(got, wanted):
+    """Python thinks that `false` is 0 and that 1.0 is 1. JSON doesn't."""
+    return json.dumps(got) == json.dumps(wanted)
+
+
 class Replay:
     def __init__(self, history, units, found):
         self.history, self.units, self.found = history, units, found
         self.tickets, self.states = {}, [EMPTY]  # a unit's number -> its ticket, and the state after each ticket
         self.order = [None]  # the unit of each ticket
-        self.compared = 0
+        self.compared, self.over = 0, None
 
     def wrong(self, verdict, kind, words, *units):
         self.found.problem(verdict, kind, "\n         ".join([words, *(f"{self.history.about(u)}\n           {self.told(u)}" for u in units)]))
@@ -394,12 +436,21 @@ class Replay:
 
     def read_ledger(self):
         """Sorts out who has which ticket. Gives back whether there's an order to replay."""
-        looks = [u for u in self.units.values() if u.state == "happened" and u.wants["read"] == ["ledger"]]
+        for unit in self.units.values():
+            if unit.state == "happened" and open_answer(self.history, unit, self.found) and not unit.rows and unit.wants["read"][0] != "walk":
+                self.wrong(WRONG, "an answer has no rows, and it always has one", "Only a walk can find nothing.", unit)
+                unit.rows = None
+        looks = [u for u in self.units.values() if u.rows and u.wants["read"] == ["ledger"]]
         if not looks:
             self.found.problem(WRONG, "nobody looked at the ledger", "The last unit of a run does, and that one isn't here.")
             return False
         last = max(looks, key=lambda u: u.sent)
-        ((n, entries),) = json.loads(last.answer)["rows"]
+        try:
+            ((n, entries),) = last.rows
+            entries = [(number, unit) for number, unit in entries]
+        except (ValueError, TypeError):
+            broken_shape(self.history, last, self.found)
+            return False
         is_good = True
 
         def bad(verdict, kind, words, *units):
@@ -430,8 +481,7 @@ class Replay:
         for unit in self.units.values():
             if unit.state != "happened" or not unit.wants.get("do") or unit.answer is None:
                 continue
-            rows = json.loads(unit.answer)["rows"]
-            mine = rows[0][0] if rows else None
+            mine = unit.rows[0][0] if unit.rows else None
             if mine in told:
                 bad(NO_ORDER, "two writes got the same ticket", f"Both were told {mine}.", told[mine], unit)
             elif mine is not None:
@@ -442,6 +492,8 @@ class Replay:
                 bad(NO_ORDER, "a write was told another ticket than it has", f"It was told {mine}, and it has {self.tickets[unit.number]}.", unit)
         if is_good:
             self.order += [self.units[unit] for _, unit in entries]
+            # Now it's clear which unknown writes happened, and that can say who a write ID belongs to.
+            self.history.ids.settle()
         return is_good
 
     def replay(self):
@@ -450,7 +502,7 @@ class Replay:
             try:
                 state, changed = after(self.states[-1], unit.wants)
                 self.states.append(state)
-                if unit.answer is not None:
+                if unit.rows is not None:
                     self.compare(unit, ticket, changed)
             except No as no:
                 self.wrong(NO_ORDER, "a write went ahead that had to be refused", f"After ticket {ticket - 1} it had to get {no.code}. Nothing after it was compared.\n         {self.near(ticket - 1)}", unit)
@@ -460,19 +512,39 @@ class Replay:
     def compare(self, unit, n, changed):
         """Whether an answer is what the model gives after ticket n."""
         self.compared += 1
-        answer = json.loads(unit.answer)
         try:
-            if unit.wants["read"][0] == "pads":
+            if unit.wants["read"][0] == "ledger":
+                wanted = [[n, [[i, u.number] for i, u in enumerate(self.order[1 : n + 1], 1)]]]
+            elif unit.wants["read"][0] == "pads":
                 wanted = [[n, [[i, u.number, pad_of(u.number, BIG)] for i, u in enumerate(self.order[1 : n + 1], 1) if u.number % PARTS == unit.wants["read"][1]]]]
             else:
                 wanted = look(self.states[n], n, unit.wants["read"])
         except No as no:
             return self.wrong(NO_ORDER, "a read went ahead that had to be refused", f"After ticket {n} it had to get {no.code}.\n         {self.near(n)}", unit)
-        got = sorted(answer["rows"]) if unit.wants["read"][0] == "walk" else answer["rows"]
-        if got != wanted:
-            self.wrong(NO_ORDER, "an answer doesn't match the state it's about", f"After ticket {n} it had to be {json.dumps(wanted)[:1500]}\n         {self.near(n)}", unit)
-        elif answer["changed"] != changed:
+        try:
+            got = sorted(unit.rows) if unit.wants["read"][0] == "walk" else unit.rows
+            where = "" if same(got, wanted) else where_it_differs(unit.wants["read"], got, wanted)
+        except (ValueError, TypeError, IndexError, StopIteration):
+            return broken_shape(self.history, unit, self.found)
+        if where:
+            self.wrong(NO_ORDER, f"an answer doesn't match the state it's about, in {where}", f"After ticket {n} it had to be {json.dumps(wanted)[:1500]}\n         {self.near(n)}", unit)
+        elif unit.changed != changed:
             self.wrong(WRONG, "the number of changed rows is wrong", f"It changed {changed}.", unit)
+
+    def known_before(self, moment):
+        """The highest place of anything that says its ticket and was over before then, and who that was."""
+        if self.over is None:
+            ended, self.over, most = [], [], (0, None)
+            for unit in self.units.values():
+                if unit.state == "happened" and unit.number in self.tickets:
+                    ended.append((unit.ended, self.tickets[unit.number], unit))
+                elif unit.state == "happened" and unit.rows and type(unit.rows[0][0]) is int:
+                    ended.append((unit.ended, unit.rows[0][0], unit))
+            for at, n, unit in sorted(ended, key=lambda e: e[:2]):
+                most = max(most, (n, unit), key=lambda m: m[0])
+                self.over.append((at, *most))
+        i = bisect.bisect_left(self.over, moment, key=lambda e: e[0]) - 1
+        return self.over[i][1:] if i >= 0 else (0, None)
 
     def near(self, n):
         """The last few writes, because one of them is what an answer that's wrong is about."""
@@ -484,71 +556,234 @@ class Replay:
             state, _ = after(self.states[n], unit.wants)
             rows = look(state, n + bool(unit.wants.get("do")), unit.wants["read"])
         except No as no:
-            return unit.state == "refused" and unit.error["code"] == no.code
+            if unit.state == "unknown":
+                return True  # Somebody was told that this write has its ID, so it was refused for good, and nobody knows why.
+            return unit.state == "refused" and unit.error["code"] == no.code and (no.code != "delete_blocked" or same_blockers(unit.error, no.blockers))
         return unit.state == "happened" and rows == []
 
     def in_time(self):
-        """Goes through the run from its start to its end, and gives everything a place in the order that fits what ended before it began.
+        """Gives everything a place in the order, and sees whether they all fit real time.
 
-        A write's place is its ticket. A read after ticket n is at n + 0.5. What says no ticket gets the first place that fits it, so
-        that there's as much room as there can be for what comes later."""
-        last, events, fixed = len(self.states) - 1, [], {}
+        A write's place is its ticket. A read after ticket n is at n + 0.5, and so is whatever says no ticket, after any ticket that fits."""
+        last, times = len(self.states) - 1, Times(self)
         for unit in self.units.values():
-            if unit.state == "happened" and unit.wants.get("do"):
-                if unit.number in self.tickets:
-                    fixed[unit.number] = self.tickets[unit.number]
-                else:
-                    continue
-            elif unit.state == "happened" and unit.answer is not None:
-                rows = json.loads(unit.answer)["rows"]
-                if rows:
-                    n = rows[0][0]
-                    if not 0 <= n <= last:
+            if unit.state == "happened" and unit.rows is not None and not unit.wants.get("do"):
+                if unit.rows:
+                    n = unit.rows[0][0]
+                    if type(n) is not int or not 0 <= n <= last:
                         self.wrong(NOT_IN_TIME, "a write that was seen is gone", f"It saw ticket {n}, and the ledger ends at {last}.", unit)
                         continue
-                    if unit.wants["read"] != ["ledger"]:
-                        self.compare(unit, n, 0)
-                    fixed[unit.number] = n + 0.5
-            elif not (unit.state == "refused" and unit.error and unit.error["code"] not in HEALTHY | {"write_id_reused"}):
-                continue
-            events.append((unit.sent, 0, unit.number, unit))
-            if unit.ended != NEVER:
-                events.append((unit.ended, 1, unit.number, unit))
-        furthest, who, newest, low = 0, None, 0, {}
-        for _, is_end, number, unit in sorted(events, key=lambda e: e[:3]):
-            place = fixed.get(number)
-            if not is_end:
-                low[number] = furthest, who
-                newest = max(newest, place or 0) if unit.wants.get("do") else newest
-                if place is not None and place < furthest:
-                    self.wrong(NOT_IN_TIME, "a saved write is missing from what was read later" if place % 1 else "a write came before something that had ended",
-                               f"The second was sent after the first was over, and its place is {place}, before {furthest}. Places with .5 are reads after that ticket.", who, unit)
-                continue
-            if unit.error and unit.error["code"] == "structure_changed":
-                # The server gives up on a write once the structure has changed under it a few times in a row, and says so.
-                during = [n for n in range(int(low[number][0]) + 1, int(newest) + 1) if any(what in RESTRUCTURES for what, *_ in self.order[n].wants["do"])]
-                if len(during) < 2:
-                    self.wrong(WRONG, "the structure didn't keep changing", f"It ran after ticket {int(low[number][0])} and no later than {newest}, and the structure changed at {during}.", unit)
-                continue
-            if place is None:
-                self.found.counts["answers that say no ticket"] += 1
-                place = self.find_place(unit, *low[number], int(newest))
-                if place is None:
+                    self.compare(unit, n, 0)
+                    if unit.windows:
+                        times.reads[n].append(unit)
                     continue
-            if place > furthest:
-                furthest, who = place, unit
+                if unit.changed != 0:
+                    self.wrong(WRONG, "the number of changed rows is wrong", "It changed 0.", unit)
+                times.loose.append(Loose(self, unit))
+            elif unit.state == "refused" and unit.error and unit.error["code"] not in HEALTHY | {"write_id_reused", "structure_changed"}:
+                times.loose.append(Loose(self, unit))
+            elif unit.state == "unknown" and unit.has_id:
+                times.loose.append(Loose(self, unit))
+            for t in unit.tries:
+                if t.error and t.error["code"] == "structure_changed":
+                    times.loose.append(Restarted(self, unit, t))
+        self.found.counts["answers that say no ticket"] += len(times.loose)
+        times.fit()
 
-    def find_place(self, unit, furthest, who, newest):
-        first = int(furthest)
-        for n in range(first, min(newest, len(self.states) - 1) + 1):
-            if self.fits(unit, n):
-                return n + 0.5
-        if len(self.found.problems) < 50 and any(self.fits(unit, n) for n in range(len(self.states))):
-            fits = [n for n in range(len(self.states)) if self.fits(unit, n)]
-            self.wrong(NOT_IN_TIME, "an answer fits only another time", f"It fits after tickets {fits[:10]}, and it ran after {first} and no later than {newest}.", *([who] if who else []), unit)
+
+class Loose:
+    """An answer that says no ticket. It has to go after some ticket that fits it, at a moment when it was going on."""
+
+    def __init__(self, replay, unit):
+        self.replay, self.unit, self.windows, self.known = replay, unit, unit.windows, {}
+
+    def fits(self, n):
+        if n not in self.known:
+            self.known[n] = self.replay.fits(self.unit, n)
+        return self.known[n]
+
+    def needs(self, at):
+        """Nothing if it has a place already, going by the moment of each ticket. Otherwise the ways to make one: (a ticket, the moment that
+        it has to wait for), one for each window at most."""
+        ways = []
+        for start, end in self.windows:
+            # Ticket n is still the last one at some moment in this window if n + 1 comes after its start, and n before its end.
+            first, last = bisect.bisect_left(at, start, 1) - 1, bisect.bisect_right(at, end, 0, len(at) - 1) - 1
+            if any(self.fits(n) for n in range(first, last + 1)):
+                return None
+            # Everything before that has been replaced by the time the window starts, unless the ticket after it waits.
+            n = next((n for n in range(min(first, len(at) - 1) - 1, -1, -1) if self.fits(n)), None)
+            if n is not None:
+                ways.append((n + 1, start))
+        return sorted(ways, key=lambda way: way[1])
+
+    def complain(self, at):
+        fits = [n for n in range(len(at) - 1) if self.fits(n)]
+        first, who = self.replay.known_before(self.unit.sent)
+        last = bisect.bisect_right(at, self.unit.ended, 0, len(at) - 1) - 1
+        if fits:
+            self.replay.wrong(NOT_IN_TIME, "an answer fits only another time", f"It fits after tickets {fits[:10]}, and it ran after {first} and no later than {last}.", *([who] if who else []), self.unit)
         else:
-            self.wrong(NO_ORDER, "an answer fits no state at all", f"It ran after ticket {first} and no later than {newest}.\n         {self.near(min(newest, len(self.states) - 1))}", unit)
-        return None
+            self.replay.wrong(NO_ORDER, "an answer fits no state at all", f"It ran after ticket {first} and no later than {last}.\n         {self.replay.near(max(first, last))}", self.unit)
+
+
+class Restarted:
+    """A try that was told that the structure keeps changing. The server starts a write again when it meets a structure that's newer than
+    the one it checked the write against, and gives up after five of those. So five changes came one after the other while this try was
+    going on, and each time its fields were all there, or it would have been refused for that."""
+
+    def __init__(self, replay, unit, t):
+        self.replay, self.unit, self.t = replay, unit, t
+        self.changes = [n for n, u in enumerate(replay.order) if u and is_restructure(u)]
+
+    def is_ready(self, n):
+        try:
+            check_names(self.replay.states[n], self.unit.wants)
+            return True
+        except No:
+            return False
+
+    def last_change(self, n):
+        """The ticket of the change that ends the last start, if the first one sees the state after ticket n."""
+        for _ in range(MOST_STARTS):
+            i = bisect.bisect_right(self.changes, n)
+            while not self.is_ready(n) and i < len(self.changes):
+                n, i = self.changes[i], i + 1
+            if i == len(self.changes):
+                return None
+            n = self.changes[i]
+        return n
+
+    def is_over(self, n, at):
+        last = self.last_change(n)
+        return last is not None and at[last] <= self.t.over
+
+    def needs(self, at):
+        first = bisect.bisect_left(at, self.t.sent, 1) - 1
+        if self.is_over(first, at):
+            return None
+        n = next((n for n in range(first - 1, -1, -1) if self.is_ready(n) and self.is_over(n, at)), None)
+        return [] if n is None else [(n + 1, self.t.sent)]
+
+    def complain(self, at):
+        first, _ = self.replay.known_before(self.t.sent)
+        last = bisect.bisect_right(at, self.t.over, 0, len(at) - 1) - 1
+        during = [n for n in self.changes if first < n <= last]
+        self.replay.wrong(WRONG, "the structure didn't keep changing", f"Copy {self.t.copy} gave up on that. The server starts again {MOST_STARTS} times first, and each time it has to meet another change after "
+                          f"the write's fields were found. It ran after ticket {first} and no later than {last}, and the structure changed at {during}.", self.unit)
+
+
+class Times:
+    """The first moment that each ticket can have had, in their order, with everything that has a place between them.
+
+    Everything only ever has to wait for something, so moving a ticket later than it must be never helps anyone. So this starts with the
+    first moments, and only makes a ticket wait when somebody can't have a place without that. If there's more than one way to make a
+    place, it tries each. If nothing works, there's no way to fit real time."""
+
+    def __init__(self, replay):
+        self.replay, self.last = replay, len(replay.states) - 1
+        self.reads, self.loose = collections.defaultdict(list), []  # a ticket -> the reads that say it was the last one
+        # What has no window at all is a problem already.
+        self.windows = [None, *(unit.windows or [(0, NEVER)] for unit in replay.order[1:])]
+        self.at = [0] * (self.last + 1) + [NEVER]
+        self.why = [None] * (self.last + 1)  # whose start is the moment of each ticket
+        self.waits = [(0, None)] * (self.last + 2)  # what else each ticket waits for, and for whom
+
+    def move(self, first, undo):
+        """Works the moments out again from this ticket on. Gives back a clash, if there is one, as (who can't have a moment, their place, whom
+        they'd have to come after)."""
+        for n in range(first, self.last + 2):
+            low, why = self.at[n - 1], self.why[n - 1]
+            for unit in self.reads.get(n - 1, ()):
+                moment = first_moment(unit.windows, self.at[n - 1])
+                if moment is None:
+                    return unit, n - 0.5, self.why[n - 1]
+                if moment > low:
+                    low, why = moment, (unit, n - 0.5)
+            if self.waits[n][0] > low:
+                low, why = self.waits[n]
+            if n > self.last:
+                return None
+            moment = first_moment(self.windows[n], low)
+            if moment is None:
+                return self.replay.order[n], n, why
+            if moment > low:
+                why = self.replay.order[n], n
+            if n > first and (moment, why) == (self.at[n], self.why[n]):
+                return None
+            undo.append((n, self.at[n], self.why[n], None))
+            self.at[n], self.why[n] = moment, why
+
+    def undo(self, steps, down_to=0):
+        while len(steps) > down_to:
+            n, at, why, waits = steps.pop()
+            if waits is None:
+                self.at[n], self.why[n] = at, why
+            else:
+                self.waits[n] = waits
+
+    def fit(self):
+        for _ in range(20):
+            self.at[1:-1], self.why[1:] = [0] * self.last, [None] * self.last
+            clash = self.move(1, [])
+            if clash is None:
+                return self.place_the_loose()
+            self.complain(*clash)
+            # Whoever clashed is left out from here on, to see whether there's more.
+            unit, place, _ = clash
+            if place % 1:
+                self.reads[int(place)].remove(unit)
+            else:
+                self.windows[place] = [(0, NEVER)]
+
+    def place_the_loose(self):
+        steps, forks, tried = [], [], 0  # what was done, and where there was another way: (how many steps before it, the other ways, for whom)
+        # Those that began first come first, because whoever waits only pushes what comes later.
+        todo, is_news = sorted(self.loose, key=lambda loose: loose.unit.sent), True
+        while is_news:
+            is_news = False
+            for loose in list(todo):
+                while (ways := loose.needs(self.at)) is not None:
+                    is_news = True
+                    if len(ways) > 1:
+                        forks.append((len(steps), ways[1:], loose))
+                    if ways and self.wait(*ways[0], loose, steps):
+                        continue
+                    tried += 1
+                    if tried > MOST_WAYS:
+                        return self.replay.found.problem(TOO_LITTLE, "an order", f"There were more than {MOST_WAYS} ways to place the answers that say no ticket, so nobody knows whether one fits.")
+                    if not self.go_back(steps, forks):
+                        loose.complain(self.at)
+                        todo.remove(loose)
+                        break
+
+    def go_back(self, steps, forks):
+        """Takes the next way at the last place that had one. Gives back whether there was any."""
+        while forks:
+            before, ways, loose = forks.pop()
+            self.undo(steps, before)
+            if ways[1:]:
+                forks.append((before, ways[1:], loose))
+            if self.wait(*ways[0], loose, steps):
+                return True
+        return False
+
+    def wait(self, n, moment, loose, steps):
+        """Makes a ticket wait until this moment, for whoever needs that. Gives back whether everyone still has a moment."""
+        before = len(steps)
+        steps.append((n, None, None, self.waits[n]))
+        self.waits[n] = max(self.waits[n], (moment, (loose.unit, n - 0.5)), key=lambda wait: wait[0])
+        if self.move(n, steps) is None:
+            return True
+        self.undo(steps, before)
+        return False
+
+    def complain(self, unit, place, why):
+        """This one can't have a moment, because it comes after `why`."""
+        first, its_place = why
+        words = LOST if its_place % 1 else "a write came before something that had ended"
+        self.replay.wrong(NOT_IN_TIME, words, f"{unit} can only have run {self.replay.history.when(unit.windows)}, and it comes after {first}, which only ran {self.replay.history.when(first.windows)}. "
+                          f"Their places in the order are {place} and {its_place}. One with .5 is a read after that ticket.", first, unit)
 
 
 def check(history, units, found):
@@ -558,5 +793,5 @@ def check(history, units, found):
     c = found.counts
     c["tickets"], c["answers that match the model"] = len(replay.order) - 1, replay.compared
     c["rows that went with their parent"] = replay.states[-1].gone
-    c["changes to the structure"] = sum(any(what in RESTRUCTURES for what, *_ in u.wants["do"]) for u in replay.order[1:])
+    c["changes to the structure"] = sum(map(is_restructure, replay.order[1:]))
     c["walks"] = sum(u.state == "happened" and u.wants["read"][0] == "walk" for u in units.values())

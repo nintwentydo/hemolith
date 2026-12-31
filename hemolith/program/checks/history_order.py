@@ -5,15 +5,20 @@ A history is a file with one JSON object on each line. `what` says what the line
   settings  the seed, the workload and what else the run was given. It's the first line.
   server    `did` is began, up or ended, with the time and the server's number. Each start has a new number.
   try       one request: its unit, its client, which copy it was, what it was meant to do, the exact body, the write ID, when it was
-            sent, when the whole answer was in, and the raw answer or what went wrong. `server` is the newest server that can have got it.
+            sent, when the whole answer was in, and the raw answer or what went wrong. `server` is the one its connection was made to.
+  client    `did` is finished: this client got to its end by itself.
   problem   something the run saw by itself, such as a client that crashed.
 
 **A unit is one transaction that the app wanted.** It has every try with the same write ID and the same contents, or one try without an
 ID. What its answers say about it:
 
-  happened  A whole answer came. It ran between its first try and the end of its first whole answer.
+  happened  A whole answer came.
   refused   An error with `settled`, or every try got an error that says it changed nothing. Nobody may ever see its values.
-  unknown   Anything else. Both are allowed. It can't have started after the server that got its last try had ended.
+  unknown   Anything else. Both are allowed.
+
+**A unit can only have run while one of its tries could be running.** So it has a window for each try that could have done it: from when it
+was sent, until its answer came or its server ended. Between two servers there's a gap, and nothing runs in there. A try that surely
+changed nothing has no window, and after the first final answer there aren't any more.
 
 All times are in nanoseconds from one clock, `time.monotonic_ns`.
 """
@@ -21,6 +26,7 @@ All times are in nanoseconds from one clock, `time.monotonic_ns`.
 import bisect
 import collections
 import json
+import re
 
 NO_ORDER = "no order fits"
 NOT_IN_TIME = "an order fits, but not in real time"
@@ -33,6 +39,8 @@ PADS = (0, 0, 500, 2500, 7000)  # bytes
 # Errors about one try, which say nothing about the write.
 SOON = {"stopping", "too_busy", "too_many_connections", "too_many_bodies", "out_of_time", "cancelled", "database_unavailable", "structure_changed"}
 WHOLE = '"complete":true}'
+# Anything in an answer that isn't a whole number, a text or nothing. Neither workload ever asks for one, and Python thinks that 0 is false.
+ODD = re.compile(r"[\[,:]\s*(?:true|false|-?\d+[.eE])")
 NEVER = float("inf")
 
 
@@ -64,46 +72,72 @@ class Found:
 
 
 class Try:
-    __slots__ = ("unit", "client", "copy", "wants", "body", "write_id", "server", "sent", "answered", "answer", "went", "error")
+    __slots__ = ("unit", "client", "copy", "wants", "body", "write_id", "server", "sent", "answered", "answer", "went", "error", "wrong", "over")
 
     def __init__(self, line):
         for name in ("unit", "client", "copy", "wants", "body", "write_id", "server", "sent", "answered", "answer"):
             setattr(self, name, line[name])
-        self.went, self.error = how_it_went(self.answer)
+        self.wrong = line.get("wrong")
+        self.went, self.error = how_it_went(self.answer, self.wrong == CUT)
+        self.over = self.answered  # Or when its server ended, if that was earlier. `judge` sees to that.
 
 
-def how_it_went(answer):
-    """"whole", "settled", "nothing" (this try changed nothing) or "maybe", and the error if there is one."""
+CUT = "cut off"  # what a try says is wrong if its answer stopped before HTTP's own end
+
+
+def how_it_went(answer, is_cut=False):
+    """"whole", "settled", "nothing" (this try changed nothing), "maybe" (nobody knows) or "broken" (no answer may look like that), and the
+    error if there is one. Only an answer that's missing or cut off leaves anyone in the dark."""
     if answer is None:
         return "maybe", None
-    error = None
-    if answer.startswith('{"error"'):
-        try:
-            error = json.loads(answer)["error"]
-        except (ValueError, KeyError):
-            return "maybe", None
-    elif answer.endswith(WHOLE):
+    answer = answer.rstrip()
+    if answer.endswith(WHOLE) and not answer.startswith('{"error"'):
         return "whole", None
-    elif ',"error":' in answer:  # The rows stopped, and this says why.
-        try:
-            error = json.loads("{" + answer[answer.rindex('"error":'):])["error"]
-        except ValueError:
-            return "maybe", None
-    if not isinstance(error, dict) or error.get("maybe_done") is not False:
-        return "maybe", error
-    return ("settled" if error.get("settled") is True else "nothing"), error
+    try:
+        # Once rows have gone out, an error can only follow them, and then the connection closes early.
+        error = json.loads("{" + answer[answer.rindex(',"error":') + 1:] if is_cut and not answer.startswith('{"error"') else answer)["error"]
+        marks = error["settled"], error["maybe_done"]
+        if type(error["code"]) is not str or any(type(mark) is not bool for mark in marks) or all(marks):
+            return "broken", None
+    except (ValueError, KeyError, TypeError):
+        return ("maybe" if is_cut else "broken"), None
+    return ("settled" if marks[0] else "maybe" if marks[1] else "nothing"), error
+
+
+def first_moment(windows, low):
+    """The first moment that's in one of these windows and not before `low`, if there is one."""
+    for start, end in windows:
+        if end >= low:
+            return max(start, low)
+    return None
 
 
 class Unit:
-    __slots__ = ("number", "client", "wants", "write_id", "body", "tries", "state", "sent", "ended", "answer", "error", "was_seen", "node", "is_final")
+    __slots__ = ("number", "client", "wants", "write_id", "body", "tries", "state", "sent", "ended", "answer", "error", "was_seen", "node", "is_final", "windows", "has_id", "rows", "changed")
 
     def __init__(self, first):
         self.number, self.client, self.wants, self.write_id, self.body = first.unit, first.client, first.wants, first.write_id, first.body
         self.tries, self.state, self.sent, self.ended, self.answer, self.error = [], None, None, None, None, None
         self.was_seen, self.node, self.is_final = False, None, False
+        self.windows, self.has_id, self.rows, self.changed = [], False, None, None  # `has_id` is whether the write ID is surely this one's
 
     def __repr__(self):
         return f"unit {self.number}"
+
+    def set_windows(self, windows):
+        """Keeps them in order, and makes one of any that overlap."""
+        self.windows = []
+        for start, end in sorted(windows):
+            if self.windows and start <= self.windows[-1][1]:
+                self.windows[-1] = self.windows[-1][0], max(end, self.windows[-1][1])
+            else:
+                self.windows.append((start, end))
+        if self.windows:
+            self.sent, self.ended = self.windows[0][0], self.windows[-1][1]
+
+    def end_by(self, at):
+        """It had surely run by then."""
+        self.set_windows([(start, min(end, at)) for start, end in self.windows if start <= at])
 
 
 def pad_of(number, times=1):
@@ -113,7 +147,7 @@ def pad_of(number, times=1):
 
 class History:
     def __init__(self, lines):
-        self.settings, self.tries, self.ends, self.servers, self.own_problems, self.start = {}, [], {}, [], [], None
+        self.settings, self.tries, self.ends, self.servers, self.own_problems, self.start, self.finished, self.ids = {}, [], {}, [], [], None, set(), None
         for line in lines:
             what = line["what"]
             if what == "try":
@@ -124,6 +158,8 @@ class History:
                     self.ends[line["server"]] = line["at"]
             elif what == "problem":
                 self.own_problems.append(line["text"])
+            elif what == "client":
+                self.finished.add(line["client"])
             else:
                 self.settings, self.start = line, line["at"]
 
@@ -139,7 +175,11 @@ class History:
         """Who a unit is and when it ran, for the evidence."""
         end = f"answered at {self.at(unit.ended)}" if unit.is_final else f"over by {self.at(unit.ended)}, with no answer that says so"
         wants = json.dumps(unit.wants)
-        return f"unit {unit.number} (client {unit.client}, {unit.state}, sent at {self.at(unit.sent)}, {end}, {len(unit.tries)} tries): {wants[:400]}"
+        gaps = f", running only {self.when(unit.windows)}" if len(unit.windows) > 1 else ""
+        return f"unit {unit.number} (client {unit.client}, {unit.state}, sent at {self.at(unit.sent)}, {end}{gaps}, {len(unit.tries)} tries): {wants[:400]}"
+
+    def when(self, windows):
+        return " or ".join(f"from {self.at(start)} to {self.at(end)}" for start, end in windows) or "never"
 
 
 def make_units(history, found):
@@ -154,69 +194,155 @@ def make_units(history, found):
         unit.tries.append(t)
     for unit in units.values():
         judge(history, unit, found)
-    by_id = collections.defaultdict(list)
-    for unit in units.values():
-        if unit.write_id:
-            by_id[unit.write_id].append(unit)
-    for same in by_id.values():
-        judge_id(history, same, found)
+    history.ids = Ids(units)
+    history.ids.settle()
     return units
+
+
+def open_answer(history, unit, found):
+    """Reads a whole answer into `rows` and `changed`. Gives back whether it has the form that every answer here has."""
+    answer = unit.answer.rstrip()
+    try:
+        got = json.loads(answer)
+        unit.rows, unit.changed = got["rows"], got["changed"]
+        is_right = type(unit.changed) is int and type(unit.rows) is list and all(type(row) is list and row for row in unit.rows) and not ODD.search(answer, 0, len(answer) - len(WHOLE))
+    except (ValueError, KeyError, TypeError):
+        is_right = False
+    if not is_right:
+        unit.rows = None
+        broken_shape(history, unit, found)
+    return is_right
+
+
+def broken_shape(history, unit, found):
+    found.problem(WRONG, "an answer doesn't have the form that was asked for", f"{evidence(history, unit)}\n         It got {unit.answer[-1500:]}")
 
 
 def judge(history, unit, found):
     tries = unit.tries
     went = collections.Counter(t.went for t in tries)
     final = [t for t in tries if t.went in ("whole", "settled")]
-    # A try that surely changed nothing isn't when the unit ran.
-    could = [t for t in tries if t.went != "nothing"] or tries
-    unit.sent = min(t.sent for t in could)
+    over = min((t.answered for t in final), default=NEVER)
+    windows = []
+    for t in tries:
+        # A server can't have done anything after it ended, even if its answer was read later.
+        t.over = min(NEVER if t.answered is None else t.answered, history.ends.get(t.server, NEVER))
+        end = min(t.over if t.went in ("whole", "settled") else history.ends.get(t.server, NEVER), over)
+        if t.went != "nothing" and t.sent <= end:
+            windows.append((t.sent, end))
+    unit.sent, unit.ended = min(t.sent for t in tries), max(t.answered or t.sent for t in tries)
+    unit.set_windows(windows)
+    if went["broken"]:
+        found.problem(WRONG, "an answer that the format doesn't allow", evidence(history, unit))
+    for t in tries:
+        # A write with an ID can always have run before, so there this is what the server has to say until it has looked for the ID.
+        is_restarted = t.error and t.error["code"] == "structure_changed" and unit.write_id
+        if t.went == "maybe" and t.error and not is_restarted and t.error["code"] not in SOON - {"structure_changed"}:
+            found.problem(WRONG, "an error says why it was refused, and also that it may have happened", evidence(history, unit))
+            break
     if unit.write_id:
         # What running it came to is kept with its ID, refusals too. So one that isn't settled could come out differently next time.
         for t in tries:
             if t.went == "nothing" and t.error["code"] not in SOON | {"write_id_reused"}:
                 found.problem(WRONG, "a refusal of a write with an ID wasn't settled", evidence(history, unit))
                 break
+    elif went["settled"]:
+        found.problem(WRONG, "something without a write ID was settled", evidence(history, unit))
     if not unit.write_id and len(tries) > 1:
         raise ValueError(f"The history itself is wrong: unit {unit.number} has no write ID, and was sent {len(tries)} times.")
     if final:
         first = min(final, key=lambda t: t.answered)
-        unit.is_final, unit.ended, unit.answer, unit.error = True, first.answered, first.answer, first.error
+        unit.is_final, unit.answer, unit.error = True, first.answer, first.error
         unit.state = "happened" if first.went == "whole" else "refused"
+        unit.has_id = unit.write_id is not None
         if went["whole"] and went["settled"]:
             found.problem(WRONG, "a write was answered as done, and also as never done", evidence(history, unit))
-        elif any(t.answer != first.answer for t in final):
+        elif any(t.answer.rstrip() != first.answer.rstrip() for t in final):
             found.problem(WRONG, "a repeat got a different answer", evidence(history, unit))
         for t in tries:
             if t.went == "nothing" and t.error["code"] not in SOON and t.sent > first.answered:
                 found.problem(WRONG, "a write had its final answer, and a repeat was refused", evidence(history, unit))
                 break
-    elif went["maybe"]:
-        unit.state = "unknown"
-        unit.ended = max(history.ends.get(t.server, NEVER) for t in tries if t.went == "maybe")
-    else:
-        last = max(tries, key=lambda t: t.answered)
-        unit.state, unit.is_final, unit.ended, unit.error = "refused", True, last.answered, last.error
+        if not unit.windows:
+            found.problem(WRONG, "an answer came from a server that had ended before it was asked", evidence(history, unit))
+        return
+    last = max((t for t in tries if t.went == "nothing"), key=lambda t: t.answered, default=None)
+    unit.error = last and last.error
+    # If every server was gone before it was sent, it never got to one.
+    unit.state = "unknown" if windows else "refused"
+    if not windows and last:
+        unit.is_final = True
+        unit.set_windows([(last.sent, max(last.sent, last.over))])
 
 
-def judge_id(history, same, found):
-    """Units with one write ID between them. At most one of them can have happened."""
-    final = [u for u in same if any(t.went in ("whole", "settled") for t in u.tries)]
-    if len(final) > 1:
-        found.problem(WRONG, "one write ID, and two different writes got a final answer", "\n         ".join(evidence(history, u) for u in final))
-    reused = [u for u in same if any(t.error and t.error["code"] == "write_id_reused" for t in u.tries)]
-    if len(reused) == len(same):
-        found.problem(WRONG, "every write with this ID was told that another one has it", "\n         ".join(evidence(history, u) for u in same))
-    if len(same) > 1 and final:
-        for unit in same:
-            if unit in final:
-                continue
-            # The ID belongs to the other one now, so this never happened and never will.
-            unit.state = "refused"
-            known = min(t.answered for t in final[0].tries if t.went in ("whole", "settled"))
-            for t in unit.tries:
-                if t.sent > known and t.went == "nothing" and t.error["code"] not in SOON | {"write_id_reused"}:
-                    found.problem(WRONG, "a write ID that another write has already used wasn't refused as reused", evidence(history, unit))
-                    break
+def was_reused(t):
+    return t.went == "nothing" and t.error["code"] == "write_id_reused"
+
+
+class Ids:
+    """Whose each write ID is. At most one write can have it: one that happened, or that was refused for good. Everyone else who uses it is
+    told `write_id_reused`, and nobody is told that before its owner's answer has been saved."""
+
+    def __init__(self, units):
+        same = collections.defaultdict(list)
+        for unit in units.values():
+            same[unit.write_id if unit.write_id else unit].append(unit)
+        self.groups = [those for those in same.values() if len(those) > 1 or any(map(was_reused, those[0].tries))]
+
+    def could_have_it(self, those, unit, t):
+        """Who can have had the ID by the time that this try of `unit` was told that someone else did."""
+        others = [u for u in those if u is not unit and u.write_id]
+        others = [u for u in others if u.has_id] or [u for u in others if not any(map(was_reused, u.tries))]
+        return [u for u in others if u.windows and u.windows[0][0] <= t.over]
+
+    def settle(self, must_have_happened=lambda unit: False):
+        """Goes by what's known so far. Gives back whether that told anyone's state. `must_have_happened` says whether an unknown write
+        that has the ID can only have worked, and wasn't refused."""
+        is_news = False
+        for those in self.groups:
+            for unit in those:
+                unit.has_id = unit.has_id or unit.state == "happened" and unit.write_id is not None
+            for unit in those:
+                for t in filter(was_reused, () if unit.has_id else unit.tries):
+                    could = self.could_have_it(those, unit, t)
+                    if len(could) == 1:
+                        (owner,) = could
+                        owner.has_id = True
+                        owner.end_by(t.over)
+                        if owner.state == "unknown" and must_have_happened(owner):
+                            owner.state, owner.was_seen, is_news = "happened", True, True
+            for unit in those:
+                # The ID is someone else's now, so this never happened and never will.
+                if unit.state == "unknown" and not unit.has_id and (any(map(was_reused, unit.tries)) or any(u.has_id for u in those)):
+                    unit.state, is_news = "refused", True
+        return is_news
+
+    def judge(self, history, found):
+        """Once it's known what happened to every unit."""
+        def wrong(kind, *units):
+            found.problem(WRONG, kind, "\n         ".join(evidence(history, u) for u in units))
+
+        for those in self.groups:
+            owners = [u for u in those if u.has_id]
+            if len(owners) > 1:
+                wrong("two different writes have one write ID", *owners)
+            if not owners and sum(u.state == "unknown" for u in those) > 1 and any(was_reused(t) for u in those for t in u.tries):
+                found.problem(TOO_LITTLE, "who has a write ID", f"Someone was refused it, and it could be any of {[u for u in those if u.state == 'unknown']}. A run should never give one ID to more than two.")
+            for unit in those:
+                for t in unit.tries:
+                    if was_reused(t):
+                        if not unit.write_id:
+                            wrong("something without a write ID was told that its ID was used", unit)
+                        elif unit.has_id:
+                            wrong("the write that has an ID was told that another one has it", unit)
+                        elif not self.could_have_it(those, unit, t):
+                            wrong("a write ID was refused as used, and nobody else can have had it by then", *those)
+                        else:
+                            continue
+                        break
+                    if t.went == "nothing" and t.error["code"] not in SOON and any(u is not unit and u.is_final and u.has_id and u.ended < t.sent for u in owners):
+                        wrong("a write ID that another write has already used wasn't refused as reused", unit)
+                        break
 
 
 def evidence(history, unit):
@@ -238,11 +364,11 @@ def count_units(units, history, found):
         c["units with a write ID"] += unit.write_id is not None
         for t in unit.tries:
             c["tries"] += 1
-            c["tries with no whole answer"] += t.answer is None
+            c["tries with no whole answer"] += t.went == "maybe" and t.error is None
             if t.error:
                 c["refusals"] += 1
                 c["refused with " + t.error["code"]] += 1
-    c["clients"] = len({u.client for u in units.values()})
+    c["clients"] = len({u.client for u in units.values()} - {0})  # Number 0 only sets up, and looks at the end.
     for line in history.servers:
         if line["did"] == "ended":
             c["servers that were " + line["how"]] += 1
@@ -252,6 +378,7 @@ def count_units(units, history, found):
         latest = max(latest, unit.ended)
 
 
+LOST, UNSEEN = "a saved write is missing from what was read later", "something that was seen is missing from what was read later"
 # Why one unit has to come before another.
 AFTER, SAW, MISSED, TIME = "after", "saw", "missed", "time"
 
@@ -295,11 +422,46 @@ class Order:
             i = bisect.bisect_left(moments, unit.sent) - 1
             if i >= 0:
                 timed[count + i].append(unit.node)
-        known = {node for circle in circles for node in circle}
+        known, is_late = {node for circle in circles for node in circle}, False
         for part in circular(timed):
+            is_late = True
             if known.isdisjoint(part):
                 self.complain(found, NOT_IN_TIME, self.shortest(part, timed))
+        if not is_late:
+            self.look_for_moments(found, plain)
         found.counts["reasons for one to come before another"] += sum(map(len, plain))
+
+    def look_for_moments(self, found, plain):
+        """Gives every unit the first moment that's in one of its windows and not before anyone who has to come first. If someone has no such
+        moment, no order fits in real time. The circles above only know when each unit first and last could run, and not the gaps."""
+        left = [0] * len(plain)
+        for out in plain:
+            for to in out:
+                left[to] += 1
+        ready, low, because = [n for n, n_left in enumerate(left) if not n_left], [0] * len(plain), [None] * len(plain)
+        while ready:
+            at = ready.pop()
+            moment = first_moment(self.units[at].windows, low[at])
+            if moment is None:
+                return self.complain_of_gap(found, at, low, because)
+            for to in plain[at]:
+                if moment > low[to]:
+                    low[to], because[to] = moment, at
+                left[to] -= 1
+                if not left[to]:
+                    ready.append(to)
+
+    def complain_of_gap(self, found, at, low, because):
+        unit, lines, units = self.units[at], [], [self.units[at]]
+        lines.append(f"{unit} can only have run {self.history.when(unit.windows)}, and it can't have been before {self.history.at(low[at])}:")
+        while because[at] is not None and len(lines) < 12:
+            first, second = because[at], at
+            _, words, *given = self.out[first][second]
+            lines.append(f"  {self.units[first]} before {self.units[second]}: {words.format(*given, a=self.units[first], b=self.units[second])}. "
+                         f"{self.units[first]} can't have run before {self.history.at(first_moment(self.units[first].windows, low[first]))}")
+            units.append(self.units[first])
+            at = first
+        found.problem(NOT_IN_TIME, "a write had to run when no try of it was going on", "\n         ".join([*lines, *(f"  {self.history.about(u)}" for u in units)]))
 
     def shortest(self, part, out):
         """The shortest circle in this part of the graph, as a list of units' nodes. Going from one moment to the next is free."""
@@ -339,7 +501,12 @@ class Order:
         steps = list(zip(circle, circle[1:] + circle[:1]))
         kinds = collections.Counter(self.kind(a, b) for a, b in steps)
         if verdict == NOT_IN_TIME:
-            kind = ("something was seen before it was sent", "a saved write is missing from what was read later")[kinds[MISSED]] if kinds[MISSED] < 2 else "several missed what others did, and their times show it"
+            if kinds[MISSED] == 1:
+                # Whoever was missed was over before the reader began, or it was only seen by someone who was.
+                reader, writer = next((a, b) for a, b in steps if self.kind(a, b) == MISSED)
+                kind = LOST if (writer, reader) in steps and self.units[writer].is_final else UNSEEN
+            else:
+                kind = "several missed what others did, and their times show it" if kinds[MISSED] else "something was seen before it was sent"
         elif not kinds[MISSED]:
             kind = "each came after the other"
         elif kinds[MISSED] == 1:

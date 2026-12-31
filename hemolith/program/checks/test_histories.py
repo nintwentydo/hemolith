@@ -21,6 +21,7 @@ import random
 import sqlite3
 import sys
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 
@@ -31,14 +32,22 @@ from history_order import NO_ORDER, NOT_IN_TIME, TOO_LITTLE, WRONG, History, cir
 
 S = 1_000_000_000
 TRIES = 20
+SMALL, PARTS = int(os.environ.get("SMALL", 8000)), 4  # how many small histories, and in how many processes
 
 
 def whole(rows, changed=0):
     return json.dumps({"rows": rows, "changed": changed, "complete": True}, separators=(",", ":"))
 
 
-def refusal(code, settled=False, maybe_done=False):
-    return json.dumps({"error": {"code": code, "message": "No.", "settled": settled, "maybe_done": maybe_done}}, separators=(",", ":"))
+def refusal(code, settled=False, maybe_done=False, blockers=None):
+    """`blockers` are (table, field, how many)."""
+    details = {} if blockers is None else {"details": {"blockers": [{"table": t, "field": f, "count": n, "first": [str(i) for i in range(min(n, 3))]} for t, f, n in blockers], "hidden_blockers": False}}
+    return json.dumps({"error": {"code": code, "message": "No.", "settled": settled, "maybe_done": maybe_done, **details}}, separators=(",", ":"))
+
+
+def rows_it_changes(wants):
+    """For workload 1. Lists 0 and 1 of each group have a counter that's raised."""
+    return len(wants.get("members", ())) + bool(wants.get("claim")) + sum(1 + sum(k % 10 in (0, 1) for k in ends) for _, *ends, _ in wants.get("links", ()))
 
 
 def verdict(found):
@@ -58,14 +67,19 @@ class Story:
         self.units += 1
         return self.units
 
-    def unit(self, wants, sent, answered, answer, write_id=None, server=1, number=None):
-        number = number or self.next()
+    def answer(self, wants, answer):
+        """Fills in how many rows it changed, if whoever wrote this answer left that at 0."""
+        return answer.replace('"changed":0', f'"changed":{rows_it_changes(wants)}') if answer and self.lines[0]["workload"] == "lists" else answer
+
+    def unit(self, wants, sent, answered, answer, write_id=None, server=1, number=None, wrong=None):
+        number, answer = number or self.next(), self.answer(wants, answer)
         self.lines.append({"what": "try", "unit": number, "client": number, "copy": 0, "wants": wants, "body": str(number), "write_id": write_id, "server": server,
-                           "sent": int(sent * S), "answered": None if answered is None else int(answered * S), "answer": answer})
+                           "sent": int(sent * S), "answered": None if answered is None else int(answered * S), "answer": answer, "wrong": wrong})
         return number
 
     def again(self, unit, sent, answered, answer, server=1):
         first = next(line for line in self.lines if line.get("unit") == unit)
+        answer = self.answer(first["wants"], answer)
         self.lines.append({**first, "copy": first["copy"] + 1, "sent": int(sent * S), "answered": None if answered is None else int(answered * S), "answer": answer, "server": server})
 
     def ended(self, server, at):
@@ -189,7 +203,7 @@ class HandWritten(unittest.TestCase):
         for maybe, wanted in (("true", "yes"), ("false", "no")):
             with self.subTest(maybe=maybe):
                 s = Story()
-                s.write(1, 12, 12, 1, 2, (cut % maybe).replace('"x"', '"stopping"'))
+                s.write(1, 12, 12, 1, 2, (cut % maybe).replace('"x"', '"stopping"'), wrong="cut off")
                 s.read(3, 4, {12: ([1], [1])})
                 self.expect(s, wanted)
 
@@ -320,9 +334,10 @@ class HandWritten(unittest.TestCase):
                 ("reachable", [[13, 1, 11, links, lists]], "no", ["a walk doesn't match the links in the same answer"]),
                 (1, [[[2], 6, 12, 11, links, lists]], "no", ["a walk doesn't match the links in the same answer"]),
                 (None, [[10, links, lists]], "no", ["a total doesn't match its rows"]), (None, [[5, links[:1], lists]], "no", ["the table and its links don't agree in one answer"]),
-                (1, [], "late", []), (2, [], "yes", [])):
+                (1, [], "late", []), (2, [], "late", ["a saved write is missing from what was read later"])):
             with self.subTest(steps=steps, rows=rows):
                 s = Story()
+                s.unit({"make": 1, "members": [2, 3]}, 0.1, 0.2, whole([[12]]))
                 s.write(1, 12, 13, 1, 2, {12: ([1], []), 13: ([], [1])})
                 s.write(2, 13, 12, 3, 4, {12: ([1], [[2, 1, 6]]), 13: ([[2, 1, 6]], [1])}, cost=6)
                 s.unit({"read": {"group": 1, "walk": steps, "from": 12, "table": False}}, 5, 6, whole(rows))
@@ -359,6 +374,198 @@ class HandWritten(unittest.TestCase):
                 self.assertEqual(kinds & {"units that happened", "ends", "answers"}, wanted)
                 self.assertGreaterEqual(kinds, set(history_lists.NEEDS) - {"tries with no whole answer"})
 
+    def test_nothing_runs_between_two_servers(self):
+        """The first server ended at 2, and the write was sent again at 7. So a read that has it was over after 7, or began before 2."""
+        for reads, wanted, kinds in ((((3, 4, []), (5, 6, [1])), "late", ["a write had to run when no try of it was going on"]), (((3, 4, []), (5, 7.5, [1])), "yes", []),
+                                     (((1.5, 4, []), (5, 6, [1])), "yes", []), (((3, 4, [1]), (5, 6, [1])), "yes", []), (((3, 4, []), (5, 6, [])), "yes", [])):
+            with self.subTest(reads=reads):
+                s = Story()
+                n = s.write(1, 12, 12, 1, None, None, write_id="w")
+                s.ended(1, 2)
+                for sent, answered, saw in reads:
+                    s.read(sent, answered, {12: (saw, saw)}, server=2)
+                s.again(n, 7, 8, seen({12: ([1], [1])}), 2)
+                self.expect(s, wanted, *kinds)
+
+    def test_gaps_in_a_chain(self):
+        """Nobody goes round in a circle here. Each of three comes after the one before, and the last one's only try is over too early."""
+        for over, wanted in ((6, "late"), (7.5, "yes")):
+            with self.subTest(over=over):
+                s = Story()
+                one, two = s.write(1, 12, 12, 1, None, None, write_id="v"), s.write(2, 12, 13, 1, None, None, write_id="w")
+                s.ended(1, 2)
+                s.read(3, 4, {12: ([], [])}, server=2)
+                s.read(5, over, {13: ([], [2])}, server=2)
+                s.again(two, 5, 9, seen({12: ([1, 2], [1])}), 2)
+                s.again(one, 7, 8, seen({12: ([1], [1])}), 2)
+                self.expect(s, wanted)
+
+    def test_an_answer_that_came_from_nowhere(self):
+        for ended, wanted, kinds in ((0.5, "no", ["an answer came from a server that had ended before it was asked"]), (1.5, "yes", [])):
+            with self.subTest(ended=ended):
+                s = Story()
+                s.ended(1, ended)
+                s.read(1, 2, {12: ([], [])})
+                self.expect(s, wanted, *kinds)
+
+    def test_two_unknown_writes_with_one_id(self):
+        for saw, wanted, kinds in (([1, 2], "no", ["two different writes have one write ID"]), ([1], "yes", []), ([2], "yes", []), ([], "yes", [])):
+            with self.subTest(saw=saw):
+                s = Story()
+                s.write(1, 12, 13, 1, None, None, write_id="w")
+                s.write(2, 12, 13, 1, None, None, write_id="w")
+                s.ended(1, 3)
+                s.read(4, 5, {12: (saw, []), 13: ([], saw)}, server=2)
+                self.expect(s, wanted, *kinds)
+
+    def test_who_can_be_told_that_an_id_is_used(self):
+        reused, saw = refusal("write_id_reused"), {12: ([1], [])}
+        for (first, second), wanted, kinds in ((((1, 2), (3, 4)), "no", ["a write ID was refused as used, and nobody else can have had it by then"]), (((1, 2), (1.5, 4)), "yes", []), (((3, 4), (1, 2)), "yes", [])):
+            with self.subTest(first=first, second=second):
+                s = Story()
+                s.write(2, 12, 13, *first, reused, write_id="w")
+                s.write(1, 12, 13, *second, saw, write_id="w")
+                self.expect(s, wanted, *kinds)
+        for write_id, kind in ((None, "something without a write ID was told that its ID was used"), ("w", "a write ID was refused as used, and nobody else can have had it by then")):
+            s = Story()
+            s.write(1, 12, 13, 1, 2, reused, write_id=write_id)
+            self.expect(s, "no", kind)
+
+    def test_too_many_who_could_have_an_id(self):
+        """The recorder never gives an ID to more than two. With three, nobody can tell whose it is, so that's never a pass."""
+        s = Story()
+        for n in range(1, 3):
+            s.write(n, 12, 13, 1, None, None, write_id="w")
+        s.write(3, 12, 13, 2, 3, refusal("write_id_reused"), write_id="w")
+        self.assertEqual(s.found().kinds(), {(TOO_LITTLE, "who has a write ID")})
+
+    def test_the_owner_of_an_id_is_never_refused_it(self):
+        for answer, wanted, kinds in ((refusal("write_id_reused"), "no", ["the write that has an ID was told that another one has it"]), (refusal("stopping"), "yes", [])):
+            with self.subTest(answer=answer):
+                s = Story()
+                n = s.write(1, 12, 13, 1, 4, {12: ([1], [])}, write_id="w")
+                s.again(n, 2, 3, answer)
+                s.write(2, 12, 13, 1.5, None, None, write_id="w")
+                self.expect(s, wanted, *kinds)
+
+    def test_a_reused_id_says_that_the_other_write_happened(self):
+        """Nobody heard back from the first one, and by 3 its ID was used. It has no claim, so nothing can have refused it."""
+        for sent, saw, wanted, kinds in ((4, [], "late", ["something that was seen is missing from what was read later"]), (4, [1], "yes", []), (2.5, [], "yes", [])):
+            with self.subTest(sent=sent, saw=saw):
+                s = Story()
+                s.write(1, 12, 13, 1, None, None, write_id="w")
+                s.write(2, 12, 13, 2, 3, refusal("write_id_reused"), write_id="w")
+                s.read(sent, 5, {12: (saw, [])})
+                self.expect(s, wanted, *kinds)
+
+    def test_a_reused_id_of_a_claim(self):
+        """The first one can have been refused, but only if someone else can have had the name by then."""
+        for other, names, wanted in ((None, [], "late"), (None, [[7, 100]], "yes"), ((1, 1.5), [[7, 102]], "yes"), ((1, 1.5), [[7, 100]], "no"), ((3.5, 3.8), [[7, 102]], "late")):
+            with self.subTest(other=other, names=names):
+                s = Story()
+                if other:
+                    s.claim(7, 102, *other, seen({12: ([], [])}))
+                s.claim(7, 100, 1, None, None, write_id="w")
+                s.write(2, 12, 13, 2, 3, refusal("write_id_reused"), write_id="w")
+                s.unit({"read": {"every_name": True}}, 4, 5, whole(names))
+                self.expect(s, wanted)
+
+    def test_one_write_adds_its_links_in_order(self):
+        kind = "one write's links aren't together in a list, in the order it added them"
+        for left, came, wanted, kinds in (([1, 2], [1, 2], "yes", []), ([2, 1], [2, 1], "no", [kind]), ([2, 1], [1, 2], "no", [kind]), ([1], [1], "no", ["one transaction was seen in part"])):
+            with self.subTest(left=left, came=came):
+                s = Story()
+                s.unit({"links": [[1, 12, 13, 5], [2, 12, 13, 5]], "read": {"lists": [10], "names": []}}, 1, 2, seen({10: ([], [])}))
+                s.read(3, 4, {12: (left, []), 13: ([], came)})
+                self.expect(s, wanted, *kinds)
+        for order, wanted, kinds in (([1, 2, 3], "yes", []), ([1, 3, 2], "no", [kind])):  # Someone else's is in between.
+            with self.subTest(order=order):
+                s = Story()
+                s.unit({"links": [[1, 12, 13, 5], [2, 12, 13, 5]], "read": {"lists": [10], "names": []}}, 1, 3, seen({10: ([], [])}))
+                s.write(3, 12, 13, 1, 3, {10: ([], [])})
+                s.read(4, 5, {12: (order, []), 13: ([], order)})
+                self.expect(s, wanted, *kinds)
+
+    def test_a_claim_sees_its_own_name(self):
+        for names, wanted, kinds in (([[7, 100]], "yes", []), ([], "no", ["a write didn't see what it did itself"]), ([[7, 101]], "no", [])):
+            with self.subTest(names=names):
+                s = Story()
+                s.unit({"claim": [7, 100], "links": [], "read": {"lists": [12], "names": [7]}}, 1, 2, whole([[12, 0, 0, [], [], names]]))
+                self.expect(s, wanted, *kinds)
+
+    def test_a_name_that_nobody_asked_for(self):
+        for asked, wanted, kinds in (([7, 8], "yes", []), ([7], "no", ["a name that nobody asked for"])):
+            with self.subTest(asked=asked):
+                s = Story()
+                s.claim(8, 100, 1, 2, seen({12: ([], [])}))
+                s.unit({"read": {"lists": [12], "names": asked}}, 3, 4, whole([[12, 0, 0, [], [], [[8, 100]]]]))
+                self.expect(s, wanted, *kinds)
+
+    def test_a_group_with_lists_missing(self):
+        lists = [[10 + i, 0, 0, [], []] for i in range(4)]
+        for there, wanted, kinds in ((lists, "yes", []), (lists[:2], "no", ["a list that was there isn't"]), (lists[:2] + lists[3:], "no", ["a list that was there isn't"])):
+            with self.subTest(there=len(there)):
+                s = Story()
+                s.unit({"make": 1, "members": [0, 1, 2, 3]}, 1, 2, whole([[10]]))
+                s.unit({"read": {"group": 1, "walk": None, "from": 10, "table": True}}, 3, 4, whole([[0, [], there]]))
+                self.expect(s, wanted, *kinds)
+
+    def test_the_number_of_changed_rows(self):
+        for changed, wanted, kinds in ((3, "yes", []), (2, "no", ["the number of changed rows is wrong"])):  # The link, and a counter at each end.
+            with self.subTest(changed=changed):
+                s = Story()
+                s.write(1, 10, 11, 1, 2, whole([[10, 1, 0, [[1, 1, 5]], []]], changed))
+                self.expect(s, wanted, *kinds)
+        s = Story()
+        s.unit({"read": {"lists": [12], "names": []}}, 1, 2, whole([[12, 0, 0, [], []]], 1))
+        self.expect(s, "no", "the number of changed rows is wrong")
+
+    def test_values_of_another_kind(self):
+        """Python thinks that `false` is 0, and that 1.0 is 1."""
+        good, kind = '{"rows":[[12,0,0,[[1,1,5]],[]]],"changed":1,"complete":true}', "an answer doesn't have the form that was asked for"
+        for old, new, wanted in (("", "", "yes"), ("[12,0,0", "[12,false,0", "no"), ("[1,1,5]", "[1,true,5]", "no"), ("[1,1,5]", "[1,1.0,5]", "no"), ('"changed":1', '"changed":true', "no"),
+                                 ("[12,0,0,[[1,1,5]],[]]", "12", "no"), ("[[12,0,0,[[1,1,5]],[]]]", "{}", "no"), ("0,0,", "0,", "no")):
+            with self.subTest(new=new):
+                s = Story()
+                s.write(1, 12, 13, 1, 2, good.replace(old, new) if old else good)
+                self.expect(s, wanted, *([kind] if wanted == "no" else []))
+
+    def test_answers_that_the_format_does_not_allow(self):
+        good, kind = seen({12: ([1], [])}).replace('"changed":0', '"changed":1'), "an answer that the format doesn't allow"
+        for answer, wrong, wanted, kinds in (
+                (good, None, "late", []), (good + "\n", None, "late", []), (good + " ", None, "late", []), (good[:-9], None, "no", [kind]), ("", None, "no", [kind]), ("null", None, "no", [kind]),
+                (good[:-9], "cut off", "yes", []), ("", "cut off", "yes", []), (None, "it hung up", "yes", []), ('{"error":{"code":"stopping"}}', None, "no", [kind]),
+                (refusal("stopping", True, True), None, "no", [kind]), (refusal("unique_clash", maybe_done=True), None, "no", ["an error says why it was refused, and also that it may have happened"])):
+            with self.subTest(answer=answer, wrong=wrong):
+                s = Story()
+                s.write(1, 12, 13, 1, None if answer is None else 2, answer, wrong=wrong)
+                s.read(3, 4, {12: ([], [])})
+                self.expect(s, wanted, *kinds)
+
+    def test_something_without_an_id_is_never_settled(self):
+        for write_id, wanted in (("w", "yes"), (None, "no")):
+            with self.subTest(write_id=write_id):
+                s = Story()
+                s.claim(7, 100, 1, 2, seen({12: ([], [])}))
+                s.claim(7, 101, 3, 4, refusal("unique_clash", settled=True), write_id=write_id)
+                self.expect(s, wanted, *(["something without a write ID was settled"] if wanted == "no" else []))
+
+    def test_the_last_look_at_everything(self):
+        """Without all of it after the last write, nobody would know who got some of the names."""
+        lists, looks = [[12, 0, 0, [], []]], ("group", "every_name", "count")
+        for left_out in (None, *looks, "too early"):
+            with self.subTest(left_out=left_out):
+                s = Story()
+                s.unit({"make": 1, "members": [2]}, 1, 2, whole([[12]]))
+                s.claim(7, 100, 3, 9 if left_out == "too early" else 4, seen({12: ([], [])}))
+                for at, (what, read, rows) in enumerate((("group", {"group": 1, "walk": None, "from": 12, "table": True}, [[0, [], lists]]), ("every_name", {"every_name": True}, [[7, 100]]), ("count", {"count": True}, [[0, 0]])), 5):
+                    if what != left_out:
+                        s.unit({"read": read}, at, at + 0.5, whole(rows))
+                found = s.found()
+                self.assertEqual(found.problems, [])
+                histories.enough({"seconds": 20}, found, {"last looks at everything": 1})
+                self.assertEqual({kind for _, kind, _ in found.problems}, set() if left_out is None else {"last looks at everything"})
+
     def test_circles_of_a_graph(self):
         """Against going from every node to every other one, on random graphs."""
         rng = random.Random(5)
@@ -382,7 +589,7 @@ class HandWrittenLedger(unittest.TestCase):
         """`units` are (what it does, what it reads, sent, answered, its rows or its refusal). `entries` are the units in the ledger."""
         s = Story("ledger")
         for do, read, sent, answered, got in units:
-            answer = got if isinstance(got, str) or got is None else whole(got, 2 + (do[0] != "swap") if do else 0)
+            answer = got if isinstance(got, str) or got is None else whole(got, 2 + (do[0] not in history_ledger.RESTRUCTURES) if do else 0)
             s.unit({"do": [do] if do else [], "read": read}, sent, answered, answer)
         s.unit({"read": ["ledger"]}, 100, 101, whole([[len(entries) if clock is None else clock, [[n, u] for n, u in enumerate(entries, 1)]]]))
         found = s.found()
@@ -437,10 +644,57 @@ class HandWrittenLedger(unittest.TestCase):
             with self.subTest(do=do, sent=sent):
                 self.expect(wanted, [1], parent, (do, ["n"], sent, 4, refusal(code)), kinds=kinds)
 
+    def restructured(self, wanted, do, sent, answered, changes=5, read=("n",), later=None, change=("swap",), over=10, kinds=None):
+        """Some changes that go on from 1 to `over`, and a write that's told that the structure keeps changing. `later` is what a read from 20 on sees."""
+        first = (["add extra", 1], ["n"], 0.1, 0.2, [[1]])
+        units = [(list(change) if change[0] != "parent" else ["parent", n, 5, 6], ["n"], 1, over, [[n + 2]]) for n in range(changes)]
+        reads = [([], ["n"], later[0], later[0] + 0.5, [[later[1]]])] if later else []
+        kinds = ["the structure didn't keep changing"] if kinds is None and wanted != "yes" else kinds or []
+        self.expect(wanted, range(1, changes + 2), first, *units, (do, list(read), sent, answered, refusal("structure_changed")), *reads, kinds=kinds)
+
     def test_a_structure_that_keeps_changing(self):
-        swaps = [(["swap"], ["n"], 1 + n, 2 + n, [[n + 1]]) for n in range(3)]
-        for sent, answered, wanted in ((1.5, 4.5, "yes"), (3.5, 4.5, "no")):
-            self.expect(wanted, [1, 2, 3], *swaps, (self.PARENT, ["n"], sent, answered, refusal("structure_changed")), kinds=["the structure didn't keep changing"] if wanted == "no" else [])
+        self.restructured("yes", self.PARENT, 2, 3)
+        self.restructured("no", self.PARENT, 2, 3, changes=4)
+        self.restructured("no", self.PARENT, 2, 3, changes=2)
+        self.restructured("no", self.PARENT, 2, 3, change=("parent",))  # Ordinary writes don't change the structure.
+        self.restructured("no", self.PARENT, 11, 12)  # They were all over by then.
+        self.restructured("yes", self.PARENT, 9, 12)
+        self.restructured("no", self.PARENT, 0.5, 0.9)  # None had begun.
+
+    def test_changes_to_the_structure_are_there_for_later_reads(self):
+        """It was told at 3, so by then five had been made, and the first change was another one."""
+        for n, wanted, kinds in ((6, "yes", []), (5, "no", None), (1, "no", None)):
+            with self.subTest(n=n):
+                self.restructured(wanted, self.PARENT, 2, 3, later=(4, n), kinds=kinds)
+        self.restructured("yes", self.PARENT, 2, 5, later=(4, 5))  # It wasn't over yet.
+
+    def test_a_structure_that_never_had_the_field(self):
+        self.restructured("yes", ["set extra", 1, 9], 2, 3)
+        # The first change here takes the field away, and the others don't bring it back.
+        first, swaps = (["swap"], ["n"], 0.1, 0.2, [[1]]), [(["swap"], ["n"], 1, 10, [[n]]) for n in range(2, 8)]
+        for code, wanted in (("structure_changed", "no"), ("unknown_field", "yes")):
+            with self.subTest(code=code):
+                self.expect(wanted, range(1, 8), first, *swaps, (["set extra", 1, 9], ["n"], 2, 3, refusal(code)))
+        # The field comes and goes. Each start needs it, so five changes don't do, and nine do.
+        for n, wanted in ((5, "no"), (8, "no"), (9, "yes")):
+            with self.subTest(n=n):
+                units = [((["drop extra"] if i % 2 else ["add extra", 1]), ["n"], 1, 10, [[i + 1]]) for i in range(n + 1)]
+                self.expect(wanted, range(1, n + 2), *units, (["set extra", 1, 9], ["n"], 2, 3, refusal("structure_changed")))
+
+    def test_each_try_that_blames_the_structure(self):
+        """It happened in the end, and one try before that was told that the structure keeps changing."""
+        for changes, maybe, write_id, wanted, kinds in ((5, True, "w", "yes", []), (4, True, "w", "no", ["the structure didn't keep changing"]), (0, True, "w", "no", ["the structure didn't keep changing"]),
+                                                        (5, False, None, "yes", []), (5, True, None, "no", ["an error says why it was refused, and also that it may have happened"])):
+            with self.subTest(changes=changes, maybe=maybe, write_id=write_id):
+                s = Story("ledger")
+                for n in range(1, changes + 1):
+                    s.unit({"do": [["swap"]], "read": ["n"]}, 1, 10, whole([[n]], 2))
+                n = s.unit({"do": [self.PARENT], "read": ["n"]}, 2, 3, refusal("structure_changed", maybe_done=maybe), write_id)
+                if write_id:
+                    s.again(n, 11, 12, whole([[changes + 1]], 3))
+                there = [*range(1, changes + 1), *([n] if write_id else [])]
+                s.unit({"read": ["ledger"]}, 20, 21, whole([[len(there), [[i, u] for i, u in enumerate(there, 1)]]]))
+                self.assertEqual((verdict(found := s.found()), {kind for _, kind, _ in found.problems}), (wanted, set(kinds)))
 
     def test_a_blocked_delete(self):
         # It's only blocked once the last statement has run. Reading a strict row's parent comes before that, and the parent is gone.
@@ -448,7 +702,80 @@ class HandWrittenLedger(unittest.TestCase):
         for read, right in ((["n"], "delete_blocked"), (["ends"], "delete_blocked"), (["tables", False], "missing_row")):
             for code in ("delete_blocked", "missing_row"):
                 with self.subTest(read=read, code=code):
-                    self.expect("yes" if code == right else "no", [1, 2], *before, (self.GO, read, 5, 6, refusal(code)))
+                    self.expect("yes" if code == right else "no", [1, 2], *before, (self.GO, read, 5, 6, refusal(code, blockers=[("Strict", "parent", 1)] if code == "delete_blocked" else None)))
+        self.expect("no", [1], before[0], (self.GO, ["tables", False], 5, 6, refusal("missing_row")), kinds=["an answer fits no state at all"])
+
+    def test_what_blocks_a_delete(self):
+        before = [(self.PARENT, ["n"], 1, 2, [[1]]), (["kid", "Loose", 1, 9, 1], ["n"], 3, 4, [[2]]), *((["kid", "Strict", n, 9, 1], ["n"], 3 + 2 * n, 4 + 2 * n, [[2 + n]]) for n in range(1, 6))]
+        right = refusal("delete_blocked", blockers=[("Strict", "parent", 5)])
+        for answer, wanted in ((right, "yes"), (right.replace('"count":5', '"count":4'), "late"), (right.replace('"count":5', '"count":6'), "no"), (right.replace("Strict", "Loose"), "no"), (right.replace('"parent"', '"size"'), "no"),
+                               (right.replace('"hidden_blockers":false', '"hidden_blockers":true'), "no"), (right.replace('"first":["0","1","2"]', '"first":[]'), "no"),
+                               (right.replace('"first":["0","1","2"]', '"first":["0","0"]'), "no"), (refusal("delete_blocked"), "no"), (refusal("delete_blocked", blockers=[("Strict", "parent", 5), ("Loose", "parent", 1)]), "no")):
+            with self.subTest(answer=answer):
+                self.expect(wanted, range(1, 8), *before, (self.GO, ["n"], 20, 21, answer), kinds={"no": ["an answer fits no state at all"], "late": ["an answer fits only another time"], "yes": []}[wanted])
+
+    def test_nothing_runs_between_two_servers(self):
+        for (first, second), wanted in ((((3, 4, 0), (5, 6, 1)), "late"), (((3, 4, 0), (5, 7.5, 1)), "yes"), (((1.5, 4, 0), (5, 6, 1)), "yes"), (((3, 4, 1), (5, 6, 1)), "yes")):
+            with self.subTest(first=first, second=second):
+                s = Story("ledger")
+                n = s.unit({"do": [self.PARENT], "read": ["n"]}, 1, None, None, "w")
+                s.ended(1, 2)
+                for sent, answered, ticket in (first, second):
+                    s.unit({"read": ["n"]}, sent, answered, whole([[ticket]]), server=2)
+                s.again(n, 7, 8, whole([[1]], 3), 2)
+                s.unit({"read": ["ledger"]}, 9, 10, whole([[1, [[1, n]]]]), server=2)
+                self.assertEqual(verdict(found := s.found()), wanted, found.problems)
+
+    def test_a_refusal_between_two_servers(self):
+        """The same, with a refusal that says that the parent is there. It says no ticket."""
+        for (first, second), wanted in ((((3, 4), (5, 6)), "late"), (((3, 4), (5, 7.5)), "yes"), (((1.5, 4), (5, 6)), "yes")):
+            with self.subTest(first=first, second=second):
+                s = Story("ledger")
+                n = s.unit({"do": [self.PARENT], "read": ["n"]}, 1, None, None, "w")
+                s.ended(1, 2)
+                s.unit({"do": [self.KID], "read": ["n"]}, *first, refusal("not_one"), server=2)
+                s.unit({"do": [self.PARENT], "read": ["n"]}, *second, refusal("unique_clash"), server=2)
+                s.again(n, 7, 8, whole([[1]], 3), 2)
+                s.unit({"read": ["ledger"]}, 9, 10, whole([[1, [[1, n]]]]), server=2)
+                self.assertEqual(verdict(found := s.found()), wanted, found.problems)
+
+    def test_the_owner_of_an_id(self):
+        """Nobody heard back from the first one, and its ID was used by 3. Nothing can refuse a swap, so it's in the ledger by then.
+        A parent can have been refused, but only if there was one with its name."""
+        reused = (self.OTHER, ["n"], 2, 3, refusal("write_id_reused"))
+        for do, entries, sent, ticket, before, wanted in ((["swap"], [], 4, 0, 0, "no"), (["swap"], [1], 4, 0, 0, "late"), (["swap"], [1], 4, 1, 0, "yes"), (["swap"], [1], 2.5, 0, 0, "yes"),
+                                                          (self.PARENT, [], 4, 0, 0, "no"), (self.PARENT, [4], 4, 1, 0.5, "yes"), (self.PARENT, [4], 4, 1, 3.5, "late")):
+            with self.subTest(do=do, entries=entries, sent=sent, before=before):
+                s = Story("ledger")
+                s.unit({"do": [do], "read": ["n"]}, 1, None, None, "w")
+                s.unit({"do": [reused[0]], "read": ["n"]}, 2, 3, reused[4], "w")
+                s.unit({"read": ["n"]}, sent, 5, whole([[ticket]]))
+                if before:
+                    s.unit({"do": [self.PARENT], "read": ["n"]}, before, before + 0.3, whole([[1]], 3))
+                s.unit({"read": ["ledger"]}, 9, 10, whole([[len(entries), [[i, u] for i, u in enumerate(entries, 1)]]]))
+                self.assertEqual(verdict(found := s.found()), wanted, found.problems)
+
+    def test_two_writes_with_one_id(self):
+        for entries, wanted in (([1, 2], "no"), ([1], "yes"), ([2], "yes")):
+            with self.subTest(entries=entries):
+                s = Story("ledger")
+                for do in (self.PARENT, self.OTHER):
+                    s.unit({"do": [do], "read": ["n"]}, 1, None, None, "w")
+                s.unit({"read": ["ledger"]}, 9, 10, whole([[len(entries), [[i, u] for i, u in enumerate(entries, 1)]]]))
+                self.assertEqual(verdict(found := s.found()), wanted, found.problems)
+                if wanted == "no":
+                    self.assertIn((WRONG, "two different writes have one write ID"), found.kinds())
+
+    def test_answers_that_are_not_about_a_write(self):
+        parent, tables = (self.PARENT, ["n"], 1, 2, [[1]]), ["tables", False]
+        changed, form, nothing = "the number of changed rows is wrong", "an answer doesn't have the form that was asked for", "an answer has no rows, and it always has one"
+        for read, answer, wanted, kinds in ((["walk", 1, 1], whole([]), "yes", []), (["walk", 1, 1], whole([], 7), "no", [changed]), (["n"], whole([[1]]), "yes", []), (["n"], whole([[1]], 7), "no", [changed]),
+                                            (["n"], whole([[True]]), "no", [form]), (["n"], whole([]), "no", [nothing]), (tables, whole([[1, [[1, 5, 6]], [], [], [], []]]), "yes", []),
+                                            (tables, whole([[1, [[1, 5, 6.0]], [], [], [], []]]), "no", [form]), (tables, whole([[1]]), "no", []), (["pads", 1], whole([[1, [[1, 1, pad_of(1, history_ledger.BIG)]]]]), "yes", []),
+                                            (["pads", 1], whole([]), "no", [nothing]), (["ledger"], whole([[1, [[1, 1]]]]), "yes", []), (["ledger"], whole([[1, [[1, 99]]]]), "no", ["an answer doesn't match the state it's about, in the ledger"]),
+                                            (["ledger"], whole([[1, [[1, 1]]]], 9), "no", [changed])):
+            with self.subTest(read=read, answer=answer[:80]):
+                self.expect(wanted, [1], parent, ([], read, 3, 4, answer), kinds=kinds)
 
     def test_a_refusal_because_of_a_write_that_was_lost(self):
         # Whatever a lost write would have explained is a fault. The parent never got a ticket, so nothing had its name.
@@ -501,13 +828,16 @@ class Pretend:
         if "make" in wants:
             for i in wants["members"]:
                 lists[wants["make"] * 10 + i] = [[], []]
-            return whole([[wants["make"] * 10 + wants["members"][0]]])
+            return whole([[wants["make"] * 10 + wants["members"][0]]], len(wants["members"]))
+        changed = 0
         if wants.get("claim"):
             name, value = wants["claim"]
             if name in names:
                 return refusal("unique_clash")
             names[name] = value
+            changed += 1
         for value, a, b, cost in wants.get("links", ()):
+            changed += 1 + (a % 10 < 2) + (b % 10 < 2)
             lists[a][0].append((value, b, cost))
             lists[b][1].append((value, a, cost))
 
@@ -519,7 +849,7 @@ class Pretend:
         read = wants["read"]
         if "lists" in read:
             seen_names = [[[n, names[n]] for n in read["names"] if n in names]] if read["names"] else []
-            return whole([row(k) + seen_names for k in read["lists"]])
+            return whole([row(k) + seen_names for k in read["lists"]], changed)
         if "every_name" in read:
             return whole([[n, names[n]] for n in sorted(names)])
         if "count" in read:
@@ -564,7 +894,7 @@ class PretendLedger:
                 return whole([[n, [[i, u, pad_of(u, history_ledger.BIG)] for i, u in enumerate(state[1], 1) if u % history_ledger.PARTS == wants["read"][1]]]])
             return whole(history_ledger.look(state[0], n, wants["read"]), changed)
         except history_ledger.No as no:
-            return refusal(no.code)
+            return refusal(no.code, blockers=no.blockers if no.code == "delete_blocked" else None)
 
 
 def pretend_history(seed, turns=600, clients=6, workload="lists"):
@@ -772,134 +1102,200 @@ class GoodOnes(unittest.TestCase):
 
 
 class EveryOrder(unittest.TestCase):
-    """Small histories where some transactions look at an old state. Trying every order says what the verdict has to be."""
+    """Small histories where some transactions look at an old state, or don't mind whose write ID it is. Trying every order says what the
+    verdict has to be."""
 
     def times(self, rng, story):
         """When each of a few transactions was sent, ran and was answered, in the order that they ran. Three clients have one server,
-        and then another. Whatever was going on when the first one ended lost its answer. Some of those ran, and some were sent again."""
-        clients, times, kill = [0.0] * 3, [], rng.choice((99, rng.uniform(0.5, 5)))
+        and then another. Whatever was going on when the first one ended lost its answer. Some of those ran, and some were sent again.
+        Nothing can run in between, and yet some do here. In some histories the first server ends early, the others are quick, and whoever
+        sends again takes its time, so that they can tell."""
+        has_gap = rng.random() < 0.4
+        clients, times, kill = [0.0] * 3, [], rng.uniform(0.3, 1) if has_gap else rng.choice((99, rng.uniform(0.5, 5)))
         for _ in range(rng.randint(3, 6)):
             c = rng.randrange(3)
             sent = clients[c] + rng.random()
-            answered = sent + rng.random() * 2
+            answered = sent + rng.random() * (0.4 if has_gap and sent > kill else 2)
             ran, again = rng.uniform(sent, answered), None
             if sent < kill < answered:
-                if rng.random() < 0.6:
-                    again = kill + rng.random()
+                if rng.random() < 0.7:
+                    again = kill + rng.random() * 2 + 2 * has_gap
                     answered = again + rng.random()
-                ran = ran if ran < kill else rng.uniform(again, answered) if again else None
+                ran = rng.uniform(kill, again) if again and rng.random() < 0.4 else ran if ran < kill else rng.uniform(again, answered) if again else None
                 answered = answered if again else None
             clients[c] = max(kill, sent) if answered is None else answered
             times.append((ran or kill, ran is not None, sent, answered, again, 1 if sent < kill else 2))
         story.ended(1, kill)
         return sorted(times, key=lambda t: t[0])
 
-    def tell(self, story, wants, answer, sent, answered, again, server, number=None):
+    def tell(self, story, wants, answer, sent, answered, again, server, write_id, number):
         """Writes down one transaction, with one try or two."""
-        if again:
+        write_id = write_id or (f"w{number}" if again else None)
+        if write_id and "write_id_reused" not in answer and "structure_changed" not in answer:
             answer = answer.replace('"settled":false', '"settled":true')
-            n = story.unit(wants, sent, None, None, f"w{sent}", server, number)
-            story.again(n, again, answered, answer, 2)
-        else:
-            story.unit(wants, sent, answered, None if answered is None else answer, None, server, number)
+        story.unit(wants, sent, None if again else answered, None if again or answered is None else answer, write_id, server, number)
+        if again:
+            story.again(number, again, answered, answer, 2)
 
-    def small(self, rng):
-        story, states, unknown = Story(), [({12: [[], []], 13: [[], []]}, {})], rng.choice((0, 0.1, 0.1, 0.5))
-        value = itertools.count(1)
+    def small(self, rng, story, model, start, choose):
+        """A pretend server that sometimes shows a state that's a little old, and then its changes go in the newest one all the same.
+        `choose` gives (what someone wants, whether it writes)."""
+        states, unknown, owners, has_one_id, shared = [start], rng.choice((0, 0.1, 0.1, 0.4)), {}, rng.random() < 0.4, 0
         for _, has_run, sent, answered, again, server in self.times(rng, story):
+            wants, is_write = choose(rng)
+            number = wants["unit"] = story.next()
+            write_id = "x" if is_write and has_one_id and shared < 2 and rng.random() < 0.7 else None
+            shared += write_id is not None
+            is_fair, fate = rng.random() < 0.85, rng.random()
+            if write_id and (write_id in owners) == is_fair:  # It's told that its ID is used, and now and then that's wrong.
+                answer, is_done = refusal("write_id_reused"), False
+            else:
+                answer = model.run(model.copy(states[max(0, len(states) - 1 - rng.choice((0, 0, 0, 0, 1, 2)))]), wants, number)
+                if is_write and rng.random() < 0.1 and "do" in wants:
+                    answer = refusal("structure_changed", maybe_done=bool(write_id or again))
+                new = model.copy(states[-1])
+                is_done = has_run and not answer.startswith('{"error"') and not model.run(new, wants, number).startswith('{"error"')
+                if fate > unknown / 2 and has_run:
+                    owners[write_id] = number
+                    if is_done and is_write:
+                        states.append(new)
+            self.tell(story, wants, answer, sent, *((answered, again) if fate > unknown else (None, None)), server, write_id, number)
+        return states[-1]
+
+    def small_lists(self, rng):
+        value = itertools.count(1)
+
+        def choose(rng):
             wants = {"read": {"lists": sorted(rng.sample((12, 13), rng.randint(1, 2))), "names": rng.choice(([], [7]))}}
-            if rng.random() < 0.6:
-                wants["links"] = [[next(value), rng.choice((12, 13)), rng.choice((12, 13)), 5] for _ in range(rng.choice((0, 1, 1, 2)))]
-                if rng.random() < 0.4 or not wants["links"]:
-                    wants["claim"] = [7, 100 + next(value)]
-            # What it sees can be a little old, and then its changes go in the newest state all the same.
-            old = states[max(0, len(states) - 1 - rng.choice((0, 0, 0, 1, 2)))]
-            answer = Pretend.run(Pretend.copy(old), wants)
-            new = Pretend.copy(states[-1])
-            is_done = has_run and not answer.startswith('{"error"') and not Pretend.run(new, wants).startswith('{"error"')
-            fate = rng.random()
-            if is_done and fate > unknown / 2:
-                states.append(new)
-            self.tell(story, wants, answer, sent, *((answered, again) if fate > unknown else (None, None)), server)
+            if rng.random() < 0.4:
+                return wants, False
+            wants["links"] = [[next(value), rng.choice((12, 13)), rng.choice((12, 13)), 5] for _ in range(rng.choice((0, 1, 1, 2)))]
+            if rng.random() < 0.4 or not wants["links"]:
+                wants["claim"] = [7, 100 + next(value)]
+            return wants, True
+
+        story = Story()
+        end = self.small(rng, story, Pretend, self.LISTS, choose)
+        # Every run ends with a look at all the names. Without that, there can be several who may have got one.
+        last = {"read": {"every_name": True}, "unit": story.next()}
+        story.unit(last, 100, 101, Pretend.run(end, last), None, 2, last["unit"])
         return story
 
     def small_ledger(self, rng):
-        """The same with the ledger. What a write sees can be old, and it still takes the newest ticket."""
-        story, states, unknown = Story("ledger"), [PretendLedger.empty()], rng.choice((0, 0.1, 0.4))
-        for _, has_run, sent, answered, again, server in self.times(rng, story):
-            do = rng.choice(([], ["parent", 1, 1, 1], ["parent", 1, 2, 2], ["delete parent", 1], ["delete one parent", 1], ["kid", "Child", 1, 1, 1], ["tie", 1, 1, 1, 1], ["swap"]))
-            wants = {"do": [do] if do else [], "read": rng.choice((["n"], ["tables", False], ["walk", 1, 1])), "unit": story.next()}
-            old = states[max(0, len(states) - 1 - rng.choice((0, 0, 0, 0, 1, 2)))]
-            answer = PretendLedger.run(PretendLedger.copy(old), wants, wants["unit"])
-            new, fate = PretendLedger.copy(states[-1]), rng.random()
-            is_done = has_run and not answer.startswith('{"error"') and not PretendLedger.run(new, wants, wants["unit"]).startswith('{"error"')
-            if is_done and fate > unknown / 2 and do:
-                states.append(new)
-            self.tell(story, wants, answer, sent, *((answered, again) if fate > unknown else (None, None)), server, wants["unit"])
+        few, many = (["parent", 1, 1, 1], ["swap"], ["swap"], ["swap"]), (["parent", 1, 1, 1], ["parent", 1, 2, 2], ["delete parent", 1], ["delete one parent", 1], ["kid", "Child", 1, 1, 1], ["kid", "Strict", 1, 1, 1], ["tie", 1, 1, 1, 1], ["swap"])
+        do = rng.choice((few, many, many))
+
+        def choose(rng):
+            is_write = rng.random() < 0.8
+            return {"do": [rng.choice(do)] if is_write else [], "read": rng.choice((["n"], ["tables", False], ["walk", 1, 1]))}, is_write
+
+        story = Story("ledger")
+        end = self.small(rng, story, PretendLedger, PretendLedger.empty(), choose)
         last = {"read": ["ledger"], "unit": story.next()}
-        story.unit(last, 100, 101, PretendLedger.run(states[-1], last, 0), None, 2, last["unit"])
+        story.unit(last, 100, 101, PretendLedger.run(end, last, 0), None, 2, last["unit"])
         return story
 
+    LISTS = {12: [[], []], 13: [[], []]}, {}
+    NEVER = float("inf")
+
     def units(self, story):
-        """Each transaction once: when it was first sent, when it was surely over, and its answer."""
+        """Each transaction once, with its answer and every time that it could have run: a list of (from, to)."""
         ends = {line["server"]: line["at"] for line in story.lines if line["what"] == "server"}
         units = {}
         for line in story.lines:
             if line["what"] == "try":
-                unit = units.setdefault(line["unit"], {**line, "over": None})
+                unit = units.setdefault(line["unit"], {**line, "when": []})
                 # The pretend database doesn't know who has an ID, so it never says that a refusal is settled.
                 unit["answer"] = line["answer"] and line["answer"].replace('"settled":true', '"settled":false')
-                unit["over"] = line["answered"] or ends.get(line["server"], float("inf"))
+                over = line["answered"] or ends.get(line["server"], self.NEVER)
+                if unit["answer"] and ("write_id_reused" in unit["answer"] or "structure_changed" in unit["answer"]):
+                    unit["when"] = []  # That's about this try alone, and it says that no other did it.
+                if line["sent"] <= over:
+                    unit["when"].append((line["sent"], over))
         return list(units.values())
 
-    def fits(self, units, in_time, model=Pretend, start=({12: [[], []], 13: [[], []]}, {})):
-        """Whether any order gives everyone the answer they got. This knows nothing about edges or circles."""
+    def fits(self, units, in_time, model, start, starts=2):
+        """Whether any order gives everyone the answer they got. This knows nothing about edges or circles.
+
+        Someone who was told that the structure keeps changing is there twice: when it began, and when it gave up. In between, the
+        structure has to change that many times."""
         known = [u for u in units if u["answer"] is not None]
         maybe = [u for u in units if u["answer"] is None and any(u["wants"].get(w) for w in ("links", "claim", "do"))]
 
-        def go(state, left, latest):
+        def go(state, owners, swaps, begun, left, now):
             if not any(u["answer"] is not None for u in left):
                 return True
             for u in left:
-                # In real time, nobody comes after someone who was sent when this was over.
-                if in_time and u["over"] < latest:
+                # As early as it can be, because that leaves the most to everyone after it.
+                at = next((max(now, start) for start, end in u["when"] if end >= now), None) if in_time else 0
+                if at is None:
+                    continue
+                rest = [v for v in left if v is not u]
+                if u["answer"] and "structure_changed" in u["answer"]:
+                    if u["unit"] not in begun:
+                        if go(state, owners, swaps, {**begun, u["unit"]: swaps}, left, at):
+                            return True
+                    elif swaps - begun[u["unit"]] >= starts and go(state, owners, swaps, begun, rest, at):
+                        return True
+                    continue
+                if u["write_id"] in owners:
+                    if (u["answer"] is None or "write_id_reused" in u["answer"]) and go(state, owners, swaps, begun, rest, at):
+                        return True
                     continue
                 new = model.copy(state)
                 answer = model.run(new, u["wants"], u["wants"].get("unit"))
-                is_refused = answer.startswith('{"error"')
                 if u["answer"] is not None and answer != u["answer"]:
                     continue
-                if go(state if is_refused else new, [v for v in left if v is not u], max(latest, u["sent"])):
+                is_swap = not answer.startswith('{"error"') and u["wants"].get("do") == [["swap"]]
+                if go(state if answer.startswith('{"error"') else new, {**owners, u["write_id"]: u} if u["write_id"] else owners, swaps + is_swap, begun, rest, at):
                     return True
             return False
 
-        return go(start, known + maybe, 0)
+        return go(start, {}, 0, {}, known + maybe, 0)
+
+    def compare(self, make, model, start, seed, count):
+        """The verdict on each of many small histories, against trying every order. The two kinds of no can differ, because the check says
+        so without an order if one answer alone shows that it can't be."""
+        rng, said = random.Random(seed), collections.Counter()
+        for number in range(count):
+            story = make(rng)
+            units = self.units(story)
+            wanted = "yes" if self.fits(units, True, model, start) else "late" if self.fits(units, False, model, start) else "no"
+            found = story.found()
+            told = f"history {seed}/{number}, {wanted}:\n" + "\n".join(map(json.dumps, units)) + f"\n{found.problems}"
+            self.assertEqual(verdict(found) == "yes", wanted == "yes", told)
+            said[wanted] += 1
+            said["the same verdict"] += verdict(found) == wanted
+            if wanted == "late":
+                whole = [{**u, "when": [(u["when"][0][0], u["when"][-1][1])] if u["when"] else []} for u in units]
+                said["late because of a gap"] += self.fits(whole, True, model, start)
+            for code in ("write_id_reused", "structure_changed"):
+                said[f"{wanted}, with {code}"] += any(code in (u["answer"] or "") for u in units)
+        return said
+
+    def every_order(self, workload, *codes):
+        with concurrent.futures.ProcessPoolExecutor(PARTS) as pool:
+            said = sum(pool.map(compare_some, [workload] * PARTS, range(PARTS)), collections.Counter())
+        print(f"  every order, {workload}: {dict(said)}")
+        self.assertGreater(min(said[v] for v in ("yes", "late", "no")), SMALL // 60, said)
+        self.assertGreater(min(said[v] for v in ("late because of a gap", *(f"{word}, with {code}" for word in ("yes", "late") for code in codes))), SMALL // 600, said)
+        return said
 
     def test_the_ledger_against_every_order(self):
-        rng, said = random.Random(25), collections.Counter()
-        for number in range(6000):
-            story = self.small_ledger(rng)
-            units = self.units(story)
-            fits = {in_time: self.fits(units, in_time, PretendLedger, PretendLedger.empty()) for in_time in (True, False)}
-            wanted = "yes" if fits[True] else "late" if fits[False] else "no"
-            found = story.found()
-            said[wanted] += 1
-            self.assertEqual(verdict(found) == "yes", wanted == "yes", f"history {number}, {wanted}:\n" + "\n".join(map(json.dumps, units)) + f"\n{found.problems}")
-            said["the same verdict"] += verdict(found) == wanted
-        self.assertGreater(min(said[v] for v in ("yes", "late", "no")), 100, said)
-        print(f"  every order, with the ledger: {dict(said)}")
+        self.every_order("ledger", "write_id_reused", "structure_changed")
 
-    def test_against_every_order(self):
-        rng, said = random.Random(24), collections.Counter()
-        for number in range(6000):
-            story = self.small(rng)
-            units = self.units(story)
-            wanted = "yes" if self.fits(units, True) else "late" if self.fits(units, False) else "no"
-            found = story.found()
-            said[wanted] += 1
-            self.assertEqual(verdict(found), wanted, f"history {number}:\n" + "\n".join(map(json.dumps, units)) + f"\n{found.problems}")
-        self.assertGreater(min(said[v] for v in ("yes", "late", "no")), 100, said)
-        print(f"  every order: {dict(said)}")
+    def test_the_lists_against_every_order(self):
+        said = self.every_order("lists", "write_id_reused")
+        self.assertGreater(said["the same verdict"], SMALL * 0.9)
+
+
+def compare_some(workload, seed):
+    """Part of the small histories, in a process of its own."""
+    every = EveryOrder()
+    if workload == "lists":
+        return every.compare(every.small_lists, Pretend, every.LISTS, seed, SMALL // PARTS)
+    with unittest.mock.patch.object(history_ledger, "MOST_STARTS", 2):  # There's no room for five in a history that's this small.
+        return every.compare(every.small_ledger, PretendLedger, PretendLedger.empty(), seed, SMALL // PARTS)
 
 
 class NoPlace(Exception):
