@@ -90,8 +90,8 @@ to look at both at least every 100 ms. Only the save can't be stopped once it st
 After that, the request says what became of it.
 
 Checking a request looks at both as well, every few milliseconds. The one thing it can't
-stop is a single change to the structure of a very large database. The slowest we know of
-takes about 0.6 seconds: a request that makes 9,000 tables.
+stop is a single change to the structure of a very large database. The slowest we've
+measured takes about 2 seconds: dropping 1,600 tables from a database with 50,000.
 
 A short request can finish just after its time is up, because it never got as far as
 looking at the clock.
