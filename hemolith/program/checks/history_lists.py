@@ -67,7 +67,7 @@ def append(i, a, b):
                      f"gone_at = {places[0]}, came_at = {places[1]}, cost = $c{i}, pack = $p{i}"]
 
 
-def write_query(wants):
+def write_query(wants, _unit):
     """The request for what a client wants, as (query, parameters)."""
     if "make" in wants:
         return ";\n".join(f"insert into List set k = {wants['make'] * 10 + i}, gone = 0, came = 0" for i in wants["members"]) + ";\nselect k from List where k = $k", {"k": wants["make"] * 10 + wants["members"][0]}

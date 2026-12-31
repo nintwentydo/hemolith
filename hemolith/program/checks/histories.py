@@ -8,7 +8,8 @@
 
 What has to be true is that transactions acted as if they ran one at a time, in an order that also fits real time: a write that was
 answered before a read was sent is in that read. There are two verdicts, "no order fits" and "an order fits, but not in real time".
-Nothing from Hemolith's own code is used to decide. history_order.py says what a history is, and history_lists.py what the clients do.
+Nothing from Hemolith's own code is used to decide. history_order.py says what a history is. history_lists.py and history_ledger.py
+say what the clients do and what's compared.
 
 About half the writes have a write ID. Some of those are sent twice at the same moment, or again after hanging up, after a whole answer or
 after a restart, or have their ID used for something else. Meanwhile the server is killed with SIGKILL, also while it's starting, and
@@ -33,12 +34,13 @@ import time
 import traceback
 from pathlib import Path
 
+import history_ledger
 import history_lists
 import history_postgres
 from history_order import HEALTHY, TOO_LITTLE, WRONG, Found, History, count_units, evidence, how_it_went, make_units
 from real import Incomplete, Real, build, uuid7
 
-WORKLOADS = {"lists": (history_lists.Lists, history_lists)}
+WORKLOADS = {"lists": (history_lists.Lists, history_lists), "ledger": (history_ledger.Ledger, history_ledger)}
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
 INSIDE = "HEMOLITH_HISTORIES_INSIDE"
 # How a write with an ID is sent, and how often.
@@ -114,8 +116,8 @@ class Wanted:
     """One transaction that a client wants, however often it's sent."""
 
     def __init__(self, recorder, workload, module, wants, write_id=None):
-        query, given = module.write_query(wants)
         self.number, self.wants, self.write_id, self.workload = recorder.next_unit(), wants, write_id, workload
+        query, given = module.write_query(wants, self.number)
         self.body = json.dumps({"database": "shop", "query": query, "parameters": given, **({"write_id": write_id} if write_id else {})})
         self.copies, self.went, self.error = 0, None, None
 

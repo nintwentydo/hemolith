@@ -18,12 +18,14 @@ import itertools
 import json
 import os
 import random
+import sqlite3
 import sys
 import unittest
 
 sys.dont_write_bytecode = True
 
 import histories
+import history_ledger
 import history_lists
 from history_order import NO_ORDER, NOT_IN_TIME, WRONG, History, circular
 
@@ -52,11 +54,15 @@ class Story:
         self.lines = [{"what": "settings", "at": 0, "workload": workload, "seed": 0, "seconds": 1}]
         self.units = 0
 
-    def unit(self, wants, sent, answered, answer, write_id=None, server=1):
+    def next(self):
         self.units += 1
-        self.lines.append({"what": "try", "unit": self.units, "client": self.units, "copy": 0, "wants": wants, "body": str(self.units), "write_id": write_id, "server": server,
-                           "sent": int(sent * S), "answered": None if answered is None else int(answered * S), "answer": answer})
         return self.units
+
+    def unit(self, wants, sent, answered, answer, write_id=None, server=1, number=None):
+        number = number or self.next()
+        self.lines.append({"what": "try", "unit": number, "client": number, "copy": 0, "wants": wants, "body": str(number), "write_id": write_id, "server": server,
+                           "sent": int(sent * S), "answered": None if answered is None else int(answered * S), "answer": answer})
+        return number
 
     def again(self, unit, sent, answered, answer, server=1):
         first = next(line for line in self.lines if line.get("unit") == unit)
@@ -345,6 +351,100 @@ class HandWritten(unittest.TestCase):
             self.assertEqual({frozenset(g) for g in circular(out)}, {g for g in wanted if len(g) > 1})
 
 
+class HandWrittenLedger(unittest.TestCase):
+    """The ledger's answers, by hand. Each write is [change, sent, answered, ticket it was told], and a ledger is read at the end."""
+
+    PARENT, OTHER, KID, GO = ["parent", 1, 5, 6], ["parent", 2, 7, 8], ["kid", "Child", 1, 9, 1], ["delete parent", 1]
+
+    def expect(self, wanted, entries, *units, clock=None, kinds=()):
+        """`units` are (what it does, what it reads, sent, answered, its rows or its refusal). `entries` are the units in the ledger."""
+        s = Story("ledger")
+        for do, read, sent, answered, got in units:
+            answer = got if isinstance(got, str) or got is None else whole(got, 2 + (do[0] != "swap") if do else 0)
+            s.unit({"do": [do] if do else [], "read": read}, sent, answered, answer)
+        s.unit({"read": ["ledger"]}, 100, 101, whole([[len(entries) if clock is None else clock, [[n, u] for n, u in enumerate(entries, 1)]]]))
+        found = s.found()
+        self.assertEqual(verdict(found), wanted, found.problems)
+        self.assertEqual({kind for _, kind, _ in found.problems} & set(kinds), set(kinds), found.problems)
+        if wanted == "yes":
+            self.assertEqual(found.problems, [])
+
+    def test_tickets(self):
+        a, b = (self.PARENT, ["n"], 1, 2, [[1]]), (self.OTHER, ["n"], 3, 4, [[2]])
+        self.expect("yes", [1, 2], a, b)
+        self.expect("no", [2, 1], a, b, kinds=["a write was told another ticket than it has"])
+        self.expect("no", [1, 1, 2], a, b, kinds=["a write happened twice"])
+        self.expect("no", [1, 2], a, b, clock=3, kinds=["the ledger doesn't run from 1 to the clock"])
+        self.expect("no", [1, 2], a, (*b[:4], [[1]]))
+        self.expect("late", [1], a, b, kinds=["a saved write is gone"])
+        self.expect("no", [2], a, b)
+        self.expect("no", [1, 2, 9], a, b, kinds=["a value that nobody sent"])
+
+    def test_tickets_in_real_time(self):
+        for sent, wanted in ((3, "late"), (1.5, "yes")):
+            self.expect(wanted, [2, 1], (self.PARENT, ["n"], 1, 2, [[2]]), (self.OTHER, ["n"], sent, 4, [[1]]))
+            # With no answer, nobody knows when the first one ended.
+            self.expect("yes", [2, 1], (self.PARENT, ["n"], 1, None, None), (self.OTHER, ["n"], sent, 4, [[1]]))
+
+    def test_unknown_and_refused(self):
+        self.expect("yes", [1], (self.PARENT, ["n"], 1, None, None))
+        self.expect("yes", [], (self.PARENT, ["n"], 1, None, None))
+        self.expect("no", [1], (self.PARENT, ["n"], 1, 2, refusal("stopping")), kinds=["a write that didn't happen was seen"])
+
+    def test_reads(self):
+        parent, tables = (self.PARENT, ["n"], 1, 2, [[1]]), ["tables", False]
+        for sent, n, parents, wanted in ((3, 1, [[1, 5, 6]], "yes"), (3, 0, [], "late"), (1.5, 0, [], "yes"), (3, 1, [], "no"), (3, 1, [[1, 6, 5]], "no"), (3, 2, [[1, 5, 6]], "late")):
+            with self.subTest(sent=sent, n=n, parents=parents):
+                self.expect(wanted, [1], parent, ([], tables, sent, 4, [[n, parents, [], [], [], []]]))
+
+    def test_two_reads_go_one_way(self):
+        # The write is still going on. Once someone has seen it, a later read has to see it too.
+        for second, wanted in ((0, "late"), (1, "yes")):
+            self.expect(wanted, [1], (self.PARENT, ["n"], 1, 9, [[1]]), ([], ["n"], 2, 3, [[1]]), ([], ["n"], 4, 5, [[second]]))
+
+    def test_a_cascade(self):
+        before = [(self.PARENT, ["n"], 1, 2, [[1]]), (self.KID, ["n"], 3, 4, [[2]]), (self.GO, ["n"], 5, 6, [[3]])]
+        for children, wanted in (([], "yes"), ([[1, 9, None]], "no"), ([[1, 9, 1]], "no")):
+            with self.subTest(children=children):
+                self.expect(wanted, [1, 2, 3], *before, ([], ["tables", False], 7, 8, [[3, [], children, [], [], []]]))
+
+    def test_refusals(self):
+        parent = (self.PARENT, ["n"], 1, 2, [[1]])
+        for do, sent, code, wanted, kinds in ((self.PARENT, 3, "unique_clash", "yes", []), (self.OTHER, 3, "unique_clash", "no", ["an answer fits no state at all"]), (self.KID, 1.5, "not_one", "yes", []),
+                                              (self.KID, 3, "not_one", "late", ["an answer fits only another time"]), (["kid", "Child", 1, 9, 2], 3, "unique_clash", "no", ["an answer fits no state at all"])):
+            with self.subTest(do=do, sent=sent):
+                self.expect(wanted, [1], parent, (do, ["n"], sent, 4, refusal(code)), kinds=kinds)
+
+    def test_a_blocked_delete(self):
+        # It's only blocked once the last statement has run. Reading a strict row's parent comes before that, and the parent is gone.
+        before = [(self.PARENT, ["n"], 1, 2, [[1]]), (["kid", "Strict", 1, 9, 1], ["n"], 3, 4, [[2]])]
+        for read, right in ((["n"], "delete_blocked"), (["ends"], "delete_blocked"), (["tables", False], "missing_row")):
+            for code in ("delete_blocked", "missing_row"):
+                with self.subTest(read=read, code=code):
+                    self.expect("yes" if code == right else "no", [1, 2], *before, (self.GO, read, 5, 6, refusal(code)))
+
+    def test_a_refusal_because_of_a_write_that_was_lost(self):
+        # Whatever a lost write would have explained is a fault. The parent never got a ticket, so nothing had its name.
+        self.expect("no", [], (self.PARENT, ["n"], 1, None, None), (self.PARENT, ["n"], 2, 3, refusal("unique_clash")), kinds=["an answer fits no state at all"])
+
+    def test_refusals_go_one_way(self):
+        # Two refusals while a parent is added and nobody has heard back: the child had a parent, and later there was none.
+        kid = (self.KID, ["n"])
+        for first, second, wanted in (("unique_clash", "not_one", "late"), ("not_one", "unique_clash", "yes")):
+            with self.subTest(first=first):
+                parents = {"unique_clash": self.PARENT, "not_one": self.KID}
+                self.expect(wanted, [1], (self.PARENT, ["n"], 1, 9, [[1]]), (parents[first], ["n"], 2, 3, refusal(first)), (parents[second], kid[1], 4, 5, refusal(second)))
+
+    def test_a_write_that_had_to_be_refused(self):
+        self.expect("no", [1, 2], (self.PARENT, ["n"], 1, 2, [[1]]), (self.PARENT, ["n"], 3, 4, [[2]]), kinds=["a write went ahead that had to be refused"])
+
+    def test_a_field_that_comes_and_goes(self):
+        swap, add = (["swap"], ["n"], 1, 2, [[1]]), ["add extra", 3]
+        self.expect("yes", [1], swap, ([], ["tables", True], 3, 4, refusal("unknown_field")))
+        self.expect("no", [1], swap, (["drop extra"], ["n"], 3, 4, refusal("field_taken")))
+        self.expect("late", [1], (add, ["n"], 1, 2, None), ([], ["tables", True], 3, 4, [[1, [], [], [], [], []]]), ([], ["tables", True], 5, 6, refusal("unknown_field")))
+
+
 # A pretend database.
 
 
@@ -361,7 +461,7 @@ class Pretend:
         return {k: [list(left), list(came)] for k, (left, came) in lists.items()}, dict(names)
 
     @staticmethod
-    def run(state, wants):
+    def run(state, wants, _unit=None):
         """Does it to `state`, and gives the answer. After a refusal, the state is no good any more."""
         lists, names = state
         if "make" in wants:
@@ -406,6 +506,31 @@ class Pretend:
         return whole([row + beside for row in go[read["walk"]]()])
 
 
+class PretendLedger:
+    """Workload 2, one request at a time. It uses the model of the check, which SQLite is compared with below."""
+
+    @staticmethod
+    def empty():
+        return [history_ledger.EMPTY, []]
+
+    @staticmethod
+    def copy(state):
+        return [state[0], list(state[1])]
+
+    @staticmethod
+    def run(state, wants, unit):
+        try:
+            state[0], changed = history_ledger.after(state[0], wants)
+            if wants.get("do"):
+                state[1].append(unit)
+            n = len(state[1])
+            if wants["read"] == ["ledger"]:
+                return whole([[n, [[i, u] for i, u in enumerate(state[1], 1)]]])
+            return whole(history_ledger.look(state[0], n, wants["read"]), changed)
+        except history_ledger.No as no:
+            return refusal(no.code)
+
+
 def pretend_history(seed, turns=600, clients=6, workload="lists"):
     """A good history: clients that overlap, repeats, tries with no answer, one ID for two writes, and servers that end."""
     rng = random.Random(seed)
@@ -417,10 +542,10 @@ def pretend_history(seed, turns=600, clients=6, workload="lists"):
     def act(at, do):
         heapq.heappush(line, (at, next(order), do))
 
-    def do(wants):
+    def do(wants, unit):
         nonlocal state
         trial = model.copy(state)
-        answer = model.run(trial, wants)
+        answer = model.run(trial, wants, unit)
         if not answer.startswith('{"error"'):
             state = trial
         return answer
@@ -432,22 +557,22 @@ def pretend_history(seed, turns=600, clients=6, workload="lists"):
         wants = shared.choose(rng)
         sent, pause = now, rng.expovariate(1) * 0.004
         has_id = shared.is_write(wants) and rng.random() < 0.5 or "make" in wants
-        write_id, mine, fate = f"w{next(order)}" if has_id else None, server, rng.random()
+        write_id, mine, fate, unit = f"w{next(order)}" if has_id else None, server, rng.random(), story.next()
 
         def ran():
             if mine != server:  # The server ended before it got to this.
-                story.unit(wants, sent, None, None, write_id, mine)
+                story.unit(wants, sent, None, None, write_id, mine, unit)
                 return begin(left - 1)
-            answer = do(wants)
+            answer = do(wants, unit)
             if write_id and answer.startswith('{"error"'):
                 answer = answer.replace('"settled":false', '"settled":true')
             back = now + rng.expovariate(1) * 0.004
 
             def heard():
                 if "make" not in wants and fate < 0.05:  # It ran, and the answer was lost.
-                    story.unit(wants, sent, None, None, write_id, mine)
+                    story.unit(wants, sent, None, None, write_id, mine, unit)
                     return begin(left - 1)
-                n = story.unit(wants, sent, back, answer, write_id, mine)
+                n = story.unit(wants, sent, back, answer, write_id, mine, unit)
                 if not answer.startswith('{"error"'):
                     shared.is_there(wants)
                 if write_id and fate < 0.5:
@@ -466,7 +591,8 @@ def pretend_history(seed, turns=600, clients=6, workload="lists"):
         server += 1
 
     for wants in shared.set_up():
-        story.unit(wants, now, now + 0.001, do(wants), f"w{next(order)}")
+        n = story.next()
+        story.unit(wants, now, now + 0.001, do(wants, n), f"w{next(order)}", number=n)
         shared.is_there(wants)
         now += 0.002
     for c in range(clients):
@@ -478,11 +604,123 @@ def pretend_history(seed, turns=600, clients=6, workload="lists"):
         what()
     for wants in shared.last_reads():
         now += 0.002
-        story.unit(wants, now, now + 0.001, do(wants), None, server)
+        n = story.next()
+        story.unit(wants, now, now + 0.001, do(wants, n), None, server, n)
     return story
 
 
-MODELS = {"lists": Pretend}
+MODELS = {"lists": Pretend, "ledger": PretendLedger}
+
+
+class Sqlite:
+    """The tables of workload 2 in SQLite, to compare the model with."""
+
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.db.executescript("""pragma foreign_keys = on;
+            create table parent (name integer primary key, red int, blue int);
+            create table child (name int unique, size int, parent int not null references parent on delete cascade);
+            create table loose (name int unique, size int, parent int references parent on delete set null);
+            create table strict_ (name int unique, size int, parent int not null references parent on delete restrict);
+            create table tie (value int, cost int, origin int not null references parent on delete cascade, destination int not null references parent on delete cascade)""")
+
+    def table(self, name):
+        return "strict_" if name == "Strict" else name.lower()
+
+    def do(self, what, *w):
+        """The code if it's refused, or nothing."""
+        ask, there = self.db.execute, lambda table, name: self.db.execute(f"select count(*) from {table} where name = ?", (name,)).fetchone()[0] == 1
+        try:
+            if what == "parent":
+                ask("insert into parent (name, red, blue) values (?, ?, ?)", w)
+            elif what == "kid":
+                if w[3] is not None and not there("parent", w[3]):
+                    return "not_one"
+                ask(f"insert into {self.table(w[0])} values (?, ?, ?)", w[1:])
+            elif what == "tie":
+                ask("insert into tie values (?, ?, ?, ?)", w)
+            elif what in ("delete parent", "delete one parent"):
+                if what == "delete one parent" and not there("parent", w[0]):
+                    return "not_one"
+                ask("delete from parent where name = ?", w)
+            elif what == "delete kid":
+                ask(f"delete from {self.table(w[0])} where name = ?", w[1:])
+            elif what == "move":
+                if not there(self.table(w[0]), w[1]) or not there("parent", w[2]):
+                    return "not_one"
+                ask(f"update {self.table(w[0])} set parent = ? where name = ?", (w[2], w[1]))
+            elif what == "let go":
+                ask("update loose set parent = null where name = ?", w)
+            elif what == "dearer":
+                ask("update tie set cost = cost + ? where origin = ?", (w[1], w[0]))
+            elif what == "untie":
+                ask("delete from tie where origin = ?", w)
+            elif what == "paint":
+                ask(f"update parent set {w[0]} = {w[0]} + ? where name = ?", (w[2], w[1]))
+            elif what == "set extra":
+                ask("update parent set extra = ? where name = ?", (w[1], w[0]))
+            elif what == "swap":
+                for a, b in (("red", "spare"), ("blue", "red"), ("spare", "blue")):
+                    ask(f"alter table parent rename column {a} to {b}")
+            elif what == "add extra":
+                ask(f"alter table parent add column extra int default {w[0]}")
+            else:
+                ask("alter table parent drop column extra")
+        except sqlite3.IntegrityError as e:
+            return "unique_clash" if "UNIQUE" in str(e) else "not_one" if what == "tie" else "delete_blocked"
+        except sqlite3.OperationalError as e:
+            return "field_taken" if "duplicate column" in str(e) else "unknown_field" if "no such column" in str(e) else str(e)
+
+    def rows(self, text, *given):
+        return [list(row) for row in self.db.execute(text, given)]
+
+    def look(self, n, read):
+        ties = self.rows("select value, cost, origin, destination from tie order by value")
+        kids = [self.rows(f"select name, size, parent from {self.table(t)} order by name") for t in history_ledger.KIDS]
+        if read[0] == "tables":
+            return [[n, self.rows(f"select name, red, blue{', extra' * read[1]} from parent order by name"), *kids, ties]]
+        if read[0] == "ends":
+            def of(table, field, name, end="parent"):
+                return [x for (x,) in self.rows(f"select {field} from {table} where {end} = ? order by {field}", name)]
+
+            ends = [[p, *(of(self.table(t), "name", p) for t in history_ledger.KIDS), of("tie", "value", p, "origin"), of("tie", "value", p, "destination")] for (p,) in self.rows("select name from parent order by name")]
+            return [[n, ends, *self.rows("select (select count(*) from child), (select coalesce(sum(size), 0) from child), (select count(*) from loose where parent is null), "
+                                         "(select coalesce(sum(cost), 0) from tie), (select max(value) from tie)")[0]]]
+        _, steps, start = read
+        beside = [sum(t[1] for t in ties), ties]
+        if steps == "reachable":
+            rows = self.rows("with recursive r(z, h) as (select destination, 1 from tie where origin = ? union select destination, h + 1 from r join tie on origin = z where h < 9) "
+                             "select z, min(h) from r group by z", start)
+            return sorted([n, z, h, *beside] for z, h in rows)
+        if steps == 1:
+            return sorted([n, z, [v], c, *beside] for z, v, c in self.rows("select destination, value, cost from tie where origin = ?", start))
+        return sorted([n, z, [v, w], c, *beside] for z, v, w, c in self.rows("select y.destination, x.value, y.value, x.cost + y.cost from tie x join tie y on y.origin = x.destination and y.value != x.value where x.origin = ?", start))
+
+
+class Model(unittest.TestCase):
+    def test_against_sqlite(self):
+        codes, looked = collections.Counter(), 0
+        for seed in range(12):
+            rng, shared, theirs, ours = random.Random(seed), history_ledger.Ledger(), Sqlite(), history_ledger.EMPTY
+            for n in range(700):
+                what, *words = shared.change(rng)
+                theirs.db.execute("savepoint s")
+                code = theirs.do(what, *words)
+                theirs.db.execute("release s")
+                try:
+                    ours, mine = history_ledger.after(ours, {"do": [[what, *words]], "read": ["n"]})[0], None
+                except history_ledger.No as no:
+                    mine = no.code
+                self.assertEqual(code, mine, f"{seed}/{n}: {what} {words} on {ours}")
+                codes[code] += 1
+                read = shared.read(rng, False)
+                if read[0] == "tables" and read[1] and ours.default is None:
+                    continue
+                self.assertEqual(history_ledger.look(ours, n, read), theirs.look(n, read), f"{seed}/{n}: {read} after {what} {words}")
+                looked += 1
+            theirs.db.close()
+        self.assertGreater(min(codes[c] for c in ("unique_clash", "not_one", "delete_blocked", "unknown_field", "field_taken")), 20, codes)
+        print(f"  against SQLite: {dict(codes)}, and {looked} reads")
 
 
 class GoodOnes(unittest.TestCase):
@@ -526,11 +764,34 @@ class EveryOrder(unittest.TestCase):
             story.unit(wants, sent, answered if is_known else None, answer if is_known else None)
         return story
 
-    def fits(self, units, in_time):
+    def small_ledger(self, rng):
+        """The same with the ledger. What a write sees can be old, and it still takes the newest ticket."""
+        story, states, unknown = Story("ledger"), [PretendLedger.empty()], rng.choice((0, 0.1, 0.4))
+        clients, times = [0.0] * 3, []
+        for _ in range(rng.randint(3, 6)):
+            c = rng.randrange(3)
+            sent = clients[c] + rng.random()
+            clients[c] = answered = sent + rng.random() * 2
+            times.append((rng.uniform(sent, answered), sent, answered))
+        for _, sent, answered in sorted(times):
+            do = rng.choice(([], ["parent", 1, 1, 1], ["parent", 1, 2, 2], ["delete parent", 1], ["delete one parent", 1], ["kid", "Child", 1, 1, 1], ["tie", 1, 1, 1, 1], ["swap"]))
+            wants = {"do": [do] if do else [], "read": rng.choice((["n"], ["tables", False], ["walk", 1, 1])), "unit": story.next()}
+            old = states[max(0, len(states) - 1 - rng.choice((0, 0, 0, 0, 1, 2)))]
+            answer = PretendLedger.run(PretendLedger.copy(old), wants, wants["unit"])
+            new, fate = PretendLedger.copy(states[-1]), rng.random()
+            is_done = not answer.startswith('{"error"') and not PretendLedger.run(new, wants, wants["unit"]).startswith('{"error"')
+            if is_done and fate > unknown / 2 and do:
+                states.append(new)
+            is_known = fate > unknown
+            story.unit(wants, sent, answered if is_known else None, answer if is_known else None, number=wants["unit"])
+        last = {"read": ["ledger"], "unit": story.next()}
+        story.unit(last, 100, 101, PretendLedger.run(states[-1], last, 0), number=last["unit"])
+        return story
+
+    def fits(self, units, in_time, model=Pretend, start=({12: [[], []], 13: [[], []]}, {})):
         """Whether any order gives everyone the answer they got. This knows nothing about edges or circles."""
         known = [u for u in units if u["answer"] is not None]
-        maybe = [u for u in units if u["answer"] is None and (u["wants"].get("links") or u["wants"].get("claim"))]
-        start = {12: [[], []], 13: [[], []]}, {}
+        maybe = [u for u in units if u["answer"] is None and any(u["wants"].get(w) for w in ("links", "claim", "do"))]
 
         def go(state, left, optional):
             if not any(u["answer"] is not None for u in left):
@@ -539,8 +800,8 @@ class EveryOrder(unittest.TestCase):
                 # In real time, nobody goes before someone who was answered before they were sent.
                 if in_time and any(v["answered"] is not None and v["answered"] < u["sent"] for v in left if v is not u):
                     continue
-                new = Pretend.copy(state)
-                answer = Pretend.run(new, u["wants"])
+                new = model.copy(state)
+                answer = model.run(new, u["wants"], u["wants"].get("unit"))
                 is_refused = answer.startswith('{"error"')
                 if u["answer"] is not None and answer != u["answer"]:
                     continue
@@ -549,6 +810,20 @@ class EveryOrder(unittest.TestCase):
             return False
 
         return go(start, known + maybe, None)
+
+    def test_the_ledger_against_every_order(self):
+        rng, said = random.Random(25), collections.Counter()
+        for number in range(6000):
+            story = self.small_ledger(rng)
+            units = story.lines[1:]
+            fits = {in_time: self.fits(units, in_time, PretendLedger, PretendLedger.empty()) for in_time in (True, False)}
+            wanted = "yes" if fits[True] else "late" if fits[False] else "no"
+            found = story.found()
+            said[wanted] += 1
+            self.assertEqual(verdict(found) == "yes", wanted == "yes", f"history {number}, {wanted}:\n" + "\n".join(map(json.dumps, units)) + f"\n{found.problems}")
+            said["the same verdict"] += verdict(found) == wanted
+        self.assertGreater(min(said[v] for v in ("yes", "late", "no")), 100, said)
+        print(f"  every order, with the ledger: {dict(said)}")
 
     def test_against_every_order(self):
         rng, said = random.Random(24), collections.Counter()
@@ -741,6 +1016,99 @@ class Damage:
 
         self.pick(self.reads(), free)
 
+    # Workload 2.
+
+    def last_ledger(self):
+        i, line = max(((i, line) for i, line in self.whole if line["wants"]["read"] == ["ledger"]), key=lambda p: p[1]["sent"])
+        return i, json.loads(line["answer"])
+
+    def is_told(self, unit):
+        """Whether this unit got a whole answer."""
+        return any(line["unit"] == unit for _, line in self.whole)
+
+    def knows_ticket(self, unit):
+        return any(line["unit"] == unit and json.loads(line["answer"])["rows"] for _, line in self.whole)
+
+    def two_tickets_swapped(self):
+        """At least one of them was told its ticket. Without that, a swap can be harmless: a walk that found nothing doesn't say its
+        ticket, and two writes to different rows can go either way round."""
+        i, answer = self.last_ledger()
+        entries = answer["rows"][0][1]
+        n = self.random.choice([n for n in range(len(entries) - 1) if self.knows_ticket(entries[n][1]) or self.knows_ticket(entries[n + 1][1])])
+        entries[n][1], entries[n + 1][1] = entries[n + 1][1], entries[n][1]
+        self.change(i, answer)
+
+    def ticket_gone(self):
+        """One ticket isn't in the ledger, and it still runs from 1 to the clock."""
+        i, answer = self.last_ledger()
+        (row,) = answer["rows"]
+        gone = self.random.randrange(len(row[1]))
+        # If it's the last one and nobody was told, then it's a write that didn't happen.
+        if gone == len(row[1]) - 1 and not self.is_told(row[1][gone][1]):
+            gone -= 1
+        row[0], row[1] = row[0] - 1, [[n, unit] for n, (_, unit) in enumerate(row[1][:gone] + row[1][gone + 1:], 1)]
+        self.change(i, answer)
+
+    def refused_write_in_the_ledger(self):
+        i, answer = self.last_ledger()
+        (row,) = answer["rows"]
+        there = {unit for _, unit in row[1]}
+        done = {line["unit"] for _, line in self.whole}
+        never = [line["unit"] for _, line in self.tries if line["wants"].get("do") and (line["answer"] or "").startswith('{"error"') and line["unit"] not in there | done]
+        row[0], row[1] = row[0] + 1, [*row[1], [row[0] + 1, self.random.choice(never)]]
+        self.change(i, answer)
+
+    def plain_reads(self):
+        return [(i, line) for i, line in self.whole if not line["wants"].get("do") and line["wants"]["read"] != ["ledger"] and self.count[line["unit"]] == 1 and json.loads(line["answer"])["rows"]]
+
+    def value_changed(self):
+        """Any one number in a read, other than its ticket."""
+        def places(value):
+            for at, x in enumerate(value):
+                if isinstance(x, list):
+                    yield from places(x)
+                elif isinstance(x, int):
+                    yield value, at
+
+        def add(i, line):
+            answer = json.loads(line["answer"])
+            row = self.random.choice(answer["rows"])
+            could = [p for part in row for p in ([(row, row.index(part))] if isinstance(part, int) and part is not row[0] else places(part) if isinstance(part, list) else [])]
+            if could:
+                where, at = self.random.choice(could)
+                where[at] += 1
+                self.change(i, answer)
+                return True
+
+        self.pick(self.plain_reads(), add)
+
+    def old_answer(self):
+        """A read gets what the same read got earlier, though a later ticket had been answered by the time it was sent."""
+        reads = [(i, line, json.loads(line["answer"])["rows"][0][0]) for i, line in self.plain_reads()]
+        done = sorted((line["answered"], json.loads(line["answer"])["rows"][0][0]) for _, line in self.whole if line["wants"].get("do") and json.loads(line["answer"])["rows"])
+
+        def swap(i, line, _):
+            known = max((n for answered, n in done if answered < line["sent"]), default=0)
+            older = [other for _, other, n in reads if other["wants"] == line["wants"] and n < known]
+            if older:
+                self.lines[i] = {**line, "answer": self.random.choice(older)["answer"]}
+                return True
+
+        self.pick(reads, swap)
+
+    def refusal_changed(self):
+        """Another code than the one it got. In any one state there's only one right code, and some state has to give this one."""
+        def swap(i, line):
+            if line["answer"] and line["answer"].startswith('{"error"') and self.count[line["unit"]] == 1 and line["wants"].get("do"):
+                answer, codes = json.loads(line["answer"]), history_ledger.may_be_refused_with(line["wants"])
+                others = {"unique_clash", "not_one", "delete_blocked", "unknown_field", "field_taken"} - codes
+                if answer["error"]["code"] in codes:
+                    answer["error"]["code"] = self.random.choice(sorted(others))
+                    self.change(i, answer)
+                    return True
+
+        self.pick(self.tries, swap)
+
     # Both workloads.
 
     def repeat_changed(self):
@@ -753,7 +1121,8 @@ class Damage:
         self.change(i, answer)
 
 
-KINDS = {"lists": ("newest_entry_gone", "middle_entry_gone", "one_end_gone", "two_entries_swapped", "total_changed", "refused_value_seen", "saved_write_vanished", "name_freed", "repeat_changed")}
+KINDS = {"lists": ("newest_entry_gone", "middle_entry_gone", "one_end_gone", "two_entries_swapped", "total_changed", "refused_value_seen", "saved_write_vanished", "name_freed", "repeat_changed"),
+         "ledger": ("two_tickets_swapped", "ticket_gone", "refused_write_in_the_ledger", "value_changed", "old_answer", "refusal_changed", "repeat_changed")}
 
 
 def load(source):
