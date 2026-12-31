@@ -106,9 +106,11 @@ priv fn is_beheaded(folder: str) -> bool needs { std.sys.Fs } fails { Error } {
 ///
 /// A database that can't be opened doesn't stop this. Requests to it are told why, and [[Engine.trouble]] says it too.
 pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    // Locking makes a file, and a folder that isn't a server's has to stay as it is.
+    if !is_there("${own_folder(folder)}/data")? { if is_beheaded(folder)? { fail Error.UsersGone }; fail Error.NotSetUp }
     let lock = lock_folder(folder)?
     errdefer std.sys.Fs.close_quiet(move lock)
-    let own = open_own(folder) catch { why => { if why is .NotSetUp { if is_beheaded(folder)? { fail Error.UsersGone } }; fail why } }
+    let own = open_own(folder)?
     errdefer own.close()
     let state = match own.load(USERS)? {
         .Some(bytes) => hemolith.access.State.from_bytes(bytes) catch { e => fail Error.Users { why: e } },

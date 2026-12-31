@@ -540,6 +540,13 @@ def what_stays(program):
         (data / "databases/lost+found").mkdir(parents=True)
         ran = server.command("setup", data, "ann", works=False)
         check(ran.returncode == 0 and (data / "databases/lost+found").is_dir(), f"setup beside a lost+found ended with {ran.returncode}: {ran.stderr}")
+        # Someone mistypes the folder. Nothing in theirs changes.
+        theirs = server.folder / "someone's"
+        (theirs / "users").mkdir(parents=True)
+        (theirs / "users/names.txt").write_text("mine")
+        for words in (("databases", theirs), ("create-database", theirs, "a"), ("remove-database", theirs, "a"), ("serve", theirs, "port=0")):
+            ran = server.command(*words, works=False)
+            check(ran.returncode == 1 and sorted(p.name for p in theirs.rglob("*")) == ["names.txt", "users"], f"{words[0]} ended with {ran.returncode}, and in someone's own folder there's now {sorted(p.name for p in theirs.rglob('*'))}")
 
 
 def busy_disk(program):
