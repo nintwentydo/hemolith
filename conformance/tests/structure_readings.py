@@ -100,17 +100,20 @@ class StructureReadings:
                 ("select 1 as n from Shop", "add unique (c), add unique (c)", "drop unique (c)", "bad_rule"),
                 ("select 1 as n from Shop", "add check (c > 0), add check (c > 0)", "drop check (c > 0)", "bad_rule"),
                 ("select 1 as n from Shop", "add unique (j, c)", "drop unique (c, j)", "bad_rule"),
-                ("select 1 as n from Shop", "add unique (c, c)", "drop unique (c, c)", "bad_rule"),
                 ("alter table Bin add column o references Shop optional inverse both", "alter column r set inverse both", "alter column r drop inverse", "duplicate_name"),
                 ("select 1 as n from Shop", "alter column r set inverse n", "alter column r drop inverse", "duplicate_name"),
-                ("alter table Item alter column r type references Shop | Bin", "alter column r type references Bin | Bin", "alter column r type references Bin | Item", "duplicate_name"),
                 ("create index on Item (c)", "drop column n; create index on Item (c); alter table Item add column n int", "add column e int; drop index on Item (c)", "bad_rule")):
             self.tries(code, start, f"alter table Item {wrong}")
             self.tries(None, start, f"alter table Item {wrong}; alter table Item {right}")
             self.tries(code, start, f"alter table Item {wrong}; select n from Shop; alter table Item {right}")
         self.tries("bad_ends", "alter table Knows add from x to y, add from y to x, drop from x to y")
         self.tries("bad_rule", "alter table Shop add column m int, add named by n, add named by m, drop named by n")
-        self.tries("duplicate_name", "alter table Shop add column items int; alter table Item alter column r drop inverse")
+        self.tries("duplicate_name", "alter table Shop add column items int")
+        self.tries(None, "alter table Shop add column items int; alter table Item alter column r drop inverse")
+        self.tries(None, "alter table Shop rename column n to items; alter table Item alter column r drop inverse")
+        for change, code in (("add unique (c, c), drop unique (c, c)", "bad_rule"), ("alter column r type references Bin | Bin, drop column r", "duplicate_name"),
+                             ("alter column s type enum('a', 'a'), drop column s", "duplicate_name"), ("add from r to r, drop from r to r", "bad_ends")):
+            self.tries(code, f"alter table Item {change}")
         self.tries(None, "create table New (a references Shop, b references Shop, unique (a), between a and b); alter table New drop unique (a)")
 
     def test_structure_list(self):

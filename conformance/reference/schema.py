@@ -120,7 +120,7 @@ class Declarer:
     def field(self, new):
         """A new field, without its default. Whether the structure allows it is only asked once the list ends."""
         f = Field(new.name, self.type(new), new.optional, None, new.on_delete or "restrict", self.enum_name(new), new.inverse)
-        self.places |= {("on delete", f.made): new.on_delete_at, ("inverse", f.made): new.inverse_at, ("tables", f.made): second(new.details)}
+        self.places |= {("on delete", f.made): new.on_delete_at, ("inverse", f.made): new.inverse_at}
         return f
 
     def free_name(self, name, at):
@@ -167,11 +167,12 @@ class Declarer:
             if name not in self.schema.types:
                 raise Refused("syntax", no_type(name, self.schema.types), at)
             return Type("enum", choices=self.schema.types[name])
-        names = [name for name, _ in f.details]
+        names = []
+        for name, at in f.details:
+            if name in names:
+                raise Refused("duplicate_name", f"{name!r} is here twice.", at)
+            names.append(name)
         if f.type == "enum":
-            for n, (name, at) in enumerate(f.details):
-                if name in names[:n]:
-                    raise Refused("duplicate_name", f"{name!r} is here twice.", at)
             for name, at in f.details:
                 if len(name.encode()) > MOST_CHOICE or any(c < " " or "\x7f" <= c <= "\x9f" for c in name):
                     raise Refused("bad_rule", f"A choice can have {MOST_CHOICE} bytes, and no control characters such as a line break.", at)
@@ -193,6 +194,8 @@ class Declarer:
         for name in (new.a, new.b):
             if name not in table.fields:
                 raise self.checker.no_field(table.name, name, table.fields, at)
+        if new.a == new.b:
+            raise Refused("bad_ends", "The two ends need to be different fields.", at)
         table.ends, table.back = Ends(new.a, new.b, new.both_ways), new.inverse
         self.places |= {("ends", table.made): at, ("pair", table.made): new.inverse_at}
 
@@ -203,6 +206,8 @@ class Declarer:
                               "to find.", at)
             if name not in table.fields:
                 raise self.checker.no_field(table.name, name, table.fields, at)
+        if len(set(names)) < len(names):
+            raise Refused("bad_rule", f"{what} names the same field twice.", at)
 
     def unique(self, table, names, at):
         self.rule_fields(table, names, at, "A unique rule")
@@ -219,7 +224,7 @@ class Declarer:
                     raise Refused("bad_field_option", f"{table.name}.{f.name} is required, so a delete can't clear it. Mark it optional.",
                                   self.places.get(("on delete", f.made)))
                 if len(set(f.type.tables)) < len(f.type.tables):
-                    raise Refused("duplicate_name", f"{table.name}.{f.name} names the same table twice.", self.places.get(("tables", f.made)))
+                    raise Refused("duplicate_name", f"{table.name}.{f.name} names the same table twice.")
             self.ends(table, self.places.get(("ends", table.made)))
             self.rules(table, table.name in new)
         for table in self.schema.tables.values():
@@ -249,8 +254,6 @@ class Declarer:
                 raise Refused("end_inverse", f"{table.name} goes both ways, so a way back from {name!r} would miss the links saved the "
                               f"other way round. Name the pair instead: between {ends.a} and {ends.b} inverse {f.back}.",
                               self.places.get(("inverse", f.made), at))
-        if ends.a == ends.b:
-            raise Refused("bad_ends", "The two ends need to be different fields.", at)
         a, b = table.fields[ends.a].type, table.fields[ends.b].type
         if ends.both_ways and a != b:
             raise Refused("bad_ends", f"A link that goes both ways joins two rows of one table. {ends.a!r} is a {a} and {ends.b!r} is a {b}.", at)
@@ -278,11 +281,3 @@ class Declarer:
         for name in names:
             if table.fields[name].type.name not in SORTABLE | {"row"}:
                 raise Refused("bad_rule", f"{what} can't use {name!r}, because {table.fields[name].type} values can't be compared.", at)
-        if len(set(names)) < len(names):
-            raise Refused("bad_rule", f"{what} names the same field twice.", at)
-
-
-def second(details):
-    """The place of the first name that's there for the second time, or None."""
-    names = [found[0] for found in details if isinstance(found, tuple)]
-    return next((details[n][1] for n, name in enumerate(names) if name in names[:n]), None)

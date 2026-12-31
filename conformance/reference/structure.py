@@ -256,7 +256,7 @@ class Changer:
         return table.fields[name]
 
     def new_name(self, table, name, at):
-        if name == "id" or name in table.fields or any(name == way for way, *_ in self.declarer.ways_to(table)):
+        if name == "id" or name in table.fields:
             raise Refused("duplicate_name", f"{table.name} already has something called {name!r}.", at)
 
     @staticmethod
@@ -410,7 +410,7 @@ class Changer:
         if new.name == "enum":
             self.keep_choices(table, set(old.choices) - set(new.choices))
         table.fields[name] = f = replace(f, type=new, default=default, enum=named)
-        self.declarer.places |= {(what, f.made): e.at for what in ("tables", "inverse")}
+        self.declarer.places["inverse", f.made] = e.at
         self.blame_ends(table, e.at)
         # If no row has to be written again, every value stays as it is. So no rule has to look at them again either.
         built = self.build_again(table, lambda names: name in names) if again else set()

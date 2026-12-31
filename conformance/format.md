@@ -89,7 +89,7 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `too_deep` | Too many levels of nesting |
 | `unsupported` | It fits the grammar, but it's left out on purpose |
 | `unknown_table`, `unknown_field`, `unknown_function`, `unknown_param` | A name that isn't there. Where only a table or a small table will do, as in `exists(x)` or `list(y from x)`, it's `unknown_table`. |
-| `duplicate_name` | Two tables, enum types, fields, headings or aliases with one name, or a table and an enum type with the same one, or one field set twice, or a reference that names one table twice |
+| `duplicate_name` | Two tables, enum types, fields, headings or aliases with one name, or a table and an enum type with the same one, or one field set twice, or the same table twice in one reference |
 | `reserved_name` | A word that can't be a name |
 | `long_name` | A name with more than 63 letters |
 | `type_mismatch` | Two types that don't go together, or a condition that isn't true or false |

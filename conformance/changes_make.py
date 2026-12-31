@@ -300,7 +300,7 @@ class Maker(generate.Maker):
     def dropped_too_early(self):
         """A list that drops a table or a type before the fields that use it, or points at a table that never comes. Then it mostly
         puts that right, one field at a time. None if nothing suits it."""
-        what, codes = self.pick(["table", "table", "type", "missing"]), ("table_in_use", "type_in_use", "unknown_table", "duplicate_name")
+        what, codes = self.pick(["table", "table", "type", "missing"]), ("table_in_use", "type_in_use", "unknown_table")
         if what == "missing":
             missing = self.new_word(TABLES, self.names())
             f = self.new_field("owner", "references", tuple((x, 0) for x in self.pick([[missing], [missing, *self.model][:2]])), self.chance(0.8),
@@ -312,7 +312,7 @@ class Maker(generate.Maker):
                 word = self.new_word(TABLES, {*self.names(), missing})
                 steps = [replace(other, table=word, fields=(self.scalar_field("size"), f))]
                 ends = [s.DropTable(0, 0, word, 0, False), s.Alter(0, 0, word, 0, (s.Edit(0, 0, "drop column", name="owner"),))]
-            ends += [other, *([self.edit(table, "rename to", to=missing)] if table else [])]
+            ends.append(other)
             return self.whole((*steps, *([] if self.chance(0.2) else [self.pick(ends)])), codes=codes)
         if what == "table":
             table = self.table(self.referenced)
@@ -351,7 +351,7 @@ class Maker(generate.Maker):
     def not_allowed_yet(self):
         """A list that leaves a structure nobody could make in one go, and then mostly puts it right. None if nothing suits it."""
         plans = [self.loose_end, self.cleared_but_required, self.rule_twice, self.rule_on_json, self.way_back_twice, self.rule_on_one_end,
-                 self.table_twice, self.two_kinds_of_end]
+                 self.two_kinds_of_end]
         steps = self.pick(plans)()
         if not steps:
             return None
@@ -393,9 +393,17 @@ class Maker(generate.Maker):
         return table and [self.edit(table, "add unique", names=(word,)), self.edit(table, "drop unique", names=(word,))]
 
     def way_back_twice(self):
-        """One reference takes the name of another one's way back, or of a field, and then one of them gives it up."""
+        """One reference takes the name of another one's way back, and then one of them gives it up. Or it's a field and a way back."""
         ways = [(x, w, k[1]) for x in self.model.values() for w, k in x.fields.items() if k[0] == "row" and w in x.back]
         others = [(a, b) for a in ways for b in ways if a[:2] != b[:2] and set(a[2]) & set(b[2])]
+        if ways and (not others or self.chance(0.4)):
+            table, word, targets = self.pick(ways)
+            back = self.edit(table, "drop inverse", name=word)
+            target = self.model.get(self.pick(targets))
+            field = target and self.pick(target.fields)
+            if self.chance(0.5):
+                return target and [self.edit(target, "add column", value=replace(self.scalar_field(table.back[word]), optional=True)), back]
+            return target and [self.edit(table, "set inverse", name=word, to=field), self.pick([back, self.edit(target, "drop column", name=field, sure=True)])]
         if not others:
             return None
         (table, word, _), (other, also, _) = self.pick(others)
@@ -414,21 +422,6 @@ class Maker(generate.Maker):
         if self.chance(0.4):
             return self.edit(table, "set inverse", name=a, to=self.new_way()), self.pick([apart, self.edit(table, "drop inverse", name=a)])
         return self.edit(table, "add unique", names=names), self.pick([apart, self.edit(table, "drop unique", names=names)])
-
-    def table_twice(self):
-        """A reference that names one table twice, which could also happen when a table gets the name another one is waiting for."""
-        table, word = self.field("row", fits=lambda x, w: len(x.fields[w][1]) > 1)
-        if table and self.chance(0.6):
-            old = table.fields[word][1]
-            return [self.edit(table, "type", name=word, value=self.new_field(word, "references", tuple((x, 0) for x in new)))
-                    for new in ((old[0], old[0]), old)]
-        target, table = self.table(), self.table(lambda x: "owner" not in {*x.fields, *x.ways})
-        if not target or not table:
-            return None
-        new = self.new_word(TABLES, self.names())
-        f = self.new_field("owner", "references", ((new, 0), (target.name, 0)), True)
-        return (self.edit(table, "add column", value=f), self.edit(target, "rename to", to=new),
-                self.edit(replace(table, name=new) if table is target else table, "drop column", name="owner"))
 
     def two_kinds_of_end(self):
         """The ends of a link that goes both ways point at one table, so both have to move before it's right again."""
