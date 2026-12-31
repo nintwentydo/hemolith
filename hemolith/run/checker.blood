@@ -40,6 +40,8 @@ priv struct Checker {
     /// How many parts of conditions have been looked at to copy them for one.
     priv leads_copied: u32,
     priv needs: Vec<Need>,
+    /// The tables whose rows the login can read. A plan can only start from another table if it's one of these. See `lead.blood`.
+    priv readable: Vec<u32>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
     /// Why it was refused. Nearly every function here can refuse, and this keeps what they pass back small.
@@ -144,6 +146,7 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         leads_tried: 0,
         leads_copied: 0,
         needs: [],
+        readable: [],
         named: [],
         problem: .None,
         shortcuts,
