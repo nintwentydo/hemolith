@@ -51,9 +51,17 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
         .Negate(value) => negate_cell(mut r, eval(p, mut r, value)?, node.at)?,
         .ToDecimal { value, places } => to_decimal_cell(mut r, eval(p, mut r, value)?, places, node.at)?,
         .ToFloat(value) => to_float_cell(mut r, eval(p, mut r, value)?, node.at)?,
+        .WithTable(value) => match eval(p, mut r, value)? {
+            .Ref(to) => .Named(to),
+            _ => .Missing,
+        },
         .Small(s) => small_answer(p, mut r, s, node)?,
         .Total(t) => total_answer(p, mut r, t, node.at)?,
-        .Heading(i) => r.columns[i.to_u64()],
+        // Only an answer shows a row's ID with its table. Anything that compares one wants the row itself.
+        .Heading(i) => match r.columns[i.to_u64()] {
+            .Named(to) => .Ref(to),
+            other => other,
+        },
         .Key(i) => r.keys.items[r.group * r.key_width + i.to_u64()],
     }
 }

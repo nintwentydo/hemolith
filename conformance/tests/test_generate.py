@@ -170,7 +170,7 @@ class Translating(unittest.TestCase):
         schema = SCHEMA + "; create table Note (n int); create table Pin (what references Shop | Trip optional, shop references Shop optional)"
         id = generate.row_id(1)
         good = {"table": "Shop", "id": id}
-        for text, value in [("what = $x", good), ("$x = shop", good), ("what.id = $x", good), ("shop.id = $x", good), ("shop = $x", id),
+        for text, value in [("what = $x", good), ("$x = shop", good), ("what.id = $x", good), ("shop.id = $x", good), ("$x is null", good), ("shop = $x", id),
                             ("shop.id = $x", id.upper()), ("shop = $x", None), ("shop = one(Trip).src", None), ("shop.id = one(Trip).src.id", None),
                             (f"shop.id = uuid '{id}'", None), (f"uuid '{id}' < shop.id", None), ("shop.id < one(Shop).id", None)]:
             sql(f"select shop.id from Pin where {text}", {"x": value}, schema=schema)
@@ -178,11 +178,28 @@ class Translating(unittest.TestCase):
                             ("what = $x", {**good, "n": 1}), ("shop = $x", {"id": id}), ("what.id = $x", {**good, "table": None}),
                             ("shop.id = $x", {**good, "id": 1}), ("what = $x", {**good, "table": "shop"}), ("what = $x", ["Shop", id]),
                             ("shop = $x", {**good, "id": id.replace("-7", "-4")}), ("shop = $x", "5"), ("shop.id = $x", id + "0"), ("what = $x", {**good, "table": ["Shop"]}),
+                            ("$x is null", {**good, "table": "Nothing"}), ("$x is null", {**good, "id": "x"}), ("$x = $x", good), ("$x < what.id", good),
                             ("shop.id = one(Trip).id", None), ("shop.id < one(Trip).id", None), ("shop = one(Trip).id", None),
                             ("what.id = one(Note).id", None), (f"what.id = uuid '{id}'", None),
                             ("shop.id = uuid '019b0000-0000-4000-8000-000000000001'", None), ("uuid '5' = uuid '5'", None)]:
             with self.subTest(text, value=value), self.assertRaises(Disagree):
                 sql(f"select shop.id from Pin where {text}", {"x": value}, schema=schema)
+
+    def test_a_heading_already_has_its_type(self):
+        schema = SCHEMA + "; create table Pin (n int, what references Shop | Trip)"
+        params = {"x": {"table": "Shop", "id": generate.row_id(1)}}
+        engine = SQLite()
+        self.addCleanup(engine.close)
+        engine.load("x", tables_from(schema), {**ROWS, "Pin": [
+            {"id": generate.row_id(7), "n": 1, "what": params["x"]},
+            {"id": generate.row_id(8), "n": 2, "what": {"table": "Trip", "id": generate.row_id(4)}}]})
+        for text, wanted in [("select n, what.id as x from Pin order by x = $x, n", [2, 1]), ("select n, $x as x from Pin order by x = what.id, n", [2, 1]),
+                             ("select n, $x as x from Pin order by x = $x, n desc", [2, 1])]:
+            with self.subTest(text):
+                self.assertEqual([r[0] for r in engine.run(sql(text, params, schema=schema).sql)], wanted)
+        for text in ["select n, $x as x from Pin order by x = one(Shop)", "select n, '5' as x from Pin order by x = n"]:
+            with self.subTest(text), self.assertRaises(Disagree):
+                sql(text, params, schema=schema)
 
 
 class Making(unittest.TestCase):
@@ -315,10 +332,14 @@ class Making(unittest.TestCase):
                 found["in a list"] += any(kind.startswith("list(") and "table_and_id" in kind for kind in kinds)
             both = {name for name, value in c.params.items() if isinstance(value, dict) and set(value) == {"table", "id"}}
             for s in c.request:
+                found["shown by itself"] += asked.code is None and any(isinstance(x.value, t.Param) and x.value.name in both for x in getattr(s, "columns", ()))
+                found["compared with nothing"] += asked.code is None and any(isinstance(x, t.IsNull) and isinstance(x.value, t.Param) and x.value.name in both for x in generate.nodes(s))
+                found["counted"] += asked.code is None and any(isinstance(x, t.Call) and x.name == "count" and any(isinstance(a, t.Param) and a.name in both for a in x.args) for x in generate.nodes(s))
+                found["JSON"] += asked.code is None and any(isinstance(x, t.Param) and x.name in both and c.params[x.name]["table"] == "Nothing" for _, _, x in getattr(s, "sets", ()))
                 found["set"] += asked.code is None and any(isinstance(x, t.Param) and x.name in both for _, _, x in getattr(s, "sets", ()))
                 found["compared"] += asked.code is None and any(isinstance(x, t.Compare) and any(
                     isinstance(side, t.Param) and side.name in both for side in (x.left, x.right)) for x in generate.nodes(s))
-        for what in ["a column", "in a list", "set", "compared"]:
+        for what in ["a column", "in a list", "set", "compared", "shown by itself", "compared with nothing", "counted", "JSON"]:
             self.assertGreater(found[what], 0, what)
 
     def test_a_longer_condition_that_starts_with_a_key_turns_up(self):
