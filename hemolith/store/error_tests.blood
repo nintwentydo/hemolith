@@ -337,8 +337,8 @@ test "errors: a root slot that can't be read is tried once more" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         for slot in 0u64..LAYOUT.slots {
-            // Each slot once, one of them twice, and one read to see if this disk can do it.
-            for (errors, reads) in [(1u64, LAYOUT.slots + 2), (0, LAYOUT.slots + 2), (3, LAYOUT.slots + 2)] {
+            // Each slot once, one of them twice, and one read of each file to see if its disk can do it.
+            for (errors, reads) in [(1u64, LAYOUT.slots + 4), (0, LAYOUT.slots + 4), (3, LAYOUT.slots + 4)] {
                 Drive.set_faults(Faults { unreadable: 2u64 << slot, heals_after: errors })
                 let db = open<Error>("/db", small(), again)?
                 defer db.close()
