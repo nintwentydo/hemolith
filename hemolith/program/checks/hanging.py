@@ -3,20 +3,23 @@
 
     python3 hemolith/program/checks/hanging.py [--program HEMOLITH] [--only WORDS]
 
-The disks are pretend, as in both.py. That one tries every kind of failure at every step, with a few clients. This one has crowds. Five
+The disks are pretend, as in both.py. That one tries every kind of failure at every step, with a few clients. This one has crowds. Six
 servers run at the same time, each with a disk that hangs until this script says otherwise:
 
   crowds   Two databases are on that disk, and far more writes wait for it than can run at once. A third database is on a good disk. Its
            reads and writes all work meanwhile, and so does /manage.
   reads    A few writes wait for the disk. Reads of the same database still work, because what they need is in memory.
+  back     The disk works again after a while, and the server never stops. Everyone who waited hears how it went, the answers match the
+           rows, and the next writes work.
   users    The server's own users are on that disk. A crowd of changes to them waits, and every database goes on.
   closing  The disk starts to hang when nobody uses the database. The server has to write to it once more as it closes the database.
   logs     Only the server's own log is on that disk. Nobody has to wait for it, and the end only waits for a moment.
 
-Each of them ends with SIGTERM while the disk still hangs. The server gives up on it after `stop_time_ms` and a little more, says in its
+Apart from `back`, each of them ends with SIGTERM while the disk still hangs. The server gives up on it after `stop_time_ms` and a little more, says in its
 log what it was waiting for, and ends with an error. Nobody is told that a write was saved while its disk hangs, and nobody loses their
 connection before SIGTERM. After a new start on a healthy disk, every row that was there before is still there once, and so is every write
 that was answered as saved. Every other one is there once or not at all, until it's sent again.
+A write that ran out of time isn't there, whether or not its answer was sure of that.
 
 It takes about 40 seconds. The last lines say how long the disk kept people waiting past their time limit.
 """
@@ -40,7 +43,7 @@ from both import HANG, HANG_FLUSH, HANG_WRITE, Bad, Disks, need
 from real import Incomplete, Real, Refused, build, uuid7
 
 # What's on the disk that hangs.
-ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",),
+ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "back": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",),
          "logs": ("logs",)}
 CROWD = 90      # Writes that wait at once. More than the 64 that can run.
 LIMIT = 1.0     # Their time limit, in seconds.
@@ -49,8 +52,8 @@ STOP = 1.0      # `stop_time_ms`, in seconds.
 GIVE_UP = 5.0   # How long the server waits after that. See ending.blood in hemolith/server.
 CLOSE, CLOSE_EACH = 20.0, 1.0    # How long the databases get to close, and how much more for each. See program.blood.
 LAST_LINES = 2.0                 # And the last lines of its log.
-# How a write that waits for the disk can be refused, and whether it may be there all the same.
-WHY = {"out_of_time": False, "too_busy": False, "management_busy": False, "stopping": False}
+# How a write that waits for the disk can be refused. All of these come before it's in the log, so it isn't there.
+WHY = {"out_of_time", "too_busy", "management_busy", "stopping"}
 
 
 class Write:
@@ -59,7 +62,7 @@ class Write:
     def __init__(self, n, action=None):
         self.n, self.id, self.action = n, uuid7(), action
         self.could, self.took, self.code, self.ended, self.trouble = {0, 1}, None, None, None, None
-        self.is_settled, self.late = False, 0
+        self.is_settled, self.is_sure, self.late = False, False, 0
 
     def send(self, client, limit=LIMIT):
         started = time.monotonic()
@@ -71,8 +74,10 @@ class Write:
                 need(answer["changed"] == 1, f"write {self.n} says that it changed {answer['changed']} rows")
             self.could, self.code = {1}, "saved"
         except Refused as e:
-            self.code, self.is_settled = e.code, bool(e.settled)
-            if not e.maybe_done:
+            self.code, self.is_settled, self.is_sure = e.code, bool(e.settled), not e.maybe_done
+            # Its time can be up before it had its turn, when nobody has looked for an earlier copy with its ID yet. That's all that the
+            # answer isn't sure about, and there's no earlier copy here. So this one can't be there either.
+            if self.is_sure or self.ran_out():
                 self.could = {0}
         except (ConnectionError, Incomplete, http.client.IncompleteRead):
             self.code = "no answer"
@@ -82,6 +87,10 @@ class Write:
         self.took = self.ended - started
         self.late = self.took - limit
         return self
+
+    def ran_out(self):
+        """Whether it ran out of time. Without an ID, there's no earlier copy to wonder about, so then its answer has to be sure."""
+        return self.code == "out_of_time" and (self.is_sure or not self.action)
 
 
 def until(is_so, seconds=30):
@@ -213,7 +222,7 @@ class Hanging:
                 need(w.code != "saved", f"{what} was answered as saved")
                 need(w.code not in ("no answer", "stopping") or w.ended >= self.told, f"{what} got '{w.code}' before anyone stopped the server")
                 need(not w.is_settled, f"{what} got '{w.code}' as its final answer, and it's saved when it's sent again")
-                need(w.code == "no answer" or WHY.get(w.code) == (1 in w.could), f"{what} got '{w.code}', and {'it may be' if 1 in w.could else 'it isn' + chr(39) + 't'} there")
+                need(w.code == "no answer" or w.code in WHY and w.could == {0}, f"{what} got '{w.code}', and {'it may be' if 1 in w.could else 'it isn' + chr(39) + 't'} there")
         return took
 
     def look(self):
@@ -293,6 +302,28 @@ def reads(h):
     return f"10 writes wait for the disk, and the same database had {went}. Ended {took:.1f} s after SIGTERM"
 
 
+def back(h):
+    h.hang()
+    writes, held = h.crowd("one", CROWD), 0
+    time.sleep(LIMIT + 1)
+    held = h.still_waiting()
+    need(held > 40, f"back: only {held} writes wait for the disk, so nothing is crowded")
+    h.disks.mend()
+    works = time.monotonic()
+    for t in h.waiting[0][2]:
+        t.join(max(works + SLACK - time.monotonic(), 0))
+    need(not h.still_waiting(), f"back: the disk has worked for {SLACK:.0f} s, and {h.still_waiting()} of the writes that waited for it still have no answer")
+    took = time.monotonic() - works
+    for w in writes:
+        need(w.code == "saved" or w.ran_out(), f"back: write {w.n} waited for the disk, and once that worked it got {w.trouble or w.code}")
+    got = collections.Counter(w.code if w.is_sure or w.code == "saved" else f"{w.code} before its turn" for w in writes)
+    h.compare("once the disk was back")
+    went = h.go_on("one", 1)
+    code = h.server.stop()
+    need(code == 0, f"back: on a disk that works again it should have ended with 0, and it was {code}")
+    return f"{held} writes waited, and all of them had an answer {took * 1000:.0f} ms after the disk was back ({', '.join(f'{k}: {n}' for k, n in got.items())}). Then the same database had {went}"
+
+
 def users(h):
     h.hang()
     # Most of them wait a second for their turn. The first database is used meanwhile, and the others once they've been refused.
@@ -328,11 +359,11 @@ def main():
     options.add_argument("--only", default="", help="only the ones with this in their name")
     given = options.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    chosen = [w for w in (crowds, reads, users, closing, logs) if given.only in w.__name__]
+    chosen = [w for w in (crowds, reads, back, users, closing, logs) if given.only in w.__name__]
     if not chosen:
         sys.exit(f"nothing here has '{given.only}' in its name")
     problems, late, began, open_now = 0, [], time.monotonic(), []
-    with tempfile.TemporaryDirectory(prefix="hemolith-hanging-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(5) as pool:
+    with tempfile.TemporaryDirectory(prefix="hemolith-hanging-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(6) as pool:
         base = Path(base).resolve()
         program = Path(given.program or build(into=base)).resolve()
         library = base / "libdisks.so"
