@@ -105,7 +105,9 @@ priv fn start_move(mut w: hemolith.store.Write, s: hemolith.store.Session, old: 
     check_empty(mut w, s, steps)?
     let is_slow = rebuild(mut w, s, old, new, steps, sorting, cutoff)?
     // Two ends of a link can share a tree that one of them had to itself before, or the other way round. It has the new entries by now.
-    let drop = [old.indexes[i].tree for i in unmatched(old, new) if !new.indexes.any({ x => x.tree == old.indexes[i].tree })]
+    let kept: std.Set<u64> = std.Set.new()
+    for x in new.indexes { kept.insert(x.tree) }
+    let drop = [old.indexes[i].tree for i in unmatched(old, new) if !kept.contains(old.indexes[i].tree)]
     for t in old.tables {
         if new.table_at(t.number).is_some() { continue }
         for tree in [rows_tree(t.number), ids_tree(t.number), used_tree(t.number)] { drop.push(tree) }

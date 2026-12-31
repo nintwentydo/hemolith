@@ -832,3 +832,54 @@ test "changing a big structure is refused before it starts, and an ordinary one 
         assert store.schema().tables().len() == 9_003
     }
 }
+
+/// `count` choices as a request writes them.
+priv fn choice_list(count: u64) -> str { std.text.join(["'c$i'" for i in 0..count], ", ") }
+
+test "a change that needs millions of steps is refused before any of them is made" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = std.text.join(["f$i E optional" for i in 0..4_096u64], ", ")
+        let store = store_with("create type E as enum (${choice_list(4_097)}); create table T ($fields)")?
+        defer MemoryStore.release(move store)
+        let drops: Vec<str> = ["alter type E drop value 'c$i'" for i in 0..4_096u64]
+        // The table has no rows, but this would still be a step for each choice in each field: 16.8 million.
+        let said = say(store, std.text.join(drops, "; "), Params.new(), anything)
+        if !said.starts_with("work_limit ") { dbg(said.clone()) }
+        assert said.starts_with("work_limit ") && said.contains("too much in this request to check")
+        // A few of them are fine. The steps are what it counts, as well as what it takes to find what still uses each choice.
+        let (effort, _) = checking_effort(store, std.text.join(drops[..10].to_vec(), "; "), Params.new())?
+        assert effort >= 10 * 4_096 * EFFORT_PER_FIELD && effort < MOST_EFFORT / 4
+        assert say(store, std.text.join(drops[..10].to_vec(), "; "), Params.new(), anything) == "changed 0 "
+    }
+}
+
+test "matching the choices of two big enum types counts, for every field that goes from one to the other" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = std.text.join(["f$i E optional" for i in 0..1_500u64], ", ")
+        let store = store_with("create type E as enum (${choice_list(4_000)}); create type F as enum (${choice_list(4_001)}); create table T ($fields, own enum ('a', 'b') optional)")?
+        defer MemoryStore.release(move store)
+        let moves: Vec<str> = ["alter table T alter column f$i type F" for i in 0..1_500u64]
+        assert say(store, std.text.join(moves, "; "), Params.new(), anything).starts_with("work_limit ")
+        // What any change to this structure takes.
+        let (base, _) = checking_effort(store, "alter table T add column x int optional", Params.new())?
+        let (effort, _) = checking_effort(store, moves[0], Params.new())?
+        assert effort >= base + 2 * 4_000 && effort < base + MOST_EFFORT / 100
+        assert say(store, std.text.join(moves[..20].to_vec(), "; "), Params.new(), anything) == "changed 0 "
+        // A list that's written on a field is compared with the one it has, and each choice that goes is looked for everywhere.
+        let (effort, _) = checking_effort(store, "alter table T alter column own type enum ('a', 'b', 'c')", Params.new())?
+        assert effort < base + MOST_EFFORT / 100
+    }
+}
+
+test "a type that a request makes counts for the changes that come after it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int)")?
+        defer MemoryStore.release(move store)
+        let make = "create type E as enum (${choice_list(6_000)})"
+        let drops: Vec<str> = ["alter type E drop value 'c$i'" for i in 0..5_000u64]
+        let (alone, _) = checking_effort(store, make, Params.new())?
+        let (both, _) = checking_effort(store, "$make; ${std.text.join(drops, "; ")}", Params.new())?
+        // Each of them is looked for among all the choices there are.
+        assert both - alone >= 5_000 * 6_000 / NAMES_PER_EFFORT
+    }
+}

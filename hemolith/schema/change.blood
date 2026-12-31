@@ -169,7 +169,7 @@ pub enum Work {
     /// Turn what's in slot `from` into the new type and write it in slot `to`, in every row. Refuse
     /// if a value doesn't fit.
     ///
-    /// For an enum, `choices` says which choice becomes which. If a row has one that isn't there,
+    /// For an enum, `choices` says which choice becomes which, in order of `from`. If a row has one that isn't there,
     /// refuse. Never match choices by their text, because the same list can rename them. For any
     /// other type it's empty, and `value.fit` does the work.
     Rewrite { from: u16, to: u16, choices: Vec<ChoiceMove> },
@@ -178,7 +178,7 @@ pub enum Work {
 /// What a change asks of rows that are already saved. Slots are the finished schema's.
 ///
 /// If one change takes several choices or tables away from a field, there's a step for each.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum Demand {
     /// The field has to have something in it now.
     Required { slot: u16 },
@@ -193,6 +193,16 @@ pub enum Demand {
 /// The field it's about, or `.None` for the table's checks.
 pub fn Demand.slot(d: Demand) -> Option<u16> {
     match d { .Required { slot } | .Choice { slot, .. } | .Target { slot, .. } => .Some(slot), .Rules => .None }
+}
+
+/// What asks about a value like this in a field, if anything can. So it finds the step to refuse for, when a field can't have the value.
+pub fn Demand.about(slot: u16, v: hemolith.value.Value) -> Option<Demand> {
+    match v {
+        .Missing => .Some(.Required { slot }),
+        .Enum(own) => .Some(.Choice { slot, choice: own.choice }),
+        .Reference(to) => .Some(.Target { slot, table: to.table }),
+        _ => .None,
+    }
 }
 
 /// A choice in the old type, and the one that takes its place in the new type, by number.

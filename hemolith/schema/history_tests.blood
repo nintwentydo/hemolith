@@ -1124,6 +1124,11 @@ test "the steps for a list do what its changes say, one at a time" (seed: u64) {
             for i in 0..s.tables.len() { if rows.len() < 30 && p.pick(3) > 0 { rows.push(p.row(s, s.tables[i])?) } }
             let changes = p.list(s)
             let .Ok(applied) = try apply(s, changes, 777) else { continue }
+            // Nobody finds out about more of them than it said there could be.
+            let most = make_all(s, changes, 777)?.most_steps(s)
+            let losses: u64 = 0
+            for step in applied.steps { if step.work is .CheckRows { why: .Choice { .. } | .Target { .. } } { losses += 1 } }
+            assert losses <= most
             let m = model_of(s, rows)
             for i in 0..changes.len() { m.make(changes[i], i) }
             assert !m.confused

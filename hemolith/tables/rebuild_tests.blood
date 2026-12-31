@@ -448,3 +448,65 @@ test "rebuild: a row that would be too long to save is named, and isn't cut shor
         provide { Tables.Stored(m) } { assert texts_of(m.schema(), "T", "n")? == ["1", "1", "1"] }
     }
 }
+
+test "rebuild: a file in the database's folder that isn't the database's stays the same, whether an index is built or refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        // It's enough rows that the entries don't fit in memory, and two of them clash.
+        let rows: Vec<(u64, Vec<(str, hemolith.value.Value)>)> = [(i, [("n", .Int(if i == 300 { 1 } else { i.to_i64() }))]) for i in 1u64..=300]
+        fill_table(mut s, "T", rows)?
+        let own = std.bytes.of_str("My shopping list")
+        std.sys.Fs.write("/db/sort", own.clone())?
+        let before = names_in("/db")?
+        assert before.contains("sort")
+        assert try_change(mut s, [new_index("T", ["n"])])? == "done"
+        assert std.sys.Fs.read("/db/sort")? == own && names_in("/db")? == before
+        assert try_change(mut s, [.AddUnique { table: "T", unique: hemolith.schema.NewUnique { fields: ["n"] } }])?.ends_with("clash 1: 300=1")
+        assert std.sys.Fs.read("/db/sort")? == own && names_in("/db")? == before
+    }
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(folder)?]
+    names.sort()
+    names
+}
+
+priv fn kind_field(name: str) -> hemolith.schema.NewField { hemolith.schema.NewField { name: name.clone(), kind: .Enum("Kind"), optional: true } }
+
+priv fn a_kind(schema: hemolith.schema.Schema, choice: u16) -> hemolith.value.Value { choice_in(schema, "T", "a", choice) }
+
+priv fn drop_kind(choice: u64) -> hemolith.schema.Change { .DropChoice { of: .Named("Kind"), choice: "c$choice" } }
+
+test "rebuild: rows that lost different things are each told by the step that took it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let kinds: Vec<str> = ["c$i" for i in 0..60u64]
+        let db = database_of([.CreateType { name: "Kind", choices: kinds }, new_table("Other", [kind_field("k")], [], .None), new_table("T", [kind_field("a"), int_field("n"), kind_field("b")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let schema = { let m = s.start()?; defer m.close(); m.schema().to_owned() }
+        fill_table(mut s, "T", [(1, [("a", a_kind(schema, 50)), ("b", a_kind(schema, 3))]), (2, [("a", a_kind(schema, 3)), ("b", a_kind(schema, 41))]), (3, [("a", a_kind(schema, 59)), ("b", a_kind(schema, 41))]), (4, [("b", a_kind(schema, 59))])])?
+        // Nobody has these. Each is a step for `Other.k`, one for `a` and one for `b`, in that order.
+        let changes: Vec<hemolith.schema.Change> = [drop_kind(c) for c in 10u64..40]
+        assert try_change(mut s, changes)? == "done"
+        // Rows 2 and 3 have the first of these that anyone has, in `b`.
+        let changes: Vec<hemolith.schema.Change> = [drop_kind(40), drop_kind(41), drop_kind(42), drop_kind(50)]
+        assert try_change(mut s, changes)? == "step 5 slot 2: 2 of 2 3"
+        let changes: Vec<hemolith.schema.Change> = [drop_kind(40), drop_kind(50), drop_kind(41)]
+        assert try_change(mut s, changes)? == "step 4 slot 0: 1 of 1"
+        // The same when the field changes its type as well, and every row is written again.
+        let next: hemolith.schema.Change = .CreateType { name: "Next", choices: ["c$i" for i in 0..60u64] }
+        let turn: hemolith.schema.Change = .SetType { table: "T", field: "a", kind: .Enum("Next") }
+        assert try_change(mut s, [next.clone(), drop_kind(50), turn.clone()])?.ends_with(": 1 of 1")
+        assert try_change(mut s, [next, turn])? == "done"
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            assert texts_of(m.schema(), "T", "a")? == ["c50", "c3", "c59", "-"]
+        }
+    }
+}

@@ -34,17 +34,19 @@ priv fn count_own_choices(mut c: Checker, kind: hemolith.query.ValueType, at: he
 /// a copy that lasts until the request is done.
 priv fn copy_effort(s: hemolith.schema.Schema) -> u64 {
     let parts: u64 = 0
+    let targets: u64 = 0
     let bytes: u64 = 0
     for t in s.tables() {
         parts += t.fields.len() + t.indexes.len() + t.uniques.len() + t.checks.len()
         for f in t.fields {
+            targets += targets_in(f.kind)
             bytes += long_bytes(f.before)
             if f.default is .Some(.Value(v)) { bytes += long_bytes(v) }
         }
         for k in t.checks { bytes += k.text.len() }
     }
     for e in s.enums() { parts += 1 + e.choices.len() }
-    s.tables().len() * EFFORT_PER_TABLE + parts * EFFORT_PER_FIELD + bytes / BYTES_PER_EFFORT
+    s.tables().len() * EFFORT_PER_TABLE + parts * EFFORT_PER_FIELD + targets + bytes / BYTES_PER_EFFORT
 }
 
 /// A check written in this request, so that a mistake in it can be pointed at. `table` is what its table is
@@ -156,12 +158,13 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     // Last, so that a table gets the same number here as it would get from the command that makes it, if that came next.
     look_ahead(mut c, q, mut a, statements, later)?
     count_apply(mut c, q.everything, a)?
-    let made = try hemolith.schema.apply(q.everything, a.changes, q.now)
-    let applied = match move made {
+    let made = match move try hemolith.schema.make_all(q.everything, a.changes, q.now) {
         .Ok(done) => move done,
         .Err(e) => fail refuse_change(mut c, a, e),
     }
-    let hemolith.schema.Applied { schema: next, steps } = move applied
+    // Each is worked out, saved in the log and looked at again there, so it's about as much as a field.
+    take_effort(mut c, made.most_steps(q.everything).saturating_mul(EFFORT_PER_FIELD), NOWHERE)?
+    let hemolith.schema.Applied { schema: next, steps } = made.finish(q.everything)
 
     let expected = expected_tables(next)
     let after = Asked { request: q.request, text: q.text, everything: next, hidden: expected, may_restructure: true, params: q.params, now: q.now }
@@ -177,6 +180,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
         if !t.checks.is_empty() { let _ = table_plan(mut c, after, t)? }
     }
     let again: Vec<u32> = []
+    let is_again: std.Map<u32, bool> = std.Map.new()
     let unsaid: Vec<Unsaid> = []
     let owing: Vec<(u64, str)> = []
     for i in 0..steps.len() {
@@ -184,10 +188,10 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
         might_name(mut c, step.table)
         match step.work {
             .CheckRows { why: .Rules } => {
-                let listed = false
-                for j in 0..again.len() { if c.plan.tables[again[j].to_u64()].number == step.table { listed = true } }
+                if is_again.contains(step.table) { continue }
+                is_again.insert(step.table, true)
                 // The storage checks everything but `check` rules, so without any there's nothing left to ask of the rows.
-                if !listed { if next.table(step.table) is .Some(t) { if !t.checks.is_empty() { again.push(table_plan(mut c, after, t)?) } } }
+                if next.table(step.table) is .Some(t) { if !t.checks.is_empty() { again.push(table_plan(mut c, after, t)?) } }
             },
             .LosesData => {
                 if step.change < a.agreed.len() && !a.agreed[step.change] {
@@ -253,23 +257,51 @@ priv struct Size {
     priv text: u64,
     priv most_text: u64,
     priv enums: u64,
+    /// The most choices that one enum type has, and the most of one that was written on a field.
     priv most_choices: u64,
+    priv most_own: u64,
+    /// How many tables the references name, all told.
+    priv targets: u64,
+    /// The changes before this one. Some of them leave a note for the end of the list.
+    priv changes: u64,
 }
 
 priv fn size_of_schema(s: hemolith.schema.Schema) -> Size {
-    let size = Size { tables: s.tables().len(), parts: 0, most_parts: 0, text: 0, most_text: 0, enums: s.enums().len(), most_choices: 0 }
+    let size = Size { tables: s.tables().len(), parts: 0, most_parts: 0, text: 0, most_text: 0, enums: s.enums().len(), most_choices: 0, most_own: 0, targets: 0, changes: 0 }
     for t in s.tables() {
         let parts = t.fields.len() + t.uniques.len() + t.checks.len() + t.indexes.len()
         let text: u64 = 0
         for k in t.checks { text += k.text.len() }
+        for f in t.fields { size.targets += targets_in(f.kind) }
         size.parts += parts
         size.most_parts = std.num.max(size.most_parts, parts)
         size.text += text
         size.most_text = std.num.max(size.most_text, text)
     }
-    for e in s.enums() { size.most_choices = std.num.max(size.most_choices, e.choices.len()) }
+    for e in s.enums() { add_type(mut size, e.choices.len(), e.name.is_none()) }
     size
 }
+
+/// Counts an enum type. `is_own` is for one that's written on a field.
+priv fn add_type(mut size: Size, choices: u64, is_own: bool) {
+    size.most_choices = std.num.max(size.most_choices, choices)
+    if is_own { size.most_own = std.num.max(size.most_own, choices) }
+}
+
+/// Counts what a field's type adds to the structure.
+priv fn add_kind(mut size: Size, kind: hemolith.schema.NewType) {
+    match kind {
+        .Reference(names) => size.targets += names.len(),
+        .Choices(choices) => {
+            size.enums += 1
+            add_type(mut size, choices.len(), true)
+        },
+        _ => {},
+    }
+}
+
+/// How many tables a reference can point at.
+priv fn targets_in(kind: hemolith.value.FieldType) -> u64 { if kind is .Reference(targets) { targets.len() } else { 0 } }
 
 /// Counts what `schema.apply` is about to do. It's one call, so nothing can stop it part way. It looks for each name
 /// among all the others of its kind.
@@ -279,16 +311,27 @@ priv fn count_apply(mut c: Checker, s: hemolith.schema.Schema, a: Asking) needs 
     for i in 0..a.changes.len() {
         match a.changes[i] {
             .CreateTable(t) => {
+                let parts = t.fields.len() + t.uniques.len() + t.checks.len()
                 size.tables += 1
-                size.most_parts = std.num.max(size.most_parts, t.fields.len() + t.uniques.len() + t.checks.len())
+                size.parts += parts
+                size.most_parts = std.num.max(size.most_parts, parts)
+                for j in 0..t.fields.len() { add_kind(mut size, t.fields[j].kind) }
             },
             .ExpectTable(_) => size.tables += 1,
             .AddField { .. } | .AddUnique { .. } | .AddCheck { .. } | .CreateIndex { .. } => {
                 size.parts += 1
                 size.most_parts += 1
+                if a.changes[i] is .AddField { field, .. } { add_kind(mut size, field.kind) }
             },
-            .CreateType { .. } => size.enums += 1,
-            .AddChoice { .. } => size.most_choices += 1,
+            .SetType { kind, .. } => add_kind(mut size, kind),
+            .CreateType { choices, .. } => {
+                size.enums += 1
+                add_type(mut size, choices.len(), false)
+            },
+            .AddChoice { .. } => {
+                size.most_choices += 1
+                size.most_own += 1
+            },
             _ => {},
         }
     }
@@ -297,7 +340,10 @@ priv fn count_apply(mut c: Checker, s: hemolith.schema.Schema, a: Asking) needs 
         size.most_text += k.text.len()
     }
     let names: u64 = 0
-    for i in 0..a.changes.len() { names = names.saturating_add(names_met(a.changes[i], size)) }
+    for i in 0..a.changes.len() {
+        size.changes = i
+        names = names.saturating_add(names_met(a.changes[i], size))
+    }
     take_effort(mut c, names / NAMES_PER_EFFORT, NOWHERE)?
 }
 
@@ -317,15 +363,34 @@ priv fn names_met(change: hemolith.schema.Change, size: Size) -> u64 {
         },
         .ExpectTable(_) => size.tables + size.enums,
         .AddField { field, .. } => found.saturating_add(targets_met(field.kind, size)),
-        .SetType { kind, .. } => (found + most_text).saturating_add(targets_met(kind, size)),
+        .SetType { kind, .. } => (found + size.enums + most_text).saturating_add(targets_met(kind, size)).saturating_add(choices_met(kind, size)),
         .AddUnique { unique, .. } => size.tables.saturating_add((unique.fields.len() + 1).saturating_mul(size.most_parts)),
         .CreateIndex { index, .. } => size.tables.saturating_add((index.fields.len() + 1).saturating_mul(size.most_parts)),
-        .RenameField { .. } | .DropField { .. } => found + most_text,
+        .RenameField { .. } | .DropField { .. } => found + size.enums + most_text,
         // These look for whatever uses it, in every table.
-        .DropTable(_) | .DropType(_) | .RenameChoice { .. } | .DropChoice { .. } => size.tables + size.enums + size.most_choices + size.parts + all_text,
+        .DropTable(_) => (size.tables + size.enums + size.parts).saturating_add(size.targets),
+        .DropType(_) | .RenameChoice { .. } | .DropChoice { .. } => size.tables + size.enums + size.most_choices + size.parts + all_text,
+        // If it's a check that the list added, its note goes too.
+        .DropRule { .. } => found.saturating_add(most_text).saturating_add(size.changes).saturating_add(size.targets),
         _ => found + size.enums + size.most_choices,
     }
 }
+
+/// What it takes to match the choices of two enum types. Any of them can be gone, and then it can't be in a check.
+priv fn choices_met(kind: hemolith.schema.NewType, size: Size) -> u64 {
+    let (all_text, most_text) = (size.text / 16, size.most_text / 16)
+    let matched = size.most_choices.saturating_mul(NAMES_PER_CHOICE + most_text)
+    match kind {
+        .Enum(_) => matched,
+        // If the ones that stay keep their order, the list on the field is changed as it is. Then each is looked for among the others, and
+        // each one that's gone is dropped on its own.
+        .Choices(choices) => matched.saturating_add(size.most_own.saturating_mul((choices.len() + size.most_own + size.tables + size.parts).saturating_add(all_text))),
+        _ => 0,
+    }
+}
+
+/// Copying a choice and finding its match counts as this many names.
+priv const NAMES_PER_CHOICE: u64 = 40
 
 /// What it takes to find the tables that a reference names, or a field's enum type.
 priv fn targets_met(kind: hemolith.schema.NewType, size: Size) -> u64 {

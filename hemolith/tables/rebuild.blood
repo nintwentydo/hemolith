@@ -15,7 +15,8 @@
 /// The first two count every row there is, so one bad row doesn't end the pass. It only ends the writing.
 namespace hemolith.tables
 
-/// Where to sort what goes in new indexes, and about how many bytes to keep in memory while doing it.
+/// Where to sort what goes in new indexes, and about how many bytes to keep in memory while doing it. The folder can have files in it
+/// that are somebody else's, even one with this name, and the sorter leaves those alone.
 struct Sorting { path: str, bytes: u64 }
 
 /// Nowhere, so building an index is refused until there's a real one.
@@ -51,8 +52,9 @@ priv struct Redo {
     table: u32,
     /// The table's first step that turns a field into another type.
     rewrite: Option<u64>,
-    /// Everything that the change asks of the table's fields, in order.
-    demands: Vec<Demanded>,
+    /// Which step to refuse for, by what a row doesn't suit. The first step that the same change has for the field stands for all of
+    /// those, so that their rows are counted together.
+    blame: std.Map<hemolith.schema.Demand, u64>,
     /// The fields to look at in each row. That's all of them if the rows are written again.
     sources: Vec<Source>,
     /// How many slots a new row has, and their types.
@@ -61,10 +63,6 @@ priv struct Redo {
     /// The indexes to build, as places in the new plan, in order.
     builds: Vec<u64>,
 }
-
-/// Something asked of a field. `step` is its place in the list of steps, and `change` is the change it's for.
-@derive(Copy)
-priv struct Demanded { step: u64, change: u64, slot: u16, why: hemolith.schema.Demand }
 
 /// Where a field of the new structure gets its value from in a saved row.
 priv struct Source {
@@ -75,51 +73,95 @@ priv struct Source {
     optional: bool,
     /// The step that turns it into another type, and the choices that become others.
     rewrite: Option<(u64, Vec<hemolith.schema.ChoiceMove>)>,
+    /// Whether it asks more of a row than it did.
+    is_stricter: bool,
 }
+
+/// Lists of numbers, by table. A change can have hundreds of thousands of steps, so nothing goes through them all for each table.
+priv struct Lists { lists: Vec<Vec<u64>>, places: std.Map<u32, u64> }
+
+/// The first list is empty, for a table that has none.
+priv fn Lists.new() -> Lists { Lists { lists: [[]], places: std.Map.new() } }
+
+priv fn Lists.add(mut l: Lists, table: u32, x: u64) {
+    let at = l.places.lookup(table) ?? l.lists.len()
+    if at == l.lists.len() {
+        l.lists.push([])
+        l.places.insert(table, at)
+    }
+    l.lists[at].push(x)
+}
+
+priv fn Lists.of(l: Lists, table: u32) -> view Vec<u64> from { l } { l.lists[l.places.lookup(table) ?? 0] }
 
 /// Every table that needs its rows gone through, in order of number.
 priv fn find_jobs(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step]) -> Vec<Redo> needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     let jobs: Vec<Redo> = []
-    let build = unmatched(new, old)
+    let asked = Lists.new()
+    for i in 0..steps.len() { if steps[i].work is .CheckRows { .. } | .Rewrite { .. } { asked.add(steps[i].table, i) } }
+    let build = Lists.new()
+    for i in unmatched(new, old) { build.add(new.tables[new.indexes[i].table].number, i) }
+    let shorter = types_that_lost(old.schema, new.schema)
     for t in old.tables {
-        let .Some(at) = new.table_at(t.number) else { continue }
-        let builds = [i for i in build if new.indexes[i].table == at && !is_left_empty(t, new.indexes[i], steps)]
-        let is_slow = !builds.is_empty() || steps.any({ x => x.table == t.number && x.work is .CheckRows { .. } | .Rewrite { .. } })
-        if !is_slow { continue }
+        if new.table_at(t.number).is_none() { continue }
+        let own = asked.of(t.number)
+        let builds = without_empty(t, new, build.of(t.number), steps, own)
+        if own.is_empty() && builds.is_empty() { continue }
         let rows = w.entries(s, rows_tree(t.number)) catch { e => fail page_refusal(e) }
         if rows == 0 { continue }
-        let job = job_of(old.schema, new.schema, t.number, steps, builds)?
+        let job = job_of(old.schema, new.schema, t.number, steps, own, builds, shorter)?
         // A new `check` rule is for `hemolith.run` to look at, so there can be nothing to do here.
         if job.rewrite.is_some() || !job.sources.is_empty() || !job.builds.is_empty() { jobs.push(job) }
     }
     jobs
 }
 
-/// Whether an index is for a reference field that the table didn't have. The field is missing in every row there is, so none of them has
-/// an entry. A field that changes type gets a new slot too, and its rows do have something in it.
+/// Leaves out indexes for a reference field that the table didn't have. The field is missing in every row there is, so none of them has
+/// an entry. A field that changes type gets a new slot too, and its rows do have something in it. `own` is the table's steps.
 ///
 /// With two ends, a row is in the index for either one. Both are always required, so a table with rows can't have gained one.
-priv fn is_left_empty(was: TablePlan, index: IndexPlan, steps: [hemolith.schema.Step]) -> bool {
-    let .Points(points) = index.job else { return false }
-    let slot = index.parts[0].slot
-    if points.far.is_some() || slot.to_u64() < was.slots.len() { return false }
-    !steps.any({ x => x.table == was.number && x.work is .Rewrite { to, .. } && to == slot })
+priv fn without_empty(was: TablePlan, new: Plan, builds: Vec<u64>, steps: [hemolith.schema.Step], own: Vec<u64>) -> Vec<u64> {
+    if builds.is_empty() { return [] }
+    let moved: std.Set<u16> = std.Set.new()
+    for i in own { if steps[i].work is .Rewrite { to, .. } { moved.insert(to) } }
+    let out: Vec<u64> = []
+    for i in builds {
+        if new.indexes[i].job is .Points(points) {
+            let slot = new.indexes[i].parts[0].slot
+            if points.far.is_none() && slot.to_u64() >= was.slots.len() && !moved.contains(slot) { continue }
+        }
+        out.push(i)
+    }
+    out
 }
 
-priv fn job_of(old: hemolith.schema.Schema, new: hemolith.schema.Schema, table: u32, steps: [hemolith.schema.Step], builds: Vec<u64>) -> Redo fails { hemolith.run.ChangeError } {
+/// `own` is the table's steps, by their place in `steps`. `shorter` is what [[types_that_lost]] says.
+priv fn job_of(old: hemolith.schema.Schema, new: hemolith.schema.Schema, table: u32, steps: [hemolith.schema.Step], own: Vec<u64>, builds: Vec<u64>, shorter: std.Set<u32>) -> Redo fails { hemolith.run.ChangeError } {
     let .Some(was) = old.table(table) else { fail refused("no_such_table", table.to_u64()) }
     let .Some(now) = new.table(table) else { fail refused("no_such_table", table.to_u64()) }
-    let sources: Vec<Source> = [Source { part: part_of(was.field(f.slot) ?? f, false), slot: f.slot, kind: f.kind.clone(), optional: f.optional, rewrite: .None } for f in now.fields]
+    // Where each slot's field is in the two lists.
+    let (before, after): (std.Map<u16, u64>, std.Map<u16, u64>) = (std.Map.new(), std.Map.new())
+    for i in 0..was.fields.len() { before.insert(was.fields[i].slot, i) }
+    for i in 0..now.fields.len() { after.insert(now.fields[i].slot, i) }
+    let sources: Vec<Source> = []
+    for f in now.fields {
+        let g: Option<view hemolith.schema.Field> = if before.lookup(f.slot) is .Some(i) { was.fields.get_view(i) } else { .None }
+        sources.push(Source { part: part_of(g ?? f, false), slot: f.slot, kind: f.kind.clone(), optional: f.optional, rewrite: .None, is_stricter: is_stricter(g, f, shorter) })
+    }
     let rewrite: Option<u64> = .None
-    let demands: Vec<Demanded> = []
-    for i in 0..steps.len() {
-        if steps[i].table != table { continue }
+    let blame: std.Map<hemolith.schema.Demand, u64> = std.Map.new()
+    let first: std.Map<(u16, u64), u64> = std.Map.new()
+    for i in own {
         match steps[i].work {
             // `hemolith.run` looks at `check` rules, which are the one thing here that isn't about a field.
-            .CheckRows { why } => if why.slot() is .Some(slot) { demands.push(Demanded { step: i, change: steps[i].change, slot, why }) },
+            .CheckRows { why } => if why.slot() is .Some(slot) {
+                let key = (slot, steps[i].change)
+                if !first.contains(key) { first.insert(key, i) }
+                if !blame.contains(why) { blame.insert(why, first.lookup(key) ?? i) }
+            },
             .Rewrite { from, to, choices } => {
                 let .Some(f) = was.field(from) else { fail refused("bad_step", i) }
-                let .Some(at) = sources.find_index({ x => x.slot == to }) else { fail refused("bad_step", i) }
+                let .Some(at) = after.lookup(to) else { fail refused("bad_step", i) }
                 sources[at].part = part_of(f, false)
                 sources[at].rewrite = .Some((i, choices.clone()))
                 if rewrite.is_none() { rewrite = .Some(i) }
@@ -128,23 +170,29 @@ priv fn job_of(old: hemolith.schema.Schema, new: hemolith.schema.Schema, table: 
         }
     }
     // If the rows stay as they are, only some fields are worth a look.
-    if rewrite.is_none() { sources.retain { x => !demands.is_empty() && is_stricter(old, new, was, now, x.slot) } }
-    Redo { table, rewrite, demands, sources, types: now.slots(), version: now.version, builds: builds.clone() }
+    if rewrite.is_none() { sources.retain { x => !blame.is_empty() && x.is_stricter } }
+    Redo { table, rewrite, blame, sources, types: now.slots(), version: now.version, builds: builds.clone() }
+}
+
+/// The enum types that don't have every choice they had. One that went and came back has another number. A type can have thousands, and
+/// so can the fields that use it, so this is only worked out once.
+priv fn types_that_lost(old: hemolith.schema.Schema, new: hemolith.schema.Schema) -> std.Set<u32> {
+    let lost: std.Set<u32> = std.Set.new()
+    for e in old.enums() {
+        if e.choices.any({ c => new.choice_text(hemolith.value.EnumChoice { enum_type: e.number, choice: c.number }).is_none() }) { lost.insert(e.number) }
+    }
+    lost
 }
 
 /// Whether a field asks more of a row than it did. Every row suited the old structure, so it still suits any field that doesn't. One that's
 /// new always counts, because nobody has looked at what older rows show for it.
-priv fn is_stricter(old: hemolith.schema.Schema, new: hemolith.schema.Schema, was: hemolith.schema.Table, now: hemolith.schema.Table, slot: u16) -> bool {
-    let .Some(a) = was.field(slot) else { return true }
-    let .Some(b) = now.field(slot) else { return true }
+priv fn is_stricter(was: Option<view hemolith.schema.Field>, b: hemolith.schema.Field, shorter: std.Set<u32>) -> bool {
+    let .Some(a) = was else { return true }
     if a.optional && !b.optional { return true }
     match (a.kind, b.kind) {
-        (.Enum(x), .Enum(y)) => {
-            let .Some(e) = old.enum_type(x) else { return true }
-            // A choice that went and came back has another number.
-            x != y || e.choices.any({ c => new.choice_text(hemolith.value.EnumChoice { enum_type: y, choice: c.number }).is_none() })
-        },
-        (.Reference(x), .Reference(y)) => x.any({ t => !y.contains(t) }),
+        (.Enum(x), .Enum(y)) => x != y || shorter.contains(x),
+        // Usually it's the same list, and there's no need to look for each in the other.
+        (.Reference(x), .Reference(y)) => x != y && x.any({ t => !y.contains(t) }),
         _ => a.kind != b.kind,
     }
 }
@@ -314,14 +362,14 @@ priv fn look_at_fields(next: hemolith.schema.Schema, job: Redo, number: u64, row
                 .Some(other) => v = other,
                 .None => {
                     // It may have been gone before the new type, or gone from that type since.
-                    finds.misfits.add(to_blame(job.demands, x.slot, v) ?? step, .Some(x.slot), id)
+                    finds.misfits.add(to_blame(job, x.slot, v) ?? step, .Some(x.slot), id)
                     fits = false
                     continue
                 },
             }
         }
         if !is_allowed(v, x, next) {
-            let .Some(step) = to_blame(job.demands, x.slot, v) else { fail refused("nothing_to_blame", number) }
+            let .Some(step) = to_blame(job, x.slot, v) else { fail refused("nothing_to_blame", number) }
             finds.misfits.add(step, .Some(x.slot), id)
             fits = false
         }
@@ -335,8 +383,9 @@ priv fn look_at_fields(next: hemolith.schema.Schema, job: Redo, number: u64, row
 priv fn turned(v: hemolith.value.Value, kind: hemolith.value.FieldType, choices: [hemolith.schema.ChoiceMove]) -> Option<hemolith.value.Value> {
     if v is .Enum(choice) {
         let .Enum(number) = kind else { return .None }
-        for m in choices { if m.from == choice.choice { return .Some(.Enum(hemolith.value.EnumChoice { enum_type: number, choice: m.to })) } }
-        return .None
+        let at = std.slice.partition_point(choices) { m => m.from < choice.choice }
+        if at == choices.len || choices[at].from != choice.choice { return .None }
+        return .Some(.Enum(hemolith.value.EnumChoice { enum_type: number, choice: choices[at].to }))
     }
     match (try hemolith.value.fit(v, kind)) { .Ok(fitted) => .Some(fitted), .Err(_) => .None }
 }
@@ -352,21 +401,11 @@ priv fn is_allowed(v: hemolith.value.Value, x: Source, next: hemolith.schema.Sch
 }
 
 /// The step to refuse for when a field can't have this value: the one that asks for something in it, or that took this very choice or
-/// table away. The first step that the same change has for the field stands for all of those, so that their rows are counted together.
+/// table away.
 @cold
-priv fn to_blame(demands: Vec<Demanded>, slot: u16, v: hemolith.value.Value) -> Option<u64> {
-    let own = demands.find_index({ x => x.slot == slot && is_against(x.why, v) })?
-    let first = demands.find_index({ x => x.slot == slot && x.change == demands[own].change })?
-    .Some(demands[first].step)
-}
-
-priv fn is_against(why: hemolith.schema.Demand, v: hemolith.value.Value) -> bool {
-    match (why, v) {
-        (.Required { .. }, .Missing) => true,
-        (.Choice { choice, .. }, .Enum(own)) => own.choice == choice,
-        (.Target { table, .. }, .Reference(to)) => to.table == table,
-        _ => false,
-    }
+priv fn to_blame(job: Redo, slot: u16, v: hemolith.value.Value) -> Option<u64> {
+    let why = hemolith.schema.Demand.about(slot, v)?
+    job.blame.lookup(why)
 }
 
 /// Makes the row's new bytes in `finds.fresh`, with every field written out. `size` is how much of that is the row form. False if the row

@@ -43,13 +43,18 @@ priv struct GoneEnum { change: u64, number: u32, name: str, choices: Vec<Choice>
 /// let applied = apply(schema, [.RenameTable { table: "Depot", to: "Warehouse" }], now)?
 /// ```
 pub fn apply(s: Schema, changes: [Change], now: i64) -> Applied fails { Error } {
+    let made = make_all(s, changes, now)?
+    made.finish(s)
+}
+
+/// The first half of [[apply]], for a caller that limits how many steps there can be. [[Made.most_steps]] says how many there might be,
+/// and [[Made.finish]] is the other half.
+pub fn make_all(s: Schema, changes: [Change], now: i64) -> Made fails { Error } {
     let d = make_each(s, changes, now)?
     find_waiting(mut d)?
     check_gone(d)?
     check_schema(d.schema)?
-    let steps = find_steps(s, d)
-    let Draft { schema, .. } = move d
-    Applied { schema, steps }
+    made_of(s, move d)
 }
 
 /// What's wrong with the first of these changes that can't be made, or `.None` if they all can.
@@ -358,10 +363,10 @@ priv fn empty_table(mut d: Draft, name: str) -> u64 fails { Error } {
 
 priv fn drop_table(mut d: Draft, name: str) fails { Error } {
     let at = find_table(d.schema, name)?
-    for i in 0..d.schema.tables[at].fields.len() {
-        let kind = d.schema.tables[at].fields[i].kind.clone()
-        drop_own_enum(mut d.schema, kind)
-    }
+    // The enum types that were written on its fields go with it, all in one go because there can be thousands.
+    let used: std.Set<u32> = std.Set.new()
+    for f in d.schema.tables[at].fields { if f.kind is .Enum(own) { used.insert(own) } }
+    if !used.is_empty() { d.schema.enums.retain { e => e.name.is_some() || !used.contains(e.number) } }
     let number = d.schema.tables[at].number
     d.gone_tables.push(Gone { change: d.at, number, name: name.clone() })
     let _ = d.schema.tables.try_remove(at)
@@ -554,8 +559,9 @@ priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewTyp
     let choices: Vec<ChoiceMove> = []
     if was is .Enum(before) {
         if made is .Enum(after) {
-            choices = match_choices(choices_of(d, before), choices_of(d, after))
-            check_none_lost(d, at, field, choices_of(d, before), choices_of(d, after))?
+            let own = choices_of(d, before)
+            choices = match_choices(own, choices_of(d, after))
+            check_none_lost(d, at, field, own, choices)?
         }
     }
     let targets: Vec<u32> = if was is .Reference(all) { [x for x in all if d.schema.table(x).is_some()] } else { [] }
@@ -897,13 +903,13 @@ priv fn check_table_not_quoting(t: Table, owner: str, choice: str) fails { Error
     }
 }
 
-/// The same for a field that's getting another enum type, which might not have every choice.
-priv fn check_none_lost(d: Draft, at: u64, field: str, before: Vec<Choice>, after: Vec<Choice>) fails { Error } {
+/// The same for a field that's getting another enum type, which might not have every choice. `kept` has the ones that it does have, in
+/// the order of `before`.
+priv fn check_none_lost(d: Draft, at: u64, field: str, before: Vec<Choice>, kept: Vec<ChoiceMove>) fails { Error } {
     let t = d.schema.tables[at]
-    for i in 0..before.len() {
-        let kept = false
-        for j in 0..after.len() { if after[j].text == before[i].text { kept = true } }
-        if !kept { check_table_not_quoting(t, "${t.name}.$field", before[i].text)? }
+    let next: u64 = 0
+    for choice in before {
+        if next < kept.len() && kept[next].from == choice.number { next += 1 } else { check_table_not_quoting(t, "${t.name}.$field", choice.text)? }
     }
 }
 
