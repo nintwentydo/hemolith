@@ -18,7 +18,11 @@ One program, one folder. Everything the server keeps is in the folder you give i
 
 Stop the server before you run any of the others. While it's running, you can make, remove and list databases [over HTTP](users.md#every-action).
 
-To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. A long read can hold it up for longer, until its own time limit.
+To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. Then it moves what's in the logs into the databases' own files, so that the next start is quicker, and ends with 0.
+
+- **If you're in a hurry,** send `SIGTERM` a second time. Running requests end straight away, and the logs stay as they are. You lose nothing, and only the next start takes longer.
+- **If a long read or a disk holds it up,** it doesn't wait for ever. About 5 seconds after those 10 it ends with 1, and its log says what it was waiting for. If a disk hangs while the databases close, that takes about 20 seconds, and one more for each database. It's as safe as [a crash](#after-a-crash).
+- **A service manager has to allow for that.** With systemd and up to 20 databases, `TimeoutStopSec=60` is enough.
 
 ## Settings
 
@@ -82,13 +86,13 @@ There's a line for each request, with the time, the status, how long it took and
 
 It never has a password, a value or the text of a query in it. If the log can't be written fast enough, lines are left out, and a line says how many.
 
-`GET /health` says whether the server is up. It needs no login.
+`GET /health` says `{"status":"up"}` if every database can be used, and `{"status":"partly_up"}` if one can't. Then the log says which one, and why. Both answers have the status 200, because starting the server again rarely helps. It needs no login.
 
 ## After a crash
 
 **If the disk gave errors, [copy the folder](#backups) to another disk before you start the server again.** Keep your last good copy as well.
 
-Then start the server. It finishes what was saved but not yet tidied up, and then it listens.
+Then start the server. It finishes what was saved but not yet tidied up, and then it listens. If that takes a database more than 5 seconds, the server listens without it. Until that one is ready, requests to it get `database_unavailable`, so send them again in a moment.
 
 - **A change that was answered is still there.** The server only answers once the change is on the disk.
 - A change that wasn't answered happened as a whole, or not at all. If it had a [`write_id`](changes.md#if-you-dont-hear-back), send it again to find out which.
@@ -157,5 +161,6 @@ Without that, you get `unknown_host`. The check is there so that a web page can'
 One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again.
+- **Its disk doesn't answer at all.** Requests to that database can wait for as long as the disk does, whatever their time limit, and new ones soon get `too_busy`. The other databases carry on. If it happens while the server starts, it runs without that database, and opens it once the disk answers.
 - **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `"maybe_done":true`.
 - **Its disk fails just as you make it or remove it.** If the answer has `"maybe_done":true`, nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.
