@@ -30,6 +30,9 @@ func plantMistake(ctx context.Context, d DB, name string) (DB, error) {
 
 // breakQueries makes a mistake inside the adapter's own queries, the way a person writing them might.
 func breakQueries(ctx context.Context, d DB, name string) error {
+	if by, ok := d.(*byHandDB); ok { // it asks the same queries
+		d = by.hemolithDB
+	}
 	const lowestFirst, highestFirst = "id ASC", "id DESC"
 	if name == "no-row" { // an answer without the row that has to be there
 		switch d := d.(type) {
@@ -218,7 +221,9 @@ func (c *plantedClient) PlaceOrder(ctx context.Context, o Order, items []Item) (
 		t, ok, err := c.Client.PlaceOrder(ctx, o, items)
 		if ok && c.now("half-order", 200) {
 			// Loses the lines and keeps the order, with the right total. Only the counts can notice.
-			if h, ok := c.Client.(*hemolithClient); ok { // it never lets a deleted order's ID be used again
+			if h, ok := c.Client.(interface {
+				loseLines(context.Context, int64) error
+			}); ok { // it never lets a deleted order's ID be used again
 				return t, ok, h.loseLines(ctx, o.ID)
 			}
 			if _, err := c.Client.DeleteOrder(ctx, o.ID); err != nil {

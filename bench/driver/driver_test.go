@@ -552,6 +552,7 @@ func TestOnlyWholeRepeatsCount(t *testing.T) {
 func TestHemolithAsksForTheFeedInTheWayItSays(t *testing.T) {
 	var asked string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(requestName, r.Header.Get(requestName))
 		var q hemolithRequest
 		if r.URL.Path == "/health" || json.NewDecoder(r.Body).Decode(&q) != nil {
 			return
@@ -965,6 +966,7 @@ func TestReachableNeedsItsRow(t *testing.T) {
 	var rows string
 	var first atomic.Bool // whether only the first answer is like that
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(requestName, r.Header.Get(requestName))
 		says := rows
 		if first.Load() {
 			rows = "[0]"
@@ -1003,7 +1005,10 @@ func TestReachableNeedsItsRow(t *testing.T) {
 
 func TestHemolithDoesntSayWhetherAWriteHappened(t *testing.T) {
 	var says string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, says) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(requestName, r.Header.Get(requestName))
+		fmt.Fprint(w, says)
+	}))
 	defer server.Close()
 	defer func(old string) { hemolithPort = old }(hemolithPort)
 	hemolithPort = server.URL[strings.LastIndex(server.URL, ":")+1:]
