@@ -22,6 +22,7 @@ import argparse
 import collections
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -55,11 +56,16 @@ def ran(program, *words, before=(), timeout=30):
     return p.returncode, p.stdout.strip()
 
 
+def names(text, want):
+    """Whether these words are in it. A path has to be the whole path, and not the start of a longer one."""
+    return re.search(re.escape(str(want)) + r"(?![\w/-])", text) if isinstance(want, Path) else want in text
+
+
 def says(what, got, *wants):
     code, text = got
     need(code == 1, f"{what}: it ended with {code} and said: {text[-400:]}")
     for want in wants:
-        need(str(want) in text, f"{what}: it doesn't say '{want}'. It says: {text[-400:]}")
+        need(names(text, want), f"{what}: it doesn't say '{want}'. It says: {text[-400:]}")
     need("panic" not in text and "trap" not in text and len(text.splitlines()) <= 3, f"{what}: {text[-600:]}")
 
 
@@ -114,7 +120,8 @@ def denied(program, base):
             if path.name.startswith("database."):
                 continue  # the mark, that only has a name and nothing in it
             mode = path.stat().st_mode & 0o777
-            for less in ((0,) if path.is_dir() else (0, 0o400)):
+            # A folder with 0600 can be listed, and nothing in it can be opened.
+            for less in ((0, 0o600) if path.is_dir() else (0, 0o400)):
                 path.chmod(less)
                 try:
                     what = f"{name} has the mode {less:o}"
@@ -130,7 +137,7 @@ def denied(program, base):
                             is_shut = number in (None, str(k))
                             need(got == ("database_unavailable" if is_shut else [[1]]), f"{what}: a read of '{database}' gave {got}")
                         until = time.monotonic() + 5
-                        while str(path) not in server.log():
+                        while not any("Permission denied" in line and names(line, path) for line in server.log().splitlines()):
                             need(time.monotonic() < until, f"{what}: the log doesn't name it. It says: {server.log()[-500:]}")
                             time.sleep(0.02)
                         c.close()
@@ -184,6 +191,7 @@ def copied(program, base):
     """One client writes rows in order, so a copy is right if it has all of them up to some moment. The files are copied in any order,
     with pauses, as a slow copy would."""
     rng, went, over, done = random.Random(1), collections.Counter(), threading.Event(), [0]
+    texts = {}
     with Real(program, cache_mb=8, log_mb=1) as server:
         server.start()
         c = server.client()
@@ -196,7 +204,8 @@ def copied(program, base):
                 while not over.is_set():
                     n = done[0] + 1
                     more = f"; delete from T where n = {n - 200}" if n > 200 else ""
-                    me.ask(f"insert into T set n = {n}, words = $w; update Last set n = {n} where true{more}", {"w": "x" * pad.randrange(1, 9000)})
+                    texts[n] = f"{n} " * pad.randrange(1, 2000)
+                    me.ask(f"insert into T set n = {n}, words = $w; update Last set n = {n} where true{more}", {"w": texts[n]})
                     done[0] = n
             except Exception as e:
                 trouble.append(e)
@@ -223,24 +232,36 @@ def copied(program, base):
                     try:
                         copy.start()
                     except SystemExit as e:
-                        need("Can't open" in str(e), f"copy {k} didn't start: {e}")
+                        need("Can't open" in str(e) and copy.process.poll() == 1, f"copy {k} didn't start: {e}")
                         went["didn't start"] += 1
                         continue
-                    try:
-                        d = copy.client()
-                        top, rows = d.value("select n from Last"), [n for n, _ in d.ask("select n, words from T order by n")["rows"]]
-                    except Refused as e:
-                        need(e.code == "database_unavailable", f"copy {k}: {e.code} {e.error['message']}")
+                    d, until = copy.client(), time.monotonic() + 30
+                    while True:
+                        try:
+                            top, rows = d.value("select n from Last"), d.ask("select n, words from T order by n")["rows"]
+                            break
+                        except Refused as e:
+                            need(e.code == "database_unavailable", f"copy {k}: {e.code} {e.error['message']}")
+                            if "being opened" not in e.error["message"]:
+                                rows = None
+                                break
+                            need(time.monotonic() < until, f"copy {k} was still being opened after 30 s: {copy.log()[-400:]}")
+                            time.sleep(0.02)
+                    need(copy.stop() == 0, f"copy {k} didn't stop cleanly: {copy.log()[-400:]}")
+                    if rows is None:
+                        need("Database 1 can't be opened" in copy.log(), f"copy {k} was refused, and the log doesn't say why: {copy.log()[-400:]}")
                         went["refused"] += 1
                         continue
-                    need(rows == list(range(max(1, top - 199), top + 1)) and first <= top <= last,
-                         f"copy {k} opened with a mix: the last row is {top}, there are {len(rows)} from {rows[:1]} to {rows[-1:]}, and it was copied between {first} and {last}")
+                    need(rows == [[n, texts[n]] for n in range(max(1, top - 199), top + 1)] and first <= top <= last,
+                         f"copy {k} opened with a mix: the last row is {top}, there are {len(rows)} from {[n for n, _ in rows[:1]]} to {[n for n, _ in rows[-1:]]}, and it was copied between {first} and {last}")
                     went["opened"] += 1
         finally:
             over.set()
             writer.join()
         need(not trouble, f"the first server refused a write: {trouble}")
-        need(c.value("select n from Last") == done[0], "the first server lost its last write")
+        top = c.value("select n from Last")
+        need(top == done[0], "the first server lost its last write")
+        need(c.ask("select n, words from T order by n")["rows"] == [[n, texts[n]] for n in range(max(1, top - 199), top + 1)], "the first server's rows aren't what was written")
         need(server.stop() == 0, "the first server didn't stop cleanly")
     return ", ".join(f"{n} {what}" for what, n in went.items())
 
@@ -259,7 +280,8 @@ def clock(program, base):
         there = []
 
         def write(id=None, n=None, want=("saved",)):
-            """Sends a write, and looks at what became of it. The first answer can still be known after more than a day, or not any more."""
+            """Sends a write, and looks at what became of it. The first answer can still be known after more than a day, or not any more. However
+            wrong the clock is, a write that's still known gets its first answer again. Otherwise an app would send it with another ID."""
             n = n or len(there) + 1
             try:
                 c.ask("insert into T set n = $n", {"n": n}, **({"write_id": id} if id else {}))
@@ -274,7 +296,7 @@ def clock(program, base):
         when, first = "the right time", uuid7()
         n = write(first)
         fine, new, old = "saved", "write_id_too_new", "write_id_too_old"
-        for days, when, mine, again in ((-0.125, "three hours early", (fine,), (fine,)), (-2, "two days early", (new,), (new,)), (0, "right again", (fine,), (fine,)),
+        for days, when, mine, again in ((-0.125, "three hours early", (fine,), (fine,)), (-2, "two days early", (new,), (fine,)), (0, "right again", (fine,), (fine,)),
                                         (2, "two days late", (old,), (fine, old)), (0, "right again after that", (fine,), (fine, old))):
             jump(days)
             for restarted in (False, True):

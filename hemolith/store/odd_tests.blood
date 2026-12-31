@@ -175,6 +175,10 @@ test "odd: the lowest limit of the group this runs in, or any group around it, i
         ("0::/system.slice/db.service\n", [("", "4000000\n"), ("/system.slice", "6000000\n")], 4_000_000),
         ("0::/\n", [("", "8000000\n")], 8_000_000),
         ("12:memory:/old\n0::/new\n", [("/old", "5000000\n"), ("/new", "7000000\n")], 7_000_000),
+        // A name can end with a space, and then it's not the one without. Nothing above the top belongs to this container.
+        ("0::/jobs/db \n", [("/jobs/db ", "7000000\n"), ("/jobs/db", "5000000\n")], 7_000_000),
+        ("0::/../db\n", [("", "8000000\n"), ("/db", "5000000\n")], 8_000_000),
+        ("0::/..\n", [("", "8000000\n")], 8_000_000),
         // More than the computer has, and things that aren't a number.
         ("0::/db\n", [("/db", "99999999999999999999999\n")], 9_216_000),
         ("0::/db\n", [("/db", "\n")], 9_216_000),

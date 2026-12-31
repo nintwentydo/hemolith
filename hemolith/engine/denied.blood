@@ -20,7 +20,10 @@ fn denied_in(folder: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn is_folder_denied(folder: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list(folder)) is .Err(std.sys.IoError { kind: .Denied, .. }) }
+/// Whether this program can't see what's in a folder, or can't go into it. Those are two different permissions.
+fn is_folder_denied(folder: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.list(folder)) is .Err(std.sys.IoError { kind: .Denied, .. }) || (try std.sys.Fs.stat("$folder/.")) is .Err(std.sys.IoError { kind: .Denied, .. })
+}
 
 priv fn is_file_denied(path: str) -> bool needs { std.sys.Fs } {
     match move (try std.sys.Fs.open(path, .ReadWrite)) {
@@ -30,4 +33,4 @@ priv fn is_file_denied(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// What to add to a message about a disk error, once it's known which file it's about.
-pub fn say_denied(path: str) -> str { ". The user that runs this has to be able to read and write $path" }
+pub fn say_denied(path: str) -> str { ". The user that runs this has to be able to read and write $path, and to go into it if it's a folder" }

@@ -107,7 +107,7 @@ priv fn within_reason(o: Options) -> Options {
 ///
 /// Linux keeps such limits on groups of programs, and a group is in another group, up to the one that has everything. Each of them can
 /// have a limit, and whichever is reached first counts. A container only sees the groups that are its own, and to it the top one is the
-/// container.
+/// container. If one of them can't be read, there may be less memory than this says.
 pub fn memory_here() -> Option<u64> needs { std.sys.Fs } {
     let least = std.u64.MAX
     if number_in("/proc/meminfo", "MemTotal:") is .Some(kb) { least = kb.saturating_mul(1024) }
@@ -126,8 +126,9 @@ priv fn group_here() -> str needs { std.sys.Fs } {
     for line in text.lines() {
         // Lines with another number are from the older kind of groups, which work in another way.
         if !line.starts_with("0::/") { continue }
-        let group = line[3..line.len()].trim()
-        return if group == "/" { "" } else { group.clone() }
+        // Exactly as it's there, because a name can end with a space. One that goes up from the top isn't in this container.
+        let group = line[3..line.len()]
+        return if group == "/" || "$group/".contains("/../") { "" } else { group.clone() }
     }
     ""
 }

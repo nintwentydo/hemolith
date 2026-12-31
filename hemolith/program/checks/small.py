@@ -29,7 +29,7 @@ from pathlib import Path
 from real import Incomplete, Real, Refused, build, uuid7
 
 GONE = (ConnectionError, Incomplete, TimeoutError, OSError)
-SLICE = f"hemolithcheck{os.getpid()}.slice"
+SLICES = []  # one for each server, because a limit that was set on one stays
 STRUCTURE = """
 create table Entry (writer int, number int, words text);
 create table Place (number int unique);
@@ -54,12 +54,13 @@ class Small(Real):
         super().__init__(program, *given, **more)
         if limit_mb is None:
             return
-        limits = ["-p", f"MemoryMax={limit_mb}M", "-p", "MemorySwapMax=0"]
+        limits, group = ["-p", f"MemoryMax={limit_mb}M", "-p", "MemorySwapMax=0"], f"hemolithcheck{os.getpid()}n{len(SLICES)}.slice"
+        SLICES.append(group)
         if is_around:
-            subprocess.run(["systemctl", "--user", "--runtime", "set-property", SLICE, f"MemoryMax={limit_mb}M", "MemorySwapMax=0"], check=True)
+            subprocess.run(["systemctl", "--user", "--runtime", "set-property", group, f"MemoryMax={limit_mb}M", "MemorySwapMax=0"], check=True)
             limits = []
         wrapper = self.folder / "in-a-group"
-        wrapper.write_text(f"#!/bin/sh\nexec systemd-run --user --scope --quiet --collect --slice={SLICE} {' '.join(limits)} {self.program} \"$@\"\n")
+        wrapper.write_text(f"#!/bin/sh\nexec systemd-run --user --scope --quiet --collect --slice={group} {' '.join(limits)} {self.program} \"$@\"\n")
         wrapper.chmod(0o755)
         self.program = wrapper
 
@@ -73,11 +74,13 @@ def seen(program, _):
             until = time.monotonic() + 60
             while server.alive() and not server.find_port() and time.monotonic() < until:
                 time.sleep(0.02)
-            if (warning in server.log()) != bool(limit):
+            is_listening = "Listening on" in server.log()
+            if (warning in server.log()) != bool(limit) or not limit and not is_listening:
                 problem(f"{where}, the log says '{server.log()[-500:]}', and the server {'runs' if server.alive() else f'ended with {server.process.returncode}'}")
             # With a limit, Linux may have stopped it by now, and that's not what this is about.
-            if server.alive() and (code := server.stop()) != 0 and not (limit and code == -signal.SIGKILL):
-                problem(f"{where}, it ended with {code}")
+            code = server.stop() if server.alive() else server.process.wait()
+            if code != 0 and not (limit and code == -signal.SIGKILL):
+                problem(f"{where}, it ended with {code}: {server.log()[-500:]}")
     with Small(program, 200, ("one",), cache_mb=300) as server:
         server.start()
         c = server.client()
@@ -88,8 +91,13 @@ def seen(program, _):
             if e.code != "database_unavailable":
                 problem(f"a cache that can't fit was refused with {e}")
         c.close()
+        why = "the cache is set to more than the 209715200 bytes of memory there are"
+        until = time.monotonic() + 10
+        while why not in server.log() and time.monotonic() < until:
+            time.sleep(0.02)
         said = [line for line in server.log().splitlines() if "memory" in line]
-        server.stop()
+        if why not in server.log() or (code := server.stop()) != 0:
+            problem(f"it doesn't say that the cache can't fit, or it didn't stop: {server.log()[-500:]}")
     print(f"seen: the server knows of a limit on its own group and on one around it. It says: {said[0] if said else 'nothing'}", flush=True)
 
 
@@ -103,7 +111,8 @@ def reached(program, given):
         c.ask("; ".join(f"insert into Road set number = {i * ROADS + k}, origin = one(Place where number = {i}), destination = one(Place where number = {rng.randrange(PLACES)})"
                         for i in range(PLACES) for k in range(ROADS)))
         c.close()
-        could = {}  # (writer, number) -> how many times it may be there
+        could, text = {}, lambda w, n: f"{w}/{n} " * 60  # (writer, number) -> how many times it may be there, and what has to be in it
+        saved, broken = [], []
         for turn in range(given.times):
             over, began = threading.Event(), time.monotonic()
 
@@ -115,7 +124,7 @@ def reached(program, given):
                             break
                         could[i, n] = {0, 1}
                         try:
-                            me.ask("insert into Entry set writer = $w, number = $n, words = $words", {"w": i, "n": n, "words": "w" * 500}, write_id=uuid7())
+                            me.ask("insert into Entry set writer = $w, number = $n, words = $words", {"w": i, "n": n, "words": text(i, n)}, write_id=uuid7())
                             could[i, n] = {1}
                         except Refused as e:
                             ends[e.code] += 1
@@ -123,6 +132,8 @@ def reached(program, given):
                                 could[i, n] = {0}
                 except GONE:
                     pass
+                except Exception as e:  # An answer that makes no sense, for one. Nobody else would hear of it.
+                    broken.append(f"a writer: {type(e).__name__} {e}")
 
             def eat():
                 try:
@@ -135,6 +146,8 @@ def reached(program, given):
                             ends[e.code] += 1
                 except GONE:
                     pass
+                except Exception as e:
+                    broken.append(f"a reader: {type(e).__name__} {e}")
             threads = [threading.Thread(target=write, args=(i,), daemon=True) for i in range(6)] + [threading.Thread(target=eat, daemon=True) for _ in range(30)]
             for t in threads:
                 t.start()
@@ -154,16 +167,24 @@ def reached(program, given):
                 break
             server.start()
             c = server.client(timeout=60)
-            there = collections.Counter(tuple(row) for row in c.ask("select writer, number from Entry")["rows"])
+            rows = c.ask("select writer, number, words from Entry")["rows"]
             c.close()
+            there = collections.Counter((w, n) for w, n, _ in rows)
+            if odd := [(w, n, words[:40]) for w, n, words in rows if words != text(w, n)]:
+                problem(f"after end {turn + 1}, these rows aren't what was written: {odd[:5]}")
+            saved.append(sum(n // 1_000_000 == turn and times == {1} for (_, n), times in could.items()))
             wrong = {key: there[key] for key in could.keys() | there.keys() if there[key] not in could.get(key, {0})}
             if wrong:
                 problem(f"after end {turn + 1}, {len(wrong)} writes are there as often as they shouldn't be: {dict(list(wrong.items())[:5])}")
+            # What's there now has to stay, and what isn't mustn't come back.
+            could = {key: {there[key]} for key in could}
         if (code := server.stop()) != 0:
             problem(f"it didn't stop cleanly afterwards, but with {code}")
-    saved = sum(times == {1} for times in could.values())
-    if saved < 10 * given.times:
-        problem(f"only {saved} writes were saved, so this shows little")
+    for what in broken[:3]:
+        problem(what)
+    if min(saved, default=0) < 3:
+        problem(f"this many writes were saved before each end: {saved}. That shows little")
+    saved = sum(saved)
     print(f"reached: Linux stopped the server {len(took)} times, after {', '.join(f'{t:.1f}' for t in took)} s, and none of {saved} saved writes was lost. Other ends: {dict(ends)}", flush=True)
 
 
@@ -186,7 +207,9 @@ def main():
             for part in parts:
                 part(program, given)
         finally:
-            subprocess.run(["systemctl", "--user", "stop", SLICE], capture_output=True)
+            if SLICES:
+                subprocess.run(["systemctl", "--user", "stop", *SLICES], capture_output=True)
+                subprocess.run(["systemctl", "--user", "revert", *SLICES], capture_output=True)
     print(f"It took {time.monotonic() - began:.0f} s.")
     if problems:
         sys.exit(f"{len(problems)} problems")
