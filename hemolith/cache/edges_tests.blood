@@ -365,14 +365,14 @@ priv fn look_after_the_check(broken: Rule) -> Seen fails { Error, std.NotFound }
     defer Seat.close(move seat)
     let _ = c.put(at(1, 1), page_words(1, 1)?.as_view())?
     c.forget(1)
-    let others = c.locked { mut b => c.others(b) }
-    let in_use = c.in_use(others)
+    let (began, seats) = c.locked { mut b => (b.retirements, b.ever_open) }
+    let in_use = c.in_use(seats)
     let _ = c.put(at(3, 1), page_words(3, 1)?.as_view())?
     let hold = c.grab(seat.n, pack(at(3, 1)))
     c.forget(3)
-    c.locked { mut b => c.sort_out(mut b, others, in_use) }
+    c.locked { mut b => c.make_vacant(mut b, in_use, began) }
     let _ = c.put(at(4, 1), page_words(4, 1)?.as_view())?
-    if hold.frame == NONE || others.len != 1 || in_use != 0 { return .Nothing }
+    if hold.frame == NONE || began != 1 || in_use.len != 0 { return .Nothing }
     let seen = Seen.Nothing
     if hemolith.pages.PageView.over(c.frames.words_of(hold.frame)) is .Some(p) { seen = check(p, 3, 1) }
     c.let_go(seat.n, hold)
@@ -382,7 +382,7 @@ priv fn look_after_the_check(broken: Rule) -> Seen fails { Error, std.NotFound }
 
 test "a frame that was used again since it was checked has to be checked again" {
     assert look_after_the_check(.None)? == .Whole { version: 1 }
-    assert look_after_the_check(.MatchRetired)? == .Mixed
+    assert look_after_the_check(.LeaveNewer)? == .Mixed
 }
 
 test "looks open on every retired frame don't stop a put while there's an unused frame" {
@@ -521,6 +521,63 @@ test "a frame claimed on a later go is checked against the seats there are by th
     }
 }
 
+priv fn put_or_read<S: Steps + std.Shareable>(c: Cache<S>, r: Reader<S>, p: u32, writes: bool, page: hemolith.pages.PageView) {
+    if writes { let _ = try c.put(at(p, 1), page) } else { let _ = r.look(at(p, 1)) { _ => {} }; r.keep(at(p, 1), page) }
+}
+
+/// The oldest pages in memory are all being read, and there are idle ones behind them. Then a page is put, or is read from the
+/// file. Returns whether it's in memory, and how many of the seven pages that are being read still are.
+///
+/// Pages 1 to `again` have come back after they were dropped, so they're idle and in `Main`. Eight looks are open from page
+/// `first` on, and the frame of that page has been retired. `all` opens a look on the only other page in `New` too.
+priv fn room_behind_looks(broken: Rule, frames: u32, again: u32, first: u32, all: bool, writes: bool, file: view std.os.Fd) -> (bool, u64)
+    needs { std.test.Asserts } fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(frames.to_u64(), 2))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let other = c.open_seat()?
+    defer Seat.close(move other)
+    let r = seat.reader(file)
+    let s = other.reader(file)
+    let page = page_words(1, 1)?
+    for p in 1..frames + 2 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+    for p in 1..again + 1 {
+        assert !r.look(at(p, 1)) { _ => {} }
+        r.keep(at(p, 1), page.as_view())
+    }
+    assert c.books.with { mut b => b.len(.Main) } == again.to_u64()
+    let saved = frames + 2
+    let new = frames + 3
+    let ran = false
+    hold_open(r, first, first + 7) { =>
+        c.forget(first)
+        c.forget(frames + 1)
+        if (try c.put(at(saved, 1), page.as_view())) is .Ok(t) { ran = c.written(t) }
+        if all { let _ = s.look(at(saved, 1)) { _ => put_or_read(c, s, new, writes, page.as_view()) } }
+        else { put_or_read(c, s, new, writes, page.as_view()) }
+    }
+    assert ran && audit(c) == ""
+    let kept: u64 = 0
+    for p in first + 1..first + 8 { if (r.look(at(p, 1)) { _ => {} }) { kept += 1 } }
+    (r.look(at(new, 1)) { _ => {} }, kept)
+}
+
+test "pages that somebody is reading don't hide the idle ones behind them, and stay in memory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        for writes in [true, false] {
+            assert room_behind_looks(.None, 100, 82, 84, false, writes, file)? == (true, 7)
+            assert room_behind_looks(.None, 10, 1, 3, true, writes, file)? == (true, 7)
+            // The mistake: dropping them anyway, only to find each one in use.
+            assert room_behind_looks(.PassInUse, 100, 82, 84, false, writes, file)?.1 < 7
+            assert room_behind_looks(.PassInUse, 10, 1, 3, true, writes, file)?.1 < 7
+        }
+    }
+}
+
 /// Whether some frame could have made room: its page is saved or gone, and nobody is looking at it.
 priv fn has_room<S: Steps + std.Shareable>(c: Cache<S>) -> bool {
     c.books.with { mut b =>
@@ -541,15 +598,20 @@ priv fn is_whole<S: Steps + std.Shareable>(c: Cache<S>, o: Open) -> bool {
     check(p, o.page, 37) == (Seen.Whole { version: o.version })
 }
 
-/// Puts, saves, forgets and reads pages at random, with up to 14 looks open at a time. Returns how many puts were turned
+/// Puts, saves, forgets and reads pages at random, with up to `most` looks open at a time. Returns how many puts were turned
 /// away as `Busy`, how many of those had room, and how many looks saw their page change.
-priv fn turned_away(broken: Rule, frames: u64, seed: u64) -> (u64, u64, u64) fails { Error, std.NotFound } {
-    let c = Cache.with_steps(Broken { rule: broken }, small(frames, 2))?
+priv fn turned_away(broken: Rule, frames: u64, most: u64, seed: u64) -> (u64, u64, u64) fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(frames, 4))?
     defer Cache.close(move c)
+    // Enough words for 32 looks.
     let one = c.open_seat()?
     defer Seat.close(move one)
     let two = c.open_seat()?
     defer Seat.close(move two)
+    let three = c.open_seat()?
+    defer Seat.close(move three)
+    let four = c.open_seat()?
+    defer Seat.close(move four)
     let pages = frames * 2
     let versions = Vec.filled<u64>(pages, 0)
     let tickets: std.VecDeque<Ticket> = std.VecDeque.new<Ticket>()
@@ -569,9 +631,9 @@ priv fn turned_away(broken: Rule, frames: u64, seed: u64) -> (u64, u64, u64) fai
             }
         } else if kind < 5 { if tickets.pop_front() is .Some(t) { let _ = c.written(t) } }
         else if kind == 5 { c.forget(page.to_u32()); versions[page] = 0 }
-        else if kind < 9 && version > 0 && open.len() < 14 {
+        else if kind < 9 && version > 0 && open.len() < most {
             let want = at(page.to_u32(), version.to_u32())
-            let seat = n >> 40 & 1
+            let seat = n >> 40 & 3
             let hold = c.grab(seat, pack(want))
             // It was dropped, so it comes from the file. The look starts then, if there's room for the page.
             if hold.frame == NONE { c.keep(seat, want, page_words(page.to_u32(), version)?.as_view()); hold = c.grab(seat, pack(want)) }
@@ -590,11 +652,11 @@ priv fn turned_away(broken: Rule, frames: u64, seed: u64) -> (u64, u64, u64) fai
 test "put only says Busy when every frame that could make room is in use" {
     let sum = (0u64, 0u64, 0u64)
     let missed: u64 = 0
-    for frames in [4u64, 9, 13] { for seed in 0u64..50 {
-        let (busy, with_room, changed) = turned_away(.None, frames, seed)?
+    for (frames, most) in [(4u64, 14u64), (9, 14), (13, 14), (40, 32)] { for seed in 0u64..50 {
+        let (busy, with_room, changed) = turned_away(.None, frames, most, seed)?
         sum = (sum.0 + busy, sum.1 + with_room, sum.2 + changed)
-        // The mistake: checking no others when the first retired frame is in use.
-        missed += turned_away(.TryRetired, frames, seed)?.1
+        // The mistake: giving up when the first frame is in use.
+        missed += turned_away(.TryAgain, frames, most, seed)?.1
     } }
     let _ = dbg("$sum busy, with room, changed. $missed with room when a mistake is planted")
     assert sum.0 > 100 && sum.1 == 0 && sum.2 == 0

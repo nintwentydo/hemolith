@@ -181,9 +181,12 @@ enum Scene {
     /// The writer replaces two pages while a reader looks at each, then needs two more frames. When the first replaced page
     /// is still in use, it checks the other.
     Others,
+    /// Two writers each find a frame in use, so they both check the retired frames at the same time. One fills the frame that
+    /// the other is checking, looks at it, and replaces it. Two looks stay open throughout.
+    TwoChecks,
 }
 
-fn Scene.frames(s: Scene) -> u64 { match s { .Nested | .Replace | .Shared | .Pinned | .PinnedGone | .Again | .Deep | .OneSpare => 3, .Unsaved => 4, .Renew => 5, .Others => 7, _ => 2 } }
+fn Scene.frames(s: Scene) -> u64 { match s { .Nested | .Replace | .Shared | .Pinned | .PinnedGone | .Again | .Deep | .OneSpare => 3, .Unsaved => 4, .Renew => 5, .Others => 7, .TwoChecks => 8, _ => 2 } }
 fn Scene.threads(s: Scene) -> u64 { match s { .Reuse | .Shared | .Others => 3, _ => 2 } }
 
 fn Scene.set_up(s: Scene, w: World, c: Cache<Turns>) {
@@ -194,6 +197,12 @@ fn Scene.set_up(s: Scene, w: World, c: Cache<Turns>) {
         .LateKeep | .KeepOver | .TwoKeeps | .LateForget => { w.file[0].store(1, .Relaxed); w.newest[0].store(1, .Relaxed) },
         .Unsaved => { let _ = w.put(c, 0, 1); w.save(c, 1, 1); w.save(c, 2, 1) },
         .OldTicket => {},
+        .TwoChecks => {
+            for name in [0u64, 1, 2] { w.save(c, name, 1) }
+            // Seat 2 belongs to nobody here. `one_order` clears it.
+            for name in [0u64, 1] { let _ = c.seats[2].announce(c.frames.find(w.numbers[name])) }
+            for name in [0u64, 1, 2] { c.forget(w.numbers[name]); w.newest[name].store(0, .Relaxed) }
+        },
         .Spare | .OneSpare => {
             w.save(c, 0, 1)
             w.save(c, 1, 1)
@@ -230,6 +239,7 @@ fn Scene.act(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
                 let _ = r.look(hemolith.pages.PageRef { page: NO_PAGE, sum: std.u32.MAX }) { _ => any = true }
                 if any { w.fault(.Other) }
             },
+            .TwoChecks => { w.save(c, 4, 1); w.read(r, 4) { w.save(c, 4, 2) } },
             .Forget => {
                 let at = w.ref_of(0, 1)
                 let seen = Seen.Nothing
@@ -242,7 +252,7 @@ fn Scene.act(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
     }
     match s {
         .Reuse | .Nested | .Shared | .Empty | .Unsaved | .Newcomer | .Pinned => { w.save(c, 3, 1); w.save(c, 4, 1) },
-        .Again | .Deep => w.save(c, 3, 1),
+        .Again | .Deep | .TwoChecks => w.save(c, 3, 1),
         .Replace | .LateKeep | .PinnedGone => { w.save(c, 0, 2); w.save(c, 3, 1); w.save(c, 4, 1) },
         .Renew => { w.save(c, 0, 2); w.save(c, 3, 1) },
         .Others => { w.save(c, 0, 2); w.save(c, 1, 2); w.save(c, 3, 1); w.save(c, 4, 1) },
@@ -303,10 +313,11 @@ priv fn one_order(s: Scene, w: World, c: Cache<Turns>, file: view std.os.Fd, mut
         two.join_ok()
     }
     c.steps.end()
+    if s == .TwoChecks { for i in [0u64, 1] { c.seats[2].finish(i) } }
     if c.steps.is_stuck() { w.fault(.Stuck) }
     let wrong = audit(c)
     if wrong != "" { w.fault(.Lists); tally.wrong = wrong }
-    if s == .Renew && unused(c) == 0 { w.fault(.Stuck); tally.wrong = "every frame was used" }
+    if (s == .Renew || s == .TwoChecks) && unused(c) == 0 { w.fault(.Stuck); tally.wrong = "every frame was used" }
     // Now that it's quiet, every page has to be there in its newest version, and those that were freed must be gone. A
     // page can only be back if a read of it began after it was freed.
     for name in 0u64..NAMES {

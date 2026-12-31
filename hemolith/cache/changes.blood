@@ -1,14 +1,17 @@
-/// Changing which pages are in memory. All of it happens under the mutex, except seeing who's still looking at a frame and
-/// copying a page into it. Meanwhile the frame is `Filling`, so nobody else touches it.
+/// Changing which pages are in memory. All of it happens under the mutex, except seeing which frames are in use and copying
+/// a page into one. The frame that we mean to fill is `Filling` meanwhile, so nobody else touches it. Any other can change.
 namespace hemolith.cache
 
 /// How many used pages the clock passes, clearing their marks, before it takes the next one anyway.
 priv const MARKS: u64 = 128
 
-/// How many frames to try before giving up, when somebody is still looking at each.
-priv const GOES: u64 = 8
-/// How many other retired frames to check at once, when somebody is still looking at the first.
-priv const OTHERS: u64 = 8
+/// How many frames to try before giving up, when somebody is still looking at each. Up to two are retired frames, which
+/// leaves at least seven pages to drop.
+priv const GOES: u64 = 9
+/// How many looks `vacate` has room to note.
+priv const NOTED: u64 = 256
+/// How many retired frames to make vacant at a time, so that nobody waits long for the mutex.
+priv const BATCH: u64 = 8
 
 /// Proof of which `put` a page came from. Give it to `written`, on the same cache, once that page is in the file.
 @derive(Copy, Eq, Show)
@@ -162,21 +165,20 @@ priv const NO_CLAIM: Claim = Claim { frame: NONE, seats: 0, held: EMPTY }
 /// Picks a frame to refill. No frame if everything is pinned, unwritten or being filled.
 ///
 /// Tries the vacant frames, then the retired ones, then the free ones, then drops a page. Free frames come after the others
-/// because each would take more memory, so a small file that's always changing stays small in memory. After the first `go`
-/// it leaves the retired ones until last, because `vacate` has just checked some. It considers each frame once, and passes
-/// at most `MARKS` more that were only marked as used.
-fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, go: u64) -> Claim {
+/// because each would take more memory, so a small file that's always changing stays small in memory. Frames that were
+/// retired up to the count `checked` come last of all. It considers each page once, and passes at most `MARKS` more that were
+/// only marked as used.
+fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, checked: u64) -> Claim { c.claim_except(mut b, checked, []) }
+
+/// The same, but passes over any page whose frame is one of `in_use`, as if it were pinned.
+fn Cache.claim_except<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, checked: u64, in_use: [u32]) -> Claim {
     let free = b.first(.Free)
     // The mistake: a free frame before any that has been used.
     let used_first = free == NONE || !c.steps.skips(.RetiredFirst)
     let vacant = b.first(.Vacant)
     if vacant != NONE && used_first { b.place(vacant, .Filling); return Claim { frame: vacant, seats: 0, held: EMPTY } }
-    let retired = b.first(.Retired)
-    // A pin can't be added to a retired frame, because nobody can find it.
-    while retired != NONE && c.is_pinned(b, retired, .MindRetiredPins) {
-        retired = if c.steps.skips(.PassRetired) { NONE } else { b.frames[retired.to_u64()].after }
-    }
-    if retired != NONE && go == 0 && used_first { return c.claim_retired(mut b, retired) }
+    let retired = c.first_retired(b, checked)
+    if retired != NONE && used_first { return c.claim_retired(mut b, retired) }
     // Nobody has ever looked at a free frame, so there are no seats to read.
     if free != NONE { b.place(free, .Filling); return Claim { frame: free, seats: 0, held: EMPTY } }
     let new_first = b.len(.New) > b.most_new || b.len(.Main) == 0
@@ -191,7 +193,7 @@ fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, go: u64) -> 
                 continue
             }
             let held = c.frames.head(f).holds(.Relaxed)
-            if c.take(mut b, f, page_of(held)) {
+            if !is_among(in_use, f) && c.take(mut b, f, page_of(held)) {
                 if from == .New { b.ghosts.add(page_of(held)) }
                 b.dropped += 1
                 c.steps.at(.Dropped { page: page_of(held) })
@@ -202,7 +204,21 @@ fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, go: u64) -> 
             left -= 1
         }
     }
-    if retired == NONE { NO_CLAIM } else { c.claim_retired(mut b, retired) }
+    let last = c.first_retired(b, 0)
+    if last == NONE { NO_CLAIM } else { c.claim_retired(mut b, last) }
+}
+
+/// The frame that has been retired for longest, out of those that aren't pinned and were retired after the count `since`.
+fn Cache.first_retired<S: Steps>(c: Cache<S>, b: Books, since: u64) -> u32 {
+    // They're in the order they were retired, so often the last one says there's no need to go through them.
+    let last = b.last(.Retired)
+    if last == NONE || b.frames[last.to_u64()].ticket <= since { return NONE }
+    let f = b.first(.Retired)
+    // A pin can't be added to a retired frame, because nobody can find it.
+    while f != NONE && (b.frames[f.to_u64()].ticket <= since || c.is_pinned(b, f, .MindRetiredPins)) {
+        f = if c.steps.skips(.PassRetired) { NONE } else { b.frames[f.to_u64()].after }
+    }
+    f
 }
 
 /// Somebody may still be looking at a retired frame, so `vacate` has to read every seat before it's filled again.
@@ -226,92 +242,93 @@ fn Cache.take<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, f: u32, page:
     true
 }
 
-/// Makes sure that nobody is still looking at a claimed frame. If somebody is, retires it and claims another, up to
-/// `GOES` times. Returns `NONE` if that wasn't enough.
-///
-/// Before it claims another, it checks up to `OTHERS` more retired frames, and makes every one that nobody is looking at
-/// vacant. If it stopped at the first, looks that stay open for a long time would keep hiding the others, and each time
-/// we'd take a free frame that needs more memory.
+/// Makes sure that nobody is still looking at a claimed frame. If somebody is, claims another, up to `GOES` times in all.
+/// Returns `NONE` if that wasn't enough.
 ///
 /// Reads the seats without the mutex. Every look writes to its seat, so each read has to fetch that memory from another
 /// core, and with the mutex everyone else would have to wait for that.
-///
-/// A page that turns out to be in use can't go back in its frame: somebody may have read it from the file again by now,
-/// or replaced it.
 fn Cache.vacate<S: Steps + std.Shareable>(c: Cache<S>, first: Claim) -> u32 {
     let claim = first
     for go in 1u64..GOES + 1 {
         if claim.frame == NONE || c.steps.skips(.ReadSeats) || !c.is_looked_at(claim.frame, claim.seats) { return claim.frame }
-        c.steps.at(.StillUsed)
-        let used = claim
-        let others = NO_OTHERS
-        claim = c.locked { mut b =>
-            // Before this frame joins them, because we've just checked it.
-            if go < GOES && !c.steps.skips(.TryAgain) && !c.steps.skips(.TryRetired) { others = c.others(b) }
-            if c.steps.skips(.PutItBack) && used.held != EMPTY {
-                c.frames.head(used.frame).hold(used.held, .SeqCst)
-                c.frames.link(used.frame, page_of(used.held))
-                b.place(used.frame, .New)
-            } else if c.steps.skips(.ReuseUsed) { b.place(used.frame, .Free) } else { b.retire(used.frame) }
-            if go < GOES && !c.steps.skips(.TryAgain) && others.len == 0 { c.claim(mut b, go) } else { NO_CLAIM }
-        }
-        if others.len > 0 {
-            let in_use = c.in_use(others)
-            claim = c.locked { mut b => c.sort_out(mut b, others, in_use); c.claim(mut b, go) }
-        }
+        claim = c.claim_again(claim, go)
     }
-    claim.frame
+    NONE
 }
 
-/// Some retired frames to check. They stay on their list meanwhile, so that nobody else runs out of room.
-@derive(Copy)
-struct Others {
-    priv frames: [u32; 8],
-    /// When each was retired. If that has changed, somebody else has had the frame since, and there may be new looks at it.
-    priv retired: [u64; 8],
-    priv len: u64,
-    /// As in `Claim`.
-    priv seats: u64,
-}
-
-priv const NO_OTHERS: Others = Others { frames: [0, 0, 0, 0, 0, 0, 0, 0], retired: [0, 0, 0, 0, 0, 0, 0, 0], len: 0, seats: 0 }
-
-/// The retired frames that have waited longest, without those that are pinned.
-fn Cache.others<S: Steps>(c: Cache<S>, b: Books) -> Others {
-    let o = NO_OTHERS
-    o.seats = b.ever_open
-    let f = b.first(.Retired)
-    while f != NONE && o.len < OTHERS {
-        if !c.is_pinned(b, f, .MindRetiredPins) {
-            o.frames[o.len] = f
-            o.retired[o.len] = b.frames[f.to_u64()].ticket
-            o.len += 1
-        }
-        f = b.frames[f.to_u64()].after
+/// Retires a claimed frame that turned out to be in use, and claims another. `go` says how many have been tried.
+///
+/// First it notes every frame that a look is using. Nobody can start to look at a retired frame, so those that were retired
+/// before it began, and that it didn't note, are safe to fill. That way we only take more memory, in the form of a free
+/// frame, when every retired one is pinned or in use, or was retired while we checked. So a small file needs a frame for
+/// each page, each open look, and each `put` or miss under way, however long the looks last.
+///
+/// It also passes over the pages that somebody is reading. New looks can start at those, so `vacate` still checks the one
+/// that's claimed.
+///
+/// With more than `NOTED` looks open at once, some wouldn't fit, and then no retired frame can be called unused. We go on to
+/// a free frame or drop a page, so the cache may use more memory than it needs, up to its limit.
+///
+/// The page that was in the frame can't go back: somebody may have read it from the file again by now, or replaced it.
+///
+/// It's kept apart from `vacate` because it needs 1 KB on the stack, and most claims never get here.
+@cold
+fn Cache.claim_again<S: Steps + std.Shareable>(c: Cache<S>, used: Claim, go: u64) -> Claim {
+    c.steps.at(.StillUsed)
+    let (began, seats) = c.locked { mut b =>
+        if c.steps.skips(.PutItBack) && used.held != EMPTY {
+            c.frames.head(used.frame).hold(used.held, .SeqCst)
+            c.frames.link(used.frame, page_of(used.held))
+            b.place(used.frame, .New)
+        } else if c.steps.skips(.ReuseUsed) { b.place(used.frame, .Free) } else { b.retire(used.frame) }
+        (b.retirements, b.ever_open)
     }
-    o
+    if go == GOES || c.steps.skips(.TryAgain) { return NO_CLAIM }
+    let in_use = c.in_use(seats)
+    c.locked { mut b =>
+        if !c.steps.skips(.TryRetired) { c.make_vacant(mut b, in_use, began) }
+        // While we checked, others may have been through the whole list, so that every frame on it was retired since. Then
+        // we try one of those before a free frame. Only once, or they could keep us here until we give up.
+        let checked = if go == 1 && !c.steps.skips(.TryNewer) { began } else { std.u64.MAX }
+        if c.steps.skips(.PassInUse) { c.claim(mut b, checked) } else { c.claim_except(mut b, checked, in_use.noted()) }
+    }
 }
 
-/// Which of these frames somebody is looking at, as one bit each. Reads each seat once, however many frames there are.
-fn Cache.in_use<S: Steps>(c: Cache<S>, o: Others) -> u64 {
-    if c.steps.skips(.CheckOthers) { return 0 }
+/// The frames that looks are using. `len` counts those there was no room for too.
+struct InUse { priv frames: [u32; 256], priv len: u64 }
+
+fn InUse.noted(u: InUse) -> [u32] from { u } { u.frames[0..std.num.min(u.len, NOTED)] }
+
+fn is_among(frames: [u32], f: u32) -> bool { for g in frames { if g == f { return true } }; false }
+
+/// Notes every frame that one of the first `seats` seats is looking at. Reads each word once.
+fn Cache.in_use<S: Steps>(c: Cache<S>, seats: u64) -> InUse {
+    let u = InUse { frames: [0u32; 256], len: 0 }
+    if c.steps.skips(.CheckOthers) { return u }
     let words = if c.steps.skips(.ReadEveryWord) { 2 } else { WORDS_EACH }
-    let found: u64 = 0
-    for i in 0u64..o.seats { for w in 0u64..words {
-        let f = c.seats[i].frame_in(w)
-        if f != NONE { for k in 0u64..o.len { if o.frames[k] == f { found = found | (1u64 << k) } } }
-    } }
-    found
+    for i in 0u64..seats {
+        c.steps.at(.Noting)
+        for w in 0u64..words {
+            let f = c.seats[i].frame_in(w)
+            if f == NONE { continue }
+            if u.len < NOTED { u.frames[u.len] = f }
+            u.len += 1
+        }
+    }
+    u
 }
 
-/// Makes the frames that nobody was looking at vacant, and moves the others behind the rest. Leaves alone any that
-/// somebody else has claimed since.
-fn Cache.sort_out<S: Steps>(c: Cache<S>, mut b: Books, o: Others, in_use: u64) {
-    for k in 0u64..o.len {
-        let f = o.frames[k]
-        let now = b.frames[f.to_u64()]
-        if now.place != .Retired || now.ticket != o.retired[k] && !c.steps.skips(.MatchRetired) { continue }
-        if (in_use >> k) & 1 == 1 { b.retire(f) } else { b.place(f, .Vacant) }
+/// Makes up to `BATCH` retired frames vacant, if nobody was looking at them. `began` is how many had been retired just before
+/// `in_use` was noted. One that was retired after that may have been filled since, so there may be looks that we missed.
+fn Cache.make_vacant<S: Steps>(c: Cache<S>, mut b: Books, in_use: InUse, began: u64) {
+    if in_use.len > NOTED && !c.steps.skips(.NoteThemAll) { return }
+    let made: u64 = 0
+    let f = b.first(.Retired)
+    // The first one that's newer has only newer ones behind it.
+    while f != NONE && made < BATCH && (b.frames[f.to_u64()].ticket <= began || c.steps.skips(.LeaveNewer)) {
+        let next = b.frames[f.to_u64()].after
+        if !is_among(in_use.noted(), f) && !c.is_pinned(b, f, .MindRetiredPins) { b.place(f, .Vacant); made += 1 }
+        f = next
     }
 }
 

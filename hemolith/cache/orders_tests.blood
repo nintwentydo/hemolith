@@ -68,6 +68,8 @@ test "nothing goes wrong in any order: Renew" { provide { std.sys.MemFs, std.tas
 
 test "nothing goes wrong in any order: Others" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Others, 2, false, 500, [3, 6])? } }
 
+test "nothing goes wrong in any order: TwoChecks" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.TwoChecks, 3, false, 500, [3, 6])? } }
+
 test "a planted mistake is noticed: VacateSpare" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
     caught(.VacateSpare, .Spare, 2, false, .Mixed)?
 } }
@@ -178,4 +180,8 @@ test "a planted mistake is noticed: CheckRetired" { provide { std.sys.MemFs, std
 
 test "a planted mistake is noticed: CheckOthers" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
     caught(.CheckOthers, .Others, 2, false, .Mixed)?
+} }
+
+test "a planted mistake is noticed: LeaveNewer" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.LeaveNewer, .TwoChecks, 3, false, .Mixed)?
 } }

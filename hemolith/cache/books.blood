@@ -108,6 +108,8 @@ fn Books.new(frames: u64, seats: u64) -> Books {
 @inline
 fn Books.first(b: Books, p: Place) -> u32 { b.lists[p.list()].first }
 @inline
+fn Books.last(b: Books, p: Place) -> u32 { b.lists[p.list()].last }
+@inline
 fn Books.len(b: Books, p: Place) -> u64 { b.lists[p.list()].len }
 
 /// Moves a frame to the end of another list, or to none.
@@ -132,7 +134,8 @@ fn Books.place(mut b: Books, f: u32, to: Place) {
     }
 }
 
-/// Puts a frame that somebody may still be looking at behind the others like it.
+/// Puts a frame that somebody may still be looking at behind the others like it, so the list is in the order they were
+/// retired. `Cache.make_vacant` relies on that.
 fn Books.retire(mut b: Books, f: u32) {
     b.retirements += 1
     b.frames[f.to_u64()].ticket = b.retirements
