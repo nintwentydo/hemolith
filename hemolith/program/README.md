@@ -243,7 +243,7 @@ Before it closes them, it also moves what's in each database's log into its data
 
 If a disk doesn't answer, it doesn't wait for ever. The log says what the server is still waiting for, and then it ends with 1. That's about 5 seconds after the requests' time is up. If the disk hangs while the databases close, it's about 20 seconds, and one more for each database. A query that's in the middle of a long calculation can be cut off like this too, and so can very slow upkeep.
 
-If a disk has failed and a database couldn't be closed properly, the last line says which one, and the server ends with 1. Everything that was answered as saved is still in that database's log files. **Don't change or remove any of its files until the next start has read them.** If the log lost its end before that, nothing would notice that the newest changes are gone. The other commands say it too if it happens to them, but they end as they would have anyway.
+If a disk has failed and a database couldn't be closed properly, the last line says which one, and the server ends with 1. Everything that was answered as saved is safe, but some of the latest changes may only be in that database's log files. **Keep all its files together, and don't change or remove any of them until the next start has read them.** If the log lost its end before that, nothing would notice that the newest changes are gone. The other commands say it too if it happens to them, but they end as they would have anyway.
 
 It's as safe as a crash: everything that was answered as saved is saved. A change that got no answer may be saved or not. Sending a write again is safe if it has the same write ID. For anything else, look first.
 

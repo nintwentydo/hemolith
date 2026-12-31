@@ -303,10 +303,10 @@ def failed_at_the_stop(program):
             return sorted(row[0] for row in server.client().ask("select n from T", database="bad")["rows"])
 
         def ends_badly(which, when):
-            wrong, last = server.stop_after_trouble(), server.log().rstrip("\n").rpartition("\n")[2]
+            wrong, last = server.stop_after_trouble(("users", "databases/1", "databases/2")), server.log().rstrip("\n").rpartition("\n")[2]
             check(wrong is None, f"{when}: {wrong}")
             check(server.process.returncode == 1 and last.startswith(f"{NOT_CLOSED}{which}. "), f"{when}, it ended with {server.process.returncode} and said: {last}")
-            check("don't change or remove any of the files" in last, f"{when}, nobody heard that the files have to stay as they are: {last}")
+            check("don't change or remove any of them" in last, f"{when}, nobody heard that the files have to stay as they are: {last}")
             print(f"  {when}: {last}")
 
         def put_back():

@@ -23,6 +23,7 @@ from real import WORKSPACE, build
 E, P, S, L = "hemolith/engine/", "hemolith/program/", "hemolith/store/", "hemolith/log/"
 KILL = ("kill.py", "--seconds", "20", "--seed", "7")
 PLUG, FAIL = (*KILL, "--plug"), (*KILL, "--fail")
+STOPS = (*FAIL, "--stops", "80")
 
 
 def databases(words):
@@ -48,7 +49,7 @@ MISTAKES = [
     ("a failed flush counts as a good one", L + "log.blood",
      "{ std.sys.Fs.sync(fd, save_mode(std.os.linux()))? }", "{ std.sys.Fs.sync(fd, save_mode(std.os.linux())) ?? () }", FAIL),
     ("a database that stopped is never opened again", E + "keep.blood",
-     "                    e.open_place(number)\n                }\n", "                }\n", FAIL),
+     "all[i].next_look = all[i].tries.stopped(now)", "all[i].next_look = std.u64.MAX", FAIL),
     ("a write's ID is forgotten", E + "answer.blood",
      "hemolith.run.WriteKey { id: once.id,", "hemolith.run.WriteKey { id: std.Uuid.v7() ?? once.id,", KILL),
     ("a write without an ID happens twice", E + "answer.blood",
@@ -183,8 +184,8 @@ MISTAKES = [
     ("settings are used before they're checked", "hemolith/server/server.blood",
      "    let _ = check_settings(settings)?\n    let threads = ", "    let threads = ", databases("odd_settings")),
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
-     ("    let done = try hemolith.server.get_ready(settings)\n    let ready = match move done {\n        .Ok(ready) => ready,\n        .Err(why) => {\n            // It hasn't opened a database or saved anything yet, so there's nothing to say about that.\n            let _ = close_all(move shared, std.sys.Clock.now() + CLOSE_NS)\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
-      "hemolith.server.serve_ready(settings, ready)", "    ready.close()\n"), ("", "hemolith.server.serve(settings)", ""), KILL),
+     "    let done = try hemolith.server.get_ready(settings)\n",
+     "    scope { std.tasks.Task.join_ok(fork { () }) }\n    let done = try hemolith.server.get_ready(settings)\n", STOPS),
     ("a long line about folders that stay is cut off", E + "keep.blood",
      "if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }", "if false { break }", TELLING),
     ("what happened is forgotten if it didn't fit", E + "keep.blood",
@@ -206,6 +207,14 @@ MISTAKES = [
     ("setup in doubt says to use the same name again", E + "layer.blood",
      "then run setup again with another name.", "then run setup again.", databases("removal_in_doubt")),
     ("sixteen long rows wait in memory together", E + "words.blood", " || waiting_bytes >= MOST_WAITING_BYTES", "", ("blood", "test", "hemolith/engine/words_tests.blood")),
+    ("a database whose disk failed is closed as if all was well", S + "store.blood",
+     "    if s.core.is_stopped() { return false }\n    if (try", "    if s.core.is_stopped() { return true }\n    if (try", STOPS),
+    ("the last line of a stop names the wrong database", E + "engine.blood",
+     """let folders = ["databases/$n" for n in unfinished]""", """let folders = ["databases/${n + 1}" for n in unfinished]""", STOPS),
+    ("a database that was opened again is still said to be badly closed", E + "keep.blood",
+     "            all[i].is_unfinished = false\n", "", STOPS),
+    ("nobody hears that the users couldn't be closed properly", E + "engine.blood", "if !is_own_told {", "if false && !is_own_told {", USERS),
+    ("the last line of a stop names a database when it's the users", E + "engine.blood", """folders.push("users")""", """folders.push("databases/1")""", USERS),
     ("a late request hears what's wrong with another database of the same name", E + "layer.blood",
      "if number != work.allowed.database_number() {", "if false && number != work.allowed.database_number() {", ("blood", "test", "hemolith/engine/late_tests.blood")),
     ("closing says that the last save is noted, though the disk failed just then", S + "store.blood",

@@ -111,7 +111,7 @@ priv fn Engine.clear_logs(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// Notes that a database was closed without its data file knowing the last save. That's over once it has been opened again.
-priv fn Engine.leave_unfinished(e: Engine, number: u32) {
+fn Engine.leave_unfinished(e: Engine, number: u32) {
     e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { all[i].is_unfinished = true } } }
 }
 

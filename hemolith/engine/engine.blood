@@ -192,7 +192,7 @@ pub fn Engine.close_and_tell(move e: Engine) -> Option<str> needs { std.sys.Fs }
 priv fn about_unfinished(folders: Vec<str>) -> Option<str> {
     if folders.is_empty() { return .None }
     let names = std.text.join(folders, ", ")
-    .Some("Not closed properly after trouble with the disk: $names. Everything that was answered as saved is still in the log files there, and the next start reads them. Until then, don't change or remove any of the files there, or the newest changes can be gone without a word.")
+    .Some("Not closed properly after trouble with the disk: $names. Everything that was answered as saved is safe, but some of the latest changes may only be in the log files there. Keep all the files there together, and don't change or remove any of them until the next start has read them. Otherwise the newest changes can be gone without a word.")
 }
 
 /// The name of every database, and why it can't be used if it can't.
