@@ -119,6 +119,7 @@ fn Session.start(s: Session, base: State, most: u64) -> Write {
 /// Sets `key` to `value`, whether or not it's there already. The first entry makes the tree.
 pub fn Write.put(mut w: Write, s: Session, tree: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
     check_size(w, s)?
+    check_tree(tree)?
     let reader = s.reader()
     let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
@@ -131,6 +132,7 @@ pub fn Write.put(mut w: Write, s: Session, tree: u64, key: [u8], value: [u8]) ne
 /// Takes `key` out, and says whether it was there.
 pub fn Write.delete(mut w: Write, s: Session, tree: u64, key: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     check_size(w, s)?
+    check_tree(tree)?
     let reader = s.reader()
     let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
@@ -140,13 +142,16 @@ pub fn Write.delete(mut w: Write, s: Session, tree: u64, key: [u8]) -> bool need
     match done { .Ok(was) => was, .Err(e) => fail page_error(e) }
 }
 
-/// Drops a tree, with everything in it. It reads every page of the tree, to find out which can be used again.
+/// Drops a tree, with everything in it. A big one takes no longer than a small one, because this doesn't look at its pages.
+///
+/// They only get used for something else later. `Session.upkeep` goes through them a part at a time, and until then `Stats.live` counts them.
 pub fn Write.drop_tree(mut w: Write, s: Session, tree: u64) needs { std.sys.Fs } fails { Error } {
     if w.store != s.store.id { fail Error.OtherDatabase }
+    check_tree(tree)?
     let reader = s.reader()
     let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
-    let done = try i.clear(tree)
+    let done = try i.drop_tree(tree)
     let parked = i.put_down()
     w = Write { store, inner: move parked, base, most }
     if done is .Err(e) { fail page_error(e) }
@@ -257,6 +262,9 @@ pub fn Write.scan(mut w: Write, s: Session, tree: u64, from: [u8], to: Option<[u
 /// Whether this session can reach the pages of this write.
 priv fn check_reader(w: Write, s: Session) fails { hemolith.pages.Error } { if w.store != s.store.id { fail hemolith.pages.Error.WriteStopped } }
 
+/// The store gives the other numbers to trees that were dropped.
+priv fn check_tree(tree: u64) fails { Error } { if tree >= hemolith.pages.DROPPED { fail Error.NotATree } }
+
 priv fn check_size(w: Write, s: Session) fails { Error } {
     if w.store != s.store.id { fail Error.OtherDatabase }
     if w.inner.pages() > w.most { fail Error.WriteTooLarge { most: s.store.options.write_bytes } }
@@ -273,11 +281,15 @@ pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Ro
     let Write { store, inner, base, .. } = move w
     if store != s.store.id { fail Error.OtherDatabase }
     if time == NO_TIME { s.drop_pages(move inner); s.store.turn.release(1); fail Error.NotATime }
+    let has_dropped = inner.has_dropped()
     let done = try hand_in(s, move inner, base, time, record, room)
     if done is .Err(e) { s.count_refusal(e) }
     s.wait_for(done?)?
     // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.
     s.tidy_if_due() ?? {}
+    // Nobody misses the space of a dropped tree as much as room in the log. So if `upkeep` is only late, it waits for that, and no save
+    // has to do a lot.
+    if s.never_kept() { if s.log is .Some(log) { s.clear_dropped(log, std.u64.MAX, PART_WAIT) ?? {} } } else if has_dropped { s.clear_first() ?? {} }
 }
 
 /// Saves everything the write changed without putting it in the log, by making a new root straight away. For slow structure
@@ -290,10 +302,12 @@ pub fn Write.finish_without_log(move w: Write, s: Session) needs { std.sys.Fs } 
     if id != s.store.id { fail Error.OtherDatabase }
     defer s.store.turn.release(1)
     if (try s.ready_for(inner.pages(), .Ordinary)) is .Err(e) { s.drop_pages(move inner); s.count_refusal(e); fail e }
+    let has_dropped = inner.has_dropped()
     let hemolith.pages.SealedBytes { sealed, bytes, .. } = seal_bytes(s.store, s.reader(), move inner)?
     let placed = try { s.store.make_room(highest(sealed), s.store.spare_after(.Ordinary))?; put_pages(s, sealed, bytes)? }
     if placed is .Err(e) { undo(s.store, sealed); s.count_refusal(e); fail e }
     s.save_now(base, move sealed)?
+    if has_dropped { s.store.note_drop(base.number + 1) }
 }
 
 /// Ends the write and leaves nothing behind.
@@ -353,6 +367,7 @@ fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64
     defer store.turn.release(1)
     if (try s.ready_for(inner.pages(), room)) is .Err(e) { s.drop_pages(move inner); fail e }
     let .Some(log) = s.log else { s.drop_pages(move inner); fail Error.Stopped }
+    let has_dropped = inner.has_dropped()
     let hemolith.pages.SealedBytes { sealed, bytes, unused } = seal_bytes(store, s.reader(), move inner)?
     let logged = try {
         store.make_room(highest(sealed), store.spare_after(room))?
@@ -365,6 +380,7 @@ fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64
     // The cache has its own copy of every page now, so the next write can have their memory.
     unused.append_move(move bytes)
     store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed, move unused)
+    if has_dropped { store.note_drop(base.number + 1) }
     logged
 }
 

@@ -393,6 +393,12 @@ def cases():
     text = '{"columns":[{"name":"a","type":"text"}],"rows":[' + ",".join(json.dumps([v], ensure_ascii=i % 2 == 0) for i, (v,) in enumerate(many.rows)) + '],"changed":0,"complete":true}'
     for size in (1, 7, 1_000, 65_536):
         yield Case(f"many rows in chunks of {size}", chunked(text, size), many)
+    # Every type in one row, and far more rows than `read_each` reads at once. So the pieces it reads end anywhere in them.
+    row, columns = ",".join(text for _, text, _ in GOOD), ",".join(f'{{"name":"c{i}","type":{json.dumps(kind)}}}' for i, (kind, _, _) in enumerate(GOOD))
+    text = f'{{"columns":[{columns}],"rows":[' + ",".join([f"[{row}]"] * 700) + '],"changed":0,"complete":true}'
+    every = typed.Whole([typed.Column(f"c{i}", kind) for i, (kind, _, _) in enumerate(GOOD)], [tuple(value for _, _, value in GOOD)] * 700, 0)
+    for size in (4_999, 65_521):
+        yield Case(f"every type in chunks of {size}", chunked(text, size), every)
     long = "é\\\"" * 400_000
     yield Case("a row of 2 MB", chunked(one_value("text", json.dumps(long, ensure_ascii=False)), 9_999), one("text", long))
     yield Case("one byte at a time", chunked(SMALL, 9), SMALL_READ, pieces=1)

@@ -5,8 +5,7 @@
 ///
 /// The log only has the new schema and the steps, so a replay does the work again. It has to come out the same from the rows alone.
 ///
-/// A request can be stopped between two trees, and not while one is dropped, because the store does that in one call. So dropping a very
-/// big table can hold everyone up for a while.
+/// Dropping a tree takes the same time however big it is. The store lets go of its pages afterwards, a few at a time.
 ///
 /// `Kit.suspects` only has keys that went into a unique rule one row at a time. [[rebuild]] looks for clashes in a new rule by itself.
 namespace hemolith.tables

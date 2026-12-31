@@ -73,6 +73,8 @@ Refused: table_in_use
 Warehouse can't be dropped, because Shipment.origin points to it.
 ```
 
+**What you drop is gone at once, however big it is, but its disk space comes back a little at a time.** That can take seconds or minutes. Nobody has to wait for it: reading and saving go on, and you can make a new table with the same name straight away. The files don't get smaller. The space is for new rows in the same database.
+
 ## Changes that go through every row
 
 A new index has to be built, and a new rule has to be true of the rows that are already there. If some of them don't fit, nothing changes, and the refusal says how many there are and which:

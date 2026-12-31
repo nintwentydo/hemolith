@@ -16,6 +16,14 @@ priv fn read_it_all(schema: hemolith.schema.Schema) needs { hemolith.run.Rows } 
     assert !hemolith.run.Rows.scan(c, .None, mut rows)?
     assert [rows.number(i) for i in 0..rows.len()] == all
 
+    for backwards in [false, true] {
+        rows.reset(MANY + 1, 10_000_000)
+        assert !hemolith.run.Rows.in_order(c, hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }, backwards, mut rows)?
+        let by_id = [rows.number(i) for i in 0..rows.len()]
+        if backwards { by_id.reverse() }
+        assert by_id == all
+    }
+
     let .Some(t) = schema.table_named("C") else { assert false; return }
     let in_order = all.clone()
     in_order.sort_by { a, b => mixed_up(a).cmp(mixed_up(b)) }
@@ -147,6 +155,9 @@ test "reads: no more is copied out of a tree than the rows or numbers that a bat
                 numbers.reset(most)
                 provide { Tables.Stored(m) } { assert hemolith.run.Rows.range(t.indexes[0].number, everything(), backwards, mut place, mut numbers)? == (most < PAST_A_PART) }
                 assert numbers.len() == std.num.min(most, PAST_A_PART) && last_copied(m) == after_two
+                rows.reset(most, 10_000_000)
+                provide { Tables.Stored(m) } { assert hemolith.run.Rows.in_order(c, hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }, backwards, mut rows)? == (most < PAST_A_PART) }
+                assert rows.len() == std.num.min(most, PAST_A_PART) && last_copied(m) == after_two
             }
         }
     }

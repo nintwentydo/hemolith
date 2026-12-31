@@ -1,0 +1,22 @@
+namespace hemolith.client
+
+test "a row that doesn't fit its columns is refused, and never cut" {
+    let columns: Vec<hemolith.wire.Column> = [hemolith.wire.Column { name: "a", kind: .Int }, hemolith.wire.Column { name: "b", kind: .List([.Int, .Int]) }]
+    let good: Vec<hemolith.wire.Cell> = [.Value(.Int(1)), .List([item_of(2)])]
+    assert (try write_one(columns, good)) is .Ok(text) && text == "[1,[[1,1]]]"
+    let bad: Vec<Vec<hemolith.wire.Cell>> = [
+        [], [.Value(.Int(1))], [.Value(.Int(1)), .List([item_of(2)]), .Value(.Int(3))],
+        [.Value(.Int(1)), .List([item_of(1)])], [.Value(.Int(1)), .List([item_of(3)])], [.Value(.Int(1)), .List([.Value(.Int(1))])],
+    ]
+    for cells in bad { assert (try write_one(columns, cells)) is .Err(e) && e.code == "broken_answer" }
+}
+
+priv fn item_of(n: u64) -> hemolith.wire.Cell { .List([hemolith.wire.Cell.Value(.Int(1)) for _ in 0..n]) }
+
+priv fn write_one(columns: [hemolith.wire.Column], cells: [hemolith.wire.Cell]) -> str fails { hemolith.wire.Error } {
+    let w = hemolith.wire.AnswerWriter.new()
+    w.columns(columns)?
+    w.clear_ready()
+    write_row(mut w, columns, cells)?
+    std.text.from_utf8_lossy(w.ready())
+}

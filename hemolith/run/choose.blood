@@ -16,7 +16,8 @@
 // 6. The rows that a filter leads to from the other side. See `lead.blood`.
 // 7. A range on the first field of an index.
 // 8. With a `limit`, an index that gives the order asked for, or the start of it, so it can stop early.
-// 9. Every row.
+// 9. With a `limit` and an order that starts with the row's own ID, the rows in that order, from where the filters say to begin.
+// 10. Every row.
 namespace hemolith.run
 
 /// The order a loop's rows are wanted in.
@@ -27,14 +28,16 @@ priv struct Order {
     priv limited: bool,
     /// Whether that's everything to sort by. Something that an index can't have, such as an ID, might come after them.
     priv whole: bool,
-    /// Whether rows have to be found oldest first.
+    /// Whether it starts with the row's own ID, and if so, whether that goes down. No two rows have the same one, so nothing after it matters.
+    priv by_id: Option<bool>,
+    /// Whether rows have to be found oldest first. That's only for `distinct`, which never sets `by_id`.
     priv by_age: bool = false,
 }
 
 @derive(Copy)
 priv struct OrderField { priv field: u32, priv descending: bool }
 
-priv fn any_order() -> Order { Order { keys: [], limited: false, whole: true } }
+priv fn any_order() -> Order { Order { keys: [], limited: false, whole: true, by_id: .None } }
 
 /// Works out which part of this order an index could give. Only fields of the row itself can be in one, and nothing after the first key that
 /// isn't one is any help. If all the rows are wanted, part of an order is no help either.
@@ -52,13 +55,17 @@ priv fn wanted_order(p: Plan, order: [SortKey], columns: [u32], level: u32, can_
                 seen.insert(field, true)
                 keys.push(OrderField { field, descending: order[i].descending })
             },
+            // The rows come out in the right order then, so nothing works out the keys after it. If one of them could be refused, that would hide it.
+            .OwnId(l) | .Row(l) if l == level && keys.is_empty() && can_stop && lazy => {
+                return Order { keys, limited: true, whole: true, by_id: .Some(order[i].descending) }
+            },
             _ => {
                 if keys.is_empty() || !lazy { return any_order() }
-                return Order { keys, limited: true, whole: false }
+                return Order { keys, limited: true, whole: false, by_id: .None }
             },
         }
     }
-    Order { keys, limited: can_stop, whole: true }
+    Order { keys, limited: can_stop, whole: true, by_id: .None }
 }
 
 /// Whether it's safe to leave a row out before all of its columns are worked out: only the first few rows are wanted, and nothing that's
@@ -120,7 +127,7 @@ priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move
     let written = filters.clone()
     if c.shortcuts {
         // If a filter can refuse the request, every row has to be looked at, however few are wanted.
-        let possible = Order { keys: wanted.keys.clone(), limited: wanted.limited && all_safe, whole: wanted.whole, by_age: wanted.by_age }
+        let possible = Order { keys: wanted.keys.clone(), limited: wanted.limited && all_safe, by_id: wanted.by_id, whole: wanted.whole, by_age: wanted.by_age }
         way = choose(mut c, q, level, source, filters, safe, all_safe, possible)?
         // It looks for the row that the reference has to point at.
         if way is .ByLink { index, .. } { for table in index_targets(q, source, index) { might_name(mut c, table) } }
@@ -303,7 +310,23 @@ priv fn choose(mut c: Checker, q: Asked, level: u32, source: Source, filters: Ve
         way = match move way { .ByIndex(w) => .ByIndex(IndexWay { plain: number, ..w }), other => other }
     }
     if link is .Some(_) || way is .ByLink { .. } { return move way }
+    if way is .All && wanted.limited && wanted.by_id is .Some(backwards) { way = .InOrder(in_order(mut c, known, backwards)) }
     from_afar(mut c, q, t, level, filters, safe, all_safe, on, wanted, move way)?
+}
+
+/// Rows in order of ID, from the stretch that the filters leave.
+priv fn in_order(mut c: Checker, known: Vec<Clue>, backwards: bool) -> OrderWay {
+    let way = OrderWay { above: .None, below: .None, backwards, plain: add_way(mut c, .All) }
+    for i in 0..known.len() {
+        if known[i].field != NOTHING { continue }
+        let edge = Edge { value: known[i].value, included: known[i].op is .LessEqual | .GreaterEqual }
+        match known[i].op {
+            .Greater | .GreaterEqual => if way.above is .None { way.above = .Some(edge) },
+            .Less | .LessEqual => if way.below is .None { way.below = .Some(edge) },
+            .Equal | .NotEqual => {},
+        }
+    }
+    way
 }
 
 /// The best way through one of the table's own indexes, or `All` if none of them is any help.

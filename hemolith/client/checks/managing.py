@@ -108,7 +108,8 @@ def plain_refusal(seen):
     error = found["error"]
     if error.get("maybe_done") is not False or error["code"] in typed.LOOK_FIRST:
         return None
-    return error["code"], status in (408, 503) and error["code"] in typed.SOON
+    head = seen.given.split(b"\r\n\r\n")[0].lower()
+    return error["code"], status == 408 or status == 503 and b"\r\nretry-after:" in head
 
 
 def from_the_server(copies):
@@ -361,7 +362,7 @@ def every_byte(b, name, side, reset, part, parts):
 
 
 BUSY = refusal(503, "management_busy")
-FULL = http(503, json.dumps({"error": {"code": "too_many_connections", "message": "Full.", "settled": False, "maybe_done": False}}))
+FULL = http(503, json.dumps({"error": {"code": "too_many_connections", "message": "Full.", "settled": False, "maybe_done": False}}), "application/json", "Retry-After: 0")
 ODD = {
     "busy, then an answer": (Fault("page", page=BUSY), Fault("page", page=refusal(503, "too_busy"))),
     "busy, and it may have happened": (Fault("page", page=refusal(503, "management_busy", maybe_done=True), reaches=True),),

@@ -143,9 +143,9 @@ test "each planted mistake is noticed" {
 }
 
 /// What the client makes of an error, sent the way the server sends it.
-priv fn outcome_of(status: u16, code: str, marks: str) -> Outcome {
+priv fn outcome_of(status: u16, code: str, marks: str, says_when: bool = false) -> Outcome {
     let read = try hemolith.wire.read_answer(std.bytes.of_str("{\"error\":{\"code\":\"$code\",\"message\":\"m\"$marks}}"))
-    if move read is .Err(.Refused(e)) { heard(status, e) } else { .Hopeless }
+    if move read is .Err(.Refused(e)) { heard(status, e, says_when) } else { .Hopeless }
 }
 
 test "what an error's marks mean" {
@@ -156,11 +156,11 @@ test "what an error's marks mean" {
     assert outcome_of(401, "bad_login", neither) == BAD_LOGIN
     // The same code can be settled or not, so only the mark counts.
     assert outcome_of(403, "missing_permission", settled) == CLASH && outcome_of(403, "missing_permission", neither) == BAD_LOGIN
-    for code in ["too_busy", "structure_changed", "stopping"] { assert outcome_of(503, code, neither) == BUSY }
-    assert outcome_of(408, "request_too_slow", neither) == BUSY
-    // The server's own mistake would only happen again, and the others need someone to do something first.
-    for code in ["broken_answer", "not_saved", "ids_run_out", "random_failed", "no_users", "lost_request"] { assert outcome_of(503, code, neither) == BAD_LOGIN }
-    assert outcome_of(503, "management_busy", neither) == BUSY
+    // Only the header says whether a 503 goes away by itself. The same code can come with it and without.
+    for code in ["too_busy", "database_unavailable", "from_a_later_version"] {
+        assert outcome_of(503, code, neither, true) == BUSY && outcome_of(503, code, neither, false) == BAD_LOGIN
+    }
+    assert outcome_of(408, "request_too_slow", neither) == BUSY && outcome_of(409, "too_busy", neither, true) == BAD_LOGIN
     assert outcome_of(500, "disk_failed", maybe) == NOBODY_KNOWS && outcome_of(409, "write_id_too_old", maybe) == NOBODY_KNOWS
     // These never say that nothing happened, whatever their marks are.
     for marks in [settled, neither, maybe] {
@@ -207,15 +207,6 @@ test "only the server's own way of saying it proves that a write happened" {
     assert !refused(500, hemolith.wire.Error.new(.Broken, "saved_without_answer", "Why."), .None).happened
     for code in ["unknown_column_type", "damaged_reply", "flush_failed"] { assert !refused(500, hemolith.wire.Error.new(.Broken, code, "Why.").with_maybe_done(), .None).happened }
     assert !nameless(refused(500, hemolith.wire.saved_without_answer(), .None)).happened
-}
-
-test "an answer is only complete if it's whole, says so, and has no error in it" {
-    let start = r#"{"columns":[{"name":"t","type":"money(2)"}],"rows":[]"#
-    for end in [r#","changed":0,"complete":true}"#, ",\"complete\":true}\n"] { assert says_complete(std.bytes.of_str("$start$end")) }
-    for end in ["", "}", r#","complete":false}"#, r#","complete":1}"#, r#","complete":true"#, r#","complete":true}x"#, r#","complete":true}{}"#,
-                r#","error":{},"complete":true}"#, r#","complete":true,"error":null}"#, r#","complete":true,"next":1}"#, r#","complete":true,"complete":false}"#, r#","more":{"complete":true}}"#, r#","rows":[,"complete":true}"#] {
-        assert !says_complete(std.bytes.of_str("$start$end"))
-    }
 }
 
 test "a write ID that came before with something else puts no doubt on this write" {

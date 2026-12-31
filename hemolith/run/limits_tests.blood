@@ -986,10 +986,10 @@ test "dropping rows out of the running costs work for what it copies" {
         let params = Params.new()
         params.set("words", .Text("a".repeat(10_000)))
         assert say(store, "insert into Long set words = $$words", params, anything) == "changed 1 "
-        assert say(store, "insert into T set n = 1;".repeat(300), Params.new(), anything) == "changed 300 "
+        assert say(store, std.text.join(["insert into T set n = $i" for i in 0..300u64], ";"), Params.new(), anything) == "changed 300 "
         // Every row is better than the last one, so all 300 are copied either way. With a limit, it packs the best
-        // 100 of the first 216 together.
-        let text = "select one(Long).words as w from T order by id desc"
+        // 100 of the first 216 together. Nothing gives the order of `n`, so no shortcut can stop it early.
+        let text = "select one(Long).words as w from T order by n desc"
         let (all, some) = (least_work(store, text), least_work(store, "$text limit 100"))
         if some < all + 100 * 10_000 / BYTES_PER_UNIT { dbg("$all without a limit, and $some with one") }
         assert some >= all + 100 * 10_000 / BYTES_PER_UNIT
