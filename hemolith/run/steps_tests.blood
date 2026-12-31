@@ -118,6 +118,9 @@ test "a request reads no more rows than it has to" {
         for (text, answer, most) in [
             ("select name from Customer where email = 'e7'", "name | 'c7'", 1u64),
             ("select placed from Purchase where customer = one(Customer where email = 'e3') order by placed desc limit 2", "placed | 183 | 163", 3),
+            // Either end of a range leaves out the rest of the customer's ten.
+            ("select placed from Purchase where customer = one(Customer where email = 'e3') and placed < 40 order by placed", "placed | 3 | 23", 3),
+            ("select placed from Purchase where customer = one(Customer where email = 'e3') and placed > 150 order by placed", "placed | 163 | 183", 3),
             ("select name, count(purchases) as n from Customer where email = 'e3'", "name, n | 'c3', 10", 1),
             // A route from one row only looks at the links it follows.
             ("select end.name from paths(Follows, 2) where start.email = 'e3'", "name | 'c5'", 6),
