@@ -300,7 +300,7 @@ class Maker(generate.Maker):
     def dropped_too_early(self):
         """A list that drops a table or a type before the fields that use it, or points at a table that never comes. Then it mostly
         puts that right, one field at a time. None if nothing suits it."""
-        what, codes = self.pick(["table", "table", "type", "missing"]), ("table_in_use", "type_in_use", "unknown_table")
+        what, codes = self.pick(["table", "table", "type", "missing"]), ("table_in_use", "type_in_use", "unknown_table", "duplicate_name")
         if what == "missing":
             missing = self.new_word(TABLES, self.names())
             f = self.new_field("owner", "references", tuple((x, 0) for x in self.pick([[missing], [missing, *self.model][:2]])), self.chance(0.8),
@@ -319,7 +319,7 @@ class Maker(generate.Maker):
             users = [(x, w) for x in self.model.values() if table and x is not table for w, k in x.fields.items() if k[0] == "row" and table.name in k[1]]
             steps = table and [s.DropTable(0, 0, table.name, 0, self.chance(0.9))]
         else:
-            word = self.pick([*{name for x in self.model.values() for name in x.enums.values()}] or [None])
+            word = self.pick([name for x in self.model.values() for name in x.enums.values()] or [None])
             users = [(x, w) for x in self.model.values() for w, name in x.enums.items() if name == word]
             steps = word and [s.DropType(0, 0, word, 0)]
         if not steps:
@@ -630,7 +630,7 @@ class Maker(generate.Maker):
 
     def new_word(self, words, taken):
         free = [w for w in words if w not in taken]
-        return self.pick(free) if free and self.chance(0.96) else self.pick(list(taken) or words)
+        return self.pick(free) if free and self.chance(0.96) else self.pick(sorted(taken) or words)       # A set has no order of its own, and a seed has to repeat.
 
     def names(self):
         """The names of the tables and enum types there are. They can't share one."""

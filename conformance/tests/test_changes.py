@@ -4,6 +4,7 @@ import dataclasses
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -109,6 +110,14 @@ class Making(unittest.TestCase):
             self.assertTrue(found[last, "bad_rule"], last)
         # A field with no choices left can go, so a list can end well with `drop column`.
         self.assertFalse(found["drop value", None] or found["alter type drop value", None])
+
+    def test_a_seed_always_makes_the_same_cases(self):
+        """Python mixes up the order of a set of names each time it starts."""
+        code = "from conformance.changes_make import Maker; m = Maker(1); print([m.case().text for _ in range(150)])"
+        made = [subprocess.Popen([sys.executable, "-c", code], cwd=HERE.parents[1], env={**os.environ, "PYTHONHASHSEED": seed}, stdout=subprocess.PIPE)
+                for seed in "12"]
+        one, two = (run.communicate()[0] for run in made)
+        self.assertTrue(one == two and len(one) > 1000)
 
     def test_what_it_makes_reads_back_the_same(self):
         maker = Maker(3)
