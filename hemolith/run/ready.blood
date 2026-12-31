@@ -151,7 +151,8 @@ priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.
             if next is .Some(made) { expected = expected_tables(made) }
         }
     }
-    // A later statement makes each of them, so there can't be one left. It couldn't be loaded again if there were.
+    // A later statement makes each of them, so there can't be one left. If there were, nothing could be asked of the
+    // structure once it's saved. See [[look_up]].
     if !expected.is_empty() { fail refuse(mut c, .Unsupported, NOWHERE, "This request points at a table that it never makes.") }
     (steps, next)
 }

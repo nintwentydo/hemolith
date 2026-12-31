@@ -670,6 +670,12 @@ test "a table that's only expected can be saved and loaded, but not used" {
         odd.tables[1].name = name.clone()
         assert why_not_loaded(odd)? == wanted
     }
+    // So does its number.
+    for number in [0u32, waiting.tables[0].number, waiting.next_number] {
+        let odd = waiting.clone()
+        odd.tables[1].number = number
+        assert (try load(save(odd)?)) is .Err(.Refused(_))
+    }
     // The way back is taken as soon as it's named, so the new table can't have a field with that name.
     let back = NewField { name: "to", kind: .Reference(["Stop"]), inverse: .Some("trips") }
     let named = apply(Schema.new(), [.ExpectTable("Stop"), table("Trip", [back])], 0)?.schema
