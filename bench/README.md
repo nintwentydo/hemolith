@@ -91,7 +91,9 @@ flushing to the disk while the other was being timed.
 
 **How long it takes:** about 9.5 hours for `final` on both sizes, or 4 hours for small alone. For `first` it's about 6 hours, or 2 for small alone.
 Those are worked out from how long each step took on the machine in the results, which was busy. Two parts are guesses, because we haven't done
-them yet: timing the large data, and a whole `final` run. `all` prints its own estimate when it starts, and `steps.json` in the results keeps the real times.
+them yet: timing the large data, and a whole `final` run. Loading comes on top. It's minutes for the small data and under an hour for the large, except
+for Hemolith: on a busy machine it took in 24 of the 136 million rows of the large data in 47 minutes.
+`all` prints its own estimate when it starts, and `steps.json` in the results keeps the real times.
 
 Run the tests, which need no database:
 
