@@ -66,9 +66,11 @@ priv fn add_while(changes: u64, has_id: bool, limit: u64) -> (Option<hemolith.wi
         let (times, is_new, clock, slept) = (std.sync.Atomic.new(changes), std.sync.Atomic.new(true), std.sync.Atomic.new(0u64), std.sync.Mutex.new<Vec<u64>>([]))
         let once: Option<hemolith.server.Once> = if has_id { .Some(an_id()) } else { .None }
         let refused = add_beside(o, who, times, is_new, clock, slept, once, limit)
-        let there = asked_for(o, work(who, .Query, "delete one from Thing where n = 1", .None, std.u64.MAX)).is_none()
+        // Only dividing by zero is refused, and that says how many rows there are.
+        let rows: u64 = 0
+        while rows < 5 && asked_for(o, work(who, .Query, "select 1 / (count(*) - $rows) as x from Thing", .None, std.u64.MAX)).is_none() { rows += 1 }
         close_opened(move o);
-        (move refused, [ns / MS for ns in std.sync.Mutex.into_inner(move slept)], if there { 1 } else { 0 })
+        (move refused, [ns / MS for ns in std.sync.Mutex.into_inner(move slept)], rows)
     }
 }
 
