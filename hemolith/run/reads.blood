@@ -47,8 +47,6 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
             fail refuse(mut c, .HavingNeedsGroup, at, "having chooses between groups, and there aren't any. Use where to choose rows.")
         }
     }
-    // An index is only worth reading in order if the rows come out one by one.
-    let wanted = if gathers { any_order() } else { wanted_order(c.plan, order, columns, 0, limit.is_some()) }
     if gathers {
         for i in 0..columns.len() { fixed(mut c, q, columns[i], group)? }
         if having is .Some(wish) { fixed(mut c, q, wish, group)? }
@@ -59,12 +57,16 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
     let ones = early_ones(c.plan, first_node)
     let columns_safe = true
     for i in 0..columns.len() { if !is_safe(c.plan, columns[i], c.changed) { columns_safe = false } }
-    let has_order = !order.is_empty()
-    if c.shortcuts { source = pin_ends(mut c, q, move source, filters)? }
-    let body = add_loop(mut c, q, 0, move source, move filters, wanted, true)?
-    let done: view Loop = c.plan.loops[body.to_u64()]
-    let in_order = !has_order || done.way is .ByIndex(IndexWay { sorted: true, .. })
-    let stops_early = c.shortcuts && !gathers && limit.is_some() && in_order && done.all_safe && columns_safe
+    let lazy = c.shortcuts && !s.distinct && can_be_lazy(c.plan, order, columns, limit.is_some(), c.changed)
+    // An index is only worth reading in order if the rows come out one by one.
+    let wanted = if gathers { any_order() } else { wanted_order(c.plan, order, columns, 0, limit.is_some() && columns_safe, lazy) }
+    let settled: Vec<u32> = []
+    if c.shortcuts { source = pin_ends(mut c, q, move source, filters, mut settled)? }
+    let body = add_loop(mut c, q, 0, move source, move filters, settled, wanted, true)?
+    // It still has to find out whether the rows come in the right order.
+    // Any pair of rows can have a lowest total that's too big for an int. With no rows wanted, nothing else would come across it.
+    let hides_total = limit is .Some(0) && if c.plan.loops[body.to_u64()].source is .Routes(x) { x.ask is .Cheapest } else { false }
+    let stops_early = c.shortcuts && !gathers && limit.is_some() && c.plan.loops[body.to_u64()].all_safe && columns_safe && !hides_total
     ReadStep {
         body,
         ones,
@@ -76,10 +78,11 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
         columns,
         headings,
         distinct: s.distinct,
-        order: if in_order && c.shortcuts { [] } else { order },
+        order,
         limit,
         offset,
         stops_early,
+        lazy,
     }
 }
 
@@ -239,7 +242,7 @@ priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolit
     let cost_field = NOTHING
     if cost is .Some(wanted) { cost_field = cost_at(mut c, q, t, wanted)? }
     c.levels.push(Level { row: .Route(RouteRow { start: start.table, end: end.table, link: t.number, whole: !(ask is .Reachable) }), alias: .None })
-    .Routes(Routes { ask, table: t.number, start, end, both_ways, cost: cost_field, starts: NOTHING, ends: NOTHING, at: name.span })
+    .Routes(Routes { ask, table: t.number, start, end, both_ways, cost: cost_field, starts: NOTHING, ends: NOTHING, hops: [], at: name.span })
 }
 
 priv fn link_end(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<LinkEnd> needs { std.sys.Clock } fails { Stop } {
