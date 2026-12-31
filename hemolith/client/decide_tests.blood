@@ -1,8 +1,8 @@
 // Every order of results that one request can meet, checked two ways: against what really happened to the
-// write, and against the rule in words, written again without looking at the code.
+// write or the change, and against the rule in words, written again without looking at the code.
 namespace hemolith.client
 
-/// What a server holds under a write's ID.
+/// What became of the first copy that the server ran. For a write, that's what it holds under the ID.
 @derive(Copy, Eq, Hash, Show)
 priv enum Saved { Nothing, Worked, Refused }
 
@@ -13,9 +13,11 @@ priv struct Act { priv saw: Outcome, priv saved: Saved }
 @derive(Copy, Eq, Hash, Show)
 priv struct World {
     priv story: Story,
-    priv is_write: bool,
+    priv sort: Sort,
     /// What the server really holds.
     priv saved: Saved,
+    /// Whether a change was sent after a copy that may have run. Nothing on the server stops the second one.
+    priv sent_twice: bool = false,
     /// The rule's own notes.
     priv might: bool,
     priv any_refusal: bool,
@@ -26,7 +28,7 @@ priv struct World {
 
 /// A mistake planted in the client, to see that the checks notice.
 @derive(Copy, Eq, Show)
-priv enum Slip { None, ForgetsAnUnsureTry, TrustsBusy, StartsAGivenIdAtNo, GoesOnAfterBadLogin, IgnoresMaybeDone, OneTryTooMany }
+priv enum Slip { None, ForgetsAnUnsureTry, TrustsBusy, StartsAGivenIdAtNo, GoesOnAfterBadLogin, IgnoresMaybeDone, OneTryTooMany, SendsAChangeAgain, TakesAChangeForARead }
 
 /// `truth_only` leaves out the rule in words, to see what the truth alone catches.
 @derive(Copy)
@@ -51,12 +53,14 @@ priv fn after(saved: Saved, saw: Outcome) -> Vec<Saved> {
 impl verify.Model<World, Act> for Trying {
     fn init(m: Self, mut out: Vec<World>) {
         out.clear()
-        let start = World { story: new_story(false, false, m.tries), is_write: false, saved: .Nothing, might: false, any_refusal: false, made: 0 }
+        let start = World { story: new_story(.Read, false, m.tries), sort: .Read, saved: .Nothing, might: false, any_refusal: false, made: 0 }
         out.push(start)
-        out.push(World { story: new_story(true, false, m.tries), is_write: true, ..start })
+        out.push(World { story: new_story(.Write, false, m.tries), sort: .Write, ..start })
+        let told: Sort = match m.slip { .SendsAChangeAgain => .Write, .TakesAChangeForARead => .Read, _ => .Change }
+        out.push(World { story: new_story(told, false, m.tries), sort: .Change, ..start })
         // With an ID from the app, an earlier copy could have done anything.
         for saved in [Saved.Nothing, Saved.Worked, Saved.Refused] {
-            out.push(World { story: new_story(true, m.slip != .StartsAGivenIdAtNo, m.tries), is_write: true, saved, might: true, ..start })
+            out.push(World { story: new_story(.Write, m.slip != .StartsAGivenIdAtNo, m.tries), sort: .Write, saved, might: true, ..start })
         }
     }
     fn actions(_m: Self, w: World, mut out: Vec<Act>) {
@@ -64,7 +68,7 @@ impl verify.Model<World, Act> for Trying {
         if w.last is .Some((_, step)) && !(step is .Again { .. }) { return }
         let all: [Outcome; 8] = [.Worked, BUSY, BAD_LOGIN, CLASH, NOBODY_KNOWS, .NotRun, .Unsure, .Hopeless]
         for saw in all {
-            if !w.is_write {
+            if w.sort == .Read {
                 // Nothing is ever saved for a read.
                 out.push(Act { saw, saved: .Nothing })
                 continue
@@ -83,9 +87,10 @@ impl verify.Model<World, Act> for Trying {
         if m.slip == .OneTryTooMany && w.made == 0 { next.story.tries_left += 1 }
         let step = next_step(mut next.story, told)
         if m.slip == .ForgetsAnUnsureTry { next.story.maybe_happened = false }
+        next.sent_twice = w.sent_twice || (w.sort == .Change && w.might)
         next.saved = a.saved
         next.made += 1
-        next.might = w.might || (w.is_write && (a.saw is .Unsure | .Hopeless || a.saw is .Refused { certain: false, .. }))
+        next.might = w.might || (w.sort != .Read && (a.saw is .Unsure | .Hopeless || a.saw is .Refused { certain: false, .. }))
         next.any_refusal = w.any_refusal || a.saw is .Refused { .. }
         next.last = .Some((a.saw, step))
         .Some(next)
@@ -95,18 +100,21 @@ impl verify.Model<World, Act> for Trying {
         let ending: Option<Ending> = match step { .Worked => .None, .Stop(e) => .Some(e), .Again { or_else } => .Some(or_else) }
         // What it says has to be true.
         if ending is .Some(e) && !(e is .Unknown) && w.saved == .Worked { out.push(broken("truth", "it said nothing changed, and the write happened")) }
+        if w.sent_twice { out.push(broken("twice", "a change was sent again, and the one before may have happened")) }
         if m.truth_only { return }
         // The rule in words.
         if (step is .Worked) != (saw is .Worked) { out.push(broken("worked", "only a whole answer means it worked")) }
         let settled = saw is .Refused { settled: true, .. }
         if ending is .Some(e) {
-            let right: Ending = if w.is_write && settled { .Refused } else if w.might { .Unknown }
+            let right: Ending = if w.sort != .Read && settled { .Refused } else if w.might { .Unknown }
                 // An answer that's too big says so itself, whatever came before it.
                 else if w.any_refusal && !(saw is .Hopeless) { .Refused } else { .NoAnswer }
             if e != right { out.push(broken("ending", "it should have said $right")) }
         }
         let again_may_help = match saw {
-            .NotRun | .Unsure => true,
+            .NotRun => true,
+            // A change has no ID, so the server would do a second copy all over again.
+            .Unsure => w.sort != .Change,
             .Refused { soon, certain, .. } => certain && soon,
             .Worked | .Hopeless => false,
         }
@@ -126,11 +134,12 @@ test "every order of results, for 1 to 7 tries" {
 }
 
 test "each planted mistake is noticed" {
-    let slips: [(Slip, str); 6] = [
+    let slips: [(Slip, str); 8] = [
         (.ForgetsAnUnsureTry, "truth"), (.TrustsBusy, "truth"), (.StartsAGivenIdAtNo, "truth"), (.GoesOnAfterBadLogin, "again"),
         (.IgnoresMaybeDone, "truth"), (.OneTryTooMany, "again"),
+        (.SendsAChangeAgain, "twice"), (.TakesAChangeForARead, "truth"),
     ]
-    for (slip, what) in slips { verify.breaks("$slip", explore(6, slip, what == "truth").verdict, .{ op: .Some(what.clone()) }).assert_caught() }
+    for (slip, what) in slips { verify.breaks("$slip", explore(6, slip, what == "truth" || what == "twice").verdict, .{ op: .Some(what.clone()) }).assert_caught() }
 }
 
 /// What the client makes of an error, sent the way the server sends it.
@@ -149,8 +158,9 @@ test "what an error's marks mean" {
     assert outcome_of(403, "missing_permission", settled) == CLASH && outcome_of(403, "missing_permission", neither) == BAD_LOGIN
     for code in ["too_busy", "structure_changed", "stopping"] { assert outcome_of(503, code, neither) == BUSY }
     assert outcome_of(408, "request_too_slow", neither) == BUSY
-    // The server's own mistake would only happen again.
-    assert outcome_of(503, "broken_answer", neither) == BAD_LOGIN
+    // The server's own mistake would only happen again, and the others need someone to do something first.
+    for code in ["broken_answer", "not_saved", "ids_run_out", "random_failed", "no_users", "lost_request"] { assert outcome_of(503, code, neither) == BAD_LOGIN }
+    assert outcome_of(503, "management_busy", neither) == BUSY
     assert outcome_of(500, "disk_failed", maybe) == NOBODY_KNOWS && outcome_of(409, "write_id_too_old", maybe) == NOBODY_KNOWS
     // These never say that nothing happened, whatever their marks are.
     for marks in [settled, neither, maybe] {
@@ -175,11 +185,42 @@ test "it only says to ask again when that would tell something" {
     // The server would only say the same again.
     for code in ["write_id_too_old", "write_id_reused", "damaged_reply", "saved_without_answer", "unknown_column_type"] {
         assert !lost(code).can_ask_again()
-        assert !unknown_message(code, "", .Some(std.Uuid.nil())).contains("send exactly the same write again")
+        assert !unknown_message(code, "", .Some(std.Uuid.nil()), false).contains("send exactly the same write again")
     }
     let never_sent = lost("too_much_text")
     never_sent.tries = 0
     assert !never_sent.can_ask_again()
+}
+
+test "a write that surely happened says so first, and no other does" {
+    let id: Option<std.Uuid> = .Some(std.Uuid.nil())
+    for code in ["saved_without_answer", "unknown_column_type", "damaged_reply", "write_id_too_old", "lost_connection"] {
+        assert unknown_message(code, "Why.", id, true) == "This write happened. Why."
+        assert unknown_message(code, "Why.", id, false).starts_with("This write may or may not have happened. Why.")
+    }
+}
+
+test "only the server's own way of saying it proves that a write happened" {
+    assert refused(500, hemolith.wire.saved_without_answer(), .None).happened
+    // Something else is wrong with each of these, so nobody can be sure what they mean.
+    assert !refused(409, hemolith.wire.saved_without_answer(), .None).happened
+    assert !refused(500, hemolith.wire.Error.new(.Broken, "saved_without_answer", "Why."), .None).happened
+    for code in ["unknown_column_type", "damaged_reply", "flush_failed"] { assert !refused(500, hemolith.wire.Error.new(.Broken, code, "Why.").with_maybe_done(), .None).happened }
+    assert !nameless(refused(500, hemolith.wire.saved_without_answer(), .None)).happened
+}
+
+test "an answer is only complete if it's whole, says so, and has no error in it" {
+    let start = r#"{"columns":[{"name":"t","type":"money(2)"}],"rows":[]"#
+    for end in [r#","changed":0,"complete":true}"#, ",\"complete\":true}\n"] { assert says_complete(std.bytes.of_str("$start$end")) }
+    for end in ["", "}", r#","complete":false}"#, r#","complete":1}"#, r#","complete":true"#, r#","complete":true}x"#, r#","complete":true}{}"#,
+                r#","error":{},"complete":true}"#, r#","complete":true,"error":null}"#, r#","complete":true,"next":1}"#, r#","complete":true,"complete":false}"#, r#","more":{"complete":true}}"#, r#","rows":[,"complete":true}"#] {
+        assert !says_complete(std.bytes.of_str("$start$end"))
+    }
+}
+
+test "a write ID that came before with something else puts no doubt on this write" {
+    let said = hemolith.wire.write_id_reused().message
+    assert unknown_message("write_id_reused", said, .Some(std.Uuid.nil()), false) == said && said.contains("may have happened")
 }
 
 test "each wait doubles, up to the longest" {

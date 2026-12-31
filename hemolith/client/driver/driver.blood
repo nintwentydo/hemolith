@@ -11,7 +11,8 @@
 /// {"id":7,"tries":1,"outcome":"worked","write_id":"019b…","answer":{…}}
 /// ```
 ///
-/// `do` is `read`, `read_each`, `write` or `structure`, and `request` is one as in `hemolith/wire/README.md`. The settings are
+/// `do` is `read`, `read_each`, `write`, `structure` or `manage`, and `request` is one as in `hemolith/wire/README.md`. What
+/// comes back from `manage` has no `tries` if it worked, because the library doesn't say. The settings are
 /// the whole numbers in `hemolith.client.Settings`, and `threads`. With more than one thread, lines can come
 /// back in any order. With `read_each`, `"stop_after":3` beside `do` stops it after 3 rows, and the reply has
 /// `"stopped":true`. `"pause_ms":100` makes it an app that takes that long over each row.
@@ -126,6 +127,7 @@ priv fn answer_lines(db: hemolith.client.Client, lines: std.sync.Channel<str>, o
 priv fn answer_line(db: hemolith.client.Client, line: str, mut out: std.bytes.Bytes)
     needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Failed } {
     let (id, what, request, stop_after, pause_ms) = read_line(line) catch { _ => fail failed("This line isn't one the driver knows.") }
+    if what == "manage" { return manage_line(db, id, request, mut out)? }
     let r = hemolith.wire.read_request(request) catch { e => fail failed("The request isn't one Hemolith knows: ${e.message}") }
     let ask = hemolith.client.Ask {
         query: r.query.clone(), parameters: r.parameters.clone(), database: .Some(r.database.clone()), write_id: r.write_id, time_limit_ms: r.time_limit_ms, row_limit: r.row_limit,
@@ -142,6 +144,19 @@ priv fn answer_line(db: hemolith.client.Client, line: str, mut out: std.bytes.By
         try { let done = db.change_structure(ask)?; push_worked(mut out, done.tries, .Some(done.write_id), try hemolith.client.write_answer(done.answer)) }
     } else { fail failed("'$what' isn't something the driver does.") }
     if move ended is .Err(e) { push_failure(mut out, e, what == "read_each") }
+    out.push_byte('}')
+}
+
+/// A password that Hemolith made goes to the test, which is what asked for it.
+priv fn manage_line(db: hemolith.client.Client, id: [u8], request: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Failed } {
+    let change = hemolith.wire.read_manage(request) catch { e => fail failed("The request isn't one Hemolith knows: ${e.message}") }
+    out.push_str("{\"id\":")
+    out.push_bytes(id)
+    match try db.manage(change) {
+        .Ok(found) => { out.push_str(",\"outcome\":\"worked\",\"answer\":"); hemolith.wire.push_managed(mut out, found) },
+        .Err(e) => push_failure(mut out, e, false),
+    }
     out.push_byte('}')
 }
 
@@ -187,6 +202,7 @@ priv fn push_failure(mut out: std.bytes.Bytes, e: hemolith.client.Error, by_row:
     std.json.push_str(mut out, e.code)
     out.push_str(",\"message\":")
     std.json.push_str(mut out, e.message)
+    if e.happened { out.push_str(",\"happened\":true") }
     if e.ending is .Unknown && e.write_id is .Some(id) { out.push_str(",\"write_id\":\"${id.text()}\"") }
     if by_row { out.push_str(",\"rows_before\":${e.rows_before}") }
 }

@@ -121,5 +121,5 @@ pub fn reply_too_big() -> Error {
 
 priv fn damaged() -> Error {
     Error.new(.Broken, "damaged_reply",
-        "This write came before, but its saved reply is damaged, so Hemolith can't say how it went. Look at the data before you send it again with a new write_id.").with_maybe_done()
+        "This write came before, but its saved reply is damaged, so Hemolith can't say how it went. Look at the data before you send it again with a new write_id. Not finding the change doesn't prove that it never happened.").with_maybe_done()
 }

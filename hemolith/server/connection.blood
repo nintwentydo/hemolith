@@ -2,12 +2,16 @@
 namespace hemolith.server
 
 /// Takes connections until there are no more to come.
-priv fn take_connections(waiting: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn take_connections(waiting: std.sync.Channel<Option<std.os.Fd>>, number: u64, shared: Shared)
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    begin_taking(shared.takers[number])
     shared.started.fetch_add(1, .AcqRel)
     while true {
-        let fd = waiting.recv() catch { std.sync.ChannelClosed {} => return }
-        with_conn(move fd, shared) { fd, mut c => while one_request(fd, mut c, shared) {} }
+        let .Some(fd) = next_connection(waiting, shared.takers[number]) else { return }
+        with_conn(move fd, shared) { fd, mut c =>
+            c.thread = number
+            while one_request(fd, mut c, shared) {}
+        }
         shared.open.fetch_sub(1, .AcqRel)
     }
 }
@@ -61,11 +65,12 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     c.id = ""
     let started = std.sys.Clock.now()
     let number = shared.requests.fetch_add(1, .Relaxed) + 1
+    begin_request(shared.progress[c.thread], number, started, shared.settings)
     let room = Room {}
     let outcome = Outcome {}
     let keep = answer_request(fd, mut c, started, mut room, mut outcome, shared)
     leave(move room, shared)
-    write_log(shared.log, number, std.sys.Clock.now() - started, outcome)
+    end_and_log(shared.progress[c.thread], shared.log, number, std.sys.Clock.now() - started, outcome)
     shrink(mut c)
     // Not before this, because all that it used has only been freed now. It looks first, so that threads don't take turns to
     // write what's there already.
@@ -158,7 +163,9 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
         },
         .Work { path, name, password } => (path, name, password),
     }
-    let login = Database.log_in(name, password) catch { _ => fail .Refused(bad_login()) }
+    note_path(shared.progress[c.thread], path)
+    let tried = inside(shared.progress[c.thread], IN_LOG_IN) { try Database.log_in(name, password) }
+    let .Ok(login) = tried else { fail .Refused(bad_login()) }
     outcome.user = .Some(name)
     c.rx.consume(end)
     let until = started + settings.request_time_ms * MS
@@ -175,6 +182,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
         whole = head.keep_alive
         let wanted = match move read { .Ok(wanted) => wanted, .Err(e) => fail .Refused(Refusal { status: status_of(e.refusal()), error: e }) }
         outcome.action = wanted.action()
+        begin_managing(shared.progress[c.thread], std.sys.Clock.now(), settings)
         return .Manage(ReadyToManage { wanted, by: login, keep: head.keep_alive })
     }
     let kind: RequestKind = if path == .Structure { .Structure } else { .Query }
@@ -189,9 +197,10 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     if asked_ms > settings.max_time_limit_ms {
         fail refuse(400, .BadRequest, "time_limit_too_long", "time_limit_ms can be up to ${settings.max_time_limit_ms}.")
     }
-    let allowed = look_up_rights(login, kind, request)?
+    let allowed = look_up_rights(login, kind, request, shared.progress[c.thread])?
     let once = take_write_id(mut request, login.number(), kind) catch { e => fail .Refused(Refusal { status: status_of(e.refusal()), error: e }) }
     let until = std.sys.Clock.now() + asked_ms * MS
+    may_run_until(shared.progress[c.thread], until)
     .Run(Ready { work: Work { by: login, allowed, kind, request, once, until, place: 0 }, keep: head.keep_alive })
 }
 

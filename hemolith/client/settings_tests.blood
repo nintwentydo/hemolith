@@ -25,13 +25,15 @@ test "settings that make no sense are refused by name" {
     let cases = [
         (Settings { port: 0, ..ours() }, "port"), (Settings { tries: 0, ..ours() }, "tries"), (Settings { total_ms: 0, ..ours() }, "total_ms"),
         (Settings { time_limit_ms: std.u64.MAX, ..ours() }, "time_limit_ms"), (Settings { most_answer_bytes: 1000, ..ours() }, "most_answer_bytes"),
-        (Settings { idle_ms: std.u64.MAX, ..ours() }, "idle_ms"), (Settings { user: "", ..ours() }, "user"), (Settings { database: "", ..ours() }, "database"),
+        (Settings { idle_ms: std.u64.MAX, ..ours() }, "idle_ms"), (Settings { user: "", ..ours() }, "user"),
     ]
     for (s, name) in cases {
         let checked = try check_settings(s)
         assert checked is .Err(e) && e.code == "bad_settings" && e.message.contains(name)
     }
     check_settings(ours())?
+    // A client that only manages users has no use for a database.
+    check_settings(Settings { database: "", ..ours() })?
 }
 
 test "there has to be time for one whole try" {

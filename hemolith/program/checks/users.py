@@ -78,9 +78,9 @@ class Known:
         need(states, f"{what}, and that can't be. Before it: {'; '.join(self.story[-14:-1])}")
         self.possible = set(states)
 
-    def change(self, client, rng, actions=("create_user",) * 5 + ("remove_user",) * 5 + ("replace_password",) * 3 + ("create_database", "remove_database")):
+    def change(self, client, rng, actions=("create_user",) * 5 + ("remove_user",) * 5 + ("replace_password",) * 3 + ("create_database", "remove_database"), name=None):
         action = rng.choice(actions)
-        name = f"u{rng.randrange(5)}" if "database" not in action else f"d{rng.randrange(2)}"
+        name = name or (f"u{rng.randrange(5)}" if "database" not in action else f"d{rng.randrange(2)}")
         password, fields = None, {"database" if "database" in action else "user": name}
         if action in ("create_user", "replace_password"):
             self.passwords += 1
@@ -112,6 +112,10 @@ class Known:
         else:
             self.counts["done"] += 1
             self.only(done, f"{asked}: done")
+
+    def database(self):
+        """The name of a database that's surely there."""
+        return min(frozenset.intersection(*(s[1] for s in self.possible)), default=None)
 
     def look(self, client, surely=False):
         try:
@@ -171,13 +175,17 @@ def a_day(server, known, rng, how):
     where = rng.choice(["users"] * 3 + ["databases"] * 2)
     for i in range(length):
         if i == breaks:
+            leaves_doubt = where == "users" and rng.random() < 0.7
+            if leaves_doubt and not known.database():
+                known.change(client, rng, ("create_database",))
             odds = rng.choice([50, 90, 100, 100])
             server.fail_flush(f"{server.data}/{where}", lose=rng.random() < 0.5, always=odds)
             known.counts[f"{where} failed"] += 1
             known.note(f"— {odds} in 100 flushes in {where} fail")
-            if where == "users" and rng.random() < 0.7:
-                # Only the first save on a broken disk leaves anyone in doubt. After that, everything's refused for a while.
-                known.change(client, rng, ("create_database", "remove_database"))
+            if leaves_doubt:
+                # Only the first save on a broken disk leaves anyone in doubt. After that, everything's refused for a while. A new database
+                # saves its number first, and nobody has to know about that one. So this removes one.
+                known.change(client, rng, ("remove_database",), known.database())
         if i == mends:
             server.mend()
             known.note("— the disk works again")
