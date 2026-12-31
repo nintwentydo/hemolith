@@ -132,6 +132,47 @@ test "a permission on one table stops counting once the table is dropped" {
     }
 }
 
+/// Whether a login still works, asked both ways, and whether it can change anything.
+priv fn still(s: State, by: Login) -> [bool; 3] {
+    let a = s.allowed(by, 1, { _: u32 => true })
+    [s.still_works(by), a.login_still_works(), a.can_change_any()]
+}
+
+test "a login stops working once its password is another one, or its user is gone" {
+    provide { std.sys.Random.Fixed } {
+        let (s, root) = with_admin()?
+        s.create_role(root, "adds")?
+        s.grant(root, "adds", .Rows { action: .Add, database: 1, tables: .All })?
+        let _ = taken(s.create_user(root, "ann", .Ordinary, ["adds"], .Some(a_password("ann")))?)
+        let first = s.log_in("ann", a_password("ann"))?
+        assert still(s, first) == [true, true, true]
+        // The password that's there already, and one that's too short to become one.
+        let _ = taken(s.replace_password(root, "ann", .Some(a_password("ann")))?)
+        assert (try { let _ = taken(s.replace_password(root, "ann", .Some("short"))?); "ok" } catch { e => e.code() }) == "password_too_short"
+        // Somebody else's.
+        let _ = taken(s.replace_password(root, "root", .Some(a_password("new root")))?)
+        assert still(s, first) == [true, true, true] && !s.still_works(root)
+        // A change is made to a copy, so the one that's in use mustn't notice.
+        let next = s.clone()
+        let _ = taken(next.replace_password(root, "ann", .Some(a_password("new ann")))?)
+        assert still(s, first) == [true, true, true] && still(next, first) == [false, false, false]
+        let second = next.log_in("ann", a_password("new ann"))?
+        assert still(next, second) == [true, true, true] && second == first
+        // Going back to the first one doesn't bring the first login back.
+        let _ = taken(next.replace_password(root, "ann", .Some(a_password("ann")))?)
+        assert still(next, first) == [false, false, false] && still(next, second) == [false, false, false]
+        assert still(next, next.log_in("ann", a_password("ann"))?) == [true, true, true]
+        // Someone new with the same name and password is still someone else.
+        let _ = s.remove_user(root, "ann")?
+        assert still(s, first) == [false, false, false]
+        let _ = taken(s.create_user(root, "ann", .Ordinary, ["adds"], .Some(a_password("ann")))?)
+        assert still(s, first) == [false, false, false]
+        // With no permissions left, the login itself still works.
+        let _ = s.remove_role(root, "adds")?
+        assert still(s, s.log_in("ann", a_password("ann"))?) == [true, true, false]
+    }
+}
+
 test "a login's number goes with the user and not the name" {
     provide { std.sys.Random.Fixed } {
         let (s, root) = with_admin()?

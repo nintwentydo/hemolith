@@ -10,6 +10,8 @@ priv struct Conn {
     /// Bytes that have arrived and aren't used yet.
     priv rx: std.bytes.Bytes,
     priv tx: std.bytes.Bytes,
+    /// Whether the request that's being answered is a `HEAD`. Its answer has the headers that a `GET` would get, and no body.
+    priv head_only: bool = false,
     /// What the client calls the request that's being answered, from its `Hemolith-Request` header. It's empty
     /// if there's no such header, or it hasn't been read yet.
     priv id: str = "",
@@ -61,13 +63,27 @@ priv fn watch(fd: std.os.Fd, mut c: Conn, writing: bool) -> bool needs { std.sys
     true
 }
 
-/// Sends everything in `c.tx` and empties it.
-priv fn send_all(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> Sent
+/// The most of an answer that's copied, so that it goes out in one piece with what's around it. A longer one would take its memory twice.
+priv const COPIED_BYTES: u64 = 131_072
+
+/// Sends what's in `c.tx`, then `bytes`, then `tail`, and empties `c.tx`.
+priv fn send_around(fd: std.os.Fd, mut c: Conn, bytes: [u8], tail: str, until: u64, shared: Shared) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if bytes.len() > COPIED_BYTES {
+        let end = send_all(fd, mut c, until, shared, bytes)
+        if end != .All { return end }
+    } else { c.tx.push_bytes(bytes) }
+    c.tx.push_str(tail)
+    send_all(fd, mut c, until, shared)
+}
+
+/// Sends everything in `c.tx` and empties it, then sends `rest` from where it is.
+priv fn send_all(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared, rest: [u8] = b"") -> Sent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let from: u64 = 0
     let end = loop {
-        if from >= c.tx.len() { break Sent.All }
-        let sent = try std.sys.Net.send_from(fd, c.tx, from)
+        if from >= c.tx.len() + rest.len() { break Sent.All }
+        let sent = try std.sys.Net.send_vectored2(fd, part(c.tx.view_of(), from, c.tx.len()), part(rest, from.saturating_sub(c.tx.len()), rest.len()))
         match sent {
             .Ok(n) => { from += n; continue },
             .Err(e) => { if !is_early(e) { break Sent.Gone } },
