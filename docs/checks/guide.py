@@ -3,12 +3,16 @@
 
     python3 docs/checks/guide.py [--program HEMOLITH] [PAGE ...]
 
-Without --program it builds the server. Without a PAGE it checks all of docs/. `docs/checks/example/` shows how a page is written.
+Without --program it builds the server. Without a PAGE it checks all of docs/, and sends every request in codes.txt, which has one for
+each error code. codes.txt can be a PAGE too. `docs/checks/example/` shows how a page is written.
 
 Each page gets a server and a database of its own, called shipping. Its blocks run in order, and what they change stays. If a page's
 sh blocks start a server, those blocks use that one.
 
 Every query is also given to the reference in conformance/, which shares nothing with Hemolith. See second.py.
+
+The settings, limits, error codes, word lists, links and words of a page are compared with the source. See facts.py. Private names that
+mustn't be in the guide come from the environment variable PRIVATE_WORDS, with | between them.
 
 Only two kinds of made-up value can stand in for a real one:
 
@@ -22,6 +26,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,9 +37,11 @@ from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 WORKSPACE = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(WORKSPACE / "hemolith/program/checks"), str(Path(__file__).resolve().parent)]
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(WORKSPACE / "hemolith/program/checks")]
 
+import facts  # noqa: E402
 import pages  # noqa: E402
+import refusals  # noqa: E402
 import second  # noqa: E402
 import shell  # noqa: E402
 from real import Real, build, uuid7  # noqa: E402
@@ -447,10 +454,11 @@ class Session:
             self.shell.close()
 
 
-def check_page(path, name, program, template, parts):
+def check_page(path, name, program, template, parts, root, entries):
     """Everything about one page, on a server of its own."""
     page = pages.read(name, path.read_text())
     report = Report(name)
+    facts.check(path, page, report, root, entries)
     for line, what in page.problems:
         report.problem(line, what)
     for line, kind, reason in page.not_run:
@@ -464,11 +472,17 @@ def check_page(path, name, program, template, parts):
     return report
 
 
-def run_page(page, report, program, template, parts):
+def copy_of(template):
+    """A folder with the same databases in it, and the passwords that go with them."""
     folder = Path(tempfile.mkdtemp(prefix="hemolith-guide-", dir=os.environ.get("CHECK_FOLDER"))).resolve()
     # Where the filesystem can, the copy shares its blocks with the first one, so nothing has to be written again.
     subprocess.run(["cp", "-a", "--reflink=auto", template.data, folder / "data"], check=True)
-    with Real(program, there=(folder, template.passwords)) as server:
+    return folder, dict(template.passwords)
+
+
+def run_page(page, report, program, template, parts):
+    there = folder, _ = copy_of(template)
+    with Real(program, there=there) as server:
         server.is_mine = True  # So it removes its folder at the end.
         server.start()
         session = Session(page, report, server, second.Second(*parts), folder)
@@ -482,27 +496,91 @@ def run_page(page, report, program, template, parts):
                 report.problem(1, "the server's log has lines it doesn't write on a good day:\n" + "\n".join(server.odd_lines()[:5]))
 
 
+def load_sample(program, template):
+    """A copy of the template with the sample data in it, for the requests in codes.txt."""
+    there = copy_of(template)
+    with Real(program, there=there) as server:
+        server.start()
+        client = server.client(timeout=60)
+        for request in re.split(r"^---\n", (CHECKS / "shipments.txt").read_text(), flags=re.M):
+            status, got = client.send(json.dumps({"database": DATABASE, "query": request}).encode())
+            if status != 200:
+                raise ValueError(f"the sample data was refused: {got}")
+        client.close()
+        server.stop()
+    return server
+
+
+def check_refusals(program, loaded, entries, name):
+    """The requests that share a server."""
+    report = Report(name)
+    refusals.check_all_there(report, entries, set(facts.codes()))
+    with Real(program, there=copy_of(loaded)) as server:
+        server.is_mine = True
+        server.start()
+        refusals.check_shared(report, entries, server)
+        if not server.alive():
+            report.problem(1, f"the server stopped with {server.process.returncode}. The end of its log:\n{server.log()[-2000:]}")
+        elif server.odd_lines():
+            report.problem(1, "the server's log has lines it doesn't write on a good day:\n" + "\n".join(server.odd_lines()[:5]))
+    return report
+
+
+def check_refusal(program, loaded, entry, name):
+    """One request that needs a server of its own."""
+    report = Report(name)
+    refusals.check_alone(report, entry, program, copy_of(loaded))
+    return report
+
+
+def check_whole(paths):
+    """What only a look at every page can tell."""
+    report, names = Report("docs"), {p.name for p in paths if p.parent == WORKSPACE / "docs"}
+    for name, what in {"server.md": "the settings", "http.md": "the limits", "errors.md": "the error codes"}.items():
+        if name not in names:
+            report.problem(1, f"there's no {name}, so nobody checked {what}")
+    lists = {item.text for p in paths for item in pages.read(p.name, p.read_text()).items if item.kind == "comment" and item.name == "list"}
+    for name in sorted(set(facts.word_lists()) - lists):
+        report.note(1, f"no page has <!-- list: {name} -->, so nobody compared those words with the source")
+    return report
+
+
 def main():
     options = argparse.ArgumentParser()
     options.add_argument("--program", type=Path, help="a server that's built already")
     options.add_argument("--reference", type=Path, default=WORKSPACE, help="a folder with another conformance/ in it, to give the second opinion")
     options.add_argument("pages", nargs="*", type=Path, metavar="PAGE")
     given = options.parse_args()
-    folder = WORKSPACE / "docs"
-    paths = [p.resolve() for p in given.pages] or sorted(p for p in folder.rglob("*.md") if CHECKS not in p.parents)
+    docs = WORKSPACE / "docs"
+    paths = [p.resolve() for p in given.pages] or sorted(p for p in docs.rglob("*.md") if CHECKS not in p.parents)
     if not paths:
         sys.exit("PROBLEM  there are no pages to check")
+    with_refusals = not given.pages or refusals.CODES in paths
+    paths = [p for p in paths if p != refusals.CODES]
+    entries = refusals.read(refusals.CODES.read_text())
     program = given.program or build()
     parts = second.load(given.reference), json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text())
+    if not os.environ.get("PRIVATE_WORDS"):
+        print("note     PRIVATE_WORDS isn't set, so nobody looked for private names")
+    name = lambda p: os.path.relpath(p, WORKSPACE) if WORKSPACE in p.parents else str(p)
     with Real(program, (DATABASE,)) as template, ThreadPoolExecutor(AT_ONCE) as pool:
-        jobs = [pool.submit(check_page, p, os.path.relpath(p, WORKSPACE) if WORKSPACE in p.parents else str(p), program, template, parts) for p in paths]
-        counts, problems = {}, 0
-        for report in (job.result() for job in jobs):
-            for _, text in sorted(report.notes) + sorted(report.problems):
-                print(text, flush=True)
-            problems += len(report.problems)
-            for what, n in report.counts.items():
-                counts[what] = counts.get(what, 0) + n
+        loaded = load_sample(program, template) if with_refusals else None
+        try:
+            jobs = [pool.submit(check_whole, paths)] if not given.pages else []
+            jobs += [pool.submit(check_page, p, name(p), program, template, parts, docs if docs in p.parents else p.parent, entries) for p in paths]
+            if with_refusals:
+                jobs.append(pool.submit(check_refusals, program, loaded, entries, name(refusals.CODES)))
+                jobs += [pool.submit(check_refusal, program, loaded, entry, name(refusals.CODES)) for entry in entries if refusals.has_own_server(entry)]
+            counts, problems = {}, 0
+            for report in (job.result() for job in jobs):
+                for _, text in sorted(report.notes) + sorted(report.problems):
+                    print(text, flush=True)
+                problems += len(report.problems)
+                for what, n in report.counts.items():
+                    counts[what] = counts.get(what, 0) + n
+        finally:
+            if loaded:
+                shutil.rmtree(loaded.folder)
     said = ", ".join(f"{n} {what}" for what, n in counts.items())
     print(f"{len(paths)} pages, {said or 'nothing to run'}, {problems} problems")
     return 1 if problems else 0
