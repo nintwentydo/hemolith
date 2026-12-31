@@ -1999,8 +1999,8 @@ def reader_misses_some(server, ann):
             process.wait()
             os.close(read)
         lines = log.splitlines()
+        expect("Stopped" not in lines[:-1], f"something comes after the last line: {log[-300:]!r}")
         if not log.endswith("Stopped\n"):
-            expect("Stopped" not in lines, f"something comes after the last line: {log[-300:]!r}")
             continue  # It came too late for the last line too.
         cut = [line for line in lines if not normal.fullmatch(line)]
         expect(code == 0 and lines[-1] == "Stopped", f"exit {code}, and the last line is {lines[-1][-100:]!r}")

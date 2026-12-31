@@ -100,3 +100,27 @@ test "a row batch drops an unfinished row and keeps its place for absent ones" {
     b.add(1, std.Uuid.nil(), b"over")
     assert !b.has_room()
 }
+
+test "a batch's room is how many more it takes" {
+    for most in 0u64..=6 {
+        let numbers = NumberBatch.new()
+        numbers.reset(most)
+        let rows = RowBatch.new()
+        rows.reset(most, 1000)
+        // It always takes one, so that a read can't stand still.
+        for left in 0..=std.num.max(most, 1u64) {
+            let room = std.num.max(most, 1u64) - left
+            assert numbers.room() == room && numbers.has_room() == (room > 0)
+            assert rows.room() == room && rows.has_room() == (room > 0)
+            numbers.add(left + 1)
+            rows.add(left + 1, std.Uuid.nil(), b"row")
+        }
+        assert numbers.room() == 0 && rows.room() == 0
+    }
+    // The bytes run out first.
+    let rows = RowBatch.new()
+    rows.reset(10, 3)
+    assert rows.room() == 10
+    rows.add(1, std.Uuid.nil(), b"over")
+    assert rows.room() == 0
+}

@@ -139,8 +139,9 @@ pub service Changes {
 
     /// Moves the database to a new schema, doing every step in `steps`, which come from `schema.apply`.
     ///
-    /// For `CheckRows` the layer looks at required fields, choices and the tables a reference can point
-    /// to. It can't read a `check`, so the caller reads those rows again afterwards and does that part.
+    /// For `CheckRows` the layer looks at everything but `Rules`. It can't read a `check`, so the caller
+    /// reads those rows again afterwards and does that part. If a row has something that its field can't
+    /// have, and no step is to blame for that, the layer fails rather than let it through.
     /// For `LosesData` the caller has already asked the user.
     fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError }
 
@@ -303,8 +304,13 @@ pub enum ChangeError {
     RowTooLong { table: u32, id: std.Uuid },
     /// Step `step` of a structure change needs the table to be empty, and it isn't.
     NotEmpty { step: u64 },
-    /// A saved row doesn't fit step `step` of a structure change.
-    DoesNotFit { step: u64, slot: Option<u16>, id: std.Uuid },
+    /// Saved rows don't fit step `step` of a structure change. [[MisfitTally]] works this out.
+    DoesNotFit { step: u64, slot: Option<u16>, rows: Misfits },
+    /// A structure change has a new unique rule, and saved rows have the same values in it. `count` is how many
+    /// rows repeat what another one has, and `first` is the first few of those. [[ClashTally]] works this out.
+    SavedRowsClash { table: u32, index: u32, count: u64, first: Vec<Clash> },
+    /// What saved rows have in a field is too long for a key of an index that a structure change adds.
+    SavedKeysTooLong { table: u32, index: u32, rows: Misfits },
     /// The layer couldn't read, or couldn't get as far as saving. It may also refuse every change, with
     /// its own code. **Nothing was saved, and nothing will be.**
     Failed(ReadError),
@@ -368,6 +374,10 @@ pub fn RowBatch.reset(mut b: RowBatch, most_rows: u64, most_bytes: u64) {
 pub fn RowBatch.has_room(b: RowBatch) -> bool {
     b.heads.is_empty() || b.heads.len() < b.most_rows && b.bytes.len() < b.most_bytes
 }
+
+/// The most items a layer can still add, so that it needn't get any more ready. The bytes can run out before that.
+@inline
+pub fn RowBatch.room(b: RowBatch) -> u64 { if b.has_room() { std.num.max(b.most_rows.saturating_sub(b.heads.len()), 1u64) } else { 0 } }
 
 /// Drops any bytes that don't belong to a finished row, so a read that had to start again is clean.
 @inline
@@ -453,6 +463,10 @@ pub fn NumberBatch.reset(mut b: NumberBatch, most: u64) {
 
 @inline
 pub fn NumberBatch.has_room(b: NumberBatch) -> bool { b.numbers.is_empty() || b.numbers.len() < b.most }
+
+/// The most numbers a layer can still add, so that it needn't get any more ready.
+@inline
+pub fn NumberBatch.room(b: NumberBatch) -> u64 { if b.has_room() { std.num.max(b.most.saturating_sub(b.numbers.len()), 1u64) } else { 0 } }
 
 @inline
 pub fn NumberBatch.add(mut b: NumberBatch, number: u64) { b.numbers.push(number) }

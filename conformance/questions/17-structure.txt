@@ -1,0 +1,5461 @@
+# Changing tables that already exist, with rows in them. The rules are in readings.md, under "Changing the structure".
+
+# Adding a field
+
+=== A new field's default goes into the rows that are there
+why: Both rows get 7, and so does a new row that doesn't say. The field is required and nothing is missing.
+reading: new-field-rows
+--- schema
+create table Item (n int unique)
+--- rows
+table Item n
+i1 [1]
+i2 [2]
+--- ask
+alter table Item add column size int default 7
+--- changed 0
+--- after
+~ table Item (n int, size int)
+~ i1 {"size": 7}
+~ i2 {"size": 7}
+--- ask
+insert into Item set n = 3;
+insert into Item set n = 4, size = 9;
+select n, size from Item order by n
+--- answer
+{"n": "int", "size": "int"}
+[1, 7]
+[2, 7]
+[3, 7]
+[4, 9]
+--- changed 2
+--- after
++ Item {"n": 3, "size": 7}
++ Item {"n": 4, "size": 9}
+
+=== An optional field with a default fills old rows too
+why: The default goes in whether or not the field is optional. A row can still say it's missing.
+reading: new-field-rows
+--- schema
+create table Item (n int unique)
+--- rows
+table Item n
+i1 [1]
+--- ask
+alter table Item add column c decimal(2) optional default 1.50 unique check (c > 0)
+--- changed 0
+--- after
+~ table Item (n int, c decimal(2) optional)
+~ i1 {"c": "1.50"}
+--- ask
+insert into Item set n = 2, c = null; insert into Item set n = 3, c = 0.01
+--- changed 2
+--- after
++ Item {"n": 2, "c": null}
++ Item {"n": 3, "c": "0.01"}
+--- ask
+insert into Item set n = 4
+--- refuse unique_clash
+--- ask
+insert into Item set n = 4, c = 0
+--- refuse check_failed
+
+=== An optional field with no default is missing in old rows
+why: Nothing says what it should be. Missing values never clash, so unique is fine as well.
+--- schema
+create table Item (n int unique)
+--- rows
+table Item n
+i1 [1]
+i2 [2]
+--- ask
+alter table Item add column note text optional unique;
+select count(*) as n from Item where note is null
+--- answer
+{"n": "int"}
+[2]
+--- changed 0
+--- after
+~ table Item (n int, note text optional)
+~ i1 {"note": null}
+~ i2 {"note": null}
+
+=== A required field with no default needs a table with no rows
+why: Two rows have nothing to put in it. Once they're deleted in the same request, the table has none, so it works. Then a row this request added counts like any other.
+--- schema
+create table Item (n int unique)
+--- rows
+table Item n
+i1 [1]
+i2 [2]
+--- ask
+alter table Item add column size int
+--- refuse not_empty
+--- ask
+delete from Item where true;
+alter table Item add column size int;
+insert into Item set n = 1, size = 5
+--- changed 3
+--- after
+~ table Item (n int, size int)
+- i1
+- i2
++ Item new {"n": 1, "size": 5}
+--- ask
+delete from Item where true;
+insert into Item set n = 2, size = 6;
+alter table Item add column weight int
+--- refuse not_empty
+
+=== A new unique field can't give two rows the same default
+why: Two rows would both hold 7. With one row there's nothing to clash with.
+--- schema
+create table Two (n int);
+create table One (n int)
+--- rows
+table Two n
+a [1]
+b [2]
+table One n
+c [1]
+--- ask
+alter table Two add column size int unique default 7
+--- refuse unique_clash
+misfits Two 1 @a+@b
+--- ask
+alter table One add column size int unique default 7
+--- changed 0
+--- after
+~ table One (n int, size int)
+~ c {"size": 7}
+
+=== A new field's own check is asked of the rows that are there
+why: 0 > 0 is false, so the rows can't take the default. An empty table has no rows to break it. Its next row does.
+--- schema
+create table Full (n int);
+create table Empty (n int)
+--- rows
+table Full n
+a [1]
+b [2]
+--- ask
+alter table Full add column size int default 0 check (size > 0)
+--- refuse check_failed
+misfits Full 2 @a @b
+--- ask
+alter table Empty add column size int default 0 check (size > 0)
+--- changed 0
+--- after
+~ table Empty (n int, size int)
+--- ask
+insert into Empty set n = 1
+--- refuse check_failed
+
+=== A new reference, its way back and its delete rule all work at once
+why: The request adds the reference, points a at s1, then counts the way back: 1 for "s" and 0 for "t". Deleting s1 clears it again.
+--- schema
+create table Shop (name text unique);
+create table Item (n int unique)
+--- rows
+table Shop name
+s1 ["s"]
+s2 ["t"]
+table Item n
+a [1]
+b [2]
+--- ask
+alter table Item add column shop references Shop optional on delete set null inverse items;
+update one Item set shop = one(Shop where name = 's') where n = 1;
+select name, count(items) as n from Shop order by name
+--- answer
+{"name": "text", "n": "int"}
+["s", 1]
+["t", 0]
+--- changed 1
+--- after
+~ table Item (n int, shop references Shop optional)
+~ a {"shop": "@s1"}
+~ b {"shop": null}
+--- ask
+delete one from Shop where name = 's'
+--- changed 1
+--- after
+- s1
+~ a {"shop": null}
+--- ask
+alter table Item add column maker references Shop
+--- refuse not_empty
+
+=== A new field with now() gets the request's one moment
+why: Rows 1 and 2 get the moment from the new field, and row 3 from its insert. It's one moment, so all three match. If any differed, "update one" would find nothing. Then the field goes, because nobody can say what the time was. The insert and the update make 2.
+reading: new-field-rows, default-words
+--- schema
+create table Log (n int unique)
+--- rows
+table Log n
+a [1]
+b [2]
+--- ask
+alter table Log add column made timestamp default now();
+insert into Log set n = 3;
+update one Log set n = 10 where n = 1 and made = one(Log where n = 2).made and made = one(Log where n = 3).made and made > '2026-01-01T00:00:00Z';
+alter table Log drop column made with data
+--- changed 2
+--- after
+~ a {"n": 10}
++ Log {"n": 3}
+
+=== A new field can't take a name that's in use
+why: n is a field, items is a way back and every row has an id. After add column only a name can come, so from is a reserved word there and not the start of the ends.
+--- schema
+create table Shop (n int);
+create table Item (n int, shop references Shop inverse items)
+--- ask
+alter table Shop add column n text
+--- refuse duplicate_name
+--- ask
+alter table Shop add column items int
+--- refuse duplicate_name
+--- ask
+alter table Shop add column id int
+--- refuse duplicate_name
+--- ask
+alter table Shop add column up references Shop optional inverse n
+--- refuse duplicate_name
+--- ask
+alter table Shop add column from int
+--- refuse reserved_name
+--- ask
+alter table Shop add column select int
+--- refuse reserved_name
+
+=== A new field follows the same rules as in create table
+why: A type has to exist, a required field can't be cleared by a delete, and a default has to fit its field.
+--- schema
+create table Shop (n int)
+--- ask
+alter table Shop add column a varchar
+--- refuse syntax
+--- ask
+alter table Shop add column a references Nowhere optional
+--- refuse unknown_table
+--- ask
+alter table Shop add column a references Shop on delete set null
+--- refuse bad_field_option
+--- ask
+alter table Shop add column a int default 'x'
+--- refuse bad_rule
+--- ask
+alter table Shop add column a json optional unique
+--- refuse bad_rule
+--- ask
+alter table Nowhere add column a int
+--- refuse unknown_table
+
+# Dropping a field
+
+=== Dropping a field loses data, so it has to be said
+why: a has a size to lose, so that has to be said. Neither row has a note, and a missing value is nothing to lose, so the note can just go. With data goes ahead.
+reading: nothing-to-lose
+--- schema
+create table Item (n int, size int optional, note text optional)
+--- rows
+table Item n size note
+a [1, 5, null]
+b [2, null, null]
+--- ask
+alter table Item drop column size
+--- refuse loses_data
+--- ask
+alter table Item drop column note
+--- changed 0
+--- after
+~ table Item (n int, size int optional)
+--- ask
+alter table Item drop column size with data
+--- changed 0
+--- after
+~ table Item (n int)
+--- ask
+select size from Item
+--- refuse unknown_field
+--- ask
+alter table Item drop column size with data
+--- refuse unknown_field
+
+=== With no rows there's nothing to lose
+why: The table is empty at first. A row that the request itself added can have something to lose, even if it's only empty text. A row it deleted has nothing, and neither has one with no place.
+reading: nothing-to-lose
+--- schema
+create table Item (n int, size int optional, note text optional, place text optional)
+--- ask
+alter table Item drop column size
+--- changed 0
+--- after
+~ table Item (n int, note text optional, place text optional)
+--- ask
+insert into Item set n = 1, note = '';
+alter table Item drop column note
+--- refuse loses_data
+--- ask
+insert into Item set n = 1, note = 'a';
+delete from Item where true;
+alter table Item drop column note
+--- changed 2
+--- after
+~ table Item (n int, place text optional)
+--- ask
+insert into Item set n = 1;
+alter table Item drop column place
+--- changed 1
+--- after
+~ table Item (n int)
++ Item {"n": 1}
+
+=== The first field with something in it is the one that's lost
+why: Nothing is in blank, so the refusal is about a later field. x has a size and y has a weight. The weight goes first in the request, though its row comes second. In the next one, the blank is Item's and the size is Box's. With data on the other two is enough, because the blank has nothing to lose. A table goes by its rows, whatever is in them, so dropping Bag loses data.
+reading: nothing-to-lose, first-problem
+--- schema
+create table Item (n int, blank int optional, weight int optional, size int optional);
+create table Box (size int);
+create table Bag (blank int optional)
+--- rows
+table Item n blank weight size
+x [1, null, null, 3]
+y [2, null, 2, null]
+table Box size
+b [1]
+table Bag blank
+c [null]
+--- ask
+alter table Item drop column blank, drop column weight, drop column size
+--- refuse loses_data
+mentions weight
+--- ask
+alter table Item drop column blank;
+alter table Box add column m int optional, drop column size
+--- refuse loses_data
+mentions Box
+--- ask
+alter table Item drop column blank;
+drop table Bag
+--- refuse loses_data
+mentions Bag
+--- ask
+alter table Item drop column blank, drop column weight with data, drop column size with data;
+alter table Bag add column n int optional, drop column blank
+--- changed 0
+--- after
+~ table Item (n int)
+~ table Bag (n int optional)
+~ c {"n": null}
+
+=== A row that's older than a field has its starting value to lose
+why: x was there before both fields. It got 5 as its size and nothing as its note, so the size is what would be lost. That's still so if the field has no starting value any more, because x keeps its 5. Once x has no size, nothing is lost. A field that a list adds and drops was never there, so its 7 is nothing to lose. A read in between ends the list, and then x has the 7.
+reading: nothing-to-lose, new-field-rows, structure-list
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item add column size int optional default 5, add column note text optional
+--- changed 0
+--- after
+~ table Item (n int, size int optional, note text optional)
+~ x {"size": 5, "note": null}
+--- ask
+alter table Item drop column note, drop column size
+--- refuse loses_data
+mentions size
+--- ask
+alter table Item alter column size drop default
+--- changed 0
+--- after
+--- ask
+alter table Item drop column note, drop column size
+--- refuse loses_data
+mentions size
+--- ask
+update Item set size = null where n = 1;
+alter table Item drop column note, drop column size
+--- changed 1
+--- after
+~ table Item (n int)
+--- ask
+alter table Item add column extra int default 7, drop column extra
+--- changed 0
+--- after
+--- ask
+alter table Item add column extra int default 7;
+select extra from Item;
+alter table Item drop column extra
+--- refuse loses_data
+mentions extra
+
+=== A field that something uses can't be dropped first
+why: Each of the five things uses one of these fields. With data doesn't help, because it's about rows. Nothing uses free.
+reading: drop-rules-first
+--- schema
+create table Shop (name text);
+create table Trip (a references Shop, b references Shop, u int, v int, i int, c int, own int unique, free int, from a to b, unique (u, v), check (c > 0));
+create index on Trip (i desc)
+--- ask
+alter table Trip drop column a with data
+--- refuse field_in_use
+--- ask
+alter table Trip drop column b with data
+--- refuse field_in_use
+--- ask
+alter table Trip drop column v with data
+--- refuse field_in_use
+--- ask
+alter table Trip drop column i with data
+--- refuse field_in_use
+--- ask
+alter table Trip drop column c with data
+--- refuse field_in_use
+--- ask
+alter table Trip drop column own with data
+--- refuse field_in_use
+--- ask
+alter table Shop add named by name;
+alter table Shop drop column name with data
+--- refuse field_in_use
+--- ask
+alter table Trip drop column free
+--- changed 0
+--- after
+~ table Trip (a references Shop, b references Shop, u int, v int, i int, c int, own int)
+
+=== One request drops the rules and then the fields
+why: Once each rule is gone, nothing uses its field. The last insert shows the rules really went: the same pair twice, and a c of 0.
+reading: drop-rules-first
+--- schema
+create table Shop (name text);
+create table Trip (n int, a references Shop, b references Shop, u int, v int, i int, c int, from a to b, unique (u, v), check (c > 0));
+create index on Trip (i desc)
+--- rows
+table Shop name
+s ["s"]
+table Trip n a b u v i c
+t [1, "@s", "@s", 2, 3, 4, 5]
+--- ask
+drop index on Trip (i desc);
+alter table Trip drop from a to b, drop unique (u, v), drop check (c > 0),
+  drop column a with data, drop column v with data, drop column i with data
+--- changed 0
+--- after
+~ table Trip (n int, b references Shop, u int, c int)
+--- ask
+insert into Trip set n = 2, b = one(Shop), u = 2, c = 0
+--- changed 1
+--- after
++ Trip {"n": 2, "b": "@s", "u": 2, "c": 0}
+
+=== Dropping a reference drops its way back
+why: Shop had items from Item.shop. After that goes, the name means nothing, so a new field can take it. Nothing points at the shop, so it can be deleted.
+--- schema
+create table Shop (name text);
+create table Item (n int, shop references Shop inverse items)
+--- rows
+table Shop name
+s ["s"]
+table Item n shop
+a [1, "@s"]
+--- ask
+alter table Item drop column shop with data;
+select name from Shop where exists(items)
+--- refuse unknown_table
+--- ask
+alter table Item drop column shop with data;
+alter table Shop add column items int default 3
+--- changed 0
+--- after
+~ table Item (n int)
+~ table Shop (name text, items int)
+~ s {"items": 3}
+--- ask
+delete one from Shop where name = 's'
+--- changed 1
+--- after
+- s
+
+=== Dropping a reference frees what it pointed at, in one request
+why: The delete leaves a pointing at nothing. By the end the reference is gone too, so nothing is in the way. Without the drop, one row is.
+--- schema
+create table Shop (name text);
+create table Item (n int, shop references Shop)
+--- rows
+table Shop name
+s ["s"]
+table Item n shop
+a [1, "@s"]
+--- ask
+delete from Shop where true
+--- refuse delete_blocked
+blocked by Item.shop 1
+--- ask
+delete from Shop where true;
+alter table Item drop column shop with data
+--- changed 1
+--- after
+~ table Item (n int)
+- s
+
+=== A table keeps at least one field
+why: Dropping n would leave rows with nothing but an ID. A read or an insert ends the list, so the new field after it is too late. Adding another field in the same list makes it fine.
+reading: last-one, structure-list
+--- schema
+create table Shop (n int);
+create table Item (n int)
+--- rows
+table Item n
+a [1]
+--- ask
+alter table Item drop column n with data
+--- refuse bad_rule
+--- ask
+alter table Item drop column n with data;
+select n from Shop;
+alter table Item add column m int default 2
+--- refuse bad_rule
+--- ask
+alter table Item drop column n with data;
+insert into Shop set n = 1;
+drop table Item with data
+--- refuse bad_rule
+--- ask
+alter table Item add column m int default 2, drop column n with data
+--- changed 0
+--- after
+~ table Item (m int)
+~ a {"m": 2}
+
+=== A table's only field can be replaced
+why: Shop has no fields for a moment, but the list doesn't end there, so nobody could ever have seen it. The other rules still hold: size has a value to lose, and b needs a value or has to be optional.
+reading: last-one, structure-list
+--- schema
+create table Shop (size int)
+--- rows
+table Shop size
+p [1]
+--- ask
+alter table Shop drop column size, add column b int optional
+--- refuse loses_data
+--- ask
+alter table Shop drop column size with data, add column b int
+--- refuse not_empty
+--- ask
+alter table Shop drop column size with data, add column b int optional
+--- changed 0
+--- after
+~ table Shop (b int optional)
+~ p {"b": null}
+--- ask
+alter table Shop drop column b with data;
+alter table Shop rename to Store;
+alter table Store add column size int default 3;
+select size from Store
+--- answer
+{"size": "int"}
+[3]
+--- changed 0
+--- after
+- table Shop
++ table Store (size int)
++ Store {"id": "@p", "size": 3}
+
+=== A table can go after its only field
+why: The list ends without Shop, so it doesn't matter that Shop had no fields. The row is still there until the table goes, so losing it has to be said as well.
+reading: last-one, structure-list
+--- schema
+create table Shop (size int);
+create table Item (n int)
+--- rows
+table Shop size
+p [1]
+--- ask
+alter table Shop drop column size with data;
+drop table Shop
+--- refuse loses_data
+--- ask
+alter table Shop drop column size with data;
+drop table Shop with data
+--- changed 0
+--- after
+- table Shop
+
+# New names
+
+=== A table's new name reaches everything
+why: The rows stay as they are. Item.shop now points at Store, the way back still works, and a delete is still refused because of Item.
+reading: rename-follows
+--- schema
+create table Shop (name text unique);
+create table Item (n int, shop references Shop inverse items)
+--- rows
+table Shop name
+s ["s"]
+table Item n shop
+a [1, "@s"]
+--- ask
+alter table Shop rename to Store;
+insert into Item set n = 2, shop = one(Store where name = 's');
+select name, count(items) as n from Store
+--- answer
+{"name": "text", "n": "int"}
+["s", 2]
+--- changed 1
+--- after
+~ table Shop to Store
++ Item {"n": 2, "shop": "@s"}
+--- ask
+select name from Shop
+--- refuse unknown_table
+--- ask
+insert into Store set name = 's'
+--- refuse unique_clash
+--- ask
+delete from Store where true
+--- refuse delete_blocked
+blocked by Item.shop 2
+--- ask
+alter table Item rename to Thing;
+delete from Store where true
+--- refuse delete_blocked
+blocked by Thing.shop 2
+
+=== Every row that points at a renamed table follows it
+why: about says its table as well as its ID, so y's changes from Shop to Store. x points at an Item, so it stays.
+reading: rename-follows
+--- schema
+create table Shop (name text);
+create table Item (n int);
+create table Note (n int, about references Shop | Item)
+--- rows
+table Shop name
+s ["s"]
+table Item n
+i [1]
+table Note n about
+x [1, "@i"]
+y [2, "@s"]
+--- ask
+alter table Shop rename to Store
+--- changed 0
+--- after
+~ table Shop to Store
+~ table Note (n int, about references Store | Item)
+~ y {"about": "@s"}
+
+=== A way back follows the table it comes from
+why: comments and friends lead from Post and Person to rows of the two renamed tables. They go on finding the same rows.
+reading: rename-follows
+--- schema
+create table Person (name text);
+create table Post (title text);
+create table Comment (post references Post inverse comments, body text);
+create table Knows (a references Person, b references Person, between a and b inverse friends)
+--- rows
+table Person name
+ana ["Ana"]
+ben ["Ben"]
+table Post title
+p ["First"]
+table Comment post body
+c ["@p", "Hello"]
+table Knows a b
+k ["@ana", "@ben"]
+--- ask
+alter table Comment rename to Reply;
+alter table Knows rename to Meets;
+select title, count(comments) as n from Post
+--- answer
+{"title": "text", "n": "int"}
+["First", 1]
+--- changed 0
+--- after
+~ table Comment to Reply
+~ table Knows to Meets
+--- ask
+select name, count(friends) as n from Person order by name
+--- answer
+{"name": "text", "n": "int"}
+["Ana", 1]
+["Ben", 1]
+
+=== A renamed table remembers the IDs it has used
+why: The deleted row's ID stays used up, before and after the table gets its new name. It's still the same table.
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+i1 [1]
+i2 [2]
+--- ask
+delete from Item where n = 1;
+alter table Item rename to Thing;
+insert into Thing set id = '019b0000-0000-7000-8000-000000000001', n = 3
+--- refuse id_taken
+--- ask
+delete from Item where n = 1
+--- changed 1
+--- after
+- i1
+--- ask
+alter table Item rename to Thing;
+insert into Thing set id = '019b0000-0000-7000-8000-000000000001', n = 3
+--- refuse id_taken
+
+
+=== Two tables swap names
+why: a's row was in A and is in B now. The two new inserts go by the new names: 10 joins 2, and 20 joins 1.
+--- schema
+create table A (n int);
+create table B (n int);
+create table Note (n int, about references A)
+--- rows
+table A n
+a [1]
+table B n
+b [2]
+table Note n about
+x [1, "@a"]
+--- ask
+alter table A rename to C;
+alter table B rename to A;
+alter table C rename to B;
+insert into A set n = 10;
+insert into B set n = 20;
+select about.n as n from Note
+--- answer
+{"n": "int"}
+[1]
+--- changed 2
+--- after
+~ table A to B
+~ table B to A
++ A {"n": 10}
++ B {"n": 20}
+
+=== A new table can take the old name
+why: Shop is renamed, so its name is free. The new Shop is a different table with no rows, and Item still points at Store.
+--- schema
+create table Shop (name text);
+create table Item (n int, shop references Shop)
+--- rows
+table Shop name
+s ["s"]
+table Item n shop
+a [1, "@s"]
+--- ask
+alter table Shop rename to Store;
+create table Shop (n int);
+insert into Shop set n = 5;
+select shop.name as name from Item
+--- answer
+{"name": "text"}
+["s"]
+--- changed 1
+--- after
+~ table Shop to Store
++ table Shop (n int)
++ Shop {"n": 5}
+
+=== A new name has to be free, and has to be a name
+why: Item is a table. The rest break the rules every name has.
+--- schema
+create table Shop (name text);
+create table Item (n int)
+--- ask
+alter table Shop rename to Item
+--- refuse duplicate_name
+--- ask
+alter table Shop rename to select
+--- refuse reserved_name
+--- ask
+alter table Shop rename to nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+--- refuse long_name
+--- ask
+alter table Nowhere rename to Somewhere
+--- refuse unknown_table
+
+=== A new name that's the old one changes nothing
+why: Nothing else is called Shop or name, because it's Shop and name that are being renamed. The check goes on naming a, so it can't be in the way. A name that isn't there is still a mistake.
+reading: rename-follows
+--- schema
+create table Shop (name text, a int check (a > 0))
+--- rows
+table Shop name a
+s ["s", 1]
+--- ask
+alter table Shop rename to Shop
+--- changed 0
+--- after
+--- ask
+alter table Shop rename column name to name, rename column a to a;
+insert into Shop set name = 't', a = 0
+--- refuse check_failed
+misfits none
+--- ask
+alter table Shop rename column a to a, rename to Shop, rename column a to a
+--- changed 0
+--- after
+--- ask
+alter table Shop rename column b to b
+--- refuse unknown_field
+--- ask
+alter table Stop rename to Stop
+--- refuse unknown_table
+
+=== A field's new name reaches its rows and its rules
+why: The unique rule, the default and the index now go by size. A second 5 clashes with a's, and a row that doesn't say gets 8.
+reading: rename-follows
+--- schema
+create table Item (n int, w int default 8 unique);
+create index by_w on Item (w)
+--- rows
+table Item n w
+a [1, 5]
+--- ask
+alter table Item rename column w to size;
+insert into Item set n = 2;
+select n, size from Item order by size
+--- answer
+{"n": "int", "size": "int"}
+[1, 5]
+[2, 8]
+--- changed 1
+--- after
+~ table Item (n int, size int)
+~ a {"size": 5}
++ Item {"n": 2, "size": 8}
+--- ask
+insert into Item set n = 3, size = 5
+--- refuse unique_clash
+--- ask
+select w from Item
+--- refuse unknown_field
+--- ask
+create index on Item (size)
+--- refuse bad_rule
+
+=== Renamed ends still make a link
+why: The one trip goes from A to B under either name. The way back "out" follows too: A has one and B has none.
+reading: rename-follows
+--- schema
+create table Place (name text);
+create table Trip (n int, a references Place inverse out, b references Place, from a to b)
+--- rows
+table Place name
+p ["A"]
+q ["B"]
+table Trip n a b
+t [1, "@p", "@q"]
+--- ask
+alter table Trip rename column a to origin, rename column b to goal;
+select start.name as a, end.name as b, first.goal.name as c, count(start.out) as n from paths(Trip, 1) group by start, end, first
+--- answer
+{"a": "text", "b": "text", "c": "text", "n": "int"}
+["A", "B", "B", 1]
+--- changed 0
+--- after
+~ table Trip (n int, origin references Place, goal references Place)
+~ t {"origin": "@p", "goal": "@q"}
+
+=== Two fields swap names
+why: Each value stays with its own row and goes by the other name, through a third.
+--- schema
+create table Item (a int, b int)
+--- rows
+table Item a b
+x [1, 2]
+y [3, 4]
+--- ask
+alter table Item rename column a to c, rename column b to a, rename column c to b
+--- changed 0
+--- after
+~ x {"a": 2, "b": 1}
+~ y {"a": 4, "b": 3}
+
+=== A freed name can be used again straight away
+why: The old a is b now, and keeps its 1. The new a starts at 9.
+--- schema
+create table Item (a int)
+--- rows
+table Item a
+x [1]
+--- ask
+alter table Item rename column a to b, add column a int default 9
+--- changed 0
+--- after
+~ table Item (b int, a int)
+~ x {"b": 1, "a": 9}
+
+=== A field's new name has to be free
+why: b is a field, items is a way back and id is in every table.
+--- schema
+create table Shop (a int, b int);
+create table Item (n int, shop references Shop inverse items)
+--- ask
+alter table Shop rename column a to b
+--- refuse duplicate_name
+--- ask
+alter table Shop rename column a to items
+--- refuse duplicate_name
+--- ask
+alter table Shop rename column a to id
+--- refuse duplicate_name
+--- ask
+alter table Shop rename column a to null
+--- refuse reserved_name
+--- ask
+alter table Shop rename column c to d
+--- refuse unknown_field
+
+=== A field that a check names can't be renamed
+why: The saved check says size, so it would name nothing. Dropping the check first, then adding it again with the new name, is fine. 0 still breaks it.
+reading: rename-follows
+--- schema
+create table Item (n int, size int check (size > 0))
+--- rows
+table Item n size
+a [1, 5]
+--- ask
+alter table Item rename column size to width
+--- refuse field_in_use
+--- ask
+alter table Item drop check (size > 0), rename column size to width, add check (width > 0)
+--- changed 0
+--- after
+~ table Item (n int, width int)
+~ a {"width": 5}
+--- ask
+insert into Item set n = 2, width = 0
+--- refuse check_failed
+
+=== The ID can't change
+why: Every row has an ID for good, so nothing can be done to the field.
+reading: id-stays
+--- schema
+create table Item (n int)
+--- ask
+alter table Item rename column id to key
+--- refuse id_fixed
+--- ask
+alter table Item drop column id with data
+--- refuse id_fixed
+--- ask
+alter table Item alter column id type int
+--- refuse id_fixed
+--- ask
+alter table Item alter column id add value 'a'
+--- refuse id_fixed
+--- ask
+alter table Item alter column id rename value 'a' to 'b'
+--- refuse id_fixed
+--- ask
+alter table Item alter column id drop value 'a'
+--- refuse id_fixed
+
+# Numbers that change type
+
+=== An int becomes a decimal
+why: Nothing is lost. 5 with two places is 5.00, and the largest and smallest int fit a decimal(2) easily, at 21 digits. The missing one stays missing.
+reading: convert-types
+--- schema
+create table Item (n int, c int optional)
+--- rows
+table Item n c
+a [1, 5]
+b [2, "9223372036854775807"]
+d [3, "-9223372036854775808"]
+e [4, null]
+f [5, 0]
+--- ask
+alter table Item alter column c type decimal(2);
+insert into Item set n = 6, c = 1.25;
+select n, c from Item where n = 6
+--- answer
+{"n": "int", "c": "decimal(2)"}
+[6, "1.25"]
+--- changed 1
+--- after
+~ table Item (n int, c decimal(2) optional)
+~ a {"c": "5.00"}
+~ b {"c": "9223372036854775807.00"}
+~ d {"c": "-9223372036854775808.00"}
+~ e {"c": null}
+~ f {"c": "0.00"}
++ Item {"n": 6, "c": "1.25"}
+
+=== An int with too many places for a decimal
+why: A decimal is a whole number below 2^96, about 7.92 × 10^28. The largest int is about 9.22 × 10^18. With 9 places that's 9.22 × 10^27, which fits. With 10 it's 9.22 × 10^28, which doesn't. With 28 places 7 fits, at 7 × 10^28, and 8 doesn't.
+reading: convert-types, decimal-size
+--- schema
+create table Big (c int);
+create table Small (c int);
+create table Smaller (c int)
+--- rows
+table Big c
+a ["9223372036854775807"]
+b ["-9223372036854775808"]
+table Small c
+d [7]
+e [-7]
+table Smaller c
+f [7]
+g [8]
+h [-8]
+--- ask
+alter table Big alter column c type decimal(10)
+--- refuse does_not_fit
+misfits Big 2 @a @b
+--- ask
+alter table Big alter column c type decimal(9)
+--- changed 0
+--- after
+~ table Big (c decimal(9))
+~ a {"c": "9223372036854775807.000000000"}
+~ b {"c": "-9223372036854775808.000000000"}
+--- ask
+alter table Small alter column c type decimal(28)
+--- changed 0
+--- after
+~ table Small (c decimal(28))
+~ d {"c": "7.0000000000000000000000000000"}
+~ e {"c": "-7.0000000000000000000000000000"}
+--- ask
+alter table Smaller alter column c type decimal(28)
+--- refuse does_not_fit
+misfits Smaller 2 @g @h
+
+=== An int becomes a float only if the float is the same number
+why: A float has 53 bits. 2^53 is 9007199254740992, and the next whole number it holds is 2 more, so 9007199254740993 doesn't fit. The smallest int is -2^63, which does. Its shortest form as a float is -9.223372036854776e+18, and no other float is nearer to that. The largest is 2^63 - 1, which needs 63 bits.
+reading: convert-types
+--- schema
+create table Fits (c int optional);
+create table Odd (c int);
+create table Largest (c int)
+--- rows
+table Fits c
+a ["9007199254740992"]
+b ["9007199254740994"]
+d ["-9223372036854775808"]
+e [null]
+f [0]
+g [-3]
+table Odd c
+h ["9007199254740992"]
+i ["9007199254740993"]
+j ["-9007199254740993"]
+table Largest c
+k ["9223372036854775807"]
+--- ask
+alter table Fits alter column c type float
+--- changed 0
+--- after
+~ table Fits (c float optional)
+~ a {"c": 9007199254740992.0}
+~ b {"c": 9007199254740994.0}
+~ d {"c": -9.223372036854776e+18}
+~ e {"c": null}
+~ f {"c": 0.0}
+~ g {"c": -3.0}
+--- ask
+select c from Fits where c < -5.0
+--- answer
+{"c": "float"}
+[-9.223372036854776e+18]
+--- ask
+alter table Odd alter column c type float
+--- refuse does_not_fit
+misfits Odd 2 @i @j
+--- ask
+alter table Largest alter column c type float
+--- refuse does_not_fit
+misfits Largest 1 @k
+
+=== A decimal becomes an int only if it's a whole number
+why: 5.00 is exactly 5. 5.50 isn't a whole number, and rounding it would change it without telling anyone. -0.01 rounds to 0, so it has to be refused as well.
+reading: convert-types
+--- schema
+create table Whole (c decimal(2) optional);
+create table Half (c decimal(2))
+--- rows
+table Whole c
+a ["5.00"]
+b ["-12.00"]
+d ["0.00"]
+e [null]
+table Half c
+f ["5.00"]
+g ["5.50"]
+h ["-0.01"]
+--- ask
+alter table Whole alter column c type int;
+select sum(c) as c from Whole
+--- answer
+{"c": "int"}
+[-7]
+--- changed 0
+--- after
+~ table Whole (c int optional)
+~ a {"c": 5}
+~ b {"c": -12}
+~ d {"c": 0}
+~ e {"c": null}
+--- ask
+alter table Half alter column c type int
+--- refuse does_not_fit
+misfits Half 2 @g @h
+
+=== A decimal at the ends of an int
+why: The largest int is 9223372036854775807 and the smallest is -9223372036854775808. One more either way doesn't fit.
+reading: convert-types
+--- schema
+create table Fits (c decimal(1));
+create table Over (c decimal(1));
+create table Under (c decimal(1))
+--- rows
+table Fits c
+a ["9223372036854775807.0"]
+b ["-9223372036854775808.0"]
+table Over c
+d ["9223372036854775808.0"]
+table Under c
+e ["-9223372036854775809.0"]
+--- ask
+alter table Fits alter column c type int
+--- changed 0
+--- after
+~ table Fits (c int)
+~ a {"c": "9223372036854775807"}
+~ b {"c": "-9223372036854775808"}
+--- ask
+alter table Over alter column c type int
+--- refuse does_not_fit
+misfits Over 1 @d
+--- ask
+alter table Under alter column c type int
+--- refuse does_not_fit
+misfits Under 1 @e
+
+=== Fewer places need zeros at the end
+why: 1.50 is 1.5, and 2.00 is 2.0. 1.55 has something in its second place. Rounding would give 1.6, and nobody asked for that. After Zeros loses one place, 1.5 can't lose the other.
+reading: convert-types, fits-by-value
+--- schema
+create table Zeros (c decimal(2) optional);
+create table Other (c decimal(2))
+--- rows
+table Zeros c
+a ["1.50"]
+b ["2.00"]
+d ["-0.10"]
+e [null]
+table Other c
+f ["1.50"]
+g ["1.55"]
+--- ask
+alter table Zeros alter column c type decimal(1)
+--- changed 0
+--- after
+~ table Zeros (c decimal(1) optional)
+~ a {"c": "1.5"}
+~ b {"c": "2.0"}
+~ d {"c": "-0.1"}
+~ e {"c": null}
+--- ask
+alter table Zeros alter column c type decimal(0)
+--- refuse does_not_fit
+misfits Zeros 2 @a @d
+--- ask
+alter table Other alter column c type decimal(1)
+--- refuse does_not_fit
+misfits Other 1 @g
+
+=== More places need room for more digits
+why: 2^96 is 79228162514264337593543950336. With one place, 7922816251426433759354395033 becomes that many tenths ending in 330, which is below it. 7922816251426433759354395034 becomes 340, which isn't. A value with 28 digits has to be checked in full, because a float would call them equal.
+reading: convert-types, decimal-size
+--- schema
+create table Fits (c decimal(0));
+create table Over (c decimal(0))
+--- rows
+table Fits c
+a ["7922816251426433759354395033"]
+b ["-7922816251426433759354395033"]
+table Over c
+d ["7922816251426433759354395033"]
+e ["7922816251426433759354395034"]
+f ["9999999999999999999999999999"]
+--- ask
+alter table Fits alter column c type decimal(1)
+--- changed 0
+--- after
+~ table Fits (c decimal(1))
+~ a {"c": "7922816251426433759354395033.0"}
+~ b {"c": "-7922816251426433759354395033.0"}
+--- ask
+alter table Over alter column c type decimal(1)
+--- refuse does_not_fit
+misfits Over 2 @e @f
+
+=== A 28-digit decimal keeps every digit
+why: 0.1234567890123456789012345678 has 28 places. Turning it into a float on the way would lose the last twelve or so. It can't lose one place, because the last digit is 8.
+reading: convert-types
+--- schema
+create table Item (c decimal(28))
+--- rows
+table Item c
+a ["0.1234567890123456789012345678"]
+b ["0.1000000000000000000000000000"]
+--- ask
+alter table Item alter column c type decimal(27)
+--- refuse does_not_fit
+misfits Item 1 @a
+--- ask
+alter table Item alter column c type decimal(28)
+--- changed 0
+--- after
+~ table Item (c decimal(28))
+
+=== Types that never convert
+why: None of these pairs is on the list. The table has no rows, so it's the types that are refused and not a value.
+reading: convert-types
+--- schema
+create table Shop (n int);
+create table Item (t text, i int, f float, d decimal(2), b boolean, day date, at timestamp, j json, s enum('1', '2'), r references Shop)
+--- ask
+alter table Item alter column t type int
+--- refuse cannot_convert
+--- ask
+alter table Item alter column i type text
+--- refuse cannot_convert
+--- ask
+alter table Item alter column f type int
+--- refuse cannot_convert
+--- ask
+alter table Item alter column f type decimal(2)
+--- refuse cannot_convert
+--- ask
+alter table Item alter column d type float
+--- refuse cannot_convert
+--- ask
+alter table Item alter column b type int
+--- refuse cannot_convert
+--- ask
+alter table Item alter column i type boolean
+--- refuse cannot_convert
+--- ask
+alter table Item alter column day type timestamp
+--- refuse cannot_convert
+--- ask
+alter table Item alter column at type date
+--- refuse cannot_convert
+--- ask
+alter table Item alter column j type text
+--- refuse cannot_convert
+--- ask
+alter table Item alter column s type text
+--- refuse cannot_convert
+--- ask
+alter table Item alter column t type enum('1', '2')
+--- refuse cannot_convert
+--- ask
+alter table Item alter column r type text
+--- refuse cannot_convert
+--- ask
+alter table Item alter column t type references Shop
+--- refuse cannot_convert
+
+=== A type that turns into itself
+why: Every value fits its own type, so nothing changes, whatever the type is. f is 1e300, and the text holds more than one word, so neither goes through another type on the way. int to text is still two types.
+reading: same-type
+--- schema
+create table Shop (n int);
+create table Item (i int, t text, d decimal(2), s enum('a', 'b'), r references Shop, f float, b boolean, y bytes, j json, day date, clock time, at timestamp)
+--- rows
+table Shop n
+p [1]
+table Item i t d s r f b y j day clock at
+x ["9223372036854775807", "two  words", "1.25", "b", "@p", 1e300, true, "00ff", {"a": [1, null]}, "2026-01-31", "09:30:00.5", "2026-01-31T09:30:00.25Z"]
+--- ask
+alter table Item alter column d type decimal(2), alter column s type enum('a', 'b'), alter column r type references Shop
+--- changed 0
+--- after
+--- ask
+alter table Item alter column i type int, alter column t type text, alter column f type float, alter column b type boolean, alter column y type bytes,
+  alter column j type json, alter column day type date, alter column clock type time, alter column at type timestamp
+--- changed 0
+--- after
+--- ask
+alter table Item alter column i type text
+--- refuse cannot_convert
+
+=== A default changes type with its field
+why: 5 becomes 5.00, so a row that doesn't say gets that. Going back, 5.00 is 5. A default of 5.50 can't be an int, even with no rows, until it's dropped or changed.
+reading: converted-default
+--- schema
+create table Item (n int, c int default 5);
+create table Other (n int, c decimal(2) default 5.50);
+create table Third (n int, c int default 9007199254740993)
+--- ask
+alter table Item alter column c type decimal(2);
+insert into Item set n = 1
+--- changed 1
+--- after
+~ table Item (n int, c decimal(2))
++ Item a {"n": 1, "c": "5.00"}
+--- ask
+alter table Item alter column c type int;
+insert into Item set n = 2
+--- changed 1
+--- after
+~ table Item (n int, c int)
+~ a {"c": 5}
++ Item {"n": 2, "c": 5}
+--- ask
+alter table Other alter column c type int
+--- refuse does_not_fit
+--- ask
+alter table Third alter column c type float
+--- refuse does_not_fit
+--- ask
+alter table Other alter column c set default 6, alter column c type int;
+insert into Other set n = 1
+--- changed 1
+--- after
+~ table Other (n int, c int)
++ Other {"n": 1, "c": 6}
+
+# Enums that change type
+
+=== Choices go by their text and not their place
+why: a was first and is second now. If the change went by place, a would become c. x has a and z has c, and both are in the new list. Sorting goes by the new order, so c comes first.
+reading: convert-types, sortable
+--- schema
+create table Item (n int, s enum('a', 'b', 'c') optional)
+--- rows
+table Item n s
+x [1, "a"]
+y [2, null]
+z [3, "c"]
+--- ask
+alter table Item alter column s type enum('c', 'a', 'd');
+select n, s from Item where s is not null order by s
+--- answer
+{"n": "int", "s": "enum"}
+[3, "c"]
+[1, "a"]
+--- changed 0
+--- after
+~ table Item (n int, s enum('c', 'a', 'd') optional)
+--- ask
+insert into Item set n = 4, s = 'd'
+--- changed 1
+--- after
++ Item {"n": 4, "s": "d"}
+--- ask
+insert into Item set n = 5, s = 'b'
+--- refuse bad_value
+
+=== A row's choice has to be in the new list
+why: y has b, and the new list has no b. A and a are two choices, so x doesn't fit the second list either.
+reading: convert-types
+--- schema
+create table Item (n int, s enum('a', 'b'))
+--- rows
+table Item n s
+x [1, "a"]
+y [2, "b"]
+--- ask
+alter table Item alter column s type enum('a', 'c')
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column s type enum('A', 'b')
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+update Item set s = 'a' where s = 'b';
+alter table Item alter column s type enum('a', 'c')
+--- changed 1
+--- after
+~ y {"s": "a"}
+
+=== An enum's default has to be in the new list
+why: New rows start at b. The new list has no b, so the default can't stay. Once it's a, it can.
+reading: converted-default
+--- schema
+create table Item (n int, s enum('a', 'b') default 'b')
+--- ask
+alter table Item alter column s type enum('c', 'a')
+--- refuse choice_in_use
+--- ask
+alter table Item alter column s set default 'a', alter column s type enum('c', 'a');
+insert into Item set n = 1
+--- changed 1
+--- after
++ Item {"n": 1, "s": "a"}
+
+=== The text that counts is the text at that point in the list
+why: x had a. The rename makes it z, and z is in the new list. Without the rename, a isn't. After it, a isn't a choice any more.
+reading: structure-in-turn
+--- schema
+create table Item (n int, s enum('a', 'b'))
+--- rows
+table Item n s
+x [1, "a"]
+y [2, "b"]
+--- ask
+alter table Item alter column s type enum('b', 'z')
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column s rename value 'a' to 'z', alter column s type enum('b', 'a')
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column s rename value 'a' to 'z', alter column s type enum('b', 'z');
+select n from Item order by s
+--- answer
+{"n": "int"}
+[2]
+[1]
+--- changed 0
+--- after
+~ table Item (n int, s enum('b', 'z'))
+~ x {"s": "z"}
+
+=== A field can move to an enum type and back
+why: Both rows have a choice that's in Status. After that a change to Status reaches the field. Then the field gets its own list again, and Status can go.
+reading: enum-types
+--- schema
+create type Status as enum ('open', 'shut', 'lost');
+create table Item (n int, s enum('shut', 'open'))
+--- rows
+table Item n s
+x [1, "open"]
+y [2, "shut"]
+--- ask
+alter table Item alter column s type Status;
+alter type Status rename value 'open' to 'ready';
+select n from Item order by s
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- changed 0
+--- after
+~ table Item (n int, s enum('ready', 'shut', 'lost'))
+~ x {"s": "ready"}
+--- ask
+drop type Status
+--- refuse type_in_use
+--- ask
+alter table Item alter column s type enum('shut', 'ready');
+drop type Status
+--- changed 0
+--- after
+
+# References that change type
+
+=== A reference can point at more tables
+why: x still points at p. The value now says its table too, because it could be either. A Bin can be set from then on, and the way back works from both tables.
+reading: convert-types
+--- schema
+create table Shop (name text);
+create table Bin (name text);
+create table Item (n int, at references Shop inverse items optional)
+--- rows
+table Shop name
+p ["p"]
+table Bin name
+b ["b"]
+table Item n at
+x [1, "@p"]
+y [2, null]
+--- ask
+alter table Item alter column at type references Shop | Bin;
+update one Item set at = one(Bin) where n = 2;
+select name, list(n from items) as items from Bin
+--- answer
+{"name": "text", "items": "list(int)"}
+["b", [2]]
+--- changed 1
+--- after
+~ table Item (n int, at references Shop | Bin optional)
+~ x {"at": "@p"}
+~ y {"at": "@b"}
+--- ask
+select count(items) as n from Shop
+--- answer
+{"n": "int"}
+[1]
+
+=== A reference can point at fewer tables if no row needs the others
+why: x points at a Shop and y at a Bin. Taking Bin away leaves y with nowhere to point. After y is cleared, every row fits.
+reading: convert-types
+--- schema
+create table Shop (name text);
+create table Bin (name text);
+create table Item (n int, at references Shop | Bin optional inverse items)
+--- rows
+table Shop name
+p ["p"]
+table Bin name
+b ["b"]
+table Item n at
+x [1, "@p"]
+y [2, "@b"]
+z [3, null]
+--- ask
+alter table Item alter column at type references Shop
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+update Item set at = null where n = 2;
+alter table Item alter column at type references Shop;
+select at.name as name from Item where n = 1
+--- answer
+{"name": "text"}
+["p"]
+--- changed 1
+--- after
+~ table Item (n int, at references Shop optional)
+~ x {"at": "@p"}
+~ y {"at": null}
+~ z {"at": null}
+--- ask
+select name from Bin where exists(items)
+--- refuse unknown_table
+
+=== A reference can point somewhere else if it's always missing
+why: x is missing, so there's nothing to carry over. In Used, y points at a Shop, and a Shop isn't a Bin.
+reading: convert-types
+--- schema
+create table Shop (name text);
+create table Bin (name text);
+create table Item (n int, at references Shop optional);
+create table Used (n int, at references Shop optional)
+--- rows
+table Shop name
+p ["p"]
+table Bin name
+b ["b"]
+table Item n at
+x [1, null]
+table Used n at
+y [2, "@p"]
+z [3, null]
+--- ask
+alter table Item alter column at type references Bin;
+update one Item set at = one(Bin) where n = 1;
+select at.name as name from Item
+--- answer
+{"name": "text"}
+["b"]
+--- changed 1
+--- after
+~ table Item (n int, at references Bin optional)
+~ x {"at": "@b"}
+--- ask
+alter table Used alter column at type references Bin
+--- refuse does_not_fit
+misfits Used 1 @y
+
+=== A reference that waits for its row can still change type
+why: The first statement points at a Shop that the last one adds. In between, the value only has to say Shop, and Shop is in the new list. At the end the row is there. Without the last statement it isn't.
+reading: row-gone, convert-types
+--- schema
+create table Shop (name text);
+create table Bin (name text);
+create table Item (n int, at references Shop)
+--- ask
+insert into Item set n = 1, at = '019b0000-0000-7000-8000-0000000000aa';
+alter table Item alter column at type references Bin | Shop
+--- refuse missing_row
+--- ask
+insert into Item set n = 1, at = '019b0000-0000-7000-8000-0000000000aa';
+alter table Item alter column at type references Bin | Shop;
+insert into Shop set id = '019b0000-0000-7000-8000-0000000000aa', name = 'late'
+--- changed 2
+--- after
+~ table Item (n int, at references Bin | Shop)
++ Shop s {"id": "019b0000-0000-7000-8000-0000000000aa", "name": "late"}
++ Item {"n": 1, "at": "@s"}
+
+=== A reference that waits for its row follows a new name
+why: The row points at Shop before there is one, then Shop becomes Store. The last insert puts that row into Store.
+reading: row-gone, rename-follows
+--- schema
+create table Shop (name text);
+create table Item (n int, at references Shop)
+--- ask
+insert into Item set n = 1, at = '019b0000-0000-7000-8000-0000000000aa';
+alter table Shop rename to Store;
+insert into Store set id = '019b0000-0000-7000-8000-0000000000aa', name = 'late';
+select at.name as name from Item
+--- answer
+{"name": "text"}
+["late"]
+--- changed 2
+--- after
+~ table Shop to Store
++ Store s {"id": "019b0000-0000-7000-8000-0000000000aa", "name": "late"}
++ Item {"n": 1, "at": "@s"}
+
+=== A reference that changes tables keeps its delete rule
+why: Deleting the shop still deletes x, now that the reference can also name a Bin. The delete matched one row, and x went because of the rule.
+--- schema
+create table Shop (name text);
+create table Bin (name text);
+create table Item (n int, at references Shop on delete cascade)
+--- rows
+table Shop name
+p ["p"]
+table Item n at
+x [1, "@p"]
+--- ask
+alter table Item alter column at type references Shop | Bin;
+delete from Shop where true
+--- changed 1
+--- after
+~ table Item (n int, at references Shop | Bin)
+- p
+- x
+
+# Rules and a new type
+
+=== A unique rule and an index outlive a new type
+why: 5 became 5.00, and a new 5 is the same number. 5.01 isn't.
+reading: check-after-type
+--- schema
+create table Item (n int, c int unique)
+--- rows
+table Item n c
+x [1, 5]
+--- ask
+alter table Item alter column c type decimal(2)
+--- changed 0
+--- after
+~ table Item (n int, c decimal(2))
+~ x {"c": "5.00"}
+--- ask
+insert into Item set n = 2, c = 5
+--- refuse unique_clash
+--- ask
+insert into Item set n = 2, c = 5.01
+--- changed 1
+--- after
++ Item {"n": 2, "c": "5.01"}
+
+=== A check still holds for the new type
+why: 5.00 is less than 10, so the change is fine. 10.00 isn't, whichever type it has.
+reading: check-after-type
+--- schema
+create table Item (n int, c int check (c < 10))
+--- rows
+table Item n c
+x [1, 5]
+--- ask
+alter table Item alter column c type decimal(2)
+--- changed 0
+--- after
+~ table Item (n int, c decimal(2))
+~ x {"c": "5.00"}
+--- ask
+insert into Item set n = 2, c = 10
+--- refuse check_failed
+--- ask
+insert into Item set n = 2, c = 9.99
+--- changed 1
+--- after
++ Item {"n": 2, "c": "9.99"}
+
+=== A new order of choices can break a check
+why: The check says s is at or after b. With a, b, c that holds for b and c. With c, b, a, c comes before b, so z breaks it. x has b, and b is at b in any order.
+reading: check-after-type, sortable
+--- schema
+create table Item (n int, s enum('a', 'b', 'c') optional check (s >= 'b'))
+--- rows
+table Item n s
+x [1, "b"]
+y [2, null]
+z [3, "c"]
+--- ask
+alter table Item alter column s type enum('c', 'b', 'a')
+--- refuse check_failed
+misfits Item 1 @z
+--- ask
+delete one from Item where n = 3;
+alter table Item alter column s type enum('c', 'b', 'a');
+insert into Item set n = 4, s = 'a'
+--- changed 2
+--- after
+- z
++ Item {"n": 4, "s": "a"}
+--- ask
+insert into Item set n = 5, s = 'c'
+--- refuse check_failed
+
+=== A check that makes no sense with the new type
+why: a and b are both ints, so they can be compared. A float and an int can't, so the check would mean nothing. The second table's check names a choice that the new list leaves out.
+reading: check-after-type, float-apart
+--- schema
+create table Box (a int, b int, check (a < b));
+create table Item (n int, s enum('open', 'shut') check (s != 'shut'))
+--- ask
+alter table Box alter column a type float
+--- refuse type_mismatch
+--- ask
+alter table Item alter column s type enum('open', 'lost')
+--- refuse choice_in_check
+--- ask
+alter table Box drop check (a < b), alter column a type float, alter column b type float, add check (a < b)
+--- changed 0
+--- after
+~ table Box (a float, b float)
+--- ask
+insert into Box set a = 1.5, b = 1.5
+--- refuse check_failed
+
+=== A field is only written again once in a list
+why: The second change would work on values that the first one had already changed, so it's refused before any row is looked at. It's the same field under a new name, and the same list whether it's one alter table or two.
+reading: one-rewrite, structure-list
+--- schema
+create table Item (n int, c int)
+--- ask
+alter table Item alter column c type decimal(2), alter column c type decimal(4)
+--- refuse converted_twice
+--- ask
+alter table Item alter column c type decimal(2);
+alter table Item alter column c type decimal(4)
+--- refuse converted_twice
+--- ask
+alter table Item alter column c type decimal(2), rename column c to d, alter column d type decimal(4)
+--- refuse converted_twice
+--- ask
+alter table Item add column d int default 1, alter column d type decimal(2)
+--- refuse converted_twice
+--- ask
+alter table Item alter column c type decimal(2), alter column n type decimal(2)
+--- changed 0
+--- after
+~ table Item (n decimal(2), c decimal(2))
+
+=== What has to be written again in every row
+why: Each first change does, so the second is refused, even to the type the field has by then. A reference to one table doesn't save which one it is. b was second and would be first, and z would push every choice along. With c and d, no choice stays, so none keeps its place. An enum type with a name always counts, and so does a new field.
+reading: one-rewrite
+--- schema
+create type Status as enum ('a', 'b');
+create table Item (n int);
+create table Trip (n int);
+create table Link (n int, one references Item, many references Item | Trip, s enum('a', 'b'), t Status)
+--- ask
+alter table Link alter column n type float, alter column n type float
+--- refuse converted_twice
+--- ask
+alter table Link alter column one type references Trip, alter column one type references Trip
+--- refuse converted_twice
+--- ask
+alter table Link alter column one type references Item | Trip, alter column one type references Item
+--- refuse converted_twice
+--- ask
+alter table Link alter column many type references Item, alter column many type references Item | Trip
+--- refuse converted_twice
+--- ask
+alter table Link alter column s type enum('b', 'a'), alter column s type enum('a', 'b')
+--- refuse converted_twice
+--- ask
+alter table Link alter column s type enum('z', 'a', 'b'), alter column s type enum('a', 'b')
+--- refuse converted_twice
+--- ask
+alter table Link alter column s type enum('c', 'd'), alter column s type enum('c', 'd', 'e')
+--- refuse converted_twice
+--- ask
+alter table Link alter column s drop value 'b', alter column s drop value 'a', alter column s type enum('c'), alter column s type enum('c')
+--- refuse converted_twice
+--- ask
+alter table Link alter column s type Status, alter column s type enum('a', 'b')
+--- refuse converted_twice
+--- ask
+alter table Link alter column t type enum('a', 'b'), alter column t type enum('a', 'b', 'c')
+--- refuse converted_twice
+--- ask
+alter table Link add column m int default 1, alter column m type int
+--- refuse converted_twice
+
+=== What can be followed by another change of type
+why: None of the first changes has to write a row again. c keeps its place after a, and d goes last, so only the last change moves anything. The second change of d and of n is the first that does.
+reading: one-rewrite, same-type
+--- schema
+create type Status as enum ('a', 'b');
+create table Item (n int);
+create table Trip (n int);
+create table Note (n int);
+create table Link (n int, r references Trip | Item, d decimal(2), s enum('a', 'b', 'c'), t Status)
+--- rows
+table Item n
+i [1]
+table Link n r d s t
+x [1, "@i", "1.50", "c", "b"]
+--- ask
+alter table Link alter column r type references Trip | Note | Item, alter column r type references Item
+--- changed 0
+--- after
+~ table Link (n int, r references Item, d decimal(2), s enum('a', 'b', 'c'), t enum('a', 'b'))
+~ x {"r": "@i"}
+--- ask
+alter table Link alter column d type decimal(2), alter column d type decimal(4)
+--- changed 0
+--- after
+~ table Link (n int, r references Item, d decimal(4), s enum('a', 'b', 'c'), t enum('a', 'b'))
+~ x {"d": "1.5000"}
+--- ask
+alter table Link alter column s type enum('a', 'c', 'd'), alter column s type enum('d', 'c')
+--- changed 0
+--- after
+~ table Link (n int, r references Item, d decimal(4), s enum('d', 'c'), t enum('a', 'b'))
+--- ask
+alter table Link alter column n type int, alter column t type Status, alter column n type float, alter column t type enum('b')
+--- changed 0
+--- after
+~ table Link (n float, r references Item, d decimal(4), s enum('d', 'c'), t enum('b'))
+~ x {"n": 1}
+--- ask
+alter table Link alter column s type enum('c'), alter column s type enum('c', 'd'), alter column s type enum('d', 'e')
+--- refuse does_not_fit
+misfits Link 1 @x
+
+=== A statement about rows starts a new list
+why: The update stands between the two type changes, so each is the only one in its list. 5 becomes 5.00, then 5.25, then 5.2500.
+reading: structure-list
+--- schema
+create table Item (n int, c int)
+--- rows
+table Item n c
+x [1, 5]
+--- ask
+alter table Item alter column c type decimal(2);
+update Item set c = c + 0.25 where true;
+alter table Item alter column c type decimal(4)
+--- changed 1
+--- after
+~ table Item (n int, c decimal(4))
+~ x {"c": "5.2500"}
+--- ask
+create table Other (c int);
+alter table Other alter column c type decimal(2)
+--- refuse converted_twice
+
+# Defaults, and required or optional
+
+=== A new default is only for new rows
+why: x keeps 1. The next row gets 5, and after the default goes a row has to say.
+--- schema
+create table Item (n int, c int default 1)
+--- rows
+table Item n c
+x [1, 1]
+--- ask
+alter table Item alter column c set default 5;
+insert into Item set n = 2;
+alter table Item alter column c drop default
+--- changed 1
+--- after
++ Item {"n": 2, "c": 5}
+--- ask
+insert into Item set n = 3
+--- refuse needs_value
+
+=== A default has to fit its field
+why: These are the rules that create table has. A reference can't have a default, null isn't one, and nothing is rounded.
+--- schema
+create table Item (n int, c decimal(1), s enum('a'), up references Item optional, day date)
+--- ask
+alter table Item alter column c set default 1.55
+--- refuse bad_rule
+--- ask
+alter table Item alter column n set default 'x'
+--- refuse bad_rule
+--- ask
+alter table Item alter column s set default 'b'
+--- refuse bad_rule
+--- ask
+alter table Item alter column c set default null
+--- refuse bad_rule
+--- ask
+alter table Item alter column up set default '019b0000-0000-7000-8000-0000000000aa'
+--- refuse bad_rule
+--- ask
+alter table Item alter column day set default now()
+--- refuse bad_rule
+--- ask
+alter table Item alter column nope set default 1
+--- refuse unknown_field
+
+=== A field can only be required if every row has it
+why: y has no c. The refusal changes nothing, so y is still missing afterwards. Filling it in first, in the same request, makes it work, and then a row without one is refused.
+--- schema
+create table Item (n int, c int optional)
+--- rows
+table Item n c
+x [1, 5]
+y [2, null]
+--- ask
+alter table Item alter column c drop optional
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+update Item set c = 0 where c is null;
+alter table Item alter column c drop optional
+--- changed 1
+--- after
+~ y {"c": 0}
+--- ask
+insert into Item set n = 3
+--- refuse needs_value
+
+=== A missing value from the same request counts
+why: Every saved row has c. The row this request adds doesn't, and it's there when the change looks.
+--- schema
+create table Item (n int, c int optional)
+--- rows
+table Item n c
+x [1, 5]
+--- ask
+insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 2;
+alter table Item alter column c drop optional
+--- refuse does_not_fit
+misfits Item 1 019b0000-0000-7000-8000-0000000000bb
+--- ask
+alter table Item alter column c drop optional;
+insert into Item set n = 2
+--- refuse needs_value
+
+=== A default doesn't fill in what's missing
+why: The default is for rows that don't say. y was saved with nothing, and nobody asked to change it.
+--- schema
+create table Item (n int, c int optional default 7)
+--- rows
+table Item n c
+y [2, null]
+--- ask
+alter table Item alter column c drop optional
+--- refuse does_not_fit
+misfits Item 1 @y
+
+=== An optional field can be left out
+why: c was required, so leaving it out was refused. Now it's just missing. Making something optional twice does nothing.
+reading: drop-nothing
+--- schema
+create table Item (n int, c int)
+--- rows
+table Item n c
+x [1, 5]
+--- ask
+insert into Item set n = 2
+--- refuse needs_value
+--- ask
+alter table Item alter column c set optional, alter column c set optional, alter column c drop default;
+insert into Item set n = 2;
+update Item set c = null where n = 1
+--- changed 2
+--- after
+~ x {"c": null}
++ Item {"n": 2, "c": null}
+
+=== A refusal lists ten rows and counts them all
+why: Eleven rows have no c: every one but r05. The list stops after ten, so it leaves out r12. IDs go up in the order the rows are written.
+--- schema
+create table Item (n int, c int optional)
+--- rows
+table Item n c
+r01 [1, null]
+r02 [2, null]
+r03 [3, null]
+r04 [4, null]
+r05 [5, 5]
+r06 [6, null]
+r07 [7, null]
+r08 [8, null]
+r09 [9, null]
+r10 [10, null]
+r11 [11, null]
+r12 [12, null]
+--- ask
+alter table Item alter column c drop optional
+--- refuse does_not_fit
+misfits Item 11 @r01 @r02 @r03 @r04 @r06 @r07 @r08 @r09 @r10 @r11
+
+# What a delete does, and ways back
+
+=== A delete rule can change
+why: At first the delete is refused, because x points at p. With cascade it takes x as well. It counts one row, the one it matched.
+--- schema
+create table Shop (name text);
+create table Item (n int, at references Shop)
+--- rows
+table Shop name
+p ["p"]
+q ["q"]
+table Item n at
+x [1, "@p"]
+y [2, "@q"]
+--- ask
+delete from Shop where name = 'p'
+--- refuse delete_blocked
+blocked by Item.at 1
+--- ask
+alter table Item alter column at set on delete cascade;
+delete from Shop where name = 'p'
+--- changed 1
+--- after
+- p
+- x
+--- ask
+alter table Item alter column at set on delete restrict;
+delete from Shop where name = 'q'
+--- refuse delete_blocked
+blocked by Item.at 1
+
+=== Only an optional reference can be cleared
+why: at is required, so a delete can't clear it. Once it's optional it can. While that rule stands it has to stay optional.
+--- schema
+create table Shop (name text);
+create table Item (n int, at references Shop)
+--- rows
+table Shop name
+p ["p"]
+table Item n at
+x [1, "@p"]
+--- ask
+alter table Item alter column at set on delete set null
+--- refuse bad_field_option
+--- ask
+alter table Item alter column at set optional, alter column at set on delete set null;
+delete from Shop where true
+--- changed 1
+--- after
+- p
+~ x {"at": null}
+--- ask
+update Item set n = 2 where true;
+alter table Item alter column at drop optional
+--- refuse bad_field_option
+--- ask
+alter table Item alter column n set on delete cascade
+--- refuse bad_field_option
+
+=== A way back can be added, renamed and dropped
+why: Each name works only while it's there. The three rows never change. A name that Shop already uses is refused.
+--- schema
+create table Shop (name text);
+create table Item (n int, at references Shop)
+--- rows
+table Shop name
+p ["p"]
+table Item n at
+x [1, "@p"]
+--- ask
+alter table Item alter column at set inverse items;
+select count(items) as n from Shop
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+--- ask
+alter table Item alter column at set inverse things;
+select count(things) as n from Shop
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+--- ask
+select count(*) as n from Shop where exists(items)
+--- refuse unknown_table
+--- ask
+alter table Item alter column at set inverse name
+--- refuse duplicate_name
+--- ask
+alter table Item alter column at drop inverse;
+select count(*) as n from Shop where exists(things)
+--- refuse unknown_table
+--- ask
+alter table Item alter column n set inverse things
+--- refuse bad_field_option
+
+# Choices
+
+=== A new choice goes last
+why: A sorts after b and a because it was added last. By letter it would come before both. Adding one that's there is refused.
+reading: new-choice-last
+--- schema
+create table Item (n int, s enum('b', 'a'))
+--- rows
+table Item n s
+x [1, "a"]
+y [2, "b"]
+--- ask
+insert into Item set n = 3, s = 'A'
+--- refuse bad_value
+--- ask
+alter table Item alter column s add value 'A';
+insert into Item set n = 3, s = 'A';
+select s from Item order by s
+--- answer
+{"s": "enum"}
+["b"]
+["a"]
+["A"]
+--- changed 1
+--- after
+~ table Item (n int, s enum('b', 'a', 'A'))
++ Item {"n": 3, "s": "A"}
+--- ask
+alter table Item alter column s add value 'b'
+--- refuse duplicate_name
+
+=== A renamed choice keeps its place and its rows
+why: x and the default both had b, and both say z now. z sorts first because b did. b means nothing any more.
+reading: new-choice-last, rename-follows
+--- schema
+create table Item (n int, s enum('b', 'a') optional default 'b')
+--- rows
+table Item n s
+x [1, "b"]
+y [2, "a"]
+w [3, null]
+--- ask
+alter table Item alter column s rename value 'b' to 'z';
+insert into Item set n = 4;
+select n, s from Item where s is not null order by s, n
+--- answer
+{"n": "int", "s": "enum"}
+[1, "z"]
+[4, "z"]
+[2, "a"]
+--- changed 1
+--- after
+~ table Item (n int, s enum('z', 'a') optional)
+~ x {"s": "z"}
++ Item {"n": 4, "s": "z"}
+--- ask
+select n from Item where s = 'b'
+--- refuse bad_value
+--- ask
+alter table Item alter column s rename value 'b' to 'c'
+--- refuse unknown_choice
+--- ask
+alter table Item alter column s rename value 'a' to 'z'
+--- refuse duplicate_name
+
+=== A choice that something uses can't be dropped
+why: x has a, the default is b and the check names c. Only d is free.
+--- schema
+create table Item (n int, s enum('a', 'b', 'c', 'd') default 'b', check (s != 'c'))
+--- rows
+table Item n s
+x [1, "a"]
+--- ask
+alter table Item alter column s drop value 'a'
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column s drop value 'b'
+--- refuse choice_in_use
+--- ask
+alter table Item alter column s drop value 'c'
+--- refuse choice_in_check
+--- ask
+alter table Item alter column s rename value 'c' to 'e'
+--- refuse choice_in_check
+--- ask
+alter table Item alter column s drop value 'd'
+--- changed 0
+--- after
+--- ask
+insert into Item set n = 2, s = 'd'
+--- refuse bad_value
+--- ask
+alter table Item alter column s drop value 'd'
+--- refuse unknown_choice
+
+=== One request frees a choice and then drops it
+why: Each statement takes away one thing that used a, b or c. x moves to e, which is new.
+--- schema
+create table Item (n int, s enum('a', 'b', 'c') default 'b', check (s != 'c'))
+--- rows
+table Item n s
+x [1, "a"]
+--- ask
+alter table Item alter column s add value 'e', alter column s drop default, drop check (s != 'c');
+update Item set s = 'e' where s = 'a';
+alter table Item alter column s drop value 'a', alter column s drop value 'b', alter column s drop value 'c';
+select n, s from Item
+--- answer
+{"n": "int", "s": "enum"}
+[1, "e"]
+--- changed 1
+--- after
+~ table Item (n int, s enum('e'))
+~ x {"s": "e"}
+--- ask
+delete from Item where true;
+alter table Item alter column s drop value 'e'
+--- refuse bad_rule
+
+=== Dropping a choice keeps the order of the rest
+why: b goes from the middle. a still sorts before c, so the check s < 'c' still holds for x.
+--- schema
+create table Item (n int, s enum('a', 'b', 'c') check (s < 'c'))
+--- rows
+table Item n s
+x [1, "a"]
+--- ask
+alter table Item alter column s drop value 'b';
+select n from Item where s < 'c'
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+--- ask
+insert into Item set n = 2, s = 'c'
+--- refuse check_failed
+
+=== Only a field with its own choices can change them
+why: n has none, and s uses Status, which other tables could use too.
+reading: own-choices
+--- schema
+create type Status as enum ('open', 'shut');
+create table Item (n int, s Status)
+--- ask
+alter table Item alter column n add value 'x'
+--- refuse bad_field_option
+--- ask
+alter table Item alter column s add value 'x'
+--- refuse bad_field_option
+--- ask
+alter table Item alter column s drop value 'open'
+--- refuse bad_field_option
+
+=== Two fields with the same choices
+why: a and b can be compared because their lists match. Adding a choice to only one of them would leave the check comparing two different lists.
+reading: check-after-type, enum-apart
+--- schema
+create table Item (a enum('x', 'y'), b enum('x', 'y'), check (a != b))
+--- ask
+alter table Item alter column a add value 'z'
+--- refuse type_mismatch
+
+# Enum types
+
+=== A change to an enum type
+why: Renaming shut changes one row in each table, and the default. lost is added last, so it sorts last. Both fields use one type, so they can be compared: done is in c and in the new order.
+reading: enum-types
+--- schema
+create type Status as enum ('open', 'shut');
+create table Item (n int, s Status);
+create table Order (n int, s Status optional default 'shut')
+--- rows
+table Item n s
+a [1, "open"]
+b [2, "shut"]
+table Order n s
+c [1, "shut"]
+d [2, null]
+--- ask
+alter type Status rename value 'shut' to 'done';
+alter type Status add value 'lost';
+insert into Order set n = 3;
+insert into Item set n = 3, s = 'lost';
+select n, s, count(Order as o where o.s = i.s) as same from Item as i order by s
+--- answer
+{"n": "int", "s": "enum", "same": "int"}
+[1, "open", 0]
+[2, "done", 2]
+[3, "lost", 0]
+--- changed 2
+--- after
+~ table Item (n int, s enum('open', 'done', 'lost'))
+~ table Order (n int, s enum('open', 'done', 'lost') optional)
+~ b {"s": "done"}
+~ c {"s": "done"}
++ Order {"n": 3, "s": "done"}
++ Item {"n": 3, "s": "lost"}
+
+=== Dropping a choice looks at every table that uses the type
+why: a is in Item and b in Order. c is the default in Order, and d is in a check on Item. If both tables have the choice, the refusal is about Item, because it was made first.
+reading: enum-types
+--- schema
+create type Status as enum ('a', 'b', 'c', 'd', 'e', 'f');
+create table Item (n int, s Status, check (s != 'd'));
+create table Order (n int, s Status optional default 'c')
+--- rows
+table Item n s
+i1 [1, "a"]
+i2 [2, "e"]
+table Order n s
+o1 [1, "b"]
+o2 [2, "e"]
+--- ask
+alter type Status drop value 'a'
+--- refuse does_not_fit
+misfits Item 1 @i1
+--- ask
+alter type Status drop value 'b'
+--- refuse does_not_fit
+misfits Order 1 @o1
+--- ask
+alter type Status drop value 'e'
+--- refuse does_not_fit
+misfits Item 1 @i2
+--- ask
+alter type Status drop value 'c'
+--- refuse choice_in_use
+--- ask
+alter type Status drop value 'd'
+--- refuse choice_in_check
+--- ask
+alter type Status rename value 'd' to 'g'
+--- refuse choice_in_check
+--- ask
+alter type Status drop value 'f'
+--- changed 0
+--- after
+
+=== A choice goes that two tables have in their rows
+why: Neither a in Zoo nor a in Ant fits any more. Zoo was made first, so the refusal is about its rows. That's so even if the request names Ant and not Zoo, or gives Zoo a new name. Without Zoo's a, it's about Ant.
+reading: enum-types, first-problem
+--- schema
+create type Kind as enum ('a', 'b');
+create table Zoo (n int, k Kind);
+create table Ant (n int, k Kind)
+--- rows
+table Zoo n k
+z1 [1, "a"]
+z2 [2, "b"]
+z3 [3, "a"]
+table Ant n k
+a1 [1, "a"]
+--- ask
+alter type Kind drop value 'a'
+--- refuse does_not_fit
+misfits Zoo 2 @z1 @z3
+--- ask
+alter table Ant add column m int optional;
+alter type Kind drop value 'a'
+--- refuse does_not_fit
+misfits Zoo 2 @z1 @z3
+--- ask
+alter type Kind drop value 'a';
+alter table Zoo rename to Bee
+--- refuse does_not_fit
+misfits Bee 2 @z1 @z3
+--- ask
+update Zoo set k = 'b' where true;
+alter type Kind drop value 'a'
+--- refuse does_not_fit
+misfits Ant 1 @a1
+
+=== Making, renaming and dropping an enum type
+why: A new table and a new field can use the type in the same request. After it's renamed, only the new name works. It can go once nothing uses it.
+reading: enum-types
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+a [1]
+--- ask
+create type Size as enum ('small', 'big');
+alter table Item add column size Size default 'big';
+create table Box (size Size);
+insert into Box set size = 'small'
+--- changed 1
+--- after
+~ table Item (n int, size enum('small', 'big'))
+~ a {"size": "big"}
++ table Box (size enum('small', 'big'))
++ Box {"size": "small"}
+--- ask
+alter type Size rename to Width;
+alter type Width add value 'huge';
+insert into Box set size = 'huge'
+--- changed 1
+--- after
+~ table Box (size enum('small', 'big', 'huge'))
++ Box {"size": "huge"}
+--- ask
+create table Other (size Size)
+--- refuse syntax
+--- ask
+drop type Size
+--- refuse unknown_type
+--- ask
+drop type Width
+--- refuse type_in_use
+--- ask
+drop table Box with data;
+alter table Item drop column size with data;
+drop type Width
+--- changed 0
+--- after
+- table Box
+~ table Item (n int)
+
+=== An enum type can't be called by
+why: With such a type, `named by optional` in create table could be a field called named, or say that the table is named by its field optional. So the name is taken, in any mix of capitals. Tables and fields can still be called by, and so can a choice.
+reading: enum-types, named-by-words
+--- schema
+create type Status as enum ('by');
+create table Item (n int, optional text optional, named by optional)
+--- ask
+create type by as enum ('a')
+--- refuse reserved_name
+--- ask
+create type By as enum ('a')
+--- refuse reserved_name
+--- ask
+alter type Status rename to by
+--- refuse reserved_name
+--- ask
+create type State as enum ('a');
+alter type State rename to BY
+--- refuse reserved_name
+--- ask
+create table by (named Status, by int, named by by)
+--- changed 0
+--- after
++ table by
+--- ask
+insert into by set named = 'by', by = 1
+--- changed 1
+--- after
++ by {"named": "by", "by": 1}
+
+=== An enum type's name and choices
+why: The name has to be free and can't be a type the language has, in any mix of capitals. The choices follow the rules that a field's own list has.
+reading: enum-types, last-one
+--- schema
+create type Status as enum ('open');
+create table Item (n int)
+--- ask
+create type Status as enum ('x')
+--- refuse duplicate_name
+--- ask
+create type Text as enum ('x')
+--- refuse reserved_name
+--- ask
+create type Other as enum ('x', 'x')
+--- refuse duplicate_name
+--- ask
+create type Other as enum ()
+--- refuse syntax
+--- ask
+alter type Status rename to enum
+--- refuse reserved_name
+--- ask
+alter type Status add value 'open'
+--- refuse duplicate_name
+--- ask
+alter type Status drop value 'open'
+--- refuse bad_rule
+--- ask
+alter type Status drop value 'shut'
+--- refuse unknown_choice
+--- ask
+alter type Nothing add value 'x'
+--- refuse unknown_type
+--- ask
+alter table Item add column status Nothing optional
+--- refuse syntax
+
+=== A check uses every word and every quoted text in it
+why: The check on d has the word date in it, so it counts as using the field called date, although it doesn't read it. The check on t has 'a' in it, and that counts as the choice a of s too. Nothing holds on to 'b', and the check on name has the word day in quotes, which isn't a word in the check. Other has no checks, so its own a can go. But Kind is for both tables, so the check in Item holds on to its choice. Once a check goes, what it used can go.
+reading: words-in-checks
+--- schema
+create type Kind as enum ('x', 'it''s');
+create table Other (n int, s enum('a', 'b', 'c'), k Kind);
+create table Item (n int, date int, day int, d date, s enum('a', 'b', 'c'), t text, name text, k Kind, check (d > date '2020-01-01'), check (t != 'a' and t != 'it''s'), check (name != 'day'))
+--- ask
+alter table Item drop column date
+--- refuse field_in_use
+--- ask
+alter table Item rename column date to size
+--- refuse field_in_use
+--- ask
+alter table Item alter column s drop value 'a'
+--- refuse choice_in_check
+--- ask
+alter table Item alter column s rename value 'a' to 'z'
+--- refuse choice_in_check
+--- ask
+alter table Item alter column s type enum('b', 'c')
+--- refuse choice_in_check
+--- ask
+alter type Kind drop value 'it''s'
+--- refuse choice_in_check
+--- ask
+alter table Item alter column s drop value 'b', drop column day;
+alter table Other alter column s drop value 'a'
+--- changed 0
+--- after
+~ table Item (n int, date int, d date, s enum('a', 'c'), t text, name text, k enum('x', 'it''s'))
+~ table Other (n int, s enum('b', 'c'), k enum('x', 'it''s'))
+--- ask
+alter table Item drop check (d > date '2020-01-01'), drop column date, drop check (t != 'a' and t != 'it''s'), alter column s rename value 'a' to 'z';
+alter type Kind drop value 'it''s'
+--- changed 0
+--- after
+~ table Item (n int, d date, s enum('z', 'c'), t text, name text, k enum('x'))
+~ table Other (n int, s enum('b', 'c'), k enum('x'))
+
+=== A table and an enum type can't share a name
+why: Status is a type and Shop is a table, and each of these would give one name to both. Once a name is free, the other kind can have it, even in the same list.
+reading: shared-names
+--- schema
+create type Status as enum ('a');
+create table Shop (n int);
+create table Item (n int)
+--- ask
+create table Status (n int)
+--- refuse duplicate_name
+--- ask
+create type Shop as enum ('x')
+--- refuse duplicate_name
+--- ask
+alter table Shop rename to Status
+--- refuse duplicate_name
+--- ask
+alter type Status rename to Shop
+--- refuse duplicate_name
+--- ask
+create type Mood as enum ('x');
+create table Mood (n int)
+--- refuse duplicate_name
+--- ask
+create table Mood (n int);
+create type Mood as enum ('x')
+--- refuse duplicate_name
+--- ask
+drop type Status;
+create table Status (n int);
+alter table Shop rename to Store;
+create type Shop as enum ('x')
+--- changed 0
+--- after
++ table Status (n int)
+~ table Shop to Store
+
+=== An enum keeps at least one choice
+why: Status has only one choice, and so has s. A read ends the list, so a new choice after it is too late.
+reading: last-one, structure-list
+--- schema
+create type Status as enum ('a');
+create table Item (n int, s enum('x') optional)
+--- ask
+alter type Status drop value 'a'
+--- refuse bad_rule
+--- ask
+alter type Status drop value 'a';
+select n from Item;
+alter type Status add value 'b'
+--- refuse bad_rule
+--- ask
+alter table Item alter column s drop value 'x'
+--- refuse bad_rule
+--- ask
+alter table Item alter column s drop value 'x', alter column n set default 1
+--- refuse bad_rule
+
+=== An enum type can go after its only choice
+why: The list ends without Status, so it doesn't matter that Status had no choices.
+reading: last-one, structure-list
+--- schema
+create type Status as enum ('a');
+create table Item (n int)
+--- ask
+alter type Status drop value 'a';
+drop type Status
+--- changed 0
+--- after
+--- ask
+create type Status as enum ('b')
+--- changed 0
+--- after
+
+=== An enum's only choice can be replaced
+why: Nothing has a in s or in own, so nothing is lost when a goes and b comes. If a row has it, it doesn't fit any more. A rename is what keeps the rows.
+reading: last-one, structure-list, dropped-choice
+--- schema
+create type Status as enum ('a');
+create table Item (n int, s Status optional, own enum('a') optional)
+--- rows
+table Item n s own
+x [1, null, null]
+--- ask
+alter type Status drop value 'a';
+alter type Status add value 'b'
+--- changed 0
+--- after
+~ table Item (n int, s enum('b') optional, own enum('a') optional)
+--- ask
+alter table Item alter column own drop value 'a', alter column own add value 'b';
+update Item set s = 'b', own = 'b' where n = 1
+--- changed 1
+--- after
+~ table Item (n int, s enum('b') optional, own enum('b') optional)
+~ x {"s": "b", "own": "b"}
+--- ask
+alter type Status drop value 'b';
+alter type Status add value 'c'
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column own drop value 'b', alter column own add value 'c'
+--- refuse does_not_fit
+misfits Item 1 @x
+
+# Unique rules
+
+=== A new unique rule looks at the saved rows
+why: x and z both have 5. y is missing, and so is w, and missing values never clash. After z changes, everything is different, and a second 5 is refused.
+--- schema
+create table Item (n int, c int optional)
+--- rows
+table Item n c
+x [1, 5]
+y [2, null]
+z [3, 5]
+w [4, null]
+--- ask
+alter table Item add unique (c)
+--- refuse unique_clash
+misfits Item 1 @x+@z
+--- ask
+update Item set c = 6 where n = 3;
+alter table Item add unique (c)
+--- changed 1
+--- after
+~ z {"c": 6}
+--- ask
+insert into Item set n = 5, c = 5
+--- refuse unique_clash
+--- ask
+insert into Item set n = 5
+--- changed 1
+--- after
++ Item {"n": 5, "c": null}
+
+=== Each repeat is listed beside the first row that has its values
+why: 5 is in a, c and e. 7 is in b and d. The first 5 is a, and c and e repeat it. The first 7 is b, and d repeats it. That's three rows that repeat, sorted by the first one.
+--- schema
+create table Item (n int, c int)
+--- rows
+table Item n c
+a [1, 5]
+b [2, 7]
+c [3, 5]
+d [4, 7]
+e [5, 5]
+f [6, 9]
+--- ask
+alter table Item add unique (c)
+--- refuse unique_clash
+misfits Item 3 @a+@c @a+@e @b+@d
+
+=== A new unique rule sees rows from the same request
+why: One 5 is saved and the request adds another, so they clash before the rule is even there. The other way round, the rule comes first and the insert breaks it.
+reading: structure-in-turn
+--- schema
+create table Item (n int, c int)
+--- rows
+table Item n c
+x [1, 5]
+--- ask
+insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 2, c = 5;
+alter table Item add unique (c)
+--- refuse unique_clash
+misfits Item 1 @x+019b0000-0000-7000-8000-0000000000bb
+--- ask
+alter table Item add unique (c);
+insert into Item set n = 2, c = 5
+--- refuse unique_clash
+misfits none
+--- ask
+insert into Item set n = 2, c = 5;
+delete from Item where n = 1;
+alter table Item add unique (c)
+--- changed 2
+--- after
+- x
++ Item {"n": 2, "c": 5}
+
+=== A new unique rule can't wait for a later statement
+why: The two rows clash when the rule is added. The delete that would fix it comes too late.
+reading: structure-in-turn
+--- schema
+create table Item (n int, c int)
+--- rows
+table Item n c
+x [1, 5]
+y [2, 5]
+--- ask
+alter table Item add unique (c);
+delete from Item where n = 2
+--- refuse unique_clash
+misfits Item 1 @x+@y
+
+=== A unique rule on several fields
+why: x and y share a, and y and z share b, but no two rows share both. The missing b in w and v means they never clash, even though both have a = 9.
+--- schema
+create table Item (n int, a int, b int optional)
+--- rows
+table Item n a b
+x [1, 1, 1]
+y [2, 1, 2]
+z [3, 2, 2]
+w [4, 9, null]
+v [5, 9, null]
+--- ask
+alter table Item add unique (a)
+--- refuse unique_clash
+misfits Item 2 @x+@y @w+@v
+--- ask
+alter table Item add unique (a, b)
+--- changed 0
+--- after
+--- ask
+insert into Item set n = 6, a = 1, b = 2
+--- refuse unique_clash
+--- ask
+alter table Item add unique (b, a)
+--- refuse bad_rule
+--- ask
+insert into Item set n = 6, a = 2, b = 1
+--- changed 1
+--- after
++ Item {"n": 6, "a": 2, "b": 1}
+
+=== A unique rule can go by its fields or by its name
+why: The rule on (a, b) goes when it's called (b, a), because that's the same rule. After it goes, the same pair can be saved again. The named one goes by its name.
+reading: rule-names, drop-nothing
+--- schema
+create table Item (a int, b int, unique (a, b))
+--- rows
+table Item a b
+x [1, 2]
+--- ask
+alter table Item drop unique (a)
+--- refuse unknown_rule
+--- ask
+alter table Item drop unique (b, a);
+insert into Item set a = 1, b = 2
+--- changed 1
+--- after
++ Item y {"a": 1, "b": 2}
+--- ask
+delete from Item where true;
+alter table Item add constraint once unique (a);
+insert into Item set a = 1, b = 1;
+insert into Item set a = 1, b = 2
+--- refuse unique_clash
+misfits none
+--- ask
+delete from Item where true;
+alter table Item add constraint once unique (a), drop constraint once;
+insert into Item set a = 1, b = 1;
+insert into Item set a = 1, b = 2
+--- changed 4
+--- after
+- x
+- y
++ Item {"a": 1, "b": 1}
++ Item {"a": 1, "b": 2}
+--- ask
+alter table Item drop constraint once
+--- refuse unknown_rule
+
+=== Dropping a unique rule forgives what came before it
+why: The two 5s only clash while the rule stands, and rules are looked at when the request ends.
+reading: row-rules-now
+--- schema
+create table Item (n int, c int unique)
+--- rows
+table Item n c
+x [1, 5]
+--- ask
+insert into Item set n = 2, c = 5;
+alter table Item drop unique (c)
+--- changed 1
+--- after
++ Item {"n": 2, "c": 5}
+
+=== A rule's name
+why: A name is taken once in each table, whichever kind of rule has it. Another table can use it too. Naming a rule that's already there doesn't make it a different one.
+reading: rule-names, table-rules
+--- schema
+create table Item (a int, b int, unique (a));
+create table Other (a int)
+--- ask
+alter table Item add constraint r check (a > 0);
+alter table Other add constraint r check (a > 0)
+--- changed 0
+--- after
+--- ask
+alter table Item add constraint r unique (b)
+--- refuse duplicate_name
+--- ask
+alter table Item add constraint once unique (a)
+--- refuse bad_rule
+--- ask
+alter table Item add constraint positive check (a > 0)
+--- refuse bad_rule
+--- ask
+alter table Item add constraint unique unique (b)
+--- refuse reserved_name
+
+# Checks
+
+=== A named rule follows its field's new name
+why: pair is about a and b, and then about c and b. Dropping it by its name takes the right rule away, so a repeat is allowed.
+reading: rename-follows, rule-names
+--- schema
+create table Item (a int, b int)
+--- rows
+table Item a b
+x [1, 2]
+--- ask
+alter table Item add constraint pair unique (a, b), rename column a to c;
+insert into Item set c = 1, b = 2
+--- refuse unique_clash
+misfits none
+--- ask
+alter table Item add constraint pair unique (a, b), rename column a to c, drop constraint pair;
+insert into Item set c = 1, b = 2
+--- changed 1
+--- after
+~ table Item (c int, b int)
+~ x {"c": 1}
++ Item {"c": 1, "b": 2}
+
+
+=== A new check looks at the saved rows
+why: 5 and 0 are the two sides. 0 > 0 is false, so z breaks the rule. y is missing, which is unknown, and only a definite false fails.
+--- schema
+create table Item (n int, c int optional)
+--- rows
+table Item n c
+x [1, 5]
+y [2, null]
+z [3, 0]
+--- ask
+alter table Item add check (c > 0)
+--- refuse check_failed
+misfits Item 1 @z
+--- ask
+alter table Item add check (c >= 0)
+--- changed 0
+--- after
+--- ask
+insert into Item set n = 4, c = -1
+--- refuse check_failed
+--- ask
+insert into Item set n = 4
+--- changed 1
+--- after
++ Item {"n": 4, "c": null}
+
+=== A check that can't be worked out for a saved row
+why: In Zero, x and z divide by 0, and y is 10 / 5 = 2, which is fine. In Clear, p divides by 0 and q is 10 / 20 = 0.5, which clearly isn't over 1, so the refusal is about q alone. In Two, 1 / 3 and 2 / 3 have no exact decimal and 1 / 0 is another reason. The lowest row is 1 / 3, so it's that one, for two rows. A missing number is unknown, and that passes.
+reading: clear-no-first, structure-in-turn
+--- schema
+create table Zero (a int, b int optional);
+create table Clear (a int, b int);
+create table Two (a int, b int)
+--- rows
+table Zero a b
+x [10, 0]
+y [10, 5]
+z [1, 0]
+u [1, null]
+table Clear a b
+p [10, 0]
+q [10, 20]
+table Two a b
+r [1, 3]
+s [1, 0]
+t [2, 3]
+--- ask
+alter table Zero add check (a / b > 1)
+--- refuse divide_by_zero
+misfits Zero 2 @x @z
+--- ask
+alter table Clear add check (a / b > 1)
+--- refuse check_failed
+misfits Clear 1 @q
+--- ask
+alter table Two add check (a / b > 1)
+--- refuse inexact
+misfits Two 2 @r @t
+--- ask
+alter table Zero add column c int default 0 check (a / c > 1)
+--- refuse divide_by_zero
+misfits Zero 4 @x @y @z @u
+--- ask
+update Zero set b = 1 where b = 0;
+alter table Zero add check (a / b >= 1)
+--- changed 2
+--- after
+~ x {"b": 1}
+~ z {"b": 1}
+
+=== A refusal uses the name the table has by then
+why: The rows are judged by where the list ends up, so it's about Thing, wherever the new name is given. Nothing is kept, so each request finds Item again.
+reading: names-at-the-end, structure-list
+--- schema
+create table Item (n int, c int optional)
+--- rows
+table Item n c
+x [1, null]
+y [2, 5]
+--- ask
+alter table Item rename to Thing, alter column c drop optional
+--- refuse does_not_fit
+misfits Thing 1 @x
+--- ask
+alter table Item rename to Thing; alter table Thing add check (c > 5)
+--- refuse check_failed
+misfits Thing 1 @y
+--- ask
+alter table Item alter column c drop optional, rename to Thing
+--- refuse does_not_fit
+misfits Thing 1 @x
+--- ask
+alter table Item alter column c drop optional;
+select n from Item where n = 1;
+alter table Item rename to Thing
+--- refuse does_not_fit
+misfits Item 1 @x
+
+=== A new check sees rows from the same request
+why: The saved row is fine. The one the request adds breaks the rule, whichever side of the change it's on.
+--- schema
+create table Item (n int, c int)
+--- rows
+table Item n c
+x [1, 5]
+--- ask
+insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 2, c = -5;
+alter table Item add check (c > 0)
+--- refuse check_failed
+misfits Item 1 019b0000-0000-7000-8000-0000000000bb
+--- ask
+alter table Item add check (c > 0);
+insert into Item set n = 2, c = -5
+--- refuse check_failed
+misfits none
+
+=== A check can go by its words or by its name
+why: Spaces, and brackets that change nothing, don't make another check. Once each is gone, a value it stopped can be saved.
+reading: rule-names, table-rules, drop-nothing
+--- schema
+create table Item (a int, b int, check (a < b))
+--- ask
+alter table Item drop check (b > a)
+--- refuse unknown_rule
+--- ask
+alter table Item drop check ((a<b)), add constraint low check (a > 0);
+insert into Item set a = 5, b = 1
+--- changed 1
+--- after
++ Item {"a": 5, "b": 1}
+--- ask
+insert into Item set a = 0, b = 1
+--- refuse check_failed
+--- ask
+alter table Item drop constraint low;
+insert into Item set a = 0, b = 1
+--- changed 1
+--- after
++ Item {"a": 0, "b": 1}
+--- ask
+alter table Item add check (nope > 1)
+--- refuse unknown_field
+--- ask
+alter table Item add check (a + 1)
+--- refuse type_mismatch
+
+=== A new check makes cheapest work
+why: cheapest needs a cost that can't go below zero, and before the change nothing says so. The one trip costs 5.
+reading: cost-rule
+--- schema
+create table Place (name text);
+create table Trip (a references Place, b references Place, cost int, from a to b)
+--- rows
+table Place name
+p ["p"]
+q ["q"]
+table Trip a b cost
+t ["@p", "@q", 5]
+--- ask
+select hops from cheapest(Trip, cost)
+--- refuse bad_cost
+--- ask
+alter table Trip add check (cost >= 0);
+select first.cost as cost from cheapest(Trip, cost)
+--- answer
+{"cost": "int"}
+[5]
+--- changed 0
+--- after
+
+# Ends
+
+=== An ordinary table becomes a link, and stops being one
+why: The decided example. The two trips make a route of two steps, from A to C. Nothing about the rows changes.
+--- schema
+create table Place (name text);
+create table Trip (n int, a references Place, b references Place)
+--- rows
+table Place name
+p ["A"]
+q ["B"]
+r ["C"]
+table Trip n a b
+t [1, "@p", "@q"]
+u [2, "@q", "@r"]
+--- ask
+select hops from paths(Trip, 2)
+--- refuse bad_ends
+--- ask
+alter table Trip add from a to b;
+select start.name as a, end.name as b from paths(Trip, 2)
+--- answer
+{"a": "text", "b": "text"}
+["A", "C"]
+--- changed 0
+--- after
+--- ask
+alter table Trip add from b to a
+--- refuse bad_ends
+--- ask
+alter table Trip drop from b to a
+--- refuse bad_ends
+--- ask
+alter table Trip drop from a to b, add from b to a;
+select start.name as a, end.name as b from paths(Trip, 2)
+--- answer
+{"a": "text", "b": "text"}
+["C", "A"]
+--- changed 0
+--- after
+--- ask
+alter table Trip drop from b to a;
+select hops from paths(Trip, 2)
+--- refuse bad_ends
+
+=== Ends have to be required references to one table each
+why: n isn't a reference, maybe is optional and any can be in two tables. Making an end optional, or letting it reach a second table, would break the link that's there.
+reading: ends-rules, one-reference-end
+--- schema
+create table Place (name text);
+create table Town (name text);
+create table Trip (n int, a references Place, b references Place, maybe references Place optional, any references Place | Town)
+--- ask
+alter table Trip add from a to n
+--- refuse bad_ends
+--- ask
+alter table Trip add from a to maybe
+--- refuse bad_ends
+--- ask
+alter table Trip add from any to a
+--- refuse bad_ends
+--- ask
+alter table Trip add from a to a
+--- refuse bad_ends
+--- ask
+alter table Trip add from a to nope
+--- refuse unknown_field
+--- ask
+alter table Trip add from a to b;
+alter table Trip alter column a set optional
+--- refuse bad_ends
+--- ask
+alter table Trip add from a to b;
+alter table Trip alter column b type references Place | Town
+--- refuse bad_ends
+--- ask
+alter table Trip add from a to b;
+alter table Trip alter column b type references Town
+--- changed 0
+--- after
+~ table Trip (n int, a references Place, b references Town, maybe references Place optional, any references Place | Town)
+
+=== A link that starts going both ways makes two orders one pair
+why: t is p and q, and u is q and p. One way they're two different pairs, so the unique rule was fine. Both ways they're the same pair. Without u it works, and then the other order is refused.
+reading: both-ways-later, two-way-unique
+--- schema
+create table Person (name text);
+create table Knows (n int, a references Person, b references Person, unique (a, b))
+--- rows
+table Person name
+p ["Ana"]
+q ["Ben"]
+table Knows n a b
+t [1, "@p", "@q"]
+u [2, "@q", "@p"]
+--- ask
+alter table Knows add between a and b
+--- refuse unique_clash
+misfits Knows 1 @t+@u
+--- ask
+delete from Knows where n = 2;
+alter table Knows add between a and b inverse friends;
+select name, list(name from friends) as friends from Person order by name
+--- answer
+{"name": "text", "friends": "list(text)"}
+["Ana", ["Ben"]]
+["Ben", ["Ana"]]
+--- changed 1
+--- after
+- u
+--- ask
+insert into Knows set n = 3, a = one(Person where name = 'Ben'), b = one(Person where name = 'Ana')
+--- refuse unique_clash
+--- ask
+alter table Knows drop between a and b;
+insert into Knows set n = 3, a = one(Person where name = 'Ben'), b = one(Person where name = 'Ana')
+--- changed 1
+--- after
++ Knows {"n": 3, "a": "@q", "b": "@p"}
+--- ask
+select count(friends) as n from Person
+--- refuse unknown_field
+
+=== A new unique rule on a two-way link looks at both orders
+why: t and u are the same pair in opposite orders, so they clash. t and v differ, because v has another place. w is Ana with herself, which nothing repeats.
+reading: two-way-unique
+--- schema
+create table Person (name text);
+create table Knows (n int, a references Person, b references Person, place text optional, between a and b)
+--- rows
+table Person name
+p ["Ana"]
+q ["Ben"]
+table Knows n a b place
+t [1, "@p", "@q", "x"]
+u [2, "@q", "@p", "x"]
+v [3, "@q", "@p", "y"]
+w [4, "@p", "@p", "x"]
+z [5, "@p", "@q", null]
+--- ask
+alter table Knows add unique (a, b, place)
+--- refuse unique_clash
+misfits Knows 1 @t+@u
+--- ask
+delete one from Knows where n = 2;
+alter table Knows add unique (a, b, place)
+--- changed 1
+--- after
+- u
+--- ask
+insert into Knows set n = 6, a = one(Person where name = 'Ana'), b = one(Person where name = 'Ben'), place = 'y'
+--- refuse unique_clash
+
+=== A two-way link can't have a unique rule on one end
+why: Nobody can tell which end is a, so a rule about a alone would mean something nobody can see. It doesn't matter which comes first, the rule or the ends.
+reading: two-way-unique, both-ways-later
+--- schema
+create table Person (name text);
+create table Knows (n int, a references Person, b references Person, between a and b);
+create table Likes (n int, a references Person, b references Person unique)
+--- ask
+alter table Knows add unique (a)
+--- refuse one_end_unique
+--- ask
+alter table Knows add unique (n, b)
+--- refuse one_end_unique
+--- ask
+alter table Likes add between a and b
+--- refuse one_end_unique
+--- ask
+alter table Knows add unique (n), add unique (n, a, b)
+--- changed 0
+--- after
+--- ask
+alter table Likes add from a to b
+--- changed 0
+--- after
+
+=== Dropping the ends has to say which way they go
+why: A pair that goes both ways is the same in either order. A link from a to b doesn't go both ways, and a link that does isn't from one to the other.
+reading: rule-names
+--- schema
+create table Person (name text);
+create table Knows (a references Person, b references Person, between a and b);
+create table Follows (a references Person, b references Person, from a to b)
+--- ask
+alter table Knows drop from a to b
+--- refuse bad_ends
+--- ask
+alter table Follows drop between a and b
+--- refuse bad_ends
+--- ask
+alter table Knows drop between b and a, add from a to b
+--- changed 0
+--- after
+
+
+=== The name of a two-way link's pair
+why: The pair has no name at first. Then it's friends, then pals. Ana and Ben know each other, so each has one. A way back from one end alone is refused.
+--- schema
+create table Person (name text);
+create table Knows (n int, a references Person, b references Person, between a and b);
+create table Trip (n int, a references Person, b references Person, from a to b)
+--- rows
+table Person name
+p ["Ana"]
+q ["Ben"]
+table Knows n a b
+t [1, "@p", "@q"]
+--- ask
+alter table Knows set inverse friends;
+select name, count(friends) as n from Person order by name
+--- answer
+{"name": "text", "n": "int"}
+["Ana", 1]
+["Ben", 1]
+--- changed 0
+--- after
+--- ask
+alter table Knows set inverse pals;
+select count(*) as n from Person where exists(friends)
+--- refuse unknown_table
+--- ask
+alter table Knows set inverse name
+--- refuse duplicate_name
+--- ask
+alter table Knows drop inverse;
+select count(*) as n from Person where exists(friends)
+--- refuse unknown_table
+--- ask
+alter table Knows alter column a set inverse out
+--- refuse end_inverse
+--- ask
+alter table Trip set inverse friends
+--- refuse bad_ends
+
+=== A link that starts going both ways can't keep a way back from one end
+why: out would miss the links that are saved the other way round. Once it's dropped, the pair can have a name.
+reading: two-way-ends
+--- schema
+create table Person (name text);
+create table Knows (n int, a references Person inverse out, b references Person)
+--- ask
+alter table Knows add between a and b
+--- refuse end_inverse
+--- ask
+alter table Knows alter column a drop inverse, add between a and b inverse out
+--- changed 0
+--- after
+
+=== The field a table is named by
+why: It only changes messages, so all a question can see is that the field is in use. A table has one at most. Dropping it frees the field, and has to name the right one.
+reading: named-by-words
+--- schema
+create table Shop (name text, code int, extra json optional)
+--- ask
+alter table Shop add named by nope
+--- refuse unknown_field
+--- ask
+alter table Shop add named by name;
+alter table Shop drop column name
+--- refuse field_in_use
+--- ask
+alter table Shop add named by name, add named by code
+--- refuse bad_rule
+--- ask
+alter table Shop add named by name, drop named by code
+--- refuse bad_rule
+--- ask
+alter table Shop drop named by code
+--- refuse bad_rule
+--- ask
+alter table Shop add named by id
+--- refuse bad_rule
+--- ask
+alter table Shop add named by name, rename column name to title, drop named by title, drop column title
+--- changed 0
+--- after
+~ table Shop (code int, extra json optional)
+
+=== Create table can say what a table is named by
+why: Any field will do, even an optional one or JSON. A table still has one at most, and it still keeps the field from going.
+reading: named-by-words
+--- schema
+create table Note (n int, one text optional, named by one);
+create table Doc (named by body, n int, body json)
+--- ask
+alter table Note drop column one
+--- refuse field_in_use
+--- ask
+alter table Doc drop column body
+--- refuse field_in_use
+--- ask
+alter table Note add named by n
+--- refuse bad_rule
+--- ask
+create table New (n int, named by nope)
+--- refuse unknown_field
+--- ask
+create table New (n int, named by id)
+--- refuse bad_rule
+--- ask
+create table New (n int, m int, named by n, named by m)
+--- refuse bad_rule
+--- ask
+create table New (named by n)
+--- refuse syntax
+--- ask
+alter table Doc drop named by body, add named by n, drop column body
+--- changed 0
+--- after
+~ table Doc (n int)
+--- ask
+create table New (extra json);
+alter table New add named by extra
+--- changed 0
+--- after
++ table New (extra json)
+
+# Whole tables
+
+=== Dropping a table loses data, so it has to be said
+why: Shop has a row, and Empty has none. A row that the request added counts, and one that it deleted doesn't.
+--- schema
+create table Shop (name text);
+create table Empty (n int)
+--- rows
+table Shop name
+p ["p"]
+--- ask
+drop table Shop
+--- refuse loses_data
+--- ask
+drop table Empty
+--- changed 0
+--- after
+- table Empty
+--- ask
+delete from Shop where true;
+drop table Shop
+--- changed 1
+--- after
+- table Shop
+--- ask
+drop table Shop
+--- refuse unknown_table
+--- ask
+create table New (n int);
+insert into New set n = 1;
+drop table New
+--- refuse loses_data
+--- ask
+create table New (n int);
+insert into New set n = 1;
+drop table New with data
+--- changed 1
+--- after
+
+=== A delete is still blocked after the structure changes
+why: c points at the deleted post. That's a blocked delete, and not a row that was never there, even if the table is renamed or another one is dropped before the request ends.
+--- schema
+create table Post (n int);
+create table Comment (post references Post);
+create table Other (n int)
+--- rows
+table Post n
+p [1]
+table Comment post
+c ["@p"]
+--- ask
+delete from Post where n = 1;
+alter table Post rename to Page
+--- refuse delete_blocked
+blocked by Comment.post 1
+--- ask
+delete from Post where n = 1;
+drop table Other
+--- refuse delete_blocked
+blocked by Comment.post 1
+
+
+=== A table that another one points at
+why: Item.at can point at Shop, even though no row does. With data is about rows, so it doesn't help. A table that only points at itself is free to go.
+--- schema
+create table Shop (name text);
+create table Item (n int, at references Shop optional inverse items);
+create table Tree (n int, up references Tree optional)
+--- rows
+table Shop name
+p ["p"]
+table Tree n up
+t [1, null]
+v [2, "@t"]
+--- ask
+drop table Shop with data
+--- refuse table_in_use
+--- ask
+drop table Tree with data
+--- changed 0
+--- after
+- table Tree
+--- ask
+alter table Item drop column at;
+drop table Shop with data
+--- changed 0
+--- after
+~ table Item (n int)
+- table Shop
+
+=== One list can drop two tables that need each other
+why: Item points at Shop. In either order, both are gone when the list ends. An insert between them ends the list, and Item is still there then.
+reading: structure-list
+--- schema
+create table Shop (name text);
+create table Item (n int, at references Shop);
+create table Free (n int)
+--- rows
+table Shop name
+p ["p"]
+table Item n at
+x [1, "@p"]
+--- ask
+drop table Shop with data;
+insert into Free set n = 1;
+drop table Item with data
+--- refuse table_in_use
+--- ask
+drop table Shop with data;
+drop table Item with data;
+insert into Free set n = 1
+--- changed 1
+--- after
+- table Shop
+- table Item
++ Free {"n": 1}
+
+=== Two tables that point at each other can both go
+why: Neither can go first on its own, so this only works because one list drops both. Dropping one of them alone is refused.
+reading: structure-list
+--- schema
+create table Hen (n int, first references Egg optional);
+create table Egg (n int, hen references Hen optional)
+--- ask
+drop table Hen
+--- refuse table_in_use
+--- ask
+drop table Hen; drop table Egg
+--- changed 0
+--- after
+- table Hen
+- table Egg
+
+=== A table can go before the fields that point at it
+why: Every field that points at Shop has to be gone, or point somewhere else, once the list ends. The order doesn't matter. y points at the shop, so it's lost if at goes, and it doesn't fit if at stays.
+reading: structure-list
+--- schema
+create table Shop (name text);
+create table Bin (name text);
+create table Item (n int, at references Shop optional inverse items);
+create table Free (n int, at references Shop | Bin optional)
+--- rows
+table Shop name
+p ["p"]
+table Bin name
+b ["b"]
+table Item n at
+x [1, null]
+y [2, "@p"]
+table Free n at
+f [1, "@b"]
+--- ask
+drop table Shop with data;
+alter table Free alter column at type references Bin
+--- refuse table_in_use
+--- ask
+drop table Shop with data;
+alter table Item drop column at with data
+--- refuse table_in_use
+--- ask
+drop table Shop with data;
+alter table Item drop column at;
+alter table Free alter column at type references Bin
+--- refuse loses_data
+--- ask
+drop table Shop;
+alter table Item drop column at with data;
+alter table Free alter column at type references Bin
+--- refuse loses_data
+--- ask
+drop table Shop with data;
+alter table Item alter column at type references Bin;
+alter table Free alter column at type references Bin
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+drop table Shop with data;
+select n from Item;
+alter table Item drop column at with data;
+alter table Free alter column at type references Bin
+--- refuse table_in_use
+--- ask
+drop table Shop with data;
+alter table Item drop column at with data;
+alter table Free alter column at type references Bin;
+alter table Bin add column items int optional
+--- changed 0
+--- after
+- table Shop
+~ table Item (n int)
+~ table Free (n int, at references Bin optional)
+~ f {"at": "@b"}
+~ table Bin (name text, items int optional)
+~ b {"items": null}
+
+=== Another table with a dropped one's name doesn't take its place
+why: The new Shop is a different table. Item.at still means the old one until its type changes, and then no link is left to turn over. The way back keeps its name.
+reading: structure-list
+--- schema
+create table Shop (name text);
+create table Item (n int, at references Shop optional inverse items)
+--- rows
+table Shop name
+p ["p"]
+table Item n at
+x [1, null]
+--- ask
+drop table Shop with data;
+create table Shop (name text)
+--- refuse table_in_use
+--- ask
+drop table Shop with data;
+create table Shop (name text);
+alter table Item alter column at type references Shop;
+insert into Shop set name = 'new'
+--- changed 1
+--- after
+- p
++ Shop q {"name": "new"}
+--- ask
+update Item set at = one(Shop where name = 'new') where true;
+select name, count(items) as items from Shop
+--- answer
+{"name": "text", "items": "int"}
+["new", 1]
+--- changed 1
+--- after
+~ x {"at": "@q"}
+
+=== The change that drops a table is to blame for its links
+why: at loses its links when Shop goes, and n loses its value later. So the first problem is about at, even though n was made first. When n changes type before Shop goes, it's about n.
+reading: structure-list
+--- schema
+create table Shop (name text);
+create table Bin (name text);
+create table Item (n decimal(2), at references Shop optional)
+--- rows
+table Shop name
+p ["p"]
+table Item n at
+x ["1.50", null]
+y ["2.00", "@p"]
+--- ask
+drop table Shop with data;
+alter table Item alter column n type int, alter column at type references Bin
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column n type int;
+drop table Shop with data;
+alter table Item alter column at type references Bin
+--- refuse does_not_fit
+misfits Item 1 @x
+
+=== A type can go before the fields that use it
+why: Once the list ends, no field can still use Size. A field that lists its own choices by then keeps the ones that are still there. Another type with the same name is a different one.
+reading: structure-list
+--- schema
+create type Size as enum ('small', 'big');
+create table Box (n int, size Size);
+create table Bag (n int, size Size optional)
+--- rows
+table Box n size
+x [1, "small"]
+y [2, "big"]
+--- ask
+drop type Size;
+alter table Bag drop column size
+--- refuse type_in_use
+--- ask
+drop type Size;
+create type Size as enum ('small', 'big');
+alter table Bag drop column size
+--- refuse type_in_use
+--- ask
+drop type Size;
+alter table Bag drop column size;
+alter table Box drop column size
+--- refuse loses_data
+--- ask
+drop type Size;
+select n from Box;
+drop table Bag;
+drop table Box with data
+--- refuse type_in_use
+--- ask
+drop type Size;
+drop table Bag;
+alter table Box alter column size type enum('big')
+--- refuse does_not_fit
+misfits Box 1 @x
+--- ask
+drop type Size;
+drop table Bag;
+alter table Box alter column size type enum('big', 'small');
+select n from Box order by size
+--- answer
+{"n": "int"}
+[2]
+[1]
+--- changed 0
+--- after
+- table Bag
+~ table Box (n int, size enum('big', 'small'))
+--- ask
+create type Size as enum ('small', 'big');
+alter table Box alter column size type Size;
+drop type Size;
+create type Size as enum ('big', 'small', 'huge');
+alter table Box alter column size type Size;
+insert into Box set n = 3, size = 'huge'
+--- refuse converted_twice
+--- ask
+create type Size as enum ('small', 'big');
+alter table Box alter column size type Size;
+select n from Box;
+drop type Size;
+create type Size as enum ('big', 'small', 'huge');
+alter table Box alter column size type Size;
+insert into Box set n = 3, size = 'huge'
+--- changed 1
+--- after
+~ table Box (n int, size enum('big', 'small', 'huge'))
++ Box {"n": 3, "size": "huge"}
+
+=== A reference to a table that never comes
+why: The table that a new reference names has to be made by the end of the request. That's so even if the field or its table has gone again. Once a Shop is made, everything works, and it can use the name that the way back would have had.
+reading: later-tables
+--- schema
+create table Item (n int)
+--- ask
+alter table Item add column at references Shop optional
+--- refuse unknown_table
+--- ask
+create table Bag (n int, at references Shop optional inverse bags);
+alter table Bag drop column n
+--- refuse unknown_table
+--- ask
+alter table Item add column at references Shop optional inverse items;
+alter table Item drop column at, add column m int optional
+--- refuse unknown_table
+mentions Shop
+--- ask
+create table Bag (n int, at references Shop optional inverse bags);
+drop table Bag
+--- refuse unknown_table
+mentions Shop
+--- ask
+create table Bag (n int, at references Shop optional inverse bags);
+alter table Bag drop column at;
+create table Shop (bags int)
+--- changed 0
+--- after
++ table Bag (n int)
++ table Shop (bags int)
+
+=== A reference waits for the first table that's made with its name
+why: The first Shop is the one that Bag points at. So Bag follows its new name, Store, and the second Shop has nothing to do with it: a bag at the store comes back from the store. In the next request the first Van is dropped, so Box points at a table that's gone, whatever is made after it.
+reading: later-tables, structure-list, dropped-table-ids
+--- schema
+create table Item (n int)
+--- ask
+create table Bag (n int, at references Shop optional inverse bags);
+create table Shop (n int);
+alter table Shop rename to Store;
+create table Shop (bags int);
+insert into Store set n = 7;
+insert into Bag set n = 1, at = one(Store);
+select n, count(bags) as bags from Store
+--- answer
+{"n": "int", "bags": "int"}
+[7, 1]
+--- changed 2
+--- after
++ table Bag (n int, at references Store optional)
++ table Store (n int)
++ table Shop (bags int)
++ Store s {"n": 7}
++ Bag {"n": 1, "at": "@s"}
+--- ask
+create table Box (n int, at references Van optional);
+create table Van (n int);
+drop table Van;
+create table Van (n int)
+--- refuse table_in_use
+
+=== Only a new table can take a name that a reference waits for
+why: Item waits for a Shop. Another table can't be renamed to it, and an enum type can't have the name either, whether it's new or renamed. That stays so when the field has gone again. Once a Shop has been made and has another name, nothing waits any more, so the name is free for any of them.
+reading: later-tables, shared-names
+--- schema
+create type Kind as enum ('a');
+create table Item (n int);
+create table Store (n int)
+--- ask
+alter table Item add column at references Shop optional;
+alter table Store rename to Shop
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional, rename to Shop
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional;
+create type Shop as enum ('b')
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional;
+alter type Kind rename to Shop
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional, drop column at;
+alter table Store rename to Shop
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional;
+create table Shop (n int);
+alter table Shop rename to Place;
+alter table Store rename to Shop
+--- changed 0
+--- after
+~ table Item (n int, at references Place optional)
+~ table Store to Shop
++ table Place (n int)
+
+=== A reference can't wait for a name that an enum type has
+why: Kind is an enum type when the field is added, so there's no table called Kind and nothing to wait for. Dropping the type afterwards doesn't help. Dropped first, its name is free, and the field can wait for the new table.
+reading: later-tables, shared-names
+--- schema
+create type Kind as enum ('a');
+create table Item (n int)
+--- ask
+alter table Item add column kind references Kind optional
+--- refuse unknown_table
+--- ask
+alter table Item add column kind references Kind optional;
+drop type Kind;
+create table Kind (n int)
+--- refuse unknown_table
+--- ask
+drop type Kind;
+alter table Item add column kind references Kind optional;
+create table Kind (n int)
+--- changed 0
+--- after
+~ table Item (n int, kind references Kind optional)
++ table Kind (n int)
+
+=== A new type for a field can't wait for a table
+why: Only a new field can point at a table that comes later. A field that's there already has rows to look at, so its new tables have to be there first.
+reading: later-tables
+--- schema
+create table Store (n int);
+create table Item (n int, at references Store optional)
+--- ask
+alter table Item alter column at type references Store | Shop;
+create table Shop (n int)
+--- refuse unknown_table
+--- ask
+alter table Item alter column at type references Shop;
+create table Shop (n int)
+--- refuse unknown_table
+--- ask
+create table Shop (n int);
+alter table Item alter column at type references Store | Shop, add column up references Van optional;
+create table Van (n int)
+--- changed 0
+--- after
++ table Shop (n int)
+~ table Item (n int, at references Store | Shop optional, up references Van optional)
++ table Van (n int)
+
+=== A dropped table's way back goes with it
+why: Shop had items because of Item. Once Item has gone, nothing points at the shop, so it can be deleted, and the name is free.
+--- schema
+create table Shop (name text);
+create table Item (n int, at references Shop inverse items)
+--- rows
+table Shop name
+p ["p"]
+table Item n at
+x [1, "@p"]
+--- ask
+drop table Item with data;
+select count(*) as n from Shop where exists(items)
+--- refuse unknown_table
+--- ask
+drop table Item with data;
+delete from Shop where true;
+alter table Shop add column items int
+--- changed 1
+--- after
+- table Item
+- p
+~ table Shop (name text, items int)
+
+=== A new table with an old name
+why: It's another table, with its own fields and no rows. So the ID that the old Shop's row had can be used, which wouldn't work in one table even after a delete.
+reading: dropped-table-ids, own-id
+--- schema
+create table Shop (name text)
+--- rows
+table Shop name
+p ["p"]
+--- ask
+delete from Shop where true;
+insert into Shop set id = '019b0000-0000-7000-8000-000000000001', name = 'again'
+--- refuse id_taken
+--- ask
+drop table Shop with data;
+create table Shop (n int);
+insert into Shop set id = '019b0000-0000-7000-8000-000000000001', n = 5;
+select n from Shop
+--- answer
+{"n": "int"}
+[5]
+--- changed 1
+--- after
+- table Shop
++ table Shop (n int)
++ Shop {"id": "019b0000-0000-7000-8000-000000000001", "n": 5}
+
+# Indexes
+
+=== Making and dropping an index
+why: An index never changes an answer. (a, b) and (a, b desc) are two indexes. Each is dropped by its name or by its fields, and then it isn't there to drop again.
+reading: index-order, index-words, drop-nothing
+--- schema
+create table Item (a int, b int)
+--- rows
+table Item a b
+x [1, 2]
+y [1, 3]
+--- ask
+create index on Item (a, b desc);
+create index both on Item (a, b);
+select b from Item where a = 1 order by a, b desc
+--- answer
+{"b": "int"}
+[3]
+[2]
+--- changed 0
+--- after
+--- ask
+create index on Item (a, b desc)
+--- refuse bad_rule
+--- ask
+create index both on Item (b)
+--- refuse duplicate_name
+--- ask
+drop index on Item (a desc, b)
+--- refuse unknown_index
+--- ask
+drop index on Item (b, a)
+--- refuse unknown_index
+--- ask
+drop index on Item (a, b desc);
+drop index both;
+select b from Item where a = 1 order by b
+--- answer
+{"b": "int"}
+[2]
+[3]
+--- changed 0
+--- after
+--- ask
+drop index both
+--- refuse unknown_index
+--- ask
+drop index on Item (a, b)
+--- refuse unknown_index
+--- ask
+create index both on Item (b)
+--- changed 0
+--- after
+
+# Everything or nothing
+
+=== The last change fails, so none of them happen
+why: The first three changes work. y has no c, so the fourth is refused, and the runner checks that the names, the fields and the values are all as they were. The next request finds the old names.
+--- schema
+create table Item (n int, c int optional)
+--- rows
+table Item n c
+x [1, 5]
+y [2, null]
+--- ask
+alter table Item add column size int default 1, rename column n to m, alter column c type decimal(2), alter column c drop optional
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+select n, c from Item order by n
+--- answer
+{"n": "int", "c": "int"}
+[1, 5]
+[2, null]
+
+=== A failed row change undoes the structure as well
+why: Everything works until the last insert, which breaks the new unique rule when the request ends. The new table, the new name, the new field, the row and the index all go.
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+create type Size as enum ('small', 'big');
+alter table Item rename to Thing;
+alter table Thing add column size Size default 'big', add unique (n);
+create table Extra (n int);
+create index named on Thing (size);
+insert into Thing set n = 2;
+insert into Thing set n = 1
+--- refuse unique_clash
+misfits none
+--- ask
+create type Size as enum ('one');
+create table Thing (s Size);
+create index named on Item (n);
+insert into Item set n = 1
+--- changed 1
+--- after
++ table Thing (s enum('one'))
++ Item {"n": 1}
+
+=== A failed structure change undoes the rows as well
+why: The insert, the update and the delete all work. Then x's c is 5.50, which can't be an int, so everything is as it was. The insert's ID hasn't been used either.
+--- schema
+create table Item (n int, c decimal(2))
+--- rows
+table Item n c
+x [1, "5.50"]
+y [2, "6.00"]
+--- ask
+insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 3, c = 1;
+update Item set n = 20 where n = 2;
+alter table Item alter column c type int
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 3, c = 1
+--- changed 1
+--- after
++ Item {"id": "019b0000-0000-7000-8000-0000000000bb", "n": 3, "c": "1.00"}
+
+=== Rows and structure change in turn
+why: Each statement sees the table as the one before it left it. a starts at 1. The new field gives it 10. The update makes b 11 and the insert adds a row with 2 and 10. Then b becomes a decimal, and the last insert can use 0.5. One row updated and two added make 3.
+reading: structure-in-turn
+--- schema
+create table Item (a int)
+--- rows
+table Item a
+x [1]
+--- ask
+alter table Item add column b int default 10;
+update Item set b = b + a where true;
+insert into Item set a = 2;
+alter table Item alter column b type decimal(1);
+insert into Item set a = 3, b = 0.5;
+select a, b from Item order by a
+--- answer
+{"a": "int", "b": "decimal(1)"}
+[1, "11.0"]
+[2, "10.0"]
+[3, "0.5"]
+--- changed 3
+--- after
+~ table Item (a int, b decimal(1))
+~ x {"b": "11.0"}
++ Item {"a": 2, "b": "10.0"}
++ Item {"a": 3, "b": "0.5"}
+
+=== Later changes in one alter table need the earlier ones
+why: The unique rule and the check name the new field, and the rename comes after both would be allowed. x and y get different values before the rule is added, because each table change sees the update.
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+y [2]
+--- ask
+alter table Item add column code int optional, add unique (code), add constraint low check (n < 100), rename column code to key;
+update Item set key = n * 10 where true;
+alter table Item alter column key drop optional
+--- changed 2
+--- after
+~ table Item (n int, key int)
+~ x {"key": 10}
+~ y {"key": 20}
+--- ask
+insert into Item set n = 100, key = 5
+--- refuse check_failed
+--- ask
+insert into Item set n = 3, key = 10
+--- refuse unique_clash
+
+=== Making a table, type or index doesn't end a list
+why: Each of the three leaves the list going, so n still can't change type twice in it, and the check that breaks for a while is only asked at the end. A read does end it, so n can change again after one.
+reading: structure-list
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item alter column n type decimal(2);
+create table New (n int);
+alter table Item alter column n type int
+--- refuse converted_twice
+--- ask
+alter table Item alter column n type decimal(2);
+create type Status as enum ('open');
+alter table Item alter column n type int
+--- refuse converted_twice
+--- ask
+alter table Item alter column n type decimal(2);
+create index on Item (n);
+alter table Item alter column n type int
+--- refuse converted_twice
+--- ask
+alter table Item add constraint big check (n > 5);
+create table New (n int);
+create type Status as enum ('open');
+create index on Item (n);
+alter table Item drop constraint big
+--- changed 0
+--- after
++ table New (n int)
+--- ask
+alter table Item alter column n type decimal(2);
+select n from Item;
+alter table Item alter column n type int
+--- changed 0
+--- after
+
+=== A new table name doesn't let a field change type again
+why: It's the same field of the same table, so n would still change type twice in one list.
+reading: structure-list, rename-follows
+--- schema
+create table Item (n int)
+--- ask
+alter table Item alter column n type decimal(2), rename to Thing, alter column n type decimal(3)
+--- refuse converted_twice
+--- ask
+alter table Item rename to Thing, alter column n type decimal(3)
+--- changed 0
+--- after
+- table Item
++ table Thing (n decimal(3))
+
+
+=== A slip in the last statement beats everything before it
+why: Every name and type in a request is checked before anything runs. The first two statements would work, and nothing they did is left.
+reading: whole-request-first
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+insert into Item set n = 2;
+alter table Item add column c int default 1;
+select nope from Item
+--- refuse unknown_field
+--- ask
+alter table Item rename column n to m;
+select n from Item
+--- refuse unknown_field
+--- ask
+select c from Item;
+alter table Item add column c int default 1
+--- refuse unknown_field
+
+=== A change says it changed no rows
+why: Two rows get a new value and a table with one row goes, but no statement matched or added a row. After a select, a structure change ends the request, so there's no answer to show.
+reading: count-changed
+--- schema
+create table Item (n int);
+create table Other (n int)
+--- rows
+table Item n
+x [1]
+y [2]
+table Other n
+z [3]
+--- ask
+select n from Item;
+alter table Item add column c int default 1;
+drop table Other with data
+--- changed 0
+--- after
+~ table Item (n int, c int)
+~ x {"c": 1}
+~ y {"c": 1}
+- table Other
+
+=== The first table made is the one a refusal is about
+why: Both changes fail. Shop was made before Item, so the refusal is about Shop, even though Item's change comes first. A value that doesn't fit comes before a clash, whichever change is written first.
+reading: first-problem
+--- schema
+create table Shop (n int, a int, b int optional);
+create table Item (n int, b int optional)
+--- rows
+table Shop n a b
+p [1, 5, null]
+q [2, 5, 1]
+table Item n b
+x [1, null]
+--- ask
+alter table Item alter column b drop optional;
+alter table Shop alter column b drop optional
+--- refuse does_not_fit
+misfits Shop 1 @p
+--- ask
+alter table Shop alter column b drop optional, add unique (a)
+--- refuse does_not_fit
+misfits Shop 1 @p
+--- ask
+alter table Shop add unique (a), alter column b drop optional
+--- refuse does_not_fit
+misfits Shop 1 @p
+
+=== The earliest change goes before the oldest field
+why: a was made before b, but b changes first. So the refusal is about b, which doesn't fit in y. Written the other way round, it's about a, which is missing in x.
+reading: first-problem
+--- schema
+create table Item (n int, a int optional, b decimal(2))
+--- rows
+table Item n a b
+x [1, null, "1.00"]
+y [2, 5, "1.50"]
+--- ask
+alter table Item alter column b type int, alter column a drop optional
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column a drop optional, alter column b type int
+--- refuse does_not_fit
+misfits Item 1 @x
+
+
+=== The change that took a choice away is the one to blame
+why: The rename comes first, but it spoils nothing. In the first list m has to be there before b goes, so it's about x. In the second b goes first, so it's about y.
+reading: blamed-change, first-problem
+--- schema
+create table Item (n int, s enum('a', 'b'), m int optional)
+--- rows
+table Item n s m
+x [1, "a", null]
+y [2, "b", 5]
+--- ask
+alter table Item alter column s rename value 'b' to 'z', alter column m drop optional, alter column s drop value 'z'
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column s rename value 'b' to 'z', alter column s drop value 'z', alter column m drop optional
+--- refuse does_not_fit
+misfits Item 1 @y
+
+=== Two dropped choices are two problems
+why: Each list has two or three changes that spoil a row. The earliest one is to blame, and only its own rows count. Nobody has d, so dropping it spoils nothing.
+reading: blamed-change, first-problem
+--- schema
+create table Item (n int, s enum('a', 'b', 'c', 'd'), m int optional)
+--- rows
+table Item n s m
+x [1, "a", 5]
+y [2, "b", 5]
+z [3, "c", null]
+--- ask
+alter table Item alter column s drop value 'a', alter column m drop optional, alter column s drop value 'b'
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column s drop value 'd', alter column m drop optional, alter column s drop value 'b'
+--- refuse does_not_fit
+misfits Item 1 @z
+--- ask
+alter table Item alter column s drop value 'b', alter column s drop value 'a'
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column s type enum('a', 'c'), alter column m drop optional, alter column s type enum('c')
+--- refuse does_not_fit
+misfits Item 1 @y
+
+=== A change of type is only to blame for what it can't turn over
+why: Status has a and b, so the first change of the first list spoils nothing. Then m has to be there, and only after that does b go, so it's about i3. In the second and third lists a has gone before the new type comes, so i1 is the first change's fault and i2 the last one's. In the fourth the new type takes a and b away by itself, so both rows count. In the last, y and x both lose b to the same change, and y was made first.
+reading: blamed-change, first-problem
+--- schema
+create type Status as enum ('a', 'b');
+create table Item (n int, y Status, x enum('a', 'b'), s enum('a', 'b', 'c'), m int optional)
+--- rows
+table Item n y x s m
+i1 [1, "a", "b", "a", 5]
+i2 [2, "b", "a", "b", 5]
+i3 [3, "a", "a", "c", null]
+--- ask
+alter table Item alter column x type Status, alter column m drop optional;
+alter type Status drop value 'b'
+--- refuse does_not_fit
+misfits Item 1 @i3
+--- ask
+alter table Item alter column s drop value 'a', alter column m drop optional, alter column s type enum('z', 'c')
+--- refuse does_not_fit
+misfits Item 1 @i1
+--- ask
+alter table Item alter column s drop value 'a', alter column s type enum('z', 'c'), alter column m drop optional
+--- refuse does_not_fit
+misfits Item 1 @i1
+--- ask
+alter table Item alter column s type enum('z', 'c'), alter column m drop optional, alter column s drop value 'c'
+--- refuse does_not_fit
+misfits Item 2 @i1 @i2
+--- ask
+alter table Item alter column x type Status;
+alter type Status drop value 'b'
+--- refuse does_not_fit
+misfits Item 1 @i2
+
+=== The last change that made a field required is the one to blame
+why: a is required, then b, then a isn't, then a is again. The first change was undone, so b comes first. In the second list a is already required when it's asked for again, so that changes nothing, and a comes first.
+reading: blamed-change, first-problem
+--- schema
+create table Item (n int, a int optional, b int optional)
+--- rows
+table Item n a b
+x [1, null, 5]
+y [2, 5, null]
+--- ask
+alter table Item alter column a drop optional, alter column b drop optional, alter column a set optional, alter column a drop optional
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column a drop optional, alter column b drop optional, alter column a drop optional
+--- refuse does_not_fit
+misfits Item 1 @x
+
+=== A reference can lose a table and get it back
+why: x points at a shop. Shop goes from the list and comes back, so nothing is wrong when the list ends. The same goes for a new name in between.
+reading: table-back, one-rewrite
+--- schema
+create table Shop (n int);
+create table Item (n int);
+create table Trip (n int);
+create table Link (n int, r references Shop | Item | Trip)
+--- rows
+table Shop n
+s [1]
+table Link n r
+x [1, "@s"]
+--- ask
+alter table Link alter column r type references Item | Trip, alter column r type references Shop | Item
+--- changed 0
+--- after
+~ table Link (n int, r references Shop | Item)
+--- ask
+alter table Link alter column r type references Item | Trip;
+alter table Shop rename to Store;
+alter table Link alter column r type references Store | Item
+--- changed 0
+--- after
+~ table Shop to Store
+~ table Link (n int, r references Store | Item)
+~ x {"r": "@s"}
+--- ask
+alter table Link alter column r type references Item | Trip, alter column r type references Store
+--- changed 0
+--- after
+~ table Link (n int, r references Store)
+~ x {"r": "@s"}
+
+=== A table that goes for good doesn't come back
+why: In the first list Shop goes twice, and the second time is after m has to be there, so it's about y. In the second a new table has Shop's name, but x never pointed at that one. In the third Shop goes first and Item last, so it's about x. In the last Shop comes back, and then one change takes both away.
+reading: table-back, blamed-change, dropped-table-ids
+--- schema
+create table Shop (n int);
+create table Item (n int);
+create table Trip (n int);
+create table Link (m int optional, r references Shop | Item | Trip)
+--- rows
+table Shop n
+s [1]
+table Item n
+i [1]
+table Link m r
+x [1, "@s"]
+y [null, "@i"]
+--- ask
+alter table Link alter column r type references Item | Trip, alter column r type references Shop | Item, alter column m drop optional, alter column r type references Item | Trip
+--- refuse does_not_fit
+misfits Link 1 @y
+--- ask
+alter table Link alter column r type references Item | Trip;
+drop table Shop with data;
+create table Shop (n int);
+alter table Link alter column r type references Shop | Item
+--- refuse does_not_fit
+misfits Link 1 @x
+--- ask
+alter table Link alter column r type references Item | Trip, alter column m drop optional, alter column r type references Trip
+--- refuse does_not_fit
+misfits Link 1 @x
+--- ask
+alter table Link alter column r type references Item | Trip, alter column r type references Shop | Item, alter column r type references Trip
+--- refuse does_not_fit
+misfits Link 2 @x @y
+
+=== A check that the list drops again doesn't count
+why: Both tables break a check. Shop has one first, but the same list drops it. Its next one comes after Item's, even if it says the same thing, so the refusal is about Item. In the last list, Shop had no check to ask when a changed its type.
+reading: first-problem
+--- schema
+create table Shop (n int, a int);
+create table Item (n int, a int)
+--- rows
+table Shop n a
+p [1, 5]
+table Item n a
+x [1, 7]
+--- ask
+alter table Shop add check (a > 5);
+alter table Item add check (a > 7);
+alter table Shop drop check (a > 5), add check (a > 6)
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Shop add constraint big check (a > 5);
+alter table Item add check (a > 7);
+alter table Shop drop constraint big, add check (a > 5)
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Shop alter column a type decimal(2);
+alter table Item add check (a > 7);
+alter table Shop add check (a > 5)
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Shop add check (a > 5);
+alter table Item add check (a > 7);
+alter table Shop add check (a > 6)
+--- refuse check_failed
+misfits Shop 1 @p
+
+=== The kind of problem decides which one a refusal is about
+why: In each request, both changes fail. A table that isn't empty comes first, then a value that doesn't fit, then a clash, then a check. That holds even if the other change is written first, or is about a table that was made first.
+reading: first-problem
+--- schema
+create table Shop (n int, a int, b int optional);
+create table Item (n int, a int, b int optional)
+--- rows
+table Shop n a b
+p [1, 5, null]
+q [2, 5, 1]
+table Item n a b
+x [1, 7, null]
+y [2, 7, 2]
+--- ask
+alter table Shop alter column b drop optional;
+alter table Item add column c int
+--- refuse not_empty
+--- ask
+alter table Shop add unique (a);
+alter table Item alter column b drop optional
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Shop add check (a > 5);
+alter table Item add unique (a)
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+alter table Shop add check (a > 5), add column c int
+--- refuse not_empty
+
+=== The unique rule that was made first is the one a refusal is about
+why: In the first request, both tables have two rows with the same a, and Item's rule is written first. In Knows, t and v have the same k, and t and u are the same pair once the link goes both ways. The rule on a and b has to be built again for that, so it counts as made at that moment. The refusal is about k if that rule is written first, and about the pair if it isn't.
+reading: first-problem, built-again, both-ways-later
+--- schema
+create table Shop (n int, a int);
+create table Item (n int, a int);
+create table Knows (a references Shop, b references Shop, k int, unique (a, b))
+--- rows
+table Shop n a
+p [1, 5]
+q [2, 5]
+table Item n a
+x [1, 7]
+y [2, 7]
+table Knows a b k
+t ["@p", "@q", 1]
+u ["@q", "@p", 2]
+v ["@p", "@p", 1]
+--- ask
+alter table Item add unique (a);
+alter table Shop add unique (a)
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+alter table Knows add unique (k), add between a and b
+--- refuse unique_clash
+misfits Knows 1 @t+@v
+--- ask
+alter table Knows add between a and b, add unique (k)
+--- refuse unique_clash
+misfits Knows 1 @t+@u
+--- ask
+alter table Knows add unique (k)
+--- refuse unique_clash
+misfits Knows 1 @t+@v
+
+=== The first check to ask is the one a refusal is about
+why: Item's change comes first, so its check does too, although Shop was made first. For one table, it's the order the checks were made in. In Grade, the check on s was there already. Once the choices are turned around, c comes before a and b, so neither g nor h is under c any more. The new check on n is only broken by g, and it comes second.
+reading: first-problem, check-after-type
+--- schema
+create table Shop (n int, a int);
+create table Item (n int, a int);
+create table Grade (s enum('a', 'b', 'c'), n int, check (s < 'c'))
+--- rows
+table Shop n a
+p [1, 5]
+table Item n a
+x [1, 7]
+y [2, 7]
+table Grade s n
+g ["b", 1]
+h ["a", 9]
+--- ask
+alter table Item add check (a > 7);
+alter table Shop add check (a > 5)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Item add check (n > 1), add check (a < 7)
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Item add check (a < 7), add check (n > 1)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Grade add check (n > 5), alter column s type enum('c', 'b', 'a')
+--- refuse check_failed
+misfits Grade 2 @g @h
+
+=== In create table, the rules beside the fields come first
+why: The table's own check is written first, but the one beside s counts as made first. The new order is c, a, d, b. So b isn't under d any more, and that's g. By the table's own check it would be h, because c isn't after a any more. In Trip, the rule beside n counts as made first too. It finds three rows with the same n, and the one on both fields would only find q beside p. In Walk neither rule is beside a field, so the one that's written first was made first.
+reading: first-problem, built-again
+--- schema
+create table Grade (check (s > 'a'), s enum('a', 'b', 'c', 'd') check (s < 'd'));
+create table Trip (unique (n, m), n int unique, m int);
+create table Walk (unique (n, m), n int, m int, unique (n))
+--- rows
+table Grade s
+g ["b"]
+h ["c"]
+table Trip n m
+p [1, 1]
+q [2, 1]
+r [3, 2]
+table Walk n m
+u [1, 1]
+v [2, 1]
+w [3, 2]
+--- ask
+alter table Grade alter column s type enum('c', 'a', 'd', 'b')
+--- refuse check_failed
+misfits Grade 1 @g
+--- ask
+update Trip set n = 1 where true;
+alter table Trip alter column n type float
+--- refuse unique_clash
+misfits Trip 2 @p+@q @p+@r
+--- ask
+update Walk set n = 1 where true;
+alter table Walk alter column n type float
+--- refuse unique_clash
+misfits Walk 1 @u+@v
+
+=== A check that's written another way is another check
+why: 1.0 and 1.00 are one number, and still two ways to write it. So Item can have both checks, and dropping one leaves the other. A minus in front of a zero changes nothing, so `n > -0` is there already as `n > 0`. In front of a 1 it does.
+reading: table-rules, rule-names
+--- schema
+create table Item (n decimal(2), check (n > 1.0))
+--- ask
+alter table Item add check (n > 1.0)
+--- refuse bad_rule
+--- ask
+alter table Item add check (n > 1.00), add check (n > 0), add check (n > -1), add check (n > 1)
+--- changed 0
+--- after
+--- ask
+alter table Item add check (n > -0)
+--- refuse bad_rule
+--- ask
+alter table Item drop check (n > 1.00), drop check (n > 1), drop check (n > -0)
+--- changed 0
+--- after
+--- ask
+alter table Item drop check (n > 1.00)
+--- refuse unknown_rule
+--- ask
+insert into Item set n = 1
+--- refuse check_failed
+--- ask
+alter table Item drop check (n > 1.0);
+insert into Item set n = 0.5
+--- changed 1
+--- after
++ Item {"n": "0.50"}
+--- ask
+insert into Item set n = -1
+--- refuse check_failed
+--- ask
+create table Other (n decimal(2), f float, check (n > -0.0), check (n > 0), check (f > 0e0), check (f > -1e0))
+--- changed 0
+--- after
++ table Other
+--- ask
+create table Third (n decimal(2), check (n > -0.0), check (n > 0.0))
+--- refuse bad_rule
+--- ask
+create table Third (f float, check (f > 0e0), check (f > -0e0))
+--- refuse bad_rule
+
+=== A unique rule on a field that changes type is asked again
+why: The request adds a second 5 and takes it away again. The rule is usually looked at once, when the request ends, and by then nothing clashes. But giving c another type builds the rule again while both rows are there.
+reading: built-again
+--- schema
+create table Item (n int, c int unique)
+--- rows
+table Item n c
+x [1, 5]
+--- ask
+insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 2, c = 5;
+alter table Item alter column n type decimal(1);
+delete from Item where n = 2
+--- changed 2
+--- after
+~ table Item (n decimal(1), c int)
+~ x {"n": "1.0"}
+--- ask
+insert into Item set id = '019b0000-0000-7000-8000-0000000000cc', n = 2, c = 5;
+alter table Item alter column c type decimal(1);
+delete from Item where n = 2
+--- refuse unique_clash
+misfits Item 1 @x+019b0000-0000-7000-8000-0000000000cc
+
+=== A new type that leaves the rows alone doesn't look for clashes
+why: Both rows have a for a while, and y has moved on before the request ends. The new choice goes last, so no row has to be written again and the unique rule isn't built again. It's looked at when the request ends, and nothing clashes by then. It's the same for a reference to several tables that gets another list of them. In the last request the clash is still there at the end, so it's refused for that and not for the change of type.
+reading: built-again, one-rewrite
+--- schema
+create table Shop (n int);
+create table Bin (n int);
+create table Item (n int, s enum('a', 'b') unique, at references Shop | Bin unique)
+--- rows
+table Shop n
+p [1]
+table Bin n
+q [1]
+r [2]
+table Item n s at
+x [1, "a", "@p"]
+y [2, "b", "@q"]
+--- ask
+update Item set s = 'a' where n = 2;
+alter table Item alter column s type enum('a', 'b', 'c');
+update Item set s = 'c' where n = 2
+--- changed 2
+--- after
+~ table Item (n int, s enum('a', 'b', 'c'), at references Shop | Bin)
+~ y {"s": "c"}
+--- ask
+update Item set at = one(Shop where n = 1) where n = 2;
+alter table Item alter column at type references Bin | Item | Shop;
+update Item set at = one(Bin where n = 2) where n = 2
+--- changed 2
+--- after
+~ table Item (n int, s enum('a', 'b', 'c'), at references Bin | Item | Shop)
+~ y {"at": "@r"}
+--- ask
+update Item set s = 'a' where n = 2;
+alter table Item alter column s type enum('a', 'b', 'c', 'd')
+--- refuse unique_clash
+misfits none
+
+=== A new type that writes the rows again looks for clashes first
+why: These also put the clash right before the request ends. But b now comes before a, so every row has to be written again, and that builds the unique rule again while both rows have a. An enum type with a name always means writing the rows again, even with the same choices. Without a clash, both are fine.
+reading: built-again, one-rewrite
+--- schema
+create type Status as enum ('a', 'b');
+create table Item (n int, s enum('a', 'b') unique)
+--- rows
+table Item n s
+x [1, "a"]
+y [2, "b"]
+--- ask
+update Item set s = 'a' where n = 2;
+alter table Item alter column s type enum('b', 'a', 'c');
+update Item set s = 'c' where n = 2
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+update Item set s = 'a' where n = 2;
+alter table Item alter column s type Status;
+update Item set s = 'b' where n = 2
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+alter table Item alter column s type Status;
+select n from Item where s = 'b'
+--- answer
+{"n": "int"}
+[2]
+--- changed 0
+--- after
+
+=== A link that stops going both ways builds its unique rule again
+why: t joins p and q. A second one between them clashes until it goes again. The rule on a and b is usually looked at when the request ends, but dropping the pair builds it again while both rows are there. The rule on k isn't on the pair, so it can wait. In the last request, u joins the same two shops the other way round. Once the link goes one way, that's another pair, so nothing clashes.
+reading: built-again, both-ways-later
+--- schema
+create table Shop (n int);
+create table Knows (a references Shop, b references Shop, k int unique, unique (a, b), between a and b)
+--- rows
+table Shop n
+p [1]
+q [2]
+table Knows a b k
+t ["@p", "@q", 1]
+--- ask
+insert into Knows set id = '019b0000-0000-7000-8000-0000000000aa', a = one(Shop where n = 1), b = one(Shop where n = 2), k = 2;
+alter table Knows drop between a and b;
+delete from Knows where k = 2
+--- refuse unique_clash
+misfits Knows 1 @t+019b0000-0000-7000-8000-0000000000aa
+--- ask
+insert into Knows set id = '019b0000-0000-7000-8000-0000000000bb', a = one(Shop where n = 1), b = one(Shop where n = 1), k = 1;
+alter table Knows drop between a and b;
+delete from Knows where a = b
+--- changed 2
+--- after
+~ table Knows (a references Shop, b references Shop, k int)
+--- ask
+alter table Knows add between a and b
+--- changed 0
+--- after
+~ table Knows (a references Shop, b references Shop, k int)
+--- ask
+insert into Knows set id = '019b0000-0000-7000-8000-0000000000cc', a = one(Shop where n = 2), b = one(Shop where n = 1), k = 2;
+alter table Knows drop between a and b
+--- changed 1
+--- after
++ Knows {"id": "019b0000-0000-7000-8000-0000000000cc", "a": "@q", "b": "@p", "k": 2}
+
+=== A new type only asks the checks that name its field
+why: Item's new check is written before Shop's. In the first two requests nothing had to be asked of Shop before that, because its checks don't name n, and a new last choice leaves s as it is. So they're about Item. In the third, m is written again and a check names it, so Shop comes first. Its own check on m still holds, and the new one doesn't. In the last, an enum type with a name means that s is written again, so it's Shop for the same reason.
+reading: check-after-type, first-problem, one-rewrite
+--- schema
+create type Status as enum ('a', 'b');
+create table Shop (n int, m int, s enum('a', 'b'), check (m > 0), check (s < 'b'));
+create table Item (m int)
+--- rows
+table Shop n m s
+p [1, 1, "a"]
+table Item m
+x [2]
+y [3]
+--- ask
+alter table Shop alter column n type decimal(1);
+alter table Item add check (m < 0);
+alter table Shop add check (m < 0)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Shop alter column s type enum('a', 'b', 'c');
+alter table Item add check (m < 0);
+alter table Shop add check (m < 0)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Shop alter column m type decimal(1);
+alter table Item add check (m < 0);
+alter table Shop add check (m < 0)
+--- refuse check_failed
+misfits Shop 1 @p
+--- ask
+alter table Shop alter column s type Status;
+alter table Item add check (m < 0);
+alter table Shop add check (m < 0)
+--- refuse check_failed
+misfits Shop 1 @p
+
+=== A list of changes is judged by where it ends up
+why: Two rows have the same a, y has no b, and 2 isn't under 2. But each time, what the rows don't suit is gone before the list ends, so nobody could ever have seen it. It makes no difference whether the list is one command or several.
+reading: structure-list
+--- schema
+create table Item (n int, a int, b int optional, d decimal(1))
+--- rows
+table Item n a b d
+x [1, 7, 1, "1.5"]
+y [2, 7, null, "2.0"]
+--- ask
+alter table Item add unique (a), drop unique (a)
+--- changed 0
+--- after
+--- ask
+alter table Item add check (n < 2);
+alter table Item drop check (n < 2)
+--- changed 0
+--- after
+--- ask
+alter table Item alter column b drop optional, alter column b set optional;
+insert into Item set n = 3, a = 7, d = 3
+--- changed 1
+--- after
++ Item {"n": 3, "a": 7, "b": null, "d": "3.0"}
+--- ask
+alter table Item add column c int;
+alter table Item drop column c
+--- changed 0
+--- after
+--- ask
+alter table Item alter column d type int, drop column d with data
+--- changed 0
+--- after
+~ table Item (n int, a int, b int optional)
+
+=== Reading or changing rows ends a list
+why: These are changes that would work next to each other, with a statement in between. The rows have to suit the structure before it runs, so the first change is refused.
+reading: structure-list
+--- schema
+create table Item (n int, a int, b int optional)
+--- rows
+table Item n a b
+x [1, 7, 1]
+y [2, 7, null]
+--- ask
+alter table Item add unique (a);
+select n from Item where n = 1;
+alter table Item drop unique (a)
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+alter table Item alter column b drop optional;
+update Item set b = 2 where n = 2;
+alter table Item alter column b set optional
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item add column c int;
+update Item set c = 5 where true
+--- refuse not_empty
+
+=== A list ends before a table that comes later
+why: The first list is only the check, and all it has to look at is Item. Shop doesn't exist until the insert has run. Then 0 is refused by the check, whatever comes after it.
+reading: structure-list
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item add check (n > 0);
+insert into Item set n = 2;
+create table Shop (item references Item);
+insert into Shop set item = one(Item where n = 2)
+--- changed 2
+--- after
++ table Shop (item references Item)
++ Item new {"n": 2}
++ Shop {"item": "@new"}
+--- ask
+alter table Item add check (n < 9);
+insert into Item set n = 0;
+create table Other (n int)
+--- refuse check_failed
+misfits none
+
+=== A check is read once the list ends
+why: a < b would compare a float with an int after the first change, and that makes no sense. After the second it does. A new check can name a field that comes later in the list, and one that the list drops again is never read. A read ends the list, so the check has to make sense by then. The rows are still asked: g is 1 in x.
+reading: structure-in-turn, check-after-type
+--- schema
+create table Item (n int, a int, b int, check (a < b))
+--- rows
+table Item n a b
+x [1, 1, 2]
+--- ask
+alter table Item alter column a type float
+--- refuse type_mismatch
+--- ask
+alter table Item add check (g > 5), add column g int default 1
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Item add check (g > 0);
+select n from Item;
+alter table Item add column g int default 1
+--- refuse unknown_field
+--- ask
+alter table Item add check (g > 0), drop check (g > 0)
+--- changed 0
+--- after
+--- ask
+alter table Item drop check (g > 0)
+--- refuse unknown_rule
+--- ask
+alter table Item alter column a type float, add check (g > 0), alter column b type float, add column g int default 1
+--- changed 0
+--- after
+~ table Item (n int, a float, b float, g int)
+~ x {"a": 1.0, "b": 2.0, "g": 1}
+--- ask
+insert into Item set n = 2, a = 3, b = 2, g = 1
+--- refuse check_failed
+--- ask
+insert into Item set n = 2, a = 1, b = 2, g = 0
+--- refuse check_failed
+
+=== A check in a new table is read once the list ends
+why: more isn't there yet when Shop is made, and the next change adds it. Without that change, the check names nothing. The check is asked of new rows from then on.
+reading: structure-in-turn, structure-list
+--- schema
+create table Item (n int)
+--- ask
+create table Shop (n int, check (more > n))
+--- refuse unknown_field
+--- ask
+create table Shop (n int, check (more > n));
+alter table Shop add column more int
+--- changed 0
+--- after
++ table Shop (n int, more int)
+--- ask
+insert into Shop set n = 2, more = 1
+--- refuse check_failed
+
+=== The structure is judged one change at a time
+why: The rows can wait until the list ends, but each change has to make sense when it's its turn. The check still names a when a goes, and a still has no field called c when the rule on c is made. The other order works.
+reading: structure-in-turn, drop-rules-first
+--- schema
+create table Item (n int, a int, check (a > 0))
+--- ask
+alter table Item drop column a, drop check (a > 0)
+--- refuse field_in_use
+--- ask
+alter table Item add unique (c), add column c int
+--- refuse unknown_field
+--- ask
+alter table Item drop check (a > 0), drop column a, add column c int, add unique (c)
+--- changed 0
+--- after
+~ table Item (n int, c int)
+
+=== A new field's rows get the default it was added with
+why: In the first request, both rows get 5 when the field is added, and the row that's added later has to say. In the second, the default comes after the field, so it's only for new rows, and there's nothing to put in x and y. It's the same for a field that's optional at first. A default that's changed straight away leaves 5 in the old rows.
+reading: new-field-rows, structure-list
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+y [2]
+--- ask
+alter table Item add column c int, alter column c set default 5
+--- refuse not_empty
+--- ask
+alter table Item add column c int optional, alter column c drop optional
+--- refuse not_empty
+--- ask
+alter table Item add column c int default 5, alter column c drop default
+--- changed 0
+--- after
+~ table Item (n int, c int)
+~ x {"c": 5}
+~ y {"c": 5}
+--- ask
+insert into Item set n = 3
+--- refuse needs_value
+--- ask
+alter table Item add column e int default 5, alter column e set default 6;
+insert into Item set n = 3, c = 1
+--- changed 1
+--- after
+~ table Item (n int, c int, e int)
+~ x {"e": 5}
+~ y {"e": 5}
++ Item {"n": 3, "c": 1, "e": 6}
+
+=== A choice that's dropped and added again
+why: A choice that's gone doesn't come back. If b goes and a takes its name, y's old b isn't the new one, and letting it through would make x and y the same without a word. It's the same for a choice that's added again under its old name, whichever way it went. No row has c, so c can go and come back, and it's last again.
+reading: dropped-choice, new-choice-last
+--- schema
+create table Item (n int, s enum('a', 'b', 'c'))
+--- rows
+table Item n s
+x [1, "a"]
+y [2, "b"]
+--- ask
+alter table Item alter column s drop value 'b', alter column s rename value 'a' to 'b'
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column s type enum('b'), alter column s add value 'a'
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column s drop value 'b', alter column s add value 'b'
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column s drop value 'b', alter column s type enum('a', 'b')
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column s drop value 'c', alter column s add value 'c';
+insert into Item set n = 3, s = 'c';
+select n from Item where s >= 'c'
+--- answer
+{"n": "int"}
+[3]
+--- changed 1
+--- after
++ Item {"n": 3, "s": "c"}
+
+=== Losing data comes before every other problem
+why: Each request has another problem as well, and it's written first: a new field with nothing to put in it, a missing b, a clash and a broken check. Nobody should hear about those while their data is about to go.
+reading: first-problem
+--- schema
+create table Shop (n int);
+create table Item (n int, a int, b int optional)
+--- rows
+table Shop n
+p [1]
+table Item n a b
+x [1, 7, null]
+y [2, 7, 2]
+--- ask
+alter table Item add column c int, drop column a
+--- refuse loses_data
+--- ask
+alter table Item alter column b drop optional, add unique (a), add check (n > 5);
+drop table Shop
+--- refuse loses_data
+--- ask
+alter table Item add column c int, drop column a with data
+--- refuse not_empty
+
+=== A choice or an enum type can keep its name
+why: Nothing changes, even for a choice that a check or a default names. A choice or a type that isn't there is still a mistake, and so is another one's name.
+reading: rename-follows
+--- schema
+create type Status as enum ('open', 'shut');
+create type Other as enum ('x');
+create table Item (n int, s Status default 'open', t enum('a', 'b'), check (t != 'b'))
+--- rows
+table Item n s t
+x [1, "shut", "a"]
+--- ask
+alter type Status rename to Status;
+alter type Status rename value 'open' to 'open';
+alter table Item alter column t rename value 'b' to 'b';
+insert into Item set n = 2, t = 'a'
+--- changed 1
+--- after
++ Item {"n": 2, "s": "open", "t": "a"}
+--- ask
+alter type Status rename value 'lost' to 'lost'
+--- refuse unknown_choice
+--- ask
+alter table Item alter column t rename value 'c' to 'c'
+--- refuse unknown_choice
+--- ask
+alter type Status rename value 'open' to 'shut'
+--- refuse duplicate_name
+--- ask
+alter type Nothing rename to Nothing
+--- refuse unknown_type
+--- ask
+alter type Status rename to Other
+--- refuse duplicate_name
+
+=== The ends of a link only have to be right once the list ends
+why: An end has to be a required reference to one table, and both ends of a pair point at the same one. Nobody can see the link before the list ends, so x can be optional for a moment, and the two ends can move one after the other.
+reading: structure-in-turn, one-reference-end
+--- schema
+create table Person (name text);
+create table Place (name text);
+create table Road (n int, a references Place, b references Place, from a to b);
+create table Knows (n int, x references Person, y references Person, between x and y)
+--- ask
+alter table Road alter column a set optional
+--- refuse bad_ends
+--- ask
+alter table Road alter column a set optional;
+select n from Road;
+alter table Road alter column a drop optional
+--- refuse bad_ends
+--- ask
+alter table Road alter column a set optional, alter column a drop optional
+--- changed 0
+--- after
+--- ask
+alter table Knows alter column x type references Place;
+alter table Knows add column m int optional
+--- refuse bad_ends
+--- ask
+alter table Knows alter column x type references Place;
+alter table Knows alter column y type references Place
+--- changed 0
+--- after
+~ table Knows (n int, x references Place, y references Place)
+--- ask
+alter table Road drop from a to b, add from a to a;
+alter table Road drop from a to a
+--- refuse bad_ends
+
+=== A delete rule only has to suit its field once the list ends
+why: A delete can only clear a field that's optional. The two changes can come in either order.
+reading: structure-in-turn
+--- schema
+create table Shop (n int);
+create table Item (n int, at references Shop, old references Shop optional on delete set null)
+--- rows
+table Shop n
+p [1]
+q [2]
+table Item n at old
+x [1, "@p", "@q"]
+--- ask
+alter table Item alter column at set on delete set null;
+select n from Item;
+alter table Item alter column at set optional
+--- refuse bad_field_option
+--- ask
+alter table Item alter column old drop optional, alter column n set default 1
+--- refuse bad_field_option
+--- ask
+alter table Item alter column old drop optional, alter column old set on delete restrict;
+delete from Shop where n = 2
+--- refuse delete_blocked
+blocked by Item.old 1
+--- ask
+alter table Item alter column at set on delete set null, alter column at set optional;
+delete from Shop where n = 1
+--- changed 1
+--- after
+~ table Item (n int, at references Shop optional, old references Shop optional)
+- p
+~ x {"at": null}
+
+=== The same rule can be there twice until the list ends
+why: One of the two has to go by then. It's the one that was made first. So in the last list, the rule called one stays, and its name can still be used.
+reading: structure-in-turn, rule-names
+--- schema
+create table Item (n int, m int, unique (n, m), check (n > 0));
+create index on Item (m)
+--- rows
+table Item n m
+x [1, 1]
+y [2, 1]
+--- ask
+alter table Item add unique (m, n)
+--- refuse bad_rule
+--- ask
+alter table Item add check ((n) > 0);
+select n from Item;
+alter table Item drop check (n > 0)
+--- refuse bad_rule
+--- ask
+create index on Item (m);
+create index on Item (n)
+--- refuse bad_rule
+--- ask
+create index quick on Item (m);
+drop index on Item (m);
+alter table Item add unique (n, m), drop unique (m, n), add check (n > 0), drop check (n > 0);
+insert into Item set n = 1, m = 1
+--- refuse unique_clash
+misfits none
+--- ask
+alter table Item add check (n > 0), drop check (n > 0);
+insert into Item set n = 0, m = 1
+--- refuse check_failed
+misfits none
+--- ask
+alter table Item add unique (m), add unique (m), drop unique (m)
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+alter table Item add check (m > 1), add check (m > 1), drop check (m > 1)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Item add constraint one unique (n, m), add constraint two check (n > 0), drop unique (n, m), drop check (n > 0);
+alter table Item drop constraint one, drop constraint two;
+insert into Item set n = 0, m = 1;
+insert into Item set n = 0, m = 1
+--- changed 2
+--- after
++ Item {"n": 0, "m": 1}
++ Item {"n": 0, "m": 1}
+
+=== A rule keeps its name when it's built again
+why: n gets another type, so its unique rule is built again. It's still the rule called one.
+reading: built-again, rule-names
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item add constraint one unique (n)
+--- changed 0
+--- after
+--- ask
+alter table Item alter column n type decimal(1);
+alter table Item drop constraint one;
+insert into Item set n = 1
+--- changed 1
+--- after
+~ table Item (n decimal(1))
+~ x {"n": "1.0"}
++ Item {"n": "1.0"}
+
+=== A rule on JSON only has to go before the list ends
+why: Nobody can say whether two JSON values are the same, so a rule can't use j. A rule that has a field twice is different. It's wrong by itself, so it's refused straight away.
+reading: structure-in-turn, json-opaque
+--- schema
+create table Item (n int, j json optional)
+--- ask
+alter table Item add unique (n, j)
+--- refuse bad_rule
+--- ask
+create index on Item (j);
+alter table Item add column m int
+--- refuse bad_rule
+--- ask
+alter table Item add unique (n, n), drop unique (n, n)
+--- refuse bad_rule
+--- ask
+create index on Item (n, n);
+drop index on Item (n, n)
+--- refuse bad_rule
+--- ask
+alter table Item add unique (n, j), drop unique (j, n);
+create index on Item (j);
+drop index on Item (j)
+--- changed 0
+--- after
+
+=== Two ways back can share a name until the list ends
+why: Shop can only have one thing called items once the list ends, whether it's a field or a way back. Until then two can have the name, and it doesn't matter which one took it first.
+reading: structure-in-turn
+--- schema
+create table Shop (n int, size int);
+create table Item (n int, at references Shop optional, old references Shop optional inverse items)
+--- rows
+table Shop n size
+p [1, 5]
+table Item n at old
+x [1, "@p", null]
+--- ask
+alter table Item alter column at set inverse items
+--- refuse duplicate_name
+--- ask
+alter table Shop add column items int optional;
+select n from Shop;
+alter table Item alter column old drop inverse
+--- refuse duplicate_name
+--- ask
+alter table Shop rename column size to items
+--- refuse duplicate_name
+--- ask
+alter table Shop rename column size to items, rename column items to size;
+alter table Shop add column items int optional;
+alter table Item alter column old drop inverse
+--- changed 0
+--- after
+~ table Shop (n int, size int, items int optional)
+~ p {"items": null}
+--- ask
+alter table Shop drop column items with data;
+alter table Item alter column old set inverse items
+--- changed 0
+--- after
+~ table Shop (n int, size int)
+--- ask
+alter table Item alter column at set inverse size;
+alter table Item alter column n set default 1
+--- refuse duplicate_name
+--- ask
+alter table Item alter column at set inverse size;
+alter table Shop drop column size with data;
+select count(size) as n from Shop
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+~ table Shop (n int)
+--- ask
+alter table Item alter column at set inverse items, alter column old drop inverse;
+select count(items) as n from Shop
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+
+=== A command that repeats itself is refused straight away
+why: Each one is wrong whatever the structure is, so it doesn't matter that the next change would take it away again.
+reading: structure-in-turn
+--- schema
+create table Shop (n int);
+create table Bin (n int);
+create table Item (n int, of references Shop | Bin optional, s enum('a', 'b'))
+--- ask
+alter table Item alter column of type references Bin | Bin, alter column of type references Bin | Shop
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop | Shop optional, drop column at
+--- refuse duplicate_name
+--- ask
+alter table Item alter column s type enum('b', 'a', 'b'), drop column s
+--- refuse duplicate_name
+--- ask
+create table New (n int, n int);
+drop table New
+--- refuse duplicate_name
+
+=== A pair of ends and a rule on one of them can't both stay
+why: If a link goes both ways, nobody can tell its ends apart. So a rule on x alone, or a way back from x, has to go before the list ends, or the pair does. If the list makes the table, the code is the one that create table gives.
+reading: structure-in-turn, two-way-unique, two-way-ends
+--- schema
+create table Person (name text);
+create table Knows (n int, x references Person, y references Person, between x and y)
+--- ask
+alter table Knows add unique (x), add column m int optional
+--- refuse one_end_unique
+--- ask
+create table Likes (x references Person, y references Person unique);
+alter table Likes add between x and y
+--- refuse bad_rule
+--- ask
+alter table Knows alter column x set inverse known, add column m int optional
+--- refuse end_inverse
+--- ask
+alter table Knows alter column x set inverse known, alter column x drop inverse, add unique (x), drop unique (x)
+--- changed 0
+--- after
+--- ask
+alter table Knows alter column x set inverse known, add unique (x), drop between x and y;
+select count(known) as n from Person
+--- answer
+{"n": "int"}
+--- changed 0
+--- after
+
+=== Dropping a table covers what the list took from it before
+why: Its rows go with all of their fields, so with data on the table says it all. Without that, the table is what loses data. What another table loses still counts, and so does a list that ends before the table goes.
+reading: first-problem
+--- schema
+create table Item (n int, m int);
+create table Other (n int, m int)
+--- rows
+table Item n m
+x [1, 1]
+table Other n m
+y [1, 1]
+--- ask
+alter table Item drop column m;
+drop table Item
+--- refuse loses_data
+--- ask
+alter table Item drop column m;
+select n from Item;
+drop table Item with data
+--- refuse loses_data
+--- ask
+alter table Other drop column m;
+alter table Item drop column m;
+drop table Item with data
+--- refuse loses_data
+mentions Other
+--- ask
+alter table Item drop column m;
+alter table Other drop column m;
+alter table Item add column z int optional
+--- refuse loses_data
+mentions Item
+--- ask
+alter table Item drop column m, rename to Thing;
+drop table Thing with data
+--- changed 0
+--- after
+- table Item
+
+=== A new field is judged by the change that made it required
+why: In the first list, one could be missing until the third change, and two never could. So the problem is two, even though one was added first.
+reading: first-problem, blamed-change, names-at-the-end
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item add column one int optional, add column two int, alter column one drop optional
+--- refuse not_empty
+mentions two
+--- ask
+alter table Item add column one int optional, alter column one drop optional
+--- refuse not_empty
+--- ask
+alter table Item add column one int, alter column one set optional
+--- changed 0
+--- after
+~ table Item (n int, one int optional)
+~ x {"one": null}
+
+=== A default moves to its choice's new place
+why: The new order is b, a. So a row that gets b from the default comes before a, and it's the only one that's less than a.
+reading: converted-default
+--- schema
+create table Item (n int, s enum('a', 'b') default 'b')
+--- rows
+table Item n s
+x [1, "a"]
+--- ask
+alter table Item alter column s type enum('b', 'a');
+insert into Item set n = 2;
+select n, s, s < 'a' as less from Item order by s
+--- answer
+{"n": "int", "s": "enum", "less": "boolean"}
+[2, "b", true]
+[1, "a", false]
+--- changed 1
+--- after
+~ table Item (n int, s enum('b', 'a'))
++ Item {"n": 2, "s": "b"}
+
+=== A default that doesn't fit comes before the rows
+why: 1.25 can't be a whole number, whatever is in the rows. So that's the problem, and not the field that would be lost. The row's 2.00 can become 2, so at first only the default is in the way. Then the row gets 1.50, and without the default that's what doesn't fit.
+reading: converted-default, first-problem
+--- schema
+create table Item (n int, d decimal(2) default 1.25)
+--- rows
+table Item n d
+x [1, "2.00"]
+--- ask
+alter table Item drop column n, alter column d type int
+--- refuse does_not_fit
+misfits none
+--- ask
+alter table Item alter column d type int
+--- refuse does_not_fit
+misfits none
+--- ask
+update Item set d = 1.5 where n = 1
+--- changed 1
+--- after
+~ x {"d": "1.50"}
+--- ask
+alter table Item drop column n, alter column d drop default, alter column d type int
+--- refuse loses_data
+--- ask
+alter table Item alter column d drop default, alter column d type int
+--- refuse does_not_fit
+misfits Item 1 @x
+
+=== A second change of type is refused before anyone asks whether it could work
+why: n is already a float in this list. Text could never come from a number, but that doesn't matter any more.
+reading: one-rewrite
+--- schema
+create table Item (n int)
+--- ask
+alter table Item alter column n type float, alter column n type text
+--- refuse converted_twice
+--- ask
+alter table Item add column m int optional, alter column m type json
+--- refuse converted_twice
+--- ask
+alter table Item alter column n type int, alter column n type text
+--- refuse cannot_convert
+
+=== A table isn't named by a field that isn't there
+why: Item is named by code. Whether n or nothing is a field makes no difference, because it isn't what the table is named by.
+reading: named-by-words
+--- schema
+create table Item (n int, code text, named by code)
+--- ask
+alter table Item drop named by n
+--- refuse bad_rule
+--- ask
+alter table Item drop named by nothing
+--- refuse bad_rule
+--- ask
+alter table Item drop named by code, add named by n
+--- changed 0
+--- after
+
+=== Words that don't make a change
+why: Each one is missing something, or says something the grammar doesn't have.
+--- schema
+create table Item (n int)
+--- ask
+alter table Item
+--- refuse syntax
+--- ask
+alter table Item add n int
+--- refuse syntax
+--- ask
+alter table Item drop column n with
+--- refuse syntax
+--- ask
+alter table Item alter column n int
+--- refuse syntax
+--- ask
+alter table Item add column c int,
+--- refuse syntax
+--- ask
+alter table Item alter column n type references Item inverse items
+--- refuse syntax
+--- ask
+drop Item
+--- refuse syntax
+--- ask
+alter type Item
+--- refuse syntax

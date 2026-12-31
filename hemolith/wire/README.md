@@ -469,7 +469,7 @@ These come from the server itself, from reading the request and from opening or 
 | 503 | `no_users` | The server couldn't get at its users. That's a mistake in Hemolith. | fix it |
 | 503 | `stopping` | The server is stopping. | soon |
 | 505 | `http_version` | It isn't HTTP/1.1. | fix it |
-| 507 | `disk_full` | The server's disk is full. Someone has to make room on it first. | fix it |
+| 507 | `disk_full` | The server's disk is full. Someone has to make room on it first. Deleting rows still works, and so does dropping a table or an index, in a request that doesn't add anything. | fix it |
 
 The limits here are what the server starts with. Its settings can change most of them.
 
@@ -487,6 +487,13 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 - `blockers` has an entry for each field that points at a row that would go. `count` is how many rows do, and `first` has the IDs of a few.
 - `hidden_blockers` is `true` if there are more, in tables that this login can't read.
 - `blockers_left_out` is only there when the list is too long to send. It's how many entries are missing.
+
+**A change to the structure that saved rows don't fit** says which ones in the detail `misfits`:
+
+- `table` is the table they're in, and `count` is how many there are.
+- `first` has the IDs of up to 10 of them, lowest first.
+- For a new unique rule there's `pairs` instead. Each one is two rows with the same values: the one with the lowest ID, then one that repeats it. `count` is how many rows repeat another.
+- A login that can't read the table gets neither `first` nor `pairs`.
 
 ## What's still going to change
 

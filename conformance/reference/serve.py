@@ -66,6 +66,8 @@ class Server:
             found["line"], found["column"] = place(text, error.at)
         if error.blockers:
             found["blockers"] = error.blockers
+        if error.misfits:
+            found["misfits"] = error.misfits
         return {"error": found}
 
 

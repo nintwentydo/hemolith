@@ -121,6 +121,7 @@ pub shareable service Database {
     /// | `TimeLimit` | the kind `Limit` and the code `out_of_time`, as `send` gives |
     /// | `RowLimit` | the kind `Limit` and the code `too_many_rows`, as `send` gives |
     /// | `DeleteBlocked` | `wire.delete_blocked(message, …)`, with its `blockers` and `hidden_blockers` |
+    /// | any with `misfits` | its usual kind and code, and then `with_misfits` |
     /// | `Storage("disk_full")` | `wire.disk_full(message)` |
     ///
     /// Rows can leave before the work is saved, unless there's `work.once`. That's safe, because the client

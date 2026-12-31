@@ -123,13 +123,22 @@ priv fn mem_build(mut s: MemState, number: u32, cutoff: MemCutoff) fails { Chang
     let e = s.indexes[i].entries
     let spot = mem_seek(e, [], 0)
     let end = mem_end(e)
+    let clashes = ClashTally.new()
+    let is_in_lot = false
     while mem_is_before(spot, end) {
+        mem_check_cutoff(cutoff)?
         let older = e.lists[spot.list][spot.at]
         spot = mem_after(e, spot)
-        let .Some(newer) = mem_match(e, spot, older.key) else { continue }
-        let key = mem_key(s.indexes[i], s.tables[t].rows[newer - 1].bytes) catch { x => fail .Failed(x) }
-        if key.is_whole { fail .UniqueClash { table: s.indexes[i].table, index: number, ids: (s.tables[t].rows[older.number - 1].id, s.tables[t].rows[newer - 1].id) } }
+        let has_match = false
+        if mem_match(e, spot, older.key) is .Some(newer) {
+            let key = mem_key(s.indexes[i], s.tables[t].rows[newer - 1].bytes) catch { x => fail .Failed(x) }
+            has_match = key.is_whole
+        }
+        if has_match || is_in_lot { clashes.add(s.tables[t].rows[older.number - 1].id) }
+        if is_in_lot && !has_match { clashes.end_lot() }
+        is_in_lot = has_match
     }
+    if clashes.refusal(s.indexes[i].table, number) is .Some(why) { fail why }
 }
 
 /// The new bytes of every row of a table, or `.None` if they stay as they are. It refuses if a row
@@ -137,11 +146,11 @@ priv fn mem_build(mut s: MemState, number: u32, cutoff: MemCutoff) fails { Chang
 priv fn mem_new_bytes(t: MemTable, was: hemolith.schema.Table, now: hemolith.schema.Table, next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: MemCutoff) -> Option<Vec<Vec<u8>>> fails { ChangeError } {
     let sources: Vec<MemSource> = [MemSource { part: mem_part(was.field(f.slot) ?? f, false), rewrite: .None } for f in now.fields]
     let first_rewrite: Option<u64> = .None
-    let check: Option<u64> = .None
+    let has_demands = false
     for i in 0..steps.len() {
         if steps[i].table != t.number { continue }
         match steps[i].work {
-            .CheckRows => if check.is_none() { check = .Some(i) },
+            .CheckRows { why } => if why != .Rules { has_demands = true },
             .Rewrite { from, to, choices } => {
                 let .Some(old) = was.field(from) else { fail .Failed(mem_fault("bad_step", i)) }
                 let place = mem_field_at(now, to)
@@ -152,9 +161,10 @@ priv fn mem_new_bytes(t: MemTable, was: hemolith.schema.Table, now: hemolith.sch
             .LosesData | .BuildIndex { .. } | .BuildUnique { .. } | .NeedsNoRows => {},
         }
     }
-    if first_rewrite.is_none() && check.is_none() { return .None }
+    if first_rewrite.is_none() && !has_demands { return .None }
     let types = now.slots()
     let all: Vec<Vec<u8>> = Vec.with_capacity(t.rows.len())
+    let misfits = MisfitTally.new()
     for row in t.rows {
         mem_check_cutoff(cutoff)?
         if row.bytes.is_empty() {
@@ -163,24 +173,34 @@ priv fn mem_new_bytes(t: MemTable, was: hemolith.schema.Table, now: hemolith.sch
         }
         let .Some(saved) = hemolith.value.Row.open(row.bytes) else { fail .Failed(mem_damaged(0)) }
         let values: Vec<hemolith.value.Value> = [.Missing for _ in types]
+        let fits = true
         for i in 0..now.fields.len() {
             let f = now.fields[i]
             let v = mem_value(saved, sources[i].part) catch { e => fail .Failed(e) }
             if sources[i].rewrite is .Some((step, choices)) {
-                v = mem_convert(v, f.kind, choices) ?? fail .DoesNotFit { step, slot: .Some(f.slot), id: row.id }
+                match mem_convert(v, f.kind, choices) {
+                    .Some(turned) => v = turned,
+                    .None => {
+                        misfits.add(mem_to_blame(steps, t.number, f.slot, v) ?? step, .Some(f.slot), row.id)
+                        fits = false
+                        continue
+                    },
+                }
             }
-            if check is .Some(step) {
-                if !mem_fits(v, f, next) { fail .DoesNotFit { step, slot: .Some(f.slot), id: row.id } }
+            if !mem_fits(v, f, next) {
+                let .Some(step) = mem_to_blame(steps, t.number, f.slot, v) else { fail .Failed(mem_fault("nothing_to_blame", t.number.to_u64())) }
+                misfits.add(step, .Some(f.slot), row.id)
+                fits = false
             }
             values[f.slot.to_u64()] = v
         }
         let .Some(step) = first_rewrite else { continue }
         let bytes: Vec<u8> = []
-        hemolith.value.push_row(mut bytes, now.version, types, values) catch {
-            hemolith.value.Error { .. } => fail .DoesNotFit { step, slot: .None, id: row.id }
-        }
+        // A row that already has a value that doesn't fit isn't also too long to save.
+        if fits && (try hemolith.value.push_row(mut bytes, now.version, types, values)).is_err() { misfits.add(step, .None, row.id) }
         all.push(bytes)
     }
+    if misfits.refusal() is .Some(why) { fail why }
     if first_rewrite.is_some() { .Some(all) } else { .None }
 }
 
@@ -204,7 +224,28 @@ priv fn mem_convert(v: hemolith.value.Value, kind: hemolith.value.FieldType, cho
     }
 }
 
-/// What `CheckRows` asks of one field. The caller looks at checks, because only it can read one.
+/// Which step asks for something this row doesn't have in a field, or took away what it does have. When one
+/// change took several things from the field, it's the first of that change's steps for it.
+priv fn mem_to_blame(steps: [hemolith.schema.Step], table: u32, slot: u16, v: hemolith.value.Value) -> Option<u64> {
+    let first: Option<(u64, u64)> = .None
+    for i in 0..steps.len() {
+        if steps[i].table != table { continue }
+        let .CheckRows { why } = steps[i].work else { continue }
+        let (field, is_it): (u16, bool) = match why {
+            .Required { slot: s } => (s, v.is_missing()),
+            .Choice { slot: s, choice } => (s, if v is .Enum(own) { own.choice == choice } else { false }),
+            .Target { slot: s, table: gone } => (s, if v is .Reference(to) { to.table == gone } else { false }),
+            .Rules => continue,
+        }
+        if field != slot { continue }
+        let at = if first is .Some((change, j)) { if change == steps[i].change { j } else { i } } else { i }
+        if is_it { return .Some(at) }
+        first = .Some((steps[i].change, at))
+    }
+    .None
+}
+
+/// Whether a field can have this. The caller looks at checks, because only it can read one.
 priv fn mem_fits(v: hemolith.value.Value, f: hemolith.schema.Field, next: hemolith.schema.Schema) -> bool {
     match (v, f.kind) {
         (.Missing, _) => f.optional,
