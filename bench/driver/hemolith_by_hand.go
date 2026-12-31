@@ -254,7 +254,8 @@ func (a *answer) endAfter(word string) (changed int64, err error) {
 func (a *answer) nothingChanged() error {
 	changed, err := a.end()
 	if err == nil && changed != 0 {
-		return notExpected("a question changed %d rows", changed)
+		a.fail("a question changed something")
+		return a.err
 	}
 	return err
 }
@@ -354,7 +355,7 @@ type byHand struct {
 	questions map[string]*handQuestion
 	head      []byte // of every request, up to the length
 
-	conn net.Conn  // none before the first request, or after anything went wrong
+	conn net.Conn  // none before the first request, or after anything went wrong. If its last answer wasn't one, the next request makes a new one
 	used time.Time // when its last answer came
 	ctx  context.Context
 	calm func() // stops watching ctx
@@ -435,9 +436,10 @@ func (c *byHand) ask(ctx context.Context) (*answer, error) {
 		c.body = append(c.body, '}')
 	}
 	c.body = append(c.body, '}')
-	if c.conn != nil && time.Since(c.used) > idleFor {
+	if c.conn != nil && (time.Since(c.used) > idleFor || c.answer.err != nil) { // or its last answer wasn't one
 		c.Close()
 	}
+	c.answer = answer{}
 	if c.conn == nil {
 		conn, err := c.dial(ctx)
 		if err != nil {
@@ -464,9 +466,12 @@ func (c *byHand) ask(ctx context.Context) (*answer, error) {
 		return nil, err
 	}
 	if status != http.StatusOK {
-		return nil, refusal(body)
+		if err = refusal(body); errors.Is(err, errBadAnswer) {
+			c.Close()
+		}
+		return nil, err
 	}
-	c.answer = answer{b: body}
+	c.answer.b = body
 	c.answer.want(c.asked.front)
 	return &c.answer, c.answer.err
 }
@@ -805,7 +810,8 @@ func (c *byHand) wrote(ctx context.Context, may ...int64) (int64, error) {
 	}
 	changed, err := a.endAfter(`"changed":`)
 	if err == nil && !slices.Contains(may, changed) {
-		err = notExpected("it changed %d rows", changed)
+		a.fail("it changed another number of rows")
+		err = a.err
 	}
 	return changed, err
 }
@@ -851,7 +857,8 @@ func (c *byHand) PlaceOrder(ctx context.Context, o Order, items []Item) (int64, 
 	}
 	changed, err := a.end()
 	if want := int64(2*len(items) + 1); err == nil && changed != want { // each product, each line, and the order
-		err = notExpected("it changed %d rows, and not %d", changed, want)
+		a.fail("it changed another number of rows")
+		err = a.err
 	}
 	if err != nil {
 		return 0, false, err

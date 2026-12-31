@@ -621,12 +621,14 @@ func TestWhatTheServerRefuses(t *testing.T) {
 func TestWhenTheClientByHandConnectsAgain(t *testing.T) {
 	hand := handFor(t)
 	answer := inOne(`{"changed":1,"complete":true}`)
-	connections := answered(hand, 1<<20, answer, answer, answer[:20], answer, answer)
-	for i, want := range []int{1, 2, 2, 3, 3} {
+	refused := strings.Replace(inOne(`{"error":{"code":"busy","message":"later","maybe_done":false}}`), "200 OK", "503 Busy", 1)
+	other := inOne(`{"changed":2,"complete":true}`)
+	connections := answered(hand, 1<<20, answer, answer, answer[:20], answer, refused, answer, other, answer, strings.Replace(other, "200 OK", "503 Busy", 1), answer)
+	for i, want := range []int{1, 2, 2, 3, 3, 3, 3, 4, 4, 5} { // after a refusal, the connection is as good as before. After an answer that isn't one, it's not
 		if i == 1 {
 			hand.used = time.Now().Add(-idleFor - time.Second) // the server may be closing it by now
 		}
-		if err := hand.InsertOrder(t.Context(), newOne); (err == nil) != (i != 2) || *connections != want {
+		if err := hand.InsertOrder(t.Context(), newOne); (err != nil) != (i > 0 && i%2 == 0) || *connections != want {
 			t.Fatalf("request %d: %v, on connection %d", i, err, *connections)
 		}
 	}
