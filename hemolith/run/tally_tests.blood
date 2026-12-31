@@ -374,10 +374,12 @@ test "shortcuts: a request that runs short gives up one thing at a time" {
         // How many requests took one run, two or three.
         let runs = [0u64, 0, 0]
         let saved_by_lead: u64 = 0
-        for first in ["select at from Post where author.name = 'p7' order by at", "select at from Post where author.name >= 'p' order by at", "select n from Person where n < 3 order by n"] {
+        for first in ["select at from Post where author.name = 'p7' order by at", "select n from Person where n < 3 order by n",
+            // These two lose their first turn, so they cost more than they do plainly.
+            "select at from Post where author.name >= 'p' order by at", "select body, at from Post where author.town.name = 't3' order by at desc limit 3"] {
             let text = "$first; ${afterwards()}"
             let whole = going(store, watch, text, .OnlyPlainly, PLENTY).0
-            let most = 2 * enough_plainly(store, watch, text, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })
+            let most = std.num.max(went(store, watch, text, .Both, PLENTY)?.paid, went(store, watch, text, .OnlyPlainly, PLENTY)?.paid) + 2
             for work in 0..most {
                 let limits = Limits { work, ..PLENTY }
                 let (one, two) = (went(store, watch, text, .Both, limits)?, went(store, watch, text, .Carefully, limits)?)
@@ -414,12 +416,14 @@ priv fn cut_every_run(watch: TablesWatch) needs { std.sys.Random } fails { ReadE
     provide { WatchClock(watch) } {
         let store = turns_store()?
         defer MemoryStore.release(move store)
-        let text = "select at from Post where author.name >= 'p' order by at; ${afterwards()}"
-        let work = enough_plainly(store, watch, text, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })
-        let limits = Limits { work, ..until_late() }
-        // It takes three runs.
-        assert went(store, watch, text, .Both, limits)?.said == "work_limit"
-        assert went(store, watch, text, .Carefully, limits)?.said == "work_limit"
+        // This loses its first turn. The limit is only just enough for that and for finding both ends of the walk after it, and more than enough for
+        // all of it the plain way.
+        let first = "select at from Post where author.name >= 'p' order by at"
+        let text = "$first; ${afterwards()}"
+        let limits = Limits { work: went(store, watch, first, .Both, until_late())?.paid + 2, ..until_late() }
+        // So it takes three runs.
+        assert went(store, watch, text, .Both, limits)?.again == .Some(Allowed.Carefully)
+        assert went(store, watch, text, .Carefully, limits)?.again == .Some(Allowed.OnlyPlainly)
         reset_watch(watch)
         let whole = went(store, watch, text, .OnlyPlainly, limits)?.said
         let in_last = [calls_of(watch, op) for op in EVERY_OP]
@@ -435,8 +439,10 @@ priv fn cut_every_run(watch: TablesWatch) needs { std.sys.Random } fails { ReadE
                 let said = send_cut_within(store, watch, text, .None, Params.new(), limits)
                 let order = order_of(watch)
                 let more = order.len() - place_of(order, op, nth) - 1
-                if said != "nothing changed: stopped" || more > 3 { dbg("$op $nth: $said, after $more more calls") }
-                assert said == "nothing changed: stopped" && more <= 3
+                // Nothing asks any more after the very last call.
+                let is_done = more == 0 && said == whole
+                if said != "nothing changed: stopped" && !is_done || more > 3 { dbg("$op $nth: $said, after $more more calls") }
+                assert (said == "nothing changed: stopped" || is_done) && more <= 3
                 reset_watch(watch)
                 cut_short_at(watch, op, nth, .OutOfTime)
                 let late = send_cut_within(store, watch, text, .None, Params.new(), limits)
