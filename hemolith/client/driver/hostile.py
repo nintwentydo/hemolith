@@ -64,8 +64,9 @@ class Peer:
     def send(self, data):
         self.sock.sendall(data)
 
-    def reply(self, body, status=200, extra=b"", length=None):
+    def reply(self, body, status=200, extra=None, length=None):
         n = len(body) if length is None else length
+        extra = when(status, body) if extra is None else extra
         self.send(b"HTTP/1.1 %d X\r\nContent-Length: %s\r\nHemolith-Request: %s\r\n%s\r\n" % (status, str(n).encode(), self.id, extra) + body)
 
 
@@ -170,7 +171,14 @@ def refuse_and_stop(p):
     time.sleep(30)
 
 
-def nameless(status, body, extra=b""):
+def when(status, body):
+    """The header that Hemolith sends with a 503 that goes away by itself. The format's table says which do."""
+    soon = status == 503 and any(b'"%s"' % code.encode() in body for _, code, advice in CODES if advice == "soon")
+    return b"Retry-After: 0\r\n" if soon else b""
+
+
+def nameless(status, body, extra=None):
+    extra = when(status, body) if extra is None else extra
     return b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n%s\r\n" % (status, len(body), extra) + body
 
 
@@ -478,7 +486,7 @@ CODES = re.findall(r"^\| (\d{3}) \| `([a-z0-9_]+)` \|.*\| (soon|fix it|same ID|l
 # These can only be about a query, so the library has no words for them in a reply to a change.
 ONLY_QUERIES = set("""json_name_twice json_int_too_big json_too_many_digits bad_write_id write_id_too_new time_limit_too_long not_read_only bad_parameter
     bad_parameter_name repeated_parameter wrong_type bad_text overflow underflow inexact out_of_range no_time_zone too_long write_id_too_old write_id_reused
-    delete_blocked out_of_time too_many_rows too_many_parameters row_too_big reply_too_big damaged_reply structure_busy structure_changed
+    delete_blocked out_of_time too_many_rows too_many_parameters row_too_big reply_too_big damaged_reply structure_busy structure_changed cache_busy
     maybe_saved database_stopped not_kept lost_request""".split())
 
 
@@ -638,8 +646,11 @@ CASES = [
     ("a write ID that came before with something else", Server(reply(error(False, False, "write_id_reused"), 409)), [write(write_id=OLD_ID)], [], both(ends("unknown", "write_id_reused", 1), never_says("may or may not", "This write happened"))),
     ("a saved reply that's damaged", Server(reply(error(False, True, "damaged_reply"), 500)), [write()], [], both(ends("unknown", "damaged_reply", 1), says("may or may not have happened"), never_says("This write happened"))),
     ("settled after nobody knows", Server(hang_up, reply(SETTLED, 409)), [write()], [], ends("refused", "taken", 2)),
-    ("busy after nobody knows", Server(hang_up, reply(BUSY, 503)), [write()], ["tries=2"], ends("unknown", "too_busy", 2)),
+    ("busy after nobody knows", Server(hang_up, reply(BUSY, 503)), [write()], ["tries=2"], both(ends("unknown", "too_busy", 2), says("An earlier copy of it may have worked, and the last one was refused: Too busy.", "send exactly the same write again"))),
     ("busy every time", Server(reply(BUSY, 503)), [write()], ["tries=3"], ends("refused", "too_busy", 3)),
+    # The same code with nothing that says when. Somebody has to look at the server first.
+    ("a database that can't be opened", Server(reply(error(False, False, "database_unavailable"), 503, b"")), [write(), read(), CHANGE], [], both(ends("refused", "database_unavailable", 1), sent(3))),
+    ("a busy server from a later version", Server(reply(error(False, False, "brand_new"), 503, b"Retry-After: 0\r\n"), OK), [write()], [], both(ends("worked", tries=2), same_bytes)),
     ("a bad login for an earlier write", Server(reply(BAD_LOGIN, 401)), [write(write_id=OLD_ID)], [], ends("unknown", "bad_login", 1)),
     ("a bad login", Server(reply(BAD_LOGIN, 401)), [write()], [], ends("refused", "bad_login", 1)),
     ("busy for a second", Server(reply(BUSY, 503, b"Retry-After: 1\r\n"), OK), [write()], [], both(ends("worked", tries=2), gap(1.0, 10))),

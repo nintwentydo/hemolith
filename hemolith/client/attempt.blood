@@ -263,7 +263,7 @@ priv fn shortened(text: str, most: u64) -> str {
 
 priv fn refused(status: u16, move e: hemolith.wire.Error, retry_after_ms: Option<u64>) -> Came {
     Came {
-        outcome: heard(status, e),
+        outcome: heard(status, e, retry_after_ms.is_some()),
         trouble: trouble("", ""), was_full: status == 503 && e.code == FULL,
         // The server only has this code for this. It isn't believed with another status, or with `maybe_done` false.
         happened: status == 500 && e.code == "saved_without_answer" && e.maybe_done(),
