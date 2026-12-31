@@ -18,6 +18,9 @@ sometimes stopped with SIGTERM. With --plug, a kill also takes any part of what 
 The server gets a small log and a small cache, so that it tidies up again and again beside the clients, and some rows are big, so that pages
 have to come back from the disk. The output says how often the log went on to its other file, going by when the two files changed.
 
+A run needs enough of everything to show anything, or it fails. If the disk is slow, the clients go on until they have that, for up to
+three times as long, and the output says so.
+
 A run that has a problem keeps its history, and prints where it is. `check` looks at one again, and needs no server for it. `postgres`
 does workload 1 in Postgres, where the check has to find faults at the weaker levels and none at `serializable`.
 It runs in a network of its own, because clients that hang up leave closed connections behind.
@@ -272,8 +275,9 @@ class Someone(threading.Thread):
             except OSError:
                 time.sleep(0.005)
                 continue
-            # The next server can get the same port. So this is only surely a connection to that one if it's still up.
-            if self.place.up.is_set() and self.place.server.starts == number:
+            # The next server can get the same port. So this is only surely a connection to that one if it's still up now, and the loop then
+            # sees whether it's still the same one.
+            if self.place.up.is_set():
                 self.connections[which] = connection
             else:
                 connection.close()
@@ -656,7 +660,7 @@ def main():
     options.add_argument("--only", choices=list(WORKLOADS))
     options.add_argument("--level", choices=history_postgres.LEVELS, help="only this one, for postgres")
     whole, some = at_least(int, "above 0", lambda n: n > 0), at_least(float, "above 0", lambda n: n > 0)
-    options.add_argument("--seconds", type=some, help="how long the clients go on, for each workload. 35 unless you say, or 8 for each level of Postgres.")
+    options.add_argument("--seconds", type=some, help="how long the clients go on, for each workload. 35 unless you say, or 8 for each level of Postgres. A slow disk can make it three times as long.")
     options.add_argument("--clients", type=whole, default=16)
     options.add_argument("--seed", type=int)
     options.add_argument("--kills", type=at_least(int, "0 or more", lambda n: n >= 0), help="how many times the server is ended. About one every 3.5 seconds unless you say.")

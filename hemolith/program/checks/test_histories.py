@@ -4,6 +4,8 @@
     python3 hemolith/program/checks/test_histories.py
 
   Hand-written   One small history for each kind of fault, and a good one beside it that differs in as little as possible.
+  Recording      The part that writes histories down, with stand-ins for the server, the network and the clock. Also what a run has to
+                 have, at each level of Postgres too, and what counts as noticing a planted mistake.
   Every order    Small random histories from a pretend database that sometimes gets it wrong. For each, this tries every order there is,
                  with every choice of which unknown writes happened. The check has to come to the same verdict.
   Damaged        Good histories with one thing changed. Each kind of damage has to be noticed every time. With HISTORY=FILE:FILE it
@@ -552,6 +554,37 @@ class HandWritten(unittest.TestCase):
                 s.write(2, 12, 13, 2, 3, refusal("write_id_reused"), write_id="w")
                 s.unit({"read": {"every_name": True}}, 4, 5, whole(names))
                 self.expect(s, wanted)
+
+    def test_a_reused_id_of_a_claim_and_a_link(self):
+        """Nobody else wants the name, so nothing can have refused it, and its link has to be there. Reads that don't look at the name say so."""
+        for other, saw, wanted in ((False, [], "late"), (False, [1], "yes"), (True, [], "yes")):
+            with self.subTest(other=other, saw=saw):
+                s = Story()
+                s.unit({"links": [[1, 12, 13, 5]], "claim": [7, 100], "read": {"lists": [12], "names": []}}, 1, None, None, "w")
+                if other:
+                    s.claim(7, 102, 1, None, None)
+                s.write(2, 12, 13, 2, 3, refusal("write_id_reused"), write_id="w")
+                s.read(4, 5, {12: (saw, [])})
+                self.expect(s, wanted)
+
+    def test_a_name_was_taken_by_the_time_that_a_claim_had_run(self):
+        """Two claims with no answer. The one with the ID had run by 3, so by then one of them had the name."""
+        for sent, wanted in ((4, "late"), (2.5, "yes")):
+            with self.subTest(sent=sent):
+                s = Story()
+                s.claim(7, 102, 1, None, None)
+                s.claim(7, 100, 1, None, None, write_id="w")
+                s.write(2, 12, 13, 2, 3, refusal("write_id_reused"), write_id="w")
+                s.unit({"read": {"lists": [12], "names": [7]}}, sent, 5, whole([[12, 0, 0, [], [], []]]))
+                self.expect(s, wanted)
+
+    def test_a_walk_never_uses_a_link_twice(self):
+        for links, wanted in (([(12, 12)], "yes"), ([(12, 13)], "yes"), ([(12, 12), (12, 12)], "late"), ([(12, 13), (13, 13)], "late"), ([(13, 12), (13, 13)], "yes")):
+            with self.subTest(links=links):
+                s = Story()
+                s.unit({"links": [[n, a, b, 5] for n, (a, b) in enumerate(links, 1)], "read": {"lists": [10], "names": []}}, 1, 2, seen({10: ([], [])}))
+                s.unit({"read": {"group": 1, "walk": 2, "from": 12, "table": False}}, 3, 4, whole([]))
+                self.expect(s, wanted, *(["a saved write is missing from what was read later"] if wanted == "late" else []))
 
     def test_one_write_adds_its_links_in_order(self):
         kind = "one write's links aren't together in a list, in the order it added them"
@@ -1228,6 +1261,13 @@ class Recording(unittest.TestCase):
                 histories.Place(real, self.recorder).end(how, random.Random(7))
                 real.process.stdout.close()
                 self.assertEqual(self.recorder.problems == before, is_right, self.problems())
+        # It can also fall over after we've looked and before the signal gets there. Then only its status says so.
+        for how in ("killed", "unplugged"):
+            with self.subTest(how=how):
+                before, real.process, real.alive = self.recorder.problems, subprocess.Popen(["sh", "-c", "exit 42"]), lambda: True
+                real.process.wait()
+                histories.Place(real, self.recorder).end(how, random.Random(7))
+                self.assertGreater(self.recorder.problems, before)
 
     def wire(self, client, answer, number=1, at_read=lambda: None):
         """Gives a client a connection to a pretend server that always says this. Gives back when it really sent and heard."""
@@ -1417,6 +1457,10 @@ class Recording(unittest.TestCase):
                 return self.file.write(text)
 
         self.recorder.file, client = Full(self.recorder.file), self.client()
+        with self.assertRaises(OSError):
+            self.recorder.write(what="try")
+        self.assertEqual(self.recorder.problems, 1)
+        self.recorder.file.left, self.recorder.problems = 2, 0
         client.turn = lambda: self.recorder.write(what="try")
         with contextlib.redirect_stdout(io.StringIO()):
             client.run()
