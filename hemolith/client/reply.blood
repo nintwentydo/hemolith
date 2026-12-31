@@ -1,0 +1,104 @@
+// The head of a reply, and a login header. None of this touches the network.
+namespace hemolith.client
+
+/// The longest head this reads. Hemolith's are under 1 KB.
+priv const MAX_HEAD_BYTES: u64 = 65_536
+
+/// What the client needs from the head of a reply.
+@derive(Eq, Show)
+priv struct Head {
+    priv status: u16,
+    priv framing: http.BodyFraming,
+    /// Where the body starts.
+    priv end: u64,
+    /// Whether the connection can take another request afterwards.
+    priv keep: bool,
+    /// The request this answers, if the reply says.
+    priv request: Option<str>,
+    priv retry_after_ms: Option<u64>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Look { More, Bad, Interim { end: u64 }, Final }
+
+/// Whether the first reply in `rx` that isn't an interim one has its whole head.
+priv fn has_final_head(rx: [u8]) -> bool {
+    let from: u64 = 0
+    loop {
+        let (look, _) = read_head(rx[from..])
+        match look {
+            .Interim { end } => from += end,
+            .Final | .Bad => return true,
+            .More => return false,
+        }
+    }
+}
+
+/// Reads the head at the front of `rx`.
+priv fn read_head(rx: [u8]) -> (Look, Option<Head>) {
+    let scan: u64 = 0
+    let shown = rx[..std.num.min(rx.len(), MAX_HEAD_BYTES)]
+    let end = http.scan_head(shown, mut scan) catch { std.NotFound {} => return (if rx.len() >= MAX_HEAD_BYTES { .Bad } else { .More }, .None) }
+    let span = http.parse_reply_head_span(shown[..end], false) catch { http.BadReply { .. } => return (.Bad, .None) }
+    // 101 changes to another protocol, which nobody asked for.
+    if span.status == 101 { return (.Bad, .None) }
+    if span.status < 200 { return (.Interim { end }, .None) }
+    let head = Head { status: span.status, framing: span.framing, end, keep: span.minor == 1, request: .None, retry_after_ms: .None }
+    let at = span.head_start
+    while at < span.head_end {
+        let line_end = shown.find_byte(at, span.head_end, '\n')
+        let line = shown[at..line_end]
+        at = line_end + 1
+        let colon = line.find_byte(0, line.len(), ':')
+        if colon == line.len() { continue }
+        let name = line[..colon]
+        let value = trimmed(line[colon + 1..])
+        if is_same(name, b"connection") { if names_close(value) { head.keep = false } }
+        else if is_same(name, b"hemolith-request") {
+            let shown_id = std.text.from_utf8_lossy(value)
+            // Two that differ can't both be right.
+            if head.request is .Some(before) && before != shown_id { return (.Bad, .None) }
+            head.request = .Some(shown_id)
+        }
+        else if is_same(name, b"retry-after") {
+            let seconds = std.text.parse_u64(std.text.from_utf8_lossy(value)) ?? 0u64
+            head.retry_after_ms = .Some(seconds.saturating_mul(1000))
+        }
+    }
+    (.Final, .Some(head))
+}
+
+/// Whether a `Connection` header lists `close`.
+priv fn names_close(value: [u8]) -> bool {
+    let from: u64 = 0
+    while from <= value.len() {
+        let end = value.find_byte(from, value.len(), ',')
+        if is_same(trimmed(value[from..end]), b"close") { return true }
+        from = end + 1
+    }
+    false
+}
+
+priv fn is_same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a[i]) != lower(b[i]) { return false } }
+    true
+}
+
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn trimmed(bytes: [u8]) -> [u8] from { bytes } {
+    let from: u64 = 0
+    let to = bytes.len()
+    while from < to && is_space(bytes[from]) { from += 1 }
+    while to > from && is_space(bytes[to - 1]) { to -= 1 }
+    bytes[from..to]
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+/// HTTP Basic. The first colon ends the name, so the name can't have one as itself.
+priv fn basic(user: str, password: Password) -> str {
+    let plain = "${user.replace("%", "%25").replace(":", "%3A")}:${password.text}"
+    "Basic ${std.enc.base64_str(plain, .Standard)}"
+}

@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from real import WORKSPACE, build
@@ -181,8 +181,8 @@ MISTAKES = [
     ("settings are used before they're checked", "hemolith/server/server.blood",
      "    let _ = check_settings(settings)?\n    let threads = ", "    let threads = ", databases("odd_settings")),
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
-     ("    let ready = try hemolith.server.get_ready(settings)\n    let signals = match move ready {\n        .Ok(signals) => signals,\n        .Err(why) => {\n            close_all(move shared, std.sys.Clock.now() + CLOSE_NS)\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
-      "    std.sys.Signals.close(move signals) ?? ()\n"), ("", ""), KILL),
+     ("    let done = try hemolith.server.get_ready(settings)\n    let ready = match move done {\n        .Ok(ready) => ready,\n        .Err(why) => {\n            close_all(move shared, std.sys.Clock.now() + CLOSE_NS)\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
+      "hemolith.server.serve_ready(settings, ready)", "    ready.close()\n"), ("", "hemolith.server.serve(settings)", ""), KILL),
 ]
 
 
@@ -231,7 +231,10 @@ def plant(source, base, number, mistake, without):
             program = None if check[0] == "blood" else build(folder, folder)
         except SystemExit as e:
             return str(e)[-1500:], ""
-        said, broke = run(folder, program, check)
+        try:
+            said, broke = run(folder, program, check)
+        except subprocess.TimeoutExpired as e:
+            said, broke = f"it took more than {e.timeout:.0f} s, and had said {str(e.stdout or '')[-300:]}", True
         if broke or not said:
             return f"{' '.join(check)} {'broke, and that says nothing' if broke else 'did not notice'}: {said}", ""
         return "", said
@@ -252,8 +255,11 @@ def main():
         source = copy_workspace(WORKSPACE, Path(base) / "as-it-is")
         program = build(source, source) if any(c[0] != "blood" for c in checks) else None
         without = {c: pool.submit(lambda c=c: run(source, program, c)[0]) for c in checks}
-        tried = [pool.submit(plant, source, Path(base), number, m, without) for number, m in enumerate(chosen)]
-        for mistake, (trouble, noticed) in zip(chosen, (t.result() for t in tried)):
+        tried = {pool.submit(plant, source, Path(base), number, m, without): m for number, m in enumerate(chosen)}
+        for each in as_completed(tried):
+            mistake = tried[each]
+            # One that can't be tried mustn't take the others' results with it.
+            trouble, noticed = each.result() if not each.exception() else (f"trying it failed: {each.exception()!r}", "")
             problems += bool(trouble)
             print(("PROBLEM  " if trouble else "noticed  ") + mistake[0] + "\n         " + (trouble or noticed), flush=True)
     if problems or not chosen:

@@ -31,7 +31,7 @@ priv const OPEN_NS: u64 = 5_000_000_000
 priv const MOST_NAMES: u64 = 20
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process } {
-    let ended = provide { std.tasks.PoolTasks } { try start() }
+    let ended = provide { std.tasks.PoolTasks, hemolith.server.Malloc } { try start() }
     if ended is .Err(why) {
         // For the server, this can go to a log that nobody reads.
         provide { std.tasks.PoolTasks } { hemolith.server.say_last(why.text) }
@@ -40,7 +40,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, st
 }
 
 priv fn start()
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (.Some(verb), .Some(folder)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else { fail Failed { text: USAGE } }
     if verb == "serve" { return serve(folder)? }
     if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
@@ -139,20 +139,12 @@ priv const START_NS: u64 = 5_000_000_000
 /// Whether this runs on a thread of its own. If Blood can't start one for a task, it runs the task right where it was started, and one that
 /// waits for whoever started it would wait for ever. They say `go` straight afterwards, so if that doesn't come, this is such a task and it
 /// has to give up. Then nothing watches how long closing takes, which only matters if a disk hangs on the same day.
-priv fn is_on_its_own(go: std.sync.Semaphore) -> bool needs { std.sys.Clock } { go.acquire_timeout(1, std.time.nanos(START_NS)) }
+priv fn is_on_its_own(go: std.sync.Semaphore) -> bool { go.acquire_timeout(1, std.time.nanos(START_NS)) }
 
 /// Ends the program, because a disk keeps it from closing something.
 priv fn give_up() needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     hemolith.server.say_last("Ended without closing every database, because a disk doesn't answer or is very slow. Everything that was answered as saved is saved.")
     std.sys.Process.exit(1)
-}
-
-/// Whether someone has told the program to stop, waiting this long for it.
-priv fn is_told_to_stop(signals: std.sys.SignalWatcher, ns: u64) -> bool needs { std.sys.Signals } {
-    let signal = std.sys.Signals.wait(signals, .Some(ns)) ?? .None
-    // Another kind can be in front of it.
-    if signal is .Some(.Usr1) { signal = std.sys.Signals.wait(signals, .Some(0)) ?? .None }
-    signal is .Some(.Int) || signal is .Some(.Term)
 }
 
 /// Ends the program if closing isn't done by then. The server does the same for requests.
@@ -175,15 +167,15 @@ priv fn close_all(move shared: std.sync.Shared<hemolith.engine.Engine>, until: u
 }
 
 priv fn serve(folder: str)
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (settings, options) = read_settings(folder)?
     let e = hemolith.engine.open_for_keepers(folder, options) catch { why => fail cant_open(folder, why) }
     settings.other_files = e.more_files()
     let shared = std.sync.Shared.new(move e)
     // This has to come before any thread starts, and so before anything is said. Otherwise SIGTERM could end the program there and then.
-    let ready = try hemolith.server.get_ready(settings)
-    let signals = match move ready {
-        .Ok(signals) => signals,
+    let done = try hemolith.server.get_ready(settings)
+    let ready = match move done {
+        .Ok(ready) => ready,
         .Err(why) => {
             close_all(move shared, std.sys.Clock.now() + CLOSE_NS)
             fail Failed { text: why.message.clone() }
@@ -214,7 +206,7 @@ priv fn serve(folder: str)
         while std.sys.Clock.now() < opened_by && !is_told {
             if !has_looked { has_looked = looked.try_acquire(1) }
             if has_looked && !shared.with({ e => e.is_opening() }) { break }
-            is_told = is_told_to_stop(signals, 1_000_000)
+            is_told = ready.is_told_to_stop(1_000_000)
         }
         // Not any later. Once the server runs, only its own log says anything.
         let text: Option<str> = if has_looked { unknown.with { mut u => u.clone() } } else if is_told { .None } else { .Some("Can't tell yet whether everything in $folder/databases belongs to a database, because a disk is slow or doesn't answer.") }
@@ -223,25 +215,25 @@ priv fn serve(folder: str)
         settings.other_files = shared.with { e => e.more_files() }
         let ended: Result<bool, hemolith.server.StartError> = if is_told { hemolith.server.say_last("Told to stop before it listened."); .Ok(false) }
             else if is_missing.load(.Acquire) { .Err(hemolith.server.StartError { message: "This machine didn't start the few threads that look after databases. Try again when it's less busy, or allow the server more threads." }) }
-            else { provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve(settings) } }
+            else { provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve_ready(settings, ready) } }
         if ended is .Err(why) { served = .Some(why.message.clone()) }
         let now = std.sys.Clock.now()
         // If it never served anyone, nothing is new, and whoever started it wants to know what's wrong. A second signal means that someone
         // doesn't want to wait for this. It may have come while the last requests ended, or be waiting still.
-        let is_hurried = ended is .Ok(true) || is_told_to_stop(signals, 0)
+        let is_hurried = ended is .Ok(true) || ready.is_told_to_stop(0)
         let clear_until = if served.is_some() || is_hurried { 0 } else { now + CLEAR_NS }
         until = now + CLOSE_NS + shared.with({ e => e.stop(clear_until); e.databases().len() }) * CLOSE_EACH_NS
         let still_busy = KEEPERS + 1
         while still_busy > 0 {
             if over.try_acquire(1) { still_busy -= 1; continue }
             if std.sys.Clock.now() >= until { give_up() }
-            if is_told_to_stop(signals, 1_000_000) { shared.with { e => e.stop_clearing() } }
+            if ready.is_told_to_stop(1_000_000) { shared.with { e => e.stop_clearing() } }
         }
         for k in move keepers { std.tasks.Task.join_ok(move k) }
     }
     let _ = std.sync.Mutex.into_inner(move unknown)
     close_all(move shared, until)
     // Only now. Without this, a second signal would end the program while a database closes.
-    std.sys.Signals.close(move signals) ?? ()
+    ready.close()
     if served is .Some(text) { fail Failed { text: text.clone() } }
 }

@@ -73,7 +73,7 @@ priv const MS: u64 = 1_000_000
 
 pub fn main()
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process } {
-    let ended = provide { std.tasks.PoolTasks } { try start() }
+    let ended = provide { std.tasks.PoolTasks, hemolith.server.Malloc } { try start() }
     if ended is .Err(message) {
         std.sys.Stdio.eprintln(message.text)
         std.sys.Process.exit(1)
@@ -85,7 +85,7 @@ priv struct Failed { priv text: str }
 priv const USAGE: str = "Usage:\n  stand_in setup NAME USERS_FILE\n  stand_in serve USERS_FILE [setting=number ...]"
 
 priv fn start()
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let verb = std.sys.Env.arg(0) ?? ""
     if verb == "setup" {
         let (.Some(name), .Some(path)) = (std.sys.Env.arg(1), std.sys.Env.arg(2)) else { fail Failed { text: USAGE } }
@@ -352,6 +352,17 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
             tell(send(mut answer))?
         }
         one_text(mut answer, "done", "${sum % 2}")?
+    }
+    else if first == "crowd" {
+        // Memory for the work alone, in MB: half in one long list, half in short texts.
+        let wanted = number(words, 1)?
+        if wanted > 100 { fail hemolith.wire.Error.new(.BadRequest, "bad_query", "That's too much memory for a check.") }
+        let half = wanted * 500_000
+        let numbers: Vec<u64> = []
+        for i in 0..half / 8 { numbers.push(i) }
+        let texts: Vec<str> = []
+        for _ in 0..half / 100 { texts.push(std.text.repeat("x", 100)) }
+        one_text(mut answer, "held", "${numbers.len() * 8 + texts.len() * 100}")?
     }
     else if first == "wait" { pause(number(words, 1)?, mut answer, send)?; one_text(mut answer, "done", "yes")? }
     else if first == "late" {
