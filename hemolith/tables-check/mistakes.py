@@ -8,7 +8,7 @@ ROWS, SAVING = "rows", "saving"
 
 WRITES, FINISH, REPLIES, IDS = "writes.blood", "finish.blood", "replies.blood", "ids.blood"
 READS, LAYER, RECORD, STRUCTURE, ENTRIES, OPEN = "reads.blood", "layer.blood", "record.blood", "structure.blood", "entries.blood", "tables.blood"
-TIDY = "../store/tidy.blood"
+TIDY, ROOTS = "../store/tidy.blood", "../store/roots.blood"
 
 # Code that several mistakes change
 END_EARLY_AND_WAIT = """        // Nothing to save, but what it read still has to be safe before anyone hears about it.
@@ -32,7 +32,7 @@ CLOSED = """    w.earlier.append_copy(w.changed.keys())
     w.changed.clear()
 """
 PAGES_LENGTH = "    let pages = store.with_desk { mut d => d.length() }\n"
-NEXT_ROOT = "    let generation = saved.generation + 1\n"
+NEXT_ROOT = "    let saved = Saved { number: state.number, generation: last.generation + 1, names: state.names, map, pages, mark }\n"
 
 MISTAKES = [
     # Waiting until it's safe
@@ -52,7 +52,7 @@ MISTAKES = [
     # ran, and the second if a length that the file reached meanwhile isn't safe.
     ("a tidy-up trusts its flush after somebody else's failed", SAVING,
      (TIDY, "    // Whoever flushed last may have lost some of this caller's pages.\n    if s.is_stopped() { fail Error.Stopped }\n", ""),
-     (TIDY, "    // It may have stopped since the last flush, and then nothing more is written.\n    if store.is_stopped() { fail Error.Stopped }\n", "")),
+     (ROOTS, "        // It may have stopped since the last flush, and then nothing more is written.\n        if s.is_stopped() { fail Error.Stopped }\n", "")),
     ("a root counts on a length that came after its flush began", SAVING, (TIDY, PAGES_LENGTH, ""), (TIDY, NEXT_ROOT, PAGES_LENGTH + NEXT_ROOT)),
 
     # The four faults that these checks found, with the code as it was
@@ -128,7 +128,7 @@ MISTAKES = [
     ("the highest row number is the lowest one", ROWS, (READS, ".Backwards, 1, 1) { key, _value => last", ".Forwards, 1, 1) { key, _value => last")),
     ("the highest row number isn't given once the request has changed the table", ROWS,
      (READS, "    let last: Option<u64> = .None\n    let is_bad", "    if d.work.changed.keys_view().any({ r => r.table == table }) { return .None }\n    let last: Option<u64> = .None\n    let is_bad")),
-    ("trees from the last moment are used again", ROWS, (OPEN, "                s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }\n", "")),
+    ("trees from the last moment are used again", ROWS, (OPEN, "    s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }\n", "")),
 
     # Keys and older rows
     ("a key can be longer than the store takes", ROWS, (ENTRIES, "    if key > hemolith.pages.MAX_KEY { fail", "    if key > hemolith.pages.MAX_KEY * 2 { fail")),

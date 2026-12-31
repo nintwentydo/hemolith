@@ -6,26 +6,26 @@ priv const SORT_BYTES: u64 = 268_435_456
 
 /// Does one of these commands, if that's what `verb` is. `words` is what came after it.
 fn run_export_command(verb: str, words: Vec<str>) -> bool
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
     run_it(verb, words) catch { why => fail Failed { text: harmless(why.text) } }
 }
 
 priv fn run_it(verb: str, words: Vec<str>) -> bool
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
     // As in `start`: Blood puts this in place of a byte that isn't UTF-8, and then the name or the path is another one than was typed.
     let is_odd = words.any({ w => w.contains("\u{fffd}") })
     match (verb, words.len()) {
-        ("export" | "load", 3) | ("quick-check", 1) | ("full-check" | "check", 1 | 2) | ("export-users" | "load-users", 2) if is_odd =>
+        ("export", 3) | ("load", 3 | 4) | ("quick-check", 1) | ("full-check" | "check", 1 | 2) | ("export-users", 2) | ("load-users", 2 | 3) if is_odd =>
             fail Failed { text: "Every name and path has to be UTF-8, without the character U+FFFD." },
         ("export", 3) => export_one(words[0], words[1], words[2])?,
-        ("load", 3) => load_one(words[0], words[1], words[2])?,
+        ("load", 3 | 4) => load_one(words[0], words[1], words[2], making_options(4)?)?,
         ("quick-check", 1) => quick_check(words[0])?,
         ("full-check", 1) => full_check(words[0], "${without_slash(words[0])}.full-check")?,
         ("full-check", 2) => full_check(words[0], words[1])?,
         ("check", 1) => check_files(words[0], .None)?,
         ("check", 2) => check_files(words[0], .Some(words[1].clone()))?,
         ("export-users", 2) => export_users(words[0], words[1])?,
-        ("load-users", 2) => load_users(words[0], words[1])?,
+        ("load-users", 2 | 3) => load_users(words[0], words[1], making_options(3)?)?,
         _ => return false,
     }
     true
@@ -55,18 +55,18 @@ priv fn without_slash(path: str) -> str {
     path[0..end].clone()
 }
 
-priv fn export_one(folder: str, name: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    let e = open_here(folder)?
+priv fn export_one(folder: str, name: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
+    let e = open_here(folder, hemolith.engine.Options {})?
     defer close_after(move e)
     let all = e.export_database(name, without_slash(to)) catch { why => fail Failed { text: "'$name' wasn't exported: ${ended("$why")}" } }
     say("Exported '$name' to $to, and read every file back. ${contents(all)}.")
     warn_if_empty(all)
 }
 
-priv fn load_one(folder: str, name: str, from: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+priv fn load_one(folder: str, name: str, from: str, options: hemolith.engine.Options) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
     // Looking at the export first means that a wrong path doesn't leave a new server behind.
     let _ = hemolith.export.quick_check(from) catch { why => fail not_loaded(name, why.message()) }
-    let e = open_or_set_up(folder)?
+    let e = open_or_set_up(folder, options)?
     defer close_after(move e)
     // An earlier load that was interrupted can have left as many files as this one is about to make.
     e.finish_removals()
@@ -89,8 +89,8 @@ priv fn not_loaded(name: str, why: str) -> Failed { Failed { text: "'$name' wasn
 /// Some reasons end with a full stop already.
 priv fn ended(why: str) -> str { if why.ends_with(".") { why.clone() } else { "$why." } }
 
-priv fn open_here(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    let e = hemolith.engine.open(folder, hemolith.engine.Options {}) catch { why => fail cant_open(folder, why) }
+priv fn open_here(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
+    let e = hemolith.engine.open(folder, options) catch { why => fail cant_open(folder, why) }
     warn_of_unknown(folder, e)
     e
 }
@@ -98,8 +98,8 @@ priv fn open_here(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs, std
 priv fn warn_of_unknown(folder: str, e: hemolith.engine.Engine) needs { std.sys.Fs, std.sys.Stdio } { if about_unknown(folder, e) is .Some(text) { say(text) } }
 
 /// Makes a folder for a server if there isn't one, and says so in case the path is wrong.
-priv fn open_or_set_up(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    match move (try hemolith.engine.open(folder, hemolith.engine.Options {})) {
+priv fn open_or_set_up(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
+    match move (try hemolith.engine.open(folder, options)) {
         .Ok(e) => {
             warn_of_unknown(folder, e)
             return move e
@@ -111,9 +111,9 @@ priv fn open_or_set_up(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs
         let hint = if looks_half_made(folder) { " It looks like a server that was only half made, by a command that was stopped. If that's what it is, remove it and try again." } else { "" }
         fail Failed { text: "$folder isn't a server, and there's something in it already. Use a folder that's empty, or one that isn't there yet.$hint" }
     }
-    hemolith.engine.set_up(folder) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
+    hemolith.engine.set_up(folder, options) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
     say("There was no server in $folder, so this made one. It has no users yet.")
-    open_here(folder)?
+    open_here(folder, options)?
 }
 
 /// Whether a folder has anything in it, apart from the lock that's left there when setting up a server is stopped right at the start.
@@ -155,7 +155,7 @@ priv fn quick_check(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Faile
     warn_if_empty(all)
 }
 
-priv fn full_check(path: str, work: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
+priv fn full_check(path: str, work: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
     let options = hemolith.engine.Options {}
     let all = hemolith.export.full_check(path, work, options.database, SORT_BYTES) catch { why => fail Failed { text: ended(why.message()) } }
     say("This export can be loaded, and gives back everything in it. ${contents(all)}.")
@@ -163,8 +163,8 @@ priv fn full_check(path: str, work: str) needs { std.sys.Fs, std.sys.Clock, std.
     warn_if_ahead(all)
 }
 
-priv fn check_files(folder: str, only: Option<str>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    let e = open_here(folder)?
+priv fn check_files(folder: str, only: Option<str>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
+    let e = open_here(folder, hemolith.engine.Options {})?
     defer close_after(move e)
     let found = e.check_databases(only) catch { why => fail Failed { text: "Can't check that: ${ended("$why")}" } }
     let bad: u64 = 0
@@ -182,8 +182,8 @@ priv fn check_files(folder: str, only: Option<str>) needs { std.sys.Fs, std.sys.
     if bad > 0 { fail Failed { text: "Something is damaged. Copy the whole folder somewhere safe before you do anything else with it." } }
 }
 
-priv fn export_users(folder: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
-    let e = open_here(folder)?
+priv fn export_users(folder: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
+    let e = open_here(folder, hemolith.engine.Options {})?
     defer close_after(move e)
     let n = e.export_users(to) catch { why => fail Failed { text: "The users weren't exported: ${ended("$why")}" } }
     say("Exported ${counted(n.users, "user")} and ${counted(n.roles, "role")} to $to. It has password hashes in it, so keep it private.")
@@ -191,9 +191,9 @@ priv fn export_users(folder: str, to: str) needs { std.sys.Fs, std.sys.Random, s
     if n.users == 0 { say("Careful: this server has no users.") }
 }
 
-priv fn load_users(folder: str, from: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+priv fn load_users(folder: str, from: str, options: hemolith.engine.Options) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, hemolith.direct.Disk } fails { Failed } {
     let _ = hemolith.export.read_people(from) catch { why => fail Failed { text: "The users weren't loaded: ${ended(why.message())}" } }
-    let e = open_or_set_up(folder)?
+    let e = open_or_set_up(folder, options)?
     defer close_after(move e)
     let n = e.load_people(from) catch {
         hemolith.engine.Error.MaybeSaved => fail Failed { text: "The users may not have been loaded: ${ended("${hemolith.engine.Error.MaybeSaved}")}" },

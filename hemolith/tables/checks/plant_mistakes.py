@@ -287,6 +287,7 @@ MISTAKES = [
     # This one is the store's. After some saves it writes its root again, and after others it doesn't, so there are two of them.
     ("a delete can't use the space that's kept back for it", "finish.blood",
      "if (d.work.has_deletes || d.work.has_drops)", "if d.work.has_drops"),
+    ("a database has another ID than its data file", "tables.blood", "    set_up(s, store.id())?\n", "    set_up(s, id)?\n"),
     ("a database can be made over one that's there", "tables.blood",
      "    if is_set_up(s)? { fail store_error(hemolith.store.Error.AlreadyThere) }\n", ""),
     ("after a change that failed, reads can see half of it", "layer.blood",
@@ -533,7 +534,7 @@ MISTAKES = [
     # The saving test used to let this one through. Saves would save the root again for nothing, and if that failed, an app would hear that
     # nobody knows about a write that was safe.
     ("the store forgets that a tidy-up has told the root how long the log's files are", "../store/tidy.blood",
-     "        d.unsure = 0\n        d.known = known\n", "        d.unsure = 0\n        d.known = Known { sizes: d.known.sizes, reached: known.reached }\n"),
+     "        d.known = known\n        d.tidied += 1\n", "        d.known = Known { sizes: d.known.sizes, reached: known.reached }\n        d.tidied += 1\n"),
     # The structure that sessions share
     ("a shared structure is used whatever its number is", "tables.blood", "    if number == known { return .None }", "    if known != 0 { return .None }"),
     ("a newer structure is used for an older moment", "tables.blood",
@@ -544,9 +545,16 @@ MISTAKES = [
      "    std.sync.Shared.release(share_plan(m.s.db, Plan.of(d.common[0].structures, next.clone())))\n"),
     ("a session starts with the newest structure and never looks at the moment", "tables.blood",
      "    let known = s.plan.with { p => p.number }\n",
-     "    let taken = s.db.newest.with { mut newest => newest.share() }\n        let is_newer = taken.with { p => p.number } > s.plan.with { p => p.number }\n"
-     "        std.sync.Shared.release(std.mem.replace(mut s.plan, move taken))\n        if is_newer { return Moment { s, snapshot: s.inner.read() catch { e => fail store_error(e) } } }\n"
-     "        let known = s.plan.with { p => p.number }\n"),
+     "    let taken = s.db.newest.with { mut newest => newest.share() }\n    let is_newer = taken.with { p => p.number } > s.plan.with { p => p.number }\n"
+     "    std.sync.Shared.release(std.mem.replace(mut s.plan, move taken))\n    if is_newer { return Moment { s, snapshot: s.inner.read() catch { e => fail store_error(e) } } }\n"
+     "    let known = s.plan.with { p => p.number }\n"),
+    ("a start goes round again once it has the new structure", "tables.blood",
+     "        .Ok(.Some(plan)) => std.sync.Shared.release(std.mem.replace(mut s.plan, move plan)),\n",
+     "        .Ok(.Some(plan)) => {\n            snapshot.close()\n            std.sync.Shared.release(std.mem.replace(mut s.plan, move plan))\n            return s.start()?\n        },\n"),
+    ("a start goes round again if it had to work out the new structure", "tables.blood",
+     "    .Some(share_plan(db, newer))\n}\n", "    std.sync.Shared.release(share_plan(db, newer))\n    newer_plan(db, n, known)?\n}\n"),
+    ("a start drops the new structure and goes on with the one it knew", "tables.blood",
+     "std.sync.Shared.release(std.mem.replace(mut s.plan, move plan))", "std.sync.Shared.release(move plan)"),
     ("a request that's running goes by the newest structure", "layer.blood",
      "            if known.id != id { known = hemolith.run.Structure { id, schema: plan.schema.clone() } }\n",
      "            if known.id != id { known = hemolith.run.Structure { id, schema: here.s.db.newest.with { mut newest => newest.with { p => p.schema.clone() } } } }\n"),

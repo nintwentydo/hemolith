@@ -8,13 +8,11 @@ One program, one folder. Everything the server keeps is in the folder you give i
 
 | Command | What it does |
 | --- | --- |
-| `hemolith setup FOLDER NAME` | Makes the folder if there isn't one, and an admin. Shows the password once. |
+| `hemolith setup FOLDER NAME` | Makes the folder if there isn't one, and an admin. Shows the password once. See [which disks](#which-disks) will do. |
 | `hemolith create-database FOLDER NAME` | Makes an empty database |
 | `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
 | `hemolith databases FOLDER` | Lists the databases, one on each line. If one can't be used, it says why and ends with 1 |
 | `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
-
-**Only give `setup` a new folder, or one that Hemolith made.** Anywhere else it can replace files of yours that are called `data.new`, `log0` or `log1`, in a folder called `users`. If the first setup was stopped partway, start again with a new folder.
 
 Stop the server before you run any of the others. While it's running, you can make, remove and list databases [over HTTP](users.md#every-action).
 
@@ -45,6 +43,7 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `work` | `1000000000` | The most work that one request can do. Each row, link or index entry it reads counts as one. |
 | `rows` | `10000000` | The most rows in one answer |
 | `log_mb` | `64 MB` | How big each database's log gets before the server clears it. At most 16384. See [below](#a-bigger-log). |
+| `allow_unproven_disk` | none | `1` makes databases on any file system. See [which disks](#which-disks). |
 | `host_name` | none | A name that the server can be reached by. You can give it more than once. See [other computers](#other-computers). |
 | `unprotected_address` | none | Another address to listen on, in place of `127.0.0.1`. See [other computers](#other-computers). |
 
@@ -58,6 +57,14 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 - **Time to start after a crash.** The server goes through the whole log of a database before it can be used.
 
 `hemolith/program/README.md` says what was measured.
+
+## Which disks
+
+**Use ext4 or XFS.** On those we tested what's left after a disk has failed to save something. On any other file system, such as btrfs or ZFS, Hemolith refuses to make a database. If the disk fails to save something there, a database could be lost the next time it's opened, and the server opens it again by itself. So keep backups.
+
+To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning.
+
+With Docker, keep the folder in a volume. What's outside one is usually on `overlayfs`, and that's refused too.
 
 ## Memory
 
@@ -118,7 +125,7 @@ The log never has a password, a value or the text of a query in it. If the log c
 
 Then start the server. It finishes what was saved but not yet tidied up, and then it listens. If that takes a database more than 5 seconds, the server listens without it. Until that one is ready, requests to it get `database_unavailable`, so send them again in a moment.
 
-- **If you got a whole answer with `"complete":true`, the change is still there,** apart from what's in [known faults](differences.md#known-faults). The server only answers once the change is on the disk. An error [says what it means](changes.md#what-an-error-tells-you).
+- **If you got a whole answer with `"complete":true`, the change is still there,** apart from what's in [known faults](differences.md#known-faults) and, if you don't use ext4 or XFS, in [which disks](#which-disks). The server only answers once the change is on the disk. An error [says what it means](changes.md#what-an-error-tells-you).
 - A change that wasn't answered happened as a whole, or not at all. If it had a [`write_id`](changes.md#if-you-dont-hear-back), send it again to find out which.
 
 ## Backups
@@ -132,10 +139,10 @@ Then start the server. It finishes what was saved but not yet tidied up, and the
 | How to check it | One command compares every row | Start a server on it |
 | When to use it | For backups, and to move to a newer version | After a disk error |
 
-To try them, with `hemolith` on your `PATH`, make a folder with a database in it:
+To try them, with `hemolith` on your `PATH`, make a folder in your home folder, with a database in it:
 
 ```sh
-cd "$(mktemp -d)" &&
+cd "$(mktemp -d -p ~)" &&
 PASSWORD=$(hemolith setup data ann) &&
 hemolith create-database data shipping
 ```

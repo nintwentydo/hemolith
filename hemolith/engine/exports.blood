@@ -47,7 +47,7 @@ fn Engine.get_hold_of(e: Engine, name: str) -> std.sync.Shared<Opened> fails { E
 
 /// Makes a database from an export. If this fails, or the power goes, there's no such database, unless the error is `MaybeSaved`. The
 /// only files it ever deletes are the ones it made itself.
-pub fn Engine.load_database(e: Engine, name: str, from: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+pub fn Engine.load_database(e: Engine, name: str, from: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     check_name(name)?
     let is_taken = e.list.with { mut l => l.has(name) }
     if is_taken { fail Error.NameTaken { name: name.clone() } }
@@ -67,14 +67,14 @@ pub fn Engine.load_database(e: Engine, name: str, from: str) -> hemolith.export.
         if !(why is .MaybeSaved | .BadList) {
             // If the files can't go now, a keeper or the next start deletes them.
             e.add_removed(number)
-            e.delete_files(number)
+            e.finish_removal(.Some(number))
         }
     }
     made?
 }
 
 /// Makes the files of a new database, with everything from an export in them.
-fn Engine.load_files(e: Engine, number: u32, id: std.Uuid, from: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.load_files(e: Engine, number: u32, id: std.Uuid, from: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     let folder = e.database_folder(number)
     make_folder(folder, id)?
     let all = hemolith.export.load(from, folder, e.options_for(id), SORT_BYTES) catch { why => fail Error.Export { why } }
@@ -85,7 +85,7 @@ fn Engine.load_files(e: Engine, number: u32, id: std.Uuid, from: str) -> hemolit
     all
 }
 
-fn Engine.name_loaded(e: Engine, number: u32, id: std.Uuid, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.name_loaded(e: Engine, number: u32, id: std.Uuid, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     let opened = open_database(e.database_folder(number), number, e.options_for(id)) catch { why => fail Error.NotMade { why } }
     e.give_name(Prepared { number, id, opened: move opened, is_empty: false }, name)?
     // It's on the list now. If its folder couldn't be marked as well, an older list that's put back would have it deleted. The next start
@@ -108,7 +108,7 @@ priv const MOST_PROBLEMS: u64 = 20
 
 /// Checks the files of every database, or of one: that every page makes sense and none is used twice or lost, and that every index,
 /// reference and unique rule agrees with the rows. It only reads, apart from moving what's safe in the log into the data file.
-pub fn Engine.check_databases(e: Engine, only: Option<str>) -> Vec<Checked> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn Engine.check_databases(e: Engine, only: Option<str>) -> Vec<Checked> needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     let all: Vec<Checked> = []
     if only is .None { all.push(e.check_own()) }
     let is_found = false
@@ -127,7 +127,7 @@ pub fn Engine.check_databases(e: Engine, only: Option<str>) -> Vec<Checked> need
     all
 }
 
-priv fn Engine.check_own(e: Engine) -> Checked needs { std.sys.Fs, std.sys.Clock } {
+priv fn Engine.check_own(e: Engine) -> Checked needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     let found = try e.with_own { o => try o.find_problems() }
@@ -190,7 +190,7 @@ pub struct PeopleLoaded {
 pub struct Lost { pub role: str, pub allow: str, pub database: str, pub table: str }
 
 /// Writes every user and role to a new file, with their permissions and password hashes. Databases and tables go by name.
-pub fn Engine.export_users(e: Engine, to: str) -> PeopleCount needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Engine.export_users(e: Engine, to: str) -> PeopleCount needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     let all = match e.load_users()? {
         .Some(bytes) => (hemolith.access.State.from_bytes(bytes) catch { why => fail Error.Users { why } }).everyone(),
         .None => hemolith.access.Everyone { roles: [], users: [] },
@@ -223,7 +223,7 @@ pub fn Engine.export_users(e: Engine, to: str) -> PeopleCount needs { std.sys.Fs
 /// anyone, because the new table can hold something else.
 ///
 /// This engine doesn't know the users until it's opened again.
-pub fn Engine.load_people(e: Engine, from: str) -> PeopleLoaded needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Engine.load_people(e: Engine, from: str) -> PeopleLoaded needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     if e.load_users()? is .Some(bytes) {
         let now = hemolith.access.State.from_bytes(bytes) catch { why => fail Error.Users { why } }
         let all = now.everyone()

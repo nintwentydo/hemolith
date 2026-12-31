@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import plug
-from real import Real, Refused, build
+from real import ANY_DISK, Real, Refused, build
 
 ROWS = 30
 
@@ -137,11 +137,11 @@ def setting_up(program, case, first, finished):
     shown = first.strip()
     if not shown:
         need(not finished, "it finished and showed no password")
-        again = subprocess.run([program, "setup", case / "data", "ann"], capture_output=True, text=True, timeout=120)
+        again = subprocess.run([program, "setup", case / "data", "ann", ANY_DISK], capture_output=True, text=True, timeout=120)
         if again.returncode:
             # The admin was saved, and nobody saw their password. The way back is the one it says: another name.
             need("already a user or role called 'ann'. Pick another name" in again.stderr, f"setting up again said: {again.stderr}")
-            again = subprocess.run([program, "setup", case / "data", "bea"], capture_output=True, text=True, timeout=120)
+            again = subprocess.run([program, "setup", case / "data", "bea", ANY_DISK], capture_output=True, text=True, timeout=120)
             need(again.returncode == 0, f"setting up with another name said: {again.stderr}")
             after(program, case, {"bea": again.stdout.strip()}, lambda c, names: need(names == [], f"there are databases: {names}"), login="bea")
             return "another name works"
@@ -195,7 +195,7 @@ def exported(program, case, finished):
 
 def with_users(program, case, passwords, finished):
     """Everyone is there, or nobody is. Then they can be loaded again."""
-    ran = subprocess.run([program, "load-users", case / "data", case / "users"], capture_output=True, text=True, timeout=120)
+    ran = subprocess.run([program, "load-users", case / "data", case / "users", ANY_DISK], capture_output=True, text=True, timeout=120)
     need(ran.returncode == 0 and not finished or "already" in ran.stderr, f"loading them again said: {ran.stderr}")
     with Real(program, there=(case, passwords)) as server:
         server.start()
@@ -250,8 +250,8 @@ def one(program, library, base, kind, given, stop, seed):
         if kind == "serving":
             sure, maybe = serve_until(program, library, case, passwords, stop, rng)
         else:
-            words = {"setting up": ("setup", data, "ann"), "making": ("create-database", data, "new"), "removing": ("remove-database", data, "gone"),
-                     "loading": ("load", data, "new", base / "export"), "exporting": ("export", data, "old", case / "out"), "new users": ("load-users", data, case / "users")}[kind]
+            words = {"setting up": ("setup", data, "ann", ANY_DISK), "making": ("create-database", data, "new", ANY_DISK), "removing": ("remove-database", data, "gone"),
+                     "loading": ("load", data, "new", base / "export", ANY_DISK), "exporting": ("export", data, "old", case / "out"), "new users": ("load-users", data, case / "users", ANY_DISK)}[kind]
             first, finished = run_until(program, library, case, words, stop)
             sure = {"old": "full"} if given else {}
             if kind == "making" and finished:
@@ -313,7 +313,7 @@ def main():
         passwords = template(program, base / "old", ["old"])
         both = template(program, base / "both", ["old", "gone"])
         # A server without users, and what goes in it.
-        for words in (("export", base / "old", "old", base / "export"), ("export-users", base / "old", base / "users"), ("load", base / "empty", "old", base / "export")):
+        for words in (("export", base / "old", "old", base / "export"), ("export-users", base / "old", base / "users"), ("load", base / "empty", "old", base / "export", ANY_DISK)):
             subprocess.run([program, *words], check=True, capture_output=True)
         for kind, start in (("setting up", None), ("making", (base / "old", passwords)), ("removing", (base / "both", both)), ("loading", (base / "old", passwords)),
                             ("exporting", (base / "old", passwords)), ("new users", (base / "empty", passwords)), ("serving", (base / "both", both))):

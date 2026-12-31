@@ -43,7 +43,7 @@ priv fn any_people(mut d: Dice) -> People needs { std.sys.Clock } fails { Error 
 priv fn code(file: str) -> str needs { std.sys.Fs } { match (try read_people(file)) { .Ok(_) => "ok", .Err(e) => e.code() } }
 
 test "users: any users and roles come back the same, and a file with one byte changed doesn't" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed } {
         let d = Dice { state: seed }
         let p = any_people(mut d)?
         write_people(p, "/users.json")?
@@ -67,7 +67,7 @@ test "users: any users and roles come back the same, and a file with one byte ch
 }
 
 test "users: a file that isn't one" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed } {
         assert code("/nothing.json") == "no_export"
         std.sys.Fs.write("/empty.json", [])?
         assert code("/empty.json") == "export_damaged"
@@ -81,7 +81,7 @@ test "users: a file that isn't one" {
 }
 
 test "users: a file that comes meanwhile isn't written over, and one that's in the way isn't removed" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed } {
         let p = new_people()?
         for path in ["/users.json", "/users.json.partial"] {
             provide { Late(path) } { assert (try write_people(p, "/users.json")).is_err() }

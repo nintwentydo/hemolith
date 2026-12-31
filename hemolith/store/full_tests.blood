@@ -5,7 +5,7 @@ priv fn long_value(i: u64) -> str { "$i ".repeat(1 + stir(i) % 900) }
 
 /// Fills the disk until it says no, then deletes everything a key at a time. Says how many saves worked, or what went wrong.
 priv fn fill_up(room: u64) -> Result<u64, str> needs { std.sys.Fs } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small()) catch { e => return .Err("create: $e") }
         Drive.set_faults(Faults { room, quota: room % 2 == 0 })
         let count = fill_and_empty(room) catch { e => return .Err("$e") }
@@ -13,7 +13,7 @@ priv fn fill_up(room: u64) -> Result<u64, str> needs { std.sys.Fs } {
         Drive.cut(room)
         Drive.set_faults(Faults { room, quota: room % 2 == 0 })
         let _ = fill_and_empty(room) catch { e => return .Err("after a cut: $e") }
-        if Drive.size(1) + Drive.size(2) + Drive.size(3) > room { return .Err("used more than there is") }
+        if used() > room { return .Err("used more than there is") }
         .Ok(count)
     }
 }
@@ -36,7 +36,7 @@ impl Show for Off {
 
 priv fn right<T: ?Discard>(move r: Result<T, Error>, what: str) -> T fails { Off } { match move r { .Ok(x) => x, .Err(e) => fail Off.Store { error: e, what: what.clone() } } }
 
-priv fn fill_and_empty(room: u64) -> u64 needs { std.sys.Fs } fails { Off } {
+priv fn fill_and_empty(room: u64) -> u64 needs { std.sys.Fs, hemolith.direct.Disk } fails { Off } {
     let db = right(try open<Error>("/db", small(), again), "open")?
     defer db.close()
     let s = right(try db.open_session(), "session")?
@@ -98,8 +98,8 @@ test "full: writes are refused, and reads and deletes still work" (seed: u64) {
     }
 }
 
-/// How much the files take up.
-priv fn used() -> u64 needs { Drive } { Drive.size(1) + Drive.size(2) + Drive.size(3) }
+/// How much the files take up, with the lock.
+priv fn used() -> u64 needs { Drive } { let n: u64 = 0; for file in 0u64..4 { n += Drive.size(file) }; n }
 
 /// How somebody finds out that there's room again.
 @derive(Eq, Copy)
@@ -125,7 +125,7 @@ priv fn save_without_log(s: Session, key: str, value: str) needs { std.sys.Fs } 
 /// Every refusal counts, whatever kind of write it was.
 test "full: refusals of any kind of write get a full disk tried again" {
     for loads in [false, true] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             let db = open<Error>("/db", small(), again)?
             defer db.close()
@@ -172,7 +172,7 @@ priv fn notices(s: Session, way: Way, key: str, value: str) -> bool needs { std.
 test "full: a disk that was full is tried again, but not for every write" {
     for in_log in [false, true] {
         for way in [Way.Upkeep, .Tidy, .Refusals] {
-            provide { std.sys.MemFs, DriveState, DiskFs } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
                 create("/db", small())?
                 let db = open<Error>("/db", small(), again)?
                 defer db.close()
@@ -209,7 +209,7 @@ test "full: a disk that was full is tried again, but not for every write" {
 
 /// Other programs fill the disk and make room again, over and over, while this one saves, deletes and tidies up.
 test "full: a disk that fills up and empties many times" (seed: u64) {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let there: Map<u64, u64> = Map.new<u64, u64>()
         let x = stir(seed * 31 + 7)
@@ -270,7 +270,7 @@ priv fn loads_until_full(s: Session) -> Option<Error> needs { std.sys.Fs } fails
 /// A load takes page numbers long before it's saved. A tidy-up that's running needs a few pages as well, and nobody can take those.
 test "full: a load on a full disk doesn't stop a tidy-up that's running" {
     for spare in 0u64..12 {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             let db = open<Error>("/db", small(), again)?
             defer db.close()
@@ -298,7 +298,7 @@ test "full: a load on a full disk doesn't stop a tidy-up that's running" {
 
 /// The root says how many pages the file has. If that's more than there are, something counted pages that were never written.
 test "full: the file is never shorter than its root says" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -323,7 +323,7 @@ test "full: the file is never shorter than its root says" {
 priv fn root_now() -> hemolith.pages.SavedRoot needs { std.sys.Fs } fails { Error } {
     let data = std.sys.Fs.open("/db/data", .Read) catch { e => fail disk_error(e) }
     defer std.sys.Fs.close_quiet(move data)
-    let slots = hemolith.pages.read_slots(data) catch { e => fail page_error(e) }
+    let slots = hemolith.pages.read_slots(data, LAYOUT) catch { e => fail page_error(e) }
     let .Some(i) = hemolith.pages.newest_slot(slots) else { fail Error.BadRoot }
     let .Valid { root } = slots[i] else { fail Error.BadRoot }
     hemolith.pages.SavedRoot { extra: root.extra.clone(), ..root }
@@ -334,7 +334,7 @@ priv fn root_now() -> hemolith.pages.SavedRoot needs { std.sys.Fs } fails { Erro
 test "full: a root never counts the pages of a write that was refused" {
     // Changing the list of this many trees takes more pages than a write allows for, even with what tidy-ups need.
     let options = Options { step: hemolith.pages.PAGE, write_bytes: 134_217_728, cache_bytes: 134_217_728, kept_back: 0, log_limit: 1 << 40, burst: 8_388_608, ..small() }
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", options)?
         let past_the_end: u64 = 0
         {
@@ -399,7 +399,7 @@ priv fn save_long(s: Session, key: u64, size: u64) needs { std.sys.Fs } fails { 
 test "full: a root doesn't count on a file that grew after its pages were flushed" {
     let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
     for mix in 0u64..32 {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             create("/db", options)?
             {
                 let db = open<Error>("/db", options, long_again)?
@@ -435,7 +435,7 @@ test "full: a root doesn't count on a file that grew after its pages were flushe
 test "full: whatever fitted on a full disk still opens" {
     for size in [160_000u64, 60_000, 230_000] {
         for small_ones in 0u64..4 {
-            provide { std.sys.MemFs, DriveState, DiskFs } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
                 let options = Options { write_bytes: 262_144, kept_back: 16_384, step: 8192, log_limit: 1 << 40, ..small() }
                 create("/db", options)?
                 {
@@ -494,7 +494,7 @@ priv fn two_loads_until_full(s: Session) -> Option<Error> needs { std.sys.Fs } f
 
 test "full: two loads in one write don't count on the same room" {
     for spare in 0u64..24 {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             let options = Options { step: hemolith.pages.PAGE, ..small() }
             create("/db", options)?
             let db = open<Error>("/db", options, again)?
@@ -528,7 +528,7 @@ test "full: a load makes sure of the room for a long value first" {
     let (fitted, refused) = (0u64, 0u64)
     let value = Vec.filled<u8>(hemolith.pages.MAX_VALUE, 1)
     for spare in 0u64..24 {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             let options = Options { step: hemolith.pages.PAGE, ..small() }
             create("/db", options)?
             let db = open<Error>("/db", options, again)?
@@ -560,7 +560,7 @@ test "full: making a database says so if there's no room for it" {
         while !made {
             needs += 4096
             assert needs < 1_000_000
-            provide { DriveState, DiskFs } {
+            provide { DriveState, DiskFs, DiskItself } {
                 Drive.set_faults(Faults { room: needs, quota: needs % 8192 == 0 })
                 let r = try create("/db", small())
                 if r is .Err(e) { if e != Error.DiskFull { let _ = dbg("with $needs bytes: $e") }; assert e == Error.DiskFull } else { made = true }
@@ -576,7 +576,7 @@ test "full: making a database says so if there's no room for it" {
         made = false
         while !made {
             write += 1
-            provide { DriveState, DiskFs } {
+            provide { DriveState, DiskFs, DiskItself } {
                 Drive.set_faults(Faults { write, says_full: true })
                 let r = try create("/db", small())
                 if r is .Err(e) { if e != Error.DiskFull { let _ = dbg("at write $write: $e") }; assert e == Error.DiskFull } else { made = true }
@@ -588,7 +588,7 @@ test "full: making a database says so if there's no room for it" {
 
 /// The log's file is full and can't grow, but the other one has room. So only a tidy-up is needed.
 test "full: a full disk still takes changes that fit in the space there is" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         // The data file has plenty of room, and a tidy-up is never due by itself.
         let options = Options { log_limit: 1 << 40, step: 1_048_576, ..small() }
         create("/db", options)?
@@ -609,7 +609,7 @@ test "full: a full disk still takes changes that fit in the space there is" {
 /// Growing the data file takes the last free space before it fails. That has to go back, or the log can't have it.
 test "full: a file that couldn't grow gives back what it took, or the database stops" {
     for stuck in [false, true] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             let db = open<Error>("/db", small(), again)?
             defer db.close()
@@ -630,7 +630,7 @@ test "full: a file that couldn't grow gives back what it took, or the database s
 test "full: a write that touches a great many trees is saved or refused, and leaves nothing behind" {
     let options = Options { step: hemolith.pages.PAGE, write_bytes: 67_108_864, cache_bytes: 67_108_864, log_limit: 1 << 40, burst: 8_388_608, ..small() }
     for logged in [true, false] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", options)?
             let db = open<Error>("/db", options, again)?
             defer db.close()
@@ -677,7 +677,7 @@ test "full: the power goes while the disk is full" (seed: u64) {
     provide { std.sys.MemFs } {
         for i in 0u64..12 {
             let mix = seed * 12 + i
-            provide { DriveState, DiskFs } {
+            provide { DriveState, DiskFs, DiskItself } {
                 create("/db", small())?
                 let room = 500_000 + stir(mix) % 400_000
                 let count: u64 = 0
@@ -718,7 +718,7 @@ test "full: the power goes while the disk is full" (seed: u64) {
 test "full: opening doesn't need a whole step of room" (seed: u64) {
     let partly: u64 = 0
     for mix in seed * 8..seed * 8 + 8 {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             let options = Options { step: 2_097_152, burst: 8_388_608, write_bytes: 2_097_152, ..small() }
             create("/db", options)?
             let room: u64 = 0
@@ -748,7 +748,7 @@ test "full: opening doesn't need a whole step of room" (seed: u64) {
 
 /// Deletes can use the space that's kept back, so making them again has to be able to as well.
 test "full: deletes that used what's kept back still open" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let options = Options { log_limit: 1 << 40, step: 4096, ..small() }
         create("/db", options)?
         {
@@ -777,5 +777,154 @@ test "full: deletes that used what's kept back still open" {
         for i in 0u64..100 { let out: Vec<u8> = []; assert (try { n.tree(1)?.get(number_key(i).view_of(), mut out)? }) == .Ok(i % 20 != 0) }
         n.close()
         is_healthy(s)?
+    }
+}
+
+/// Everything fitted while it was running, so it has to fit when it's opened. Here a lot was deleted, but the slots still have a root that
+/// lists it. The program ends at each step of a tidy-up on a full disk. If the new root is safe by then and the log doesn't say so yet, nobody
+/// may keep the deleted pages for the older one. Something that was saved meanwhile is in them.
+test "full: a root that the log doesn't name yet doesn't take the room to open it" {
+    let options = Options { write_bytes: 1_048_576, kept_back: 16_384, step: 8192, log_limit: 1 << 40, burst: 8_388_608, ..small() }
+    let opened: u64 = 0
+    provide { std.sys.MemFs } {
+        for cuts in [false, true] {
+            let (at, finished) = (0u64, false)
+            while !finished {
+                at += 1
+                assert at < 100
+                provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+                    create("/db", options)?
+                    let room: u64 = 0
+                    {
+                        let db = open<Error>("/db", options, long_again)?
+                        defer db.close()
+                        let s = db.open_session()?
+                        defer s.close()
+                        save_long(s, 0, 800_000)?
+                        s.tidy()?
+                        save_long(s, 0, 0)?
+                        s.tidy()?
+                        room = used() + 4 * hemolith.pages.PAGE
+                        Drive.set_faults(Faults { room })
+                        save_long(s, 1, 10)?
+                        let .Some(log) = s.log else { assert false; return }
+                        s.store.turn.acquire(1)
+                        let started = try start_tidy(s, log)
+                        s.store.turn.release(1)
+                        let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+                        let .Some(t) = move begun else { assert false; return }
+                        let saved = try save_long(s, 2, 400_000)
+                        Drive.set_faults(Faults { room, power: at })
+                        finished = (try finish_tidy(s, log, move t)).is_ok()
+                        saved?
+                        // Closing would tell the root more.
+                        Drive.set_faults(Faults { room, power: 1 })
+                    }
+                    Drive.set_faults(Faults { room })
+                    if cuts { Drive.cut(at) } else { Drive.all_let_go() }
+                    Drive.set_faults(Faults { room })
+                    let db = open<Error>("/db", options, long_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    assert db.stats().live * hemolith.pages.PAGE > 400_000
+                    is_healthy(s)?
+                    opened += 1
+                }
+            }
+        }
+    }
+    assert opened > 2
+}
+
+/// The disk is full, and there are changes in the log that need pages of their own. The program is killed while it opens, or the power
+/// goes, again and again. Each try saves roots, and none of them may take the room that the next one needs.
+test "full: a full disk still opens, however often that was cut short" (seed: u64) {
+    let options = Options { write_bytes: 262_144, kept_back: 16_384, step: 8192, log_limit: 1 << 40, ..small() }
+    provide { std.sys.MemFs } {
+        let opened: u64 = 0
+        let first: u64 = 1
+        // The first try ends at each step in turn, up to one that gets to the end.
+        while opened == 0 {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+                let size = 60_000 + stir(seed) % 100_000
+                create("/db", options)?
+                {
+                    let db = open<Error>("/db", options, long_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    save_long(s, 0, size)?
+                    save_long(s, 0, 0)?
+                    s.tidy()?
+                    s.tidy()?
+                    Drive.set_faults(Faults { room: used() + 4 * hemolith.pages.PAGE })
+                    save_long(s, 0, size)?
+                    save_long(s, 0, 0)?
+                    save_long(s, 50, size)?
+                    assert db.stats().tidied == 2
+                }
+                let room = used()
+                for i in 0u64..4 {
+                    let r = stir(seed * 1000 + first * 4 + i)
+                    Drive.set_faults(Faults { room, power: if i == 0 { first } else { 1 + r % 40 } })
+                    let went = try open<Error>("/db", options, long_again)
+                    match move went {
+                        .Ok(db) => { db.close(); if i == 0 { opened += 1 } },
+                        .Err(e) => { let fine = is_disk(e) && e != Error.DiskFull; if !fine { let _ = dbg("try $i, the first until $first: $e") }; assert fine },
+                    }
+                    Drive.set_faults(Faults { room })
+                    if r / 40 % 2 == 0 { Drive.cut(r / 80) } else { Drive.all_let_go() }
+                }
+                Drive.set_faults(Faults { room })
+                let db = open<Error>("/db", options, long_again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert db.stats().live * hemolith.pages.PAGE > size
+                is_healthy(s)?
+            }
+            first += 1
+            assert first < 200
+        }
+    }
+}
+
+/// Opening a database writes a few bytes to `lock`. They're there already, so that works on a full disk. If somebody lost them, it goes on
+/// without. Any other trouble with that file means that the disk can't be trusted.
+test "full: a lock file that lost its bytes doesn't keep the database shut" {
+    for empty in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+            create("/db", small())?
+            {
+                let lock = std.sys.Fs.open("/db/lock", .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move lock)
+                assert std.sys.Fs.size(lock)? > 0
+                if empty { std.sys.Fs.truncate(lock, 0)? }
+            }
+            Drive.set_faults(Faults { room: used() })
+            for _ in 0u64..2 { let db = open<Error>("/db", small(), again)?; db.close() }
+            Drive.set_faults(Faults { dies: 1, write: 1, fails_all: true })
+            let opened = try open<Error>("/db", small(), again)
+            match move opened { .Ok(db) => { db.close(); assert false }, .Err(e) => assert e is .Disk { .. } }
+        }
+    }
+}
+
+/// btrfs and ZFS need new room for everything they write, also over something that's there.
+priv layer NoRoomForSlots: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if slot_of(fd) == 1 { fail out_of_room(false, "write") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "full: a disk that has no room for a root says that it's full" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        create("/db", small())?
+        assert (provide { NoRoomForSlots } { refused(try open<Error>("/db", small(), again)) }) == .Some(Error.DiskFull)
+        let db = open<Error>("/db", small(), again)?
+        db.close()
     }
 }

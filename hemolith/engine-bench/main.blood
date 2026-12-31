@@ -18,14 +18,14 @@ priv const CACHE_BYTES: u64 = 2_147_483_648
 /// Ten minutes, in nanoseconds.
 priv const LONG_ENOUGH: u64 = 600_000_000_000
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, hemolith.direct.Disk } {
     if (try start()) is .Err(why) {
         std.sys.Stdio.eprintln(why.text)
         std.sys.Process.exit(1)
     }
 }
 
-priv fn start() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failed } {
+priv fn start() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Failed } {
     let (.Some(folder), .Some(name), .Some(password)) = (std.sys.Env.arg(0), std.sys.Env.arg(1), std.sys.Env.arg(2)) else { fail usage() }
     let (.Some(file), .Some(count)) = (std.sys.Env.arg(3), std.sys.Env.arg(4)) else { fail usage() }
     let times = std.text.parse_u64(count) catch { _ => fail usage() }

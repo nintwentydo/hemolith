@@ -99,7 +99,7 @@ priv fn must_say(message: str, parts: [str]) { for part in parts { if !message.c
 priv fn message_of<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.message() } }
 
 /// Exports the database in a folder, and says what went wrong.
-priv fn export_said(from: str, to: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error } {
+priv fn export_said(from: str, to: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error } {
     let db = hemolith.tables.open(from, small())?
     defer db.close()
     let s = db.open_session()?
@@ -109,13 +109,13 @@ priv fn export_said(from: str, to: str) -> str needs { std.sys.Fs, std.sys.Clock
     match (try export(m, "test", to)) { .Ok(_) => "ok", .Err(e) => e.message() }
 }
 
-priv fn full_check_said(folder: str, work: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn full_check_said(folder: str, work: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } {
     message_of(try full_check(folder, work, small(), MEMORY))
 }
 
 test "clean-up: an export never removes or replaces what someone else put in its place" {
     // On a real disk, because this goes by what the disk calls each file.
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, hemolith.direct.Disk.Plain, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let folder = temp.path().clone()
@@ -186,7 +186,7 @@ test "clean-up: an export never removes or replaces what someone else put in its
 }
 
 test "clean-up: a full check only removes the database that it made" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, hemolith.direct.Disk.Plain, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let folder = temp.path().clone()
@@ -252,7 +252,7 @@ priv layer Relinked(link: str): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "clean-up: an export of users never replaces or removes a file that isn't its own" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+    provide { std.sys.SystemFs, hemolith.direct.Disk.Plain, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let folder = temp.path().clone()
@@ -330,7 +330,7 @@ priv fn last_time(log: str, step: str) -> u64 needs { std.sys.Fs } fails { std.s
 
 // Blood's own disk for tests keeps the name of a file that was flushed, even if its folder wasn't. Real disks don't promise that.
 test "export: the names in a folder are flushed before it gets its own, and that one before anyone hears" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, hemolith.direct.Disk.Plain, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let folder = temp.path().clone()
@@ -351,7 +351,7 @@ test "export: the names in a folder are flushed before it gets its own, and that
 }
 
 test "clean-up: what a killed command leaves is in the message of the next one" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         random_database("/db", 3, 20)?
         assert export_said("/db", "/out")? == "ok"
         std.sys.Fs.write("/next.partial", std.bytes.of_str("keep"))?
@@ -369,7 +369,7 @@ test "clean-up: what a killed command leaves is in the message of the next one" 
 }
 
 test "clean-up: a load never touches a file that somebody else put where it would sort" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         random_database("/db", 3, 60)?
         assert export_said("/db", "/out")? == "ok"
         std.sys.Fs.create_dir_mode("/new", 0o755)?

@@ -27,7 +27,7 @@ priv struct Noticed { refused: u64 = 0, found: u64 = 0, same: u64 = 0, in_pages:
 
 /// Changes a byte in a server's files, one at a time, and fails if that made a difference that nobody noticed. With `is_moved`, all that's in
 /// the logs has been moved to the data files first.
-priv fn change_bytes(is_moved: bool) -> Noticed needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.tables.Error, std.sys.IoError } {
+priv fn change_bytes(is_moved: bool) -> Noticed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.tables.Error, std.sys.IoError } {
     let before = {
         let e = new_server("/server")?
         defer e.close()
@@ -71,14 +71,14 @@ priv fn change_bytes(is_moved: bool) -> Noticed needs { std.sys.Fs, std.sys.Cloc
 }
 
 test "check: a changed byte in a server's files is noticed, or it makes no difference" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let all = change_bytes(false)?
         assert all.refused > 0 && all.found > 5
     }
 }
 
 test "check: a changed byte in the data files is noticed, and the pages are looked at by themselves too" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let all = change_bytes(true)?
         assert all.found > 5 && all.in_pages > 0
     }
@@ -93,7 +93,7 @@ priv fn write_in_place(path: str, at: u64, byte: u8) needs { std.sys.Fs } fails 
 }
 
 test "check: damage in the server's own file is found while the server has it open" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let e = new_server("/server")?
         defer e.close()
         e.create_database("shop")?
@@ -115,7 +115,7 @@ test "check: damage in the server's own file is found while the server has it op
 }
 
 /// Takes a whole tree out of a database, behind the back of everything above the store.
-priv fn lose_a_tree(folder: str, tree: u64) needs { std.sys.Fs } fails { hemolith.store.Error } {
+priv fn lose_a_tree(folder: str, tree: u64) needs { std.sys.Fs, hemolith.direct.Disk } fails { hemolith.store.Error } {
     let store = hemolith.store.open<hemolith.store.Error>(folder, small().database.store) { mut _w, _s, _r => }?
     defer store.close()
     let s = store.open_session()?
@@ -127,7 +127,7 @@ priv fn lose_a_tree(folder: str, tree: u64) needs { std.sys.Fs } fails { hemolit
 }
 
 test "check: it goes through the tables and their indexes too, and not only the pages" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         {
             let e = new_server("/server")?
             defer e.close()
@@ -159,12 +159,12 @@ priv layer StopsReading(count: std.sync.Atomic<u64>, after: u64): std.sys.Fs nee
     ..
 }
 
-priv fn check_until(e: Engine, count: std.sync.Atomic<u64>, after: u64) -> Vec<Checked> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn check_until(e: Engine, count: std.sync.Atomic<u64>, after: u64) -> Vec<Checked> needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     provide { StopsReading(count, after) } { e.check_databases(.None)? }
 }
 
 /// Checks a server that was only just opened, so that nothing is in memory yet. It says whether a read failed, and what the check found.
-priv fn check_once(after: u64) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn check_once(after: u64) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     let e = open("/server", small())?
     defer e.close()
     { let o = e.get_hold_of("shop")?; let_go(move o) }
@@ -175,7 +175,7 @@ priv fn check_once(after: u64) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.C
 }
 
 test "check: files that can't be read any more are never called sound" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         {
             let e = new_server("/server")?
             defer e.close()

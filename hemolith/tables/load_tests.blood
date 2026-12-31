@@ -54,7 +54,7 @@ priv fn fill(mut l: Loading, from: Original) needs { std.sys.Fs } fails { LoadEr
     for id in from.writes { l.add_write_id(id)? }
 }
 
-priv fn load_it(folder: str, from: Original, memory: u64) needs { std.sys.Fs, std.sys.Random } fails { LoadError } {
+priv fn load_it(folder: str, from: Original, memory: u64) needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { LoadError } {
     let files = NewDatabase.create(folder, small()) catch { e => fail LoadError.Failed { error: e } }
     defer files.close()
     let l = files.start(from.schema.clone(), from.past, memory)?
@@ -70,7 +70,7 @@ priv fn is_same(a: [Copied], b: [Copied]) -> bool {
 }
 
 /// Fails unless the database in `folder` has just what was loaded, and all of it agrees.
-priv fn has_just(folder: str, from: Original) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.pages.Error, hemolith.value.Error } {
+priv fn has_just(folder: str, from: Original) needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ReadError, hemolith.pages.Error, hemolith.value.Error } {
     let db = open(folder, small())?
     defer db.close()
     check_database(db)?
@@ -88,7 +88,7 @@ priv fn has_just(folder: str, from: Original) needs { std.sys.Fs, std.sys.Random
 }
 
 test "load: a copy of any database has the same rows, and every tree agrees" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let d = Dice { state: seed * 104_729 + 5 }
         let db = database_of(many_shapes())?
         defer db.close()
@@ -156,7 +156,7 @@ priv fn with_row(good: Original, extra: Copied) -> Original {
 }
 
 /// Whether it opens. Fails if it's anything but a whole database or none at all.
-priv fn is_database(folder: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { Error } {
+priv fn is_database(folder: str) -> bool needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     let db = open(folder, small()) catch {
         Error.Store { error: hemolith.store.Error.NotThere } => return false,
         e => fail e,
@@ -166,7 +166,7 @@ priv fn is_database(folder: str) -> bool needs { std.sys.Fs, std.sys.Random } fa
 }
 
 /// Loads something that's wrong, and gives what it was told. The folder can't be a database after that.
-priv fn refusal(from: Original) -> str needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+priv fn refusal(from: Original) -> str needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error, std.sys.IoError } {
     let done = try load_it("/bad", from, 1000)
     if done is .Ok(_) { std.sys.Fs.remove_tree("/bad")?; return "loaded" }
     assert !is_database("/bad")?
@@ -176,7 +176,7 @@ priv fn refusal(from: Original) -> str needs { std.sys.Fs, std.sys.Random } fail
 }
 
 test "load: rows that break any rule are refused, and leave no database" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let good = good_source()?
         let s = good.schema.clone()
         let (one, two, knows) = (number_of_table(s, "One"), number_of_table(s, "Two"), number_of_table(s, "Knows"))
@@ -225,7 +225,7 @@ priv fn made_by(key: u8, table: u32, ms: u64) -> std.Uuid {
 }
 
 test "load: what's said about old IDs has to make sense" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let good = good_source()?
         let one = number_of_table(good.schema, "One")
         let limit = time_of(uid(1)) + 1000
@@ -257,7 +257,7 @@ test "load: what's said about old IDs has to make sense" {
 }
 
 test "load: a key that never made an ID isn't kept" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let good = good_source()?
         let first = Past { keys: [PastKey { key: [7u8; 16], stopped: 0 }], id_limit: 1000, floor: .None }
         // Loaded again and again, and nobody adds a row in between.
@@ -276,7 +276,7 @@ test "load: a key that never made an ID isn't kept" {
 }
 
 test "load: rows that come in another order than their IDs are refused" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let good = good_source()?
         // Which rows to add: all but the last one, the first one twice, the first two the other way round, and one too many.
         let ways: [[u64; 5]; 4] = [[0, 1, 2, 3, 9], [0, 0, 2, 3, 4], [1, 0, 2, 3, 4], [0, 1, 1, 2, 3]]
@@ -295,7 +295,7 @@ test "load: rows that come in another order than their IDs are refused" {
 }
 
 test "load: old row IDs stay used, and new ones have a new key" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         let ids: Vec<std.Uuid> = []
         let from = provide { At(NOON) } {
             let db = database_of([new_table("A", [int_field("n")], [], .None), new_table("B", [int_field("n")], [], .None)])?
@@ -380,7 +380,7 @@ priv fn begin_again() needs { hemolith.run.Rows, hemolith.run.Changes } fails { 
 }
 
 test "load: a write from before can't happen again, and one from after can" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         let now = 1000 * HOUR
         let from = good_source()?
         // Everything up to this hour is unknown. Two writes after it were kept.

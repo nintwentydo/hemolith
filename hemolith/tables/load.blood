@@ -66,15 +66,13 @@ impl Show for LoadError {
 pub linear struct NewDatabase { priv store: hemolith.store.Store, priv sort_file: str }
 
 /// Makes the files in `folder`, making the folder too if it isn't there. It refuses a folder that has a database in it already, or
-/// what's left of a load that stopped.
-pub fn NewDatabase.create(folder: str, options: Options) -> NewDatabase needs { std.sys.Fs } fails { Error } {
-    hemolith.store.create(folder, options.store) catch { e => fail store_error(if is_no_room(e) { hemolith.store.Error.DiskFull } else { e }) }
+/// what's left of a load that stopped. It gets a random ID, unless `options.store.id` has one.
+pub fn NewDatabase.create(folder: str, options: Options) -> NewDatabase needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error } {
+    let id = options.store.id ?? { std.Uuid.v4() catch { _ => fail Error.NoRandomness } }
+    hemolith.store.create(folder, hemolith.store.Options { id: .Some(id), ..options.store.clone() }) catch { e => fail store_error(e) }
     let store = open_store(folder, options)?
     NewDatabase { store: move store, sort_file: sorting_in(folder, options).path }
 }
-
-/// While the files are being made, a full disk comes back as trouble with a page.
-priv fn is_no_room(e: hemolith.store.Error) -> bool { e is .Page { error: hemolith.pages.Error.Disk { kind: .Other { code }, .. } } && code == std.os.ENOSPC }
 
 /// Closes the files, whether or not a load has finished.
 pub fn NewDatabase.close(move n: NewDatabase) needs { std.sys.Fs } {
@@ -92,6 +90,7 @@ priv struct Progress { ids: u64, ids_sum: std.hash.Xxh64, rows: u64, rows_sum: s
 pub linear struct Loading {
     priv s: hemolith.store.Session,
     priv w: hemolith.store.Write,
+    priv id: std.Uuid,
     priv plan: Plan,
     priv past: Past,
     /// The keys that made the IDs of the database that the rows came from.
@@ -135,7 +134,7 @@ pub fn NewDatabase.start(n: NewDatabase, move schema: hemolith.schema.Schema, pa
     let w = s.begin() catch { e => { drop_sorters(move sorter); s.close(); fail store_failure(e) } }
     let progress = [Progress { ids: 0, ids_sum: std.hash.Xxh64.new(0), rows: 0, rows_sum: std.hash.Xxh64.new(0) } for _ in plan.tables]
     Loading {
-        s: move s, w: move w, plan, past: past.clone(), old_keys: keys_of(past), progress, sorter: move sorter, sort_file, memory, has_ids: false,
+        s: move s, w: move w, id: n.store.id(), plan, past: past.clone(), old_keys: keys_of(past), progress, sorter: move sorter, sort_file, memory, has_ids: false,
         rows: Vec.new_linear<Going>(), writes: Vec.new_linear<Going>(), last_write: past.floor, places: Places {}, pointers: [], targets: [], saved: [], value: [],
     }
 }
@@ -434,13 +433,12 @@ priv fn build_index_trees(plan: Plan, mut w: hemolith.store.Write, s: hemolith.s
 
 /// Everything the database remembers about itself. The format goes in last, and it's what makes this a database.
 priv fn Loading.write_settings(mut l: Loading) needs { std.sys.Fs, std.sys.Random } fails { LoadError } {
-    let id = std.Uuid.v4() catch { _ => fail load_failure(Error.NoRandomness) }
     let secret = std.sys.Random.bytes(16) catch { _ => fail load_failure(Error.NoRandomness) }
     if secret.len() != 16 { fail load_failure(Error.NoRandomness) }
     let schema = hemolith.schema.save(l.plan.schema) catch { _ => fail load_fault("bad_schema", 0) }
     let past = l.past.clone()
     let next = [(l.plan.tables[t].number, l.progress[t].rows + 1) for t in 0..l.progress.len() if l.progress[t].rows > 0]
-    let done = try put_settings(mut l.w, l.s, past, next, id, secret, schema)
+    let done = try put_settings(mut l.w, l.s, past, next, l.id, secret, schema)
     if done is .Err(e) { fail store_failure(e) }
 }
 

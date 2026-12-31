@@ -31,9 +31,13 @@ priv struct Checker {
     priv sees_headings: bool,
     /// Whether this is a table's `check`.
     priv in_rule: bool,
-    /// Whether an earlier statement of this request changed any rows. If so, a reference can point at a
-    /// row that's gone, or that isn't there yet.
-    priv changed: bool,
+    /// Whether this plan has to allow for a reference to a row that's gone, or that isn't there yet. Only an
+    /// earlier statement of this request can leave one. See [[planned]].
+    priv may_miss: bool,
+    /// Whether the statement would have a shortcut that it can't have because of that.
+    priv lost_shortcut: bool,
+    /// How much of [[SECOND_EFFORT]] is left.
+    priv second_left: u64,
     /// How many ways in from the other side are being planned, one inside another. See [[from_afar]].
     priv leads: u32,
     /// How many there have been so far.
@@ -74,8 +78,9 @@ priv struct Copied { priv from: u32, priv how: Making, priv constant: u32 }
 @derive(Copy, Eq)
 priv enum Making { Param, Json, Bytes }
 
-/// `cleared` is the plans of the tables that could have a reference cleared: places in `Plan.tables`.
-priv struct Reached { priv table: u32, priv cleared: Vec<u32> }
+/// `cleared` is the plans of the tables that could have a reference cleared: places in `Plan.tables`. `leaves_links` is
+/// [[DeleteStep.leaves_links]].
+priv struct Reached { priv table: u32, priv cleared: Vec<u32>, priv leaves_links: bool }
 
 /// A field that can point at the rows of table `to`.
 @derive(Copy)
@@ -144,7 +149,9 @@ priv fn new_checker(shortcuts: bool, cutoff: Cutoff = Cutoff {}) -> Checker {
         headings: [],
         sees_headings: false,
         in_rule: false,
-        changed: false,
+        may_miss: false,
+        lost_shortcut: false,
+        second_left: SECOND_EFFORT,
         leads: 0,
         leads_tried: 0,
         lead_effort: 0,
@@ -174,6 +181,10 @@ priv fn refuse(mut c: Checker, kind: Error.Kind, at: hemolith.query.Span, move m
 /// How many comparisons checking a request can take. Most requests take none of the kind that counts:
 /// looking at everything on one list for each thing on another. This is a fraction of a second.
 priv const MOST_EFFORT: u64 = 20_000_000
+
+/// What planning statements a second time can take, for the whole request. It doesn't come out of [[MOST_EFFORT]], because then a request
+/// could be refused with shortcuts and answered without. See [[planned]].
+priv const SECOND_EFFORT: u64 = MOST_EFFORT / 10
 
 /// Counts work that grows faster than the request does, and sees whether the request has to give up.
 priv fn take_effort(mut c: Checker, units: u64, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
@@ -314,6 +325,26 @@ priv fn add_deep(mut c: Checker, node: Node) -> u32 {
 priv fn add_over(mut c: Checker, op: Op, at: hemolith.query.Span, value: u32, can_fail: bool) -> u32 {
     let inside = c.plan.nodes[value.to_u64()]
     add_deep(mut c, Node { op, at, reads: inside.reads, can_fail: can_fail || inside.can_fail, depth: inside.depth + 1 })
+}
+
+/// Whether the row that `node` gives could be missing. If so, reading it can be refused, and that costs shortcuts.
+///
+/// A row that was found can't be missing, but this plan is the one that has to do if the other takes too much. So it doesn't count on that
+/// either, and whatever goes without something because of it makes the note: see [[safe_here]] and [[runs_slower]].
+priv fn could_miss(mut c: Checker, node: u32) -> bool {
+    if !c.may_miss || c.plan.nodes[node.to_u64()].op is .Row(_) { return false }
+    if !is_found(c.plan, node) { c.lost_shortcut = true }
+    true
+}
+
+/// Whether `node` gives a row that was found, and not only pointed at, so that it has to be there: the statement's own, one that a route goes
+/// through, or the one that `one` gives.
+priv fn is_found(p: Plan, node: u32) -> bool {
+    match p.nodes[node.to_u64()].op {
+        .Row(_) | .Part { .. } => true,
+        .Small(s) => p.smalls[s.to_u64()].work is .One,
+        _ => false,
+    }
 }
 
 priv fn add_pair(mut c: Checker, op: Op, at: hemolith.query.Span, left: u32, right: u32, can_fail: bool) -> u32 {

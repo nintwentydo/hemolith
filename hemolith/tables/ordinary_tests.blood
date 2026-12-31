@@ -2,7 +2,7 @@
 namespace hemolith.tables
 
 test "ordinary: rows are there after opening again" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let ids: Vec<std.Uuid> = []
         {
@@ -72,8 +72,25 @@ priv fn belongings(db: Database) -> Belongings needs { std.sys.Fs, std.sys.Clock
     }
 }
 
+test "ordinary: a database has the same ID as its data file, whoever chose it" {
+    let own = std.Uuid { hi: 1, lo: 2 }
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (folder, id, was_begun) in [("/a", Option<std.Uuid>.None, false), ("/b", .Some(own), false), ("/c", .None, true), ("/d", .Some(own), true)] {
+            let options = Options { store: hemolith.store.Options { id, ..small().store } }
+            // An earlier `create` that only got as far as the files. The ID that it chose stays.
+            let first = std.Uuid { hi: 3, lo: 4 }
+            if was_begun { hemolith.store.create(folder, hemolith.store.Options { id: .Some(id ?? first), ..small().store })? }
+            create(folder, options)?
+            let db = open(folder, options)?
+            defer db.close()
+            assert db.id() == db.store.id() && db.id() != std.Uuid.nil()
+            if id is .Some(it) { assert db.id() == it } else if was_begun { assert db.id() == first }
+        }
+    }
+}
+
 test "ordinary: making a database where there is one leaves everything in it alone" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for is_tidied in [false, true] {
             let folder = "/db$is_tidied"
             create(folder, small())?

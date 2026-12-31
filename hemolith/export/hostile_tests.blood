@@ -4,7 +4,7 @@
 namespace hemolith.export
 
 /// Puts one text in place of another in a file of /out, and signs the export again. It says what loading that comes to.
-priv fn loading_with(file: str, from: str, to: str) -> Error needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error, std.Malformed } {
+priv fn loading_with(file: str, from: str, to: str) -> Error needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { std.sys.IoError, Error, std.Malformed } {
     let before = std.sys.Fs.read("/out/$file")?
     let manifest = std.sys.Fs.read("/out/$MANIFEST")?
     let text = before.clone().into_str()?
@@ -25,7 +25,7 @@ priv fn loading_with(file: str, from: str, to: str) -> Error needs { std.sys.Fs,
     match done { .Ok(_) => Error { kind: .Exists, file: "", line: 0, why: "It loaded." }, .Err(e) => e }
 }
 
-priv fn opens(folder: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+priv fn opens(folder: str) -> bool needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } {
     match move (try hemolith.tables.open(folder, small())) {
         .Ok(db) => { db.close(); true },
         .Err(_) => false,
@@ -48,7 +48,7 @@ create table Trip (n int check (n > 0 and 10 / n > 1), start references Person, 
 create table Pair (a references Person, b references Person, between a and b, unique (a, b));
 "
 
-priv fn small_export() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, Error } {
+priv fn small_export() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, Error } {
     hemolith.tables.create("/db", small())?
     let db = hemolith.tables.open("/db", small())?
     defer db.close()
@@ -73,7 +73,7 @@ priv const PAIRS: str = "rows/7-Pair.jsonl"
 priv struct Trick { file: str, from: str, to: str, kind: Kind, line: u64, why: str }
 
 test "hostile: files that are whole and wrong are refused, and the message says where" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         small_export()?
         let id = "01890000-0000-7000-8000-00000000000"
         let tricks: Vec<Trick> = [
@@ -130,7 +130,7 @@ test "hostile: files that are whole and wrong are refused, and the message says 
 }
 
 test "hostile: a row that breaks a rule is found wherever it is, and the message has its line" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         {
             hemolith.tables.create("/db", small())?
             let db = hemolith.tables.open("/db", small())?
@@ -167,7 +167,7 @@ test "hostile: a row that breaks a rule is found wherever it is, and the message
 }
 
 test "hostile: random changes with good checksums never stop the program, and never make a bad database" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         if seed % 2 == 0 { small_export()? } else {
             random_database("/db", seed, 25)?
             let _ = export_it("/db", "/out")?
@@ -205,7 +205,7 @@ test "hostile: random changes with good checksums never stop the program, and ne
 }
 
 /// Whether a database that was made agrees with itself and with the export it came from.
-priv fn is_sound(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error } {
+priv fn is_sound(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error } {
     let db = hemolith.tables.open(folder, small())?
     defer db.close()
     let s = db.open_session()?
@@ -218,7 +218,7 @@ priv fn is_sound(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys
 }
 
 test "hostile: a full check never removes a folder that it didn't make, and nobody else can read its own" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, hemolith.direct.Disk.Plain, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let folder = temp.path().clone()

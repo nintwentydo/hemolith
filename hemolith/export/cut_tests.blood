@@ -5,7 +5,7 @@ namespace hemolith.export
 
 /// Exports /db to /out with the power going at step `at`, and says whether it got to the end. `/db` is made again each time, because
 /// the disk forgets it too.
-priv fn export_once() -> Result<Summary, Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error } {
+priv fn export_once() -> Result<Summary, Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error } {
     let db = hemolith.tables.open("/db", small())?
     defer db.close()
     let s = db.open_session()?
@@ -16,7 +16,7 @@ priv fn export_once() -> Result<Summary, Error> needs { std.sys.Fs, std.sys.Cloc
 }
 
 /// Cuts the power at every step of an export, just before it or just after. `mix` picks which of the unflushed writes land.
-priv fn cut_everywhere(before: bool, mix: u64) needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, Error, std.sys.IoError } {
+priv fn cut_everywhere(before: bool, mix: u64) needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, Error, std.sys.IoError } {
     let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
     small_export()?
     let whole = quick_check("/out")?
@@ -59,39 +59,39 @@ priv fn files_and_bytes(folder: str) -> Vec<(str, u64)> needs { std.sys.Fs } fai
 // Each is a test of its own, so that they can run at the same time.
 
 test "export: a power cut just before any step leaves a whole export or none, mix 0" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(true, 0)? }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(true, 0)? }
 }
 
 test "export: a power cut just before any step leaves a whole export or none, mix 1" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(true, 1)? }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(true, 1)? }
 }
 
 test "export: a power cut just before any step leaves a whole export or none, mix 2" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(true, 2)? }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(true, 2)? }
 }
 
 test "export: a power cut just before any step leaves a whole export or none, mix 3" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(true, 3)? }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(true, 3)? }
 }
 
 test "export: a power cut just after any step leaves a whole export or none, mix 0" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(false, 0)? }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(false, 0)? }
 }
 
 test "export: a power cut just after any step leaves a whole export or none, mix 1" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(false, 1)? }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(false, 1)? }
 }
 
 test "export: a power cut just after any step leaves a whole export or none, mix 2" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(false, 2)? }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(false, 2)? }
 }
 
 test "export: a power cut just after any step leaves a whole export or none, mix 3" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(false, 3)? }
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_everywhere(false, 3)? }
 }
 
 test "export: a full disk leaves nothing behind" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         small_export()?
         let whole = quick_check("/out")?
         let used: u64 = 0
@@ -115,7 +115,7 @@ test "export: a full disk leaves nothing behind" {
 
 /// Exports a database on a new disk, where write or flush number `at` fails. That can be one from before the export, and then nothing
 /// fails.
-priv fn export_with_failure(at: u64) -> str needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, Error, std.sys.IoError } {
+priv fn export_with_failure(at: u64) -> str needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, Error, std.sys.IoError } {
     let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
     small_export()?
     std.sys.Fs.remove_tree("/out")?
@@ -126,7 +126,7 @@ priv fn export_with_failure(at: u64) -> str needs { std.sim.Disk, std.sys.Fs, st
 }
 
 test "export: a write or a flush that fails never leaves an export that passes" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sim.SimDisk, std.sys.SimFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Far apart until one of them hits the export, and then every one.
         let at: u64 = 1
         while export_with_failure(at)? != "disk_error" { at += 10; assert at < 5000 }

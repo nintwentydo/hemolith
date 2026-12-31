@@ -57,8 +57,8 @@ priv fn add_beside(o: Opened, who: Who, times: std.sync.Atomic<u64>, is_new: std
 
 /// Adds a row while the structure changes in each of the first `changes` starts. Gives what it was refused with, how long each wait was in
 /// milliseconds, and how many rows there are after it.
-priv fn add_while(changes: u64, has_id: bool, limit: u64) -> (Option<hemolith.wire.Error>, Vec<u64>, u64) fails { hemolith.tables.Error, hemolith.access.Error, hemolith.run.Error } {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+priv fn add_while(changes: u64, has_id: bool, limit: u64) -> (Option<hemolith.wire.Error>, Vec<u64>, u64) needs { std.sys.Fs } fails { hemolith.tables.Error, hemolith.access.Error, hemolith.run.Error } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         hemolith.tables.create("/db", small_options())?
         let who = an_admin()?
         let o = open_database("/db", 1, small_options())?
@@ -77,7 +77,7 @@ priv fn add_while(changes: u64, has_id: bool, limit: u64) -> (Option<hemolith.wi
 test "starting again: a write goes on for as long as it takes, and waits a little longer each time" {
     for changes in [0u64, 1, 4, 5, 9] {
         for has_id in [false, true] {
-            let (refused, waits, rows) = add_while(changes, has_id, std.u64.MAX)?
+            let (refused, waits, rows) = provide { std.sys.MemFs } { add_while(changes, has_id, std.u64.MAX)? }
             assert refused.is_none() && rows == 1
             assert waits == [1u64, 2, 4, 8, 16, 32, 64, 64, 64][..changes].to_vec()
         }
@@ -88,7 +88,7 @@ test "starting again: a write ends at its time limit if the structure never stop
     // One start begins after 937 ms, and the next after 1,011. A start that finds its time gone doesn't get as far as the structure.
     for (limit, code, wanted) in [(940u64, "out_of_time", 17u64), (1_000, "structure_changed", 17), (1_011, "structure_changed", 17), (1_012, "out_of_time", 18), (1_022, "structure_changed", 18)] {
         for has_id in [false, true] {
-            let (refused, waits, rows) = add_while(std.u64.MAX, has_id, limit * MS)?
+            let (refused, waits, rows) = provide { std.sys.MemFs } { add_while(std.u64.MAX, has_id, limit * MS)? }
             let .Some(e) = refused else { assert false; return }
             if e.code != code || waits.len() != wanted { dbg("$limit ms: ${e.code} after ${waits.len()} waits") }
             assert e.code == code && waits.len() == wanted && rows == 0
