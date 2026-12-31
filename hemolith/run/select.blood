@@ -90,19 +90,33 @@ priv fn make_answer(mut r: Runner, s: ReadStep, schema: hemolith.schema.Schema, 
     for i in 0..s.headings.len() { size += s.headings[i].heading.len() + type_bytes(s.headings[i].kind) }
     hold_other(mut r, size)?
     let columns: Vec<Column> = s.headings.clone()
-    let enums: Vec<hemolith.schema.EnumType> = []
+    let chosen: std.Map<u32, bool> = std.Map.new()
     let named: std.Map<u32, bool> = std.Map.new()
     for i in 0..columns.len() {
-        add_enums(schema, columns[i].kind, mut enums)
+        add_enums(columns[i].kind, mut chosen)
         add_tables(columns[i].kind, mut named)
     }
     let numbers = named.keys()
     numbers.sort()
+    // What each choice is called goes with the answer, and so does the name of each table. An enum type can have
+    // thousands of choices, so there has to be room before it's copied.
+    let words: u64 = 0
+    for number in numbers { if schema.table(number) is .Some(t) { words += std.mem.size_of<TableName>() + t.name.len() } }
+    let kinds = chosen.keys()
+    kinds.sort()
+    for number in kinds {
+        if schema.enum_type(number) is .Some(e) {
+            for i in 0..e.choices.len() { words += std.mem.size_of<hemolith.schema.Choice>() + e.choices[i].text.len() }
+        }
+    }
+    hold_other(mut r, words)?
     let tables: Vec<TableName> = []
     for number in numbers {
         if has_number(hidden, number) { continue }
         if schema.table(number) is .Some(t) { tables.push(TableName { number, name: t.name.clone() }) }
     }
+    let enums: Vec<hemolith.schema.EnumType> = []
+    for number in kinds { if schema.enum_type(number) is .Some(e) { enums.push(e.to_owned()) } }
     let count = rows.len().saturating_sub(s.offset)
     let cells: Vec<Cell> = if s.order.is_empty() && s.offset == 0 && k.count == count {
         move k.cells
@@ -120,13 +134,11 @@ priv fn make_answer(mut r: Runner, s: ReadStep, schema: hemolith.schema.Schema, 
     a
 }
 
-priv fn add_enums(schema: hemolith.schema.Schema, kind: Type, mut out: Vec<hemolith.schema.EnumType>) {
+/// Every enum type that a value of this type could have a choice of.
+priv fn add_enums(kind: Type, mut out: std.Map<u32, bool>) {
     match kind {
-        .Enum(number) => {
-            for i in 0..out.len() { if out[i].number == number { return } }
-            if schema.enum_type(number) is .Some(e) { out.push(e.to_owned()) }
-        },
-        .List(items) => for i in 0..items.len() { add_enums(schema, items[i], mut out) },
+        .Enum(number) => out.insert(number, true),
+        .List(items) => for i in 0..items.len() { add_enums(items[i], mut out) },
         _ => {},
     }
 }

@@ -136,6 +136,8 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
                 fail refuse(mut c, .Unsupported, at, "${t.name} goes both ways, so reading '${name.text}' would miss the links saved the other way round. Use paths(${t.name}, 1).")
             }
         }
+        // Whatever uses it copies the list of tables that it can name.
+        if f.kind is .Reference(targets) { take_effort(mut c, targets.len() / TABLES_PER_EFFORT, at)? }
         let field = plan_field(mut c, t.number, f)?
         let node = match c.plan.nodes[base.node.to_u64()].op {
             .Row(level) => add_over(mut c, .Own { level, field }, at, base.node, false),
@@ -238,6 +240,8 @@ priv fn follow(mut c: Checker, q: Asked, move first: Named, names: [hemolith.que
 }
 
 priv fn step(mut c: Checker, q: Asked, move from: Named, name: hemolith.query.Name) -> Named needs { std.sys.Clock } fails { Stop } {
+    // Each name in a path is looked for among all the fields of a table, so it counts as much as an expression does.
+    look(mut c, LOOK_PER_EXPRESSION)?
     let base = one_value(mut c, q, move from, .Some(name.text.clone()))?
     let at = hemolith.query.Span { start: base.at.start, end: name.span.end }
     // Following a reference is a step down, and running the request takes the same steps.

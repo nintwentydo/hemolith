@@ -232,12 +232,13 @@ priv fn slow_to_check() -> Vec<str> {
         "select n + 1 as x from T;".repeat(3_000),
         std.text.join(["alter table T rename to U; alter table U rename to T; select n from T" for _ in 0..500u64], "; "),
         "select ${std.text.join(["n = 1 as c$i" for i in 0..3_000u64], ", ")} from T",
+        "select n from T where n is null${" and t${".t".repeat(900)} is null".repeat(6)}",
     ]
 }
 
 test "checking a request looks at the clock and the flag as it goes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let store = store_with("create table T (n int)")?
+        let store = store_with("create table T (n int, t references T optional)")?
         defer MemoryStore.release(move store)
         let known = Structure.unknown()
         provide { Tables.InMemory(store) } { Rows.structure(mut known)? }

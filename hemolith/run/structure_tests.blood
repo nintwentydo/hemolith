@@ -356,9 +356,14 @@ test "a table can't be used before the statement that makes it" {
         }
         for (text, wanted) in [
             // Nothing makes it, or it's made with another name first.
-            ("$pin; select n from Pin", "unknown_table"), ("$pin; select n from Pin; create table Cty (name text)", "unknown_table"), ("$pin; select n from Pin; alter table Chat rename to City", "unknown_table"),
-            // The first one to use the name counts, even if the name is free again when it's made.
-            ("$pin; select n from Pin; alter table Chat rename to City; alter table City rename to Town; $city", "unknown_table"),
+            ("$pin; select n from Pin", "unknown_table"), ("$pin; select n from Pin; create table Cty (name text)", "unknown_table"), ("$pin; select n from Pin; create table Cty (name text); alter table Cty add column city references City optional", "unknown_table"),
+            // Nothing but a new table can take the name first, whether or not a statement comes in between.
+            ("$pin; select n from Pin; alter table Chat rename to City", "table_taken"), ("$pin; alter table Chat rename to City", "table_taken"),
+            ("$pin; select n from Pin; alter table Chat rename to City; alter table City rename to Town; $city", "table_taken"), ("$pin; alter table Chat rename to City; alter table City rename to Town; $city", "table_taken"),
+            ("$pin; select n from Pin; create type City as enum ('a'); drop type City; $city", "table_taken"), ("$pin; create type City as enum ('a'); drop type City; $city", "table_taken"),
+            // An enum type had the name first.
+            ("create type City as enum ('a'); $pin; drop type City; $city", "unknown_table"), ("create type City as enum ('a'); $pin; select n from Pin; drop type City; $city", "unknown_table"),
+            ("create type City as enum ('a'); select count(*) as n from Chat; $pin; drop type City; $city", "unknown_table"),
             ("$pin; select n from Pin; $city; $city", "table_taken"), ("$pin; select n from Pin; create table City (pins int)", "inverse_taken"),
             // The rest of the request is refused, so there's no trace of either table.
             ("$pin; insert into Pin set n = 1; $city; select n from Nowhere", "unknown_table"), ("$pin; insert into Pin set n = 1; $city; select 1 / (n - 1) as x from Pin", "divide_by_zero"),
@@ -379,7 +384,11 @@ test "a table can't be used before the statement that makes it" {
             ("create table Ask (chat references Chat | City optional, n int); select n from Ask; alter table Ask alter column chat type references Chat | City | Person; $city", "unknown_table"),
             // What a table has can't be dropped before there's a table.
             ("$pin; select n from Pin; alter table City drop named by name; $city", "unknown_table"), ("$pin; select n from Pin; alter table City drop from a to b; $city", "unknown_table"),
-            ("alter table Nowhere drop named by name", "unknown_table"), ("drop table Chat with data; alter table Chat drop named by title", "unknown_table"),
+            // Neither can what it had under another name.
+            ("alter table Chat rename to Old; alter table Chat drop named by name", "unknown_table"), ("alter table Chat rename to Old; select who.name as x from Follow; alter table Chat drop named by name", "unknown_table"),
+            ("alter table Follow rename to Old; alter table Follow drop from whom to who", "unknown_table"), ("alter table Chat rename to Old, drop named by name", "bad_rule"),
+            ("alter table Chat rename to Old; create table Chat (n int, named by n); alter table Chat drop named by n", "fine"),
+            ("alter table Nowhere drop named by name", "unknown_table"), ("drop table Chat with data; alter table Chat drop named by title", "unknown_table"), ("drop table Chat with data; alter table Chat drop named by name", "unknown_table"),
             // The name can go again before the end.
             ("$pin; select n from Pin; $city; drop table Pin with data; drop table City with data", "fine"),
         ] {
@@ -390,16 +399,51 @@ test "a table can't be used before the statement that makes it" {
     }
 }
 
-/// A list of commands about three tables that keep being made, dropped and renamed. Most of the names are ones that suit
-/// the command, or nearly every list would be refused.
+test "a saved structure with a table that was never finished gives no answers" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); insert into T set n = 1")?
+        defer MemoryStore.release(move store)
+        // No request can save one like this, so it takes a mistake in a layer.
+        provide { Tables.InMemory(store) } {
+            let known = Structure.unknown()
+            Rows.structure(mut known)?
+            let made = hemolith.schema.apply(known.schema, [.ExpectTable("Stop")], 0)?
+            Changes.begin(known.id, Cutoff {})?
+            Changes.restructure(made.schema, made.steps, Cutoff {})?
+            Changes.finish(.None, Cutoff {})?
+        }
+        // Asking again doesn't get past it.
+        for text in ["select id from Stop", "select n from T", "insert into Stop set id = '${uid(1).text()}'", "create table Other (n int)", "create table Stop (n int)", "select n from T"] {
+            let said = say(store, text, Params.new(), anything)
+            if !said.starts_with("damaged ") { dbg("$text: $said") }
+            assert said.starts_with("damaged ") && said.contains("never finished")
+        }
+        let going = std.sync.Atomic.new(false)
+        assert write_stoppable(store, "insert into T set n = 2", test_key(1, 1), std.sync.Atomic.new(0u64), going, std.u64.MAX, std.u64.MAX) == "nobody knows: damaged"
+    }
+}
+
+/// A list of commands about three tables that keep being made, dropped and renamed, and now and then an enum type with a
+/// table's name. Most of the names are ones that suit the command, or nearly every list would be refused.
 priv fn any_commands(mut d: PlainDice) -> Vec<str> {
     let names = ["A", "B", "C"]
     let there: Vec<bool> = [false, false, false]
+    let is_type: Vec<bool> = [false, false, false]
     let list: Vec<str> = []
     for i in 0..3 + pick(mut d, 5) {
         let (a, b, c) = (pick(mut d, 3), pick(mut d, 3), pick(mut d, 3))
         let what: str = if b == c { "${names[b]} optional" } else { "${names[b]} | ${names[c]} optional" }
         let own = names[a].clone()
+        if is_type[a] {
+            is_type[a] = false
+            list.push("drop type $own")
+            continue
+        }
+        if !there[a] && pick(mut d, 12) == 0 {
+            is_type[a] = true
+            list.push("create type $own as enum ('x')")
+            continue
+        }
         if !there[a] && pick(mut d, 10) > 0 {
             there[a] = true
             list.push(if pick(mut d, 3) == 0 { "create table $own (x$i int)" } else { "create table $own (x$i int, to$i references $what)" })
@@ -420,6 +464,7 @@ priv fn any_commands(mut d: PlainDice) -> Vec<str> {
         })
     }
     // Whatever was pointed at has to come some time.
+    for a in 0..3u64 { if is_type[a] { list.push("drop type ${names[a]}") } }
     for a in 0..3u64 { if !there[a] && pick(mut d, 8) > 0 { list.push("create table ${names[a]} (last int)") } }
     list
 }

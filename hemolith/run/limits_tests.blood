@@ -585,6 +585,30 @@ test "things that a request can ask for over and over count while it's checked" 
         let wide = least_memory(many, "select ${std.text.join(["what.id as c$i" for i in 0..50u64], ", ")} from T")
         if wide - narrow < 49 * 300 * std.mem.size_of<u32>() { dbg("$narrow bytes for one column, and $wide for 50") }
         assert wide - narrow >= 49 * 300 * std.mem.size_of<u32>()
+        // Finding out whether two references can name the same table looks at both lists, and so does saving one in the other.
+        // The same goes for the choices of two enum types.
+        let choices = std.text.join(["'c$i'" for i in 0..300u64], ", ")
+        for (kind, other, parts) in [
+            ("references ${std.text.join(["A$i" for i in 0..300u64], " | ")}".clone(), "references ${std.text.join(["A$i" for i in 0..300u64], " | ")}".clone(), 600u64),
+            ("One", "Two", 600),
+        ] {
+            let pairs = store_with("$tables; create type One as enum ($choices); create type Two as enum ($choices); create table T (a $kind optional, b $other optional)")?
+            defer MemoryStore.release(move pairs)
+            for (start, part, end) in [("select id from T where a = b", " or a = b", ""), ("update T set a = b where true", "; update T set a = b where true", "")] {
+                let (once, _) = checking_effort(pairs, "$start$end", Params.new())?
+                let (more, _) = checking_effort(pairs, "$start${part.repeat(20)}$end", Params.new())?
+                if more - once < 20 * parts * EFFORT_PER_KEPT { dbg("$kind: $once for one of $start, and $more for 21") }
+                assert more - once >= 20 * parts * EFFORT_PER_KEPT
+            }
+        }
+        // What the choices of an enum type are called goes with an answer, once for each type.
+        let kinds = store_with("${std.text.join(["create type E$i as enum ($choices)" for i in 0..20u64], "; ")}; create table T (${std.text.join(["e$i E$i, again$i E$i" for i in 0..20u64], ", ")})")?
+        defer MemoryStore.release(move kinds)
+        let one_kind = least_memory(kinds, "select e0, again0 from T")
+        let all_kinds = least_memory(kinds, "select ${std.text.join(["e$i, again$i" for i in 0..20u64], ", ")} from T")
+        let each = 300 * std.mem.size_of<hemolith.schema.Choice>()
+        if one_kind < each || all_kinds - one_kind < 19 * each || all_kinds > 2 * 20 * each { dbg("$one_kind bytes for one, and $all_kinds for 20 with $each each") }
+        assert one_kind >= each && all_kinds - one_kind >= 19 * each && all_kinds <= 2 * 20 * each
         // `cheapest` reads its table's checks until one says that the cost is never negative.
         let long = std.text.join(["(cost != -$i or n > 5)" for i in 1..=200u64], " and ")
         let short: str = "cost >= 0"
@@ -1023,6 +1047,10 @@ test "a long value in many columns is refused before it's copied" {
         params.set("p", .Text("z".repeat(64 * 1_024)))
         let text = "select distinct ${std.text.join(["$$p as c$i" for i in 0..512u64], ", ")} from T offset 1"
         let .Ok(request) = try hemolith.query.parse(text) else { assert false; return }
+        // Just for a key of 640 KB, there has to be room for two.
+        let ten = "select distinct ${std.text.join(["$$p as c$i" for i in 0..10u64], ", ")} from T offset 1"
+        let .Ok(shorter) = try hemolith.query.parse(ten) else { assert false; return }
+        for (memory, wanted) in [(1_000_000u64, "memory_limit"), (2_000_000, "changed 0")] { assert refused_code(try send(store, shorter, ten, params, Limits { memory, ..PLENTY }, anything)) == wanted }
         // Making the key takes more work than 1,000, so the first one shows that memory is looked at before that.
         for (memory, work, wanted) in [(1_000_000u64, 1_000u64, "memory_limit"), (100_000_000, 1_000, "work_limit"), (100_000_000, 1_000_000, "changed 0")] {
             assert refused_code(try send(store, request, text, params, Limits { memory, work, ..PLENTY }, anything)) == wanted

@@ -88,14 +88,14 @@ priv fn look_ahead(mut c: Checker, q: Asked, mut a: Asking, commands: [hemolith.
         }
     }
     let asked: std.Map<str, bool> = std.Map.new()
-    // Whether the first statement to use a name for a table makes a new one. It's only worked out if it's needed.
+    // The names that later statements give to something. They're only gathered if they're needed.
     let coming: std.Map<str, bool> = std.Map.new()
     let has_looked = false
     for w in wanted {
         let name: view hemolith.query.Name = w.name
         if w.then.in_use is .Some(true) || asked.contains_str(name.text) { continue }
-        // The first table that's made with the name after that is the one it means, so `schema.apply` has it, or refuses a
-        // rename that got there first.
+        // The first table that's made with the name after that is the one it means, so `schema.apply` has it, or refuses
+        // whatever else got there first.
         if name_use(uses, name.text).given > w.then.given { continue }
         take_effort(mut c, 1 + q.everything.tables().len() / NAMES_PER_EFFORT, name.span)?
         if w.then.in_use is .None && q.everything.table_named(name.text).is_some() { continue }
@@ -103,17 +103,20 @@ priv fn look_ahead(mut c: Checker, q: Asked, mut a: Asking, commands: [hemolith.
             take_effort(mut c, later.len(), name.span)?
             for i in 0..later.len() {
                 match later[i] {
-                    .CreateTable(t) => if !coming.contains_str(t.name.text) { coming.insert(t.name.text.clone(), true) },
+                    .CreateTable(t) => coming.insert(t.name.text.clone(), true),
+                    // These can't take a name that's kept for a new table. They're here so that they're what gets refused, as
+                    // they are if nothing comes in between.
+                    .CreateType { name: own, .. } => coming.insert(own.text.clone(), true),
                     .AlterTable { changes, .. } => for j in 0..changes.len() {
                         take_effort(mut c, 1, name.span)?
-                        if changes[j] is .RenameTable(to) { if !coming.contains_str(to.text) { coming.insert(to.text.clone(), false) } }
+                        if changes[j] is .RenameTable(to) { coming.insert(to.text.clone(), true) }
                     },
                     _ => {},
                 }
             }
             has_looked = true
         }
-        if coming.lookup_str(name.text) is .Some(true) {
+        if coming.contains_str(name.text) {
             asked.insert(name.text.clone(), true)
             add(mut a, .ExpectTable(name.text.clone()), name.span)
         }
@@ -673,6 +676,8 @@ priv fn table_so_far(q: Asked, a: Asking, table: str) -> SoFar {
         next -= 1
         match a.changes[next] {
             .RenameTable { table: was, to } if to == name => name = was.clone(),
+            // It has another name now, and nothing has taken this one since.
+            .RenameTable { table: was, .. } if was == name => return now,
             .CreateTable(t) if t.name == name => {
                 now = SoFar { is_there: true, ends: t.ends.clone(), named_by: t.named_by.clone() }
                 is_new = true

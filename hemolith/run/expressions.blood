@@ -574,6 +574,7 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
     if one.soft is .Named && two.soft is .Named {
         fail refuse(mut c, .TypeMismatch, at, "'${said(q, one.at)}' and '${said(q, two.at)}' are both a row's ID with its table, sent with the request. Compare one with a reference or an ID.")
     }
+    count_both(mut c, q.everything, one.kind, two.kind, at)?
     let one_kind = one.kind.clone()
     let two_kind = two.kind.clone()
     let left = meet(mut c, q, move one, two_kind)?
@@ -613,9 +614,20 @@ priv fn comparable(s: hemolith.schema.Schema, a: Type, b: Type) -> bool {
     }
 }
 
+/// Whether two lists have a table in common. See [[count_both]].
 priv fn share_one(a: Vec<u32>, b: Vec<u32>) -> bool {
-    for table in a { if b.contains(table) { return true } }
+    if a.len() == 1 { return b.contains(a[0]) }
+    if b.len() == 1 { return a.contains(b[0]) }
+    let there = tables_of(a)
+    for table in b { if there.contains(table) { return true } }
     false
+}
+
+/// A list of tables that's quick to look in. A reference can name thousands.
+priv fn tables_of(list: Vec<u32>) -> std.Map<u32, bool> {
+    let there: std.Map<u32, bool> = std.Map.new()
+    for table in list { there.insert(table, true) }
+    there
 }
 
 /// Whether two enum types have the same choices in the same order. They're compared by number while a

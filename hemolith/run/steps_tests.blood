@@ -540,11 +540,11 @@ test "a link can name a table that a later statement makes" {
         for between in ["select count(*) as n from City", "select count(*) as n from Road where b.id is null", "select b.name as x from Road", "insert into City set name = 'early'", "alter table City add column n int", "drop table City"] {
             assert both_say_afresh(setup, "$link; $between; $city; $fill", Params.new())?.starts_with("unknown_table")
         }
-        // Nobody makes it, or it gets its name another way.
-        for after in ["select count(*) as n from Road", "select count(*) as n from Road; create table Town (name text); alter table Town rename to City"] {
+        // Nobody makes it, or another table tries to take its name.
+        for (after, wanted) in [("select count(*) as n from Road", "unknown_table"), ("select count(*) as n from Road; create table Town (name text); alter table Town rename to City", "table_taken")] {
             let said = both_say_afresh(setup, "$link; $after", Params.new())?
-            if !said.starts_with("unknown_table") { dbg("$after: $said") }
-            assert said.starts_with("unknown_table")
+            if !said.starts_with(wanted) { dbg("$after: $said") }
+            assert said.starts_with(wanted)
         }
     }
 }

@@ -234,6 +234,23 @@ priv fn might_name(mut c: Checker, table: u32) {
 /// Counts a list of tables that an expression keeps. It has 4 bytes for each, in the plan and in every copy of its type.
 priv fn count_tables(mut c: Checker, tables: u64, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } { take_effort(mut c, tables.saturating_mul(EFFORT_PER_KEPT), at)? }
 
+/// Counts finding out whether two types go together, which looks once at each table that a reference can name, or at each
+/// choice of two enum types.
+priv fn count_both(mut c: Checker, s: hemolith.schema.Schema, a: Type, b: Type, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
+    let parts = match (a, b) {
+        (.Enum(x), .Enum(y)) => if x == y { 0 } else { choices_in(s, x) + choices_in(s, y) },
+        _ => tables_in(a) + tables_in(b),
+    }
+    if parts > 2 { count_tables(mut c, parts, at)? }
+}
+
+priv fn tables_in(t: Type) -> u64 { match t { .Row(tables) | .Id(tables) | .TableAndId(tables) => tables.len(), _ => 0 } }
+
+priv fn choices_in(s: hemolith.schema.Schema, number: u32) -> u64 { if s.enum_type(number) is .Some(t) { t.choices.len() } else { 0 } }
+
+/// How many tables in a list can be copied for the same effort as one comparison.
+priv const TABLES_PER_EFFORT: u64 = 4
+
 /// What keeping a few bytes in the plan counts as, for things that a request can ask for over and over. It keeps the plan
 /// of any request to a few hundred megabytes.
 priv const EFFORT_PER_KEPT: u64 = 4

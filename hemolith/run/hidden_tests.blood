@@ -443,12 +443,12 @@ test "the ID of a row in a hidden table comes without the table's name" {
 test "nobody walks along links between rows of a table that they can't use" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table Payroll (n int); create table Shop (n int);
-            create table Tie (a references Payroll, b references Payroll, weight int check (weight > 0), from a to b); create table Seat (shop references Shop, pay references Payroll, from shop to pay);
+            create table Tie (a references Payroll, b references Payroll, weight int check (weight > 0), from a to b); create table Seat (shop references Shop, pay references Payroll, from shop to pay); create table Desk (pay references Payroll, shop references Shop, from pay to shop);
             insert into Payroll set n = 1; insert into Payroll set n = 2; insert into Shop set n = 3;
-            insert into Tie set a = one(Payroll where n = 1), b = one(Payroll where n = 2), weight = 4; insert into Seat set shop = one(Shop), pay = one(Payroll where n = 1)")?
+            insert into Tie set a = one(Payroll where n = 1), b = one(Payroll where n = 2), weight = 4; insert into Seat set shop = one(Shop), pay = one(Payroll where n = 1); insert into Desk set shop = one(Shop), pay = one(Payroll where n = 1)")?
         defer MemoryStore.release(move store)
         let payroll = number_of_table(store.schema(), "Payroll")
-        for walk in ["reachable(Tie)", "paths(Tie, 1)", "paths(Tie, 3)", "shortest(Tie)", "cheapest(Tie, weight)", "paths(Seat, 1)"] {
+        for walk in ["paths(Desk, 1)", "reachable(Tie)", "paths(Tie, 1)", "paths(Tie, 3)", "shortest(Tie)", "cheapest(Tie, weight)", "paths(Seat, 1)"] {
             let ask = "select count(*) as n from $walk"
             let said = say(store, ask, Params.new(), { need => sees_all_but(payroll, need) })
             if !said.starts_with("unknown_table ") || said.contains("Payroll") { dbg("$ask: $said") }
