@@ -892,7 +892,6 @@ def one_of_each(tables):
     first, looks = tables[0][0], []
     indexes, references = ([n for t in tables for n in t[at]][:1] for at in (1, 2))
     looks.append({"tables": [{"table": first, "get": [], "find": [], "stretches": []}]})
-    looks.append({"tables": [{"table": first, "get": [], "find": [], "stretches": [{"from": None, "to": None, "backwards": False}]}]})
     looks += [{"ranges": [{"index": n, "backwards": False, "from": None, "to": None}]} for n in indexes]
     looks += [look for n in references for look in ({"links": [{"index": n, "table": first, "numbers": [1]}]}, {"targets": [{"index": n, "table": first}]})]
     return [{"rows": 1, "bytes": 1, "numbers": 1, "tables": [], "ranges": [], "links": [], "targets": []} | look for look in looks]

@@ -446,6 +446,8 @@ MISTAKES = [
     # Reads
     ("an ID with no row is left out of the order", "reads.blood",
      "number, mut batch)? { fail damaged_row(number) }\n            if batch.id", "number, mut batch)? { continue }\n            if batch.id"),
+    ("rows in order of ID can be read after a change that failed", "layer.blood",
+     "{ check_reading(is_ours, d[0])?; read_in_order(", "{ read_in_order("),
     ("a row in order of ID isn't checked for that ID", "reads.blood",
      "            if batch.id(batch.len() - 1) != id { fail damaged_row(number) }\n", ""),
     ("an entry that isn't an ID is left out of the order", "reads.blood",
