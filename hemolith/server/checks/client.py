@@ -24,12 +24,13 @@ WORKSPACE = Path(__file__).resolve().parents[3]
 
 
 class Refused(Exception):
-    """The server answered with an error."""
+    """The server answered with an error. If the answer didn't name the request, nobody knows whether a write happened,
+    so then the marks say that, whatever is in `error`."""
 
-    def __init__(self, status, error):
+    def __init__(self, status, error, named=True):
         super().__init__(f"{status} {error.get('code')}: {error.get('message')}")
         self.status, self.error, self.code = status, error, error.get("code")
-        self.settled, self.maybe_done = error.get("settled"), error.get("maybe_done")
+        self.settled, self.maybe_done = (error.get("settled"), error.get("maybe_done")) if named else (False, True)
 
 
 class Incomplete(Exception):
@@ -90,7 +91,7 @@ class Client:
         self.name, self.login = name, basic(name, password)
 
     def send(self, body, **headers):
-        """The status and the body, as they came."""
+        """The status and the body, as they came. If `named` is false after this, it says nothing about a write."""
         return self.post("/query", body, **headers)
 
     def post(self, path, body, **headers):
@@ -103,9 +104,10 @@ class Client:
         check_marks(got, body)
         check_status(answer.status, answer.getheader("Retry-After"), got)
         named = answer.headers.get_all("Hemolith-Request")
-        # These can come before the headers have been read.
-        early = answer.status in (408, 431) or answer.status == 503 and (b'"stopping"' in got or b'"too_many_connections"' in got)
-        if named != [mine] and not (named is None and early):
+        # These can come before the headers have been read, so they have no name.
+        early = any(got.startswith(b'{"error":{"code":"%s"' % code) for code in (b"head_too_slow", b"head_too_big", b"stopping", b"too_many_connections"))
+        self.named = named == [mine]
+        if not self.named and not (named is None and early):
             raise AssertionError(f"asked as {mine}, and answered as {named}: {answer.status} {got[:200]}")
         return answer.status, got
 
@@ -121,7 +123,7 @@ class Client:
             raise Incomplete(e.partial) from None
         answer = json.loads(body, parse_float=str)
         if "error" in answer:
-            raise Refused(status, answer["error"])
+            raise Refused(status, answer["error"], self.named)
         if list(answer)[-1] != "complete" or answer["complete"] is not True:
             raise Incomplete(body)
         return answer
@@ -131,7 +133,7 @@ class Client:
         status, body = self.post("/manage", json.dumps({"action": action, **fields}))
         answer = json.loads(body)
         if "error" in answer:
-            raise Refused(status, answer["error"])
+            raise Refused(status, answer["error"], self.named)
         if list(answer)[-1] != "complete" or answer.pop("complete") is not True:
             raise Incomplete(body)
         return answer
@@ -156,6 +158,9 @@ class Server:
         """With `piped`, its log goes into a pipe, as it does under a service manager or in a container."""
         self.program, self.names, self.before = Path(program).resolve(), list(users), list(before)
         self.settings, self.piped = settings, piped
+        # Clear this to stop reading the pipe for a while.
+        self.reading = threading.Event()
+        self.reading.set()
         self.stopped = False
 
     def __enter__(self):
@@ -189,7 +194,7 @@ class Server:
 
     def copy_log(self, pipe):
         with pipe, open(self.log_path, "ab", buffering=0) as log:
-            while piece := os.read(pipe.fileno(), 65536):
+            while self.reading.wait() and (piece := os.read(pipe.fileno(), 65536)):
                 log.write(piece)
 
     def crash(self):
@@ -279,6 +284,7 @@ class Server:
         process = getattr(self, "process", None)
         if process and process.poll() is None:
             process.kill()
+            self.reading.set()
             self.ended()
         shutil.rmtree(self.folder, ignore_errors=True)
 

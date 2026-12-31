@@ -13,6 +13,7 @@
 /// | `management.blood` | managing users, roles and databases, and the service behind that |
 /// | `users.blood` | the users and roles that every request is checked against |
 /// | `upkeep.blood` | what the database needs done beside requests |
+/// | `heap.blood` | how much freed memory may stay with the server |
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
 /// | `log.blood` | the log, which nothing ever waits for |
@@ -131,6 +132,8 @@ pub shareable service Database {
     ///
     /// The memory for reading the text is set aside before this is called and given back when it returns.
     /// Memory for anything else, such as sorting and grouping, isn't counted here.
+    ///
+    /// Most of what it frees usually goes back to the machine within a second or so, or once [[Database.upkeep]] returns. See `heap.blood`.
     fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
         fails { hemolith.wire.Error }
 
@@ -141,7 +144,8 @@ pub shareable service Database {
     /// calls this straight away. When the server stops, the last request ends, then this is called once more, and
     /// then [[serve]] returns. Nothing uses the database after that.
     ///
-    /// **Requests go on while it runs, however long it takes.** Only stopping waits for it.
+    /// **Requests go on while it runs, however long it takes.** Stopping waits for it, and so does giving back the
+    /// memory that requests have freed.
     ///
     /// **When it fails, the server logs the message and calls it again.** The same failure is logged once a minute
     /// at most. People who may not see the data can read the log, so never quote any data in the message.
@@ -172,6 +176,8 @@ priv struct Shared {
     /// Whether new connections can be taken.
     priv taking: std.sync.Mutex<Trouble>,
     priv free: Free,
+    /// Whether a request has ended since the last [[trim]].
+    priv leftovers: std.sync.Atomic<bool>,
 }
 
 // The phases, in order.
@@ -186,9 +192,10 @@ priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 /// Serves until SIGINT or SIGTERM, then lets running requests finish and returns. A second signal stops
 /// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use.
 ///
-/// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`.
+/// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`. Call it once, before the
+/// program starts any threads of its own, because it sets how the C library looks after memory.
 pub fn serve(settings: Settings)
-    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Database, Management, Malloc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { StartError } {
     let address = check_settings(settings)?
     // And this one, with one to spare.
@@ -208,11 +215,13 @@ pub fn serve(settings: Settings)
     let shared = Shared {
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
-        over: std.sync.Semaphore.new(0), log: new_log(), taking: new_taking(), free: all_free(settings),
+        over: std.sync.Semaphore.new(0), log: new_log(), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
     }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
     let all_started = false
+    // Nothing between this and the first thread needs much memory.
+    limit_kept_memory(shared.log) { limit, value => set_limit(limit, value) }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let writer = fork { write_lines(shared.log, shared.started) }

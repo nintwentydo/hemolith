@@ -13,6 +13,7 @@ priv const UPKEEP_PAUSE_MS: i64 = 100
 priv fn keep_up(shared: Shared) needs { Database, Management, std.sys.Clock } {
     shared.started.fetch_add(1, .AcqRel)
     let trouble = Trouble { what: "Upkeep" }
+    let trimmed_at: u64 = 0
     let last = false
     loop {
         let sure = settle_users()
@@ -20,6 +21,7 @@ priv fn keep_up(shared: Shared) needs { Database, Management, std.sys.Clock } {
         let done = try Database.upkeep()
         let failed: Option<str> = match move done { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
         if note(mut trouble, failed, std.sys.Clock.now()) is .Some(line) { say(shared.log, line) }
+        trim(shared, mut trimmed_at)
         if last { return }
         last = shared.over.acquire_timeout(1, std.time.millis(UPKEEP_PAUSE_MS))
     }
