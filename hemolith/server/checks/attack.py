@@ -11,6 +11,7 @@ Without --program it builds the stand-in first.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -444,7 +445,8 @@ def always_more(server, ann, seconds, begun=None):
         return got, took_since(started)
     finally:
         # That stops the sender too.
-        s.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):  # The server may have closed it by now.
+            s.shutdown(socket.SHUT_RDWR)
         sender.join()
         s.close()
 
@@ -483,6 +485,8 @@ def stop_while_more_comes(server, ann):
 
     def stop():
         begun.wait()
+        # On a busy machine they can have sent it all before the server has taken any of them, and then it closes them without an answer.
+        wait_until_held(server, "connections", 3)
         time.sleep(0.5)
         return server.stop()
 
