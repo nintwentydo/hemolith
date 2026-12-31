@@ -1,0 +1,64 @@
+// A table for people. Its first rows are held back to see how wide each column has to be. A wider value
+// further down takes the room it needs, and only its own row is out of line.
+namespace hemolith.cli
+
+/// How many rows to look at before settling the widths, and how much text.
+priv const LOOK_ROWS: u64 = 500
+priv const LOOK_BYTES: u64 = 262_144
+/// No column gets more spaces than this, however long one of its values is.
+priv const MOST_WIDTH: u64 = 100
+
+priv struct Table {
+    priv names: Vec<str> = [],
+    priv widths: Vec<u64> = [],
+    /// Numbers line up on the right.
+    priv right: Vec<bool> = [],
+    priv held: Vec<Vec<str>> = [],
+    priv held_bytes: u64 = 0,
+    priv laid_out: bool = false,
+}
+
+priv fn new_table() -> Table { Table {} }
+
+priv fn set_columns(mut t: Table, columns: [hemolith.wire.Column]) {
+    t.names = [escaped(c.name) for c in columns]
+    t.right = [c.kind is .Int | .Decimal(_) | .Float for c in columns]
+    t.widths = [std.num.min(std.text.str_width(name), MOST_WIDTH) for name in t.names]
+}
+
+/// Adds a row whose text is already safe to show.
+priv fn push_row(mut t: Table, mut out: std.bytes.Bytes, move texts: Vec<str>) {
+    if t.laid_out { push_line(t, mut out, texts); return }
+    for i in 0..std.num.min(texts.len(), t.widths.len()) {
+        t.widths[i] = std.num.max(t.widths[i], std.num.min(std.text.str_width(texts[i]), MOST_WIDTH))
+        t.held_bytes += texts[i].len()
+    }
+    t.held.push(move texts)
+    if t.held.len() >= LOOK_ROWS || t.held_bytes >= LOOK_BYTES { lay_out(mut t, mut out) }
+}
+
+/// Settles the widths, and writes the names and every row that was held back.
+priv fn lay_out(mut t: Table, mut out: std.bytes.Bytes) {
+    if t.laid_out { return }
+    t.laid_out = true
+    push_line(t, mut out, t.names)
+    for i in 0..t.widths.len() {
+        if i > 0 { out.push_str("+") }
+        out.push_str("-".repeat(t.widths[i] + 2))
+    }
+    out.push_str("\n")
+    for row in t.held { push_line(t, mut out, row) }
+    t.held = []
+}
+
+priv fn push_line(t: Table, mut out: std.bytes.Bytes, texts: Vec<str>) {
+    let last = texts.len().saturating_sub(1)
+    for i in 0..std.num.min(texts.len(), t.widths.len()) {
+        out.push_str(if i > 0 { " | " } else { " " })
+        let spaces = " ".repeat(t.widths[i].saturating_sub(std.text.str_width(texts[i])))
+        if t.right[i] { out.push_str(spaces) }
+        out.push_str(texts[i])
+        if !t.right[i] && i < last { out.push_str(spaces) }
+    }
+    out.push_str("\n")
+}

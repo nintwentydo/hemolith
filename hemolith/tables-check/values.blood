@@ -1,0 +1,70 @@
+// Values as the driver writes them. See `wire.blood`.
+namespace hemolith.tables_check
+
+/// Something in a line that makes no sense. That's a mistake in the driver, never in the layer.
+@derive(Eq, Show)
+priv struct BadLine { why: str }
+
+priv fn bad_line(why: str) -> BadLine { BadLine { why: why.clone() } }
+
+priv fn read_id(text: str) -> std.Uuid fails { BadLine } { std.Uuid.parse(text) catch { std.Malformed { .. } => fail bad_line("not an ID: $text") } }
+
+priv fn read_whole(text: str) -> i64 fails { BadLine } { std.num.parse_i64(text) catch { _ => fail bad_line("not a whole number: $text") } }
+
+priv fn read_value(s: hemolith.schema.Schema, said: Option<str>, kind: hemolith.value.FieldType) -> hemolith.value.Value fails { BadLine } {
+    let .Some(text) = said else { return .Missing }
+    match kind {
+        .Text => .Text(text.clone()),
+        .Bool => .Bool(text == "true"),
+        .Bytes => .Bytes(hemolith.value.read_bytes(text) catch { e => fail bad_line("$text: ${e.message()}") }),
+        .Json => hemolith.value.read_json(text) catch { e => fail bad_line("$text: ${e.message()}") },
+        .Enum(number) => .Enum(s.choice(number, text) catch { e => fail bad_line(e.message()) }),
+        .Int => .Int(read_whole(text)?),
+        .Decimal(_) => {
+            let d = hemolith.value.read_decimal(text) catch { e => fail bad_line("$text: ${e.message()}") }
+            hemolith.value.fit(.Decimal(d), kind) catch { e => fail bad_line("$text: ${e.message()}") }
+        },
+        .Float => .Float(std.f64.from_bits(std.num.parse_u64(text) catch { _ => fail bad_line("not the bits of a float: $text") })),
+        .Date => .Date(read_whole(text)?.to_i32()),
+        .Time => .Time(read_whole(text)?),
+        .Timestamp => .Timestamp(read_whole(text)?),
+        .Reference(_) => {
+            let cut = text.find("/") catch { NotFound => fail bad_line("not a reference: $text") }
+            let table = std.num.parse_u64(text[0..cut]) catch { _ => fail bad_line("not a reference: $text") }
+            .Reference(hemolith.value.RowRef { table: table.to_u32(), id: read_id(text[cut + 1..text.len()])? })
+        },
+    }
+}
+
+priv fn say_value(s: hemolith.schema.Schema, v: hemolith.value.Value) -> Option<str> {
+    match v {
+        .Missing => .None,
+        .Text(x) => .Some(x.clone()),
+        .Bool(x) => .Some(if x { "true" } else { "false" }),
+        .Bytes(x) => .Some(std.enc.hex_str(x)),
+        .Json(x) => .Some(x.text().to_owned()),
+        .Enum(x) => .Some(if s.choice_text(x) is .Some(own) { own.to_owned() } else { "no such choice" }),
+        .Int(x) | .Time(x) | .Timestamp(x) => .Some("$x"),
+        .Date(x) => .Some("$x"),
+        .Decimal(_) => .Some(hemolith.value.to_text(v) ?? "not a decimal"),
+        .Float(x) => .Some("${std.f64.to_bits(x)}"),
+        .Reference(x) => .Some(say_reference(x)),
+    }
+}
+
+priv fn say_reference(x: hemolith.value.RowRef) -> str { "${x.table}/${x.id.text()}" }
+
+/// A row of the table as it is now, in row form. `said` has a value for each field, in the order of `Table.fields`.
+priv fn make_row(s: hemolith.schema.Schema, table: u32, said: Vec<Option<str>>) -> Vec<u8> fails { BadLine } {
+    let .Some(t) = s.table(table) else { fail bad_line("no table $table") }
+    if said.len() != t.fields.len() { fail bad_line("${t.name} has ${t.fields.len()} fields") }
+    let types = t.slots()
+    let values: Vec<hemolith.value.Value> = [.Missing for _ in types]
+    for i in 0..said.len() {
+        let v = read_value(s, said[i], t.fields[i].kind)?
+        values[t.fields[i].slot.to_u64()] = v
+    }
+    let out: Vec<u8> = []
+    hemolith.value.push_row(mut out, t.version, types, values) catch { e => fail bad_line("${t.name}: ${e.message()}") }
+    out
+}
