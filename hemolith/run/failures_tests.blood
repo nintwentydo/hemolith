@@ -126,20 +126,23 @@ priv fn refused_code(result: Result<Done, Error>) -> str {
     }
 }
 
-test "a request is checked again if the structure changes, and gives up after five tries" {
+test "a write tries once if the structure has changed, because the same moment never gets the new one" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with(FAILING_SETUP)?
         defer MemoryStore.release(move store)
         let watch = new_watch()
         defer end_watch(move watch)
-        for nth in 1..=4u64 { fail_change(watch, .Begin, nth, .StructureChanged) }
-        assert refused_code(try send_watched(store, watch, "update Shop set size = 5 where true", PLENTY, anything)) == "changed 2"
-        // It asks for the structure each time, so it can't go on using an old one.
-        assert calls_of(watch, .Structure) == 5 && calls_of(watch, .Begin) == 5 && calls_of(watch, .Finish) == 1
+        let text = "update Shop set size = 5 where true"
+        fail_change(watch, .Begin, 1, .StructureChanged)
+        assert refused_code(try send_watched(store, watch, text, PLENTY, anything)) == "schema_changed"
+        assert calls_of(watch, .Structure) == 1 && calls_of(watch, .Begin) == 1 && calls_of(watch, .Update) == 0
+        // Nothing is left behind, so whoever starts it again gets what it does.
+        assert refused_code(try send_watched(store, watch, text, PLENTY, anything)) == "changed 2"
         reset_watch(watch)
-        for nth in 1..=9u64 { fail_change(watch, .Begin, nth, .StructureChanged) }
-        assert refused_code(try send_watched(store, watch, "update Shop set size = 6 where true", PLENTY, anything)) == "schema_changed"
-        assert calls_of(watch, .Begin) == 5 && calls_of(watch, .Update) == 0
+        fail_change(watch, .Begin, 1, .StructureChanged)
+        assert say_once(store, watch, test_key(7, 7), text, anything) == "nobody knows: schema_changed"
+        assert calls_of(watch, .Structure) == 1 && calls_of(watch, .Begin) == 1 && calls_of(watch, .Update) == 0
+        assert say_once(store, watch, test_key(7, 7), text, anything) == "changed 2"
     }
 }
 
@@ -392,7 +395,8 @@ priv fn every_failure() -> Vec<ChangeError> {
     [
         .StructureChanged, .BadWriteId, .WriteExpired, .IdTaken { table: 1, id: one }, .UniqueClash { table: 1, index: 1, ids: (one, two) },
         .MissingRow { table: 1, slot: 0, id: one, target: hemolith.value.RowRef { table: 1, id: two } }, .DeleteBlocked([]), .TooManyRows,
-        .KeyTooLong { table: 1, index: 1, id: one }, .RowTooLong { table: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, id: one },
+        .KeyTooLong { table: 1, index: 1, id: one }, .RowTooLong { table: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, rows: Misfits { count: 1, first: [one] } },
+        .SavedRowsClash { table: 1, index: 1, count: 1, first: [Clash { lowest: one, repeat: two }] }, .SavedKeysTooLong { table: 1, index: 1, rows: Misfits { count: 1, first: [one] } },
         .Failed(ReadError { code: "torn", at: 4 }), .MaybeSaved(ReadError { code: "torn", at: 4 }), .Stopped, .OutOfTime,
     ]
 }
@@ -488,4 +492,12 @@ test "a reply that's too long to keep is a refusal, and stays one" {
             assert saved_rows(store, ["Shop"])? == before
         }
     }
+}
+
+test "a full disk says what still works" {
+    let e = storage_error(ReadError { code: "disk_full", at: 0, detail: "the disk is full" })
+    assert e.code() == "disk_full" && !e.maybe_done
+    assert e.message == "The disk is full, so nothing was changed. You can still delete rows, or drop a table or an index, in a request that doesn't add anything."
+    let other = storage_error(ReadError { code: "page_damaged", at: 7, detail: "" })
+    assert other.message == "The storage couldn't do it: page_damaged at 7."
 }

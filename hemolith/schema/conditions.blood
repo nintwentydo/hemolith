@@ -68,11 +68,12 @@ priv fn mentions(text: str, name: str) -> bool {
     false
 }
 
-/// Whether `choice` is one of the quoted texts in a condition.
-priv fn quotes(text: str, choice: str) -> bool {
+/// A choice the way a condition has it between its quotes. A quote inside it is written twice.
+priv fn as_written(choice: str) -> str { choice.replace("'", "''") }
+
+/// Whether a choice is one of the quoted texts in a condition. `written` is from [[as_written]].
+priv fn quotes(text: str, written: str) -> bool {
     let bytes: [u8] = text
-    // A quote inside a text is written twice, so the choice is compared the way it would be written.
-    let written = choice.replace("'", "''")
     let wanted: [u8] = written
     let at: u64 = 0
     while at < bytes.len() {

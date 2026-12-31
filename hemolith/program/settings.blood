@@ -21,13 +21,20 @@ fn read_settings(folder: str) -> (hemolith.server.Settings, hemolith.engine.Opti
         match name {
             "unprotected_address" => { s.unprotected_address = .Some(value); continue },
             "host_name" => { s.host_names.push(value); continue },
+            // Makes databases on a file system where Hemolith hasn't been tested with a disk that fails.
+            "allow_unproven_disk" => {
+                if value != "0" && value != "1" { fail Failed { text: "The setting allow_unproven_disk can be 0 or 1, not '$value'." } }
+                o.database.store.allow_unproven_disk = value == "1"
+                continue
+            },
             _ => (),
         }
         let n = std.text.parse_u64(value) catch { _ => fail Failed { text: "The setting $name has to be a whole number, not '$value'." } }
         set(mut s, mut o, name, n)?
     }
     if s.running > MOST_RUNNING { fail Failed { text: "The setting running is ${s.running}. A database can have at most $MOST_RUNNING requests running at once." } }
-    o.database.store.sessions = s.running.saturating_add(OTHER_SESSIONS)
+    // Each one takes 80 kB of the cache, so there shouldn't be more than can ever be used.
+    o.database.store.sessions = hemolith.server.most_for_one(s.running) + OTHER_SESSIONS
     (s, o)
 }
 

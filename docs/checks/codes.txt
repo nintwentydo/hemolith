@@ -87,8 +87,8 @@ select cost / 0 from Shipment where number = 1
 alter table Shipment add column colour text
 --- loses_data
 alter table Shipment drop column weight
---- change_needs_every_row
-create index on Shipment (cost)
+--- does_not_fit
+alter table Shipment alter column weight drop optional
 
 # Queries that are written wrongly
 
@@ -682,7 +682,7 @@ none: the server has to be stopping. hemolith/server/checks/attack.py gets it.
 
 --- disk_full
 none: the disk has to be full.
---- disk_error, damaged_page
+--- disk_error, damaged_page, temporary_file_damaged
 none: the disk has to refuse a page, or give back something else than what was saved.
 --- maybe_saved, not_saved, database_stopped, database_unavailable
 none: the disk has to fail while something is being saved, or when a database is opened again.
@@ -704,20 +704,24 @@ none: a server would have to have made four billion users and roles.
 mistake: it says that one of Hemolith's own parts did something impossible.
 --- damaged, damaged_entry, damaged_reply, damaged_row, damaged_schema, damaged_settings, bad_row, old_row_version, other_schema_format
 mistake: every page has a checksum, so a damaged one is damaged_page. A page that's whole and makes no sense was written that way.
+--- bad_step, lost_entries, lost_load, lost_sorter, nothing_to_blame
+mistake: a change that goes through every row would have to lose track of its own work.
 --- row_numbers_ran_out
 mistake: a table has numbers for four quintillion rows.
 --- ids_exhausted
 mistake: an ID has room for the time up to the year 10889.
 --- already_begun, busy, must_undo, not_begun, request_over, write_stopped, other_database, loaded_for_another_write
 mistake: one part would have to call another in the wrong order.
---- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, row_too_long, table_not_made, value_too_long, write_id_used, log_still_switching
+--- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, row_too_long, sort_entry_too_long, table_not_made, value_too_long, write_id_used, log_still_switching
 mistake: another part checks this first, so the storage would have to be asked for something that can't be.
 
 # Codes that stay inside
 
+--- too_much_work
+never: a change to the structure is more work than the request has left, and a client gets work_limit for that.
 --- bad_root
 never: when a database is opened, a client gets database_unavailable or not_saved, with this in its words. While the store saves or tidies up, the database stops instead, and that has codes of its own.
---- bad_record, cache_too_small, too_many_seats, database_exists, database_in_use, database_not_found, disk_keeps_failing, log_bad_mark, log_damaged, log_no_such_record, log_not_all_read, log_other_version, not_a_hemolith_file, not_enough_memory, other_format_version, other_page_size
+--- bad_record, cache_too_small, too_many_seats, database_exists, database_in_use, database_not_found, unproven_disk, log_bad_mark, log_damaged, log_no_such_record, log_not_all_read, log_other_version, not_a_hemolith_file, not_enough_memory, other_format_version, other_page_size, wrong_data_file
 never: it only happens when a database is opened or made. A client gets database_unavailable or not_saved, with this in its words.
 --- too_many_sessions, no_seats
 never: it's sent as too_busy.

@@ -24,7 +24,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `/query` | `POST` | Any request. Its text can be up to 256 KB, and its body up to 8 MB. |
 | `/structure` | `POST` | The same, for text up to 8 MB that changes the structure, such as loading a whole one. The body can be up to 16 MB. One runs at a time, and the login has to be allowed to change the structure. |
 | `/manage` | `POST` | One change to users, roles or databases, or a list of them. See [managing](#managing-users-roles-and-databases). The body can be up to 1 MB. |
-| `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. `HEAD` gets the same headers, and no body. |
+| `/health` | `GET` | `{"status":"up"}` if the server is up and every database can be used, as far as it knows. `{"status":"partly_up"}` if a database is still being opened, or something is wrong with a disk. The server's log usually says what. A disk that stops answering while a database is in use doesn't show here. Both have the HTTP status 200, because starting the server again wouldn't help. It needs no login. `HEAD` gets the same headers, and no body. |
 
 ## Headers
 
@@ -463,13 +463,13 @@ These come from the server itself, from reading the request and from opening or 
 | 503 | `too_busy` | Too many requests are running, or this database has as many as one database may have. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
-| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. This request changed nothing. | fix it |
+| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. Or it's a kind of disk where the server doesn't make databases, and then the words say so. This request changed nothing. | fix it |
 | 503 | `ids_run_out` | The server has used every number it has for users and roles. | fix it |
 | 503 | `random_failed` | The server's machine gave no random numbers to make a password from. | fix it |
 | 503 | `no_users` | The server couldn't get at its users. That's a mistake in Hemolith. | fix it |
 | 503 | `stopping` | The server is stopping. | soon |
 | 505 | `http_version` | It isn't HTTP/1.1. | fix it |
-| 507 | `disk_full` | The server's disk is full. Someone has to make room on it first. | fix it |
+| 507 | `disk_full` | The server's disk is full. Someone has to make room on it first. Deleting rows still works, and so does dropping a table or an index, in a request that doesn't add anything. | fix it |
 
 The limits here are what the server starts with. Its settings can change most of them.
 
@@ -487,6 +487,13 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 - `blockers` has an entry for each field that points at a row that would go. `count` is how many rows do, and `first` has the IDs of a few.
 - `hidden_blockers` is `true` if there are more, in tables that this login can't read.
 - `blockers_left_out` is only there when the list is too long to send. It's how many entries are missing.
+
+**A change to the structure that saved rows don't fit** says which ones in the detail `misfits`:
+
+- `table` is the table they're in, and `count` is how many there are.
+- `first` has the IDs of up to 10 of them, lowest first.
+- For a new unique rule there's `pairs` instead. Each one is two rows with the same values: the one with the lowest ID, then one that repeats it. `count` is how many rows repeat another.
+- A login that can't read the table gets neither `first` nor `pairs`.
 
 ## What's still going to change
 

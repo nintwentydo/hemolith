@@ -1,7 +1,7 @@
 // When to open a database again after its disk failed.
 //
-// Trying over and over does harm. Each opening can use up one of the few places that a new root can go, and once those are gone the
-// store refuses to open, even after the server is started again. Its README says why. So there are only a few tries, with pauses.
+// Trying over and over does no good. A disk that has failed for a minute mostly needs a person, and each try goes through the whole log. So
+// there are only a few tries, with pauses.
 namespace hemolith.engine
 
 priv const TRY_AGAIN_NS: [u64; 3] = [1_000 * MS, 10_000 * MS, 60_000 * MS]
@@ -30,8 +30,7 @@ fn Tries.stopped(mut t: Tries, now: u64) -> u64 {
     if t.stops == 1 { now } else { now + TRY_AGAIN_NS[std.num.min(t.stops - 2, TRY_AGAIN_NS.len() - 1)] }
 }
 
-/// It couldn't be opened. Gives back when to try again, or nothing if that's up to whoever starts the server again. The store takes six
-/// failed openings in a row, and this stops after four, so that a new start can still work.
+/// It couldn't be opened. Gives back when to try again, or nothing after four in a row. Then it's up to whoever starts the server again.
 fn Tries.not_opened(mut t: Tries, now: u64) -> Option<u64> {
     t.refusals += 1
     if t.refusals > TRY_AGAIN_NS.len() { .None } else { .Some(now + TRY_AGAIN_NS[t.refusals - 1]) }

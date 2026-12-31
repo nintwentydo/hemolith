@@ -20,7 +20,7 @@ priv fn cascade_from_one(mut s: Session) -> Result<(), hemolith.run.ChangeError>
 }
 
 test "large: a cascade that's too large for one write changes nothing, and can be done with more room" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", roomy())?
         let before: Vec<(u64, u64, u64)> = []
         {

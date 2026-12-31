@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,10 +42,6 @@ DIFFERENT = {
 class Pairs(conformance.run.Expected):
     """The server can't say which end of a two-way link was saved first, so here both orders are right."""
 
-    def swapped(self, table, row):
-        ends = self.schema.tables[table].ends if table in self.schema.tables else None
-        return row | {ends.a: row[ends.b], ends.b: row[ends.a]} if ends and ends.both_ways else None
-
     def match(self, wanted, fresh, names, taken):
         if not taken:
             fresh = {table: [*rows, *filter(None, (self.swapped(table, row) for row in rows))] for table, rows in fresh.items()}
@@ -61,11 +58,12 @@ def ask_here(program, name):
     """One file, in this process."""
     conformance.run.Expected = Pairs
     target = shlex.join([sys.executable, str(HERE / "over_http.py"), "--program", program])
-    codes = json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text()) | OVER_HTTP
-    with tempfile.NamedTemporaryFile("w", suffix=".json", dir=os.environ.get("CHECK_FOLDER")) as f:
-        json.dump(codes, f)
-        f.flush()
-        return conformance.run.main(["--file", name, "--target", target, "--codes", f.name, "--timeout", "120"])
+    ours = WORKSPACE / "hemolith/conform"
+    with tempfile.TemporaryDirectory(dir=os.environ.get("CHECK_FOLDER")) as folder:
+        codes = Path(folder) / "codes.json"
+        codes.write_text(json.dumps(json.loads((ours / "codes.json").read_text()) | OVER_HTTP))
+        shutil.copy(ours / "refusals.json", folder)     # The runner looks for it beside the codes.
+        return conformance.run.main(["--file", name, "--target", target, "--codes", str(codes), "--timeout", "120"])
 
 
 def marks(name, said):

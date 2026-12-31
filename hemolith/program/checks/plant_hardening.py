@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Plants one mistake at a time in the server, and checks that long.py or hanging.py notices it.
+"""Plants one mistake at a time in the server, and checks that long.py, hanging.py, starting.py, firstday.py or small.py notices it.
 
     python3 hemolith/program/checks/plant_hardening.py [--only WORDS] [--at-once 2] [--preload LIBRARY]
 
 long.py has to notice whatever grows, and hanging.py whatever a disk that hangs can hold up. Each mistake goes into a copy of the
 workspace of its own, as in plant_mistakes.py. It fails if a mistake's code isn't there any more, if the broken code doesn't compile, or
-if the check doesn't say what it should. Another problem doesn't count. The first two aren't mistakes. The same checks have to pass
+if the check doesn't say what it should. Another problem doesn't count. The first three aren't mistakes. The same checks have to pass
 there, so that a check that always complains can't look like a good one.
 """
 
@@ -30,10 +30,19 @@ def hanging(only):
     return ("hanging.py", "--only", only)
 
 
+def starting(only):
+    return ("starting.py", "--only", only)
+
+
+def firstday(only):
+    return ("firstday.py", "--only", only)
+
+
 # What goes wrong, then each file with the code as it is and the broken version, the check, and the words that it has to say about it.
 MISTAKES = [
     ("nothing: a long run", [], LONG, None),
     ("nothing: a disk that hangs", [], hanging(""), None),
+    ("nothing: a start while a disk hangs", [], starting("st"), None),
     ("each write of the log to a pipe leaves a file open",
      [("hemolith/server/log.blood",
        "    let .Some(poll) = std.mem.take(mut out.poll) else { return true }\n    let has_room = wait_on(mut poll, mut out, log)\n    out.poll = .Some(poll)\n    has_room\n}\n\n"
@@ -76,7 +85,76 @@ MISTAKES = [
        "    hemolith.server.say_last(\"Opening $folder.\")\n    let done = try hemolith.server.get_ready(settings)\n")],
      hanging("logs"), "-15"),  # Whichever end comes first: the one while the disk hangs, or the one after the new start.
     ("nothing ends the server while it closes its databases",
-     [("hemolith/program/program.blood", "    std.sys.Process.exit(1)\n}\n\n/// Closes everything,", "}\n\n/// Closes everything,")], hanging("closing"), "still hadn't ended"),
+     [("hemolith/program/program.blood", "            if std.sys.Clock.now() >= until {\n", "            if false {\n")], starting("stopping"), "still hadn't ended"),
+    ("the server waits for every database, however long that takes",
+     [("hemolith/program/program.blood", "while std.sys.Clock.now() < opened_by && !is_told {", "while !is_told {")], starting("stuck"), "stuck: "),
+    ("the first save after a normal stop leaves no mark in the data file",
+     [("hemolith/store/tidy.blood", "if logged >= d.first && d.known.reached < d.first { logged } else { d.known.reached }", "d.known.reached")],
+     ("databases.py", "--only", "damaged_files"), "both logs were written over: it opened, with 21 of 22 rows"),
+    ("a database whose disk fails at the stop is closed as if all was well",
+     [("hemolith/store/store.blood", "    if s.core.is_stopped() { return false }\n    if (try", "    if s.core.is_stopped() { return true }\n    if (try")],
+     ("databases.py", "--only", "failed_at_the_stop"), "its disk fails at the stop, it ended with 0"),
+    ("nobody remembers that a database's disk failed before the stop",
+     [("hemolith/engine/keep.blood", "if !is_told { e.leave_unfinished(number) }", "if false && !is_told { e.leave_unfinished(number) }")],
+     ("databases.py", "--only", "failed_at_the_stop"), "its disk failed a while before the stop, it ended with 0"),
+    ("a request goes to whichever database has the name by then",
+     [("hemolith/engine/layer.blood", "            if !is_same {", "            if false && !is_same {")],
+     ("databases.py", "--only", "removed_while_waiting"), "a write to a database that's gone got"),
+    ("nobody takes over from a keeper that a disk holds up",
+     [("hemolith/engine/keep.blood", "now.saturating_sub(p.claimed_at) >= STUCK_NS }", "false && now.saturating_sub(p.claimed_at) >= STUCK_NS }")], starting("crowded"), "is on a good disk, and it still wasn't open"),
+    ("every spare keeper works all the time",
+     [("hemolith/engine/keep.blood", "    n >= KEEPERS_AT_ONCE\n", "    n >= 1_000\n")], starting("hurry"), "after a second signal, the logs of"),
+    ("a database that's being opened is said not to be there",
+     [("hemolith/engine/words.blood", ".Fine | .Opening => shut_for_now(it) }", ".Fine | .Opening => not_there(name) }")],
+     starting("stuck"), "a read of 'one': it got unknown_database"),
+    ("/health says that all is well while a database can't be used",
+     [("hemolith/engine/keep.blood", "if !all[i].is_removed && all[i].why_shut().is_some() { return false }", "if false { return false }")],
+     starting("stuck"), "while two databases can't be used"),
+    ("a removed database's files are deleted while it's still being opened",
+     [("hemolith/engine/keep.blood", "            if all[i].is_claimed { continue }\n            if best is", "            if all[i].is_claimed && !all[i].is_removed { continue }\n            if best is")],
+     starting("stuck"), "while they were being opened"),
+    ("nobody listens for SIGTERM until the server listens for requests",
+     [("hemolith/program/program.blood", "is_told = ready.is_told_to_stop(1_000_000)", "is_told = false && ready.is_told_to_stop(1_000_000)")],
+     starting("early"), "early: it took "),  # five seconds longer than it should
+    ("a stop clears the log of only one database",
+     [("hemolith/engine/keep.blood", "        let _ = open.with { o => try clear_log(o) }\n", "        open.with { o => if o.number == 1 { let _ = try clear_log(o) } }\n")],
+     starting("cleared"), "a clean stop didn't clear the logs of"),
+    ("a second SIGTERM doesn't end the clearing",
+     [("hemolith/program/program.blood", "if ready.is_told_to_stop(1_000_000) { shared.with { e => e.stop_clearing() } }", "let _ = ready.is_told_to_stop(1_000_000)")],
+     starting("hurry"), "after a second signal, the logs of"),
+    ("the server forgets a second SIGTERM that came during a request",
+     [("hemolith/server/server.blood", "{ is_hurried = true; break }", "{ break }")], starting("hurry"), "after two signals during a request, the logs of"),
+    ("the logs are cleared for as long as it takes",
+     [("hemolith/engine/keep.blood", "if now >= e.clear_until.load(.Acquire) { return .None }", "if e.clear_until.load(.Acquire) == 0 { return .None }")],
+     starting("hurry"), "after more than 10 s, the logs of"),
+    ("nothing: a bad first day", [], firstday(""), None),
+    ("a file that's denied isn't named if the server can't start",
+     [("hemolith/program/program.blood", "if is_denied { hemolith.engine.denied_at_start(folder) }", "if is_denied && folder.is_empty() { hemolith.engine.denied_at_start(folder) }")], firstday("denied"), "it doesn't say '"),
+    ("a database's file that's denied isn't named",
+     [("hemolith/engine/denied.blood", "    say_denied(path.strip_prefix(\"${e.folder}/\") ?? path)\n", "    if path.is_empty() { say_denied(path) } else { \"\" }\n")],
+     firstday("denied"), "the log doesn't name it"),
+    ("whoever uses a database is told where the server keeps its files",
+     [("hemolith/engine/denied.blood", "path.strip_prefix(\"${e.folder}/\") ?? path", "path")], firstday("denied"), "is told where the server's folder is"),
+    ("a folder that can be read but not entered isn't named",
+     [("hemolith/engine/denied.blood", "!((try std.sys.Fs.stat(\"$folder/.\")) is .Err(std.sys.IoError { kind: .Denied, .. }))", "can_list(folder)")],
+     firstday("denied"), "databases has the mode 600: the log doesn't name it"),
+    ("a write that's sent again is refused once the clock is two days early",
+     [("hemolith/tables/replies.blood", "    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }\n", ""),
+      ("hemolith/tables/replies.blood", "    if !hemolith.value.is_v7(write.id) { fail .BadWriteId }\n",
+       "    if !hemolith.value.is_v7(write.id) || time_of(write.id) > clock_ms(now) + MOST_AHEAD { fail .BadWriteId }\n")],
+     firstday("clock"), "it's two days early, and a write got write_id_too_new rather than saved"),
+    ("two servers can open one database",
+     [("hemolith/store/open.blood", "    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { std.sys.IoError { kind: .WouldBlock, .. } => fail Error.InUse, e => fail disk_error(e) }\n", "")], firstday("twice"), "two servers opened the same database"),
+    ("nothing: a limit on a group of programs", [], ("small.py", "--only", "seen"), None),
+    ("a limit on a group around the server's own isn't seen",
+     [("hemolith/store/open.blood", "        let parent = group.rfind(\"/\") ?? { break }\n        group = group[0..parent].clone()\n", "        if group == \"\" { break }\n        group = \"\"\n")],
+     ("small.py", "--only", "seen"), "with a limit on the group around it, the log says"),
+    ("a limit on the server's own group isn't seen",
+     [("hemolith/store/open.blood", "        if top == \"/\" { return .Some(group) }\n", "        if top == \"/\" { return .Some(\"\") }\n")],
+     ("small.py", "--only", "seen"), "with a limit on its own group, the log says"),
+    ("nobody says that the caches may not fit until they've been opened",
+     [("hemolith/program/program.blood", "    while shared.with({ e => e.warning() }) is .Some(text) { end.say_last(\"Warning: $text\") }\n", "")],
+     starting("early"), "hasn't said yet that their caches may not fit"),
 ]
 
 

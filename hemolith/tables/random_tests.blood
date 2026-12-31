@@ -5,7 +5,7 @@
 namespace hemolith.tables
 
 /// How often each thing happened, so that the test can tell it wasn't about nothing.
-struct Tally { finished: u64 = 0, clash: u64 = 0, blocked: u64 = 0, missing: u64 = 0, taken: u64 = 0, too_many: u64 = 0, undone: u64 = 0, cleared: u64 = 0, opened: u64 = 0, too_long: u64 = 0, reshaped: u64 = 0, slow: u64 = 0 }
+struct Tally { finished: u64 = 0, clash: u64 = 0, blocked: u64 = 0, missing: u64 = 0, taken: u64 = 0, too_many: u64 = 0, undone: u64 = 0, cleared: u64 = 0, opened: u64 = 0, too_long: u64 = 0, reshaped: u64 = 0, unfit: u64 = 0, slow: u64 = 0 }
 
 /// Tables with every kind of link and rule between them.
 priv fn many_shapes() -> Vec<hemolith.schema.Change> {
@@ -35,7 +35,7 @@ priv fn any_row(schema: hemolith.schema.Schema, t: hemolith.schema.Table, made: 
                 let table = targets[d.pick(targets.len())]
                 point_at(table, any_target(table, table == t.number, made, own, mut d))
             },
-            _ => .Missing,
+            _ => any_other(schema, f.kind, mut d),
         }
         given.push((f.name.clone(), v))
     }
@@ -71,6 +71,7 @@ priv fn any_request(mut s: Session, mut made: Vec<Made>, mut d: Dice, mut next_i
                         // The schema package refuses some of these by itself.
                         let applied: Option<hemolith.schema.Applied> = try hemolith.schema.apply(schema, changes, 777)
                         if applied is .Some(a) {
+                            if asks_for_rows(schema, a, t.number) { tally.slow += 1 }
                             hemolith.run.Changes.restructure(a.schema, a.steps, hemolith.run.Cutoff {})?
                             schema = a.schema.clone()
                             is_reshaped = true
@@ -115,7 +116,7 @@ priv fn any_request(mut s: Session, mut made: Vec<Made>, mut d: Dice, mut next_i
                     .TooManyRows => tally.too_many += 1,
                     .KeyTooLong { .. } => tally.too_long += 1,
                     .NotEmpty { .. } => {},
-                    .Failed(why) => { if why.code != "change_needs_every_row" { fail e }; tally.slow += 1 },
+                    .DoesNotFit { .. } | .SavedRowsClash { .. } | .SavedKeysTooLong { .. } => tally.unfit += 1,
                     _ => fail e,
                 }
                 hemolith.run.Changes.undo()
@@ -129,7 +130,7 @@ priv fn any_request(mut s: Session, mut made: Vec<Made>, mut d: Dice, mut next_i
 }
 
 test "random: every request leaves the trees agreeing, and a replay makes the same ones" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let d = Dice { state: seed * 7919 + 1 }
         let made: Vec<Made> = []
@@ -152,6 +153,6 @@ test "random: every request leaves the trees agreeing, and a replay makes the sa
             }
             before = fingerprint(mut s)?
         }
-        assert tally.finished > 40 && tally.undone > 10 && tally.reshaped > 5 && tally.slow > 0
+        assert tally.finished > 40 && tally.undone > 10 && tally.reshaped > 5 && tally.slow > 3
     }
 }

@@ -58,7 +58,7 @@ priv fn whole_state(db: Database, mut s: Session) -> (u64, Vec<(u64, u64, u64)>)
 test "whole: a request whose answer can't be made changes nothing, and the next one goes as if it had never come" {
     for text in UNANSWERED {
         for sent_again in [false, true] {
-            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
                 create("/db", small())?
                 let after: Vec<(u64, u64, u64)> = []
                 let last: u64 = 0
@@ -117,7 +117,7 @@ priv fn send_long(mut s: Session, text: str, a: str, b: str) -> str needs { std.
 }
 
 test "whole: a row can be as long as the limit says, and what's longer is the app's to fix" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", roomy())?
         let db = open("/db", roomy())?
         defer db.close()
@@ -157,7 +157,7 @@ priv const MADE_LATER: [(str, str); 4] = [
 test "whole: a request can point at a table that it makes later, and a replay does the same again" {
     let wrong = ""
     for (text, answer) in MADE_LATER {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             create("/db", small())?
             let before = {
                 let db = open("/db", small())?
@@ -180,7 +180,7 @@ test "whole: a request can point at a table that it makes later, and a replay do
 }
 
 test "whole: a table that's pointed at and never made can't be saved" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -211,7 +211,7 @@ test "whole: a table that's pointed at and never made can't be saved" {
 
 /// It has no fields yet, so nothing can tell whether a row fits what it's going to be. Here it gets a field that every row has to have.
 test "whole: no row can go into a table that isn't made yet" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?

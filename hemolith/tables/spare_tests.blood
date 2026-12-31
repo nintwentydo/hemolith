@@ -32,7 +32,7 @@ priv fn check_moment(m: Moment) needs { std.sys.Fs } fails { Error, hemolith.sch
 }
 
 test "layer: once any change to the structure is saved, no session gets the kept one from before it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let db = open("/db", small())?
         defer db.close()
@@ -70,7 +70,7 @@ test "layer: once any change to the structure is saved, no session gets the kept
 }
 
 test "layer: a change to the structure that's undone, or that the disk had no room for, is never kept" {
-    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [text_field("body")], [], .None)])?
         defer db.close()
         for is_full in [false, true] {
@@ -120,7 +120,7 @@ test "layer: a database that's made again in the same place, or open next to ano
     // Both are made the same way, so their structures have the same number.
     let numbers: Vec<u64> = []
     for name in ["Old", "New"] {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let db = database_of([new_table(name, [int_field("n")], [], .None)])?
             defer db.close()
             let own = hemolith.schema.apply(hemolith.schema.Schema.new(), [new_table(name, [int_field("n")], [], .None)], 777)?.schema
@@ -134,7 +134,7 @@ test "layer: a database that's made again in the same place, or open next to ano
         }
     }
     assert numbers[0] == numbers[1]
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let one = database_of([new_table("One", [int_field("n")], [], .None)])?
         defer one.close()
         create("/two", small())?
@@ -164,7 +164,7 @@ test "layer: a database that's made again in the same place, or open next to ano
 }
 
 test "layer: a request that began before a change keeps the old structure with the old rows, and new ones get both new" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("a"), int_field("b")], [], .None)])?
         defer db.close()
         {
@@ -226,7 +226,7 @@ priv fn newest_number(db: Database) -> u64 { db.newest.with { mut newest => newe
 priv fn holders(db: Database) -> u64 { db.newest.with { mut newest => newest.strong_count() } }
 
 test "layer: all sessions share one structure, and an old one goes with the last session that has it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         assert names_now(db)?.0 == ["T"] && holders(db) == 1
@@ -272,8 +272,53 @@ test "layer: all sessions share one structure, and an old one goes with the last
     }
 }
 
+/// How many pages anyone has looked at.
+priv fn all_looks(db: Database) -> u64 { let (found, not_found) = db.page_looks(); found + not_found }
+
+/// How many of those it takes to work out a moment's structure from what's saved.
+priv fn looks_to_load(db: Database, m: Moment) -> u64 needs { std.sys.Fs } fails { Error } {
+    let meta = m.snapshot.tree(META) catch { e => fail read_error(page_fault(e)) }
+    let looks = all_looks(db)
+    let _ = load_plan({ key, mut out => try meta.get(key, mut out) }) catch { e => fail read_error(e) }
+    all_looks(db) - looks
+}
+
+test "layer: a start looks at the database once, even if the structure has changed" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let (one, two, three) = (db.open_session()?, db.open_session()?, db.open_session()?)
+        defer one.close()
+        defer two.close()
+        defer three.close()
+        // The first one finds nothing in memory, and that costs extra.
+        one.start()?.close()
+        let looks = all_looks(db)
+        one.start()?.close()
+        let usual = all_looks(db) - looks
+        for (last, name) in [("T", "U"), ("U", "V"), ("V", "W")] {
+            let old = one.plan.with { p => p.number }
+            restructure_now(mut three, [.RenameTable { table: last.clone(), to: name.clone() }])?
+            // This one has to work out the new structure, and then the other doesn't. If either went round again for a newer moment, someone
+            // who keeps changing the structure could keep it here for ever.
+            looks = all_looks(db)
+            let first = two.start()?
+            defer first.close()
+            let with_work = all_looks(db) - looks
+            assert with_work == usual + looks_to_load(db, first)?
+            check_moment(first)?
+            looks = all_looks(db)
+            let m = one.start()?
+            defer m.close()
+            assert all_looks(db) - looks == usual
+            assert m.structure().number > old && m.schema().table_named(name).is_some()
+            check_moment(m)?
+        }
+    }
+}
+
 test "layer: the structure for new sessions is only ever replaced by a newer one" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let early = db.open_session()?
@@ -342,7 +387,7 @@ priv struct Start { latch: std.sync.Latch, is_gone: std.sync.Atomic<bool> }
 priv fn Start.go(s: Start) { if !s.is_gone.swap(true, .AcqRel) { s.latch.count_down() } }
 
 test "layer: threads that open and close sessions always see the structure and the rows of one version" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let db = database_of([new_table("Table2", [int_field("n")], [], .None)])?
         defer db.close()
         {

@@ -2,11 +2,13 @@
 
 
 class Refused(Exception):
-    """A request Hemolith won't carry out. `at` is where in the text, counted from 0."""
+    """A request Hemolith won't carry out. `at` is where in the text, counted from 0. `misfits` says which saved rows
+    don't fit a structure change. If a list of changes only turned out to be wrong when it ended, `since` is where it starts."""
+    since = None
 
-    def __init__(self, code, message, at=None, blockers=None):
+    def __init__(self, code, message, at=None, blockers=None, misfits=None):
         super().__init__(message)
-        self.code, self.message, self.at, self.blockers = code, message, at, blockers
+        self.code, self.message, self.at, self.blockers, self.misfits = code, message, at, blockers, misfits
 
 
 def place(text, at):

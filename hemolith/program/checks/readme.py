@@ -17,6 +17,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from real import need_tested_disk
+
 WORKSPACE = Path(__file__).resolve().parents[3]
 MARK = "== end of block"
 
@@ -25,6 +27,7 @@ def main():
     options = argparse.ArgumentParser()
     options.add_argument("--program", type=Path)
     program = options.parse_args().program
+    need_tested_disk()
     text = (WORKSPACE / "hemolith/program/README.md").read_text()
     blocks = re.findall(r"^```(sh|json)\n(.*?)^```$", text, re.M | re.S)
     commands = [body for kind, body in blocks if kind == "sh"]

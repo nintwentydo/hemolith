@@ -158,7 +158,7 @@ priv fn is_disk(e: Error) -> bool {
 /// Opens the store and compares everything in it with what the app did. Then the app carries on from there.
 ///
 /// Gives nothing if the disk went wrong.
-priv fn come_back(mut a: App, options: Options) -> Option<Store> needs { std.sys.Fs } fails { Wrong } {
+priv fn come_back(mut a: App, options: Options) -> Option<Store> needs { std.sys.Fs, hemolith.direct.Disk } fails { Wrong } {
     a.salt += 1
     let opened = try open<Error>("/db", options, step_back)
     let db = match move opened {
@@ -316,10 +316,10 @@ priv fn is_disks_fault(w: Wrong, stopped: bool) -> bool { match w { .Unreadable 
 
 /// The app starts, has a day, and stops without warning. It only fails if the store did something wrong, and not just because the
 /// disk did. Gives false if an error ended the day.
-priv fn live(mut a: App, options: Options, seed: u64, steps: u64) -> bool needs { std.sys.Fs, Drive } fails { Wrong } { live_until(mut a, options, seed, steps, true)? }
+priv fn live(mut a: App, options: Options, seed: u64, steps: u64) -> bool needs { std.sys.Fs, Drive, hemolith.direct.Disk } fails { Wrong } { live_until(mut a, options, seed, steps, true)? }
 
 /// The same, and the day only ends with a full check if `checks`. That starts with a tidy-up, so nothing in the log matters after it.
-priv fn live_until(mut a: App, options: Options, seed: u64, steps: u64, checks: bool) -> bool needs { std.sys.Fs, Drive } fails { Wrong } {
+priv fn live_until(mut a: App, options: Options, seed: u64, steps: u64, checks: bool) -> bool needs { std.sys.Fs, Drive, hemolith.direct.Disk } fails { Wrong } {
     let opened = come_back(mut a, options)?
     let .Some(db) = move opened else { return false }
     defer db.close()
@@ -340,10 +340,10 @@ priv fn is_healthy(s: Session) needs { std.sys.Fs } fails { Wrong } {
     let problems = ok(try s.check())?
     if problems.len() > 0 { fail Wrong.Unhealthy }
     let (pages, free, live) = s.store.with_desk { mut d => (d.space.pages(), d.space.free(), d.space.live()) }
-    // The header, the root slots, and the two pages that a map this small has.
+    // The start of the file, and the two pages that a map this small has.
     let extra = FIRST + (if live == 0 { 0 } else { 2 })
     if pages - free != live + extra { let _ = dbg("pages $pages free $free live $live, stopped ${s.store.is_stopped()}"); fail Wrong.Leaked }
 }
 
 /// `options`, for a database that fills up soon.
-priv fn new_folder() needs { std.sys.Fs } fails { Wrong } { create("/db", small()) catch { e => fail Wrong.WontOpen { error: e } } }
+priv fn new_folder() needs { std.sys.Fs, hemolith.direct.Disk } fails { Wrong } { create("/db", small()) catch { e => fail Wrong.WontOpen { error: e } } }

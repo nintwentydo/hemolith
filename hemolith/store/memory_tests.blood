@@ -41,7 +41,7 @@ priv fn hand_in_puts(s: Session, from: u64, count: u64, value: str) -> (u64, u64
 }
 
 test "memory: the next write uses what the last one left, and a quiet database keeps none" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -81,7 +81,7 @@ test "memory: the next write uses what the last one left, and a quiet database k
 }
 
 test "memory: there's never more of it than one write may use" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let options = Options { write_bytes: 40 * hemolith.pages.PAGE, ..small() }
         create("/db", options)?
         let db = open<Error>("/db", options, again)?
@@ -93,7 +93,7 @@ test "memory: there's never more of it than one write may use" {
         assert memory <= 40 && memory > 20 && pages > 60
     }
     // One write may use far more than is ever kept here.
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let options = Options { write_bytes: 4_194_304, ..small() }
         create("/db", options)?
         let db = open<Error>("/db", options, again)?
@@ -110,7 +110,7 @@ test "memory: there's never more of it than one write may use" {
 test "memory: what was in it leaves no trace in the files" {
     let files: Vec<Vec<Vec<u8>>> = []
     for rubbish in [false, true] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             let db = open<Error>("/db", small(), again)?
             defer db.close()
@@ -136,7 +136,7 @@ test "memory: what was in it leaves no trace in the files" {
 
 test "memory: a write that fails late leaves nothing changed, and nothing waiting" {
     for how in [Miss.GaveUp, .BadTime, .NoRoom, .NoRoomInLog, .NoRoomForRoot, .LoadGaveUp] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             let options = Options { write_bytes: 2_097_152, ..small() }
             create("/db", options)?
             let db = open<Error>("/db", options, again)?
@@ -156,7 +156,7 @@ test "memory: a write that fails late leaves nothing changed, and nothing waitin
 }
 
 test "memory: a page whose bytes went elsewhere is refused, and the right one stays" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()

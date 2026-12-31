@@ -3,7 +3,7 @@ namespace hemolith.engine
 
 /// Everything a server needs, over one open folder.
 pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, hemolith.server.Management
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } {
     fn has_admin() -> bool { shared.with { e => e.users.has_admin() } }
 
     fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
@@ -31,6 +31,8 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         let wrong = shared.with { e => e.trouble() }
         if wrong is .Some(message) { fail hemolith.server.UpkeepError { message: message.clone() } }
     }
+
+    fn is_whole() -> bool { shared.with { e => e.is_whole() } }
 
     fn with_users(look: |hemolith.server.Users| -> ()) { shared.with { e => look(e.users) } }
 
@@ -93,17 +95,25 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.A
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
     match move e.places.find(work.request.database) {
         .Open(o) => {
+            // Somebody can have removed that database and made another one with the same name since the login's permissions were looked up.
+            // They say nothing about the new one, and it may not remember that it refused this write.
+            let is_same = o.with { x => x.number == work.allowed.database_number() }
+            if !is_same { let_go(move o); fail not_there(work.request.database) }
             let done = o.with { x => try answer_request(x, e.options, work, mut answer, send) }
             let_go(move o)
             done?
         },
-        .Shut { name, health, .. } => fail unavailable(name, health),
+        // This can be another one with the same name too, and then its trouble is none of their business.
+        .Shut { number, name, health, .. } => {
+            if number != work.allowed.database_number() { fail not_there(work.request.database) }
+            fail unavailable(name, health)
+        },
         .NotThere => fail not_there(work.request.database),
     }
 }
 
 /// See `hemolith.server.Management.databases`.
-fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     if e.is_unsure.load(.Acquire) {
         e.turn.acquire(1)
         defer e.turn.release(1)
@@ -139,7 +149,7 @@ fn Engine.tables_of(e: Engine, database: u32) -> Vec<hemolith.server.Numbered> n
 }
 
 /// Keeps the users where the server finds them, for the setup command. Nothing else can have the folder open meanwhile.
-pub layer SetupUsers(e: view Engine): hemolith.server.SavedUsers needs { std.sys.Fs, std.sys.Clock } {
+pub layer SetupUsers(e: view Engine): hemolith.server.SavedUsers needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } {
     fn load() -> Option<Vec<u8>> fails { hemolith.server.SetupError } {
         e.load_users() catch { why => fail hemolith.server.SetupError { message: "The saved users can't be read: $why." } }
     }
