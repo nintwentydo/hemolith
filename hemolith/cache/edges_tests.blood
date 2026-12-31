@@ -591,6 +591,7 @@ priv fn has_room<S: Steps + std.Shareable>(c: Cache<S>) -> bool {
 }
 
 /// A look that's open, the seat it's in, and the version of the page it began with.
+@derive(Copy)
 priv struct Open { hold: Hold, seat: u64, page: u32, version: u64 }
 
 priv fn is_whole<S: Steps + std.Shareable>(c: Cache<S>, o: Open) -> bool {
