@@ -33,64 +33,70 @@ priv fn may(all: u64, holding: [u32], database: u32) -> bool {
 
 /// Someone who waits, as they see it themselves. They don't know that they've been given a turn until they look.
 @derive(Copy)
-priv struct Waits { priv database: u32, priv gate: u64, priv since: u64 }
+priv struct Waits { priv database: u32, priv gate: u64, priv since: u64, priv is_given: bool = false }
 
-/// Everyone who asks for turns, for a test that does one thing at a time.
+/// Everyone who asks for turns, for a test that does one thing at a time, and what should become of them.
 priv struct Crowd {
     priv all: u64,
     priv line: Line,
     priv now: u64 = 0,
     /// The database of each turn that somebody has, including those who don't know it yet.
     priv holding: Vec<u32> = [],
+    /// In the order they came.
     priv waits: Vec<Waits> = [],
     priv open: Vec<u64> = [],
 }
 
-priv fn Crowd.is_in_line(c: Crowd, gate: u64) -> bool {
-    for w in c.line.waiting { if w.gate == gate { return true } }
-    false
-}
-
-/// Opens gates until there are none left to open, and checks each.
-priv fn Crowd.settle(mut c: Crowd, seed: u64) needs { std.test.Asserts } {
-    let before = [w.gate for w in c.line.waiting]
-    while c.line.next(c.all, c.now) is .Some(gate) {
-        assert !c.open.contains(gate)
-        c.open.push(gate)
-    }
-    // Whoever has gone from the line was given a turn. They were owed one: nobody who came earlier could have had it.
-    let given: Vec<u64> = [g for g in before if !c.is_in_line(g)]
-    for g in given {
-        let w = c.waits[c.waits.find_index({ w => w.gate == g }) ?? 0]
-        std.test.assert_eq("someone was given a turn too soon, seed $seed", c.now - w.since >= PATIENT_NS, true)
-        assert may(c.all, c.holding, w.database) && c.open.contains(g)
+/// Whoever has waited too long gets a turn, in the order they came, if they may have one.
+priv fn Crowd.give_what_is_due(mut c: Crowd) {
+    for i in 0..c.waits.len() {
+        let w = c.waits[i]
+        if w.is_given || c.now - w.since < PATIENT_NS || !may(c.all, c.holding, w.database) { continue }
+        c.waits[i].is_given = true
         c.holding.push(w.database)
     }
-    std.test.assert_eq("free turns, seed $seed", c.line.free, c.all - c.holding.len())
-    for w in c.line.waiting {
-        if !may(c.all, c.holding, w.database) { continue }
-        std.test.assert_eq("someone has waited too long and could have a turn, seed $seed", c.now - w.since >= PATIENT_NS, false)
-        let awake: u64 = 0
-        for x in c.line.waiting { if x.database == w.database && c.open.contains(x.gate) { awake += 1 } }
-        std.test.assert_eq("a turn is free, and nobody was woken for it, seed $seed", awake > 0, true)
+}
+
+/// Opens the gates that have to be opened, and compares the line with what should be in it.
+priv fn Crowd.check(mut c: Crowd, seed: u64) needs { std.test.Asserts } {
+    let left = c.all - c.holding.len()
+    std.test.assert_eq("free turns, seed $seed", c.line.free, left)
+    std.test.assert_eq("who's in line, seed $seed", [w.gate for w in c.line.waiting], [w.gate for w in c.waits if !w.is_given])
+    let woken: u64 = 0
+    for gate in std.mem.take(mut c.line.to_open) {
+        std.test.assert_eq("a gate is opened twice, seed $seed", c.open.contains(gate), false)
+        c.open.push(gate)
+        for w in c.waits { if w.gate == gate && !w.is_given { woken += 1 } }
     }
+    std.test.assert_eq("more were woken than there are turns, seed $seed", woken <= left, true)
+    let (awake, could) = (false, false)
+    for w in c.waits {
+        if w.is_given { std.test.assert_eq("someone has a turn and isn't told, seed $seed", c.open.contains(w.gate), true); continue }
+        if c.open.contains(w.gate) { awake = true }
+        if may(c.all, c.holding, w.database) { could = true }
+    }
+    // Whoever's awake looks soon, and then somebody else can be woken.
+    std.test.assert_eq("a turn is free, and everyone who could have it is asleep, seed $seed", could && !awake, false)
 }
 
 /// The one at this place among those who wait looks whether it's their turn.
 priv fn Crowd.look(mut c: Crowd, at: u64, give_up: bool, seed: u64) needs { std.test.Asserts } {
+    c.give_what_is_due()
     let w = c.waits[at]
-    let was_given = !c.is_in_line(w.gate)
     let could = may(c.all, c.holding, w.database)
-    let looked = c.line.look(c.all, w.gate, give_up)
-    std.test.assert_eq("whether the gate was open, seed $seed", looked.was_open, c.open.contains(w.gate))
-    c.open.retain { g => g != w.gate }
-    let want: Option<bool> = if was_given || could { .Some(true) } else if give_up { .Some(false) } else { .None }
+    let looked = c.line.look(c.all, w.gate, give_up, c.now)
+    let want: Option<bool> = if w.is_given || could { .Some(true) } else if give_up { .Some(false) } else { .None }
     std.test.assert_eq("whether they have a turn, seed $seed", looked.has_turn, want)
     if want is .Some(yes) {
         let _ = c.waits.remove(at) ?? w
-        if yes && !was_given { c.holding.push(w.database) }
+        if yes && !w.is_given { c.holding.push(w.database) }
     }
-    c.settle(seed)
+    // Their gate can have been opened just now too.
+    let just_now = c.line.to_open.contains(w.gate)
+    std.test.assert_eq("whether the gate is open, seed $seed", looked.was_open, just_now || c.open.contains(w.gate))
+    c.line.to_open.retain { g => g != w.gate }
+    c.open.retain { g => g != w.gate }
+    c.check(seed)
 }
 
 test "in any order of coming, looking, giving back and giving up, nobody is forgotten and nobody waits for ever" {
@@ -102,27 +108,26 @@ test "in any order of coming, looking, giving back and giving up, nobody is forg
         for _ in 0..200 {
             match rng.below(7) {
                 0 | 1 | 2 => {
-                    let database = rng.below(4).to_u32()
+                    let database = rng.below(6).to_u32()
+                    c.give_what_is_due()
                     let could = may(all, c.holding, database)
                     let (got, gate) = c.line.come(all, database, c.now)
                     std.test.assert_eq("whether $database gets one at once, seed $seed", got, could)
                     std.test.assert_eq("whether $database can wait, seed $seed", gate.is_some(), !could && c.waits.len() < 8)
                     if got { c.holding.push(database); if c.waits.len() > 0 { first += 1 } }
                     if gate is .Some(g) { c.waits.push(Waits { database, gate: g, since: c.now }) }
-                    c.settle(seed)
+                    c.check(seed)
                 },
                 3 => {
                     // Only someone who knows that they have a turn can give it back.
-                    let unaware = [w.database for w in c.waits if !c.is_in_line(w.gate)]
                     let known = c.holding.clone()
-                    for d in unaware { let _ = known.swap_remove(known.find_index({ x => x == d }) ?? 0) ?? 0 }
-                    given += unaware.len()
+                    for w in c.waits { if w.is_given { let _ = known.swap_remove(known.find_index({ x => x == w.database }) ?? 0) ?? 0; given += 1 } }
                     if known.len() > 0 {
                         let database = known[rng.below(known.len())]
                         let _ = c.holding.swap_remove(c.holding.find_index({ x => x == database }) ?? 0) ?? 0
-                        c.line.take_back(database)
-                        c.settle(seed)
-                        c.line.forget()
+                        c.give_what_is_due()
+                        c.line.take_back(all, database, c.now)
+                        c.check(seed)
                     }
                 },
                 4 => if c.open.len() > 0 {
@@ -151,16 +156,34 @@ test "a request that's already running goes first, but not for long" {
     let (_, first) = line.come(1, 8, 0)
     let gate = first ?? 99
     // The turn comes back after 10 ms, and someone else is quicker than the one who was woken.
-    line.take_back(7)
-    assert line.next(1, 10 * ms) == .Some(gate) && line.next(1, 10 * ms) == .None
+    line.take_back(1, 7, 10 * ms)
+    assert std.mem.take(mut line.to_open) == [gate]
     assert line.come(1, 9, 11 * ms) == (true, .None)
-    let looked = line.look(1, gate, false)
+    let looked = line.look(1, gate, false, 12 * ms)
     assert looked.was_open && looked.has_turn.is_none()
     // After 60 ms that can't happen again.
-    line.take_back(9)
-    assert line.next(1, 60 * ms) == .Some(gate)
+    line.take_back(1, 9, 60 * ms)
+    assert std.mem.take(mut line.to_open) == [gate]
     assert !line.come(1, 9, 61 * ms).0
-    assert line.look(1, gate, false).has_turn == .Some(true)
+    assert line.look(1, gate, false, 62 * ms).has_turn == .Some(true)
+}
+
+test "someone who was woken but isn't awake after 50 ms still comes before a new request" {
+    let line = new_line(1, 4)
+    let ms: u64 = 1_000_000
+    assert line.come(1, 7, 0) == (true, .None)
+    let (_, first) = line.come(1, 8, 0)
+    line.take_back(1, 7, 10 * ms)
+    assert !line.come(1, 9, 100 * ms).0
+    assert line.look(1, first ?? 99, false, 101 * ms).has_turn == .Some(true)
+}
+
+test "one turn that comes back wakes one request, however many databases wait" {
+    let line = new_line(64, 1_000)
+    for database in 0u32..1_000 { while line.come(64, database, 0).0 {} }
+    assert line.free == 0 && line.waiting.len() == 1_000
+    line.take_back(64, 0, 1)
+    assert line.to_open.len() == 1
 }
 
 test "threads that wait, run and give up leave every turn free and every gate shut" {
@@ -190,7 +213,7 @@ test "threads that wait, run and give up leave every turn free and every gate sh
         assert went.load(.Acquire) > 400
         assert t.taken() == 0
         for i in 0..t.gates.len() { assert t.gates[i].available_permits() == 0 }
-        t.line.with { mut line => assert line.waiting.is_empty() && line.shares.is_empty() && line.spare_gates.len() == 16 }
+        t.line.with { mut line => assert line.waiting.is_empty() && line.woken == 0 && line.spare_gates.len() == 16 && line.shares.all({ s => s.turns + s.waiting + s.woken == 0 }) }
         t.end()
     }
 }

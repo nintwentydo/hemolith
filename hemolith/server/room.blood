@@ -145,7 +145,7 @@ priv fn take_room(mut room: Room, database: u32, kind: RequestKind, text: str, d
         room.reading = cost
     }
     if !shared.free.turns.take(database, until, { => phase(shared) }) {
-        return .Some(too_late(deadline, shared) ?? busy("too_busy", "This server runs ${s.running} requests at once, one database can't have them all, and none finished in time for this one."))
+        return .Some(too_late(deadline, shared) ?? busy("too_busy", "This server runs ${s.running} requests at once, up to ${s.running - s.running / 4} of them for one database, and none finished in time for this one."))
     }
     room.place = .Some((take_place(shared.free.places), database))
     too_late(deadline, shared)
