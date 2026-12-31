@@ -18,16 +18,28 @@ import time
 import uuid
 
 from answers import Wrong, expect, run, v7
-from client import Client, Refused, build, side_by_side
+from client import Client, Refused, build, permission, side_by_side
 
 MAYBE = "it may have happened then"
 
 
 def user(server, name, roles):
     """Makes an ordinary user, and gives back a client that's logged in as it."""
-    password = server.client().value(f"user {name} {roles}")
+    password = server.client().manage("create_user", user=name, roles=[r for r in roles.split(",") if r])["password"]
     server.passwords[name] = password
     return Client(server.port, name, password)
+
+
+def role(root, name, may):
+    """Makes a role that may do all this."""
+    root.manage("create_role", role=name)
+    root.manage("grant", role=name, permissions=[permission(p) for p in may.split(",")])
+
+
+def drop_old_tables(root):
+    """Permissions on these are still in the roles afterwards, and mustn't count."""
+    for database in ("shop", "vault"):
+        root.ask("drop Old", database=database)
 
 
 def request(query, write_id=None, database="shop", **more):
@@ -51,8 +63,9 @@ QUERIES = ["add 1", "fill 1 1000000", "refuse", "pad 1 10", "clash 1", "who", "r
 def readers_save_nothing(server):
     """Whatever a login that can't change anything sends, nothing is saved, and nothing with an ID runs."""
     root = server.client()
-    for role, may in [("reads", "read:1"), ("reads_one", "read:1.2"), ("dropped", "change:1.9,add:1.9,delete:1.9"), ("exports", "export:1"), ("elsewhere", "add:2,structure:2"), ("adds", "add:1")]:
-        root.ask(f"role {role} {may}")
+    for name, may in [("reads", "read:1"), ("reads_one", "read:1.2"), ("dropped", "change:1.9,add:1.9,delete:1.9"), ("exports", "export:1"), ("elsewhere", "add:2,structure:2"), ("adds", "add:1")]:
+        role(root, name, may)
+    drop_old_tables(root)
     writer = user(server, "writer", "adds")
     used = v7()
     expect(writer.send(request("add 1", used))[0] == 200, "the writer can't write")
@@ -93,8 +106,8 @@ def readers_save_nothing(server):
     before = int(root.value("runs"))
     side_by_side([lambda n=n, x=x: everything(n, *x) for n, x in readers.items()], 7)
     expect(set(seen) == set(readers), f"only {set(seen)} finished")
-    # One more for each user that was made, and one for this question.
-    ran = int(root.value("runs")) - before - len(readers) - 1
+    # One more for this question.
+    ran = int(root.value("runs")) - before - 1
     expect(ran == sum(seen.values()), f"{ran} requests ran, and only {sum(seen.values())} had no ID and a database to run in")
     expect(root.value("saves") == "1" and len(saved_lines(server)) == 1, f"{root.value('saves')} replies were saved, and the file has {len(saved_lines(server))}")
     expect(root.value("total") == "1", "a login that can't write changed something")
@@ -103,7 +116,7 @@ def readers_save_nothing(server):
 def replies_stay_with_their_login(server):
     """A write that's sent again gets its own reply. Anything that isn't that write never does."""
     root = server.client()
-    root.ask("role writes add:1,add:2,structure:1")
+    role(root, "writes", "add:1,add:2,structure:1")
     ann, bob = user(server, "ann2", "writes"), user(server, "bob2", "writes")
     rng, count = random.Random(7), 0
     for i in range(40):
@@ -153,12 +166,12 @@ def replies_stay_with_their_login(server):
 def a_new_user_with_an_old_name(server):
     """Someone new who gets a removed user's name gets none of its replies."""
     root = server.client()
-    root.ask("role writes add:1")
+    role(root, "writes", "add:1")
     old = user(server, "sam", "writes")
     body = request("pad 1 40", v7())
     first = old.send(body)
     expect(first[0] == 200 and old.send(body) == first, f"got {first}")
-    root.ask("remove sam")
+    root.manage("remove_user", user="sam")
     expect(old.send(body)[0] == 401, "a removed user could still log in")
     new = user(server, "sam", "writes")
     expect(error_of(new.send(body))[:2] == (409, "write_id_reused"), f"the new sam got {new.send(body)}")
@@ -180,8 +193,9 @@ def whole_answer(server, name, path, body):
 def hidden_looks_missing(server):
     """A database that a login has no permission in looks the same as one that isn't there."""
     root = server.client()
-    for role, may in [("reads", "read:1"), ("writes", "add:1,structure:1,export:1"), ("dropped", "change:2.9"), ("exports", "export:2"), ("reads_vault", "read:2.1")]:
-        root.ask(f"role {role} {may}")
+    for name, may in [("reads", "read:1"), ("writes", "add:1,structure:1,export:1"), ("dropped", "change:2.9"), ("exports", "export:2"), ("reads_vault", "read:2.1")]:
+        role(root, name, may)
+    drop_old_tables(root)
     for name, roles in [("reader", "reads"), ("editor", "writes"), ("late", "dropped"), ("nobody", "")]:
         user(server, name, roles)
         for query in QUERIES + ["x" * 5000]:
@@ -205,7 +219,7 @@ def one_look_for_one_request(server):
     """An admin takes a permission away while a request runs. The request goes on as it began, and the next
     one is refused."""
     root = server.client()
-    root.ask("role reads read:1")
+    role(root, "reads", "read:1")
 
     def wait_until(is_so, what):
         until = time.monotonic() + 10
@@ -216,13 +230,13 @@ def one_look_for_one_request(server):
     def taken_away(name, query, started):
         # On a busy machine the request can be over before the permission has gone, which proves nothing.
         for go in range(5):
-            role = f"{name}_{go}"
-            root.ask(f"role {role} add:1")
-            c, got = user(server, role, f"{role},reads"), []
+            adds = f"{name}_{go}"
+            role(root, adds, "add:1")
+            c, got = user(server, adds, f"{adds},reads"), []
             asking = threading.Thread(target=lambda: got.append(c.value(query)))
             asking.start()
             wait_until(started, f"{name} began")
-            root.ask(f"revoke {role} add:1")
+            root.manage("revoke", role=adds, permissions=[permission("add:1")])
             in_time = not got
             asking.join()
             if in_time:

@@ -465,7 +465,7 @@ def only_reading(server):
     c.ask("add 5")
     before = c.value("total")
     for start in ("", "select "):
-        for query in ("add 1", "fill 1 100", "pad 1 1", "refuse", "clash 1", "flush 1 1 works", "change 0", "open 1 late", "empty", "role r read:1", "user u r"):
+        for query in ("add 1", "fill 1 100", "pad 1 1", "refuse", "clash 1", "flush 1 1 works", "change 0", "open 1 late", "empty", "table T", "drop Order", "disk n"):
             for write_id in (None, v7()):
                 more = {"write_id": write_id} if write_id else {}
                 body = json.dumps({"database": "shop", "query": start + query, "read_only": True, **more})
@@ -571,10 +571,15 @@ CHECKS = [
 
 
 def run(program, check, users, **settings):
+    return run_on(lambda: Server(program, users, **settings), check)
+
+
+def run_on(make, check):
+    """Runs a check on what `make` gives, and says how it went."""
     what = check.__name__.replace("_", " ")
     started = time.monotonic()
     try:
-        with Server(program, users, **settings) as server:
+        with make() as server:
             check(server)
             expect(server.alive() or server.stopped, "the server stopped")
     except Exception as e:
