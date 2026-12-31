@@ -77,8 +77,9 @@ pub struct Settings {
     pub request_time_ms: u64 = 30_000
     /// How long a connection may sit between requests.
     pub idle_time_ms: u64 = 60_000
-    /// How long a connection may stay before one of its requests has a right name and password. Everything counts, from when it's opened: waiting,
-    /// headers that come slowly, and requests to `/health`. So nobody can keep connections from others for long without a login.
+    /// How long a connection has to send the headers of a request with a right name and password. Everything counts, from when it's opened:
+    /// waiting, headers that come slowly, and requests to `/health`. So nobody can keep connections from others for long without a login. How
+    /// long the server takes to check the password doesn't count.
     pub login_time_ms: u64 = 10_000
     /// For running a request and sending its answer, when the request doesn't ask for its own limit.
     pub time_limit_ms: u64 = 30_000

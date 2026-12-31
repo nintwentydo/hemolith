@@ -37,7 +37,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Hemolith-Request` | A new name for each request, of 1 to 64 letters, digits or hyphens. The answer has the same one. You can leave it out, but **don't send a write without one**. See [below](#naming-a-request). The examples leave it out to stay short. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
-- **Open a connection when you have something to send, not ahead of time.** A quiet one gets closed after 60 seconds. If no request on it has had a right name and password, that's 10 seconds after it was opened, whatever it did.
+- **Open a connection when you have something to send, not ahead of time.** A quiet one gets closed after 60 seconds. If the headers of a request with a right name and password haven't arrived within 10 seconds of opening it, it's closed then, whatever else it did.
 - **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request when it notices, and then you get no answer. A quick read may be answered before that, and a change may still have happened.
 - **Look for an answer while you send a long body.** A refusal can come before all of it has gone. If one does, stop sending, read it, and don't use that connection again. If you go on, the server closes it within a few seconds, and on some systems you lose the answer then.
 - **Wait for the answer before you send the next request.** If you send 64 KB or more after a request to `/manage`, the server also takes it that you've left.

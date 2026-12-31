@@ -1704,7 +1704,8 @@ def strangers_leave(server, ann):
             stayed = closed - opened
             expect(stayed > 1.9 or what == "a wrong password", f"after {what}, the connection was {end} after only {stayed:.1f} s, with {answer[-100:]!r}")
             in_time(stayed < 4.5, f"after {what}, the connection was open for {stayed:.1f} s")
-            expect("head" not in what or b"head_too_slow" in answer, f"after {what}, it got {answer!r}")
+            # The message names the limit that ran out. The one for headers alone is 60 seconds here.
+            expect("head" not in what or b"head_too_slow" in answer and b"right name and password have to arrive within 2000 ms" in answer, f"after {what}, it got {answer!r}")
 
     side_by_side([lambda w=w: one(w) for w in shapes], len(shapes))
 

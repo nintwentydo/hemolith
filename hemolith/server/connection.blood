@@ -227,7 +227,9 @@ priv fn read_head(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> (ht
         match receive_more(fd, mut c, until, shared) {
             .More => (),
             .Closed => fail .Left,
-            .Late => fail refuse(408, .Limit, "head_too_slow", "The headers have to arrive within ${head_ms(s)} ms."),
+            .Late => fail refuse(408, .Limit, "head_too_slow", if until == c.login_by {
+                "The headers of a request with a right name and password have to arrive within ${s.login_time_ms} ms of opening the connection."
+            } else { "The headers have to arrive within ${head_ms(s)} ms." }),
             .Stopping => fail .Refused(Refusal { status: 503, error: server_stopping() }),
         }
     }
