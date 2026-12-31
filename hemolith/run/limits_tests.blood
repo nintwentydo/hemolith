@@ -894,6 +894,10 @@ test "a loop over a route holds its links and rows, and pays for them" {
             if work < 2_500 || work > 2_601 { dbg("$part: $work units") }
             assert work >= 2_500 && work <= 2_601
         }
+        // A route has one more row than it has links, and there's one route here.
+        let counted = [least_work(store, "select count(r.$part) as c from paths(Step, 50) as r where start.n = 0") for part in ["nodes", "edges"]]
+        if counted[0] != counted[1] + 1 { dbg("nodes ${counted[0]}, edges ${counted[1]}") }
+        assert counted[0] == counted[1] + 1
     }
 }
 
