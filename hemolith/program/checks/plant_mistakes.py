@@ -34,7 +34,8 @@ def cuts(words):
 
 USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
 
-# What goes wrong, the file, the code as it is, the broken version, and the check that has to notice.
+# What goes wrong, the file, the code as it is, the broken version, and the check that has to notice. Several pieces of code go in tuples,
+# and so do their files if they aren't all in the same one.
 MISTAKES = [
     ("a write is answered before it's in the log", S + "write.blood",
      "    if (try log.wait(logged)).is_err() {", "    if (logged < 40 || logged % 2 == 0) && (try log.wait(logged)).is_err() {", KILL),
@@ -104,6 +105,17 @@ MISTAKES = [
      "    Rows.structure(mut known) catch { e => fail storage_error(e) }\n    let ready = check(q.request, q.text, known, q.params, q.now, may)?\n    read_until(",
      "    if known.schema.tables().len() == 0 { Rows.structure(mut known) catch { e => fail storage_error(e) } }\n    let ready = check(q.request, q.text, known, q.params, q.now, may)?\n    read_until(",
      ("together.py", "--only", "structure")),
+    # Two looks are only a moment apart, and a change takes longer than that. So this waits between them.
+    ("a request looks at its permissions twice", (E + "layer.blood", *[E + "answer.blood"] * 6),
+     ("try answer_request(x, e.options, work, mut answer, send)", "priv fn answer_request(o: Opened, options: Options,", "read_work(o.number, options, work)\n",
+      "priv fn read_work(number: u32, options: Options, work: hemolith.server.Work) -> Asked from { work } needs { std.sys.Clock } {\n",
+      "    work: view hemolith.server.Work,\n", "        number, work, request,", "    asked.work.allowed.may(match"),
+     ("try answer_request(x, e.options, e.users, work, mut answer, send)", "priv fn answer_request(o: Opened, options: Options, users: hemolith.server.Users,",
+      "read_work(o.number, options, work, { => users.allowed(work.by, o.number, { _ => true }) })\n",
+      "priv fn read_work(number: u32, options: Options, work: hemolith.server.Work, look: || -> hemolith.access.Allowed) -> Asked from { work } needs { std.sys.Clock } {\n"
+      "    std.sys.Clock.sleep(std.time.millis(50))\n    let later = look()\n",
+      "    work: view hemolith.server.Work,\n    later: hemolith.access.Allowed,\n", "        number, later, work, request,", "    (if table % 2 == 0 { asked.later } else { asked.work.allowed }).may(match"),
+     ("together.py", "--only", "permissions")),
     ("the largest int stops the server", E + "words.blood", ".Int(x) => w.int(x)?,", ".Int(x) => w.int(x + 1 - 1)?,", ("hostile.py", "--seconds", "40", "--seed", "3")),
     ("the server doesn't know how many files its databases need", P + "program.blood", "    settings.other_files = e.files()\n", "    settings.other_files = 1\n",
      databases("room_for")),
@@ -128,12 +140,12 @@ def plant(base, number, mistake):
     _, file, old, new, (script, *words) = mistake
     folder = copy_workspace(base / f"mistake-{number}")
     try:
-        code = (folder / file).read_text()
-        for before, after in [(old, new)] if isinstance(old, str) else zip(old, new, strict=True):
+        old, new = ((old,), (new,)) if isinstance(old, str) else (old, new)
+        for name, before, after in zip((file,) * len(old) if isinstance(file, str) else file, old, new, strict=True):
+            code = (folder / name).read_text()
             if code.count(before) != 1:
                 return f"this code is there {code.count(before)} times: {before.strip()}", ""
-            code = code.replace(before, after)
-        (folder / file).write_text(code)
+            (folder / name).write_text(code.replace(before, after))
         try:
             program = build(folder, folder)
         except SystemExit as e:

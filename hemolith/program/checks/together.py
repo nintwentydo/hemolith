@@ -45,8 +45,8 @@ def while_others_ask(server, askers, change, seconds):
         try:
             while not done.is_set():
                 ask(client)
-        except Exception:
-            wrong.append(traceback.format_exc()[-900:])
+        except Exception as e:
+            wrong.append(str(e) if isinstance(e, Bad) else f"{e!r}\n{traceback.format_exc()[-900:]}")
             done.set()
 
     threads = [threading.Thread(target=keep_asking, args=a) for a in askers]

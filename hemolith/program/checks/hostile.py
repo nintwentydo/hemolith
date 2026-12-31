@@ -147,8 +147,8 @@ def hammer(server, given, number, until, counts, lock, wrong):
                 code = "it worked"
             with lock:
                 counts[code] += 1
-    except Exception:
-        wrong.append(f"{traceback.format_exc()[-700:]}\n  the request was {(sent or b'')[:1500]}")
+    except Exception as e:
+        wrong.append(f"{str(e) or repr(e)}\n  the request was {(sent or b'')[:1500]}\n{traceback.format_exc()[-700:]}")
 
 
 def main():
