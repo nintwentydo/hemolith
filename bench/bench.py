@@ -130,7 +130,6 @@ STARTING = threading.Lock()  # so that clearing up can wait for whatever is just
 POOLS = {}  # the ID of each set of questions, by its files' names, sizes and times
 WRITES = ["insert_order", "place_order", "update_order", "delete_order", "mixed"]  # these need proof that every commit was flushed, and that nothing got lost
 CANT_READ = ["database_unavailable", "damaged", "damaged_page", "broken_storage"]  # what Hemolith says when it can't use what was saved
-LOADING_OPTIONS = ("batch",)  # the adapters' options that change how a load is done. The rest makes no difference to what's loaded
 ASKED_FOR = {}  # every container that we asked Docker for, by the process that asks
 
 
@@ -159,9 +158,11 @@ def wait_for(p, seconds):
     killed, and a program that waits for the disk can't be killed."""
     try:
         out, err = p.communicate(timeout=seconds)
-    except BaseException:
-        if p not in ASKED_FOR:  # `end_children` stops those, once it knows what has become of the container
+    except BaseException as e:
+        if p not in ASKED_FOR:
             stop_group(p.pid)
+        elif isinstance(e, Exception):  # when we're told to stop, `end_children` does it for all of them
+            end_asking(p)
         raise
     return subprocess.CompletedProcess(p.args, p.returncode, out, err)
 
@@ -192,6 +193,24 @@ def read_json(path):
         return json.load(f)
 
 
+def matching(folder, pattern):
+    """The files in a folder whose names fit, in order. The folder is taken as it is, because a path may have brackets in it."""
+    return sorted(glob.glob(os.path.join(glob.escape(folder), pattern)))
+
+
+def questions_in(pool):
+    """Names the exact questions and answers, and says when any of them last changed. It reads the files, because a marker can't tell that somebody
+    changed them later. Without any questions, both are None."""
+    files = [(p, os.stat(p)) for p in matching(pool, "*")]
+    if not files:
+        return None, None
+    key = tuple((p, s.st_size, s.st_mtime_ns, s.st_ino) for p, s in files)
+    if key not in POOLS:
+        POOLS[key] = hashlib.sha256("".join(file_id(p) for p, _ in files).encode()).hexdigest()[:12]
+    last = max(s.st_ctime for s in [os.stat(pool), *(s for _, s in files)])  # not when they were written, because a copy can keep that
+    return POOLS[key], datetime.datetime.fromtimestamp(last, datetime.timezone.utc).isoformat()
+
+
 def write_json(path, value):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path + ".part", "w") as f:
@@ -213,6 +232,7 @@ class Bench:
         self.start_seconds = None  # if a server may take longer to start than usual
         self.settle_most = None  # for planting mistakes
         self.swap = 0  # the same
+        self.last_problems, self.last_kind = [], "gave a wrong answer"  # what the last check found, and in one of the results' own words
         self.results = args.results or os.path.join(HERE, "results", f"{args.preset}-{args.name}")
         self.raw = os.path.join(self.results, args.size)
         st = os.stat(self.work)
@@ -255,12 +275,7 @@ class Bench:
             return hashlib.sha256(f.read()).hexdigest()[:12]
 
     def pool_id(self):
-        """Names the exact questions and answers. It reads the files, because a marker can't tell that somebody changed them later."""
-        files = [(p, os.stat(p)) for p in sorted(glob.glob(os.path.join(self.pool, "*")))]
-        key = tuple((p, s.st_size, s.st_mtime_ns, s.st_ino) for p, s in files)
-        if key not in POOLS:
-            POOLS[key] = hashlib.sha256("".join(file_id(p) for p, _ in files).encode()).hexdigest()[:12]
-        return POOLS[key]
+        return questions_in(self.pool)[0]
 
     def base(self, db):
         return os.path.join(self.home, db["name"], "loaded")
@@ -274,7 +289,7 @@ class Bench:
         folder, found = os.path.join(SETTINGS, db["name"]), hashlib.sha256()
         if not os.path.isdir(folder):
             return None  # the stand-ins have no settings
-        for path in sorted(p for p in glob.glob(os.path.join(folder, "**"), recursive=True) if os.path.isfile(p)):
+        for path in sorted(p for p in glob.glob(os.path.join(glob.escape(folder), "**"), recursive=True) if os.path.isfile(p)):
             name = os.path.relpath(path, folder)
             if only is None or name.split(os.sep)[0] in only:
                 found.update(f"{name} {file_id(path)}\n".encode())
@@ -288,13 +303,18 @@ class Bench:
         if step == "answers":
             return out | {"oracle": file_id(os.path.join(HERE, "oracle.py"))}
         out |= {"image": db.get("image"), "loading": self.settings_id(db, db.get("load_files") or [])}
-        if how := [o for o in self.args.opt if o.partition("=")[0] in LOADING_OPTIONS]:
+        how = [o for o in self.args.opt if o.partition("=")[0] in (db.get("load_options") or [])]  # no other option makes a difference to a load
+        if self.args.tag and (loaded := self.marker("load", db["name"])):  # a second configuration shares what's loaded, however that was done
+            how = (loaded.get("depends_on") or {}).get("loading_options")
+        if how:
             out["loading_options"] = how
         if step == "load":
             return out
         out |= {"settings": self.settings_id(db), "options": self.args.opt}
         if db.get("program"):
             out["program"] = file_id(self.program(db))
+        if step in ("check", "time") and not self.pool_id():
+            raise SystemExit(f"there are no questions in {self.pool}")
         if step == "check":
             return out | {"answers": self.pool_id()}
         if step == "time":
@@ -321,7 +341,7 @@ class Bench:
         if not os.path.exists(self.done(*parts)):
             return None
         kept = self.marker(*parts)
-        return differences(kept.get("depends_on"), self.depends_on(step, db)) + (["questions"] if step == "answers" and kept.get("answers") != self.pool_id() else [])
+        return differences(kept.get("depends_on"), self.depends_on(step, db)) + (["questions"] if step == "answers" and (self.pool_id() or "none") != kept.get("answers") else [])
 
     def skip(self, step, db=None):
         what = f"{db['name']}: {step}" if db else step
@@ -360,15 +380,15 @@ class Bench:
     def failure_path(self, step, db=None, workload=None):
         return os.path.join(self.raw, "-".join(filter(None, ["failed", step, db and self.name(step, db), workload])) + ".json")
 
-    def failed(self, step, db, e, workload=None):
-        """Write down that a step failed, so that the results say it, and go on."""
+    def failed(self, step, db, e, workload=None, keep=True):
+        """Write down that a step failed, so that the results say it, and go on. `keep` is for a fault that hasn't been kept yet."""
         if STOPPING.is_set():
             return  # we took its server away ourselves
         t = trouble_of(e)
         t.why = self.without_paths(t.why)
         what = ": ".join(filter(None, [db and db["name"], step, workload]))
         say(f"FAILED: {self.size}, {what}. It {t.kind}. {t.why}")
-        if db and t.kind in ("never started", "stopped by itself", "stopped answering"):
+        if keep and db and t.kind in ("never started", "stopped by itself", "stopped answering"):
             self.keep_fault(step, db, t, workload)
         write_json(self.failure_path(step, db, workload), {"size": self.size, "step": step, "database": db and self.name(step, db), "label": db and self.label(step, db),
                                                            "workload": workload, "kind": t.kind, "why": t.why, "when": now().isoformat(timespec="seconds"),
@@ -621,8 +641,6 @@ class Bench:
         try:
             return wait_for(begin(c, stdout=subprocess.PIPE, **kw), self.most_seconds(command))
         except subprocess.TimeoutExpired:
-            if db.get("embedded"):  # stopping docker's own command leaves the container running
-                remove_ours(c[c.index("--name") + 1])
             raise Trouble("stopped answering", f"`{command}` wasn't done after {self.most_seconds(command) / 60:.0f} minutes") from None
 
     # ------------------------------------------------------------ steps
@@ -697,7 +715,7 @@ class Bench:
         folder = os.path.join(self.csv, "plain")
         os.makedirs(folder, exist_ok=True)
         jobs = []
-        for path in glob.glob(os.path.join(self.csv, "*.csv")):
+        for path in matching(self.csv, "*.csv"):
             out = open(os.path.join(folder, os.path.basename(path)), "wb")
             jobs.append((begin(["tail", "-n", "+2", path], stdout=out), out))
         for p, out in jobs:
@@ -889,7 +907,6 @@ class Bench:
                 try:
                     code = wait_for(begin(c + [self.image(db)] + (step.get("args") or []), stdout=f, stderr=f), self.most_seconds("load")).returncode
                 except subprocess.TimeoutExpired:
-                    remove_ours(c[c.index("--name") + 1])
                     raise Trouble("stopped answering", "preparing it took too long") from None
             if code:
                 said = text_of(log)[-3000:]
@@ -912,7 +929,7 @@ class Bench:
 
         def job(db):
             if not self.check_one(db):
-                raise Trouble("gave a wrong answer", "; ".join(self.last_problems[:3]) or "the client noticed, and the marking didn't")
+                raise Trouble(self.last_kind, "; ".join(self.last_problems[:3]) or "the client noticed, and the marking didn't")
 
         if not self.args.workloads:
             self.for_each("check", self.databases(), job)
@@ -932,6 +949,7 @@ class Bench:
                 self.remove(data)
 
     def ask_and_mark(self, db, plant, out, data):
+        self.last_problems, self.last_kind = [], "gave a wrong answer"  # not what was wrong with the database before it
         args = ["-out", self.inside(db, out), "-clients", "8"]
         # Everything, unless we were asked for a few or it can't do them all.
         only = ",".join(self.workloads(writes=False, db=db)) if db.get("cannot") else self.args.workloads
@@ -965,25 +983,27 @@ class Bench:
         print(r.stdout[-2500:], end="")
         self.last_problems = [line.strip() for line in r.stdout.split("\n") if "WRONG" in line]
         if rules and rules["problems"]:
-            self.last_problems += ["an order that must be refused: " + p for p in rules["problems"]]
+            self.last_problems += ["when trying what must be refused: " + p for p in rules["problems"]]
         if r.returncode not in (0, 1) or r.stderr:
             raise SystemExit("the oracle failed: " + r.stderr[-2000:])
         say(f"{db['name']}: " + ("every answer is right" if r.returncode == 0 else "WRONG ANSWERS") + "".join(f". It couldn't do {w}: {why}" for w, why in failed.items()))
         if rules:
             say(f"{db['name']}: tried {rules['tried']} orders that must be refused, and "
                 + ("all were" if not rules["problems"] else "WASN'T RIGHT: " + "; ".join(rules["problems"])))
-        ok = r.returncode == 0 and not (rules and rules["problems"])
+        wrong = r.returncode != 0
+        ok = not wrong and not (rules and rules["problems"])
         if ok and asked.returncode and (not failed or last.endswith("wrong answers")):  # also for a workload that failed later on
             say(f"{db['name']}: the oracle found nothing wrong, but THE DRIVER FAILED, exit code {asked.returncode}")
             self.last_problems = [f"the client says {last}, and the marking found nothing"]
-            ok = False
+            ok, wrong = False, True
         if not plant and not self.args.workloads:
-            found = {"answers_checked": r.stdout.strip().split("\n"), "refused": rules and rules["tried"], "accepted": rules["problems"] if rules else [], "wrong": not ok, "failed": failed,
+            found = {"answers_checked": r.stdout.strip().split("\n"), "refused": rules and rules["tried"], "broken_rules": rules["problems"] if rules else [], "wrong": not ok, "wrong_answers": wrong, "failed": failed,
                      "not_asked": db.get("cannot") or {}, "client": client_id(), "program": self.program_made(db)}
             if ok and not failed:
                 self.mark("check", db, result=found)
             else:  # it isn't finished, but the results need what it did find
                 write_json(os.path.join(self.raw, f"check-{self.name('check', db)}.json"), found | {"finished": now().isoformat(), "depends_on": self.depends_on("check", db)})
+        self.last_kind = "gave a wrong answer" if wrong else "broke a rule"
         if ok and failed:
             raise Trouble("couldn't do everything", "; ".join(f"{w}: {why}" for w, why in failed.items())[:600])
         return ok
@@ -1140,13 +1160,15 @@ class Bench:
             else:
                 missing.append(db)
         for db in missing:
-            self.failed("time", db, Trouble("wasn't tried", "its data isn't loaded"))
+            for w in self.workloads(db=db) if self.args.again else [None]:  # what has to be timed again stays so, also once the data is there
+                self.failed("time", db, Trouble("wasn't tried", "its data isn't loaded"), w)
         for db in ready:
             self.forget_failure("time", db)
             for step in ("check", "safety"):  # what the timings rest on goes with them, also into another results folder
                 if db["is_database"] and self.changed(step, db) == []:
                     self.show_again(step, db)
         turns = self.turns(ready)
+        left = [(db, w) for turn in turns for db, ws in turn for w in ws]
         jobs = sum(len(ws) for t in turns for _, ws in t)
         say(f"{self.size}: {jobs} workloads to time in {len(turns)} turns: about {jobs * self.workload_seconds() / 60:.0f} min measuring, and "
             f"{len(turns) * 1.5:.0f} to {len(turns) * 4} min of copying, starting, settling and checking"
@@ -1158,6 +1180,7 @@ class Bench:
             turn = [(db, ws) for db, ws in turn if starts.get(db["name"], 0) < 3]
             for r in self.time_turn(turn, keep_going=True) if turn else []:
                 name = r.db["name"]
+                left[:] = [(db, w) for db, w in left if db is not r.db or w not in r.workloads]
                 never = r.trouble is not None and r.trouble.kind == "never started"
                 starts[name] = starts.get(name, 0) + 1 if never else 0
                 if r.trouble is None:
@@ -1167,7 +1190,9 @@ class Bench:
                 if len(r.workloads) > 1:
                     say(f"{name}: {', '.join(r.workloads)} failed together, so each will be tried by itself. It {r.trouble.kind}. {r.trouble.why}")
                     self.keep_fault("time", r.db, r.trouble, ", ".join(r.workloads))
-                    again.extend([(r.db, [w])] for w in r.workloads)
+                    for w in r.workloads:  # written down now, because we may be stopped before the second try, and an older figure would count again
+                        self.failed("time", r.db, Trouble(r.trouble.kind, f"This was together with others. {r.trouble.why}"), w, keep=False)
+                        again.append([(r.db, [w])])
                     continue
                 self.failed("time", r.db, r.trouble, r.workloads[0])
                 bad.add(name)
@@ -1180,32 +1205,35 @@ class Bench:
         for n, turn in enumerate(again, 1):  # this list doesn't grow, because each has one workload
             say(f"{self.size}: second try {n} of {len(again)}: {turn[0][0]['name']}: {turn[0][1][0]}")
             go(turn)
-        for db in ready:
-            left = [w for w in self.workloads(db=db) if not os.path.exists(self.result_path(db, w)) and not os.path.exists(self.failure_path("time", db, w))]
-            for w in left:
-                self.failed("time", db, Trouble("wasn't tried", "the server didn't start three times in a row"), w)
-                bad.add(db["name"])
+        for db, w in left:
+            self.failed("time", db, Trouble("wasn't tried", "the server didn't start three times in a row"), w)
+            bad.add(db["name"])
         # A wrong answer or a lost write leaves a result, but nobody may take it for one, and the run mustn't end as if all went well.
         paths = [self.result_path(db, w) for db in ready for w in self.workloads(db=db)]
-        void = void_results([read_json(p) for p in paths if os.path.exists(p)])
+        found = [read_json(p) for p in paths if os.path.exists(p)]
+        void = void_results(found)
         for line in void:
             say(f"VOID: {line}")
-        if bad or void:
+        for line in (short := incomplete(found)):
+            say(f"MISSING: {line}")
+        if bad or void or short:
             raise SomeFailed("; ".join(filter(None, [f"timing failed for {', '.join(sorted(bad))}" if bad else "",
-                                                     f"{len(void)} results are void, and they're listed above" if void else ""])))
+                                                     f"{len(void)} results are void, and they're listed above" if void else "",
+                                                     f"{len(short)} results aren't whole, and they're listed above" if short else ""])))
 
     def timed(self, db, workload):
         """Is there already a result worth keeping? If the last try failed, there isn't, whatever an older one left."""
         if self.args.again or not self.stands(db, workload) or os.path.exists(self.failure_path("time", db, workload)):
             return False
-        return not any("void" in m["notes"] for m in read_json(self.result_path(db, workload))["measurements"])
+        found = read_json(self.result_path(db, workload))["measurements"]
+        return not any("void" in m["notes"] for m in found) and {m["clients"] for m in found} >= set(self.counts())  # `stands` compared what was asked for
 
     def stands(self, db, workload):
         """Was this timed the way that we'd time it now?"""
         path = self.result_path(db, workload)
         f = read_json(path) if os.path.exists(path) else {}
         made = f.get("depends_on")
-        return bool(made) and not differences(made | {"answers": asked(f, self.marker("check", self.name("check", db)))}, self.depends_on("time", db))
+        return bool(made) and not differences(made | {"answers": asked(f, self.marker("check", self.name("check", db)), self.pool)}, self.depends_on("time", db))
 
     def result_path(self, db, workload):
         return os.path.join(self.raw, f"time-{self.name('time', db)}-{workload}.json")
@@ -1441,7 +1469,7 @@ class Bench:
         write_json(os.path.join(self.results, "machine.json"), machine(self))
         now = {d["name"]: {"image": d.get("image"), "loading": self.settings_id(d, d.get("load_files") or []), "settings": self.settings_id(d),
                            "client": client_id()} for d in self.spec["databases"]}
-        text = render(self.results, self.spec, now)
+        text = render(self.results, self.spec, now, self.args.data)
         path = os.path.join(self.results, "README.md")
         with open(path, "w") as f:
             f.write(text)
@@ -1519,7 +1547,7 @@ def do_all(args, sizes, timing=True):
     state["finished"] = now().isoformat(timespec="seconds")
     write_json(path, state)
     do(args, "report", sizes[0])
-    lines, good = outcome(os.path.dirname(path)) if timing else ([], True)  # older results say nothing about a run that only prepares
+    lines, good = outcome(os.path.dirname(path), args.data) if timing else ([], True)  # older results say nothing about a run that only prepares
     for line in lines[1:]:
         say(line)
     good = good and not state["failed"]
@@ -1636,16 +1664,24 @@ def children():
 
 def end_children():
     """Stop every program that we started. A client that lost its server would keep the processors busy for minutes."""
-    asking = {p: name for p, name in ASKED_FOR.items() if p.poll() is None}
+    asking = [p for p in ASKED_FOR if p.poll() is None]
     for child in children() - {p.pid for p in asking}:
         stop_group(child)
-    # Docker goes on making a container when nobody waits for it any more, and it would turn up after we've looked for ours.
     end = time.time() + 60
-    for p, name in asking.items():
+    for p in asking:
+        end_asking(p, end - time.time())
+
+
+def end_asking(p, most=60):
+    """Stop a program that asked Docker for a container, and remove what it got. Docker goes on making a container when nobody waits for it any more,
+    so it would turn up after we've looked for ours. It never starts one whose program has ended."""
+    end, name = time.time() + most, ASKED_FOR[p]
+    try:
         while p.poll() is None and time.time() < end and not ours(name):
             time.sleep(0.2)
+    finally:
         stop_group(p.pid)
-        remove_ours(name)
+    remove_ours(name)
 
 
 def clean_up():
@@ -2204,11 +2240,23 @@ def void_results(files):
     return out
 
 
+def incomplete(files):
+    """The results that lack some of the numbers of clients they were asked for, one line for each. The orders to delete can run out, for one."""
+    out = []
+    for f in files:
+        wanted = map(int, ((f.get("depends_on") or {}).get("clients") or "0").split(","))
+        if gone := sorted(set(wanted) - {0} - {m["clients"] for m in f["measurements"]}):
+            out.append(f"{f['size']}, {f['label']}, {f['workload']}: nothing was timed with {' or '.join(map(str, gone))} clients")
+    return out
+
+
 def summary(files, spec):
     """One row for each workload. `~` marks an unsteady result, and a void one shows no number."""
     names = [d for d in spec["databases"] if d["is_database"]]
     found = {(f["database"], f["workload"]): f["measurements"] for f in files if not f.get("options")}
     counts = sorted({x["clients"] for cells in found.values() for x in cells})
+    if not counts:  # there are only second configurations here
+        return []
     out = [f"Requests a second at {' / '.join(map(str, counts))} client{'' if counts == [1] else 's'}, then the median time with 1 client.", "", "| | " + " | ".join(f"{d['label']} | ms" for d in names) + " |", "| --- |" + " ---: | ---: |" * len(names)]
     for w in spec["workloads"]:
         row, any_here = f"| {w} |", False
@@ -2257,30 +2305,31 @@ def in_goes(load):
 
 def client_id():
     """Changes when the client's own code does. A result keeps it, but a new client doesn't mean everything has to be timed again."""
-    return hashlib.sha256("".join(file_id(p) for p in sorted(glob.glob(os.path.join(DRIVER_DIR, "*.go"))) if not p.endswith("_test.go")).encode()).hexdigest()[:12]
+    return hashlib.sha256("".join(file_id(p) for p in matching(DRIVER_DIR, "*.go") if not p.endswith("_test.go")).encode()).hexdigest()[:12]
 
 
 def unproven(f, check, safety, failures, newest):
     """Why nobody should use a result, however well its own run went: the database's answers or its flushes weren't checked, or weren't right, or it was
     timed with another build of the server than the rest. `check` and `safety` are what was found for exactly this database, size and configuration."""
     out, me, w = [], f["database"], f["workload"]
+    failed = {(x["step"], x["workload"]) for x in failures if x["database"] == me}
+    if failed & {("time", w), ("time", None)}:  # without a workload, it's about all of them
+        out.append("void: timing it again failed")
     if not f.get("is_database", True):
         return out
     if (f.get("program") or {}).get("id") != (newest.get(me.split("+")[0]) or {}).get("id"):
         out.append(f"void: timed with another build of the server, {program_words(f.get('program'))}")
-    failed = {(x["step"], x["workload"]) for x in failures if x["database"] == me}
-    if ("time", w) in failed:
-        out.append("void: timing it again failed")
     if check is None:
         out.append("void: its answers weren't checked")
     else:
         if check.get("wrong"):
-            out.append("void: this database gave wrong answers when it was checked")
+            out.append("void: this database " + ("gave wrong answers when it was checked" if check.get("wrong_answers", True) else
+                                                 "didn't do what it must when it was given orders to refuse"))
         if w in (check.get("failed") or {}):
             out.append("void: it couldn't answer every question when it was checked")
         out += other_way(f, check, "its answers were checked")
         if check.get("depends_on") and not (f.get("depends_on") or {}).get("answers"):
-            out.append("void: nobody kept a note of which questions it was asked, and its answers were checked later")
+            out.append("void: nobody kept a note of which questions it was asked")
     if w in WRITES:
         if not f.get("balance"):
             out.append("void: nobody checked its counts and sums after it wrote")
@@ -2297,13 +2346,17 @@ def unproven(f, check, safety, failures, newest):
     return out
 
 
-def asked(f, check):
-    """The ID of the questions that a result was asked. Older results never kept it. Then a check from before the timing can say it, and a later one can't,
-    because the questions may have been made again in between."""
+def asked(f, check, pool):
+    """The ID of the questions that a result was asked. Older results never kept it. Then only the questions themselves can say it: if they're the ones that
+    were checked before the timing, and none of them has changed since then."""
     if own := (f.get("depends_on") or {}).get("answers"):
         return own
-    started = min((m.get("started") or "" for m in f["measurements"]), default="")
-    return (check.get("depends_on") or {}).get("answers") if check and started and (check.get("finished") or "9")[:19] < started[:19] else None  # both are UTC
+    checked, started = ((check or {}).get("depends_on") or {}).get("answers"), min((m.get("started") or "" for m in f["measurements"]), default="")
+    before = lambda when: when[:19] < started[:19]  # these are all UTC
+    if not checked or not started or not pool or not before(check.get("finished") or "9"):
+        return None
+    now, changed = questions_in(pool)
+    return checked if now == checked and before(changed) else None
 
 
 def other_way(f, proof, what):
@@ -2317,16 +2370,25 @@ def other_way(f, proof, what):
     return [f"void: {what} with different {' and '.join(other)}"] if other else []
 
 
-def results_in(raw):
-    """Every timed result of one size, each with what it can't be used for, and everything that went wrong."""
-    files = [read_json(p) for p in sorted(glob.glob(os.path.join(raw, "time-*.json")))]
-    failures = [read_json(p) for p in sorted(glob.glob(os.path.join(raw, "failed-*.json")))]
+def failure_in(path):
+    """Something that went wrong. Before a second configuration had failures of its own, only the file's name said which one it was."""
+    x = read_json(path)
+    name = os.path.basename(path).removeprefix(f"failed-{x['step']}-").removesuffix(".json").removesuffix(f"-{x['workload']}")
+    if x["database"] and name.startswith(x["database"] + "+"):
+        x |= {"database": name, "label": f"{x['label']} ({name.partition('+')[2]})"}
+    return x
+
+
+def results_in(raw, data):
+    """Every timed result of one size, each with what it can't be used for, and everything that went wrong. `data` is the folder with the questions."""
+    files = [read_json(p) for p in matching(raw, "time-*.json")]
+    failures = [failure_in(p) for p in matching(raw, "failed-*.json")]
     newest = {}
     for f in sorted(files, key=lambda f: max((m.get("started", "") for m in f["measurements"]), default="")):
         newest[f["database"].split("+")[0]] = f.get("program")
     for f in files:
         proofs = [read_json(p) if os.path.exists(p) else None for p in (os.path.join(raw, f"{step}-{f['database']}.json") for step in ("check", "safety"))]
-        if f.get("depends_on") and (questions := asked(f, proofs[0])):
+        if f.get("depends_on") and (questions := asked(f, proofs[0], os.path.join(data, os.path.basename(raw) + "-answers"))):
             f["depends_on"]["answers"] = questions
         f["unproven"] = unproven(f, *proofs, failures, newest)
         for m in f["measurements"]:
@@ -2351,9 +2413,9 @@ def made_differently(files, now):
     return out
 
 
-def render(folder, spec, now):
+def render(folder, spec, now, data):
     m = read_json(os.path.join(folder, "machine.json"))
-    everything = {size: results_in(os.path.join(folder, size)) for size in SIZES}
+    everything = {size: results_in(os.path.join(folder, size), data) for size in SIZES}
     out = [*how_whole(folder, everything),
            "Generated by `bench.py report` from the JSON files and `notes.md` beside it. Don't edit it by hand.", "",
            f"- **Machine:** {m['processor']}, {m['cores']} cores, {m['memory_gb']} GB, Linux {m['kernel']}, {m['file_system']}",
@@ -2374,7 +2436,7 @@ def render(folder, spec, now):
     top, odd_ones, old_client = len(out), [], []
     for size in ("tiny", "small", "large"):
         raw = os.path.join(folder, size)
-        if size == "tiny" and not glob.glob(os.path.join(raw, "time-*.json")):
+        if size == "tiny" and not matching(raw, "time-*.json"):
             continue  # it's only for planting mistakes
         files, failures, _ = everything[size]
         if len({f.get("data") for f in files}) > 1:
@@ -2389,7 +2451,7 @@ def render(folder, spec, now):
                 odd_ones.append(f"- {size}, {f['label']}, {f['workload']}: {' and '.join(f['measurements'][0]['odd'])}")
             if "client" in odd:
                 old_client.append(f)
-        loads = {os.path.basename(p)[5:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "load-*.json")))}
+        loads = {os.path.basename(p)[5:-5]: read_json(p) for p in matching(raw, "load-*.json")}
         if not files and not loads:
             continue
         out += [f"## {size.capitalize()} data", "", *(summary(files, spec) if files else ["Nothing here has been timed yet.", ""])]
@@ -2402,7 +2464,7 @@ def render(folder, spec, now):
                     + (f" Stopping {n} leaves its log as it is, and every start goes through the log again. So it was started once more after loading, which cleared"
                        f" the log in {v['clearing_seconds']} s, and then it started in {v['start_seconds']} s. Postgres does this by itself when it stops." if "start_seconds" in v else "")
                     for n, v in loads.items() if v.get("program")] + [""]
-        raw_checks = {os.path.basename(p)[6:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "check-*.json")))}
+        raw_checks = {os.path.basename(p)[6:-5]: read_json(p) for p in matching(raw, "check-*.json")}
         checks = {n: c["answers_checked"] for n, c in raw_checks.items()}
         if checks:
             out += ["| Marked against the CSV files | Answers | Verdict |", "| --- | ---: | --- |"]
@@ -2410,14 +2472,15 @@ def render(folder, spec, now):
             out += [f"| {n} | {count(v):,} | {v[-1].strip()}" + "".join(f". **Couldn't do {w}**" for w in raw_checks[n].get("failed") or {})
                     + (". **It failed this check**" if raw_checks[n].get("wrong") else "") + " |"
                     for n, v in checks.items()] + [""]
-            tried = {n: c["refused"] for n, c in raw_checks.items() if c.get("refused") and not c.get("accepted")}
-            for n, c in raw_checks.items():
-                if c.get("accepted"):
-                    out += [f"**{n} took orders that must be refused:** {'; '.join(map(one_line, c['accepted']))}.", ""]
+            broken = {n: c.get("broken_rules") or c.get("accepted") for n, c in raw_checks.items()}  # `accepted` is what older results call it
+            tried = {n: c["refused"] for n, c in raw_checks.items() if c.get("refused") and not broken[n]}
+            for n, what in broken.items():
+                if what:
+                    out += [f"**{n} didn't do what it must with orders that have to be refused:** {'; '.join(map(one_line, what))}.", ""]
             if tried:
                 out += ["Orders that must be refused, such as one for a product that doesn't exist, all were, and changed nothing: "
                         + ", ".join(f"{k} tried on {n}" for n, k in tried.items()) + ".", ""]
-        safety = {os.path.basename(p)[7:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "safety-*.json")))}
+        safety = {os.path.basename(p)[7:-5]: read_json(p) for p in matching(raw, "safety-*.json")}
         if safety:
             out += ["| Saving, one client | Commits | Flushes seen |", "| --- | ---: | ---: |"]
             out += [f"| {n} | {v['commits']:,} | {v['flushes']:,} |" for n, v in safety.items()] + [""]
@@ -2430,11 +2493,11 @@ def render(folder, spec, now):
         clones = os.path.join(raw, "clone-test.json")
         if os.path.exists(clones):
             out += clone_table(read_json(clones))
-        have = {(f["database"], f["workload"]) for f in files if not f.get("options") and not any("void" in x["notes"] for x in f["measurements"])}
+        have = {(f["database"], f["workload"]) for f in files if not f.get("options") and not any("void" in x["notes"] for x in f["measurements"]) and not incomplete([f])}
         gaps = [f"{d['label']}: {', '.join(w) if len(w) < len(spec['workloads']) else 'everything'}" for d in spec["databases"] if d["is_database"]
                 if (w := [w for w in spec["workloads"] if (d["name"], w) not in have and w not in (d.get("cannot") or {})])]
         if gaps:
-            out += ["**Not measured yet, or void:**", ""] + [f"- {g}" for g in gaps] + [""]
+            out += ["**Not measured yet, not all of it, or void:**", ""] + [f"- {g}" for g in gaps] + [""]
         cannot = [f"- {d['label']}: {w}, because {why}" for d in spec["databases"] for w, why in (d.get("cannot") or {}).items()]
         if cannot:
             out += ["**Can't be asked yet:**", "", *cannot, ""]
@@ -2484,7 +2547,7 @@ def render(folder, spec, now):
         warn += [f"**The client's code has changed since {len(old_client)} results were timed**, or they're from before results kept track of it. "
                  "The history of `bench/driver` says what changed.", ""]
     out[top:top] = warn
-    planted = [c for p in sorted(glob.glob(os.path.join(folder, "*", "planted.json"))) for c in read_json(p)]
+    planted = [c for p in matching(folder, os.path.join("*", "planted.json")) for c in read_json(p)]
     if planted:
         out += ["## Mistakes made on purpose", "", "`bench.py plant` makes each one, on the tiny data, and says whether the check noticed.", "",
                 "| Mistake | Database | Check | Noticed? |", "| --- | --- | --- | --- |"]
@@ -2514,17 +2577,17 @@ def how_whole(folder, everything):
     return out + faults_seen(folder)
 
 
-def outcome(folder):
+def outcome(folder, data):
     """How a whole run went, for someone who comes back to it: what to print, and whether all of it is done and right."""
     path, bad = os.path.join(folder, "all.json"), []
     run = read_json(path) if os.path.exists(path) else None
     out = [f"No whole run has been started in {folder}" if not run else f"Finished at {run['finished']}" if run["finished"]
            else f"NOT FINISHED. It started at {run['started']}. If it isn't still going, the same command carries on from there"]
-    everything = {size: results_in(os.path.join(folder, size)) for size in SIZES}
+    everything = {size: results_in(os.path.join(folder, size), data) for size in SIZES}
     for size, (files, failures, _) in everything.items():
         bad += [f"FAILED: {size}, {', '.join(filter(None, [x['label'], x['step'], x['workload']]))}: it {x['kind']}. {one_line(x['why'])}".rstrip(". ") for x in failures]
-        bad += [f"VOID: {line}" for line in void_results(files)]
-    seen = [read_json(p) for size in SIZES for p in sorted(glob.glob(os.path.join(folder, size, "fault-*.json")))]
+        bad += [f"VOID: {line}" for line in void_results(files)] + [f"MISSING: {line}" for line in incomplete(files)]
+    seen = [read_json(p) for size in SIZES for p in matching(folder, os.path.join(size, "fault-*.json"))]
     seen = [f"SEEN: {x['size']}, {x['label']}, {x['step']}: it {x['kind']} at {(x.get('ended') or x['when'])[:19]}. The page has the last of its log" for x in seen]
     good = sum(1 for files, _, _ in everything.values() for f in files) - sum(x.startswith("VOID") for x in bad)
     out += [*bad, *seen, f"{good} results can be used" + (f", and {len(bad)} things failed or are void" if bad else ", and nothing failed")]
@@ -2533,7 +2596,7 @@ def outcome(folder):
 
 def faults_seen(folder):
     """Every time a server died or hung, also if the next try went well."""
-    found = [read_json(p) for size in SIZES for p in sorted(glob.glob(os.path.join(folder, size, "fault-*.json")))]
+    found = [read_json(p) for size in SIZES for p in matching(folder, os.path.join(size, "fault-*.json"))]
     if not found:
         return []
     out = ["**Servers that died, hung or failed.** Each time is here, also if trying again went well:", ""]
@@ -2641,11 +2704,11 @@ def kilobytes(n):
     return "0" if n < 50 else f"{n / 1000:.1f} KB" if n < 1e6 else f"{n / 1e6:.1f} MB"
 
 
-def compare(a, b):
+def compare(a, b, data):
     """Two result sets side by side. Marks a change that's bigger than both spreads."""
     def index(folder):
         return {(f["size"], f["workload"], " ".join([f["database"], *(f.get("options") or [])]), m["clients"]): m
-                for size in SIZES for f in results_in(os.path.join(folder, size))[0] for m in f["measurements"]}
+                for size in SIZES for f in results_in(os.path.join(folder, size), data)[0] for m in f["measurements"]}
 
     one, two = index(a), index(b)
     both = sorted(set(one) & set(two))
@@ -2711,10 +2774,10 @@ def main():
     if a.step == "compare":
         if len(a.folders) != 2:
             p.error("compare needs two results folders")
-        compare(*a.folders)
+        compare(*a.folders, a.data)
         return
     if a.step == "outcome":
-        lines, good = outcome(Bench(argparse.Namespace(**vars(a) | {"size": SIZES[0]})).results if not a.results else a.results)
+        lines, good = outcome(Bench(argparse.Namespace(**vars(a) | {"size": SIZES[0]})).results if not a.results else a.results, a.data)
         print(*lines, sep="\n")
         sys.exit(0 if good else 1)
     if a.folders:

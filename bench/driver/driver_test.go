@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -422,6 +423,11 @@ func (c *deafClient) OrderByID(ctx context.Context, _ int64) (Order, bool, error
 	return Order{}, false, ctx.Err()
 }
 
+func (c *deafClient) Reachable3(ctx context.Context, _ int64) (int64, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
 func (c *deafClient) Close() error { return nil }
 
 // A short request that never gets an answer has to be counted, and the run goes on. Without its own limit it would wait for ever.
@@ -445,7 +451,7 @@ func TestARequestWithNoAnswerIsCounted(t *testing.T) {
 	}
 	for _, answers := range []bool{true, false} {
 		b.db = &deaf{answers: answers}
-		if said := b.stillThere(context.Background()); strings.HasPrefix(said, "but another connection got its answer") != answers {
+		if said, there := b.stillThere(context.Background()); there != answers || strings.HasPrefix(said, "but another connection got its answer") != answers {
 			t.Errorf("when the server answers is %v, it says: %s", answers, said)
 		}
 	}
@@ -515,6 +521,27 @@ func TestAServerThatStopsAnsweringIsNoticed(t *testing.T) {
 	}
 }
 
+// A server that hangs while it's timed answers nobody. That isn't a slow request, so the timing ends, and there's no figure that only looks slow.
+func TestAServerThatIsGoneWhileItIsTimedIsNoticed(t *testing.T) {
+	if os.Getenv("GONE") != "" {
+		lateAfter, lookFor = 50*time.Millisecond, 100*time.Millisecond
+		work := &Work{pool: &Pool{}}
+		work.pool.Orders.Rows, work.pool.Reach = make([]Point[int64], 1), make([]PoolRow[int64], 1)
+		b := &Bench{name: "deaf", db: &deaf{}, work: work, limit: 10 * time.Millisecond}
+		_, err := b.burst(context.Background(), os.Getenv("GONE"), 1, 20*time.Millisecond)
+		t.Fatal("it went on", err)
+	}
+	for _, workload := range []string{"order_by_id", "reachable_3"} { // the second has a limit for each request, so none of them is ever late
+		c := exec.Command(os.Args[0], "-test.run=TestAServerThatIsGoneWhileItIsTimedIsNoticed")
+		c.Env = append(os.Environ(), "GONE="+workload)
+		out, err := c.CombinedOutput()
+		var ended *exec.ExitError
+		if !errors.As(err, &ended) || ended.ExitCode() != exitHung || !strings.Contains(string(out), "the server has stopped answering") {
+			t.Fatalf("%s: %v: %s", workload, err, out)
+		}
+	}
+}
+
 func TestPlantedMistakesHappenOnASlowServer(t *testing.T) {
 	c := &plantedClient{p: &plantedDB{name: "half-order"}}
 	var made []int
@@ -576,6 +603,19 @@ func TestStops(t *testing.T) {
 	busy := diskCounters{time.Unix(100, 0), 0, 0, 0}.until(diskCounters{time.Unix(102, 0), 4e6, 8e6, time.Second})
 	if *busy != (DiskUse{0.5, 2e6, 4e6}) {
 		t.Fatalf("the disk's figures are %v", *busy)
+	}
+}
+
+func TestWrongAnswerStaysWhenTheDiskIsFull(t *testing.T) {
+	out := t.TempDir()
+	if err := os.Symlink("/dev/full", filepath.Join(out, "order_by_id.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	_, wrong, first, _, err := askPool([]Client{nil}, []PoolRow[int64]{{N1: 1}}, out, "order_by_id", func(Client, PoolRow[int64]) (any, string, error) {
+		return 99, "not what it should be", nil
+	})
+	if wrong != 1 || first == "" || !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("%d wrong, the first %q, and the failure is %v", wrong, first, err)
 	}
 }
 

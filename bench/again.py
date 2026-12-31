@@ -50,6 +50,8 @@ TURNS = [
 MEANS_NOTHING = {"reads": 0.20, "writes": 0.50}
 # If any of these isn't the same before and now, two speeds can't be compared.
 SAME = ["data", "answers", "image", "options", "limit", "server_cores", "client_cores"]
+# And two databases' speeds can't stand beside each other if any of these wasn't the same for both.
+SAME_FOR_ALL = ["data", "answers", "limit", "server_cores", "client_cores"]
 WORDS = {"answers": "questions", "limit": "time limit for a request", "server_cores": "server cores", "client_cores": "client cores", "loading": "way of loading",
          "loading_options": "options for loading"}
 
@@ -141,13 +143,20 @@ def made_now(benches, files, skipped):
 
 def index(files):
     """Each measurement by database, workload and number of clients, with how it was made. One that nobody may use is only the word void."""
-    return {(f["database"], f["workload"], m["clients"]): "void" if "void" in m["notes"] else m | {"made": f.get("depends_on") or {}, "client": f.get("client")}
+    return {(f["database"], f["workload"], m["clients"]): "void" if "void" in m["notes"] else m | {"made": f.get("depends_on") or {}, "client": f.get("client"), "embedded": f.get("embedded")}
             for f in files if not f.get("options") for m in f["measurements"]}
 
 
 def unlike(old, new, more=()):
     """What wasn't the same for two measurements, in words."""
     return [WORDS.get(k, k) for k in [*SAME, *more] if (old["made"].get(k) or None) != (new["made"].get(k) or None)]
+
+
+def apart_from(m, hemolith):
+    """Why another database's figure can't stand beside Hemolith's, in words. An embedded database's client has no cores of its own."""
+    if not isinstance(m, dict) or not isinstance(hemolith, dict):
+        return []
+    return [WORDS.get(k, k) for k in SAME_FOR_ALL if not (k == "client_cores" and m["embedded"]) and (m["made"].get(k) or None) != (hemolith["made"].get(k) or None)]
 
 
 def speed(m):
@@ -201,20 +210,21 @@ def loading(load):
         return ["–"] * 5
     goes, stops = load.get("goes", 1), load.get("stops")
     built = [x for x in load.get("programs") or [load.get("program")] if x]
-    return [" and then ".join((x.get("commit") or "")[:12] or f"file {x['id']}" for x in built) or "nobody kept a note", load["seconds"], round(load["bytes"] / 1e6),
+    return [" and then ".join(map(bench.program_words, built)) or "nobody kept a note", load["seconds"], round(load["bytes"] / 1e6),
             "nobody counted" if stops is None else f"{len(stops)}" + (f" in the last of {goes} goes" if goes > 1 else ""), load.get("start_seconds", "–")]
 
 
 def page(spec, counts, then, now, skipped, rehearsal=False):
     """`then` and `now` are what two runs found: their results, their failures and Hemolith's load. Returns the text, and whether every figure that was
-    asked for is there on both sides and can be compared."""
+    asked for is there on both sides and can be compared. What was asked for is the workloads of `spec` and these numbers of clients."""
     (before, old_failures, old_load), (after, failures, load) = then, now
+    before, after = ([f | {"measurements": [m for m in f["measurements"] if m["clients"] in counts]} for f in files] for files in (before, after))
     old, new = index(before), index(after)
     cannot = {d["name"]: d.get("cannot") or {} for d in spec["databases"]}
     asked = {db: [w for w in spec["workloads"] if w not in cannot[db] and any(w in turn.get(db, []) for _, turn in TURNS)] for db in (NEW, CONTROL)}
     bad = []
     for when, files, found, wrong in (("before", before, old, old_failures), ("now", after, new, failures)):
-        mine = [x for x in wrong if x.get("database") in (None, NEW) or x["database"] == CONTROL and x["workload"] in (None, *asked[CONTROL])]
+        mine = [x for x in wrong if x["database"] is None or x["workload"] in (None, *asked.get(x["database"], [])) and x["database"] in asked]
         bad += [f"{when}: {', '.join(filter(None, [x['label'], x['step'], x['workload']]))}: it {x['kind']}. {bench.one_line(x['why'])}" for x in mine]
         bad += [f"{when}, void: {x}" for x in bench.void_results([f for f in files if f["workload"] in asked.get(f["database"], []) and not f.get("options")])]
         for db, ws in asked.items():
@@ -222,7 +232,15 @@ def page(spec, counts, then, now, skipped, rehearsal=False):
                 if gone := [n for n in counts if (db, w, n) not in found]:
                     bad.append(f"{when}: " + (f"there was no time for {db}: {w}" if when == "now" and (db, w) in skipped else
                                               f"there's no figure for {db}: {w} with {clients(gone)}"))
-    rows, moved, waits, faster, slower, apart = [], [], [], 0, 0, {}
+    rows, moved, waits, faster, slower, apart, left_out = [], [], [], 0, 0, {}, {}
+
+    def beside(db, w, n, m, ours):
+        """The cell for another database, if the two may be compared."""
+        if why := apart_from(m, ours):
+            left_out.setdefault((db, " and ".join(why)), []).append(f"{w} with {n}")
+            return "–"
+        return cell(m)
+
     for w in asked[NEW]:
         for n in counts:
             pairs = {}
@@ -235,7 +253,8 @@ def page(spec, counts, then, now, skipped, rehearsal=False):
             by, word = ("–", "") if no else change(o, m, kind_of(w))
             faster, slower = faster + (word == "faster"), slower + (word == "SLOWER")
             co, cm, *cno = pairs[CONTROL]
-            rows.append([f"{w}, {n}", cell(o), cell(m), by, word, cell(co), cell(cm) if cm else "", *(cell(old.get((d, w, n))) for d in ("neo4j", "sqlite"))])
+            rows.append([f"{w}, {n}", cell(o), cell(m), by, word, beside(CONTROL, w, n, co, o if isinstance(o, dict) else m), beside(CONTROL, w, n, cm, m) if cm else "",
+                         *(beside(d, w, n, old.get((d, w, n)), o if isinstance(o, dict) else m) for d in ("neo4j", "sqlite"))])
             if cm and not cno:
                 cby, cword = change(co, cm, kind_of(w))
                 moved.append((f"{w} with {n} client{'s' if n > 1 else ''} {cby}", cword))
@@ -267,6 +286,8 @@ def page(spec, counts, then, now, skipped, rehearsal=False):
     out += table(["", "Hemolith before", "now", "change", "", "Postgres before", "now", "Neo4j before", "SQLite before"], rows)
     out += ["", f"A change has a word beside it only if it's more than two equal runs were apart: {100 * MEANS_NOTHING['reads']:.0f}% for reads and {100 * MEANS_NOTHING['writes']:.0f}% for "
             "writes. `~` means that the figure itself is unsteady. Only the columns called \"now\" were timed now.", ""]
+    if left_out:
+        out += ["**Left out, because they can't stand beside Hemolith's:**", "", *(f"- {db}: {', '.join(dict.fromkeys(which))}: different {why}" for (db, why), which in left_out.items()), ""]
     if moved:
         out += [f"Postgres now, beside before: {', '.join(t for t, _ in moved)}.", ""]
     out += ["**The longest waits of Hemolith's writes.** A stop is a second or more in which no client got an answer. With one client, it only counts if it's ten times "
@@ -286,16 +307,27 @@ def page(spec, counts, then, now, skipped, rehearsal=False):
     return "\n".join(out) + "\n", not bad
 
 
-def one_run(raw):
+def one_run(raw, data):
     """What `page` needs to know about one run."""
-    files, failures, _ = bench.results_in(raw)
+    files, failures, _ = bench.results_in(raw, data)
     path = os.path.join(raw, f"load-{NEW}.json")
     return files, failures, bench.read_json(path) if os.path.exists(path) else None
 
 
+def inside(a, b):
+    return a == b or a.startswith(b + os.sep)
+
+
+def refuse_links(home):
+    """Nothing that's written in this folder may end up anywhere else, such as in the earlier run."""
+    for folder, folders, files in os.walk(home):
+        for path in (os.path.join(folder, x) for x in folders + files):
+            if os.path.islink(path) and not inside(os.path.realpath(path), home):
+                raise SystemExit(f"NOT STARTED: {path} is a link to {os.path.realpath(path)}, and everything has to stay in {home}")
+
+
 def refuse_overlap(home, *theirs):
     """Nothing may be written in the folders of the earlier run, and this one's can't hold them either."""
-    inside = lambda a, b: a == b or a.startswith(b + os.sep)
     for path in theirs:
         if inside(home, path) or inside(path, home):
             raise SystemExit(f"NOT STARTED: this would write in {home}, and {path} is only for reading. Choose another --work")
@@ -318,13 +350,14 @@ def main():
     a.before, a.before_work, a.data = map(os.path.realpath, (a.before, a.before_work, a.data))
     home = os.path.realpath(os.path.join(a.work, commit[:12] + ("-rehearsal" if a.rehearse else "")))
     refuse_overlap(home, a.before, a.before_work, a.data)  # before anything is made
+    refuse_links(home)
     with contextlib.suppress(FileNotFoundError):
         theirs = open(os.path.join(a.before_work, "in-use"))  # noqa: SIM115, it's let go when this ends
         try:
             fcntl.flock(theirs, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit(f"NOT STARTED: a run is using {a.before_work}") from None
-    then = one_run(os.path.join(a.before, SIZE))
+    then = one_run(os.path.join(a.before, SIZE), a.data)
     first = next((f for f in then[0] if f["database"] == NEW and not f.get("options")), None)
     if not first:
         raise SystemExit(f"NOT STARTED: there are no results for Hemolith on the {SIZE} data in {a.before}")
@@ -347,11 +380,14 @@ def main():
     b = benches["reads"]
     if first["data"] != b.data_id():
         raise SystemExit("NOT STARTED: the earlier results are for other data")
+    wanted = b.spec | {"workloads": [w for w in b.spec["workloads"] if w in b.workloads()]}
+    if not b.workloads(db=b.databases()[0]):
+        raise SystemExit(f"NOT STARTED: Hemolith can't be timed on {args.workloads}")
     total = sum(seconds_for(*x) for x in plan(benches))
     say(f"about {total / 60:.0f} minutes of timing" + ("" if args.no_lock else ", if nobody else holds the timing lock"))
     skipped = measure(benches, began + a.minutes * 60)
-    after, failures, load = one_run(b.raw)
-    text, good = page(b.spec, sorted(b.counts()), then, (made_now(benches, after, skipped), failures, load), skipped, a.rehearse)
+    after, failures, load = one_run(b.raw, a.data)
+    text, good = page(wanted, sorted(b.counts()), then, (made_now(benches, after, skipped), failures, load), skipped, a.rehearse)
     path = os.path.join(home, "page.md")
     with open(path, "w") as f:
         f.write(text)

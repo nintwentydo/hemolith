@@ -130,7 +130,7 @@ def containers(home):
             found = [line.split("\t") for line in looked.stdout.splitlines()]
             return [name.lstrip("/") for name, *mounts in found if any((m + os.sep).startswith(home + os.sep) for m in mounts)]
         time.sleep(0.2)  # somebody else's was removed in between
-    raise SystemExit(f"Docker couldn't say what's there, so this shows nothing: {looked.stderr[-300:]}")
+    raise RuntimeError(f"Docker couldn't say what's there, so this shows nothing: {looked.stderr[-300:]}")
 
 
 def programs(home):
@@ -145,7 +145,7 @@ def programs(home):
 
 
 def files_of(home):
-    return {os.path.basename(p): (os.stat(p).st_mtime_ns, open(p).read()) for p in glob.glob(os.path.join(home, "results", "tiny", "time-*.json"))}
+    return {os.path.basename(p): (os.stat(p).st_mtime_ns, open(p).read()) for p in bench.matching(os.path.join(home, "results", "tiny"), "time-*.json")}
 
 
 def look(kind, args, number):
@@ -178,7 +178,7 @@ def look(kind, args, number):
     for program, wait in EARLY if kind == "told-while-starting" else ():
         when = f"when it was told to stop {wait} s after its first `{program}`"
         seen = os.path.getsize(log.name)
-        for path in glob.glob(os.path.join(results, "tiny", "time-*.json")):
+        for path in bench.matching(os.path.join(results, "tiny"), "time-*.json"):
             os.unlink(path)  # so that there's a first turn each time
         p = all_of_it(False)
         while p.poll() is None and "tiny: turn 1 of" not in bench.text_of(log.name)[seen:]:
@@ -201,7 +201,7 @@ def look(kind, args, number):
         p.wait()
         if kind == "told-to-stop":
             nothing_left("when it was told to stop")
-            expect(not glob.glob(os.path.join(results, "tiny", "failed-*")), "being told to stop counts as a failure")
+            expect(not bench.matching(os.path.join(results, "tiny"), "failed-*"), "being told to stop counts as a failure")
         expect(4 <= len(files_of(home)) < 20, f"{len(files_of(home))} results when it was cut off")
         expect(bench.read_json(os.path.join(results, "all.json"))["finished"] is None, "a run that was cut off says it finished")
         expect("This run isn't finished" in open(os.path.join(results, "README.md")).read(), "the page doesn't say that the run was cut off")
@@ -236,7 +236,7 @@ def look(kind, args, number):
     lost = [n for n in before if n not in kept and not any("void" in m["notes"] for m in json.loads(before[n][1])["measurements"])]
     expect(not lost, f"the second run timed these again: {lost}")
     expect(len(after) == 27, f"{len(after)} results in the end")  # 14 for Postgres and 13 for Hemolith
-    expect(not glob.glob(os.path.join(results, "tiny", "failed-*")), "the second run left failures behind")
+    expect(not bench.matching(os.path.join(results, "tiny"), "failed-*"), "the second run left failures behind")
     page = open(os.path.join(results, "README.md")).read()
     expect("went wrong" not in page and "isn't finished" not in page and "| void |" not in page, "the page still says that something went wrong")
     nothing_left("at the end")
@@ -274,24 +274,27 @@ def main():
     a.work = os.path.realpath(a.work)  # what's left behind is found by this path
     bench.Bench.spec_workloads = json.loads(bench.capture([os.path.join(a.base, "bin", "driver"), "spec"]))["workloads"]
     os.makedirs(a.work, exist_ok=True)
-    room, failed = threading.Semaphore(a.at_once), []
+    room, failed, kinds, judged = threading.Semaphore(a.at_once), [], a.only.split(","), []
 
     def one(kind, number):
         with room:
             began = time.time()
             try:
                 bad = look(kind, a, number)
-            except Exception as e:
+            except (Exception, SystemExit) as e:  # that one would only end this thread, and nobody would hear of it
                 bad = [f"{type(e).__name__}: {e}"]
             print(f"{'right' if not bad else 'WRONG'}: {kind}, in {time.time() - began:.0f} s" + "".join(f"\n    {b}" for b in bad), flush=True)
             failed.extend(bad)
+            judged.append(kind)
 
-    threads = [threading.Thread(target=one, args=(k, list(KINDS).index(k))) for k in a.only.split(",")]
+    threads = [threading.Thread(target=one, args=(k, list(KINDS).index(k))) for k in kinds]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    sys.exit(1 if failed else 0)
+    if missing := [k for k in kinds if k not in judged]:
+        print(f"NOTHING IS KNOWN about {', '.join(missing)}")
+    sys.exit(1 if failed or missing else 0)
 
 
 if __name__ == "__main__":

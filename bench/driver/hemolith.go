@@ -42,6 +42,7 @@ func init() {
 		// pages. It does make a start after a crash slower: that goes through all of the log, at about 15 seconds of processor time for each 100 MB.
 		Args:      []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "log_mb=256", "work=1000000000", "memory_mb=512", "rows=100000000"},
 		LoadFiles: []string{"schema.txt"},
+		LoadOptions: []string{"batch"},
 		// Files here, and not folders as in the others. The server keeps its users in a database of its own.
 		LogDirs:   []string{"server/databases/*/log?", "server/users/log?"},
 		Cannot:    map[string]string{"filtered_route": "a search can't leave out links yet"},

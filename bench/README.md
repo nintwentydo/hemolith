@@ -42,7 +42,8 @@ which builds did it. If the server dies on the way, the same run carries on up t
 again from nothing if the server can't use what's there, or a sum is off. The others load fast enough to start again.
 
 **A second configuration** has other options and a name of its own, such as `--opt log_mb=64 --tag +log64`. Give the same two to `check` and `safety`
-before `time`. Proof for one configuration says nothing about another, so without its own its figures are void.
+before `time`. Proof for one configuration says nothing about another, so without its own its figures are void. It shares the data that the first one
+loaded. So to try an option for loading, such as `--opt batch=1000`, leave `--tag` out and use other `--work` and `--results` folders.
 
 **Then Hemolith's log is cleared.** Stopping its server leaves the log as it is, and every start goes through it again. Postgres clears its log by
 itself when it stops. So after a load the runner starts Hemolith once more, which clears the log, and then again to see how long a start takes. The page
@@ -58,9 +59,10 @@ use its figures.
 - **One database that fails doesn't stop the others.** See below.
 - **It can be stopped at any time.** The databases stay level, so what's finished can be compared. The page is written again after every turn, and a
   stop loses one turn at most. With `final` that's up to 40 minutes, warming up included. The same command goes on from there.
-- **It ends with `ALL DONE`,** and with exit code 1 if anything failed or any result is void.
+- **It ends with `ALL DONE`,** and with exit code 1 if anything failed, any result is void, or one lacks some of the numbers of clients.
 - **One command says how it went:** `python3 bench/bench.py outcome --results FOLDER`. It says whether the run finished, then lists everything that failed
-  and every void result, with the reason. Its exit code is 0 only if the run finished and all of it is right.
+  and every void result, with the reason. Its exit code is 0 only if the run finished and all of it is right. Give it the run's `--data` too if the
+  results are from before they kept a note of their questions.
 - **Nothing can hang for ever.** Every command has a time limit, far above what it has ever needed. If the disk or Docker is stuck, the log says `STUCK:`
   after 10 or 15 minutes. What needed it counts as a failure and isn't timed, and the run goes on.
 - **It has its folder to itself.** A second run in the same `--work` folder refuses to start, and so does one that would take over a container in use.
@@ -74,7 +76,7 @@ python3 bench/again.py COMMIT --before RESULTS --before-work WORK --data DATA --
 ```
 
 It builds that commit, loads the small data with it, checks every answer, counts flushes and times it. The earlier run's folders are only read, and
-it refuses a `--work` folder that overlaps with them. Their figures go beside the new ones. Three things are timed on Postgres in between. Postgres
+it refuses a `--work` folder that overlaps with them, or has a link in it that leads outside. Their figures go beside the new ones. Three things are timed on Postgres in between. Postgres
 hasn't changed, so if its figures have, the machine isn't as it was, and the page says so.
 
 - **It takes about 40 minutes on a quiet machine.** With `--prepare` first, which doesn't need one, 5 of those are done already. It doesn't start on
@@ -82,32 +84,43 @@ hasn't changed, so if its figures have, the machine isn't as it was, and the pag
 - **The timings are shorter than in `final`:** 3 repeats of 5 seconds for reads, and 3 of 10 for writes.
 - **A change only counts if it's more than two equal runs were apart:** 20% for reads and 50% for writes.
 - **Only like is compared with like.** If the data, the questions, the image, the cores or the time limit differ, there's no comparison. Other settings
-  or another client only get a warning, because they may be what changed.
-- **It ends with 0 only if nothing is missing or void,** before or now. The page lists every gap. It doesn't start at all if the earlier run was only a trial.
+  or another client only get a warning, because they may be what changed. A figure of another database is left out if it wasn't made like Hemolith's.
+- **It ends with 0 only if nothing is missing or void,** before or now. The page lists every gap. With `--workloads` or `--clients`, only those count.
+  It doesn't start at all if the earlier run was only a trial.
 - **It uses the same cores as the earlier run.** Other options are the same as for `bench.py`. `--rehearse` does all of it in a few minutes, and its
   figures mean nothing.
 
 ### When something goes wrong
 
 A failure is written down as what it is, and the rest goes on: it **never started**, **stopped by itself**, **stopped answering**, **gave a wrong
-answer**, **couldn't do everything**, **has the wrong rows** or **didn't flush every commit**. The page lists them at the top. Starting the same
-command again tries only what's missing.
+answer**, **broke a rule** (it didn't refuse an order that it must refuse, or not properly), **couldn't do everything**, **has the wrong rows** or
+**didn't flush every commit**. The page lists them at the top. Starting the same command again tries only what's missing.
+
+**A slow request isn't a server that stopped answering.** While timing, a request that's still waiting 30 seconds after its repeat ended is given up and counts
+as an error. The timing goes on if the server answers on another connection. If it doesn't, for another 15 seconds, it has stopped answering, and
+there's no figure.
 
 **A server that dies or hangs is always on the page,** also if the next try went well: when it happened, the exit code, whether Linux stopped it for its
 memory, and the last lines of its log.
 
 A failure also decides which figures can be shown. These are void, whatever their own run looked like:
 
-- every figure of a database that gave a wrong answer when it was checked, on that size
+- every figure of a database that gave a wrong answer or broke a rule when it was checked, on that size
 - figures of a database whose answers weren't checked, or were checked with other data, questions, settings, options or another build
 - figures for a workload that the database couldn't answer every question of
 - write figures, if nobody counted the flushes, some were missing, or they were counted with anything else that differs
+- write figures, if nobody added up the counts and sums after the writing
+- figures without a note of how they were checked, or of which questions they were asked. Older results lack the second one. They still count if the
+  questions in `--data` are the ones that were checked, and none of them has changed since before the timing
 - figures from another build of the server than the newest ones
 - a figure from before, if timing it again failed. It stays void until that works
 - a figure whose own run had a wrong answer, a write that got lost, or a write that nobody knows the outcome of
 
-A void result shows no figures anywhere on the page, and `compare` leaves it out. It says **void**, and why. That's the same for every database, because a mistake in our client can
-do it too.
+A void result shows no figures anywhere on the page, and `compare` leaves it out. It says **void**, and why. That's the same for every database, because
+a mistake in our client can do it too.
+
+**The results in `results/first-2026-12-31` count as void in these tools now,** because that run kept no note of how its checks were made. Its page is
+as it was. Don't make it again with `report`.
 
 A workload that fails while it shares a server with others is tried once more by itself, so one bad workload can't take good ones with it. A server that
 doesn't start three times in a row isn't tried again on that size.

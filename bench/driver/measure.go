@@ -298,14 +298,14 @@ func (t *tally) example(s string) {
 var lateAfter, lookFor = 15 * time.Second, 15 * time.Second
 
 // stillThere asks the server something small on another connection. If it answers, only the request that's late is in trouble.
-func (b *Bench) stillThere(ctx context.Context) string {
+func (b *Bench) stillThere(ctx context.Context) (said string, answers bool) {
 	ctx, cancel := context.WithTimeout(ctx, lookFor)
 	defer cancel()
 	began := time.Now()
 	if _, err := b.db.Settings(ctx); err != nil {
-		return fmt.Sprintf("and another connection got no answer in %.1f s: %v", time.Since(began).Seconds(), err)
+		return fmt.Sprintf("and another connection got no answer in %.1f s: %v", time.Since(began).Seconds(), err), false
 	}
-	return fmt.Sprintf("but another connection got its answer in %.3f s", time.Since(began).Seconds())
+	return fmt.Sprintf("but another connection got its answer in %.3f s", time.Since(began).Seconds()), true
 }
 
 // burst runs one workload with n clients for a while, and returns what each saw, and when none of them saw anything.
@@ -324,7 +324,8 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 	late := time.AfterFunc(length+lateAfter, func() {
 		fmt.Printf("LATE %s with %d clients\n", workload, n)
 		time.AfterFunc(lookFor, giveUp)
-		fmt.Printf("LATE %s\n", b.stillThere(ctx))
+		said, _ := b.stillThere(ctx)
+		fmt.Printf("LATE %s\n", said)
 	})
 	defer late.Stop()
 	watchdog := time.AfterFunc(length+60*time.Second, func() {
@@ -389,6 +390,19 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 		})
 	}
 	wg.Wait()
+	answered, timeouts := int64(0), int64(0)
+	for _, t := range tallies {
+		answered, timeouts = answered+t.took.total, timeouts+t.timeouts
+	}
+	// We gave up on what was late, or every request ran into its own limit. Was that only slow, or has the server gone for good?
+	if ctx.Err() == nil && (bctx.Err() != nil || answered == 0 && timeouts > 0) {
+		said, answers := b.stillThere(ctx)
+		fmt.Printf("LATE %s\n", said)
+		if !answers {
+			fmt.Fprintf(os.Stderr, "%s with %d clients: it didn't answer in time, and not on another connection either, so the server has stopped answering\n", workload, n)
+			os.Exit(exitHung)
+		}
+	}
 	found := &seen{tallies, start, stops()}
 	if e := fatal.Load(); e != nil {
 		return nil, fmt.Errorf("reconnecting: %w", *e)

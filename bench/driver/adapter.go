@@ -133,7 +133,9 @@ type Spec struct {
 	LogDirs    []string          `json:"log_dirs,omitempty"`    // files or folders under /data, and `*` and `?` work. These get real copies, not clones
 	PlainCSV   bool              `json:"plain_csv,omitempty"`   // also wants the CSV files without their header line
 	UnsafeArgs []string          `json:"unsafe_args,omitempty"` // turns saving off, to prove the safety check notices
-	LoadFiles  []string          `json:"load_files,omitempty"`  // its settings files that shape the loaded data. Changing one means loading again
+	// The options that loading uses. With another value, a load takes another time, so it has to be done again.
+	LoadOptions []string `json:"load_options,omitempty"`
+	LoadFiles   []string `json:"load_files,omitempty"` // its settings files that shape the loaded data. Changing one means loading again
 	// For a server that's built from this repository: its package, which goes in the container as /program, and the file under /data
 	// that has the password. The driver gets that in BENCH_PASSWORD.
 	Program      string `json:"program,omitempty"`
