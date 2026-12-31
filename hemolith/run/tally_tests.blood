@@ -1,0 +1,128 @@
+/// Counting routes by the row they start or end at.
+namespace hemolith.run
+
+/// Some rows in an order that jumps about, each one several times. The numbers come from `number`.
+priv fn check_tally(count: u64, spread: u64, number: u64 -> u64) {
+    let t = new_tally()
+    let first: Vec<u64> = []
+    let times: Vec<u64> = Vec.filled(spread, 0u64)
+    let at: u64 = 7
+    for _ in 0..count {
+        at = (at * 1_103 + 12_345) % 1_000_003
+        let which = at % spread
+        if times[which] == 0 { first.push(which) }
+        times[which] += 1
+        count_row(mut t, number(which))
+    }
+    assert t.found.len() == first.len()
+    for i in 0..first.len() {
+        // In the order that they first came.
+        assert t.found[i].row == number(first[i]) && t.found[i].count == times[first[i]]
+    }
+}
+
+/// Undoes what [[tally_slot]] multiplies by, so every one of these rows wants the same slot.
+@overflow(wrap)
+priv fn unlucky_row(which: u64) -> u64 { (which + 1) * 0xF1DE_83E1_9937_733D }
+
+test "shortcuts: counting rows by their numbers agrees with a plain list" {
+    for (count, spread) in [(0u64, 1u64), (1, 1), (50, 3), (64, 33), (2_000, 31), (2_000, 32), (2_000, 33), (30_000, 9_000)] {
+        check_tally(count, spread) { which => which + 1 }
+        // Far apart, and with nothing in the low bits.
+        check_tally(count, spread) { which => (which + 1) << 40 }
+    }
+    assert tally_slot(unlucky_row(5), 58) == 0 && tally_slot(unlucky_row(900), 50) == 0
+    check_tally(3_000, 700) { which => unlucky_row(which) }
+}
+
+/// Every one of these groups routes by one end and counts them, or nearly does.
+test "shortcuts: counting routes by where they end changes nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        let (hub, quiet, alone, nobody) = (crowd_id(1), crowd_id(160), crowd_id(170), crowd_id(180))
+        let heard: u64 = 0
+        for text in [
+            // Where they start and end, and which way they're counted.
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet group by end order by n desc, e limit 5",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet group by end order by n, e desc limit 5 offset 2",
+            "select end.name as e, count(*) as n from paths(Link, 2) where start.id = $hub group by end order by e",
+            "select start.id as s, count(*) as n from paths(Link, 2) where end.id = $quiet group by start order by n desc, s",
+            "select start.id as s, count(*) as n from paths(Follow, 2) where end.id = ${crowd_id(110)} group by start order by n desc, s",
+            "select start.id as s, count(*) as n from paths(Follow, 3) where start.id = ${crowd_id(191)} group by start",
+            "select end.id as e, count(*) as n from paths(Met, 2) where start.id = ${crowd_id(3)} group by end order by n desc, e limit 9",
+            "select end.id as e, count(*) as n from paths(Met, 1) where start.id = $alone group by end",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $nobody group by end order by n",
+            "select end.id as e, count(*) as n from paths(Follow, 1) group by end having count(*) > 2 order by n desc, e",
+            "select end.id as e, count(*) as n from reachable(Follow) where start.id = ${crowd_id(191)} group by end order by e limit 40",
+            "select end.id as e, count(*) as n from shortest(Link) where start.id = $quiet group by end order by n desc, e limit 9",
+            // Ends that don't count. Some of these are left to be asked about each route.
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet and end.id != $quiet group by end order by n desc, e limit 5",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet and $hub != end.id and end.id != $quiet group by end order by n desc, e",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $hub and end.id = $quiet group by end",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet and end.id != ${crowd_id(9_999)} group by end order by e limit 5",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet and end != start group by end order by n desc, e",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet and end.n > 1 and end.id != $quiet group by end order by n desc, e",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet and end.id != $quiet and end.n > 1 group by end order by n desc, e",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet and hops = 2 group by end order by n desc, e",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet and first.id != ${crowd_id(1_001)} group by end order by n desc, e",
+            // What's wanted of a group.
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet group by end having not exists(end.friends where id = $quiet) order by n desc, e limit 4",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet group by end having count(*) = 1 and end.n is not null order by n desc, e",
+            "select end.id as e, count(*) as n, count(*) + 1 as m from paths(Link, 2) where start.id = ${crowd_id(3)} group by end order by m desc, n, e limit 6",
+            "select end.id as e, end.n as x from paths(Link, 2) where start.id = ${crowd_id(3)} group by end order by count(*) desc, x, e limit 6",
+            "select distinct count(*) as n from paths(Link, 2) where start.id = $hub group by end order by n",
+            "select end.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet group by end order by n desc limit 0",
+            // Not only a count of rows, or not only one end.
+            "select end.id as e, count(*) as n, sum(hops) as h from paths(Link, 2) where start.id = $quiet group by end order by n desc, e limit 5",
+            "select end.id as e, count(distinct first) as n from paths(Link, 2) where start.id = $quiet group by end order by n desc, e limit 5",
+            "select end.id as e, count(distinct end.boss) as n from paths(Link, 2) where start.id = $quiet group by end order by n desc, e limit 5",
+            "select end.id as e, hops, count(*) as n from paths(Link, 2) where start.id = $quiet group by end, hops order by n desc, e, hops limit 5",
+            "select end.boss.id as e, count(*) as n from paths(Link, 2) where start.id = $quiet group by end.boss order by n desc, e limit 5",
+            // Refused by a group that's too late to be wanted.
+            "select end.id as e, count(*) as n, 0 / (count(*) - 1) as x from paths(Link, 2) where start.id = $quiet group by end order by n desc, e limit 1",
+        ] {
+            let said = all_say(store, text)
+            if said.starts_with("changed 0 ") { heard += 1 } else if !said.starts_with("divide_by_zero") { dbg("$text: $said") }
+            assert said.starts_with("changed 0 ") || said.starts_with("divide_by_zero")
+        }
+        assert heard >= 32
+    }
+}
+
+/// People are only read once it's known that they're wanted, and only their numbers are counted.
+test "shortcuts: counting routes by where they end reads hardly any rows" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let me = crowd_id(2)
+        let text = "select end.name as name, count(*) as n from paths(Link, 2) where start.id = $me and end.id != $me group by end having not exists(end.friends where id = $me) order by n desc, end.id limit 3"
+        let _ = send_watched(store, watch, text, PLENTY, anything)?
+        let rows = rows_of(watch, .Get) + rows_of(watch, .Find)
+        // It goes through 150 people. Ties are sorted by their IDs, so some of those have to be read too.
+        if rows > 160 || rows_of(watch, .Links) > 700 { dbg("$rows rows, ${rows_of(watch, .Links)} links") }
+        assert rows <= 160 && rows_of(watch, .Links) <= 700
+    }
+}
+
+/// A request that has changed something can have routes through rows that are gone.
+test "shortcuts: counting routes by where they end still works after a change" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table Person (name text); create table Link (a references Person, b references Person, between a and b inverse friends);
+            insert into Person set id = ${crowd_id(1)}, name = 'a'; insert into Person set id = ${crowd_id(2)}, name = 'b'; insert into Person set id = ${crowd_id(3)}, name = 'c'; insert into Person set id = ${crowd_id(4)}, name = 'd';
+            insert into Link set id = ${crowd_id(11)}, a = ${crowd_id(1)}, b = ${crowd_id(2)}; insert into Link set id = ${crowd_id(12)}, a = ${crowd_id(3)}, b = ${crowd_id(2)}; insert into Link set id = ${crowd_id(13)}, a = ${crowd_id(3)}, b = ${crowd_id(4)}"
+        let count = "select end.id as e, count(*) as n from paths(Link, 2) where start.id = ${crowd_id(2)} and end.id != ${crowd_id(4)} group by end order by n desc, e"
+        for change in [
+            "insert into Link set id = ${crowd_id(14)}, a = ${crowd_id(1)}, b = ${crowd_id(3)}",
+            "delete from Link where id = ${crowd_id(12)}",
+            "delete from Link where id = ${crowd_id(13)}; delete from Person where id = ${crowd_id(4)}",
+            "delete from Link where id = ${crowd_id(12)}; delete from Link where id = ${crowd_id(13)}; delete from Person where id = ${crowd_id(3)}",
+        ] {
+            let said = both_say_afresh(setup, "$change; $count", Params.new())?
+            if !said.starts_with("changed") { dbg("$change: $said") }
+            assert said.starts_with("changed")
+        }
+    }
+}
