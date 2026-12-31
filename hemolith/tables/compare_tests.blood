@@ -68,8 +68,11 @@ priv fn play_one(op: Op, mut known: hemolith.run.Structure, mut out: str) needs 
             let numbers: Vec<u64> = []
             for id in ids { if (hemolith.run.Rows.number_of(number_of_table(known.schema, table), uid(id)) catch { e => fail read_refusal(e) }) is .Some(n) { numbers.push(n) } }
             let cleared: Vec<hemolith.run.RowAt> = []
-            let removed = hemolith.run.Changes.delete(number_of_table(known.schema, table), numbers, most, hemolith.run.Cutoff {}, mut cleared)?
+            let pointed_from: Vec<u32> = []
+            let removed = hemolith.run.Changes.delete(number_of_table(known.schema, table), numbers, most, hemolith.run.Cutoff {}, mut cleared, mut pointed_from)?
             out.push("removed $removed\n")
+            pointed_from.sort()
+            for t in pointed_from { out.push("still pointed at from table $t\n") }
             let all = names(known.schema) catch { e => fail read_refusal(e) }
             for x in cleared { out.push("cleared ${name_of(all, x.table, x.number)}\n") }
         },

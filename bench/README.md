@@ -17,7 +17,7 @@ You need Linux 6.9 or later with cgroup v2, Docker, Python 3.11 or later, Blood,
 small data.
 
 ```sh
-python3 bench/bench.py COMMIT --out FOLDER                                 # that commit of Hemolith beside Postgres
+python3 bench/bench.py COMMIT --out FOLDER                                 # that commit of Hemolith beside Postgres, each on everything
 python3 bench/bench.py COMMIT --out FOLDER --before results.json           # what changed since an earlier run
 python3 bench/bench.py COMMIT --out FOLDER --db hemolith,postgres,neo4j,sqlite --preset final
 ```
@@ -35,10 +35,15 @@ One run does everything, from nothing to one page:
 **A run uses nothing that an earlier one left.** So if it's stopped, start it again with a new folder. The figures it had by then don't count.
 It works in `FOLDER/work`, with a copy of these tools, and removes that at the end. Leave that folder alone meanwhile.
 
-**With `--before`,** the page has the figures of an earlier run beside the new ones. The other databases then only do three things. They haven't
-changed, so if their figures have, the machine isn't as it was, and the page says so.
+**To compare databases, time them in one run,** without `--before`. Then they all had the same machine, on the same day, with the same settings of these tools.
 
-- **A change only gets a word beside it if it's more than two equal runs were apart:** 20% for reads and 50% for writes.
+**With `--before`,** the page has the figures of an earlier run beside the new ones. **That's for seeing what has changed in Hemolith, and it isn't a comparison of
+databases.** The others then only do three things. They haven't changed, so if their figures have, the machine isn't as it was, and the page says so.
+
+- **A change only gets a word beside it if one figure is more than 1.2 times the other for reads, or 1.5 times for writes.** That's a rule of thumb, and no proof.
+  It comes from one pair of short, equal runs on 31 December 2026. They were up to 15% apart for `order_by_id`, and up to 47% for `insert_order`. Nobody has
+  tried the other workloads twice.
+- **If a request failed, before or now, there's no verdict,** also if that was while it warmed up, because a request that fails can be a quick one.
 - **Only like is compared with like.** If the data, the questions, the time limit, the cores, or another database's version or settings differ, the run
   doesn't start. If Hemolith's own settings or the client differ, the page says so, because those may be what's being tried. If the options of the two
   runs differ, Hemolith can only be timed alone.
@@ -63,8 +68,9 @@ didn't refuse an order that it must refuse), **couldn't do everything**, **has t
 - **A database that isn't loaded, checked and counted without a mistake isn't timed at all.** If it only couldn't answer one kind of question, that one is
   left out.
 - **If a timing fails,** what it was timing has no figure.
-- **A figure is void** if its own run had a wrong answer, a write that got lost, a write that nobody knows the outcome of, or a repeat without any answer,
-  or if it ran out of orders to delete before one whole repeat. Then the page says why, and shows no number. A mistake in our client can do that too.
+- **A figure is void** if its own run had a wrong answer, also while it warmed up, a write that got lost, a write that nobody knows the outcome of, or a repeat
+  without any answer. It's void too if more than one request in a thousand failed, while it was timed or while it warmed up, or if it ran out of orders to delete before one whole repeat. Then the page
+  says why, and shows no number. A mistake in our client can do that too.
 - **A slow request isn't a server that stopped answering.** While timing, a request that's still waiting 30 seconds after its repeat ended is given up
   and counts as failed. The timing goes on if the server answers on another connection. If it doesn't, for another 15 seconds, there's no figure.
 - **Nothing can hang for ever,** and a run that ends or is told to stop leaves no container or program behind. If Docker can't remove one, the run says so and ends with 1.
@@ -108,7 +114,13 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
   3 GB. Both caps are read back from the kernel, and files are dropped from the cache before each start.
 - **Same rules, with one gap.** Unique emails and SKUs, references that must exist, no negative stock, and quantities above zero. Neo4j Community can
   only enforce the unique ones, so its queries check references and stock. Nothing there stops a quantity of zero or less. No workload sends one.
-- **Same safety.** Every database has to flush every commit to disk. We count the flushes with `strace` instead of trusting the settings: there have to be at least as many that worked as commits.
+- **Same safety, as far as we can see.** Every database has to flush every commit to disk. We count the flushes with `strace` instead of trusting the settings:
+  there have to be at least as many that worked as commits. That shows when a database skips saving. It doesn't show which flush belongs to which commit, so
+  others could hide one that's missing. And it doesn't show that nothing is lost in a crash. For Hemolith, other tests in this repository try that.
+- **Same questions for reads.** What a repeat asks depends only on the workload, the number of clients and which repeat it is, and not on how long the
+  database took to warm up. A quicker database gets further down the same list.
+- **Writes are drawn in the same way, but they aren't the same.** The IDs, times and statuses differ, and so does the number of orders that are already there.
+  That's because a faster database has always written more by the time a repeat starts. The page says how many orders there were when each timing began.
 - **Same start.** Each write workload starts from a new copy of the same loaded database. On small it's a full copy. On large that would take too
   long, so the data files are clones, and only the log files are really copied. The first write to a cloned block is slower, and nobody has measured
   by how much. So don't rely on write figures for the large data yet.
@@ -170,10 +182,12 @@ A database that's fast and wrong is no use, so nothing is timed until every answ
 
 1. [oracle.py](oracle.py) works out the right answers from the CSV files alone. It shares no code with the client.
 2. Each database answers every question in the pool, and the oracle marks them. It proves each route step by step.
-3. Every timed answer is compared too. One wrong answer voids that measurement.
-4. After every write run, counts and sums must equal the loaded data plus what the database said it saved. They cover every row, including which
-   product is on each line and how many orders have each status. A sample is read back too. On large, sums over the order lines only cover the new
-   ones, because adding up all 45 million takes Neo4j too long.
+3. Every timed answer is compared too, and those while warming up. One wrong answer voids that measurement. Of a shortest route, only the length and both ends
+   are checked then. Step 2 checks every step.
+4. After every write run, counts and sums must equal the loaded data plus what the database said it saved. They cover every row, including how many orders
+   have each status. The stock of each product is compared too, one by one. So is each new order line, by its order and number: for that we add up a hash of
+   each line. A sample is read back as well. On large, the sums over the order lines only cover the new ones, because adding up all 45
+   million takes Neo4j too long.
 5. Each database must refuse six orders that can't be right, such as one for a product that doesn't exist, and nothing may change.
 
 The tiny data holds the awkward cases: orders and posts that share a time, and friendships made exactly on the date asked about. They're too rare
@@ -191,6 +205,8 @@ tools check for themselves that a program, container or folder is their own befo
 - Speeds, spreads and percentiles all leave out repeats that were thrown away because the machine froze.
 - **`~`** in the first table means don't lean on that number. The reasons are listed under the table.
 - `results.json` has more than the page, such as the 95th and 99th percentiles, the memory each server used, and its settings.
+- **The times are what an app sees,** so the client's own work is in them. Postgres's statements are prepared once, and Hemolith gets the text of the question
+  each time. The page says so for each database.
 - Requests that **failed** are always shown.
 - **The client's cores were full** means that over 80% of them were busy, with the client or with other programs. The database could have gone faster.
 - **Void** means don't use the number. The note says why.
