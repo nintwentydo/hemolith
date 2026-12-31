@@ -52,9 +52,13 @@ priv const MEM_TEXT_AT_ONCE: u64 = 65_536
 priv fn mem_texts_of(schema: hemolith.schema.Schema) -> Vec<MemText> {
     let all: Vec<MemText> = []
     for t in schema.tables() {
+        if t.text_indexes.is_empty() { continue }
+        // Where the field in each slot is. A table can have thousands of fields, and each can have a text index.
+        let places: Vec<Option<u64>> = Vec.filled(t.next_slot.to_u64(), .None)
+        for i in 0..t.fields.len() { places[t.fields[i].slot.to_u64()] = .Some(i) }
         for x in t.text_indexes {
-            let .Some(f) = t.field(x.field) else { continue }
-            all.push(MemText { number: x.number, table: t.number, part: mem_part(f, false), entries: mem_first_words(), looked_at: .Some(0) })
+            let .Some(at) = places.get(x.field.to_u64()) ?? .None else { continue }
+            all.push(MemText { number: x.number, table: t.number, part: mem_part(t.fields[at], false), entries: mem_first_words(), looked_at: .Some(0) })
         }
     }
     all.sort_by { a, b => a.number.cmp(b.number) }

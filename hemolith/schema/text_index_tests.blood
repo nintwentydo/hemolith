@@ -149,4 +149,10 @@ test "saved text indexes that no changes could have made are refused" {
     bad.next_number += 1
     bad.tables[0].text_indexes.push(twice)
     assert why_not_loaded(bad)? == "index_twice text index on Warehouse (name)"
+    // A table that's still to come has only a name and a number.
+    bad = apply(s, [.ExpectTable("Page")], 0)?.schema
+    assert why_not_loaded(bad)? == "loaded"
+    bad.tables[bad.tables.len() - 1].text_indexes.push(TextIndex { number: bad.next_number, name: .None, field: 0 })
+    bad.next_number += 1
+    assert why_not_loaded(bad)? == "impossible a table's version"
 }

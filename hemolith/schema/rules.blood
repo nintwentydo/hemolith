@@ -38,7 +38,7 @@ priv fn check_schema(s: Schema) fails { Error } {
 
 /// Whether this is only a name and a number, kept by `Change.ExpectTable`. A table with anything in it has a version.
 priv fn is_expected(t: Table) -> bool {
-    t.version == 0 && t.next_slot == 0 && t.fields.is_empty() && t.uniques.is_empty() && t.checks.is_empty() && t.indexes.is_empty() && t.ends.is_none() && t.named_by.is_none()
+    t.version == 0 && t.next_slot == 0 && t.fields.is_empty() && t.uniques.is_empty() && t.checks.is_empty() && t.indexes.is_empty() && t.text_indexes.is_empty() && t.ends.is_none() && t.named_by.is_none()
 }
 
 priv fn impossible(what: str) -> Error { about(.Impossible, "", what) }
