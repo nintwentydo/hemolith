@@ -216,12 +216,17 @@ fn notes_now(mut all: Vec<Note>, now: u64) -> (Vec<str>, u64) {
 /// Everything that happened and may not be in the log yet, for a program that's about to end. That includes what [[Engine.trouble]] gave a
 /// moment ago. The server logs one line a second, so it can have left that out. Seeing it twice is better than never.
 pub fn Engine.last_notes(e: Engine) -> Vec<str> {
-    e.notes.with { mut all =>
+    let found = e.notes.with { mut all =>
         let found = [n.text.clone() for n in all]
         all.clear()
         found
     }
+    // Some folders were looked at already, and are still on the list. The next start can't say as well why they stay.
+    e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].why_it_stays is .Some(why) { found.push(it_stays(all[i].number, why)) } } }
+    found
 }
+
+priv fn it_stays(number: u32, why: str) -> str { "The folder databases/$number stays, because $why. No database on the list uses it now." }
 
 /// What's wrong now, and what went wrong a moment ago. `.None` when all is well. What happened and doesn't fit any more comes the next time.
 pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
@@ -425,7 +430,7 @@ fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock
         // Whoever has the turn can be waiting for a slow disk. If every keeper waited too, nobody would look after the databases.
         if !e.turn.try_acquire(1) { return e.try_later(number, left) }
         defer e.turn.release(1)
-        if left is .Some(why) { e.note("The folder databases/$number stays, because $why. No database on the list uses it now.") }
+        if left is .Some(why) { e.note(it_stays(number, why)) }
         // After a failed save, nobody knows which list is on the disk. Leaving this one on it does no harm.
         if !e.is_unsure.load(.Acquire) {
             let next = e.list.with { mut l => l.clone() }

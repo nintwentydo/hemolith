@@ -51,6 +51,23 @@ test "telling: a note that's too long for the others is told by itself" {
     assert listen(mut all) == texts
 }
 
+test "telling: why a folder stays is said at the end if nobody could take it off the list yet, however long the names in it are" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("first")?
+        for i in 0u64..7 { std.sys.Fs.write("/server/databases/1/$i ${"ö".repeat(120)}", [])? }
+        e.remove_database("first")?
+        // Someone else has the turn, and then the server ends.
+        assert e.turn.try_acquire(1)
+        e.finish_removals()
+        e.turn.release(1)
+        let said = e.last_notes()
+        assert said.len() == 1 && said[0].len() < MOST_NOTES_BYTES
+        assert said[0].starts_with("The folder databases/1 stays, because what's still in it may not be the server's: 0 öö") && said[0].contains(" and 2 more. The rest is gone")
+    }
+}
+
 /// The first time can be too soon after the server's last line, and then the server says nothing.
 test "telling: a note is told a second time, however late that is" {
     let all = notes(1, "one")

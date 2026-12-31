@@ -168,7 +168,7 @@ priv fn is_surely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.
 
 /// What's in a folder, for a message.
 priv fn what_is_in(folder: str) -> str needs { std.sys.Fs } fails { Error } {
-    let names = [f.name.clone() for f in std.sys.Fs.list(folder) catch { why => fail disk_error(why) }]
+    let names = [short(f.name) for f in std.sys.Fs.list(folder) catch { why => fail disk_error(why) }]
     names.sort()
     let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
     names.truncate(MOST_NAMES)
@@ -177,6 +177,9 @@ priv fn what_is_in(folder: str) -> str needs { std.sys.Fs } fails { Error } {
 
 /// The most names to say in one message.
 priv const MOST_NAMES: u64 = 5
+
+/// As much of a name as a message has room for. The log only takes the start of a long message.
+priv fn short(name: str) -> str { if name.len() <= 60 { name.clone() } else { "${name[0..name.floor_char_boundary(60)]}..." } }
 
 /// The server only makes plain files in there. A folder or a link with the name of one is someone's.
 priv fn delete_file(path: str) needs { std.sys.Fs } fails { Error } { if is_plain_file(path)? { std.sys.Fs.remove(path) catch { why => fail disk_error(why) } } }
