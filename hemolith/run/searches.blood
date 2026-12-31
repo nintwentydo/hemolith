@@ -220,7 +220,7 @@ priv fn search_refused(e: hemolith.search.Error, typed: str, at: hemolith.query.
     match e.kind {
         .TooManyWords { found } => refusal(.TooManyWords, .Some(at), "This looks for $found different words, and the most is ${hemolith.search.MAX_SEARCH_WORDS}."),
         .SearchTooLong { bytes } => refusal(.TooManyWords, .Some(at), "This is $bytes bytes of text to look for, and the most is ${hemolith.search.MAX_SEARCH_BYTES}."),
-        _ => refusal(.NoWords, .Some(at), "'${shorten(typed)}' has no letters or numbers in it, so there's nothing to look for."),
+        _ => refusal(.NoWords, .Some(at), "${in_quotes(shorten(typed))} has no letters or numbers in it, so there's nothing to look for."),
     }
 }
 

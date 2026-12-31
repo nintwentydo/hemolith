@@ -249,6 +249,9 @@ test "text in a refused search has one pair of quotes" {
             ("insert into Doc set n = 1, spot = '[1, x]'", ": '[1, x]' isn't a vector(2). "),
             // Anything but text gets quotes, because it has none of its own.
             ("select id from Doc where matches(n, 'dog')", "has to be a text field, and 'n' is an int. []"),
+            // This one is found while the request runs, so it shows the text itself and has to write it out again.
+            ("select id from Doc where matches(body, '''')", ": '''' has no letters or numbers in it, so there's nothing to look for. []"),
+            ("select id from Doc where matches(body, '!?')", ": '!?' has no letters or numbers in it, so there's nothing to look for. []"),
             ("select id from Doc where matches(body, null)", ": 'null' is missing, so there are no words to look for. []"),
         ])?
     }
