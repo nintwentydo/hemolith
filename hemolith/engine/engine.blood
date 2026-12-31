@@ -15,7 +15,7 @@
 ///     let keeper = fork { shared.with { e => e.look_after() } }
 ///     // It can wait here for a while, for as long as `e.is_opening()`.
 ///     provide { Databases(shared) } { hemolith.server.serve(settings) }
-///     shared.with { e => e.stop() }
+///     shared.with { e => e.stop(0) }
 ///     Task.join_ok(move keeper)
 /// }
 /// Shared.release_with(move shared) { move e => e.close() }
@@ -66,6 +66,8 @@ pub struct Engine {
     /// Whether the list on the disk could be another one than `list`.
     priv is_unsure: std.sync.Atomic<bool>,
     priv is_stopping: std.sync.Atomic<bool>,
+    /// When it's too late to start clearing one more log.
+    priv clear_until: std.sync.Atomic<u64>,
     /// What went wrong lately, for [[Engine.trouble]].
     priv notes: std.sync.Mutex<Vec<Note>>,
     /// Whether there are more databases since [[Engine.warning]] last looked.
@@ -133,7 +135,7 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
         turn: std.sync.Semaphore.new(1), own: std.sync.Mutex.new(move owns),
         own_tries: std.sync.Mutex.new(OwnTries { tries: Tries { opened_at: std.sys.Clock.now() }, next: .Some(0) }), list: std.sync.Mutex.new(list),
         making: std.sync.Mutex.new([]), prepared: std.sync.Mutex.new(Vec.new_linear<Prepared>()), coming: std.sync.Mutex.new(0),
-        is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false),
+        is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false), clear_until: std.sync.Atomic.new(0),
         notes: std.sync.Mutex.new([]), has_more: std.sync.Atomic.new(true), own_trouble: std.sync.Mutex.new(.None),
     }
     e.fit_places()

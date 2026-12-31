@@ -21,8 +21,8 @@ linear enum Job {
     Finish { number: u32, open: Vec<std.sync.Shared<Opened>>, is_removed: bool },
 }
 
-/// Looks after every database until [[Engine.stop]]. Run it on a few threads, so that one slow disk doesn't hold up the others. The small
-/// database isn't one of them. See [[Engine.look_after_own]].
+/// Looks after every database until [[Engine.stop]], and then clears their logs. Run it on a few threads, so that one slow disk doesn't
+/// hold up the others. The small database isn't one of them. See [[Engine.look_after_own]].
 pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     while !e.is_stopping.load(.Acquire) {
         let now = std.sys.Clock.now()
@@ -40,6 +40,41 @@ pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.
             },
         }
     }
+    e.clear_logs()
+}
+
+/// Moves what's in each database's log into its data file, so that the next start has next to nothing to read. That start would do the
+/// same changes again, and a full log can take minutes.
+///
+/// It's only to save time. **Whether it's done, fails or is cut off in the middle, everything that was answered as saved is safe,** as it is
+/// when a store does this by itself while the server runs. So nobody hears about it if it fails.
+///
+/// Each one has at most a cache full of pages to write, and once it has begun it goes on to the end. So none begins after the time that
+/// [[Engine.stop]] was given.
+///
+/// The small database's log never gets past a few megabytes, so that one is left as it is.
+priv fn Engine.clear_logs(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
+    while std.sys.Clock.now() < e.clear_until.load(.Acquire) {
+        let next: Option<(u32, std.sync.Shared<Opened>)> = e.places.all.with { mut all =>
+            for i in 0..all.len_linear() {
+                if all[i].is_claimed || all[i].is_cleared || all[i].is_removed || all[i].open.len_linear() == 0 { continue }
+                all[i].claim(std.sys.Clock.now())
+                all[i].is_cleared = true
+                return .Some((all[i].number, all[i].open[0].share()))
+            }
+            .None
+        }
+        let .Some((number, open)) = move next else { return }
+        let _ = open.with { o => try clear_log(o) }
+        let_go(move open)
+        e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { all[i].is_claimed = false } } }
+    }
+}
+
+priv fn clear_log(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
+    let s = o.db.open_session()?
+    defer s.close()
+    s.tidy()?
 }
 
 /// Deletes the files of every removed database that nobody is using, for a program that has no keepers.
@@ -58,8 +93,15 @@ pub fn Engine.finish_removals(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     for number in numbers { e.delete_files(number) }
 }
 
-/// Tells every keeper to finish.
-pub fn Engine.stop(e: Engine) { e.is_stopping.store(true, .Release) }
+/// Tells every keeper to finish. No request may be running. Until this time, by the clock, they also clear the logs. See
+/// [[Engine.clear_logs]].
+pub fn Engine.stop(e: Engine, clear_until: u64) {
+    e.clear_until.store(clear_until, .Release)
+    e.is_stopping.store(true, .Release)
+}
+
+/// For someone in a hurry: no more logs are cleared. One that has begun goes on to its end.
+pub fn Engine.stop_clearing(e: Engine) { e.clear_until.store(0, .Release) }
 
 priv fn upkeep(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
     let s = o.db.open_session()?

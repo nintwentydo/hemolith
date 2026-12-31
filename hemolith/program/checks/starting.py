@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The server starts while a disk doesn't answer, and with many databases.
+"""The server starts while a disk doesn't answer, with many databases, and after each way that it can have ended.
 
     python3 hemolith/program/checks/starting.py [--program HEMOLITH] [--only WORDS] [--against OLDER]
 
@@ -11,13 +11,18 @@ The pretend disks are the ones of both.py and hanging.py.
   stopping  One is on such a disk, and SIGTERM comes once the server listens. It ends with an error, and nothing is lost.
   early     The same, and SIGTERM comes before it listens.
   twenty    Twenty databases on good disks, each with a full log to play back. It shows how long the start took and how much memory. With
-            --against it does the same with an older server, takes turns with it, and fails if this one is slower or takes more.
+            --against it does the same with an older server, takes turns with it, and fails if this one is slower or takes more than half
+            as much memory again. Four logs are played back at once, so it does take a little more.
             It also starts where Linux allows only as many open files as the server says it needs.
+  cleared   A server that's told to stop clears its logs, so the next start has much less to do than after a kill. Then the power goes at
+            any moment while it clears them, again and again, and every row has to be there each time.
+  hurry     Its disk is slow. A second SIGTERM means that nobody wants to wait for the logs, so it ends sooner. Every row is there too.
 """
 
 import argparse
 import http.client
 import os
+import random
 import re
 import shutil
 import signal
@@ -191,8 +196,99 @@ def twenty(base, program, against):
     if against:
         (_, took, most), (_, took_before, most_before) = middle["this one"], middle["the older one"]
         need(took <= took_before * 1.05 + 0.005, f"it starts later than before: {said}")
-        need(most <= most_before * 1.05, f"it takes more memory than before: {said}")
+        need(most <= most_before * 1.5, f"it takes far more memory than before: {said}")
     return said
+
+
+def add(server, databases, first, count):
+    """Adds this many small rows to each database, all at the same time."""
+    def one(name):
+        c = server.client(timeout=60)
+        for at in range(first, first + count, 1000):
+            c.ask("; ".join(f"insert into T set n = {n}" for n in range(at, min(at + 1000, first + count))), database=name)
+        c.close()
+    with ThreadPoolExecutor(len(databases)) as pool:
+        list(pool.map(one, databases))
+
+
+def need_rows(server, databases, count, when):
+    c = server.client(timeout=60)
+    for name in databases:
+        got = c.ask("select count(*) as n, sum(n) as total from T", database=name)["rows"]
+        need(got == [[count, count * (count - 1) // 2]], f"{when}, '{name}' has {got} as the number of its rows and their sum, and {count} were saved")
+    c.close()
+
+
+def work_to_open(server):
+    """Starts it, and gives the processor time that it needed until every database could be used. A busy machine doesn't change that much."""
+    server.start()
+    until = time.monotonic() + 60
+    while health(server) != (200, b'{"status":"up"}'):
+        need(time.monotonic() < until, f"a minute after the start, some database still can't be used: {server.log()[-600:]}")
+        time.sleep(0.002)
+    fields = Path(f"/proc/{server.process.pid}/stat").read_text().rpartition(")")[2].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def with_table(program, databases, **more):
+    server = Real(program, databases, cache_mb=32, log_mb=256, **more)
+    server.start()
+    c = server.client()
+    for name in databases:
+        c.ask("create table T (n int unique)", database=name)
+    c.close()
+    return server
+
+
+def cleared(program, rng):
+    databases, rows, cut = ("one", "two", "three", "four"), 20_000, 0
+    with with_table(program, databases, plug=True) as server:
+        add(server, databases, 0, rows)
+        server.pull_plug(rng)
+        after_kill = work_to_open(server)
+        need_rows(server, databases, rows, "after a power cut")
+        add(server, databases, rows, rows)
+        began = time.monotonic()
+        need(server.stop() == 0, "it didn't stop cleanly")
+        took = time.monotonic() - began
+        after_stop = work_to_open(server)
+        need_rows(server, databases, 2 * rows, "after a clean stop")
+        need(after_stop < after_kill / 2, f"a start after a clean stop took {after_stop:.2f} s of processor time, and after a power cut {after_kill:.2f} s")
+        there = 2 * rows
+        for _ in range(10):
+            add(server, databases, there, 5000)
+            there += 5000
+            server.process.send_signal(signal.SIGTERM)
+            time.sleep(rng.uniform(0, took))
+            server.pull_plug(rng)
+            cut += server.process.returncode == -signal.SIGKILL
+            server.start()
+            need_rows(server, databases, there, "after a power cut while it was stopping")
+        need(cut >= 3, f"the power only went {cut} times before it had ended, so this shows too little")
+        need(server.stop() == 0, "it didn't stop cleanly at the end")
+    return f"with {rows} new rows in each of {len(databases)} databases, the next start took {after_stop:.2f} s of processor time after a clean stop, and {after_kill:.2f} s after a power cut. Then the power went {cut} times while it was stopping"
+
+
+def hurry(program, _):
+    databases = tuple(f"d{i}" for i in range(12))
+
+    def one(signals):
+        with with_table(program, databases, slow=(400, "databases/")) as server:
+            add(server, databases, 0, 100)
+            began = time.monotonic()
+            for _ in range(signals):
+                server.process.send_signal(signal.SIGTERM)
+                time.sleep(0.3)
+            code, took = server.process.wait(60), time.monotonic() - began
+            need(code == 0, f"after {signals} signals it ended with {code}: {server.log()[-600:]}")
+            server.start()
+            need_rows(server, databases, 100, f"after {signals} signals")
+            need(server.stop() == 0, "it didn't stop cleanly at the end")
+            return took
+    with ThreadPoolExecutor(2) as pool:
+        calm, hurried = pool.map(one, (1, 2))
+    need(hurried < calm * 0.75, f"it ended {calm:.1f} s after one signal, and {hurried:.1f} s after the first of two, so the second made no difference")
+    return f"it ended {calm:.1f} s after SIGTERM, and {hurried:.1f} s after it with another one"
 
 
 def main():
@@ -200,6 +296,7 @@ def main():
     options.add_argument("--program", help="the server, or it's built first")
     options.add_argument("--only", default="", help="only the ones with this in their name")
     options.add_argument("--against", help="an older server to compare the start with")
+    options.add_argument("--seed", type=int, default=1, help="for when the power goes in `cleared`")
     given = options.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     problems = 0
@@ -216,11 +313,18 @@ def main():
                 if what is not stuck:
                     h.look()
                 return went
-            except (*both.GONE, Refused) as e:
+            except (*both.GONE, Refused, SystemExit) as e:  # The last one is a server that didn't start.
                 raise Bad(f"{type(e).__name__} {e}\n         The server's log ends with: {h.server.log()[-600:]}") from None
             finally:
                 h.close()
-        jobs = [("stuck", lambda: on_disks(stuck)), ("stopping", lambda: on_disks(stopping)), ("early", lambda: on_disks(early))]
+
+        def on_good_disks(what):
+            try:
+                return what(program, random.Random(given.seed))
+            except (*both.GONE, Refused, SystemExit) as e:
+                raise Bad(f"{type(e).__name__} {e}") from None
+        jobs = [("stuck", lambda: on_disks(stuck)), ("stopping", lambda: on_disks(stopping)), ("early", lambda: on_disks(early)),
+                ("cleared", lambda: on_good_disks(cleared)), ("hurry", lambda: on_good_disks(hurry))]
         with ThreadPoolExecutor(3) as pool:
             started = [(name, pool.submit(job)) for name, job in jobs if given.only in name]
             for name, job in started:
@@ -237,7 +341,7 @@ def main():
                 print(f"PROBLEM  twenty: {e}", flush=True)
     if problems:
         sys.exit(f"{problems} problems")
-    print("A disk that doesn't answer only stops the databases that are on it.")
+    print("A disk that doesn't answer only stops the databases that are on it, and every row was there after every start.")
 
 
 if __name__ == "__main__":

@@ -8,13 +8,18 @@ Others follow links, read slowly, or leave in the middle of a request. A manager
 goes to a pipe, as it does in a container.
 
 First the server stays up, and everyone stops for a moment again and again. Each time, nothing is going on and there's about as much
-data as before, so there should be about as many open files, threads, memory and disk space as before. Then come the kills.
+data as before, so there should be about as many open files, threads, memory and disk space as before. If something seems to grow, it goes
+on for longer to be sure. Then the server is killed or stopped again and again, always while somebody waits for a write, and what it uses
+is compared after every start too.
 
 What has to be true throughout:
 
-  - Each client's rows are exactly what its answers said. A write that got no answer is sent again with its ID, and happens once.
-  - An order's total is always the sum of its lines, in every answer, whoever changes them meanwhile.
+  - Each client's rows are exactly what its answers said, with every field. A write that got no answer is there whole or not at all. Then
+    it's sent again with its ID, and happens once.
+  - A purchase's total is always the sum of its lines, in every answer, whoever changes them meanwhile.
   - A deleted customer's purchases and lines are gone. `changed` only counts the customer.
+  - The users, roles and databases are the ones whose changes were answered. Only the last change can be either way after a kill.
+  - Nobody loses a connection or is refused, except while the server is being stopped.
   - The server says nothing odd, and it doesn't end by itself.
 """
 
@@ -24,10 +29,12 @@ import http.client
 import json
 import os
 import random
+import re
 import signal
 import socket
 import statistics
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -44,9 +51,12 @@ create table Road (number int unique, origin references Place inverse ways_out o
 create index on Customer (region)
 """
 PLACES = 40
+TOTALS = "select number, total, sum(quantity from lines) as there from Purchase"
+REGIONS = "select purchase.customer.region, sum(quantity) as n from Line group by purchase.customer.region"
+PATIENCE = 60  # Seconds. The server gives up on a request after 30, and may need a moment to say so.
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
-# A quiet server may still have this much more than it had before. Anything that grows gets past it sooner or later.
-SPARE = {"files": 0, "threads": 0, "memory MB": 4, "log files MB": 16, "data files MB": 16, "databases": 0}
+# How much more a quiet server may have than it had before, and for how much of what it had. Anything that grows gets past it sooner or later.
+SPARE = {"files": (1, 0), "threads": (1, 0), "memory MB": (12, 0.05), "log files MB": (16, 0), "data files MB": (16, 0)}
 
 problems, problems_lock = [], threading.Lock()
 
@@ -124,7 +134,7 @@ class Person:
 
     def __init__(self, everyone, name, seed):
         self.all, self.name, self.random, self.counts = everyone, name, random.Random(f"{seed}/{name}"), collections.Counter()
-        self.client = None
+        self.client, self.life, self.ready = None, None, None  # `ready` is the last start after which it had checked what's there
 
     def run(self):
         pause = self.all.pause
@@ -132,10 +142,16 @@ class Person:
             pause.working += 1
         try:
             while pause.step():
+                now = self.all.life
+                if now % 2:
+                    time.sleep(0.01)  # The server is on its way out, or not there yet.
+                    continue
                 try:
-                    if self.client is None:
-                        self.client = self.all.server.client()
+                    if self.client is None or self.life != now:
+                        self.hang_up()
+                        self.life, self.client = now, self.all.server.client(timeout=PATIENCE)
                         self.back()
+                        self.ready = now
                     self.work()
                 except GONE as e:
                     self.lost(e)
@@ -152,11 +168,12 @@ class Person:
                 pause.lock.notify_all()
 
     def lost(self, why):
+        """The only good reason is that the server has been stopped since this client connected."""
         self.hang_up()
         self.counts["cut off"] += 1
-        if not self.all.is_killing:
+        if self.all.life == self.life:
             problem(f"{self.name}: no answer, and nobody stopped the server: {type(why).__name__} {why}\n         {self.all.machine.story()}")
-        time.sleep(0.02)
+            time.sleep(0.2)
 
     def hang_up(self):
         if self.client:
@@ -167,6 +184,41 @@ class Person:
         pass
 
 
+class Rows:
+    """What one seller has: every row, with every field, apart from totals. A total is always worked out from the lines."""
+
+    def __init__(self):
+        self.customers, self.purchases, self.lines = {}, {}, {}  # number -> (region, pad), its customer, (purchase, quantity, pad)
+
+    def copy(self):
+        new = Rows()
+        new.customers, new.purchases, new.lines = map(dict, (self.customers, self.purchases, self.lines))
+        return new
+
+    def of(self, customer):
+        return [p for p, c in self.purchases.items() if c == customer]
+
+    def lines_of(self, purchase):
+        return [n for n, (p, _, _) in self.lines.items() if p == purchase]
+
+    def remove(self, customer):
+        gone = set(self.of(customer))
+        del self.customers[customer]
+        self.purchases = {p: c for p, c in self.purchases.items() if p not in gone}
+        self.lines = {n: line for n, line in self.lines.items() if line[0] not in gone}
+
+    def everything(self):
+        """As the server should give it."""
+        totals = collections.Counter()
+        for p, quantity, _ in self.lines.values():
+            totals[p] += quantity
+        return (sorted([c, region, pad] for c, (region, pad) in self.customers.items()), sorted([p, c, totals[p]] for p, c in self.purchases.items()),
+                sorted([n, *line] for n, line in self.lines.items()))
+
+    def __len__(self):
+        return len(self.customers) + len(self.purchases) + len(self.lines)
+
+
 class Seller(Person):
     """Has customers of its own, that nobody else changes. So it knows every row."""
 
@@ -174,9 +226,9 @@ class Seller(Person):
 
     def __init__(self, everyone, i, seed):
         super().__init__(everyone, f"seller {i}", seed)
-        self.i, self.next = i, 0
-        self.customers = {}  # number -> {purchase: {line: quantity}}
-        self.pending = None  # the body of a write that got no answer, how many rows it changes, and the customers after it
+        self.i, self.next, self.rows = i, 0, Rows()
+        self.pending = None  # the body of a write that got no answer yet, how many rows it changes, and all rows after it
+        self.is_first = True  # nobody has tried that write yet
 
     def number(self):
         self.next += 1
@@ -186,77 +238,108 @@ class Seller(Person):
         body = {"database": "shop", "query": query, "parameters": parameters}
         if has_id:
             body["write_id"] = uuid7()
-        self.pending = json.dumps(body), changed, after
-        self.settle(self.random.random() < 0.1 and has_id)
-
-    def settle(self, leaves=False):
-        body, changed, after = self.pending
-        if leaves:
-            leave(self.all.server, self.client.login, body, self.random.choice((0, 0.001, 0.01)))
+        self.pending, self.is_first = (json.dumps(body), changed, after), True
+        if has_id and self.random.random() < 0.1:
+            self.is_first = False
+            leave(self.all.server, self.client.login, self.pending[0], self.random.choice((0, 0.001, 0.01)))
             self.counts["left, and sent it again"] += 1
+        self.settle()
+
+    def settle(self):
+        body, changed, after = self.pending
+        was_first, self.is_first = self.is_first, False
         status, got = self.client.send(body)
         answer = json.loads(got)
-        if status != 200:
-            if answer["error"]["code"] in ("stopping", "too_busy"):
-                raise ConnectionError(answer["error"]["code"])
-            raise Refused(status, answer["error"])
-        if answer["changed"] != changed:
+        if "error" in answer:
+            e = Refused(status, answer["error"])
+            if was_first and e.maybe_done is False:
+                self.pending = None  # It changed nothing, so the next look mustn't find any of it.
+                self.counts["refused, so it isn't there"] += 1
+            raise e
+        if status != 200 or list(answer)[-1] != "complete" or answer["complete"] is not True:
+            problem(f"{self.name}: a {status} that isn't whole: {got[-200:]}")
+        if type(answer["changed"]) is not int or answer["changed"] != changed:
             problem(f"{self.name}: it says it changed {answer['changed']} rows, and it's {changed}: {body[:300]}")
-        self.customers, self.pending = after, None
+        self.rows, self.pending = after, None
 
     def back(self):
+        """After a start. If a write got no answer, it's there whole or not at all, and sending it again makes sure that it's there."""
         if self.pending:
-            self.settle()
+            body, _, after = self.pending
+            was_saved = self.compare(after) is after
+            if was_saved and "write_id" not in body:
+                self.rows, self.pending = after, None
+            else:
+                self.settle()
             self.counts["settled after a kill"] += 1
         self.compare()
 
-    def compare(self):
-        rows = self.client.ask("select purchase.customer.number as c, purchase.number as p, number, quantity from Line where number >= $a and number < $b",
-                               {"a": self.i * 10_000_000, "b": (self.i + 1) * 10_000_000})["rows"]
-        want = sorted([c, p, n, q] for c, purchases in self.customers.items() for p, lines in purchases.items() for n, q in lines.items())
-        if sorted(rows) != want:
-            problem(f"{self.name}: it should have {len(want)} lines, and {len(rows)} are there. Only one of them has {[r for r in sorted(rows) if r not in want][:3]} or {[r for r in want if r not in rows][:3]}")
+    def there(self):
+        mine = {"a": self.i * 10_000_000, "b": (self.i + 1) * 10_000_000}
+        return tuple(sorted(self.client.ask(f"select {fields} where number >= $a and number < $b", mine)["rows"])
+                     for fields in ("number, region, pad from Customer", "number, customer.number as c, total from Purchase", "number, purchase.number as p, quantity, pad from Line"))
+
+    def compare(self, other=None):
+        """Which it is: the rows it knows, or the other ones that they could be."""
+        there = self.there()
         self.counts["compared"] += 1
+        for rows in (self.rows, other):
+            if rows is not None and there == rows.everything():
+                return rows
+        want = self.rows.everything()
+        for table, mine, theirs in zip(("customers", "purchases", "lines"), want, there):
+            if mine != theirs:
+                short = lambda rows: [[f[:20] if isinstance(f, str) else f for f in row] for row in rows][:3]
+                problem(f"{self.name}: it should have {len(mine)} {table}, and {len(theirs)} are there. Only one of them has {short([r for r in theirs if r not in mine])} or {short([r for r in mine if r not in theirs])}"
+                        + (", and a write that got no answer doesn't explain it" if other else ""))
+        return None
 
     def work(self):
         r = self.random
         kind = r.random()
         has_id = self.all.is_killing or r.random() < self.all.ids
-        now = {c: {p: dict(lines) for p, lines in purchases.items()} for c, purchases in self.customers.items()}
+        now = self.rows.copy()
         if kind < 0.1:
-            return self.compare()
-        if not now or len(now) < self.MOST and kind < 0.35:
-            c = self.number()
-            query, given, now[c] = ["insert into Customer set number = $c, region = $region, pad = $pad"], {"c": c, "region": r.choice(("north", "south")), "pad": "p" * r.choice((0, 30, 3000))}, {}
+            self.compare()
+            return
+        if not now.customers or len(now.customers) < self.MOST and kind < 0.35:
+            c, region, pad = self.number(), r.choice(("north", "south")), "p" * r.choice((0, 30, 3000))
+            now.customers[c] = region, pad
+            query = ["insert into Customer set number = $c, region = $region, pad = $pad"]
             for _ in range(r.randint(1, 4)):
                 p = self.number()
-                now[c][p] = {self.number(): r.randint(1, 9) for _ in range(r.randint(1, 5))}
-                query.append(f"insert into Purchase set number = {p}, customer = one(Customer where number = $c), total = {sum(now[c][p].values())}")
-                query += [f"insert into Line set number = {n}, quantity = {q}, pad = '{'l' * r.choice((0, 10, 600))}', purchase = one(Purchase where number = {p})" for n, q in now[c][p].items()]
-            self.write("; ".join(query), given, len(query), now, has_id)
+                now.purchases[p] = c
+                lines = {self.number(): (p, r.randint(1, 9), "l" * r.choice((0, 10, 600))) for _ in range(r.randint(0, 5))}
+                now.lines.update(lines)
+                query.append(f"insert into Purchase set number = {p}, customer = one(Customer where number = $c), total = {sum(q for _, q, _ in lines.values())}")
+                query += [f"insert into Line set number = {n}, quantity = {q}, pad = '{text}', purchase = one(Purchase where number = {p})" for n, (_, q, text) in lines.items()]
+            self.write("; ".join(query), {"c": c, "region": region, "pad": pad}, len(query), now, has_id)
             self.counts["added"] += 1
             return
-        c = r.choice(list(now))
-        if kind < 0.55 or len(now) >= self.MOST:
-            del now[c]
+        c = r.choice(list(now.customers))
+        if kind < 0.55 or len(now.customers) >= self.MOST:
+            if r.random() < 0.3:
+                self.compare()  # because afterwards nobody can see whether something was missing
+            now.remove(c)
             self.write("delete from Customer where number = $c", {"c": c}, 1, now, has_id)
             self.counts["deleted"] += 1
             return
-        p = r.choice(list(now[c]))
-        n = r.choice(list(now[c][p])) if now[c][p] else None
-        if n is None:
+        p = r.choice(now.of(c))
+        if not now.lines_of(p):
             return
-        if kind < 0.65 and len(now[c]) > 1:
-            other = r.choice([o for o in now[c] if o != p])
-            q = now[c][other][n] = now[c][p].pop(n)
+        n = r.choice(now.lines_of(p))
+        _, q, pad = now.lines[n]
+        if kind < 0.65 and len(now.of(c)) > 1:
+            other = r.choice([o for o in now.of(c) if o != p])
+            now.lines[n] = other, q, pad
             self.write("update Line set purchase = one(Purchase where number = $to) where number = $n; update Purchase set total = total - $q where number = $from; update Purchase set total = total + $q where number = $to",
                        {"n": n, "from": p, "to": other, "q": q}, 3, now, has_id)
             self.counts["moved"] += 1
             return
-        more = r.randint(1, 5)
-        now[c][p][n] += more
+        more, pad = r.randint(1, 5), "c" * r.choice((0, 50, 2000))
+        now.lines[n] = p, q + more, pad
         self.write("update Line set quantity = quantity + $more, pad = $pad where number = $n; update Purchase set total = total + $more where number = $p",
-                   {"n": n, "p": p, "more": more, "pad": "c" * r.choice((0, 50, 2000))}, 2, now, has_id)
+                   {"n": n, "p": p, "more": more, "pad": pad}, 2, now, has_id)
         self.counts["changed"] += 1
 
 
@@ -272,14 +355,14 @@ class Reader(Person):
         r, ask = self.random, self.client.ask
         kind = r.random()
         if kind < 0.4:
-            for number, total, there in ask("select number, total, sum(quantity from lines) as there from Purchase")["rows"]:
+            for number, total, there in ask(TOTALS)["rows"]:
                 if total != there:
                     problem(f"{self.name}: purchase {number} has a total of {total}, and its lines add up to {there}")
         elif kind < 0.6:
-            # Line by line through two links, and straight from the purchases, in one request and so at one moment. A sum of no rows is 0.
-            by_line = {region: n for region, n in ask("select purchase.customer.region, sum(quantity) as n from Line group by purchase.customer.region")["rows"]}
-            if not by_line.keys() <= {"north", "south"}:
-                problem(f"{self.name}: lines lead to these regions: {by_line}")
+            # What the sums have to be is only known when everyone stops. See `whole`.
+            rows = ask(REGIONS)["rows"]
+            if len({region for region, _ in rows}) != len(rows) or not {region for region, _ in rows} <= {"north", "south"}:
+                problem(f"{self.name}: lines lead to these regions: {rows}")
         else:
             start = r.randrange(PLACES)
             # Two roads leave each place. Three steps from anywhere, no road can come twice, so there are 2 * 2 * 2 ways.
@@ -294,7 +377,7 @@ class Slow(Person):
 
     def work(self):
         r = self.random
-        body = json.dumps({"database": "shop", "query": "select start.number, list(number from edges) as route from paths(Road, 10)", "time_limit_ms": 4000})
+        body = json.dumps({"database": "shop", "query": "select start.number, list(number from edges) as route from paths(Road, 10)", "time_limit_ms": 30_000})
         s = socket.create_connection(("127.0.0.1", self.all.server.port), timeout=60)
         with s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
@@ -306,60 +389,122 @@ class Slow(Person):
                 s.sendall(head + body.encode()[:r.randrange(len(body))])
             else:
                 s.sendall(head + body.encode())
-                until = time.monotonic() + r.choice((0.1, 1, 3))
-                while time.monotonic() < until and s.recv(1000):
+                got = b""
+                while b'"rows":[[' not in got and (more := s.recv(1000)):
+                    got += more
+                if b'"rows":[[' not in got:
+                    if b'"stopping"' not in got and got[:13] != b"HTTP/1.1 200 "[:len(got)]:
+                        problem(f"{self.name}: this isn't the start of an answer with rows: {got[:300]}")
+                    raise ConnectionError(f"only this came: {got[:300]}")
+                before, until = self.all.commits(), time.monotonic() + r.choice((0.1, 1, 3))
+                while time.monotonic() < until:
+                    # All of it is several megabytes, so it can't have ended yet.
+                    if not s.recv(1000):
+                        raise ConnectionError("the answer ended early")
                     time.sleep(0.01)
+                kind = 3 if self.all.commits() > before else 4
             time.sleep(r.random() * 0.1)
-        self.counts[("half a head", "half a body", "slow", "slow")[kind]] += 1
+        self.counts[("half a head", "half a body", "", "slow while others write", "slow")[kind]] += 1
 
 
 class Manager(Person):
     """Makes and removes users, roles and databases. Everything of its own has a name that starts with `t`."""
 
+    KINDS = ("user", "role", "database")
+
     def __init__(self, everyone, seed):
         super().__init__(everyone, "manager", seed)
-        self.made = 0
+        self.made, self.has, self.doing = 0, {kind: set() for kind in self.KINDS}, None
+        # Each role, user and database whose permissions, roles or rows were answered as saved. And the names that were there from the start.
+        self.filled, self.others = set(), None
+
+    def do(self, verb, kind, name, **more):
+        """Makes or removes something, and remembers it. Until there's an answer, it could be either way."""
+        self.doing = kind, name
+        try:
+            answer = self.client.manage(f"{verb}_{kind}", **{kind: name}, **more)
+        except Refused as e:
+            if e.maybe_done is False:
+                self.doing = None
+            raise
+        (self.has[kind].add if verb == "create" else self.has[kind].remove)(name)
+        self.filled.discard((kind, name))
+        self.doing = None
+        return answer
+
+    def there(self):
+        lists = {kind: [x if isinstance(x, dict) else {"name": x} for x in self.client.manage(f"list_{kind}s")[f"{kind}s"]] for kind in self.KINDS}
+        for kind, inside in (("role", "permissions"), ("user", "roles")):
+            for x in lists[kind]:
+                if (kind, x["name"]) in self.filled and len(x[inside]) != 1:
+                    problem(f"{self.name}: the {inside} of {x['name']} were saved, and now they're {x[inside]}")
+        names = {kind: [x["name"] for x in all_of] for kind, all_of in lists.items()}
+        others = {kind: sorted(name for name in all_of if not name.startswith("t")) for kind, all_of in names.items()}
+        self.others = self.others or others
+        if others != self.others or any(len(set(all_of)) != len(all_of) for all_of in names.values()):
+            problem(f"{self.name}: at first the lists had {self.others}, and now they have {names}")
+        return {kind: {name for name in all_of if name.startswith("t")} for kind, all_of in names.items()}
+
+    def compare(self):
+        there = self.there()
+        for kind in self.KINDS:
+            wrong = there[kind] ^ self.has[kind]
+            if self.doing and self.doing[0] == kind:
+                wrong.discard(self.doing[1])
+            if wrong:
+                problem(f"{self.name}: by the answers it got, these are the {kind}s: {sorted(self.has[kind])}. And these are there: {sorted(there[kind])}")
+        self.counts["lists compared"] += 1
+        self.has, self.doing = there, None
 
     def back(self):
-        for user in self.client.manage("list_users")["users"]:
-            name = user["name"] if isinstance(user, dict) else user
-            if name.startswith("t"):
-                self.client.manage("remove_user", user=name)
-        for role in self.client.manage("list_roles")["roles"]:
-            name = role["name"] if isinstance(role, dict) else role
-            if name.startswith("t"):
-                self.client.manage("remove_role", role=name)
-        for name in self.client.manage("list_databases")["databases"]:
-            if name.startswith("t"):
-                self.client.manage("remove_database", database=name)
+        self.compare()
+        for name in sorted(self.has["database"]):
+            if ("database", name) in self.filled:
+                self.look_inside(name)
+        for kind in self.KINDS:
+            for name in sorted(self.has[kind]):
+                self.do("remove", kind, name)
+
+    def look_inside(self, base):
+        if (rows := self.client.ask("select n from T", database=base)["rows"]) != [[1]]:
+            problem(f"{self.name}: the only row of {base} is {rows}")
 
     def work(self):
         self.made += 1
         manage, n = self.client.manage, self.made
         role, user, base = f"tr{n}", f"tu{n}", f"td{n}"
-        manage("create_role", role=role)
+        self.do("create", "role", role)
         manage("grant", role=role, permissions=[{"allow": "read", "database": "shop", "all_tables": True}])
-        password = manage("create_user", user=user)["password"]
+        self.filled.add(("role", role))
+        password = self.do("create", "user", user)["password"]
         manage("give_role", user=user, role=role)
+        self.filled.add(("user", user))
         self.all.server.passwords[user] = password
-        theirs = self.all.server.client(user)
+        theirs = self.all.server.client(user, timeout=PATIENCE)
         try:
             theirs.ask("select count(*) as n from Customer")
             try:
-                theirs.ask("delete from Customer")
+                theirs.ask("delete from Customer where true")
                 problem("a user who may only read deleted every customer")
             except Refused as e:
                 if e.code == "stopping":
                     raise
+                if (e.status, e.code) != (403, "missing_permission"):
+                    problem(f"a user who may only read tried to delete every customer, and that was refused with {e}")
         finally:
             theirs.close()
+            del self.all.server.passwords[user]
         if self.random.random() < 0.3:
-            manage("create_database", database=base)
+            self.do("create", "database", base)
             self.client.ask("create table T (n int); insert into T set n = 1", database=base)
-            manage("remove_database", database=base)
+            self.filled.add(("database", base))
+            self.look_inside(base)
+            self.do("remove", "database", base)
             self.counts["databases"] += 1
-        manage("remove_user", user=user)
-        manage("remove_role", role=role)
+        if self.random.random() < 0.2:
+            self.compare()
+        self.do("remove", "user", user)
+        self.do("remove", "role", role)
         self.counts["users"] += 1
         time.sleep(0.02)
 
@@ -376,41 +521,135 @@ def look(server):
     number = lambda name: int(status.split(f"{name}:")[1].split()[0])
     sizes = collections.Counter()
     for path in server.data.rglob("*"):
-        if path.is_file():
-            sizes["log" if path.name.startswith("log") else "data"] += path.stat().st_blocks * 512
+        try:
+            if path.is_file():
+                sizes["log" if path.name.startswith("log") else "data"] += path.stat().st_blocks * 512
+        except FileNotFoundError:
+            pass  # A removed database's files go bit by bit.
     return {"files": sum(found.values()), "threads": number("Threads"), "memory MB": number("VmRSS") / 1024, "log files MB": sizes["log"] / 1e6, "data files MB": sizes["data"] / 1e6,
             "databases": len(list((server.data / "databases").iterdir()))}, found
 
 
 def growing(looks):
-    """What's still growing, after the first third. That's when even the least of the last looks is more than the most of those before."""
-    if len(looks) < 6:
-        return []
+    """What's still growing, once a server has got used to its work, which the first third is for. The rest is in three parts. Something
+    grows if the last part has more than the one before it, and clearly more than the first. The middle one of each part counts, so that a
+    single odd look doesn't."""
     rest = looks[len(looks) // 3:]
-    before, after = rest[:len(rest) // 2], rest[len(rest) // 2:]
-    return [f"{what}: {', '.join(f'{one[what]:.0f}' for one in looks)}" for what, spare in SPARE.items() if min(one[what] for one in after) > max(one[what] for one in before) + spare]
+    third = len(rest) // 3
+    if not third:
+        return []
+    found = []
+    for what, (spare, part) in SPARE.items():
+        first, middle, last = (statistics.median(look[what] for look in some) for some in (rest[:third], rest[third:-third], rest[-third:]))
+        if last > middle and last - first > max(spare, part * first):
+            found.append(f"{what}: {', '.join(f'{one[what]:.0f}' for one in looks)}")
+    return found
 
 
 def quiet(server, people):
-    """Waits until the server is done with everything that was under way. Nobody has a connection then."""
+    """Waits until the server is done with everything that was under way. Nobody has a connection then, and only `shop` is left."""
     for p in people:
         p.hang_up()
     until = time.monotonic() + 30
-    while time.monotonic() < until:
-        time.sleep(0.5)
+    while True:
+        time.sleep(0.3)
         now, found = look(server)
-        if not found["socket"] > 1 and now["databases"] <= 2:
-            break
-    return now, found
+        if found["socket"] <= 1 and now["databases"] == 1:
+            return now, found
+        if time.monotonic() > until:
+            problem(f"30 seconds after everyone stopped, the server still has {found['socket']} sockets and the folders of {now['databases']} databases")
+            return now, found
+
+
+def whole(server, sellers):
+    """When everyone has stopped: whether all rows together are the sellers' rows, and lead where they should."""
+    c, sums = server.client(timeout=PATIENCE), collections.Counter()
+    for s in sellers:
+        for p, quantity, _ in s.rows.lines.values():
+            sums[s.rows.customers[s.rows.purchases[p]][0]] += quantity
+    for table in ("Customer", "Purchase", "Line"):
+        there, want = c.value(f"select count(*) as n from {table}"), sum(len(getattr(s.rows, table.lower() + "s")) for s in sellers)
+        if there != want:
+            problem(f"there are {there} rows in {table}, and every client's together are {want}")
+    if sorted(there := c.ask(REGIONS)["rows"]) != sorted(map(list, sums.items())):
+        problem(f"the lines of each region add up to {there}, and it should be {dict(sums)}")
+    if sorted(there := c.ask(TOTALS)["rows"]) != (want := sorted([p, total, total] for s in sellers for p, _, total in s.rows.everything()[1])):
+        problem(f"the purchases have these totals: {sorted(there)[:5]}, and it should be {want[:5]}")
+    # Nobody ever changes the places and roads.
+    if sorted(c.ask("select number from Place")["rows"]) != [[i] for i in range(PLACES)]:
+        problem("some of the places are gone, or not what they were")
+    if sorted(c.ask("select number, origin.number as a, destination.number as b from Road")["rows"]) != [[i * 2 + k, i, (i + 1 + k) % PLACES] for i in range(PLACES) for k in (0, 1)]:
+        problem("some of the roads are gone, or not what they were")
+    c.close()
+
+
+class Piped(Real):
+    """A server whose log goes through a pipe, and that has only stopped once all of the log has been read."""
+
+    def __init__(self, *given, **more):
+        super().__init__(*given, **more)
+        self.pipe, self.read = True, set()
+
+    def follow(self, pipe, path):
+        super().follow(pipe, path)
+        os.close(pipe)
+        self.read.add(path)
+
+    def stop(self, *given, **more):
+        code = super().stop(*given, **more)
+        until = time.monotonic() + 30
+        while self.log_path not in self.read:
+            if time.monotonic() > until:
+                raise SystemExit("PROBLEM  the server has ended, and its log hasn't")
+            time.sleep(0.01)
+        return code
 
 
 class Everyone:
     def __init__(self, server, given, seed):
         self.server, self.ids, self.pause, self.is_killing, self.machine = server, given.ids, Pause(), False, Machine(server)
+        self.life = 0  # It's odd from just before the server is told to end until it has started again.
         self.machine.start()
         self.sellers = [Seller(self, i + 1, seed) for i in range(given.clients)]
         self.people = [*self.sellers, *(Reader(self, f"reader {i}", seed) for i in range(3)), *(Slow(self, f"slow {i}", seed) for i in range(4)), Manager(self, seed)]
-        self.threads = [threading.Thread(target=p.run) for p in self.people]
+        self.threads = [threading.Thread(target=p.run, daemon=True) for p in self.people]
+
+    def commits(self):
+        return sum(s.counts["added"] + s.counts["deleted"] + s.counts["changed"] + s.counts["moved"] for s in self.sellers)
+
+    def rest(self):
+        """Lets everyone stop, looks at the server, and lets them go on."""
+        manager, until = self.people[-1], time.monotonic() + 60
+        while manager.ready != self.life and time.monotonic() < until and self.server.alive():
+            time.sleep(0.02)  # Nobody else can remove the databases that it had when the server ended.
+        self.pause.stop_all()
+        now, found = quiet(self.server, self.people)
+        if not any(s.pending for s in self.sellers):
+            whole(self.server, self.sellers)
+        self.pause.go_on()
+        return now, found
+
+    def end_server(self, how):
+        """Ends it while somebody waits for a write, and starts it again."""
+        until = time.monotonic() + 10
+        while not any(s.pending for s in self.sellers) and time.monotonic() < until:
+            pass
+        self.life += 1
+        if not self.server.alive():
+            problem(f"the server had ended by itself, with {self.server.process.returncode}: {self.server.log()[-300:]}")
+        code = self.server.stop(how)
+        if code != (0 if how == signal.SIGTERM else -how):
+            problem(f"{how.name} ended it with {code}: {self.server.log()[-300:]}")
+        self.say_odd_lines()
+        self.server.start()
+        self.life += 1
+
+    def say_odd_lines(self):
+        log = self.server.log()
+        for line in self.server.odd_lines() + re.findall(r"^.* request=.* status=500 .*$", log, re.M):
+            problem(f"the server said: {line}")
+        if self.server.process.returncode == 0 and not log.endswith("\n"):
+            problem(f"the server's last words were cut off: {log[-300:]}")
 
 
 def main():
@@ -426,80 +665,88 @@ def main():
     options.add_argument("--seed", type=int, default=None)
     given = options.parse_args()
     seed = given.seed if given.seed is not None else random.randrange(10 ** 9)
-    rng = random.Random(seed)
-    program = given.program or build()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     print(f"seed {seed}", flush=True)
-    started = time.monotonic()
     if given.preload:
         os.environ["LD_PRELOAD"] = given.preload  # for the commands that make the folder and the database
-    with Real(program, ("shop",), cache_mb=8, log_mb=given.log_mb) as server:
-        server.pipe = True
-        server.env = {"LD_PRELOAD": given.preload} if given.preload else {}
-        server.start()
-        c = server.client()
-        c.ask(STRUCTURE)
-        c.ask("; ".join(f"insert into Place set number = {i}" for i in range(PLACES)))
-        c.ask("; ".join(f"insert into Road set number = {i * 2 + k}, origin = one(Place where number = {i}), destination = one(Place where number = {(i + 1 + k) % PLACES})" for i in range(PLACES) for k in (0, 1)))
-        c.close()
-        all_of_them = Everyone(server, given, seed)
-        for t in all_of_them.threads:
-            t.start()
-        looks, last = [], None
-        for i in range(given.rounds):
-            time.sleep(given.seconds / given.rounds)
-            if not server.alive() or len(problems) >= 20:
-                break
-            all_of_them.pause.stop_all()
-            now, last = quiet(server, all_of_them.people)
-            looks.append(now)
-            print(f"  quiet {i + 1}: " + ", ".join(f"{k} {v:.0f}" for k, v in now.items()) + f", rows {sum(1 + len(p) + sum(map(len, p.values())) for s in all_of_them.sellers for p in s.customers.values())}", flush=True)
-            all_of_them.pause.go_on()
-        for text in growing(looks):
-            problem(f"still growing: {text}. Open now: {dict(last.most_common(6))}")
-        all_of_them.is_killing = True
-        for _ in range(given.kills):
-            time.sleep(0.3 + 2 * rng.random())
-            if not server.alive():
-                break
-            if rng.random() < 0.25:
-                if (code := server.stop()) != 0:
-                    problem(f"SIGTERM ended it with {code}: {server.log()[-300:]}")
-            else:
-                server.stop(signal.SIGKILL)
-            for line in server.odd_lines():
-                problem(f"the server said: {line}")
-            server.start()
-        if not server.alive():
-            problem(f"the server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
-        time.sleep(1)
-        all_of_them.pause.finish()
-        for t in all_of_them.threads:
-            t.join(120)
-            if t.is_alive():
-                raise SystemExit("PROBLEM  someone is still waiting, two minutes after the end")
-        if server.alive():
-            c = server.client()
-            for s in all_of_them.sellers:
-                s.client = c
-                s.back()
-            there = sum(sum(map(len, p.values())) for s in all_of_them.sellers for p in s.customers.values())
-            if (n := c.value("select count(*) as n from Line")) != there:
-                problem(f"there are {n} lines, and every client's together are {there}")
-            c.close()
-            for line in server.odd_lines():
-                problem(f"the server said: {line}")
-            if server.stop() != 0:
-                problem(f"it didn't stop cleanly: {server.log()[-300:]}")
-        counts = sum((p.counts for p in all_of_them.people), collections.Counter())
-        print("  " + ", ".join(f"{k}: {n}" for k, n in sorted(counts.items())))
-        for what in ("added", "deleted", "changed", "moved", "read", "slow", "half a body", "users", "databases", "left, and sent it again") + (("cut off", "settled after a kill") if given.kills > 3 else ()):
-            if not counts[what]:
-                problem(f"'{what}' never happened, so this shows less than it says")
-        if len(looks) < 6:
-            problem("there were too few quiet moments to see anything grow")
+    with tempfile.TemporaryDirectory(prefix="hemolith-long-", dir=os.environ.get("CHECK_FOLDER")) as base:
+        os.environ["CHECK_FOLDER"] = base  # The server's folder goes with this one, even if setting it up fails.
+        program = given.program or build(into=base)
+        started = time.monotonic()
+        with Piped(program, ("shop",), cache_mb=8, log_mb=given.log_mb) as server:
+            run(server, given, seed)
     if problems:
         sys.exit(f"{len(problems)} problems")
     print(f"Nothing grew, and every row was right after {given.kills} endings. It took {time.monotonic() - started:.0f} s.")
+
+
+def run(server, given, seed):
+    rng = random.Random(seed)
+    server.env = {"LD_PRELOAD": given.preload} if given.preload else {}
+    server.start()
+    c = server.client()
+    c.ask(STRUCTURE)
+    c.ask("; ".join(f"insert into Place set number = {i}" for i in range(PLACES)))
+    c.ask("; ".join(f"insert into Road set number = {i * 2 + k}, origin = one(Place where number = {i}), destination = one(Place where number = {(i + 1 + k) % PLACES})" for i in range(PLACES) for k in (0, 1)))
+    c.close()
+    everyone = Everyone(server, given, seed)
+    for t in everyone.threads:
+        t.start()
+
+    def watch(rounds, before):
+        """Looks this many times, and up to twice as often if something seems to grow. `before` is what comes before each look."""
+        looks, last = [], None
+        while len(looks) < rounds or growing(looks) and len(looks) < 2 * rounds:
+            before()
+            if not server.alive() or len(problems) >= 20:
+                break
+            now, last = everyone.rest()
+            looks.append(now)
+            print(f"  quiet {len(looks)}: " + ", ".join(f"{k} {v:.0f}" for k, v in now.items()) + f", rows {sum(len(s.rows) for s in everyone.sellers)}", flush=True)
+        for text in growing(looks):
+            problem(f"still growing: {text}. Open now: {dict(last.most_common(6))}")
+        return looks
+
+    def end_and_work():
+        # The first one is always a kill, so that even a short run has one.
+        everyone.end_server(signal.SIGTERM if everyone.life and rng.random() < 0.25 else signal.SIGKILL)
+        time.sleep(0.3 + 1.5 * rng.random())
+
+    looks = watch(given.rounds, lambda: time.sleep(given.seconds / given.rounds))
+    everyone.is_killing = True
+    if given.kills and server.alive() and len(problems) < 20:
+        print("  Now the endings.", flush=True)
+        watch(given.kills, end_and_work)
+    everyone.pause.finish()
+    for t in everyone.threads:
+        t.join(120)
+        if t.is_alive():
+            raise SystemExit("PROBLEM  someone is still waiting, two minutes after the end")
+    if not server.alive():
+        return problem(f"the server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
+    # Twice, because the last things that were saved have to be there after another start too.
+    for is_again in (False, True):
+        for p in (*everyone.sellers, everyone.people[-1]):
+            p.life, p.client = everyone.life, server.client(timeout=PATIENCE)
+            p.back()
+            p.compare()
+            p.hang_up()
+        whole(server, everyone.sellers)
+        if not server.alive() or (code := server.stop()) != 0:
+            problem(f"it didn't stop cleanly, but with {server.process.returncode}: {server.log()[-300:]}")
+        everyone.say_odd_lines()
+        if not is_again:
+            server.start()
+    counts = sum((p.counts for p in everyone.people), collections.Counter())
+    print("  " + ", ".join(f"{k}: {n}" for k, n in sorted(counts.items())))
+    wanted = ["added", "deleted", "changed", "moved", "read", "slow while others write", "half a body", "users", "databases"]
+    wanted += ["left, and sent it again"] if given.ids else []
+    wanted += ["cut off", "settled after a kill"] if given.kills >= 3 else []
+    for what in wanted:
+        if not counts[what]:
+            problem(f"'{what}' never happened, so this shows less than it says")
+    if len(looks) < 9:
+        problem("there were too few quiet moments to see anything grow")
 
 
 if __name__ == "__main__":
