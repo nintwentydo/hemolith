@@ -2,7 +2,8 @@
 """Plants one mistake at a time in the server and checks that something here notices.
 
 Each goes into a copy of the workspace of its own, so nothing here changes your files. It fails if a mistake's code isn't there
-any more, if the broken code doesn't compile, or if the check doesn't notice.
+any more, if the broken code doesn't compile, or if the check doesn't notice. Each check also runs without a mistake, and it has to pass
+then. Otherwise it could fail for any reason, and that would look as if it had noticed.
 
 Usage: plant_mistakes.py [--only WORDS|OTHER WORDS] [--at-once 2]
 """
@@ -19,7 +20,6 @@ from pathlib import Path
 
 from real import WORKSPACE, build
 
-HERE = Path(__file__).resolve().parent
 E, P, S, L = "hemolith/engine/", "hemolith/program/", "hemolith/store/", "hemolith/log/"
 KILL = ("kill.py", "--seconds", "20", "--seed", "7")
 PLUG, FAIL = (*KILL, "--plug"), (*KILL, "--fail")
@@ -85,6 +85,8 @@ MISTAKES = [
     ("a database's files go while another server uses them", E + "folders.blood",
      "if why.kind == .WouldBlock { return .Some(\"another program has that database open\") }; fail disk_error(why)", "let _ = why", ("old_list.py", "--only", "mixed up")),
     ("rows can be saved in a database that may be gone already", E + "place.blood", "    if p.is_in_doubt {", "    if false {", databases("removal_in_doubt")),
+    ("a database that may have been made isn't there for sure", E + "engine.blood", "            e.places.all.with { mut all => all.push_linear(move place) }\n        }\n", "            drop_place(move place)\n        }\n", databases("removal_in_doubt")),
+    ("a keeper opens a database before it's certain that it exists", E + "engine.blood", "            place.next_look = std.u64.MAX\n", "", databases("removal_in_doubt")),
     ("a command sounds certain when nobody knows", P + "program.blood",
      "                hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, \"removed\") },\n", "", databases("removal_in_doubt")),
     ("a read that the disk refused counts as damage", E + "keep.blood", "        .Page { error: .Disk { .. } } => true,\n", "", OPENING),
@@ -94,7 +96,7 @@ MISTAKES = [
     ("a database gets its name although the list doesn't know it", E + "engine.blood",
      "        if !list.make_ready(number, id, name) { fail Error.BadList }\n", "        let _ = list.make_ready(number, id, name)\n", databases("another_list")),
     ("a server that stops waits for whoever reads its log", P + "program.blood",
-     "        for k in move keepers { std.tasks.Task.join_ok(move k) }\n", "        for k in move keepers { std.tasks.Task.join_ok(move k) }\n        if shared.with({ e => e.trouble() }) is .Some(text) { std.sys.Stdio.eprintln(text) }\n", databases("stuck_log")),
+     "        for k in move keepers { std.tasks.Task.join_ok(move k) }\n", "        for k in move keepers { std.tasks.Task.join_ok(move k) }\n        std.sys.Stdio.eprintln(\"Done\")\n", databases("stuck_log")),
     ("a database that nobody finished making can be deleted once it has its name", E + "engine.blood",
      "    let marked = try is_its_own(e.database_folder(number), id)\n", "    let marked: Result<bool, Error> = .Ok(true)\n", ("old_list.py",)),
     ("the number of a folder that's there already is used again", E + "engine.blood",
@@ -183,39 +185,55 @@ MISTAKES = [
 ]
 
 
-def copy_workspace(folder):
+def copy_workspace(source, folder):
     folder.mkdir()
     for f in ("workspace.blood", "package.lock"):
-        shutil.copy(WORKSPACE / f, folder)
-    shutil.copytree(WORKSPACE / "hemolith", folder / "hemolith", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(source / f, folder)
+    for f in ("hemolith", "conformance"):
+        shutil.copytree(source / f, folder / f, ignore=shutil.ignore_patterns("__pycache__"))
     return folder
 
 
-def plant(base, number, mistake):
+def run(folder, program, check):
+    """What this check says is wrong with the code in this folder. An empty text if nothing is. The second is whether it broke instead."""
+    script, *words = check
+    if script == "blood":
+        ran = subprocess.run(["blood", "--db", str(folder / "db"), *words], cwd=folder, capture_output=True, text=True, timeout=600)
+        said = ran.stdout + ran.stderr
+        failed = re.search(r"^  fail .*", said, re.M)
+        return ("", False) if ran.returncode == 0 else (failed[0].strip()[:220], False) if failed else (said[-600:], True)
+    own = Path(tempfile.mkdtemp(prefix="check-", dir=folder))
+    ran = subprocess.run([sys.executable, folder / "hemolith/program/checks" / script, "--program", program, *words], capture_output=True, text=True,
+                         timeout=600, env={**os.environ, "CHECK_FOLDER": str(own), "PYTHONDONTWRITEBYTECODE": "1"})
+    if ran.returncode == 0:
+        return "", False
+    found = [line for line in ran.stdout.splitlines() if line.startswith("PROBLEM")]
+    whole = [line for line in found if " broke: " not in line]
+    return (whole[0][:220], False) if whole else ((ran.stdout + ran.stderr)[-600:], True)
+
+
+def plant(source, base, number, mistake, without):
     """What went wrong with trying it, and what the check said."""
-    _, file, old, new, (script, *words) = mistake
-    folder = copy_workspace(base / f"mistake-{number}")
+    _, file, old, new, check = mistake
+    before = without[check].result()
+    if before:
+        return f"{' '.join(check)} fails without the mistake too: {before}", ""
+    folder = copy_workspace(source, base / f"mistake-{number}")
     try:
         old, new = ((old,), (new,)) if isinstance(old, str) else (old, new)
-        for name, before, after in zip((file,) * len(old) if isinstance(file, str) else file, old, new, strict=True):
+        for name, right, wrong in zip((file,) * len(old) if isinstance(file, str) else file, old, new, strict=True):
             code = (folder / name).read_text()
-            if code.count(before) != 1:
-                return f"this code is there {code.count(before)} times: {before.strip()}", ""
-            (folder / name).write_text(code.replace(before, after))
-        if script == "blood":
-            ran = subprocess.run(["blood", "--db", str(folder / "db"), *words], cwd=folder, capture_output=True, text=True, timeout=600)
-            failed = re.search(r"^  fail .*", ran.stdout + ran.stderr, re.M)
-            return ("", failed[0].strip()[:220]) if ran.returncode and failed else (f"the tests didn't notice: {(ran.stdout + ran.stderr)[-600:]}", "")
+            if code.count(right) != 1:
+                return f"this code is there {code.count(right)} times: {right.strip()}", ""
+            (folder / name).write_text(code.replace(right, wrong))
         try:
-            program = build(folder, folder)
+            program = None if check[0] == "blood" else build(folder, folder)
         except SystemExit as e:
             return str(e)[-1500:], ""
-        ran = subprocess.run([sys.executable, HERE / script, "--program", program, *words], capture_output=True, text=True, timeout=300,
-                             env={**os.environ, "CHECK_FOLDER": str(folder)})
-        found = [line for line in ran.stdout.splitlines() if line.startswith("PROBLEM")]
-        if ran.returncode == 0 or not found:
-            return f"{script} didn't notice: {(ran.stdout + ran.stderr)[-600:]}", ""
-        return "", found[0][:220]
+        said, broke = run(folder, program, check)
+        if broke or not said:
+            return f"{' '.join(check)} {'broke, and that says nothing' if broke else 'did not notice'}: {said}", ""
+        return "", said
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -226,9 +244,15 @@ def main():
     options.add_argument("--at-once", type=int, default=2)
     given = options.parse_args()
     chosen = [m for m in MISTAKES if any(words in m[0] for words in given.only.split("|"))]
+    checks = list(dict.fromkeys(m[-1] for m in chosen))
     problems = 0
     with tempfile.TemporaryDirectory(prefix="hemolith-mistakes-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(given.at_once) as pool:
-        for mistake, (trouble, noticed) in zip(chosen, pool.map(lambda job: plant(Path(base), *job), enumerate(chosen))):
+        # Everything goes by this copy, checks included. So it doesn't matter if someone edits the files meanwhile.
+        source = copy_workspace(WORKSPACE, Path(base) / "as-it-is")
+        program = build(source, source) if any(c[0] != "blood" for c in checks) else None
+        without = {c: pool.submit(lambda c=c: run(source, program, c)[0]) for c in checks}
+        tried = [pool.submit(plant, source, Path(base), number, m, without) for number, m in enumerate(chosen)]
+        for mistake, (trouble, noticed) in zip(chosen, (t.result() for t in tried)):
             problems += bool(trouble)
             print(("PROBLEM  " if trouble else "noticed  ") + mistake[0] + "\n         " + (trouble or noticed), flush=True)
     if problems or not chosen:
