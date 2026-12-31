@@ -47,6 +47,10 @@ priv fn looks_for_names() -> Vec<Heavy> fails { Error } {
     let ruled = NewTable { name: "T", fields: fields(500, .Int), uniques: [unique(["f$i"]) for i in 0..500u64] }
     let checked = NewTable { name: "T", fields: [field("n0", .Int)], checks: [check("n0 > $i") for i in 1_000..2_000u64] }
     let enums: Vec<Change> = [type_with("E$i", ["a"]) for i in 0..1_000u64]
+    let paired: Vec<Change> = [table("T", fields(30, .Int))]
+    for i in 0..30u64 { for j in 0..30u64 { if i != j { paired.push(.CreateIndex { table: "T", index: index(["f$i", "f$j"]) }) } } }
+    let long = index(words("f", 30))
+    let on_all: Vec<Change> = [.CreateIndex { table: "T", index: long.clone() }, .DropIndex(.On { table: "T", fields: long.fields.clone() })]
     [
         heavy("a table", both(small_tables(1_000), [one.clone()]), over(1_000, [.SetNamedBy { table: "T", field: .None }]), 1_000 * 1_000)?,
         heavy("a field", [table("T", fields(1_000, .Int))], over(1_000, [.SetOptional { table: "T", field: "f999", optional: true }]), 1_000 * 1_000)?,
@@ -64,6 +68,9 @@ priv fn looks_for_names() -> Vec<Heavy> fails { Error } {
         heavy("the fields of an index", [table("T", fields(1_000, .Int))], [.CreateIndex { table: "T", index: NewIndex { fields: [NewIndexField { name: "f$i" } for i in 0..900u64] } }], 900 * 1_000)?,
         heavy("an index by name", indexed, [.DropIndex(.Named("i$i")) for i in 0..1_000u64], 1_000 * 1_000 / 2)?,
         heavy("an index by its field", indexed, [.DropIndex(.On { table: "T", fields: [NewIndexField { name: "f${999 - i}" }] }) for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000)?,
+        // The first one goes each time, so all the others move.
+        heavy("the indexes after one that goes", indexed, [.DropIndex(.On { table: "T", fields: [NewIndexField { name: "f$i" }] }) for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000 / 2)?,
+        heavy("an index on more fields than the others", paired, over(20, on_all), 20 * (2 * 30 * 30 + 870 + UNITS_PER_THING))?,
         heavy("a unique rule by its field", [.CreateTable(ruled)], [.DropRule { table: "T", rule: .Unique(["f${499 - i}"]) } for i in 0..500u64], 500 * 500 + 500 * 500 / 2 + 500 * 500 / 2 * UNITS_PER_CHOICE)?,
         heavy("a check by its text", [.CreateTable(checked)], [.DropRule { table: "T", rule: .Check("n0 > ${1_999 - i}") } for i in 0..1_000u64], 1_000 * 1_000 / 2 * 3)?,
     ]

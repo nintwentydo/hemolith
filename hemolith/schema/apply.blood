@@ -367,6 +367,7 @@ priv fn check_free_field(t: Table, name: str, mut left: u64) fails { Error } {
 }
 
 priv fn check_free_choice(mut d: Draft, at: u64, text: str) fails { Error } {
+    check_choice(text)?
     let e = d.schema.enums[at]
     spend(mut d.left, 1 + e.choices.len())?
     for c in e.choices { if c.text == text { fail about(.ChoiceTaken, enum_label(d.schema, e), text) } }
@@ -816,14 +817,15 @@ priv fn drop_rule(mut t: Table, rule: RuleName, mut left: u64) -> Option<Check> 
     spend(mut left, 1 + t.uniques.len() + t.checks.len())?
     match rule {
         .Named(wanted) => {
+            let named: Option<str> = .Some(wanted.clone())
             for i in 0..t.uniques.len() {
-                if t.uniques[i].name == .Some(wanted.clone()) {
+                if t.uniques[i].name == named {
                     let _ = t.uniques.try_remove(i)
                     return .None
                 }
             }
             for i in 0..t.checks.len() {
-                if t.checks[i].name == .Some(wanted.clone()) {
+                if t.checks[i].name == named {
                     return t.checks.try_remove(i)
                 }
             }
@@ -860,10 +862,11 @@ priv fn drop_rule(mut t: Table, rule: RuleName, mut left: u64) -> Option<Check> 
 priv fn drop_index(mut d: Draft, name: IndexName) fails { Error } {
     match name {
         .Named(wanted) => {
+            let named: Option<str> = .Some(wanted.clone())
             for i in 0..d.schema.tables.len() {
                 spend(mut d.left, 1 + d.schema.tables[i].indexes.len())?
                 for j in 0..d.schema.tables[i].indexes.len() {
-                    if d.schema.tables[i].indexes[j].name == .Some(wanted.clone()) {
+                    if d.schema.tables[i].indexes[j].name == named {
                         d.schema.tables[i].indexes.try_remove(j)
                         return
                     }
@@ -876,8 +879,11 @@ priv fn drop_index(mut d: Draft, name: IndexName) fails { Error } {
         .On { table, fields } => {
             let at = find_table(mut d, table)?
             let wanted = index_fields(d.schema.tables[at], fields, mut d.left)?
+            // It looks at the ones before it, and the ones after it move up.
+            spend(mut d.left, 1 + d.schema.tables[at].indexes.len())?
             for i in 0..d.schema.tables[at].indexes.len() {
-                spend(mut d.left, 1 + wanted.len())?
+                if d.schema.tables[at].indexes[i].fields.len() != wanted.len() { continue }
+                spend(mut d.left, wanted.len())?
                 if d.schema.tables[at].indexes[i].fields == wanted {
                     d.schema.tables[at].indexes.try_remove(i)
                     return
@@ -972,18 +978,19 @@ priv fn drop_choice(mut d: Draft, at: u64, text: str) fails { Error } {
 /// refused too, because we can't tell them apart.
 priv fn check_not_quoted(mut d: Draft, at: u64, choice: str) fails { Error } {
     let kind: hemolith.value.FieldType = .Enum(d.schema.enums[at].number)
+    let written = as_written(choice)
     for t in d.schema.tables {
         spend(mut d.left, 1 + t.fields.len())?
         if !(t.fields.any { f => f.kind == kind }) { continue }
-        if check_quoting(t, choice, mut d.left)? is .Some(check) { fail clash(.ChoiceInCheck, enum_label(d.schema, d.schema.enums[at]), choice, check) }
+        if check_quoting(t, written, mut d.left)? is .Some(check) { fail clash(.ChoiceInCheck, enum_label(d.schema, d.schema.enums[at]), choice, check) }
     }
 }
 
-/// The first check of a table with this choice in quotes, in words.
-priv fn check_quoting(t: Table, choice: str, mut left: u64) -> Option<str> fails { Error } {
+/// The first check of a table with this choice in quotes, in words. `written` is from [[as_written]].
+priv fn check_quoting(t: Table, written: str, mut left: u64) -> Option<str> fails { Error } {
     for k in t.checks {
         spend_text(mut left, k.text)?
-        if quotes(k.text, choice) { return .Some("${t.name}'s ${check_text(k)}") }
+        if quotes(k.text, written) { return .Some("${t.name}'s ${check_text(k)}") }
     }
     .None
 }
@@ -991,11 +998,12 @@ priv fn check_quoting(t: Table, choice: str, mut left: u64) -> Option<str> fails
 /// The same for a field that's getting another enum type, which might not have every choice. `kept` has the ones that it does have, in
 /// the order of `before`.
 priv fn check_none_lost(mut d: Draft, at: u64, field: str, before: Vec<Choice>, kept: Vec<ChoiceMove>) fails { Error } {
+    if d.schema.tables[at].checks.is_empty() { return }
     let next: u64 = 0
     for choice in before {
         if next < kept.len() && kept[next].from == choice.number {
             next += 1
-        } else if check_quoting(d.schema.tables[at], choice.text, mut d.left)? is .Some(check) {
+        } else if check_quoting(d.schema.tables[at], as_written(choice.text), mut d.left)? is .Some(check) {
             fail clash(.ChoiceInCheck, "${d.schema.tables[at].name}.$field", choice.text, check)
         }
     }

@@ -239,11 +239,11 @@ priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 nee
 /// Makes the plan for writing a table, or finds the one that an earlier statement made. A request can have
 /// thousands of statements, and a table can have long checks and long starting values.
 priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> u32 needs { std.sys.Clock } fails { Stop } {
-    for i in 0..c.planned.len() { if c.planned[i].number == t.number { return c.planned[i].plan } }
+    if c.planned.lookup(t.number) is .Some(plan) { return plan }
     let made = new_table_plan(mut c, q, t)?
     let plan = c.plan.tables.len().to_u32()
     c.plan.tables.push(made)
-    c.planned.push(PlannedTable { number: t.number, plan })
+    c.planned.insert(t.number, plan)
     plan
 }
 

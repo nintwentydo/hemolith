@@ -59,8 +59,8 @@ priv struct Checker {
     priv next_look: u64,
     /// Long constants that something else in the request could need again.
     priv copies: Vec<Copied>,
-    /// The tables that have a plan, with the structure as it is for this statement.
-    priv planned: Vec<PlannedTable>,
+    /// Where each table's plan is in `Plan.tables`, by the table's number, with the structure as it is for this statement.
+    priv planned: std.Map<u32, u32>,
     /// What deleting from a table could do, for each table that a statement has deleted from.
     priv reached: Vec<Reached>,
     /// Every reference between two tables, in order of `to`. [[reach]] fills it in when `reached` is empty.
@@ -73,10 +73,6 @@ priv struct Copied { priv from: u32, priv how: Making, priv constant: u32 }
 
 @derive(Copy, Eq)
 priv enum Making { Param, Json, Bytes }
-
-/// A table's number, and where its plan is in `Plan.tables`.
-@derive(Copy)
-priv struct PlannedTable { priv number: u32, priv plan: u32 }
 
 /// `cleared` is the plans of the tables that could have a reference cleared: places in `Plan.tables`.
 priv struct Reached { priv table: u32, priv cleared: Vec<u32> }
@@ -162,7 +158,7 @@ priv fn new_checker(shortcuts: bool, cutoff: Cutoff = Cutoff {}) -> Checker {
         cutoff,
         next_look: EFFORT_PER_LOOK,
         copies: [],
-        planned: [],
+        planned: std.Map.new(),
         reached: [],
         links: [],
     }
