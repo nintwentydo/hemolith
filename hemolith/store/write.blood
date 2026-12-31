@@ -41,8 +41,11 @@ pub fn Session.begin(s: Session) -> Write fails { Error } {
 /// back just then, even that takes 5 ms.
 ///
 /// While writes come faster than the disk can take them, this can take a good deal longer than `wait`. It counts the time that it's held back,
-/// but not the time that it then waits for the turn again. With 50 ms that comes to about 325 ms at worst, and it grows with the square of
-/// `wait`. So to give up on time, ask for a little at a time and look at the clock in between.
+/// but not the time that it then waits for the turn again. With 50 ms that comes to about 325 ms, and it grows with the square of `wait`. So
+/// to give up on time, ask for a little at a time and look at the clock in between.
+///
+/// **Even then, a slow disk can make it take longer than that.** To see if it's still held back, it needs the desk, and a write that ends can
+/// have the desk while it reads a page. One read that got stuck made a `wait` of 50 ms take over 700 ms.
 pub fn Session.begin_within(s: Session, wait: std.time.Duration) -> Option<Write> fails { Error } {
     if s.take_turn(std.num.max(wait.ns, 0).to_u64())? { .Some(s.begin_in_turn()) } else { .None }
 }
