@@ -33,7 +33,7 @@ priv fn note(mut t: Tally, f: Faults, r: (bool, Option<Wrong>)) {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Failing { Writes, Flushes, FullDisk, Reads }
+priv enum Failing { Writes, Flushes, FullDisk, Reads, ShortReads }
 
 /// Fails everything of one kind in turn: every eighth one, starting from `seed % 8`.
 priv fn each_fails(seed: u64, what: Failing) -> Tally {
@@ -48,7 +48,8 @@ priv fn each_fails(seed: u64, what: Failing) -> Tally {
                 for says_full in [false, true] { for shows_lost in [false, true] { faults.push(Faults { flush: n, shows_lost, says_full }) } }
             },
             .FullDisk => for n in 1u64..c.writes + 1 { faults.push(Faults { write: n, says_full: true, truncate: true }); faults.push(Faults { write: n, says_full: true }) },
-            .Reads => for n in 1u64..c.reads + 1 { faults.push(Faults { read: n }); faults.push(Faults { read: n, read_stops: true }) },
+            .Reads => for n in 1u64..c.reads + 1 { faults.push(Faults { read: n }) },
+            .ShortReads => for n in 1u64..c.reads + 1 { faults.push(Faults { read: n, read_stops: true }) },
         }
         assert faults.len() >= 8
         let t = Tally {}
@@ -71,6 +72,8 @@ test "errors: each flush failing in turn loses nothing" (seed: u64) { let t = ea
 test "errors: each write failing because the disk is full loses nothing" (seed: u64) { assert each_fails(seed, .FullDisk).runs > 0 }
 
 test "errors: each read failing in turn loses nothing" (seed: u64) { let _ = each_fails(seed, .Reads) }
+
+test "errors: each read stopping halfway in turn loses nothing" (seed: u64) { let _ = each_fails(seed, .ShortReads) }
 
 /// Several failed flushes one after another, with Linux still showing what they lost. Then the power goes, and all of that is gone.
 priv fn failing_disk(seed: u64, times: u64) -> Option<Wrong> needs { std.sys.Fs } {
@@ -197,22 +200,25 @@ priv fn opens_on_a_lost_root(seed: u64, at: u64, mix: u64) -> (u64, Option<Wrong
 }
 
 /// The pages of the root before it are all that's left after a power cut. So nothing can go over them until there's a new one.
-test "errors: a root that only Linux remembers doesn't cost the one before it its pages" (seed: u64) {
+priv fn only_linux_remembers(day: u64) {
     provide { std.sys.MemFs } {
-        for i in 0u64..3 {
-            let day = seed * 300 + i * 100
-            let (edges, wrong) = opens_on_a_lost_root(day, 0, 0)
-            assert wrong is .None && edges > 4
-            for at in 1u64..edges + 1 {
-                for mix in 0u64..4 {
-                    let (_, wrong) = opens_on_a_lost_root(day, at, at * 4 + mix)
-                    if wrong is .Some(w) { let _ = dbg("day $day, power $at of $edges, mix $mix: $w") }
-                    assert wrong is .None
-                }
+        let (edges, wrong) = opens_on_a_lost_root(day, 0, 0)
+        assert wrong is .None && edges > 4
+        for at in 1u64..edges + 1 {
+            for mix in 0u64..4 {
+                let (_, wrong) = opens_on_a_lost_root(day, at, at * 4 + mix)
+                if wrong is .Some(w) { let _ = dbg("day $day, power $at of $edges, mix $mix: $w") }
+                assert wrong is .None
             }
         }
     }
 }
+
+test "errors: a root that only Linux remembers doesn't cost the one before it its pages" (seed: u64) { only_linux_remembers(seed * 300) }
+
+test "errors: a root that only Linux remembers, on a second day" (seed: u64) { only_linux_remembers(seed * 300 + 100) }
+
+test "errors: a root that only Linux remembers, on a third day" (seed: u64) { only_linux_remembers(seed * 300 + 200) }
 
 /// Flush `first` fails, then flush `n` fails each time it opens, and then the power goes at `at`. The last root that's really on the disk
 /// has to stay there all along, and so do its pages.
