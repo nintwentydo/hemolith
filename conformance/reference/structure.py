@@ -182,9 +182,19 @@ class Changer:
         return {s.DropTable: self.drop_table, s.DropType: self.drop_type, s.DropIndex: self.drop_index}[type(tree)](tree)
 
     def end_list(self):
+        """What only has to be right once the list ends, because nobody can see it before that."""
         for gone, tables in self.owed.items():
             if tables:
                 raise Refused("table_in_use", f"{' and '.join(sorted(tables))} can point at {gone}, so {gone} can't go first.")
+        for table in self.schema.tables.values():
+            if not table.fields:
+                raise Refused("bad_rule", f"{table.name} has no fields left, and a table needs one.")
+        for name, choices in self.schema.types.items():
+            if not choices:
+                raise Refused("bad_rule", f"{name} has no choices left, and an enum needs one.")
+        for table, f in ((table, f) for table in self.schema.tables.values() for f in table.fields.values()):
+            if f.type.name == "enum" and not f.type.choices:
+                raise Refused("bad_rule", f"{table.name}.{f.name} has no choices left, and an enum needs one.")
         self.fresh, self.owed = set(), {}
 
     def start(self):
@@ -291,8 +301,6 @@ class Changer:
                            (name == table.named_by, "Named by")):
             if used:
                 raise Refused("field_in_use", f"{what} of {table.name} uses {name!r}. Drop that first.", e.at)
-        if len(table.fields) == 1:
-            raise Refused("bad_rule", f"{name!r} is the only field {table.name} has, and a table needs one.", e.at)
         self.drop_way(table.name, name)
         del table.fields[name]
         self.fresh.discard((table.name, name))
@@ -604,8 +612,6 @@ class Changer:
             return e.to if e.what == "rename value" and text == e.choice else text
         if e.what == "drop value":
             new = tuple(c for c in old if c != e.choice)
-            if not new:
-                raise Refused("bad_rule", f"{e.choice!r} is the last choice, and an enum needs one.", e.at)
             for table, f in fields:
                 if f.default and f.default.text == e.choice:
                     raise Refused("choice_in_use", f"{e.choice!r} is the starting value of {table.name}.{f.name}.", e.at)

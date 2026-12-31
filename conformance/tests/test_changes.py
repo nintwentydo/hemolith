@@ -96,6 +96,20 @@ class Making(unittest.TestCase):
                 first[ask(maker.db, request, maker.params).misfits["table"] == request[0].table] += 1
         self.assertTrue(first[True] and first[False], first)
 
+    def test_some_lists_leave_nothing_for_a_while(self):
+        maker, found = Maker(4), Counter()
+        for _ in range(150):
+            maker.case()
+            for _ in range(4):
+                _, kinds, _, code = maker.nothing_left() or ((), ("",), None, None)
+                found[kinds[-1], code] += 1
+        for last in ("add column", "drop table", "drop type", "add value", "alter type add value"):
+            self.assertTrue(found[last, None], last)
+        for last in ("drop column", "alter type drop value", "drop value"):
+            self.assertTrue(found[last, "bad_rule"], last)
+        # A field with no choices left can go, so a list can end well with `drop column`.
+        self.assertFalse(found["drop value", None] or found["alter type drop value", None])
+
     def test_what_it_makes_reads_back_the_same(self):
         maker = Maker(3)
         for _ in range(25):

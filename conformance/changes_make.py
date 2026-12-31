@@ -165,7 +165,7 @@ class Maker(generate.Maker):
 
     def requested(self):
         """One request, the kinds of its changes, which one got it refused, and the code."""
-        made = self.chance(0.1) and (self.clash_on_the_way() if self.chance(0.8) else self.checks_in_turn())
+        made = self.chance(0.12) and self.pick([self.clash_on_the_way] * 5 + [self.checks_in_turn] + [self.nothing_left] * 2)()
         if made:
             return made
         request, kinds, culprit, code, state = (), (), None, None, None
@@ -268,6 +268,42 @@ class Maker(generate.Maker):
         checks = broken(self.pick([x for x in tables if x is not table])), broken(table)
         return self.whole((change, *checks)) if change and all(checks) else None
 
+    def nothing_left(self):
+        """A list that takes a table's last field or an enum's last choice, and then mostly puts something right: a new one, or the
+        table or type goes too. None if nothing suits it."""
+        what, table = self.pick(["table", "type", "field"]), self.table()
+        if not table:
+            return None
+        if what == "table":
+            word, steps = table.name, self.empty(table)
+            ends = [self.edit(table, "add column", value=replace(self.scalar_field(self.new_field_name(table)), optional=self.chance(0.7))),
+                    s.DropTable(0, 0, word, 0, self.chance(0.8))]
+        elif what == "type":
+            word = self.pick([*self.shape.types, "Mood"])
+            make = [] if word in self.shape.types else [s.CreateType(0, 0, word, 0, (("a", 0), ("b", 0))[:self.pick([1, 2])])]
+            choices = self.shape.types.get(word) or [c for c, _ in make[0].choices]
+            steps = [*make, *(s.AlterType(0, 0, word, 0, s.Edit(0, 0, "drop value", choice=c)) for c in self.rng.sample(choices, len(choices)))]
+            ends = [s.AlterType(0, 0, word, 0, s.Edit(0, 0, "add value", to="new")), s.DropType(0, 0, word, 0)]
+        else:
+            table, word = self.field("enum", fits=lambda x, w: w not in x.enums)
+            if not table:
+                return None
+            choices = table.fields[word][1]
+            steps = [self.edit(table, "drop value", name=word, choice=c) for c in self.rng.sample(choices, len(choices))]
+            ends = [self.edit(table, "add value", name=word, to="new"), self.edit(table, "drop column", name=word, sure=True)]
+        end = () if self.chance(0.15) else (self.pick(ends),)
+        between = (self.select(),) if end and self.chance(0.1) else ()
+        return self.whole((*steps, *between, *end), codes=("bad_rule",))
+
+    def empty(self, table):
+        """Changes that drop all of a table's fields, and whatever holds on to them first."""
+        steps = [self.edit(table, "drop check", value=check) for check in table.checks] + [self.edit(table, "drop unique", names=names) for names in table.uniques]
+        steps += [s.DropIndex(0, 0, None, table.name, fields, down) for _, fields, down in table.indexes]
+        steps += [self.edit(table, "drop named by", name=table.named_by)] if table.named_by else []
+        steps += [self.edit(table, "drop ends", value=t.NewEnds(*table.ends, None, 0, 0))] if table.ends else []
+        sure = self.chance(0.9)
+        return [*steps, *(self.edit(table, "drop column", name=w, sure=sure) for w in self.rng.sample(list(table.fields), len(table.fields)))]
+
     def new_type(self, table, word):
         """A change of type for one field, or None if the one it picks doesn't suit it."""
         self.last, self.stay = (table.name, word), True
@@ -275,11 +311,11 @@ class Maker(generate.Maker):
         self.stay = False
         return new
 
-    def whole(self, statements, tidy=()):
+    def whole(self, statements, tidy=(), codes=()):
         """Asks a request in one go, because it wouldn't work part of the way. `tidy` puts its rows right at the end. Gives what
-        `requested` does, or None if it's refused for something besides the rows. Other requests do that."""
+        `requested` does, or None if it's refused for something besides the rows or these codes. Other requests do that."""
         code, rows, after = self.ask((*statements, *tidy))
-        if code and not self.by_rows:
+        if code and not self.by_rows and code not in codes:
             return None
         request, kinds, shape, culprit = (), [], self.shape, None
         for i, tree in enumerate(statements):

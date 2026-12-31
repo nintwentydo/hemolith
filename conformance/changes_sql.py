@@ -583,7 +583,7 @@ class Side:
                 ("decimal", "int"): f"{column} = trunc({column}) and {column} between {-2**63} and {2**63 - 1}",
                 # A float8 becomes a numeric with only 15 digits, so it has to go back to a bigint. The largest one can't.
                 ("int", "float"): f"case when {column}::float8 < {2**63} then {column}::float8::bigint = {column} else false end",
-                ("enum", "enum"): f"{column} in ({', '.join(map(self.engine.literal, after or ()))})" if to == "enum" else ""}.get((old, to), "true")
+                ("enum", "enum"): f"{column} in ({', '.join(map(self.engine.literal, after)) or 'null'})" if to == "enum" else ""}.get((old, to), "true")
         type = self.type_of((to, after))
         value = column if old == to != "decimal" else f"{column}::{type}"
         self.alter(table, f"alter column {column} drop default")

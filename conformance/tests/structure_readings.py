@@ -135,6 +135,15 @@ class StructureReadings:
         self.tries("bad_rule", "alter table Shop drop column n")
         self.tries(None, "alter table Shop add column m int, drop column n")
         self.tries("bad_rule", "alter table Item alter column s drop value 'a', alter column s drop value 'b'")
+        for start, ends in (("alter table Shop drop column n", ("alter table Shop add column m int", "drop table Item; drop table Knows; drop table Shop")),
+                            ("alter type Status drop value 'open'; alter type Status drop value 'shut'",
+                             ("alter type Status add value 'x'", "alter table Item drop column st; drop type Status")),
+                            ("alter table Item alter column s drop value 'a', alter column s drop value 'b'",
+                             ("alter table Item alter column s add value 'x'", "alter table Item alter column s type Status", "alter table Item drop column s", "drop table Item"))):
+            self.tries("bad_rule", start)
+            for end in ends:
+                self.tries(None, f"{start}; {end}")
+                self.tries("bad_rule", f"{start}; select n from Bin; {end}")
 
     def test_id_stays(self):
         for change in ("rename column id to x", "drop column id", "alter column id type int", "alter column id set default 1"):

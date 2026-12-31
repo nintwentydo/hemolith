@@ -107,7 +107,8 @@ class Checks(generate.Checks):
 
     def one_at_a_time(self, case, asked):
         """Changes that work one by one also work as a list, unless they convert a field twice or take away tables that need
-        each other. The other way round, a list can be fine where a step on the way isn't."""
+        each other. The other way round, a list can be fine where a step on the way isn't. For one, it can leave a table without
+        fields for a while."""
         shape, rows = Shape.of(case.tables), case.rows
         for i, (request, one) in enumerate(zip(case.requests, asked), 1):
             parts = atoms(request)
@@ -126,7 +127,7 @@ class Checks(generate.Checks):
                         raise Different(f"{where} it changes {changed} rows, not {one.changed}.")
                 elif last.code is None and one.code not in ("converted_twice", "table_in_use"):
                     raise Different(f"{where} each one works, and together they give {one.code}.")
-                elif one.code is None and last.code not in RUNNING | {"table_in_use"}:
+                elif one.code is None and last.code not in RUNNING | {"table_in_use"} and not (last.code == "bad_rule" and takes_away(part)):
                     raise Different(f"{where} one of them gives {last.code}, and together they work.")
             if one.code is None:
                 for tree in filter(is_change, request):
@@ -191,6 +192,11 @@ class Checks(generate.Checks):
         if type(got.get("changed")) is not int or got["changed"] != asked.changed:
             raise Different(f"The reference changed {asked.changed} rows, and the program gives {shown}")
         return Outcome()
+
+
+def takes_away(change):
+    """Whether a change can take a table's only field or an enum's only choice. In a longer list, another one can come after it."""
+    return isinstance(change, s.Alter) and change.edits[0].what in ("drop column", "drop value") or isinstance(change, s.AlterType) and change.edit.what == "drop value"
 
 
 def cuts(case):

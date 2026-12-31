@@ -412,9 +412,10 @@ alter table Item drop column shop with data
 - s
 
 === A table keeps at least one field
-why: Dropping n would leave rows with nothing but an ID. Adding another field first makes it fine.
-reading: last-one
+why: Dropping n would leave rows with nothing but an ID. A read or an insert ends the list, so the new field after it is too late. Adding another field in the same list makes it fine.
+reading: last-one, structure-list
 --- schema
+create table Shop (n int);
 create table Item (n int)
 --- rows
 table Item n
@@ -423,11 +424,75 @@ a [1]
 alter table Item drop column n with data
 --- refuse bad_rule
 --- ask
+alter table Item drop column n with data;
+select n from Shop;
+alter table Item add column m int default 2
+--- refuse bad_rule
+--- ask
+alter table Item drop column n with data;
+insert into Shop set n = 1;
+drop table Item with data
+--- refuse bad_rule
+--- ask
 alter table Item add column m int default 2, drop column n with data
 --- changed 0
 --- after
 ~ table Item (m int)
 ~ a {"m": 2}
+
+=== A table's only field can be replaced
+why: Shop has no fields for a moment, but the list doesn't end there, so nobody could ever have seen it. The other rules still hold: size has a value to lose, and b needs a value or has to be optional.
+reading: last-one, structure-list
+--- schema
+create table Shop (size int)
+--- rows
+table Shop size
+p [1]
+--- ask
+alter table Shop drop column size, add column b int optional
+--- refuse loses_data
+--- ask
+alter table Shop drop column size with data, add column b int
+--- refuse not_empty
+--- ask
+alter table Shop drop column size with data, add column b int optional
+--- changed 0
+--- after
+~ table Shop (b int optional)
+~ p {"b": null}
+--- ask
+alter table Shop drop column b with data;
+alter table Shop rename to Store;
+alter table Store add column size int default 3;
+select size from Store
+--- answer
+{"size": "int"}
+[3]
+--- changed 0
+--- after
+- table Shop
++ table Store (size int)
++ Store {"id": "@p", "size": 3}
+
+=== A table can go after its only field
+why: The list ends without Shop, so it doesn't matter that Shop had no fields. The row is still there until the table goes, so losing it has to be said as well.
+reading: last-one, structure-list
+--- schema
+create table Shop (size int);
+create table Item (n int)
+--- rows
+table Shop size
+p [1]
+--- ask
+alter table Shop drop column size with data;
+drop table Shop
+--- refuse loses_data
+--- ask
+alter table Shop drop column size with data;
+drop table Shop with data
+--- changed 0
+--- after
+- table Shop
 
 # New names
 
@@ -2237,6 +2302,75 @@ alter type Nothing add value 'x'
 --- ask
 alter table Item add column status Nothing optional
 --- refuse syntax
+
+=== An enum keeps at least one choice
+why: Status has only one choice, and so has s. A read ends the list, so a new choice after it is too late.
+reading: last-one, structure-list
+--- schema
+create type Status as enum ('a');
+create table Item (n int, s enum('x') optional)
+--- ask
+alter type Status drop value 'a'
+--- refuse bad_rule
+--- ask
+alter type Status drop value 'a';
+select n from Item;
+alter type Status add value 'b'
+--- refuse bad_rule
+--- ask
+alter table Item alter column s drop value 'x'
+--- refuse bad_rule
+--- ask
+alter table Item alter column s drop value 'x', alter column n set default 1
+--- refuse bad_rule
+
+=== An enum type can go after its only choice
+why: The list ends without Status, so it doesn't matter that Status had no choices.
+reading: last-one, structure-list
+--- schema
+create type Status as enum ('a');
+create table Item (n int)
+--- ask
+alter type Status drop value 'a';
+drop type Status
+--- changed 0
+--- after
+--- ask
+create type Status as enum ('b')
+--- changed 0
+--- after
+
+=== An enum's only choice can be replaced
+why: Nothing has a in s or in own, so nothing is lost when a goes and b comes. If a row has it, it doesn't fit any more. A rename is what keeps the rows.
+reading: last-one, structure-list, dropped-choice
+--- schema
+create type Status as enum ('a');
+create table Item (n int, s Status optional, own enum('a') optional)
+--- rows
+table Item n s own
+x [1, null, null]
+--- ask
+alter type Status drop value 'a';
+alter type Status add value 'b'
+--- changed 0
+--- after
+~ table Item (n int, s enum('b') optional, own enum('a') optional)
+--- ask
+alter table Item alter column own drop value 'a', alter column own add value 'b';
+update Item set s = 'b', own = 'b' where n = 1
+--- changed 1
+--- after
+~ table Item (n int, s enum('b') optional, own enum('b') optional)
+~ x {"s": "b", "own": "b"}
+--- ask
+alter type Status drop value 'b';
+alter type Status add value 'c'
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column own drop value 'b', alter column own add value 'c'
+--- refuse does_not_fit
+misfits Item 1 @x
 
 # Unique rules
 
