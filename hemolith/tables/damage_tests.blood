@@ -8,14 +8,19 @@ priv const SPREAD: u64 = 80
 /// The number of the first page made here, far past the end of the file.
 priv const FIRST_PAGE: u32 = 100_000
 
-/// What's wrong with a tree that has two leaves. The two entries where they meet have changed places, unless it's `Nothing`.
+/// What's wrong with a tree that has two leaves.
 @derive(Copy, Eq, Show)
 priv enum Harm {
     Nothing,
-    /// The branch goes by what the second leaf starts with, so the first one has a key that belongs in the second.
+    /// The two entries where the leaves meet have changed places. The branch goes by what the second leaf starts with, so the first one
+    /// has a key that belongs in the second.
     TooHigh,
-    /// The branch goes by what the first leaf ends with, so the second one has a key that belongs in the first.
+    /// The same two have changed places, and the branch goes by what the first leaf ends with. So the second one has a key that belongs in the first.
     TooLow,
+    /// All the entries are in order, but the branch says that the second leaf starts with what the first one ends with.
+    Early,
+    /// All the entries are in order, but the branch says that the second leaf starts with its second entry.
+    Late,
 }
 
 /// A page with these entries, in the cache as if it had been read from the file. All the keys have one length, and all the values.
@@ -54,8 +59,8 @@ priv fn put_in_two(m: Moment, tree: u64, spot: u64, cut: u64, harm: Harm, mut pa
         match all.value() { .Short { bytes } => values.push(bytes.to_vec()), .Long { .. } => std.test.fail_msg("a long value") }
     }
     assert keys.len() == SPREAD
-    if harm != .Nothing { keys.swap(cut - 1, cut); values.swap(cut - 1, cut) }
-    let meets = if harm == .TooLow { keys[cut - 1].clone() } else { keys[cut].clone() }
+    if harm == .TooHigh || harm == .TooLow { keys.swap(cut - 1, cut); values.swap(cut - 1, cut) }
+    let meets = match harm { .TooLow | .Early => keys[cut - 1].clone(), .Late => keys[cut + 1].clone(), _ => keys[cut].clone() }
     let a = shelve(found.reader, page, 0, keys.view_of()[..cut], values.view_of()[..cut])
     let b = shelve(found.reader, page + 1, 0, keys.view_of()[cut..], values.view_of()[cut..])
     let below: Vec<Vec<u8>> = []
@@ -90,7 +95,9 @@ priv fn try_every_place(m: Moment, tree: u64, spot: u64, mut page: u32, want: [u
     let r = m.snapshot.tree(META)?.reader
     // The leaves can't meet before the second entry, because then the first leaf would start after the branch says.
     for cut in 2..SPREAD {
-        for harm in [Harm.Nothing, .TooHigh, .TooLow] {
+        for harm in [Harm.Nothing, .TooHigh, .TooLow, .Early, .Late] {
+            // It has no second entry.
+            if harm == .Late && cut + 1 == SPREAD { continue }
             let pages = put_in_two(m, tree, spot, cut, harm, mut page)?
             for room in [1u64, 2, 3, 16, 63, 64, 65, 100] {
                 let what = "$cut in the first leaf, $harm, room for $room"
@@ -286,18 +293,20 @@ test "damage: two rows with the same key are never the wrong two without an erro
         let noticed: u64 = 0
         provide { Tables.Stored(m) } {
             for cut in 2..SPREAD {
-                for harm in [Harm.Nothing, .TooHigh, .TooLow] {
+                for harm in [Harm.Nothing, .TooHigh, .TooLow, .Early, .Late] {
+                    if harm == .Late && cut + 1 == SPREAD { continue }
                     let _ = put_in_two(m, index_tree(index), m.s.plan.index_spot(i), cut, harm, mut page)?
                     let found = m.s.desk.with { mut d =>
                         d[0].from.clear()
                         hemolith.value.push_key(mut d[0].from, .Int(5), .Int, false) ?? ()
                         try rows_with_key(here, m.s.plan, mut d[0], i)
                     }
-                    // Only the first two are looked at, so what's wrong further on doesn't matter.
-                    if found is .Err(e) { assert harm != .Nothing && cut == 2 && e is .Failed(why) && why.code == "damaged_page"; noticed += 1 } else { assert found == .Ok((1u64, 2u64)) }
+                    // They're both in the first leaf. There's nothing wrong with that one if it's `Late`, and the second may not be read.
+                    if found is .Err(e) { assert harm != .Nothing && e is .Failed(why) && why.code == "damaged_page"; noticed += 1 }
+                    else { assert (harm == .Nothing || harm == .Late) && found == .Ok((1u64, 2u64)) }
                 }
             }
         }
-        assert noticed == 2
+        assert noticed >= 3 * (SPREAD - 2)
     }
 }
