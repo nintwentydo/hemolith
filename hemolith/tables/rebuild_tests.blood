@@ -459,7 +459,7 @@ test "rebuild: a file in the database's folder that isn't the database's stays t
         let rows: Vec<(u64, Vec<(str, hemolith.value.Value)>)> = [(i, [("n", .Int(if i == 300 { 1 } else { i.to_i64() }))]) for i in 1u64..=300]
         fill_table(mut s, "T", rows)?
         let own = std.bytes.of_str("My shopping list")
-        std.sys.Fs.write("/db/sort", own.clone())?
+        std.sys.Fs.write("/db/sort", own)?
         let before = names_in("/db")?
         assert before.contains("sort")
         assert try_change(mut s, [new_index("T", ["n"])])? == "done"

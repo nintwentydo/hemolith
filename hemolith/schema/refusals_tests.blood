@@ -459,6 +459,9 @@ test "a choice that a check mentions can't be lost by changing the field's type"
     assert refusal([sent_check("status <> 'sent'"), .DropType("Status"), to("status", .Choices(["open"]))])?.starts_with("choice_in_check 2")
     // A new order makes this a new type, not a shorter list of the same choices.
     assert refusal([.AddCheck { table: "Shipment", check: check("size = 'large'") }, to("size", .Choices(["tiny", "small"]))])?.starts_with("choice_in_check 1")
+    // Choices that stay, on both sides of the one that goes, don't hide it.
+    assert refusal([.AddChoice { of: .Named("Status"), choice: "late" }, sent_check("status <> 'sent'"), to("status", .Choices(["open", "late"]))])?
+        .starts_with("choice_in_check 2")
     // Without this, the last change would let rows that were 'open' break the check.
     assert refusal([sent_check("status <> 'sent'"), to("status", .Choices(["open", "paid"])), .RenameChoice { of: .On { table: "Shipment", field: "status" }, choice: "open", to: "sent" }])?
         .starts_with("choice_in_check 1")

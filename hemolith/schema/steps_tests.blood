@@ -356,3 +356,12 @@ test "the links to a table are lost when it's dropped, not when the field gets a
 }
 
 priv fn to_these(tables: Vec<str>) -> Change { .SetType { table: "T", field: "to", kind: .Reference(tables.clone()) } }
+
+test "a field is found from anywhere in its table's list" {
+    // Fields never change places today. If they ever do, the steps still have to be about the right ones.
+    let t = apply(Schema.new(), [table("T", [field(name, .Int) for name in ["a", "b", "c"]])], 0)?.schema.tables[0].clone()
+    for start in 0..=t.fields.len() {
+        for i in 0..t.fields.len() { assert place_from(t, start, t.fields[i].slot) == i }
+        assert place_from(t, start, 99) == t.fields.len()
+    }
+}

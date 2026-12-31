@@ -156,7 +156,7 @@ test "sort: any amount of memory gives what a plain sort gives" (seed: u64) {
 test "sort: a file that's there already is somebody else's, and stays as it is" {
     provide { std.sys.MemFs, SpoilerState, SpoiltFs } {
         let own = Vec.filled<u8>(5000, 9)
-        std.sys.Fs.write("/tmp-sort", own.clone())?
+        std.sys.Fs.write("/tmp-sort", own)?
         std.sys.Fs.make_dir_all("/tmp-sort.1")?
         let r = std.rand.seeded(5)
         let all = some(mut r, 300)

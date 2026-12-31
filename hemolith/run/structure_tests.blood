@@ -917,9 +917,9 @@ test "a type with thousands of choices doesn't get in the way of a small change"
             ("alter type Big drop value 'c7'", "changed 0 "),
             ("alter table Other alter column k type F", "changed 0 "),
         ] {
-            let (effort, _) = checking_effort(store, text.clone(), Params.new())?
+            let (effort, _) = checking_effort(store, text, Params.new())?
             assert effort < copying + MOST_EFFORT / 100
-            assert say(store, text.clone(), Params.new(), anything) == said
+            assert say(store, text, Params.new(), anything) == said
         }
     }
 }
@@ -933,7 +933,7 @@ test "a dropped choice needs no step for a table that the same request makes" {
             let store = store_with("create type E as enum (${choice_list(2_001)})")?
             defer MemoryStore.release(move store)
             assert say(store, text.clone(), Params.new(), anything) == said
-            if text.starts_with("create") && said == "changed 1 " { assert say(store, drops.clone(), Params.new(), anything).starts_with("work_limit ") }
+            if text.starts_with("create") && said == "changed 1 " { assert say(store, drops, Params.new(), anything).starts_with("work_limit ") }
         }
     }
 }
