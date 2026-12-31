@@ -199,7 +199,7 @@ MISTAKES = [
     ("the first reply differs from the next", S + "stand_in/stand_in.blood",
      "        answer.send_again(saved.view_of())?\n        return\n", "        fail e.clone()\n", answers("writes sent again")),
     ("a damaged reply reads as if nothing happened", W + "reply.blood",
-     "with a new write_id.\").with_maybe_done()", "with a new write_id.\")", answers("writes sent again")),
+     "prove that it never happened.\").with_maybe_done()", "prove that it never happened.\")", answers("writes sent again")),
     ("a late success turns into running out of time", S + "run.blood",
      "        .Ok(_) => if !answer", "        .Ok(_) => if std.sys.Clock.now() >= s.deadline { .Some(out_of_time()) } else if !answer", answers("saving slowly")),
     ("a full disk is a 500", S + "reply.blood", "        .Full => 507,", "        .Full => 500,", answers("saving slowly")),
