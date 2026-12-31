@@ -130,6 +130,9 @@ priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.
 priv const CLOSE_NS: u64 = 20_000_000_000
 priv const CLOSE_EACH_NS: u64 = 1_000_000_000
 
+/// How long the databases have, out of that, to begin clearing their logs. That only makes the next start faster, so none begins it later.
+priv const CLEAR_NS: u64 = 10_000_000_000
+
 /// How long a thread that's told to start can take. See [[is_on_its_own]].
 priv const START_NS: u64 = 5_000_000_000
 
@@ -175,13 +178,18 @@ priv fn serve(folder: str)
         },
     }
     let served: Option<str> = .None
-    let (go, go_watch, looked, kept) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
+    let (go, go_watch, looked, over, kept) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     let is_missing = std.sync.Atomic.new(false)
     let unknown: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(.None)
     let until: u64 = 0
     scope {
         let keepers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..KEEPERS { keepers.push_linear(fork { if is_on_its_own(go) { shared.with { e => e.look_after() } } else { is_missing.store(true, .Release) } }) }
+        for _ in 0..KEEPERS {
+            keepers.push_linear(fork {
+                if is_on_its_own(go) { shared.with { e => e.look_after() } } else { is_missing.store(true, .Release) }
+                over.release(1)
+            })
+        }
         // This looks into the databases' folders too.
         keepers.push_linear(fork {
             if is_on_its_own(go) { shared.with { e => let text = about_unknown(folder, e); unknown.with { mut u => u = text } } } else { is_missing.store(true, .Release) }
@@ -205,9 +213,19 @@ priv fn serve(folder: str)
             else if is_missing.load(.Acquire) { .Err(hemolith.server.StartError { message: "This machine didn't start the few threads that look after databases. Try again when it's less busy, or allow the server more threads." }) }
             else { provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve(settings) } }
         if ended is .Err(why) { served = .Some(why.message.clone()) }
-        until = std.sys.Clock.now() + CLOSE_NS + shared.with({ e => e.stop(); e.databases().len() }) * CLOSE_EACH_NS
+        let now = std.sys.Clock.now()
+        // If it never served anyone, nothing is new, and whoever started it wants to know what's wrong.
+        let clear_until = if served.is_some() { 0 } else { now + CLEAR_NS }
+        until = now + CLOSE_NS + shared.with({ e => e.stop(clear_until); e.databases().len() }) * CLOSE_EACH_NS
         let watcher = fork { see_it_close(go_watch, kept, until) }
         go_watch.release(1)
+        // While they clear the logs, another signal means that someone doesn't want to wait for that.
+        let ended_keepers: u64 = 0
+        while ended_keepers < KEEPERS {
+            if over.try_acquire(1) { ended_keepers += 1; continue }
+            let signal = std.sys.Signals.wait(signals, .Some(1_000_000)) ?? .None
+            if signal is .Some(.Int) || signal is .Some(.Term) { shared.with { e => e.stop_clearing() } }
+        }
         for k in move keepers { std.tasks.Task.join_ok(move k) }
         kept.release(1)
         std.tasks.Task.join_ok(move watcher)
