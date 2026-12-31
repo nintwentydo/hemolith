@@ -263,13 +263,14 @@ test "checking a request looks at the clock and the flag as it goes" {
 test "statements, expressions and copying all bring the next look at the clock closer" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let fields = std.text.join(["f$i int optional" for i in 0..1_000u64], ", ")
-        let store = store_with("create table T (n int); create table Wide (n int, $fields)")?
+        let store = store_with("create table T (n int, t references T optional); create table Wide (n int, $fields)")?
         defer MemoryStore.release(move store)
         let known = Structure.unknown()
         provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
-        // How many statements and expressions there are, which each count as 5,000.
+        // How many statements, expressions and steps of a path there are, which each count as 5,000.
         for (text, parts) in [
             ("delete from T where false;".repeat(3_000), 6_000u64), ("select n from T where n = 1${" or n = 1".repeat(4_999)}", 15_000),
+            ("select n from T where n is null${" or t${".t".repeat(900)} is null".repeat(6)}", 5_400),
             // Each rename copies the structure, and there's little else in it.
             (std.text.join(["alter table T rename to U; alter table U rename to T; select n from T" for _ in 0..150u64], "; "), 0),
         ] {

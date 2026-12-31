@@ -361,6 +361,7 @@ test "a table can't be used before the statement that makes it" {
             ("$pin; select n from Pin; alter table Chat rename to City", "table_taken"), ("$pin; alter table Chat rename to City", "table_taken"),
             ("$pin; select n from Pin; alter table Chat rename to City; alter table City rename to Town; $city", "table_taken"), ("$pin; alter table Chat rename to City; alter table City rename to Town; $city", "table_taken"),
             ("$pin; select n from Pin; create type City as enum ('a'); drop type City; $city", "table_taken"), ("$pin; create type City as enum ('a'); drop type City; $city", "table_taken"),
+            ("$pin; select n from Pin; create type City as enum ('a')", "table_taken"), ("$pin; create type City as enum ('a')", "table_taken"),
             // An enum type had the name first.
             ("create type City as enum ('a'); $pin; drop type City; $city", "unknown_table"), ("create type City as enum ('a'); $pin; select n from Pin; drop type City; $city", "unknown_table"),
             ("create type City as enum ('a'); select count(*) as n from Chat; $pin; drop type City; $city", "unknown_table"),
@@ -417,6 +418,17 @@ test "a saved structure with a table that was never finished gives no answers" {
             let said = say(store, text, Params.new(), anything)
             if !said.starts_with("damaged ") { dbg("$text: $said") }
             assert said.starts_with("damaged ") && said.contains("never finished")
+        }
+        // A server keeps what it knows from one request to the next.
+        let text = "select n from T"
+        let request = hemolith.query.parse(text)?
+        let params = Params.new()
+        let kept = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            for _ in 0..3 {
+                let .Err(e) = try read_request(Question { request, text, params, now: 0, limits: PLENTY }, mut kept, anything) else { assert false; return }
+                assert e.code() == "damaged"
+            }
         }
         let going = std.sync.Atomic.new(false)
         assert write_stoppable(store, "insert into T set n = 2", test_key(1, 1), std.sync.Atomic.new(0u64), going, std.u64.MAX, std.u64.MAX) == "nobody knows: damaged"

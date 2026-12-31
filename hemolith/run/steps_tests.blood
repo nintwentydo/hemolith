@@ -298,6 +298,34 @@ test "a range has the right ends, whichever way its index goes" {
     }
 }
 
+test "two references can be compared if there's a table that both can name" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table A (n int); create table B (n int); create table C (n int); create table D (n int);
+            create table T (n int, ab references A | B, cb references C | B, cd references C | D, b references B, d references D);
+            insert into A set id = '${uid(1).text()}', n = 1; insert into B set id = '${uid(2).text()}', n = 2; insert into C set id = '${uid(3).text()}', n = 3; insert into D set id = '${uid(4).text()}', n = 4;
+            insert into T set n = 1, ab = one(B), cb = one(B), cd = one(C), b = one(B), d = one(D); insert into T set n = 2, ab = one(A), cb = one(C), cd = one(C), b = one(B), d = one(D)")?
+        defer MemoryStore.release(move store)
+        for (one, two, wanted) in [
+            // The one that they share is the last one of both.
+            ("ab", "cb", "1"), ("cb", "ab", "1"), ("ab", "b", "1"), ("b", "cb", "1"), ("cb", "cd", "2"), ("cb", "cb", "same_both_sides"),
+            ("ab", "cd", "type_mismatch"), ("cd", "ab", "type_mismatch"), ("ab", "d", "type_mismatch"), ("d", "cb", "type_mismatch"),
+        ] {
+            for text in ["select n from T where $one = $two", "select n from T where $one.id = $two.id"] {
+                let said = both_say(store, text, Params.new())
+                let right = if wanted.len() == 1 { said == "changed 0 n | $wanted" } else { said.starts_with("$wanted ") }
+                if !right { dbg("$text: $said") }
+                assert right
+            }
+        }
+        // One can only be saved in the other if it can name every table that the value could be from.
+        for (into, from_field, fits) in [("ab", "b", true), ("cb", "b", true), ("cd", "d", true), ("ab", "cb", false), ("b", "ab", false), ("cd", "b", false)] {
+            let said = say(store, "update T set $into = $from_field where false", Params.new(), anything)
+            if (said == "changed 0 ") != fits { dbg("$into = $from_field: $said") }
+            assert (said == "changed 0 ") == fits && (fits || said.starts_with("type_mismatch "))
+        }
+    }
+}
+
 test "an index only gives an order that it has, forwards or backwards" {
     let rows = [(1u64, 1u64), (1, 2), (2, 1), (2, 2), (3, 1)]
     let fill = std.text.join(["insert into T set a = ${row.0}, b = ${row.1}" for row in rows], "; ")
