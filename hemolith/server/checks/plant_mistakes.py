@@ -35,6 +35,8 @@ S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
 BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wire")
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
+BLOOD_SOCKET, BLOOD_LINE = ("blood", "hemolith/server/socket_tests.blood"), ("blood", "hemolith/server/log_line_tests.blood")
+BLOOD_REPLY, BLOOD_SCAN = ("blood", "hemolith/server/reply_tests.blood"), ("blood", "hemolith/wire/scan_tests.blood")
 BLOOD_STUCK = ("blood", "hemolith/server/stuck_tests.blood")
 BLOOD_CONNECTION = ("blood", "hemolith/server/connection_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
@@ -97,8 +99,8 @@ MISTAKES = [
      "if c.passed == until {", "if c.passed != 0 {", attack("a body that came before its time was up")),
     ("a head can take longer than the whole request may", S + "connection.blood",
      "started + head_ms(settings) * MS, shared)", "started + settings.head_time_ms * MS, shared)", BLOOD_CONNECTION),
-    ("a request that's there when the server begins to stop gets no answer", S + "connection.blood",
-     "receive(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, FINISHING, shared)", "receive_more(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, shared)", BLOOD_CONNECTION),
+    ("a request that's there when the server begins to stop gets no answer", S + "socket.blood",
+     "{ return .Closed }\n    receive(fd, mut c, until, FINISHING, shared)\n", "{ return .Closed }\n    receive_more(fd, mut c, until, shared)\n", BLOOD_CONNECTION),
     ("there are fewer threads than connections", S + "server.blood",
      ("for number in 0..settings.connections { tasks", "wait_for_threads(shared, settings.connections + OTHER_THREADS)"),
      ("for number in 0..32 { tasks", "wait_for_threads(shared, 32 + OTHER_THREADS)"), attack("busy processors")),
@@ -130,7 +132,7 @@ MISTAKES = [
     ("someone is woken who can't have the turn", S + "turns.blood",
      "        if !w.is_woken && line.shares[w.share].woken < room && line.woken < line.free {", "        if !w.is_woken && line.woken < line.free {", BLOOD_TURNS),
     ("a query goes on after its client has left", S + "run.blood",
-     "if has_left(fd, mut c) {", "if false && has_left(fd, mut c) {", attack("a reader that leaves")),
+     "if has_left(fd, mut c) { s.cut = true;", "if false && has_left(fd, mut c) { s.cut = true;", attack("a reader that leaves")),
     ("the time limit isn't looked at", S + "run.blood",
      "if now >= s.deadline {", "if false && now >= s.deadline {", attack("out of time while busy")),
     ("a slow reader has no time limit", S + "socket.blood",
@@ -183,7 +185,7 @@ MISTAKES = [
     ("nobody notes how long managing may take", S + "connection.blood", "        begin_managing(shared.progress[c.thread], std.sys.Clock.now(), settings)\n", "", attack("requests that hang")),
     ("a line gives managing a time limit that it doesn't have", S + "connection.blood", "begin_managing(shared.progress[c.thread], std.sys.Clock.now(), settings)", "may_run_until(shared.progress[c.thread], std.sys.Clock.now() + (2 * settings.turn_wait_ms + settings.time_limit_ms) * MS)", attack("requests that hang")),
     ("nobody notes that a request has ended", S + "stuck.blood", "    end(p)\n    write_log(", "    write_log(", attack("requests that hang")),
-    ("a request's own line comes before the note that it has ended", S + "stuck.blood", "    end(p)\n    write_log(log, number, took_ns, o)\n", "    write_log(log, number, took_ns, o)\n    end(p)\n", BLOOD_STUCK),
+    ("a request's own line comes before the note that it has ended", S + "stuck.blood", "    end(p)\n    write_log(log, mut line, number, took_ns, o)\n", "    write_log(log, mut line, number, took_ns, o)\n    end(p)\n", BLOOD_STUCK),
     ("a request that's still arriving is called stuck", S + "stuck.blood", "started + std.num.max(s.head_time_ms, s.request_time_ms) * MS + ", "started + ", BLOOD_STUCK),
     ("there's a line at every look", S + "stuck.blood", "    said.next = look.now + said.pause\n", "", BLOOD_STUCK),
     ("the pause between two lines doesn't grow", S + "stuck.blood", "    said.pause = std.num.min(said.pause * 2, LONGEST_PAUSE_NS)\n", "", BLOOD_STUCK),
@@ -246,7 +248,15 @@ MISTAKES = [
     ("the log has a name that didn't log in", S + "connection.blood",
      "    let tried = inside(", "    outcome.user = .Some(name.clone())\n    let tried = inside(", answers("logs keep secrets")),
     ("a name can add a line to the log", S + "log.blood",
-     "Some(name) => \" user=\\\"${escaped(name)}\\\"\"", "Some(name) => \" user=\\\"$name\\\"\"", BLOOD_SERVER),
+     "        push_escaped(mut out, name)\n", "        out.push_str(name)\n", BLOOD_SERVER),
+    ("a character that can't be seen goes into the log as it is", S + "log.blood",
+     "if b < 0x20 || b >= 0x7f || ", "if b < 0x20 || b > 0x7f || ", BLOOD_LINE),
+    ("a line of the log starts with the one before it", S + "log.blood",
+     "    line.clear()\n    push_log_line(", "    push_log_line(", BLOOD_LINE),
+    ("a time in the log loses its first zeros", S + "log.blood",
+     "    out.push_u64(n / 100)\n    out.push_u64(n / 10 % 10)\n", "    if n >= 100 { out.push_u64(n / 100) }\n    if n >= 10 { out.push_u64(n / 10 % 10) }\n", BLOOD_LINE),
+    ("a connection keeps the memory of a long line in the log", S + "socket.blood",
+     "    if c.line.cap() > MOST_LINE_KEPT { c.line = std.bytes.Bytes.new() }\n", "", BLOOD_LINE),
     # Saving, and sending again
     ("a saved write can still run out of time", S + "run.blood",
      "let until = std.num.max(s.deadline, std.sys.Clock.now() + LAST_PIECE_NS)", "let until = s.deadline", attack("saved after its time was up")),
@@ -445,6 +455,8 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      ".None => inside(p, IN_USERS) { still_works(login) } }", ".None => true }", manage("slow query with an old password")),
     ("a query isn't stopped by a new password while it waits", S + "run.blood",
      "let works = !room.waited || inside", "let works = true || inside", manage("query waits with an old password")),
+    ("the log blames the password of a client that had left", S + "run.blood",
+     "            else if has_left(fd, mut c) {", "            else if false {", manage("query waits with an old password")),
     ("nobody notices that a request had to wait for its turn", S + "turns.blood",
      "    waited = true\n", "", BLOOD_TURNS),
     ("nobody notices that a request had to wait", S + "room.blood",
@@ -722,6 +734,24 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "try edit_and_write(mut s, ready, write)", "try edit(mut s, ready)", attack("lists that nobody reads")),
     ("the longest row may never fit", S + "settings.blood", "2 * (hemolith.wire.MAX_ROW_BYTES + UNCOUNTED_BYTES), LARGEST_BYTES", "1, LARGEST_BYTES", BLOOD_SERVER),
 
+    # Waiting for the next request, and looking whether the client is still there
+    ("a request that has arrived already waits like any other", S + "connection.blood",
+     "    if c.rx.is_empty() && receive_next(", "    if receive_next(", attack("requests sent early")),
+    ("a server that's stopping waits before it reads", S + "socket.blood",
+     "if c.answered && phase(shared) < FINISHING && !wait(", "if c.answered && !wait(", BLOOD_SOCKET),
+    ("the first request on a connection waits before it's read", S + "socket.blood",
+     "if c.answered && phase(shared) < FINISHING && !wait(", "if phase(shared) < FINISHING && !wait(", BLOOD_SOCKET),
+    ("nobody looks at a quick write's client again before it's saved", S + "run.blood",
+     "if !a.only_reads() || now >= s.next_look {", "if now >= s.next_look {", attack("a client that leaves before the save")),
+    ("nothing says that a connection has had an answer", S + "connection.blood",
+     "    c.answered = true\n", "", BLOOD_SOCKET),
+    ("a read is taken for a write once its answer has ended", W + "writer.blood",
+     "    w.ending = w.out.len()\n    w.out.push_str(start)", "    w.only_reads = false\n    w.ending = w.out.len()\n    w.out.push_str(start)", BLOOD_WIRE),
+    ("the log says that a list was saved", S + "manage.blood",
+     "if only_looks(ready.wanted) { client_left().code }", "if false { client_left().code }", manage("lists for nobody")),
+    ("an answer counts as one that only reads until someone says otherwise", W + "writer.blood",
+     "only_reads: false,", "only_reads: true,", BLOOD_WIRE),
+
     # What the client is told
     ("the biggest body is told to try again for ever", S + "settings.blood",
      "body_cost(largest_body(s).saturating_add(2 * READ_BYTES))", "body_cost(largest_body(s))", attack("the biggest body in chunks")),
@@ -753,6 +783,14 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "{ failed = .Some(cannot(\"accept connections\", e)) }", "{ say(shared.log, \"Can't accept connections: ${e.kind.message()}\") }", attack("accepting can't start")),
     ("a web page can ask for /health", S + "head.blood",
      "let from_page = h.origin.is_some() || ", "let from_page = !health && h.origin.is_some() || ", attack("health with an Origin")),
+    ("long answers can be kept on the way", S + "reply.blood",
+     "chunked\\r\\nCache-Control: no-store\\r\\n", "chunked\\r\\n", BLOOD_REPLY),
+    ("what a client calls its request can end a header", S + "reply.blood",
+     "let _ = http.push_header(mut tx, r, REQUEST_HEADER, id) }", "tx.push_str(\"$REQUEST_HEADER: $id\\r\\n\") }", BLOOD_REPLY),
+    ("half a character in a string turns into another one", W + "scan.blood",
+     "with_surrogates(s.src[start..], .Reject)", "with_surrogates(s.src[start..], .Replace)", BLOOD_SCAN),
+    ("reading goes on from the wrong place after a string", W + "scan.blood",
+     "        s.at = start + once.offset()\n", "        s.at = once.offset()\n", BLOOD_SCAN),
     ("a byte that no character has counts as cut short", W + "scan.blood",
      "if b >= 0xc2 && b <= 0xdf { 2 }", "if b >= 0xc0 && b <= 0xdf { 2 }", answers("broken text")),
     ("two bytes that no character has count as cut short", W + "scan.blood",

@@ -62,6 +62,8 @@ class Maker:
         self.names = 0
         self.values = 0
         self.prefix = bytes(self.r.randrange(256) for _ in range(1000))
+        # Only keys of 8 bytes can be read a page at a time. Row numbers are.
+        self.numbered = self.shape == 1 or (self.shape == 6 and self.key_length == 8)
 
     def key(self):
         r, shape = self.r, self.shape
@@ -110,7 +112,7 @@ class Maker:
 
     def question(self, table, tree, start, kinds):
         r, db = self.r, self.db
-        kind = r.choice(kinds)
+        kind = r.choice(kinds + ["places"] * (2 if self.numbered else 0))
         total = (0, 0)
         if kind == "count":
             n = db.execute(f"select count(*) from {table}").fetchone()[0]
@@ -127,6 +129,12 @@ class Maker:
             for key, val in db.execute(f"select k, v from {table} where {same} order by k", (len(k), k)):
                 total = add(total, key, val)
             self.say(f"{start}under {tree} {hexed(k)}", total)
+        elif kind == "places":
+            k = b"" if r.random() < 0.3 else self.some_key(table)
+            for key, val in db.execute(f"select k, v from {table} where k >= ? order by k", (k,)):
+                total = add(total, key, val)
+            most, full = r.choice([0, 1, r.randrange(2, 60), 256, 10**9]), r.choice([0, 1, 8192, r.randrange(30_000), 65_536, 10**9])
+            self.say(f"{start}places {tree} {hexed(k)} {most} {full}", total)
         else:
             a = b"" if r.random() < 0.2 else self.some_key(table)
             b = None if r.random() < 0.2 else self.some_key(table)

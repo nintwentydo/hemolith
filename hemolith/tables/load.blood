@@ -76,9 +76,14 @@ pub fn NewDatabase.create(folder: str, options: Options) -> NewDatabase needs { 
 }
 
 /// Closes the files, whether or not a load has finished.
-pub fn NewDatabase.close(move n: NewDatabase) needs { std.sys.Fs } {
+pub fn NewDatabase.close(move n: NewDatabase) needs { std.sys.Fs } { let _ = n.close_and_tell() }
+
+/// The same, and says whether the disk took everything. See [[hemolith.store.Store.tell_end]].
+pub fn NewDatabase.close_and_tell(move n: NewDatabase) -> bool needs { std.sys.Fs } {
     let NewDatabase { store, .. } = move n
+    let is_told = store.tell_end()
     store.close()
+    is_told
 }
 
 /// A tree that's being built.
@@ -206,14 +211,14 @@ priv fn take_tree(mut w: hemolith.store.Write, s: hemolith.store.Session, mut go
 /// Puts something in line to be sorted.
 priv fn Loading.sort_later(mut l: Loading, group: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { LoadError } {
     if l.sorter.len_linear() == 0 { l.sorter.push_linear(hemolith.sort.Sorter.open(l.sort_file, l.memory) catch { e => fail sort_failure(e) }) }
-    l.sorter[0].add(group, key, value) catch { e => fail sort_failure(e) }
+    l.sorter[0].add(group, key, value, { => true }) catch { e => fail sort_failure(e) }
 }
 
 /// Takes what was put in line, in order.
 priv fn Loading.sorted(mut l: Loading) -> Option<hemolith.sort.Sorted> needs { std.sys.Fs } fails { LoadError } {
     if l.sorter.len_linear() == 0 { return .None }
     let s = l.sorter.pop_linear() catch { std.NotFound { .. } => return .None }
-    .Some(s.finish() catch { e => fail sort_failure(e) })
+    .Some(s.finish({ => true }) catch { e => fail sort_failure(e) })
 }
 
 /// Adds the ID of the next row of a table. Every ID has to be in before the first row.
@@ -262,7 +267,7 @@ priv fn build_id_trees(mut w: hemolith.store.Write, s: hemolith.store.Session, m
     let last_table: u64 = 0
     let last_number: u64 = 0
     loop {
-        let more = sorted.next() catch { e => fail sort_failure(e) }
+        let more = sorted.next({ => true }) catch { e => fail sort_failure(e) }
         if !more { break }
         let table = sorted.group().to_u32()
         let number = number_in(sorted.value()) ?? 0
@@ -412,7 +417,7 @@ priv fn build_index_trees(plan: Plan, mut w: hemolith.store.Write, s: hemolith.s
     let last: Vec<u8> = []
     let last_tree: u64 = 0
     loop {
-        let more = sorted.next() catch { e => fail sort_failure(e) }
+        let more = sorted.next({ => true }) catch { e => fail sort_failure(e) }
         if !more { break }
         let tree = sorted.group()
         let key = sorted.key()

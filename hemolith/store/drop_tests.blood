@@ -221,6 +221,48 @@ test "drop: if the disk can't read a page, what's left waits a while, and then g
     }
 }
 
+/// A write that isn't safe yet leaves the memory of its pages to the next one, and that can be a part. Whatever is in there makes no
+/// difference to the part, and a reader who still has the tree sees nothing of it.
+test "drop: a part takes the memory that another write left, and leaves none behind" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let other = db.open_session()?
+        defer other.close()
+        s.upkeep()?
+        {
+            let old = other.read()?
+            defer old.close()
+            s.wait_for(hand_in_step(s, 1)?)?
+            let parts: u64 = 0
+            while parts < 12 {
+                let step = 2 + parts % 2
+                let _ = hand_in_step(s, step)?
+                spoil(s, parts)
+                let had = kept(s.store)
+                assert had.0 > 0
+                let .Some(tree) = s.look_ahead(8)? else { assert false; return }
+                assert kept(s.store) == had
+                assert s.do_part(8, tree, PART_WAIT)? is .Gone(_) && keeps_nothing(s.store)
+                parts += 1
+                // This one comes too late, so all it does with the memory is let go of it.
+                let last = hand_in_step(s, 4)?
+                spoil(s, parts)
+                assert kept(s.store).0 > 0 && s.do_part(8, tree, PART_WAIT)? == .Changed && kept(s.store).0 == 0
+                s.wait_for(last)?
+                assert step_of(old)? == 0
+            }
+        }
+        let _ = clear_all(s)?
+        // The last of those steps to touch tree 1 was step 3.
+        assert db.stats().live < 5 && step_now(s)? == 4
+        is_healthy(s)?
+    }
+}
+
 test "drop: a load that takes a big tree's place drops the old one" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         with_big_tree(tight())?

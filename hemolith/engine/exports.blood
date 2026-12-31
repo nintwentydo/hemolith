@@ -38,7 +38,7 @@ fn Engine.get_hold_of(e: Engine, name: str) -> std.sync.Shared<Opened> fails { E
     match move e.places.find(name) {
         .Open(o) => move o,
         .Shut { health, .. } => {
-            let why = match health { .Broken(why) | .Waiting(why) => why.clone(), .Fine | .Opening => "It's being opened." }
+            let why = match health { .Broken(why) | .Waiting(why) => why.clone(), .Stopped => "Its disk has just failed.", .Fine | .Opening => "It's being opened." }
             fail Error.CantBeUsed { name: name.clone(), why }
         },
         .NotThere => fail Error.UnknownDatabase { name: name.clone() },

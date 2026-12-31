@@ -3,7 +3,7 @@
 
     python3 hemolith/program/checks/hanging.py [--program HEMOLITH] [--only WORDS]
 
-The disks are pretend, as in both.py. That one tries every kind of failure at every step, with a few clients. This one has crowds. Six
+The disks are pretend, as in both.py. That one tries every kind of failure at every step, with a few clients. This one has crowds. Nine
 servers run at the same time, each with a disk that hangs until this script says otherwise:
 
   crowds   Two databases are on that disk, and far more writes wait for it than can run at once. A third database is on a good disk. Its
@@ -13,13 +13,19 @@ servers run at the same time, each with a disk that hangs until this script says
            rows, and the next writes work.
   users    The server's own users are on that disk. A crowd of changes to them waits, and every database goes on.
   closing  The disk starts to hang when nobody uses the database. The server has to write to it once more as it closes the database.
+  reads_untested, closing_untested
+           The same on a file system that Hemolith wasn't tested on. The last line has to say what to copy before the next start, because
+           another disk could have failed meanwhile, and nobody would know.
+  hurried_untested
+           The same again, and a second signal comes while the server waits for the rest of a request. Then it doesn't clear the logs, and the
+           disk only holds it up once it closes the databases.
   logs     Only the server's own log is on that disk. Nobody has to wait for it, and the end only waits for a moment.
 
 Apart from `back`, each of them ends with SIGTERM while the disk still hangs. The server gives up on it after `stop_time_ms` and a little more, says in its
 log what it was waiting for, and ends with an error. Nobody is told that a write was saved while its disk hangs, and nobody loses their
 connection before SIGTERM. After a new start on a healthy disk, every row that was there before is still there once, and so is every write
 that was answered as saved. Every other one is there once or not at all, until it's sent again.
-A write that ran out of time isn't there, whether or not its answer was sure of that.
+A write that ran out of time isn't there, and its answer has to be sure of that.
 
 It takes about 40 seconds. The last lines say how long the disk kept people waiting past their time limit.
 """
@@ -30,6 +36,7 @@ import http.client
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -40,10 +47,11 @@ from pathlib import Path
 
 import both
 from both import HANG, HANG_FLUSH, HANG_WRITE, Bad, Disks, need
-from real import ANY_DISK, Incomplete, Real, Refused, build, uuid7
+from real import ANY_DISK, BTRFS, Incomplete, Real, Refused, build, uuid7
 
 # What's on the disk that hangs.
-ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "back": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",),
+ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "reads_untested": ("data/databases/1",), "back": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",), "closing_untested": ("data/databases/1",),
+         "hurried_untested": ("data/databases/1",),
          "logs": ("logs",)}
 CROWD = 90      # Writes that wait at once. More than the 86 that can run.
 LIMIT = 1.0     # Their time limit, in seconds.
@@ -52,6 +60,11 @@ STOP = 1.0      # `stop_time_ms`, in seconds.
 GIVE_UP = 5.0   # How long the server waits after that. See ending.blood in hemolith/server.
 CLOSE, CLOSE_EACH = 20.0, 1.0    # How long the databases get to close, and how much more for each. See program.blood.
 LAST_LINES = 2.0                 # And the last lines of its log.
+FAILED_TO_CLOSE = "Ended without closing every database"
+FAILED_TO_WAIT = "Ended without waiting for "
+# What the last line says then about the files. On a file system that wasn't tested, another disk can have failed without anyone knowing.
+ALL_IS_SAVED = "Everything that was answered as saved is saved."
+COPY_FIRST = "First copy the server's whole folder to another disk. Then restart the computer if you can"
 # How a write that waits for the disk can be refused. All of these come before it's in the log, so it isn't there.
 WHY = {"out_of_time", "too_busy", "management_busy", "stopping"}
 
@@ -75,9 +88,7 @@ class Write:
             self.could, self.code = {1}, "saved"
         except Refused as e:
             self.code, self.is_settled, self.is_sure = e.code, bool(e.settled), not e.maybe_done
-            # Its time can be up before it had its turn, when nobody has looked for an earlier copy with its ID yet. That's all that the
-            # answer isn't sure about, and there's no earlier copy here. So this one can't be there either.
-            if self.is_sure or self.ran_out():
+            if self.is_sure:
                 self.could = {0}
         except (ConnectionError, Incomplete, http.client.IncompleteRead):
             self.code = "no answer"
@@ -89,8 +100,8 @@ class Write:
         return self
 
     def ran_out(self):
-        """Whether it ran out of time. Without an ID, there's no earlier copy to wonder about, so then its answer has to be sure."""
-        return self.code == "out_of_time" and (self.is_sure or not self.action)
+        """Whether it ran out of time. That's only checked before it changes anything, so its answer has to be sure."""
+        return self.code == "out_of_time" and self.is_sure
 
 
 def until(is_so, seconds=30):
@@ -112,6 +123,8 @@ class Hanging:
         both.SPLITS[name] = {"names": ("the disk that hangs", "nothing"), "paths": ((), ON_IT[name], ())}
         self.disks = Disks(self.folder / "control", name)
         env = {"LD_PRELOAD": str(library), "DISKS_ROOT": str(self.folder / "disks"), "DISKS_JOURNAL": str(self.folder / "journal"), "DISKS_CONTROL": str(self.folder / "control")}
+        if name.endswith("_untested"):
+            env["DISKS_KIND"] = BTRFS
 
         def command(*words):
             ran = subprocess.run([program, *map(str, words)], env={**os.environ, **env}, capture_output=True, text=True, timeout=120)
@@ -195,12 +208,17 @@ class Hanging:
     def still_waiting(self):
         return sum(t.is_alive() for _, _, threads in self.waiting for t in threads)
 
-    def stop(self, wants, least, is_waiting=True):
-        """SIGTERM while the disk hangs. With `is_waiting`, somebody waits for it already. `least` is how long the server has to give it."""
+    def stop(self, wants, least, is_waiting=True, is_hurried=False):
+        """SIGTERM while the disk hangs. With `is_waiting`, somebody waits for it already. `least` is how long the server has to give it.
+        `is_hurried` sends another one while the server waits for its requests."""
         need(bool(self.disks[1].hanging) == is_waiting, f"{self.name}: {self.disks[1].hanging} threads wait for the disk, so stopping now shows something else")
         most = least + LAST_LINES + SLACK
         self.told = time.monotonic()
         self.server.process.send_signal(signal.SIGTERM)
+        if is_hurried:
+            # Linux makes one signal out of two that nobody has read yet.
+            need(until(lambda: "Stopping" in self.server.log()), f"{self.name}: the server doesn't say that it's stopping")
+            self.server.process.send_signal(signal.SIGTERM)
         try:
             code = self.server.process.wait(most + 10)
         except subprocess.TimeoutExpired:
@@ -211,8 +229,8 @@ class Hanging:
         need(least - 0.1 < took < most, f"{self.name}: it took {took:.1f} s to end after SIGTERM, and that should be {least:.0f} to {most:.0f} s")
         for want in wants:
             need(want in log, f"{self.name}: the log doesn't say '{want}'. It ends with: {log[-600:]}")
-        # The last of them is what has to come last.
-        need(not wants or log.endswith("\n") and wants[-1] in log.splitlines()[-1], f"{self.name}: '{wants[-1:]}' isn't in the last line. The log ends with: {log[-600:]!r}")
+        # The last two of them are about the end.
+        need(not wants or log.endswith("\n") and all(want in log.splitlines()[-1] for want in wants[-2:]), f"{self.name}: {wants[-2:]} aren't both in the last line. The log ends with: {log[-600:]!r}")
         need("panic" not in log and "trap" not in log, f"{self.name}: {log[-600:]}")
         for database, writes, threads in self.waiting:
             for t in threads:
@@ -305,18 +323,22 @@ def crowds(h):
     h.roles["meanwhile"] = 1
     need(h.still_waiting() > 40, "the crowd went away while the third database was busy")
     got = collections.Counter(w.code or "no answer yet" for w in writes)
-    took = h.stop(("Still waiting for ", "in database number 1", "in database number 2", "Ended without waiting for "), STOP + GIVE_UP)
+    took = h.stop(("Still waiting for ", "in database number 1", "in database number 2", FAILED_TO_WAIT, ALL_IS_SAVED), STOP + GIVE_UP)
     return f"{len(writes)} writes to two databases on a disk that hangs ({', '.join(f'{k}: {n}' for k, n in got.items())}). A third database had {went}. Ended {took:.1f} s after SIGTERM"
 
 
-def reads(h):
+def reads(h, advice=ALL_IS_SAVED):
     h.go_on("one", 0.2, ("read",))  # so that it's in memory
     h.hang(HANG_FLUSH | HANG_WRITE)
     h.crowd("one", 10)
     time.sleep(LIMIT)
     went = h.go_on("one", 4, ("read",), hanging=1)
-    took = h.stop(("Still waiting for ", "in database number 1", "Ended without waiting for "), STOP + GIVE_UP)
+    took = h.stop(("Still waiting for ", "in database number 1", FAILED_TO_WAIT, advice), STOP + GIVE_UP)
     return f"10 writes wait for the disk, and the same database had {went}. Ended {took:.1f} s after SIGTERM"
+
+
+def reads_untested(h):
+    return reads(h, COPY_FIRST)
 
 
 def back(h):
@@ -333,7 +355,7 @@ def back(h):
     took = time.monotonic() - works
     for w in writes:
         need(w.code == "saved" or w.ran_out(), f"back: write {w.n} waited for the disk, and once that worked it got {w.trouble or w.code}")
-    got = collections.Counter(w.code if w.is_sure or w.code == "saved" else f"{w.code} before its turn" for w in writes)
+    got = collections.Counter(w.code for w in writes)
     h.compare("once the disk was back")
     went = h.go_on("one", 1)
     code = h.server.stop()
@@ -346,11 +368,11 @@ def users(h):
     # Most of them wait a second for their turn. The first database is used meanwhile, and the others once they've been refused.
     h.crowd("three", CROWD, action="create_role")
     went = ", ".join(f"'{d}' had {h.go_on(d, 1.5, first=k * 1_000_000, hanging=1)}" for k, d in enumerate(h.names, 1))
-    took = h.stop(("Still waiting for ", "to /manage", "Ended without waiting for "), STOP + GIVE_UP)
+    took = h.stop(("Still waiting for ", "to /manage", FAILED_TO_WAIT, ALL_IS_SAVED), STOP + GIVE_UP)
     return f"{CROWD} changes to users need the disk that hangs. Meanwhile {went}. Ended {took:.1f} s after SIGTERM"
 
 
-def closing(h):
+def closing(h, advice=ALL_IS_SAVED, is_hurried=False):
     c = h.client("one")
     writes = [Write(i).send(c, 5) for i in range(50)]
     h.waiting.append(("one", writes, []))
@@ -358,8 +380,25 @@ def closing(h):
     # These can call for upkeep, and that has to be over.
     need(until(h.is_idle), "the server never leaves its disk alone")
     h.hang(HANG_FLUSH | HANG_WRITE)
-    took = h.stop(("Ended without closing every database",), CLOSE + len(h.names) * CLOSE_EACH, is_waiting=False)
+    if is_hurried:
+        # The server gives a client two seconds for this.
+        half = socket.create_connection(("127.0.0.1", h.server.port), 30)
+        half.sendall(b"POST /query HTTP/1.1\r\n")
+        time.sleep(0.2)
+    took = h.stop((FAILED_TO_CLOSE, advice), CLOSE + len(h.names) * CLOSE_EACH, is_waiting=False, is_hurried=is_hurried)
+    if is_hurried:
+        with half:
+            got = half.recv(4096)
+        need(b'"stopping"' in got, f"{h.name}: the server wasn't waiting for the rest of a request, so this shows nothing. That one got {got!r}")
     return f"nobody used the database when its disk began to hang. Ended {took:.1f} s after SIGTERM"
+
+
+def closing_untested(h):
+    return closing(h, COPY_FIRST)
+
+
+def hurried_untested(h):
+    return closing(h, COPY_FIRST, is_hurried=True)
 
 
 def logs(h):
@@ -376,11 +415,11 @@ def main():
     options.add_argument("--only", default="", help="only the ones with this in their name")
     given = options.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    chosen = [w for w in (crowds, reads, back, users, closing, logs) if given.only in w.__name__]
+    chosen = [w for w in (crowds, reads, reads_untested, back, users, closing, closing_untested, hurried_untested, logs) if given.only in w.__name__]
     if not chosen:
         sys.exit(f"nothing here has '{given.only}' in its name")
     problems, late, began, open_now = 0, [], time.monotonic(), []
-    with tempfile.TemporaryDirectory(prefix="hemolith-hanging-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(6) as pool:
+    with tempfile.TemporaryDirectory(prefix="hemolith-hanging-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(9) as pool:
         base = Path(base).resolve()
         program = Path(given.program or build(into=base)).resolve()
         library = base / "libdisks.so"

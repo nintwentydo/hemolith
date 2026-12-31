@@ -34,6 +34,7 @@ USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't b
 ANY_DISK = "allow_unproven_disk=1"
 UNTESTED = re.compile(r"^Warning: The folder .*, where Hemolith hasn't been tested\.")
 TESTED = {"ext2/ext3", "xfs"}   # as `stat` calls them. The first is ext4 too.
+BTRFS = "0x9123683e"            # for PLUG_KIND, see plug.c
 
 
 def kind_of(folder):

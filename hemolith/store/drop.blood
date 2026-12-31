@@ -151,7 +151,7 @@ priv fn part_record(tree: u64, most: u64) -> Vec<u8> { let b: Vec<u8> = [A_PART]
 
 /// Does what one of the store's own records says while the database is being opened. A part lets go of the same pages as the first time, so
 /// the changes after it find as much room as they did then.
-fn do_own_again(s: Session, base: State, record: [u8]) -> hemolith.pages.Sealed needs { std.sys.Fs } fails { Error } {
+fn do_own_again(s: Session, base: State, record: [u8]) -> hemolith.pages.SealedBytes needs { std.sys.Fs } fails { Error } {
     // One from `mark_root` has nothing in it to do. Being there was its whole job.
     if record.len() == 17 && record[0] == A_PART {
         match move try do_part_again(s, base, std.bytes.load_u64_le(record, 9), std.bytes.load_u64_le(record, 1)) {
@@ -162,15 +162,15 @@ fn do_own_again(s: Session, base: State, record: [u8]) -> hemolith.pages.Sealed 
         }
     }
     let Write { inner, .. } = s.start(base, std.u64.MAX)
-    seal(s.store, s.reader(), move inner)?
+    seal_bytes(s.store, s.reader(), move inner)?
 }
 
-priv fn do_part_again(s: Session, base: State, tree: u64, most: u64) -> hemolith.pages.Sealed needs { std.sys.Fs } fails { Error } {
+priv fn do_part_again(s: Session, base: State, tree: u64, most: u64) -> hemolith.pages.SealedBytes needs { std.sys.Fs } fails { Error } {
     let Write { inner, .. } = s.start(base, std.u64.MAX)
     let w = inner.pick_up(s.reader())
     let done = try w.drop_some(tree, most)
     let parked = w.put_down()
     if done is .Err(e) { s.drop_pages(move parked); fail page_error(e) }
     // Two places that lead to one page only show here. The first time, they may not have shown at all.
-    seal(s.store, s.reader(), move parked)?
+    seal_bytes(s.store, s.reader(), move parked)?
 }

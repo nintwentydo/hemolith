@@ -37,7 +37,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Hemolith-Request` | A new name for each request, of 1 to 64 letters, digits or hyphens. The answer has the same one. You can leave it out, but **don't send a write without one**. See [below](#naming-a-request). The examples leave it out to stay short. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
-- **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request and you get no answer. A change may still have happened.
+- **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request when it notices, and then you get no answer. A quick read may be answered before that, and a change may still have happened.
 - **Wait for the answer before you send the next request.** If you send 64 KB or more after a request to `/manage`, the server also takes it that you've left.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
@@ -455,7 +455,7 @@ These come from the server itself, from reading the request and from opening or 
 | 500 | `damaged_reply` | The write came before, but its saved answer is damaged. | look first |
 | 500 | `saved_without_answer` | **The write happened,** but the server couldn't write its answer. That's a mistake in Hemolith. | look first |
 | 501 | `not_supported` | The server doesn't know the method or the transfer encoding. | fix it |
-| 503 | `database_unavailable` | The database is being opened. If there's no `Retry-After`, it can't be opened until someone looks at the server. | soon |
+| 503 | `database_unavailable` | The database is being opened, or its disk has just failed. If there's no `Retry-After`, it can't be opened until someone looks at the server. | soon |
 | 503 | `lost_request` | The server lost track of the request. That's a mistake in Hemolith. | fix it |
 | 503 | `broken_answer` | The server couldn't write the answer. That's a mistake in Hemolith. | fix it |
 | 503 | `too_many_connections` | Every connection is in use. | soon |

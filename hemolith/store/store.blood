@@ -177,6 +177,9 @@ struct Desk {
     newest: State,
     /// Oldest first.
     coming: std.VecDeque<Coming>,
+    /// Memory for the next write's pages, from the writes in `coming`. There are never more of these than those writes have pages, and
+    /// none once they're all safe. So a database that nobody is writing to holds nothing here, and not even an empty list has room left.
+    memory: Vec<Vec<u8>>,
     saved: Saved,
     /// Only whoever has `flush_turn` uses this.
     roots: Roots,
@@ -294,7 +297,7 @@ fn disk_error(e: std.sys.IoError) -> Error { if is_full(e.kind) { .DiskFull } el
 /// Linux's code for a disk quota that has run out, or macOS's.
 priv const EDQUOT: i32 = if std.os.linux() { 122 } else { 69 }
 /// Whether a write ran out of room. Never ask this about a flush.
-fn is_full(k: std.sys.IoKind) -> bool { k is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
+pub fn is_full(k: std.sys.IoKind) -> bool { k is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
 
 /// Runs `body` with the desk, while nobody else can use it. It must not reach the disk, and it can't fail: in Blood 0.0.27 that would
 /// skip giving the turn back.
@@ -309,18 +312,41 @@ fn Core.with_desk<R: ?Discard>(s: Core, body: (mut Desk) -> R from { body }) -> 
 fn Core.stop(s: Core) { s.shown.with { mut v => v.stopped = true } }
 fn Core.is_stopped(s: Core) -> bool { s.shown.with { mut v => v.stopped } }
 
-/// Makes a write the one that the next one starts from. Readers can't see it yet.
-fn Core.add(s: Core, state: State, move sealed: hemolith.pages.Sealed) {
+/// The most pages' worth of memory to keep for the next write, which is 1 MB. It's never more than one write may use either. A database
+/// that has stopped keeps what it had just then until it's closed.
+priv const MOST_KEPT: u64 = 128
+/// The list of that memory never has room for more than this, which is 6 KB. After a big write it had room for all of that write's pages.
+priv const LONGEST_LIST: u64 = MOST_KEPT * 2
+
+/// Makes a write the one that the next one starts from. Readers can't see it yet. `memory` held its pages, and nothing may need what's
+/// in there any more.
+fn Core.add(s: Core, state: State, move sealed: hemolith.pages.Sealed, move memory: Vec<Vec<u8>>) {
     let coming: Option<Coming> = .Some(Coming { state, sealed: move sealed })
-    s.with_desk { mut d =>
+    let _extra = s.with_desk { mut d =>
         d.newest = state
         if std.mem.take(mut coming) is .Some(c) { d.coming.push_back(c) }
+        std.mem.swap(mut d.memory, mut memory)
+        spare_memory(s, mut d)
     }
+}
+
+/// Gives back the memory that may not be kept any longer, so that it can be let go of when nobody has to wait for that.
+priv fn spare_memory(s: Core, mut d: Desk) -> Vec<Vec<u8>> {
+    let waiting: u64 = 0
+    for i in 0u64..d.coming.len() { if d.coming.get(i) is .Some(c) { waiting += c.sealed.pages.len() } }
+    let most = std.num.min(waiting, std.num.min(MOST_KEPT, s.options.write_bytes / hemolith.pages.PAGE))
+    let longest = if most == 0 { 0 } else { LONGEST_LIST }
+    if d.memory.len() <= most && d.memory.cap() <= longest { return [] }
+    // The list takes memory too, and it never gets shorter by itself. So what stays gets a new one, and the old one goes with the rest.
+    let stays = std.num.min(d.memory.len(), most)
+    let list = Vec.with_capacity<Vec<u8>>(stays)
+    for _ in 0u64..stays { if d.memory.try_pop() is .Some(m) { list.push(m) } }
+    std.mem.replace(mut d.memory, move list)
 }
 
 /// Makes every write up to log record `logged` the state that readers get. Those records have to be safe.
 fn Core.publish(s: Core, logged: u64) {
-    s.with_desk { mut d =>
+    let _extra = s.with_desk { mut d =>
         let last: Option<State> = .None
         while d.coming.front() is .Some(c) {
             if c.state.logged > logged { break }
@@ -330,6 +356,7 @@ fn Core.publish(s: Core, logged: u64) {
             last = .Some(next.state)
         }
         if last is .Some(state) { show(s, mut d, state) }
+        spare_memory(s, mut d)
     }
 }
 
@@ -410,8 +437,12 @@ pub fn Store.warning(s: Store) -> Option<str> {
     let .Some(.UnprovenDisk { kind, reads_directly }) = s.core.warning else { return .None }
     let name = hemolith.direct.name_of(kind)
     let what = if reads_directly { "where Hemolith hasn't been tested" } else { "which doesn't read straight from the disk when it's asked to" }
-    .Some("is on $name, $what. If the disk fails to save something, everything in it could be lost the next time it's opened, and the server does that by itself. Keep backups.")
+    .Some("is on $name, $what. If the disk fails to save something, everything in it could be lost the next time it's opened. Keep backups.")
 }
+
+/// Whether the database in `folder` is on a disk where a failed flush was tested. It doesn't have to be open. If it isn't tested, **don't open it
+/// again after the disk has failed** before somebody has copied its files. If Linux can't say what kind of disk it is, this is false.
+pub fn is_on_proven_disk(folder: str) -> bool needs { std.sys.Fs, hemolith.direct.Disk } { doubt_about_files(folder).is_none() }
 
 /// How many times anyone has looked for a page, since the database was opened: those that found it in memory, and those that didn't.
 pub fn Store.page_looks(s: Store) -> (u64, u64) {

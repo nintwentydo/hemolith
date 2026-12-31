@@ -109,7 +109,7 @@ priv fn expected(a: App, count: u64) -> Expected {
 
 /// Everything that can be wrong with what the store says.
 @derive(Copy, Eq, Show)
-priv enum Wrong { Lost { said: u64, there: u64 }, NeverMade, Differs { tree: u64, key: u64 }, Entries { tree: u64 }, WrongNumber, Damaged, WontOpen { error: Error }, Ended { error: Error }, Unhealthy, Leaked, Unreadable }
+priv enum Wrong { Lost { said: u64, there: u64 }, NeverMade, Differs { tree: u64, key: u64 }, Entries { tree: u64 }, WrongNumber, Damaged, WontOpen { error: Error }, Ended { error: Error }, Unhealthy, Leaked, Hoards, Unreadable }
 
 /// Turns the store's own error into one that ends the day.
 priv fn ok<T: ?Discard>(move r: Result<T, Error>) -> T fails { Wrong } { match move r { .Ok(x) => x, .Err(e) => fail Wrong.Ended { error: e } } }
@@ -199,6 +199,7 @@ priv fn look_with(a: App, s: Session) -> u64 needs { std.sys.Fs } fails { Wrong 
 
 /// Starts a write, and makes the next step's changes. If that fails, gives up and says so.
 priv fn begin_step(a: App, s: Session, st: Step) -> Write needs { std.sys.Fs } fails { Error } {
+    spoil(s, st.seed)
     let w = s.begin()?
     let made = try do_step(mut w, s, st, a.steps.len() + 1)
     if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
@@ -242,6 +243,7 @@ priv fn app_saves(mut a: App, s: Session, seed: u64, loads: bool) needs { std.sy
 
 /// Starts a write, learns how many steps there are, and gives up. The answer counts as a promise.
 priv fn app_asks(mut a: App, s: Session, seed: u64) needs { std.sys.Fs } fails { Wrong } {
+    spoil(s, seed)
     let w = ok(try s.begin())?
     let st = next_step(a, s, seed, seed % 3 == 0)
     let out: Vec<u8> = []
@@ -304,6 +306,7 @@ priv fn day(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys.Fs, D
         else if what < 23 { ok(try s.write_out())? }
         else if what < 24 { ok(try s.upkeep())? }
         else { app_reads(mut a, s, more, steps - n - 1)?; return }
+        if !keeps_little(s.store) { fail Wrong.Hoards }
     }
 }
 

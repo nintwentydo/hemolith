@@ -1,0 +1,114 @@
+// Reading a string in one go has to give the text, the place and the error that it gave when it was gone through twice.
+namespace hemolith.wire
+
+/// [[take_text]] as it was before, and the model for it now.
+priv fn twice(mut s: Scan) -> str fails { Trouble } {
+    let first = peek(mut s)?
+    let start = s.at
+    if first != '"' { skip_other(mut s)?; fail wrong(start) }
+    decode_text(take_raw(mut s)?) catch { Trouble { at, kind } => fail Trouble { at: start + at, kind } }
+}
+
+/// What reading one string gives, and where that leaves the scan.
+priv fn one_text(src: [u8], from: u64, is_new: bool) -> str {
+    let s = Scan { src, at: from }
+    let got = if is_new { try take_text(mut s) } else { try twice(mut s) }
+    match got { .Ok(text) => "$text, up to ${s.at}", .Err(e) => "$e, at ${s.at}" }
+}
+
+/// Everything in an object or an array of strings, or in one string. It ends with what was wrong, if anything was.
+priv fn walk(src: [u8], is_new: bool) -> str {
+    let out = ""
+    let s = match try open_json(src) { .Ok(s) => s, .Err(e) => return "$e" }
+    let ended = try {
+        let first = true
+        let open = peek(mut s)?
+        if open == '{' {
+            s.at += 1
+            while goes_on(mut s, mut first, '}')? {
+                if peek(mut s)? != '"' { fail Trouble { at: s.at, kind: .NotJson } }
+                out.push(if is_new { take_text(mut s)? } else { twice(mut s)? })
+                take_byte(mut s, ':')?
+                out.push(if is_new { take_text(mut s)? } else { twice(mut s)? })
+            }
+        } else {
+            take_byte(mut s, '[')?
+            while next_item(mut s, mut first)? { out.push(if is_new { take_text(mut s)? } else { twice(mut s)? }) }
+        }
+        check_end(mut s)?
+    }
+    match ended { .Ok(_) => "$out, and all of it", .Err(e) => "$out, then $e" }
+}
+
+/// Pieces of a string between its quotes: plain text, every escape, halves of characters, and what no string can have.
+priv const PIECES: [str; 40] = [
+    "a", "plain text", " ", "/", "é", "🚢", "\u{7f}", "\u{2028}", "a much longer piece of plain text, past one step of any scanner", "{", "}", ",", ":", "'",
+    "\\\"", "\\\\", "\\/", "\\b", "\\f", "\\n", "\\r", "\\t", "\\u0000", "\\u00e9", "\\uFFFF", "\\ud83d\\udea2", "\\ud800", "\\udc00", "\\ud800x", "\\ud800\\n",
+    "\\ud800\\ud800", "\\u12", "\\u12g4", "\\x", "\\", "\"", "\u{0}", "\n", "\u{1f}", "\t",
+]
+
+/// A string with its quotes. Most of them are good, and the later pieces are the bad ones.
+priv fn push_string(mut p: Picker, mut out: Vec<u8>) {
+    let kinds: u64 = [9u64, 14, 26, 26, 40][below(mut p, 5)]
+    out.push('"')
+    for _ in 0..below(mut p, 5) { out.push_bytes(PIECES[below(mut p, kinds)]) }
+    if below(mut p, 30) > 0 { out.push('"') }
+}
+
+@timeout(ms: 60000)
+test "a string read in one go gives the same text, place and error as before" (seed: u64) {
+    let p = picker(seed * 7 + 3)
+    let good: u64 = 0
+    let bad: u64 = 0
+    for _ in 0..400 {
+        let src: Vec<u8> = []
+        for _ in 0..below(mut p, 3) { src.push([0x20u8, 0x0a, 0x09][below(mut p, 3)]) }
+        push_string(mut p, mut src)
+        // What follows can be anything, and none of it belongs to the string.
+        src.push_bytes(["", " ", ",", "}", ":1", "x", "\"", "\"more\"", "\\", "1"][below(mut p, 10)])
+        // Cut short at every byte, even inside a character.
+        for end in 0..=src.len() {
+            let some = src.view_of()[0..end]
+            if !std.bytes.is_valid_utf8(some) {
+                std.test.assert_eq("bad UTF-8", walk(some, true), walk(some, false))
+                continue
+            }
+            let got = one_text(some, 0, true)
+            let want = one_text(some, 0, false)
+            if got != want { std.test.fail_msg("${std.text.from_utf8_lossy(some)} gives $got, and gave $want") }
+            if got.contains(", up to ") { good += 1 } else { bad += 1 }
+        }
+    }
+    assert good > 200 && bad > 2000
+}
+
+@timeout(ms: 60000)
+test "keys and values read in one go are the same as before, in objects and lists" (seed: u64) {
+    let p = picker(seed * 11 + 5)
+    let whole: u64 = 0
+    let broken: u64 = 0
+    for _ in 0..3000 {
+        let src: Vec<u8> = []
+        let is_object = below(mut p, 3) > 0
+        src.push(if is_object { '{' } else { '[' })
+        for i in 0..below(mut p, 5) {
+            if i > 0 { src.push(',') }
+            if below(mut p, 4) == 0 { src.push(' ') }
+            // The same key can come again.
+            if is_object {
+                if below(mut p, 3) == 0 { src.push_bytes("\"same\"") } else { push_string(mut p, mut src) }
+                src.push(':')
+            }
+            if below(mut p, 25) == 0 { src.push_bytes(["1", "null", "[\"a\"]", "{}", "tru", "[1,", ""][below(mut p, 7)]) } else { push_string(mut p, mut src) }
+        }
+        src.push(if is_object { '}' } else { ']' })
+        // Some are damaged, and then they're often not even UTF-8.
+        if below(mut p, 4) == 0 { src[below(mut p, src.len())] = below(mut p, 256).to_u8() }
+        if below(mut p, 8) == 0 { src.truncate(below(mut p, src.len())) }
+        let got = walk(src, true)
+        let want = walk(src, false)
+        if got != want { std.test.fail_msg("${std.text.from_utf8_lossy(src)} gives $got, and gave $want") }
+        if got.ends_with(", and all of it") { whole += 1 } else { broken += 1 }
+    }
+    assert whole > 500 && broken > 500
+}

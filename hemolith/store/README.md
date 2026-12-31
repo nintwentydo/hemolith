@@ -39,6 +39,8 @@ After a read fails, close that session and open another. Otherwise some pages co
 
 One write runs at a time. `finish` puts its new pages in memory and its record in the log, then lets the next write start before the flush. So many writes share one flush. Only then do readers get the new state.
 
+The memory that a write made its pages in goes to the next write, but only while an earlier write isn't safe yet. It's never more than those writes have pages, more than 1 MB, or more than one write may use. So a database that nobody is writing to holds none.
+
 A **tidy-up** moves what's in memory to the data file, so that the log can start again. Reads and writes carry on. The order matters:
 
 1. Flush the log, and send new records to the log's other file.
@@ -91,7 +93,7 @@ Opening makes each change in the log again in a write of its own, as it was the 
 | --- | --- |
 | Pages are free once no snapshot, and no root that a crash could bring back, needs them | Otherwise something still in use gets written over |
 | Only one thread at a time flushes the data file. If that fails, it stops the database before anyone else can flush | Linux only reports a failed flush once, so the next one would look fine |
-| A flush that failed is never tried again. Only opening does that, before it has written anything | Linux forgets what it couldn't write, so a second try looks fine and isn't |
+| A flush that failed is never tried again. Only opening does that, on a tested file system, before it has written anything | Linux forgets what it couldn't write, so a second try looks fine and isn't |
 | If saving the last root again fails, the database stops, though the save that needed it is safe in the log | That flush was of the data file, so pages from a tidy-up that's still running may be lost as well. The next flush would look fine, and a root could then point to pages that aren't there |
 | When a page number is used again, the older page goes off the list of pages to write first | Otherwise a tidy-up could look for the older page in memory, find the new one, and stop the database |
 | A root goes in two slots before anything uses the pages of the one before it | Then one slot can go bad, and the newest root is still there |
@@ -112,12 +114,12 @@ A root's number says how new it is. Each save adds 1, and each opening adds 2^32
 
 **Opening:**
 
-1. Write over a few bytes in `lock`. Flush that, the folder and the data file, each of them even if one before it failed. If anything went wrong, do all of it once more, because Linux tells about old trouble once for each file. If something goes wrong again, stop here. Nothing has been written to a slot yet, so trying again does no harm, however often.
+1. Write over a few bytes in `lock`. Flush that, the folder and the data file, each of them even if one before it failed. If anything went wrong, do all of it once more, because Linux tells about old trouble once for each file. If something goes wrong again, or if this [file system wasn't tested](#which-file-systems), stop here. Nothing has been written to a slot yet, so trying again does no harm, however often.
 2. Read every slot straight from the disk. After an error, or if only a part of it comes back, read it once more. If two can't be read, refuse. If one can't, check every page of the newest root before using it.
 3. Save the newest root again in two slots, with a number for this opening. Now no older root can ever be used again, so its pages are free.
 4. Make the changes in the log again, flush the pages, and save the new root in two slots. Only then can anything use the pages of the root from step 3, or its part of the log.
 
-**A slot whose flush fails** isn't used again until the database is closed. Opening takes another slot instead. A database that's in use stops.
+**A slot whose flush fails** isn't used again until the database is closed. Opening takes another slot instead, but only on [a file system where that was tested](#which-file-systems). Anywhere else it fails. A database that's in use stops.
 
 | Part of the rule | What goes wrong without it |
 | --- | --- |
@@ -135,9 +137,9 @@ The slots are a megabyte apart. Some SSDs lose a whole block around what they we
 
 ### Which file systems
 
-**ext4 and XFS.** On those we tested, with a disk that fails on purpose, that a direct read gives what the disk has. `create` refuses on any other, such as ZFS or btrfs, unless `allow_unproven_disk` is set. It also tries such a read, and refuses if that fails, because some disks have blocks that are too large for it. If a flush fails there and the server is then started again, the database could be lost.
+**ext4 and XFS.** On those we tested, with a disk that fails on purpose, that a direct read gives what the disk has. `create` refuses on any other, such as ZFS or btrfs, unless `allow_unproven_disk` is set. It also tries such a read, and refuses if that fails, because some disks have blocks that are too large for it. If a flush fails there and the database is then opened again, it could be lost.
 
-A database that's there already always opens. `Store.warning` says if it's on a file system that wasn't tested, and the server should put that in its log each time.
+A database that's there already always opens. `Store.warning` says if it's on a file system that wasn't tested, and the server should put that in its log each time. After a failed flush there, **don't open it again** before somebody has copied its files. `is_on_proven_disk` says whether that goes for a folder, also if its database isn't open. The server leaves such a database shut until somebody starts the server again.
 
 **Be careful with software RAID and LVM.** If one of those can't write, it only says so in the system's log, and tells the store that all is well. Then nothing here can help. We know that from reading Linux's code, not from a test.
 
@@ -147,7 +149,7 @@ Locks are always taken in this order: the write's turn, the data file's turn, fl
 
 | Error | What to do |
 | --- | --- |
-| `database_stopped` | Close it and open it again. A write that got this may or may not be there |
+| `database_stopped` | Close it and open it again, but only on [a disk where that was tested](#which-file-systems). A write that got this may or may not be there |
 | `disk_full` | Free some space, or delete something. Reading still works. Saving works again about a second after there's room, or straight after `Session.tidy`. If nobody calls `upkeep`, it takes 100 refusals |
 | `write_too_large` | Split the write, or raise `write_bytes` |
 | `unproven_disk` | Use a folder on ext4 or XFS, or set `allow_unproven_disk`. Only `create` says this |
@@ -198,6 +200,7 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | `damage:` | Damage every page and every block of the log, cut the log's files short, and make slots that can't be read or written |
 | `disks:` | Make and open a database on other file systems |
 | `wiped:` | Fill one or both of the log's files with zeros or rubbish, all of it or from any block on |
+| `memory:` | The memory that goes from one write to the next: how much of it there is, that a write that fails leaves nothing behind, and that the files are the same whatever was in it. The tests with made-up days and crowds put rubbish in it before every write |
 | `threads:` | Many writers and readers on real threads, with power cuts and failed flushes, and with far less memory than data |
 | `model:` | Try every order of events in the design, with two writers sharing flushes |
 | `reuse:` | The same for one page number that's used again while a tidy-up writes |
