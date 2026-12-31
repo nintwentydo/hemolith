@@ -117,3 +117,32 @@ test "pace: memory that's filling up gets a tidy-up long before the log is due f
         assert round > 1 && round < 200 && db.stats().squeezes == 0
     }
 }
+
+test "pace: whoever wants a tidy-up while one is running doesn't keep anyone from writing" {
+    // The first flush is for the pages, and the second is for the root.
+    for hold in 1u64..3 {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            create("/db", small())?
+            let db = open<Error>("/db", Options { burst: 8_388_608, ..small() }, next_again)?
+            defer db.close()
+            assert by_itself(db, true) == .Some(1)
+            Drive.set_faults(Faults { hold })
+            let (first, second, turns) = (false, false, 0u64)
+            scope {
+                let one = fork { tidies(db) }
+                Drive.wait_for_hold()
+                let two = fork { tidies(db) }
+                a_moment()
+                // The disk is stuck, and there are two who want it. The turn has to be free all the same.
+                for _ in 0u64..20 { if db.core.turn.acquire_timeout(1, std.time.millis(1000)) { db.core.turn.release(1); turns += 1 } }
+                Drive.let_go()
+                first = std.tasks.Task.join_ok(move one)
+                second = std.tasks.Task.join_ok(move two)
+            }
+            let _ = dbg("flush $hold: $turns turns")
+            assert first && second && turns == 20
+            Drive.set_faults(Faults {})
+            assert by_itself(db, true) == .Some(2)
+        }
+    }
+}
