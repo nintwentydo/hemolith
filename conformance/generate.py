@@ -685,7 +685,7 @@ class Maker:
         where = self.condition(place, 2) if self.chance(0.65) else None
         roll = self.rng.random()
         distinct, group, having = False, (), None
-        columns, unsorted, worked_out = [], [], []
+        columns, unsorted, worked_out, kinds = [], [], [], {}
         if roll < 0.3:
             keys = [(x, k) for x, k in self.paths(place) if k[0] in (*DIFFERENT, "row")]
             if roll < 0.08:
@@ -713,7 +713,7 @@ class Maker:
                 having = left and t.Compare(0, 0, self.pick([">", ">=", "!=", "<"]), left, lit("number", self.pick("0123")))
         else:
             made = [self.any_value(place, 2) for _ in range(self.pick([1, 2, 2, 3]))]
-            columns, unsorted = [x for x, _ in made], [x for x, k in made if not k or k[0] not in ORDERED]
+            columns, unsorted, kinds = [x for x, _ in made], [x for x, k in made if not k or k[0] not in ORDERED], dict(made)
             if self.chance(0.2):
                 columns.append(self.little_total(place, 1, rows=True))
             distinct = self.chance(0.15)
@@ -735,8 +735,21 @@ class Maker:
             keys = steady_keys(keys, named, worked_out)
             covered = {name(c.heading) for c in named if c.value in unsorted}   # A heading beats a field of the same name.
             keys = [k for k in keys if k not in covered and any(isinstance(x, t.Name) for x in nodes(k))]    # Not by a constant.
+            if not distinct:        # With distinct, only a whole column can be a sort key.
+                keys += [self.about(name(c.heading), kinds[c.value]) for c in named if kinds.get(c.value) and self.chance(0.4)]
             order = tuple((self.pick(keys), self.chance(0.4)) for _ in range(self.pick([1, 1, 2, 3]) if keys else 0))
         return t.Select(0, 0, distinct, tuple(named), source, place.alias, 0, where, group, having, order, *self.page(0.25))
+
+    def about(self, heading, kind):
+        """A sort key with a heading inside it, such as `x = 3`."""
+        roll = self.rng.random()
+        if roll < 0.2 or kind[0] == "json":
+            return t.IsNull(0, 0, heading, self.chance(0.5))
+        if roll < 0.4 and kind[0] in NUMBERS:
+            return t.Arithmetic(0, 0, heading, ((self.pick("+-*"), lit("number", self.pick("123"))),))
+        sign = self.pick(["=", "=", "!=", *(["<", ">="] if kind[0] in ORDERED else [])])
+        sides = heading, self.constant(kind)
+        return t.Compare(0, 0, sign, *(sides if self.chance(0.85) else sides[::-1]))
 
     def group_key(self, place):
         """An expression to group by, then others that hold it."""
@@ -1151,9 +1164,14 @@ def smaller(tree, top=True):
                     yield replace(tree, **{f.name: y})
 
 
+def without_id(request):
+    """How many rows it adds without saying their ID. The reference makes those up, so two runs save something else."""
+    return sum(isinstance(s, t.Insert) and all(word != "id" for word, *_ in s.sets) for s in request)
+
+
 def smaller_cases(case):
     for request in smaller(case.request):
-        if request:
+        if request and without_id(request) <= without_id(case.request):
             yield replace(case, request=request)
     for i, table in enumerate(case.tables):     # Taking a table away takes its rows, and an index has none.
         gone = table.table if isinstance(table, t.Create) else None
@@ -1182,24 +1200,31 @@ def size(case):
     return len(case.text) + len(case.schema) + len(json.dumps(case.rows))
 
 
+def problem(case, checks):
+    """Which check finds something wrong with a case, and what. Two times None if none does."""
+    try:
+        checks.check(case)
+    except Different as error:
+        at = error.__traceback__
+        while at.tb_next:
+            at = at.tb_next
+        return at.tb_frame.f_code.co_name, str(error)
+    except (Refused, Trouble, ValueError, KeyError, IndexError, AssertionError):
+        pass        # A cut can leave something that isn't a request, or that the rows don't fit.
+    return None, None
+
+
 def shrink(case, checks, seconds=20):
-    """Keeps cutting while the two answers still differ. Gives the smallest case it finds, and how they differ."""
-    def differs(c):
-        try:
-            checks.check(c)
-        except Different as error:
-            return str(error)
-        except (Refused, Trouble, ValueError, KeyError, IndexError, AssertionError):
-            return None     # The cut left something that isn't a request, or that the rows don't fit.
-    stop, why = time.monotonic() + seconds, differs(case)
+    """Keeps cutting while the same check still finds a difference. Gives the smallest case it finds, and how they differ."""
+    stop, (which, why) = time.monotonic() + seconds, problem(case, checks)
     improved = True
     while improved and time.monotonic() < stop:
         improved = False
         for new in smaller_cases(case):
             if time.monotonic() > stop:
                 break
-            if size(new) < size(case) and (found := differs(new)):
-                case, why, improved = new, found, True
+            if size(new) < size(case) and (found := problem(new, checks))[1] and which in (None, found[0]):
+                case, (which, why), improved = new, found, True
                 break
     return case, why
 
@@ -1299,6 +1324,9 @@ def features(case):
         for word in ("where", "group", "having", "order", "limit", "offset", "distinct", "alias"):
             if getattr(s, word, None):
                 found.add(word)
+        if isinstance(s, t.Select):
+            headings = {c.heading for c in s.columns if c.value != name(c.heading)}
+            found |= {"a heading inside a sort key" for k, _ in s.order if not isinstance(k, t.Name) and bare_names(k) & headings}
         if any(not isinstance(g, (t.Name, t.Dot)) for g in getattr(s, "group", ())):
             found.add("group by an expression")
         if isinstance(s, t.Select):
@@ -1372,8 +1400,10 @@ def main(args=None):
                     print(f"Found: {error}")
                     return 1
                 outcomes["differed"] += 1
-                case, why = shrink(case, checks)
-                print(as_question(case, why or str(error), options.seed) + "\n")
+                why = str(error)
+                if problem(case, checks)[1]:    # If the checks can't see it, a cut would land on some other problem.
+                    case, why = shrink(case, checks)
+                print(as_question(case, why, options.seed) + "\n")
                 if found >= options.stop_after:
                     break
     except Different as error:      # The tables and rows themselves, so there's no question to print.

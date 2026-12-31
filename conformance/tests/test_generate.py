@@ -253,7 +253,7 @@ class Making(unittest.TestCase):
                           "count(distinct rows …)", "group by an expression", "a check between fields", "int default", "decimal default",
                           "float default", "text default", "boolean default", "date default", "time default", "timestamp default",
                           "enum default", "json default", "bytes default", "date '…'", "time '…'", "timestamp '…'", "bytes '…'",
-                          "uuid '…'", "an exponent", "create index"} - used, set())
+                          "uuid '…'", "an exponent", "create index", "a heading inside a sort key"} - used, set())
 
     def test_a_cost_is_checked_in_several_ways(self):
         beside, alone = set(), set()
@@ -378,6 +378,41 @@ class Noticing(unittest.TestCase):
         self.spoil(check.Checker, "comparable", lambda old: lambda *_: True)
         for c in cases:
             self.assertRegex(self.differs(checks, c) or "", "in order|compared a row", c.text)
+
+    def test_a_smaller_case_has_the_same_problem(self):
+        class Finds:        # One check finds what's wrong with the whole request, and another finds something else in a part of it.
+            def check(self, c):
+                self.whole(c) if "cost" in c.text and "name" in c.text else self.part()
+            def whole(self, c):
+                raise Different(f"The whole is wrong: {c.text}")
+            def part(self):
+                raise Different("A part is wrong.")
+        found, why = shrink(case("select name, cost + 1 as x from Shop where cost > -5 order by name"), Finds())
+        self.assertLess(len(found.text), 45)
+        self.assertEqual(why, f"The whole is wrong: {found.text}")
+
+    def test_a_problem_the_checks_cannot_see_stays_whole(self):
+        """The reference refuses a good request, which only the main loop knows. The checks find something else in every cut."""
+        whole, output = [], io.StringIO()
+        def ask(self, c, text=None, rows=None):
+            whole.append(c.text)
+            return generate.Asked("syntax")
+        def check(self, c):
+            if c.text != whole[0]:
+                raise Different("Some other problem.")
+            return "refused"
+        with mock.patch.object(Checks, "ask", ask), mock.patch.object(Checks, "check", check), contextlib.redirect_stdout(output):
+            self.assertEqual(generate.main(["--count", "1", "--stop-after", "1", "--seed", "3"]), 1)
+        self.assertIn("The request follows every rule, and the reference refuses it with syntax.", output.getvalue())
+        self.assertIn(f"--- ask\n{whole[0]}\n", output.getvalue())
+        self.assertNotIn("Some other problem", output.getvalue())
+
+    def test_a_smaller_insert_keeps_its_id(self):
+        """The reference makes up an ID that isn't given, so two runs would save something else."""
+        whole = case("insert into Shop set id = '019b0000-0000-7000-8000-000000000009', name = 'x', cost = 1")
+        texts = [c.text for c in generate.smaller_cases(whole)]
+        self.assertTrue(any("cost" not in x for x in texts))
+        self.assertFalse([x for x in texts if "insert" in x and " id = " not in x])
 
     def test_a_wrong_sum_is_found_and_made_smaller(self):
         self.spoil(generate, "translate", lambda old: lambda text, *a, **k: old(text.replace("sum(", "max("), *a, **k))
