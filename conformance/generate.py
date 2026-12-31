@@ -1331,7 +1331,7 @@ def main(args=None):
     parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
     parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
-    parser.add_argument("--keep", action="store_true", help="leave the Postgres container running")
+    parser.add_argument("--keep", action="store_true", help="use the shared Postgres container, and leave it running")
     parser.add_argument("--quiet", action="store_true", help="stop at the first difference, and only say what it is")
     parser.add_argument("--reference", metavar="FOLDER", help="use the copy of the reference in here")
     options = parser.parse_args(args)

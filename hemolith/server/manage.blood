@@ -13,7 +13,7 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
     let done: Result<hemolith.wire.Managed, Refusal> = if take_room(mut room, .Query, "", std.u64.MAX, shared) is .Some(e) { .Err(Refusal { status: status_of(e.refusal()), error: e }) } else {
         manage(ready, shared.settings.turn_wait_ms * MS) {
             if phase(shared) >= STOPPING { .Some(Refusal { status: 503, error: server_stopping() }) }
-            else if has_left(fd, mut c) { left = true; .Some(Refusal { status: 0, error: client_left() }) }
+            else if !still_waits(fd, mut c) { left = true; .Some(Refusal { status: 0, error: client_left() }) }
             else { .None }
         }
     }
@@ -43,9 +43,9 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
     ready.keep
 }
 
-/// Does what's asked for, or says why not. A change waits up to `wait_ns` for its turn.
+/// Does what's asked for, or says why not. A change waits for its turn for up to `wait_ns`.
 ///
-/// `stop` is asked once a change has its turn and before anything happens. A client that gave up on a new password
+/// `stop` is asked once a change has its turn and before anything happens, and around the work that comes before that. A client that gave up on a new password
 /// may have asked for another one since. If this one still went ahead, it could come second, and the password that
 /// the client has would stop working.
 priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) -> Result<hemolith.wire.Managed, Refusal>
@@ -55,8 +55,8 @@ priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) 
         // Before it waits, or someone who can't change anything could still hold up everyone who can.
         let entered = look_at(users) { s => try enter(s, ready) }
         answer = if entered is .Err(why) { .Err(why) }
-        else if only_looks(ready.wanted) && is_sure(users) { look_at(users) { s => try look(s, ready) } }
-        else if (try prepare_files(ready)) is .Err(why) { .Err(why) }
+        else if only_looks(ready.wanted) && is_sure(users) && (look_beside_changes(users, ready)) is .Some(found) { found }
+        else if (try prepare_files(users, ready, stop)) is .Err(why) { .Err(why) }
         else {
             with_turn(users, std.sys.Clock.now() + wait_ns) {
                 if stop() is .Some(why) { .Err(why) }
@@ -101,18 +101,24 @@ priv fn needs_admin(m: hemolith.wire.Manage) -> bool {
 
 // --- Questions ------------------------------------------------------------------------------------
 
+/// Answers a question without a turn, so that a slow save by someone else doesn't hold it up. It gives nothing if the users and
+/// roles kept changing. With a turn they can't, and neither can the databases.
+priv fn look_beside_changes(users: Users, ready: ReadyToManage) -> Option<Result<hemolith.wire.Managed, Refusal>> needs { Management } {
+    // All of this comes from one state, so it can't be a mix.
+    if ready.wanted is .ListUsers { return .Some(look_at(users) { s => try look(s, ready) }) }
+    look_while_same(users) { s => try look(s, ready) }
+}
+
 priv fn look(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management } fails { Refusal } {
     let by = enter(s, ready)?
     match ready.wanted {
         .ListUsers => .Users([user_entry(u) for u in s.list_users(by) catch { e => fail refusal_for(e) }]),
         .ListRoles => {
-            let names = names_now()?
-            let list: Vec<hemolith.wire.RoleEntry> = []
-            for r in s.list_roles(by) catch { e => fail refusal_for(e) } {
-                let permissions: Option<Vec<hemolith.wire.Permission>> = match r.permissions { .Some(ps) => .Some(in_words(mut names, ps)?), .None => .None }
-                list.push(hemolith.wire.RoleEntry { name: r.name.clone(), permissions })
-            }
-            .Roles(list)
+            let roles = s.list_roles(by) catch { e => fail refusal_for(e) }
+            let held: Vec<hemolith.access.Permission> = []
+            for r in roles { if r.permissions is .Some(ps) { for p in ps { held.push(p) } } }
+            let names = names_for(held)?
+            .Roles([hemolith.wire.RoleEntry { name: r.name.clone(), permissions: match r.permissions { .Some(ps) => .Some(in_words(names, ps)), .None => .None } } for r in roles])
         },
         _ => .Databases([d.name.clone() for d in in_order(databases_now()?)]),
     }
@@ -128,12 +134,15 @@ priv fn user_entry(u: hemolith.access.UserInfo) -> hemolith.wire.UserEntry {
 // --- After a failed save ---------------------------------------------------------------------------
 
 /// Tries again to save the users, if nobody knows what's on the disk. What's in use may be something else than what a
-/// restart would find, so that shouldn't last until someone asks. It never waits for a change that's running.
-priv fn settle_users() needs { Management, std.sys.Clock } {
+/// restart would find, so that shouldn't last until someone asks. It never waits for a change that's running. Says whether the
+/// two are surely the same now.
+priv fn settle_users() -> bool needs { Management, std.sys.Clock } {
+    let sure = true
     Management.with_users() { users =>
-        // If it fails, there's a next time.
         if !is_sure(users) { let _ = with_turn(users, std.sys.Clock.now()) { try settle(users) } }
+        sure = is_sure(users)
     }
+    sure
 }
 
 // --- Users and roles ------------------------------------------------------------------------------
@@ -157,8 +166,7 @@ priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wir
         for p in given {
             for way in s.revoke(by, role, p) catch { e => fail refusal_for(e) } { if !left.contains(way) { left.push(way) } }
         }
-        let names = names_now()?
-        return .StillAllowedBy(in_words(mut names, left)?)
+        return .StillAllowedBy(in_words(names_for(left)?, left))
     }
     edit_users(mut s, by, ready.wanted) catch {
         hemolith.access.Error.NameTaken { name } => fail name_taken(ready.wanted, name),
@@ -198,12 +206,22 @@ priv fn shown_once(move made: Option<hemolith.access.Password>) -> hemolith.wire
 
 // --- Databases ------------------------------------------------------------------------------------
 
-/// The slow part of making a database, which other changes don't have to wait for. Only call this after [[enter]]. What it checks is
-/// checked again later.
-priv fn prepare_files(ready: ReadyToManage) needs { Management } fails { Refusal } {
+/// The slow part of making a database, so that other changes don't have to wait for it. Only call this once [[enter]] has let
+/// the login in. Everything is checked again when it's this change's turn.
+priv fn prepare_files(users: Users, ready: ReadyToManage, stop: || -> Option<Refusal>) needs { Management } fails { Refusal } {
     let .CreateDatabase { database } = ready.wanted else { return }
-    check_new_name(ready.wanted, databases_now()?, database)?
-    Management.prepare_database() catch { e => fail passed_on(e) }
+    // Then nobody gets an answer about anything until that's settled, and this change will try to when it has its turn.
+    if !is_sure(users) { return }
+    if stop() is .Some(why) { fail why }
+    let there = databases_now()?
+    // Whoever asks may have been removed since, and then can't hear about a database that was made after that.
+    let _ = look_at(users) { s => try enter(s, ready) }?
+    check_new_name(ready.wanted, there, database)?
+    if (try Management.prepare_database()) is .Err(e) {
+        // It can have taken a while.
+        if stop() is .Some(why) { fail why }
+        fail did_nothing(e)
+    }
 }
 
 priv fn check_new_name(wanted: hemolith.wire.Manage, there: [Numbered], name: str) fails { Refusal } {
@@ -233,12 +251,15 @@ priv fn change_databases(users: Users, ready: ReadyToManage) -> hemolith.wire.Ma
 // --- Names and numbers ----------------------------------------------------------------------------
 
 /// The databases there are, or a refusal while nobody knows. Nothing is worked out from a list that may be wrong.
-priv fn databases_now() -> Vec<Numbered> needs { Management } fails { Refusal } { Management.databases() catch { e => fail passed_on(e) } }
+priv fn databases_now() -> Vec<Numbered> needs { Management } fails { Refusal } { Management.databases() catch { e => fail did_nothing(e) } }
 
-priv fn tables_now(database: u32) -> Vec<Numbered> needs { Management } fails { Refusal } { Management.tables(database) catch { e => fail passed_on(e) } }
+priv fn tables_now(database: u32) -> Vec<Numbered> needs { Management } fails { Refusal } { Management.tables(database) catch { e => fail did_nothing(e) } }
 
 /// What the layer said, in its own words.
 priv fn passed_on(e: hemolith.wire.Error) -> Refusal { Refusal { status: status_of(e.refusal()), error: e.clone() } }
+
+/// The same after something that can't have changed anything, so nobody has to find out whether it did.
+priv fn did_nothing(e: hemolith.wire.Error) -> Refusal { if e.maybe_done() { still_unsure() } else { passed_on(e) } }
 
 priv fn number_of(list: [Numbered], name: str) -> Option<u32> {
     for x in list { if x.name == name { return .Some(x.number) } }
@@ -287,14 +308,29 @@ priv fn table_number(tables: Map<u32, Vec<Numbered>>, database: u32, name: str) 
     match list.get_view(at) { .Some(t) if t.name == name => .Some(t.number), _ => .None }
 }
 
-/// The names behind numbers, each list looked up once and kept in order of number.
+/// The names behind numbers, each list in order of number.
 priv struct Names { priv databases: Vec<Numbered>, priv tables: Map<u32, Vec<Numbered>> }
 
-priv fn names_now() -> Names needs { Management } fails { Refusal } { Names { databases: in_order(databases_now()?), tables: Map.new<u32, Vec<Numbered>>() } }
+/// The names for these permissions, which have to come from a state that's no newer than this call.
+///
+/// These are several questions, and a database can be removed between two of them. It has no tables any more then, and that looks
+/// like a database whose permissions for tables are all gone. **So the databases in the answer are asked for last.** One that's still
+/// there then was there all along, and its tables are right. One that isn't gets left out with everything in it.
+priv fn names_for(permissions: [hemolith.access.Permission]) -> Names needs { Management } fails { Refusal } {
+    // Roles keep permissions for databases that went long ago, and there can be many. This saves asking for their tables.
+    let first = in_order(databases_now()?)
+    let tables: Map<u32, Vec<Numbered>> = Map.new<u32, Vec<Numbered>>()
+    for p in permissions {
+        let .Rows { database, tables: .One(_), .. } = p else { continue }
+        if tables.contains(database) || name_of(first, database) is .None { continue }
+        tables.insert(database, in_order(tables_now(database)?))
+    }
+    Names { databases: in_order(databases_now()?), tables }
+}
 
 /// Permissions as people know them. It leaves out those for a database or table that's gone. They allow nothing, and
 /// never will, because numbers aren't used again.
-priv fn in_words(mut names: Names, permissions: [hemolith.access.Permission]) -> Vec<hemolith.wire.Permission> needs { Management } fails { Refusal } {
+priv fn in_words(names: Names, permissions: [hemolith.access.Permission]) -> Vec<hemolith.wire.Permission> {
     let found: Vec<hemolith.wire.Permission> = []
     for p in permissions {
         match p {
@@ -304,7 +340,6 @@ priv fn in_words(mut names: Names, permissions: [hemolith.access.Permission]) ->
                 match tables {
                     .All => found.push(.Rows { action, database: name, table: .None }),
                     .One(table) => {
-                        if !names.tables.contains(database) { names.tables.insert(database, in_order(tables_now(database)?)) }
                         let .Some(list) = names.tables.get_view(database) else { continue }
                         if name_of(list.view_of(), table) is .Some(table) { found.push(.Rows { action, database: name, table: .Some(table) }) }
                     },

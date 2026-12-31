@@ -182,13 +182,13 @@ priv fn needed<T: std.Storable>(mut place: Option<T>, name: str) -> T fails { Er
 }
 
 priv fn read_names(mut s: Scan, field: str) -> Vec<str> fails { Trouble, Error } {
-    if peek(mut s)? != '[' { fail bad_field(field, "'$field' has to be a list of names, such as [\"reads\"].") }
+    if peek(mut s)? != '[' { skip_other(mut s)?; fail bad_field(field, "'$field' has to be a list of names, such as [\"reads\"].") }
     take_byte(mut s, '[')?
     let found: Vec<str> = []
     let first = true
     while next_item(mut s, mut first)? {
         check_listed(found.len(), field)?
-        if peek(mut s)? != '"' { fail bad_field(field, "Each name in '$field' has to be text.") }
+        if peek(mut s)? != '"' { skip_other(mut s)?; fail bad_field(field, "Each name in '$field' has to be text.") }
         found.push(take_text(mut s)?)
     }
     found
@@ -200,7 +200,7 @@ priv fn check_listed(there: u64, field: str) fails { Error } {
 
 /// At least one, because granting nothing is surely a mistake.
 priv fn read_permissions(mut s: Scan, field: str) -> Vec<Permission> fails { Trouble, Error } {
-    if peek(mut s)? != '[' { fail bad_field(field, "'$field' has to be a list, such as [{\"allow\": \"read\", \"database\": \"shop\", \"all_tables\": true}].") }
+    if peek(mut s)? != '[' { skip_other(mut s)?; fail bad_field(field, "'$field' has to be a list, such as [{\"allow\": \"read\", \"database\": \"shop\", \"all_tables\": true}].") }
     take_byte(mut s, '[')?
     let found: Vec<Permission> = []
     let first = true
@@ -218,7 +218,7 @@ priv fn read_permission(mut s: Scan) -> Permission fails { Trouble, Error } {
     let table: Option<str> = .None
     let all_tables: Option<bool> = .None
     let all_databases: Option<bool> = .None
-    if peek(mut s)? != '{' { fail bad_permission("Each has to be an object.") }
+    if peek(mut s)? != '{' { skip_other(mut s)?; fail bad_permission("Each has to be an object.") }
     take_byte(mut s, '{')?
     let first = true
     while next_key(mut s, mut first)? is .Some(key) {

@@ -17,11 +17,13 @@ pub struct Users {
     /// Whether something else may be on the disk than what's in use, after a save that nobody knows about. Until
     /// that's settled, nobody gets a sure answer about users and roles.
     priv unsure: std.sync.Atomic<bool>,
+    /// How many states have come after the first one. See [[look_while_same]].
+    priv changes: std.sync.Atomic<u64>,
 }
 
 /// `state` has to be what's saved.
 pub fn Users.new(move state: hemolith.access.State) -> Users {
-    Users { live: std.sync.Mutex.new(std.sync.Shared.new(move state)), turn: std.sync.Semaphore.new(1), unsure: std.sync.Atomic.new(false) }
+    Users { live: std.sync.Mutex.new(std.sync.Shared.new(move state)), turn: std.sync.Semaphore.new(1), unsure: std.sync.Atomic.new(false), changes: std.sync.Atomic.new(0u64) }
 }
 
 /// Lets go of the memory, once the server has stopped.
@@ -50,6 +52,23 @@ priv fn look_at<R>(u: Users, body: |hemolith.access.State| -> R) -> R {
     let found = now.with(body)
     std.sync.Shared.release(move now)
     found
+}
+
+/// How often [[look_while_same]] tries.
+priv const MOST_LOOKS: u64 = 3
+
+/// Like [[look_at]], for a `body` that also asks about databases, which aren't part of the state. A change that comes between two
+/// of its questions could give an answer that was never true: the roles from before it, with the databases from after.
+///
+/// So if the users and roles changed meanwhile, this throws the answer away and runs `body` again. If they change every time, it gives
+/// nothing, and only [[with_turn]] can help.
+priv fn look_while_same<R>(u: Users, body: |hemolith.access.State| -> R) -> Option<R> {
+    for _ in 0..MOST_LOOKS {
+        let before = u.changes.load(.Acquire)
+        let found = look_at(u, body)
+        if u.changes.load(.Acquire) == before { return .Some(found) }
+    }
+    .None
 }
 
 /// Runs `body` while no other change to users, roles or databases can. It waits for that until `until`, on the
@@ -101,6 +120,8 @@ priv fn show(u: Users, move next: hemolith.access.State) {
     let new = std.sync.Shared.new(move next)
     // Taking the old one apart can take a while, so that comes after the lock.
     let old = u.live.with() { mut live => std.mem.replace(mut live, move new) }
+    // Before this change gives up its turn, so nothing that comes after it can be seen without this.
+    let _ = u.changes.fetch_add(1, .AcqRel)
     std.sync.Shared.release(move old)
 }
 
@@ -113,5 +134,5 @@ priv fn undone() -> Refusal {
 }
 
 priv fn still_unsure() -> Refusal {
-    refusal(503, .Broken, "not_saved", "The disk failed during an earlier change to the users and roles, and it's still failing. This request did nothing.")
+    refusal(503, .Broken, "not_saved", "The disk failed during an earlier change to users, roles or databases, and it's still failing. This request did nothing.")
 }

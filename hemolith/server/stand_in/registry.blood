@@ -16,8 +16,8 @@ priv struct Registry {
     priv list: Vec<Shop>,
     /// Whether something else may be in the file.
     priv unsure: bool = false,
-    /// Whether to say that no tables can be read.
-    priv shut: bool = false,
+    /// `yes` to say that no tables can be read, and `maybe` to say it with `maybe_done`.
+    priv shut: str = "",
 }
 
 /// What there is before anything's been saved.
@@ -149,15 +149,20 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
     }
     // Both give the newest first, because a layer can use any order.
     fn databases() -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
+        wait_if_held(kept, "databases")
         be_sure(kept)?
         kept.with() { k => k.registry.with() { mut r => [table(r.list[r.list.len() - 1 - i].number, r.list[r.list.len() - 1 - i].name) for i in 0..r.list.len()] } }
     }
     fn tables(database: u32) -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
+        wait_if_held(kept, "tables")
         be_sure(kept)?
-        let shut = kept.with() { k => k.registry.with() { mut r => r.shut } }
-        if shut { fail hemolith.wire.Error.new(.Broken, "database_unavailable", "The stand-in was told that its tables can't be read.") }
+        let shut = kept.with() { k => k.registry.with() { mut r => r.shut.clone() } }
+        let failed = hemolith.wire.Error.new(.Broken, "database_unavailable", "The stand-in was told that its tables can't be read.")
+        if shut == "yes" { fail failed }
+        if shut == "maybe" { fail failed.with_maybe_done() }
         kept.with() { k => k.registry.with() { mut r => tables_of(r, database) } }
     }
+    fn prepare_database() fails { hemolith.wire.Error } { prepare(kept)? }
     fn create_database(name: str) fails { hemolith.wire.Error } {
         change_registry(kept) { mut r =>
             r.list.push(Shop { number: r.next, name: name.clone(), next_table: 1, tables: [] })
@@ -170,18 +175,67 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
     }
 }
 
+/// How often the server has had files made for a new database, and how that goes.
+priv struct Files { priv asked: u64 = 0, priv how: str = "" }
+
+/// Which question from the server has to wait next, `tables` or `databases`. Then a check can change something before it's answered.
+/// `held` is how many have had to wait so far, and the first `let_go` of them can go on.
+priv struct Hold { priv next: str = "", priv held: u64 = 0, priv let_go: u64 = 0 }
+
+/// Waits if this question is the next one that has to. Only one is ever caught, so the others go on.
+priv fn wait_if_held(kept: std.sync.Shared<Kept>, question: str) needs { std.sys.Clock } {
+    let mine = kept.with() { k => k.hold.with() { mut h =>
+        if h.next != question { 0 } else {
+            h.next = ""
+            h.held += 1
+            h.held
+        }
+    } }
+    // A check that broke mustn't leave this here for ever.
+    for _ in 0..6_000 {
+        let goes = kept.with() { k => k.hold.with() { mut h => h.let_go >= mine } }
+        if goes { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Lets go of whatever waits, and says which question waits next. Gives back how many have had to so far.
+priv fn hold_next(kept: std.sync.Shared<Kept>, words: Vec<str>) -> u64 {
+    kept.with() { k => k.hold.with() { mut h =>
+        if words.len() > 1 {
+            h.let_go = h.held
+            h.next = word(words, 1).clone()
+        }
+        h.held
+    } }
+}
+
+/// There's nothing to get ready here, so this only counts, and waits or fails when it's told to.
+priv fn prepare(kept: std.sync.Shared<Kept>) needs { std.sys.Clock } fails { hemolith.wire.Error } {
+    kept.with() { k => k.files.with() { mut f => f.asked += 1 } }
+    // A check that broke mustn't leave this here for ever.
+    for _ in 0..6_000 {
+        let how = kept.with() { k => k.files.with() { mut f => f.how.clone() } }
+        // With `maybe_done`, which a layer shouldn't give here.
+        if how == "fail" { fail hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in was told to fail.").with_maybe_done() }
+        if how != "hold" { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
 priv fn tables_of(r: Registry, database: u32) -> Vec<hemolith.server.Numbered> {
     for d in r.list { if d.number == database { return [table(d.tables[d.tables.len() - 1 - i].number, d.tables[d.tables.len() - 1 - i].name) for i in 0..d.tables.len()] } }
     []
 }
 
 /// After a save that nobody knows about, reads what's in the file. That fails for as long as the next letter is one of a disk
-/// that fails, and takes no letter.
+/// that fails, and takes no letter. It fails with `maybe_done`, which a layer shouldn't give for a question, to see that the
+/// server doesn't pass that on.
 priv fn be_sure(kept: std.sync.Shared<Kept>) needs { std.sys.Fs } fails { hemolith.wire.Error } {
     let failing = kept.with() { k => k.fates.with() { mut f => !f.is_empty() && "nfowNFOW".contains(f[0..1]) } }
     let done: Result<(), hemolith.wire.Error> = kept.with() { k => k.registry.with() { mut r => try {
         if r.unsure {
-            if failing { fail hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in's disk still fails, so it can't say which databases there are.") }
+            if failing { fail hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in's disk still fails, so it can't say which databases there are.").with_maybe_done() }
             r = load_registry(r.path) catch { Failed { text } => fail hemolith.wire.Error.new(.Broken, "not_saved", text) }
         }
     } } }
