@@ -297,6 +297,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ('a lone writer is held back with plenty of room', 'pace: a lone writer', '', [(TIDY, 'else { limit / 4 * 7 }', 'else { limit / 2 }')]),
     ('a delete is held back for as long as it takes', 'pace: a delete that asks', '', [(TIDY, 'is_behind && !nobody_comes', 'is_behind')]),
     ('each short wait starts its second again', 'pace: a delete that asks', '', [(WRITE, '    let left = wait\n', '    let left = wait\n    s.store.with_desk { mut d => d.pace.idle = 0 }\n')]),
+    ("nobody counts a try that doesn't wait", 'pace: a write that never wants', '', [(WRITE, 'if slept < NAP { s.nap(NAP - slept) }; return false', 'return false')]),
     ('a tidy-up that never ends starts the second again', 'pace: only a tidy-up', '', [(WRITE, '        if !d.pace.is_running {\n', '        if d.pace.is_running { d.pace.idle = 0 } else {\n')]),
     ('nobody gets a second any more after the first time', 'pace: a delete that asks', '', [(TIDY, '    store.with_desk { mut d => d.pace.idle = 0 }\n', '')]),
     ('nobody tidies up once a keeper has come back and gone again', 'pace: only a tidy-up', '', [(TIDY, 'd.pace.is_overdue || d.pace.idle >= OVERDUE', 'd.pace.is_overdue')]),
