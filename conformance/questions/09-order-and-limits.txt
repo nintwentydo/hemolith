@@ -529,6 +529,142 @@ select origin.name as o from Shipment group by origin.name having count(*) = 1 o
 --- sql
 select w.name from shipment s join warehouse w on w.id = s.origin group by w.name having count(*) = 1 order by w.name limit 5 offset 1
 
+=== Repeats are dropped after where
+why: Shipments 1 and 2 both cost 500, and each ask keeps one of them. If repeats went first, one of the two would already be gone, and its answer would have no rows.
+--- ask
+select distinct cost from Shipment where number = 1
+--- answer
+{"cost": "int"}
+[500]
+--- sql
+select distinct cost from shipment where number = 1
+--- ask
+select distinct cost from Shipment where number = 2
+--- answer
+{"cost": "int"}
+[500]
+--- sql
+select distinct cost from shipment where number = 2
+--- ask
+select list(distinct cost from Shipment where number = 1) as a, list(distinct cost from Shipment where number = 2) as b from Warehouse where name = 'A'
+--- answer
+{"a": "list(int)", "b": "list(int)"}
+[[500], [500]]
+
+=== Rows that where drops are never sorted
+why: Shipment 7 costs 0, so its sort key would fail. where drops it first. 3500 / 700 is 5 for shipment 3, and 3500 / 500 is 7 for shipments 1 and 2.
+--- ask
+select number from Shipment where cost > 0 and cost < 1000 order by 3500 / cost, number
+--- answer
+{"number": "int"}
+[3]
+[1]
+[2]
+--- sql
+select number from shipment where cost > 0 and cost < 1000 order by 3500.0 / cost, number
+--- ask
+select list(number from Shipment where cost > 0 and cost < 1000 order by 3500 / cost, number) as l from Warehouse where name = 'A'
+--- answer
+{"l": "list(int)"}
+[[3, 1, 2]]
+
+=== Rows that where drops are never grouped
+why: Shipment 7 costs 0, so it has no group to go in. where drops it first. 0 divided by each other cost is 0, so those six rows make one group. Four shipments cost more than 600, and each leaves from its own warehouse. If they were grouped and counted before where, A would have three and B two, and having would drop both.
+--- ask
+select count(*) as n from Shipment where cost > 0 group by 0 / cost
+--- answer
+{"n": "int"}
+[6]
+--- sql
+select count(*) as n from shipment where cost > 0 group by 0 / cost
+--- ask
+select count(*) as n from Shipment group by 0 / cost
+--- refuse divide_by_zero
+--- ask
+select origin.name as o, count(*) as n from Shipment where cost > 600 group by origin.name having count(*) = 1 order by o
+--- answer
+{"o": "text", "n": "int"}
+["A", 1]
+["B", 1]
+["C", 1]
+["D", 1]
+--- sql
+select w.name, count(*) from shipment s join warehouse w on w.id = s.origin where s.cost > 600 group by w.name having count(*) = 1 order by w.name
+
+=== Repeats and sorting come after having
+why: C and D have one shipment each. If repeats went before having, one of the first two answers would have no rows. In the last one, B's least cost is 0, so its sort key would fail. The others are 1700 / 500 = 3.4 for A, and 1 for C and D.
+reading: having-first
+--- ask
+select distinct count(*) as n from Shipment group by origin.name having origin.name = 'C'
+--- answer
+{"n": "int"}
+[1]
+--- sql
+select distinct count(*) from shipment s join warehouse w on w.id = s.origin group by w.name having w.name = 'C'
+--- ask
+select distinct count(*) as n from Shipment group by origin.name having origin.name = 'D'
+--- answer
+{"n": "int"}
+[1]
+--- sql
+select distinct count(*) from shipment s join warehouse w on w.id = s.origin group by w.name having w.name = 'D'
+--- ask
+select origin.name as o from Shipment group by origin.name having min(cost) > 0 order by sum(cost) / min(cost), o
+--- answer
+{"o": "text"}
+["C"]
+["D"]
+["A"]
+--- sql
+select w.name from shipment s join warehouse w on w.id = s.origin group by w.name having min(s.cost) > 0 order by sum(s.cost) * 1.0 / min(s.cost), w.name
+
+=== Groups are sorted before offset and limit apply
+why: The groups are A, B, C and D. Going up, skipping one leaves B and C. Going down, it leaves C and B. Unless the groups are sorted first, at least one of the two is wrong.
+--- ask
+select origin.name as o from Shipment group by origin.name order by o limit 2 offset 1
+--- answer
+{"o": "text"}
+["B"]
+["C"]
+--- sql
+select w.name from shipment s join warehouse w on w.id = s.origin group by w.name order by w.name limit 2 offset 1
+--- ask
+select origin.name as o from Shipment group by origin.name order by o desc limit 2 offset 1
+--- answer
+{"o": "text"}
+["C"]
+["B"]
+--- sql
+select w.name from shipment s join warehouse w on w.id = s.origin group by w.name order by w.name desc limit 2 offset 1
+
+=== Groups lose their repeats before offset and limit apply
+why: A has three shipments, B has two, and C and D have one each. Without the repeat that's 1, 2 and 3, so skipping one leaves 2 first. With both 1s still there, it would leave 1 first.
+--- ask
+select distinct count(*) as n from Shipment group by origin.name order by n limit 1 offset 1
+--- answer
+{"n": "int"}
+[2]
+--- sql
+select distinct count(*) as n from shipment group by origin order by n limit 1 offset 1
+--- ask
+select distinct count(*) as n from Shipment group by origin.name order by n limit 2
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- sql
+select distinct count(*) as n from shipment group by origin order by n limit 2
+
+=== A group that offset or limit leaves out can still fail
+why: B's least cost is 0, so its ratio fails. The first ask only wants A, and the second only wants C and D.
+reading: errors-before-limit
+--- ask
+select origin.name as o, sum(cost) / min(cost) as ratio from Shipment group by origin.name order by o limit 1
+--- refuse divide_by_zero
+--- ask
+select origin.name as o, sum(cost) / min(cost) as ratio from Shipment group by origin.name order by o offset 2
+--- refuse divide_by_zero
+
 === One row is still sorted
 why: Only shipment 7 is left, and it costs 0. If its sort key were skipped, the request would start to fail when a second row turned up. Shipment 1 costs 500, and 0 / 500 is 0.
 reading: errors-before-limit

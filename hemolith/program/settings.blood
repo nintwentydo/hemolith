@@ -5,6 +5,8 @@ priv const MB: u64 = 1_048_576
 /// Sessions a database needs besides those of the requests: its keeper's, and one to spare.
 priv const OTHER_SESSIONS: u64 = 8
 priv const MOST_RUNNING: u64 = hemolith.store.MOST_SESSIONS - OTHER_SESSIONS
+/// With small rows, a start after a crash can take over an hour with this.
+priv const MOST_LOG_MB: u64 = 16_384
 
 /// Reads everything after the folder.
 fn read_settings(folder: str) -> (hemolith.server.Settings, hemolith.engine.Options) needs { std.sys.Env } fails { Failed } {
@@ -61,7 +63,10 @@ priv fn set(mut s: hemolith.server.Settings, mut o: hemolith.engine.Options, nam
         // Each database has this much memory for its busy pages.
         "cache_mb" => o.database.store.cache_bytes = n.saturating_mul(MB),
         // A database moves its log into its data file once the log is this big.
-        "log_mb" => o.database.store.log_limit = n.saturating_mul(MB),
+        "log_mb" => {
+            if n > MOST_LOG_MB { fail Failed { text: "The setting log_mb is $n. It can be at most $MOST_LOG_MB, because a start after a crash has to go through the whole log." } }
+            o.database.store.log_limit = n.saturating_mul(MB)
+        },
         // One request may do this much work: a unit for each row, link or index entry it reads.
         "work" => o.limits.work = n,
         "memory_mb" => o.limits.memory = n.saturating_mul(MB),

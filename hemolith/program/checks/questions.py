@@ -32,9 +32,9 @@ OVER_HTTP = {"overflow": "bad_value", "bad_utf8": "bad_value", "bad_text": "bad_
 DIFFERENT = {
     "A JSON number keeps its minus, however it's sent": (r'it has \{"id": "[0-9a-f-]{36}", "n": 1, "j": 0\.0, "f": 0\.0\}\.$', "It sends one -0.0 to a JSON field and a float. Over HTTP a plain -0.0 is an exact decimal, "
                                                          "which has no minus zero. An app that wants the minus sends {\"json\": -0.0}, and gets it back."),
-    "Set a reference from a parameter with a table and an ID": ("The parameter 'odd' isn't a valid id", "It sends an object that only looks like a table and an ID to a JSON "
-                                                               "field. Over HTTP that form is always a row, and an app that means JSON says so with {\"json\": …}."),
-    "A parameter with a table and an ID is only JSON in a JSON field": ("there's no table called that", "It's the same here, with a table that isn't there."),
+    "A parameter with a table and an ID is only JSON in a JSON field": (r"refused with type_mismatch: Comment\.data is json, and '\$ref' is the ID of a Post", "It sets a JSON field and "
+                                                                       "a reference from one parameter. Over HTTP an object with a table and an ID is always a row, and an app that "
+                                                                       "means JSON says so with {\"json\": …}. So it needs two."),
 }
 
 
