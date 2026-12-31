@@ -189,3 +189,89 @@ test "looking for data in a column counts as work" {
         assert limited(store, "alter table T drop column a with data", Limits { work: 2_000, ..PLENTY }).starts_with("changed")
     }
 }
+
+test "a clash in a unique rule shows what's already taken, and only IDs that can be looked up" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create type Kind as enum ('big', 'small'); create table Person (name text optional unique, n int);
+            create table Seat (line int, spot decimal(1), kind Kind, unique (line, spot, kind)); create table Pass (who references Person unique);
+            insert into Person set id = '${uid(1).text()}', name = 'Ana', n = 1; insert into Person set id = '${uid(2).text()}', name = 'Ben', n = 2;
+            insert into Seat set id = '${uid(3).text()}', line = 4, spot = 1.5, kind = 'big'; insert into Pass set id = '${uid(4).text()}', who = one(Person where n = 1)"
+        let (ana, ben, seat, pass) = (uid(1), uid(2), uid(3), uid(4))
+        let long = "x".repeat(80)
+        all_say(setup, [
+            ("insert into Person set name = 'Ana', n = 3", "unique_clash at nowhere: Another Person already has the same name, 'Ana', which has to be unique: $ana. []"),
+            ("insert into Person set name = 'Cy', n = 3; insert into Person set name = 'Cy', n = 4", "unique_clash at nowhere: This request adds two rows to Person with the same name, 'Cy', which has to be unique. []"),
+            ("update Person set name = 'Ana' where n = 2", "unique_clash at nowhere: Two rows of Person have the same name, 'Ana', which has to be unique: $ana and $ben. []"),
+            // The one that was there took the value in this request, so that's what it has.
+            ("insert into Person set name = 'Cy', n = 3; update Person set name = 'Cy' where n = 1", "Another Person already has the same name, 'Cy', which has to be unique: $ana. []"),
+            ("insert into Seat set line = 4, spot = 1.5, kind = 'big'", "Another Seat already has the same line and spot and kind, 4 and 1.5 and 'big', which has to be unique: $seat. []"),
+            // A row's ID is no use to anyone here.
+            ("insert into Pass set who = one(Person where n = 1)", "Another Pass already has the same who, which has to be unique: $pass. []"),
+            ("insert into Person set name = '$long', n = 3; insert into Person set name = '$long', n = 4", "with the same name, '${"x".repeat(60)}…', which has to be unique. []"),
+            // The row is older than the field, so it has what the field starts with.
+            ("alter table Pass add column n int default 7 unique; insert into Pass set who = one(Person where n = 2)", "Another Pass already has the same n, 7, which has to be unique: $pass. []"),
+        ])?
+    }
+}
+
+test "rows in the way of a delete are given by name, if their table says what that is" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); create table Named (name text optional, of references T, other references T optional, named by name); create table Plain (of references T); create table Kind (kind enum ('a', 'b'), of references T, named by kind);
+            insert into T set n = 1; insert into T set n = 2; insert into T set n = 3; insert into T set n = 4; insert into T set n = 5;
+            insert into Named set name = 'Ana', of = one(T where n = 1); insert into Named set name = 'Ben', of = one(T where n = 1), other = one(T where n = 2);
+            insert into Named set of = one(T where n = 1); insert into Plain set of = one(T where n = 3); insert into Kind set kind = 'b', of = one(T where n = 4);
+            ${std.text.join(["insert into Named set name = 'P$i', of = one(T where n = 5)" for i in 1..8u64], "; ")}")?
+        defer MemoryStore.release(move store)
+        for (n, wanted) in [
+            // The third has no name, so it's only counted.
+            (1u64, "delete_blocked at nowhere: Rows still point at what this deletes: 3 in Named, through of ('Ana', 'Ben' and 1 more). ["),
+            (2, "deletes: 1 in Named, through other ('Ben'). ["),
+            (3, "deletes: 1 in Plain, through of. ["),
+            (4, "deletes: 1 in Kind, through of ('b'). ["),
+            (5, "deletes: 7 in Named, through of ('P1', 'P2', 'P3', 'P4', 'P5' and 2 more). ["),
+        ] {
+            let said = say(store, "delete from T where n = $n", Params.new(), anything)
+            if !said.contains(wanted) { dbg("$said, and not $wanted") }
+            assert said.contains(wanted)
+        }
+        assert say(store, "delete from T where n = 1 or n = 4", Params.new(), anything).contains("('Ana', 'Ben' and 1 more) and 1 in Kind, through of ('b'). [")
+        // Rows that this request made or changed count as well.
+        assert say(store, "update Named set name = 'Bo' where name = 'Ben'; insert into Plain set of = one(T where n = 2); delete from T where n = 2", Params.new(), anything).contains("through other ('Bo') and 1 in Plain, through of. [")
+        // A login that can't read the rows doesn't get their names.
+        let kind = number_of_table(store.schema(), "Kind")
+        let said = say(store, "delete from T where n = 1 or n = 4", Params.new(), { need => need.table != kind || !(need.action is .Read) })
+        assert said.contains("('Ana', 'Ben' and 1 more) and some that this login can't see. [") && !said.contains("'b'")
+    }
+}
+
+test "a login that can't read a table doesn't see what clashed in it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int unique); insert into T set n = 5")?
+        defer MemoryStore.release(move store)
+        let said = say(store, "insert into T set n = 5", Params.new(), { need => !(need.action is .Read) })
+        assert said == "unique_clash at nowhere: Two rows of T have the same n, which has to be unique. []"
+    }
+}
+
+test "two enum fields that can't be compared say why, and giving them one type works" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, x enum ('a', 'b', 'c'), y enum ('a', 'c'), z enum ('c', 'a')); insert into T set n = 1, x = 'c', y = 'a', z = 'c'"
+        let dropped = "alter table T alter column x drop value 'b'"
+        let differ = "They're enums that don't have the same choices in the same order. []"
+        let look_same = "Their choices look the same, but one list has been changed since it was made, so Hemolith can't match them up. Make an enum type, and give both fields that type. []"
+        all_say(setup, [
+            ("select n from T where x = y", ": Can't compare 'x' with 'y'. $differ"),
+            ("select n from T where y > z", ": Can't compare 'y' with 'z'. $differ"),
+            ("$dropped; select n from T where x = y", ": Can't compare 'x' with 'y'. $look_same"),
+            ("$dropped; update T set y = x where true", ": T.y can't take what's in 'x'. $look_same"),
+            ("update T set y = z where true", ": T.y can't take what's in 'z'. $differ"),
+            ("$dropped; alter table T add check (x != y)", "Can't compare 'x' with 'y'. $look_same"),
+            ("$dropped; create type K as enum ('a', 'c'); alter table T alter column x type K, alter column y type K; select n from T where x > y", "changed 0 n | 1"),
+            ("select n from T where x = true", ": Can't compare 'x', which is an enum, with 'true', which is a bool. []"),
+        ])?
+        // Both lists are ('a') at the end, and x > y isn't true of them any more. So the row would break its own check.
+        all_say("create table T (x enum ('a', 'b'), y enum ('a', 'b'), check (x > y)); insert into T set x = 'b', y = 'a'", [
+            ("alter table T alter column x drop value 'a', alter column x rename value 'b' to 'a', alter column y drop value 'b'", "type_mismatch"),
+        ])?
+    }
+}

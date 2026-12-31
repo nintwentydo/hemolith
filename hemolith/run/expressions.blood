@@ -588,6 +588,9 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
     // A choice or a named row that hasn't changed by now has met something that it doesn't go with.
     let is_loose = (left.soft is .Choice | .Named) && !(right.kind is .Null) || (right.soft is .Choice | .Named) && !(left.kind is .Null)
     if is_loose || !comparable(q.everything, left.kind, right.kind) {
+        if left.kind is .Enum(a) && right.kind is .Enum(b) && !is_loose {
+            fail refuse(mut c, .TypeMismatch, at, "Can't compare ${quoted(q, left.at)} with ${quoted(q, right.at)}. ${enums_differ(q.everything, a, b)}")
+        }
         fail refuse(mut c, .TypeMismatch, at, "Can't compare ${quoted(q, left.at)}, which is ${a_type(q, left)}, with ${quoted(q, right.at)}, which is ${a_type(q, right)}.")
     }
     if !(op is .Equal | .NotEqual) {
@@ -636,8 +639,23 @@ priv fn tables_of(list: Vec<u32>) -> std.Map<u32, bool> {
 
 /// Whether two enum types have the same choices in the same order. They're compared by number while a
 /// request runs, so the numbers have to match too.
+///
+/// **Don't loosen this on its own.** A check such as `x > y` stays true of the saved rows because the numbers stay with
+/// them. If it went by the words, dropping and renaming choices could change its answer for a row that nobody looks at
+/// again. The list of changes would then have to ask every row again, which is up to `hemolith/schema/steps.blood`.
 priv fn same_choices(s: hemolith.schema.Schema, a: u32, b: u32) -> bool {
     if a == b { return true }
     let (.Some(x), .Some(y)) = (s.enum_type(a), s.enum_type(b)) else { return false }
     x.choices == y.choices
+}
+
+/// Why two enum types don't go together, for a message.
+@cold
+priv fn enums_differ(s: hemolith.schema.Schema, a: u32, b: u32) -> str {
+    if s.enum_type(a) is .Some(x) && s.enum_type(b) is .Some(y) && x.choices.len() == y.choices.len() {
+        let read_same = true
+        for i in 0..x.choices.len() { if x.choices[i].text != y.choices[i].text { read_same = false } }
+        if read_same { return "Their choices look the same, but one list has been changed since it was made, so Hemolith can't match them up. Make an enum type, and give both fields that type." }
+    }
+    "They're enums that don't have the same choices in the same order."
 }

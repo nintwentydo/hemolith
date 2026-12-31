@@ -155,6 +155,11 @@ pub service Changes {
     /// `MaybeSaved`. It waits as long as that takes, and `cutoff` doesn't count by then.
     fn finish(reply: Option<SavedReply>, cutoff: Cutoff) fails { ChangeError }
 
+    /// The rows with these IDs, as the request left them, under the same rules as [[Rows.find]]. It's only called once
+    /// [[Changes.finish]] has refused because of a unique rule or rows in the way of a delete, and before [[Changes.undo]],
+    /// so that the refusal can say what's in them. A layer that can't tell any more adds nothing.
+    fn refused_rows(_table: u32, _ids: [std.Uuid], mut _batch: RowBatch) fails { ReadError } { }
+
     /// Saves the reply to a write that was refused, and nothing else. Call it after [[Changes.undo]]. It's
     /// a whole request of its own, with no `begin` or `finish`.
     ///

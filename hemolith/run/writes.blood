@@ -198,6 +198,9 @@ priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -
             if fits { return found.node }
         },
     }
+    if wanted is .Enum(a) && found.kind is .Enum(b) && !(found.soft is .Choice) {
+        fail refuse(mut c, .TypeMismatch, found.at, "$place can't take what's in ${quoted(q, found.at)}. ${enums_differ(q.everything, a, b)}")
+    }
     fail refuse(mut c, .TypeMismatch, found.at, "$place is ${a_kind(q, wanted)}, and ${quoted(q, found.at)} is ${a_type(q, found)}.")
 }
 

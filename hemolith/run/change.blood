@@ -83,6 +83,7 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
     spend(mut r, 1)?
     let made = Changes.insert(t.number, id, r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
     mark_changed(mut r)
+    if !r.first_new.contains(t.number) { r.first_new.insert(t.number, made.number) }
     check_new_row(p, mut r, t, made.number, made.id)?
 }
 
@@ -419,6 +420,91 @@ priv fn check_saved_rows(p: Plan, mut r: Runner, t: TablePlan) needs { Rows, std
 
 // --- What a refusal from the storage means ---
 
+/// Puts why [[Changes.finish]] refused in words. Two of its reasons say what's in the rows they're about, unless this
+/// login can't read them.
+@cold
+priv fn save_refused(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u32], first_new: std.Map<u32, u64>) -> Error needs { Changes } {
+    match e {
+        .UniqueClash { table, index, ids: (first, second) } if !has_number(unseen, table) => {
+            let batch = RowBatch.new()
+            batch.reset(2, std.u64.MAX)
+            let there = (try Changes.refused_rows(table, [first, second], mut batch)).is_ok() && batch.len() == 2 && batch.is_here(0) && batch.is_here(1)
+            if there { if schema.table(table) is .Some(t) { return clash_error(schema, t, index, batch, first_new.lookup(table) ?? std.u64.MAX) } }
+        },
+        .DeleteBlocked(found) => {
+            let names: Vec<str> = []
+            for i in 0..std.num.min(found.len(), MOST_TABLES_NAMED) { names.push(if has_number(unseen, found[i].table) { "" } else { blocker_names(schema, found[i]) }) }
+            return blocked_error(found, schema, unseen, names)
+        },
+        _ => {},
+    }
+    change_error(e, schema, unseen, NOWHERE)
+}
+
+/// Two rows that clash, the older one first. Rows from number `first_new` on were added by this request, so nobody can
+/// look them up by their IDs.
+priv fn clash_error(schema: hemolith.schema.Schema, t: hemolith.schema.Table, index: u32, batch: RowBatch, first_new: u64) -> Error {
+    let same = "same ${unique_fields(schema, t.number, index)}${clash_values(schema, t, index, batch.row(0))}, which has to be unique"
+    let words = if batch.number(0) >= first_new {
+        "This request adds two rows to ${t.name} with the $same."
+    } else if batch.number(1) >= first_new {
+        "Another ${t.name} already has the $same: ${batch.id(0)}."
+    } else {
+        "Two rows of ${t.name} have the $same: ${batch.id(0)} and ${batch.id(1)}."
+    }
+    refusal(.UniqueClash, .None, words)
+}
+
+/// What a row has in the fields of a unique rule, such as `, 'Ana' and 3`. Empty if one of them can't be put in words.
+priv fn clash_values(schema: hemolith.schema.Schema, t: hemolith.schema.Table, index: u32, row: [u8]) -> str {
+    for u in t.uniques {
+        if u.number != index { continue }
+        let values: Vec<str> = []
+        for slot in u.fields { if value_words(schema, t, slot, row) is .Some(words) { values.push(words) } else { return "" } }
+        return ", ${std.text.join(values, " and ")}"
+    }
+    ""
+}
+
+/// What a row has in a field, for a message. `.None` if it has nothing there, or only something that nobody would know it by.
+priv fn value_words(schema: hemolith.schema.Schema, t: hemolith.schema.Table, slot: u16, row: [u8]) -> Option<str> {
+    let f = t.field(slot)?
+    let saved = hemolith.value.Row.open(row)?
+    let v = match saved.value(slot.to_u64(), f.kind) {
+        .Here(v) => move v,
+        .NotYet => f.before.clone(),
+        .Missing | .Damaged => return .None,
+    }
+    match v {
+        .Text(text) => .Some("'${shorten(text)}'"),
+        .Enum(choice) => {
+            let text = schema.choice_text(choice)?
+            .Some("'$text'")
+        },
+        .Missing | .Json(_) | .Bytes(_) | .Reference(_) => .None,
+        _ => (try hemolith.value.to_text(v)).ok(),
+    }
+}
+
+/// How many tables a refused delete gives the names of rows from. It reads those rows, and there can be thousands of tables.
+priv const MOST_TABLES_NAMED: u64 = 10
+
+/// What the first few rows in the way go by, such as ` ('Ana', 'Ben' and 3 more)`. Empty if the table doesn't say what its
+/// rows are named by.
+priv fn blocker_names(schema: hemolith.schema.Schema, b: Blocker) -> str needs { Changes } {
+    let .Some(t) = schema.table(b.table) else { return "" }
+    let .Some(slot) = t.named_by else { return "" }
+    let batch = RowBatch.new()
+    batch.reset(b.first.len(), std.u64.MAX)
+    if (try Changes.refused_rows(b.table, b.first, mut batch)).is_err() { return "" }
+    let names: Vec<str> = []
+    for i in 0..batch.len() { if batch.is_here(i) { if value_words(schema, t, slot, batch.row(i)) is .Some(words) { names.push(words) } } }
+    if names.is_empty() { return "" }
+    if b.count > names.len() { return " (${std.text.join(names, ", ")} and ${b.count - names.len()} more)" }
+    let last = names.pop() catch { NotFound => return "" }
+    if names.is_empty() { " ($last)" } else { " (${std.text.join(names, ", ")} and $last)" }
+}
+
 @cold
 /// `unseen` is the tables whose rows this login can't read.
 priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u32], at: hemolith.query.Span) -> Error {
@@ -437,23 +523,7 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
             let what = if has_number(unseen, target.table) { "row" } else { table_name(schema, target.table) }
             refusal(.MissingRow, .None, "${field_words(schema, table, slot)} points at a $what that isn't there.")
         },
-        .DeleteBlocked(found) => {
-            let out: Vec<InTheWay> = []
-            let words: Vec<str> = []
-            let hidden = false
-            for i in 0..found.len() {
-                if has_number(unseen, found[i].table) {
-                    hidden = true
-                    continue
-                }
-                let table = table_name(schema, found[i].table)
-                let field = if schema.table(found[i].table) is .Some(t) { field_name(t, found[i].slot) } else { "" }
-                words.push("${found[i].count} in $table, through $field")
-                out.push(InTheWay { table, field, count: found[i].count, first: found[i].first.clone() })
-            }
-            if hidden { words.push("some that this login can't see") }
-            Error { kind: .DeleteBlocked, at: .None, message: "Rows still point at what this deletes: ${std.text.join(words, " and ")}.", blockers: out, hidden_blockers: hidden, maybe_done: false }
-        },
+        .DeleteBlocked(found) => blocked_error(found, schema, unseen, []),
         .TooManyRows => refusal(.WorkLimit, place, "This delete reaches too many rows for one request. Nothing was changed. Delete them in smaller lots."),
         .KeyTooLong { table, index, .. } => refusal(.KeyTooLong, place, "What's in ${unique_fields(schema, table, index)} of a ${table_name(schema, table)} is too long to index."),
         .NotEmpty { .. } => refusal(.NotEmpty, place, "This only works on a table with no rows, because they'd have nothing in the new field. Give it a default, or make it optional."),
@@ -465,6 +535,25 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
         // Whoever ends the request puts it in words. See [[nobody_knows]].
         .MaybeSaved(why) => Error { maybe_done: true, ..storage_error(why) },
     }
+}
+
+/// `names` is what [[blocker_names]] gives for each of the first few in `found`.
+priv fn blocked_error(found: Vec<Blocker>, schema: hemolith.schema.Schema, unseen: [u32], names: [str]) -> Error {
+    let out: Vec<InTheWay> = []
+    let words: Vec<str> = []
+    let hidden = false
+    for i in 0..found.len() {
+        if has_number(unseen, found[i].table) {
+            hidden = true
+            continue
+        }
+        let table = table_name(schema, found[i].table)
+        let field = if schema.table(found[i].table) is .Some(t) { field_name(t, found[i].slot) } else { "" }
+        words.push("${found[i].count} in $table, through $field${if i < names.len() { names[i] } else { "" }}")
+        out.push(InTheWay { table, field, count: found[i].count, first: found[i].first.clone() })
+    }
+    if hidden { words.push("some that this login can't see") }
+    Error { kind: .DeleteBlocked, at: .None, message: "Rows still point at what this deletes: ${std.text.join(words, " and ")}.", blockers: out, hidden_blockers: hidden, maybe_done: false }
 }
 
 priv fn field_words(schema: hemolith.schema.Schema, table: u32, slot: u16) -> str {

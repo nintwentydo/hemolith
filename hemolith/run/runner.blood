@@ -54,6 +54,8 @@ priv struct Runner {
     priv shortcuts: bool,
     /// Whether this request has changed any rows. If so, a reference can point at a row that's gone.
     priv changed: bool,
+    /// The number of the first row that this request added to each table. Every later one is new too.
+    priv first_new: std.Map<u32, u64>,
     /// Keeps anyone from choosing values that make a set slow.
     priv hash_key: std.crypto.SipKey,
 }
@@ -110,6 +112,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         next_look: 0,
         shortcuts: r.shortcuts,
         changed: false,
+        first_new: std.Map.new(),
         hash_key,
     }
 }
