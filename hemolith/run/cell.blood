@@ -111,6 +111,7 @@ priv fn same_cell(h: Held, a: Cell, b: Cell) -> bool {
 
 /// Adds the bytes that stand for a cell in a set or a group: the same bytes for equal cells, and
 /// different ones for different cells. Every cell in one place has the same type.
+@inline(always)
 priv fn push_identity(mut out: Vec<u8>, c: Cell, bytes: [u8]) fails { hemolith.value.Error } {
     match c {
         .Missing => out.push(0u8),

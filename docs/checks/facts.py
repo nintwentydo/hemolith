@@ -595,3 +595,7 @@ def check(path, page, report, entries):
     check_lists(page, report)
     check_links(path, page.text, report)
     check_words(page.text, report)
+
+
+if __name__ == "__main__":
+    sys.exit("PROBLEM  facts.py checks nothing by itself. Run docs/checks/guide.py, which uses it.")
