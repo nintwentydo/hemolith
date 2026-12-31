@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -30,7 +29,7 @@ func init() {
 	register(Spec{
 		Name: "hemolith", Label: "Hemolith", IsDatabase: true,
 		Image:   "debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979",
-		Program: "hemolith.program.main", PasswordFile: "password", Resumes: true, StartClearsLog: true,
+		Program: "hemolith.program.main", PasswordFile: "password", StartClearsLog: true,
 		// `setup` makes up the admin's password and prints it once.
 		Prepare: []Step{{Entrypoint: "sh", Args: []string{"-c",
 			"/program setup /data/server bench > /data/password && /program create-database /data/server bench"}}},
@@ -40,9 +39,7 @@ func init() {
 		//
 		// Why 256 MB of log is in the notes below. A bigger log doesn't help, because after about 600 MB the 2 GB of memory is full of changed
 		// pages. It does make a start after a crash slower: that goes through all of the log, at about 15 seconds of processor time for each 100 MB.
-		Args:      []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "log_mb=256", "work=1000000000", "memory_mb=512", "rows=100000000"},
-		LoadFiles: []string{"schema.txt"},
-		LoadOptions: []string{"batch"},
+		Args: []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "log_mb=256", "work=1000000000", "memory_mb=512", "rows=100000000"},
 		// Files here, and not folders as in the others. The server keeps its users in a database of its own.
 		LogDirs:   []string{"server/databases/*/log?", "server/users/log?"},
 		Cannot:    map[string]string{"filtered_route": "a search can't leave out links yet"},
@@ -335,22 +332,21 @@ const longestRequest = 600_000
 
 type hemolithTable struct {
 	file, insert string
-	ids          []int  // which CSV columns are IDs
-	there        string // finds a row by its first one or two columns, to see whether it's been loaded
+	ids          []int // which CSV columns are IDs
 }
 
 var hemolithTables = [][]hemolithTable{
 	{
-		{"customers", "insert into Customer set id = $, email = $, name = $, city = $, joined = $, note = $", []int{0}, "select id from Customer where id = $v0"},
-		{"products", "insert into Product set id = $, sku = $, name = $, category = $, price = $, stock = $", []int{0}, "select id from Product where id = $v0"},
-		{"people", "insert into Person set id = $, name = $, city = $, joined = $", []int{0}, "select id from Person where id = $v0"},
+		{"customers", "insert into Customer set id = $, email = $, name = $, city = $, joined = $, note = $", []int{0}},
+		{"products", "insert into Product set id = $, sku = $, name = $, category = $, price = $, stock = $", []int{0}},
+		{"people", "insert into Person set id = $, name = $, city = $, joined = $", []int{0}},
 	}, {
-		{"orders", "insert into Order set id = $, customer = $, placed_at = $, status = $, total = $, note = $", []int{0, 1}, "select id from Order where id = $v0"},
-		{"friendships", "insert into Friendship set a = $, b = $, since = $", []int{0, 1}, "select id from Person where id = $v0 and exists(friends where id = $v1)"},
-		{"posts", "insert into Post set id = $, author = $, created_at = $, text = $", []int{0, 1}, "select id from Post where id = $v0"},
+		{"orders", "insert into Order set id = $, customer = $, placed_at = $, status = $, total = $, note = $", []int{0, 1}},
+		{"friendships", "insert into Friendship set a = $, b = $, since = $", []int{0, 1}},
+		{"posts", "insert into Post set id = $, author = $, created_at = $, text = $", []int{0, 1}},
 	}, {
-		{"order_lines", "insert into Line set order = $, line = $, product = $, quantity = $, price = $", []int{0, 2}, "select line from Line where order.id = $v0 and line = $v1"},
-		{"likes", "insert into Liked set person = $, post = $, at = $", []int{0, 1}, "select at from Liked where person.id = $v0 and post.id = $v1"},
+		{"order_lines", "insert into Line set order = $, line = $, product = $, quantity = $, price = $", []int{0, 2}},
+		{"likes", "insert into Liked set person = $, post = $, at = $", []int{0, 1}},
 	},
 }
 
@@ -361,7 +357,7 @@ func (d *hemolithDB) Load(ctx context.Context, csvDir string) error {
 	}
 	c := d.client()
 	defer c.Close()
-	if _, err := c.ask(ctx, hemolithRequest{Query: string(schema)}); err != nil && !(d.cfg.Resume && refusedWith(err, "table_taken")) {
+	if _, err := c.ask(ctx, hemolithRequest{Query: string(schema)}); err != nil {
 		return err
 	}
 	const most = 3 // tables in a group
@@ -380,19 +376,6 @@ func (d *hemolithDB) Load(ctx context.Context, csvDir string) error {
 		}
 	}
 	return nil
-}
-
-// isThere says whether a load that was cut off had saved these rows already. The rows of one request are saved together or not at all,
-// so the first one speaks for them all. The sums of every table are compared at the end, and would show a mistake here.
-func (c *hemolithClient) isThere(ctx context.Context, t hemolithTable, rows values) (bool, error) {
-	first := values{}
-	for _, name := range []string{"v0", "v1"} {
-		if strings.Contains(t.there, "$"+name) {
-			first[name] = rows[name]
-		}
-	}
-	a, err := c.ask(ctx, hemolithRequest{Query: t.there, Parameters: first})
-	return len(a.Rows) == 1, err
 }
 
 // loadersEach is how many connections load one table.
@@ -451,7 +434,6 @@ func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTab
 	var wg sync.WaitGroup
 	var heard answers
 	defer heard.watch("loading " + t.file)()
-	var had atomic.Int64
 	for i := range beats {
 		wg.Go(func() {
 			c := d.client()
@@ -460,19 +442,6 @@ func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTab
 				q := whole
 				if len(v) < len(names) {
 					q = text(len(v) / width)
-				}
-				if d.cfg.Resume {
-					switch there, err := c.isThere(ctx, t, v); {
-					case err != nil:
-						errs <- fmt.Errorf("%s: %w", t.file, err)
-						stop()
-						return
-					case there:
-						had.Add(int64(len(v) / width))
-						heard.came()
-						beats[i].now(time.Now())
-						continue
-					}
 				}
 				if _, err := c.ask(ctx, hemolithRequest{Query: q, Parameters: v, TimeLimit: longestRequest}); err != nil {
 					errs <- fmt.Errorf("%s: %w", t.file, err)
@@ -537,9 +506,6 @@ func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTab
 	if err == nil {
 		took := time.Since(began)
 		fmt.Fprintf(os.Stderr, "  %s: %d rows in %.1f s, %.0f a second\n", t.file, rows, took.Seconds(), float64(rows)/took.Seconds())
-		if n := had.Load(); n > 0 {
-			fmt.Fprintf(os.Stderr, "  %s: %d of those were there already\n", t.file, n)
-		}
 	}
 	return err
 }

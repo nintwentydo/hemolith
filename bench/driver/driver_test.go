@@ -630,7 +630,9 @@ func TestWrongAnswerStaysWhenALaterQuestionFails(t *testing.T) {
 	if wrong != 1 || first == "" || err == nil {
 		t.Fatalf("%d wrong, the first %q, and the failure is %v", wrong, first, err)
 	}
-	failed := func(Client, PoolRow[int64]) (any, string, error) { return nil, "it says why here too", errors.New("connection failed") }
+	failed := func(Client, PoolRow[int64]) (any, string, error) {
+		return nil, "it says why here too", errors.New("connection failed")
+	}
 	if _, wrong, _, _, _ = askPool([]Client{nil}, rows, t.TempDir(), "order_by_id", failed); wrong != 0 {
 		t.Fatal("a question that got no answer counts as a wrong answer")
 	}

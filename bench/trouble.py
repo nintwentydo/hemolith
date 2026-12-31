@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
-"""Makes servers fail on purpose, to prove that one bad database doesn't stop a whole run or look like a good one.
+"""Makes mistakes and failures on purpose, to prove that bench.py notices each one and shows no figure for it.
 
-    python3 bench/trouble.py --base WORK --data DATA --work FOLDER
+    python3 bench/trouble.py COMMIT --out FOLDER --db postgres
 
-WORK is a working folder where `bench.py all --size tiny` has finished, so nothing has to be loaded again. Each kind of trouble gets a clone of it, runs
-`all` on the tiny data with the shortest settings, and has Hemolith fail once in its own way beside a Postgres that's fine. Then we look at the results:
-Hemolith's failure has to be there under its real name, with no figure for what failed, and Postgres has to be complete. After that the same command runs
-again without the trouble. It has to do what's missing and nothing else. This isn't a measurement, and its results don't go anywhere.
+It uses the tiny data, and nothing in it is a measurement. First everything has to go well. Then the client answers wrongly or loses writes, servers die, hang or
+never start, and whole runs are told to stop at bad moments. With --db for one database at a time, several can go side by side, each with a --port-shift.
 """
 
-import argparse
 import contextlib
-import glob
 import json
 import os
 import shutil
@@ -24,277 +20,227 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench  # noqa: E402
 
-VICTIM, OTHER = "hemolith", "postgres"
-WORKLOAD = "customer_orders"  # the one that's being timed when a server dies or hangs
-# What happens, and then how the results have to say it: the step, the workload if there is one, and the words.
-KINDS = {
-    "dies-in-check": ("check", None, "stopped by itself"),
-    "hangs-in-check": ("check", None, "stopped answering"),
-    "dies-in-timing": ("time", WORKLOAD, "stopped by itself"),
-    "hangs-in-timing": ("time", WORKLOAD, "stopped answering"),
-    "ends-at-once": ("check", None, "never started"),
-    "never-listens": ("check", None, "never started"),
-    "wrong-answer": ("check", None, "gave a wrong answer"),
-    "cut-off": (None, None, None),
-    "told-to-stop": (None, None, None),
-    "told-while-starting": (None, None, None),
+WRONG, LOST = "gave a wrong answer", "counts are off by"
+# A mistake in the client, then how it has to be noticed: the step, its workload, and words that have to be in what we say.
+MISTAKES = {
+    "wrong-answer": [("check", None, [WRONG, "WRONG "]), ("time", "order_by_id", ["wrong answers"])],
+    "wrong-tie": [("check", None, [WRONG, "WRONG customer_orders", "WRONG friend_feed"])],
+    "date-left-out": [("check", None, [WRONG, "WRONG filtered_route"])],
+    "day-too-early": [("check", None, [WRONG, "WRONG filtered_route"])],
+    "oversell": [("time", "place_order", ["wrong answers"])],
+    "lost-write": [("time", "insert_order", [LOST, "'orders'"])],
+    "half-order": [("time", "place_order", [LOST, "'order_lines'"])],
+    "wrong-product": [("time", "place_order", [LOST, "'line_products'"])],
+    "lost-update": [("time", "update_order", [LOST, "'orders on hold'"])],
+    "slow-start": [("time", "order_by_id", ["still speeding up"])],
+    "busy-client": [("time", "order_by_id", ["client was the limit"])],
 }
-# When to stop a run that's still getting its first servers ready, in threads of their own: so many seconds after it has started a program like this.
-EARLY = [("cp", 0), ("docker run", 0), ("docker run", 0.3), ("driver wait", 0), ("driver time", 0), ("driver time", 1)]
+# What happens to a server, when, and what we have to call it.
+SERVERS = {
+    "dies-in-check": ("ask", "KILL", "stopped by itself"), "hangs-in-check": ("ask", "STOP", "stopped answering"),
+    "dies-in-timing": ("GO", "KILL", "stopped by itself"), "hangs-in-timing": ("GO", "STOP", "stopped answering"),
+}
+STARTS = {"ends-at-once": "echo 'I have no idea what I am doing here' >&2; exit 7", "never-listens": "exec sleep 600"}
+# When to stop a whole run: this many seconds after it started a program like this.
+MOMENTS = [  # the first `docker run` builds the client, and `serve` starts a server
+    ("docker run", 0), ("docker run", 0.3), ("oracle.py", 0), ("serve /data/server", 0), ("serve /data/server", 0.3), ("cp -a", 0), ("driver wait", 0), ("strace", 0), ("driver time", 0), ("driver time", 1), ("driver time", 7),
+]
 
 
-def soon(seconds, what, container):
-    """Do something to a container a little later, while it's busy. A frozen one gets a STOP for each of its processes. `docker pause` won't do,
-    because Docker wakes a paused container when it gets a signal, and the runner sends one to ask a late server what it's doing."""
-    def go():
-        time.sleep(seconds)
-        print("TROUBLE:", what, container, flush=True)
-        if what == "kill":
-            subprocess.run(["docker", "kill", "-s", "KILL", container], stdout=subprocess.DEVNULL)
+class Bench(bench.Bench):
+    """A run whose servers can be hit while they're busy."""
+    strike, swap = None, 0
+
+    def docker(self, *a, **k):
+        command = super().docker(*a, **k)
+        at = command.index("--memory-swap") + 1
+        command[at] = str(int(command[at]) + self.swap)
+        return command
+
+    @contextlib.contextmanager
+    def server(self, *a, **k):
+        with super().server(*a, **k) as s:
+            self.busy = s
+            if s and self.strike and self.strike[0] == "GO":  # it's moved to the timing cores just before it's timed
+                s.move = lambda cores, move=s.move: (move(cores), cores == self.args.server_cores and self.hit(0.4))
+            yield s
+
+    def client(self, db, command, *a, **k):
+        if self.strike and self.strike[0] == command:
+            self.hit(0.3)
+        return super().client(db, command, *a, **k)
+
+    def hit(self, seconds):
+        """Kill or freeze the server a little later. `docker pause` won't do, because Docker wakes a paused container when it's told to stop."""
+        def go():
+            print("TROUBLE:", how, self.busy.name, flush=True)
+            for pid in bench.text_of(os.path.join(self.busy.group(), "cgroup.procs")).split():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid), how)
+
+        how = getattr(signal, "SIG" + self.strike[1])
+        t = threading.Timer(seconds, go)
+        t.daemon = True
+        t.start()
+
+
+class Kinds:
+    """Every kind of trouble for one database, on a server of its own."""
+
+    def __init__(self, b, db):
+        self.b, self.db, self.bad = b, db, []
+
+    def judge(self, name, step, words, *args, **how):
+        """Do this step, and see whether what we say about it has all these words. With no words, nothing may be wrong at all."""
+        b, began, had = self.b, time.time(), len(self.b.run["results"])
+        b.run["failed"], b.may_time = [], {self.db["name"]: []}
+        try:
+            step(self.db, *args, **how)
+        except Exception as e:
+            b.failed(step, self.db, e, *(args if step == b.time else ()))
+        found = b.run["results"][had:]
+        said = "; ".join([f"it {x['kind']}. {x['why']}" for x in b.run["failed"]] + [note for m in found for note in m["void"] + (m["notes"] if words else [])])
+        right = all(w in said for w in words) if words else not said and (step != b.time or found)
+        if step == b.time and b.run["failed"] and found or step == b.check and b.run["failed"] and b.may_time[self.db["name"]]:
+            right, said = False, said + ", but there are figures"
+        print(f"{'right' if right else 'WRONG'}: {self.db['name']}, {name}, {step.__name__} {' '.join(map(str, args))} in {time.time() - began:.0f} s: {said[:300] or 'nothing was wrong'}", flush=True)
+        if not right:
+            self.bad.append(name)
+
+    def everything(self):
+        b, db, cannot = self.b, self.db, self.db.get("cannot") or {}
+        for step in (b.load, b.check, b.count_flushes):
+            self.judge("nothing", step, [])
+        self.judge("nothing", b.time, [], ["order_by_id"])
+        self.judge("nothing", b.time, [], ["place_order"])
+        for name, places in MISTAKES.items():
+            for step, workload, words in places:
+                if any(w.removeprefix("WRONG ") in cannot for w in words) or name == "busy-client" and db.get("embedded"):
+                    print(f"not tried: {db['name']}, {name}, because it can't be asked that, or its own work is in the client")
+                    continue
+                self.judge(name, getattr(b, step), words, *([[workload]] if workload else []), plant=name, **({"settle": 90} if name == "slow-start" else {}))
+        with neighbours(b.args.server_cores):
+            self.judge("a busy neighbour", b.time, ["other programs took"], ["order_by_id"])
+        b.swap = 1 << 30
+        self.judge("a container that may swap", b.time, ["had another memory cap"], ["order_by_id"])
+        b.swap = 0
+        if off := db.get("unsafe_args"):
+            self.judge("saving turned off", b.count_flushes, ["didn't flush every commit"], off)
+        if db.get("embedded"):
             return
-        for pid in bench.text_of(os.path.join(bench.cgroup_of(container), "cgroup.procs")).split():
-            os.kill(int(pid), signal.SIGSTOP)
-
-    threading.Thread(target=go, daemon=True).start()
-
-
-def make(kind, args):
-    """Change this process's copy of the runner so that it meets this kind of trouble. It never changes a file."""
-    B, R = bench.Bench, bench.Run
-    bench.START_SECONDS, bench.QUIET_SECONDS = 8, 12  # so that waiting for a server that hangs doesn't take all day
-    step, _, _ = KINDS[kind]
-    action = "kill" if kind.startswith("dies") else "freeze"
-    if kind.startswith(("dies", "hangs")) and step == "check":
-        within = B.within
-
-        def trouble_while_asking(self, db, command, c, **kw):
-            if db["name"] == VICTIM and command == "ask":
-                soon(0.3, action, self.container(db))
-            return within(self, db, command, c, **kw)
-
-        B.within = trouble_while_asking
-    elif kind.startswith(("dies", "hangs")):
-        measure = R.measure
-
-        def trouble_while_timing(self, *a):
-            if self.db["name"] == VICTIM and self.workloads == [WORKLOAD]:
-                soon(0.5, action, self.server.name)
-            return measure(self, *a)
-
-        def by_itself(self, dbs=None, turns=B.turns):  # so that nothing else is lost with this workload's server
-            planned = turns(self, dbs)
-            alone = [[(db, [WORKLOAD])] for turn in planned for db, ws in turn if db["name"] == VICTIM and WORKLOAD in ws]
-            rest = [[(db, [w for w in ws if db["name"] != VICTIM or w != WORKLOAD]) for db, ws in turn] for turn in planned]
-            return alone + [turn for turn in ([(db, ws) for db, ws in turn if ws] for turn in rest) if turn]
-
-        R.measure, B.turns = trouble_while_timing, by_itself
-    elif kind in ("ends-at-once", "never-listens"):
-        docker_args = B.docker_args
-        script = os.path.join(args.work, kind + ".sh")
-        with open(script, "w") as f:
-            f.write("#!/bin/sh\n" + ("echo 'I have no idea what I am doing here' >&2; exit 7\n" if kind == "ends-at-once" else "exec sleep 600\n"))
-        os.chmod(script, 0o755)
-        B.docker_args = lambda self, db, *a, **k: docker_args(self, db, *a, **k) + (["-v", f"{script}:/broken:ro", "--entrypoint", "/broken"] if db["name"] == VICTIM else [])
-        spec = B.spec.fget
-
-        def without_entrypoint(self):
-            found = spec(self)
-            for d in found["databases"]:
-                if d["name"] == VICTIM:
-                    d.pop("entrypoint", None)
-            return found
-
-        B.spec = property(without_entrypoint)
-    elif kind == "wrong-answer":
-        check_one = B.check_one
-        B.check_one = lambda self, db, plant=None: check_one(self, db, "wrong-answer" if db["name"] == VICTIM else plant)
+        bench.START_SECONDS, bench.QUIET_SECONDS = 8, 12  # or waiting for the ones that hang would take all day
+        for name, (when, how, words) in SERVERS.items():
+            b.strike = when, how
+            self.judge(name, *((b.check, [words]) if when == "ask" else (b.time, [words], ["customer_orders"])))
+        b.strike = None
+        whole, self.db = db, db | {"entrypoint": "sh"}
+        for name, script in STARTS.items():
+            self.db["args"] = ["-c", script]
+            self.judge(name, b.check, ["never started"])
+        self.db = whole
 
 
-def command_for(kind, args, number, healthy=False):
-    home = os.path.join(args.work, kind)
-    c = ["all", "--preset", "try", "--size", "tiny", "--db", f"{OTHER},{VICTIM}" + (",sqlite" if kind == "told-while-starting" else ""), "--clients", "1,8", "--lock", args.lock, "--work", os.path.join(home, "work"),
-         "--data", args.data, "--results", os.path.join(home, "results"), "--port-shift", str(args.port_shift + 100 * number),
-         "--work-cores", args.cores, "--quiet-sets", args.quiet_sets, "--server-cores", args.server_cores, "--client-cores", args.client_cores,
-         "--quiet-cores", args.quiet_sets.split("/")[0].split(":")[0], "--quiet-client-cores", args.quiet_sets.split("/")[0].split(":")[1], "--program", os.path.join(args.base, "bin", VICTIM)]
-    return [sys.executable, os.path.abspath(__file__), "--one", "none" if healthy else kind, "--work", args.work, "--", *c]
-
-
-def containers(home):
-    """Every container that uses this folder. Each one that a run starts does, and not all of their names say whose they are."""
-    for _ in range(10):
-        ids = subprocess.run(["docker", "ps", "-aq"], capture_output=True, text=True, check=True).stdout.split()
-        looked = subprocess.run(["docker", "inspect", "-f", "{{.Name}}{{range .Mounts}}\t{{.Source}}{{end}}", *ids], capture_output=True, text=True) if ids else None
-        if looked is None:
-            return []
-        if looked.returncode == 0:
-            found = [line.split("\t") for line in looked.stdout.splitlines()]
-            return [name.lstrip("/") for name, *mounts in found if any((m + os.sep).startswith(home + os.sep) for m in mounts)]
-        time.sleep(0.2)  # somebody else's was removed in between
-    raise RuntimeError(f"Docker couldn't say what's there, so this shows nothing: {looked.stderr[-300:]}")
+@contextlib.contextmanager
+def neighbours(cores):
+    """Two programs that do nothing but use these cores."""
+    busy = [bench.begin(["taskset", "-c", cores, "sh", "-c", "while :; do :; done"]) for _ in range(2)]
+    try:
+        yield
+    finally:
+        for p in busy:
+            bench.end(p)
 
 
 def programs(home):
     """Whatever still runs with this folder in its command. A `sync` doesn't count: it's told to end, and can't until the disk is done."""
     found = []
-    for path in glob.glob("/proc/[0-9]*/cmdline"):
+    for pid in filter(str.isdigit, os.listdir("/proc")):
         with contextlib.suppress(OSError):  # it has ended
-            words = bench.text_of(path).split("\0")
-            if any(w.startswith(home + os.sep) for w in words) and words[0] != "sync":
+            words = bench.text_of(f"/proc/{pid}/cmdline").split("\0")
+            if any(home + os.sep in w for w in words) and words[0] != "sync":
                 found.append(" ".join(words))
     return found
 
 
-def files_of(home):
-    return {os.path.basename(p): (os.stat(p).st_mtime_ns, open(p).read()) for p in bench.matching(os.path.join(home, "results", "tiny"), "time-*.json")}
+def containers_with(home):
+    """Every container that uses this folder, also one without our label."""
+    for _ in range(10):
+        ids = subprocess.run(["docker", "ps", "-aq"], capture_output=True, text=True, check=True).stdout.split()
+        looked = subprocess.run(["docker", "inspect", *ids], capture_output=True, text=True)
+        if not ids or looked.returncode == 0:
+            return [c["Name"] for c in json.loads(looked.stdout if ids else "[]") if home + os.sep in json.dumps(c)]
+        time.sleep(0.2)  # somebody else's was removed in between
+    raise RuntimeError(f"Docker couldn't say what's there, so this shows nothing: {looked.stderr[-300:]}")
 
 
-def look(kind, args, number):
-    """Run one kind of trouble from start to finish. Returns what's wrong with how the runner took it."""
-    home, bad = os.path.join(args.work, kind), []
-    shutil.rmtree(home, ignore_errors=True)
-    os.makedirs(home)
-    subprocess.run(["cp", "-a", "--reflink=auto", args.base, os.path.join(home, "work")], check=True)
-    for step in ("check", "safety") if kind != "told-while-starting" else ():  # these have to run again here
-        for db in (OTHER, VICTIM):
-            path = os.path.join(home, "work", "tiny", "done", f"{step}-{db}")
-            if os.path.exists(path):
-                os.unlink(path)
-    log = open(os.path.join(home, "log.txt"), "w")
-
-    def expect(right, words):
-        if not right:
-            bad.append(words)
-
-    def all_of_it(healthy):
-        return subprocess.Popen(command_for(kind, args, number, healthy), stdout=log, stderr=log)
-
-    results = os.path.join(home, "results")
-    step, workload, words = KINDS[kind]
-
-    def nothing_left(when):
-        for what, left in (("containers", containers(home)), ("programs", programs(home))):
-            expect(not left, f"left these {what} {when}: {[x[:200] for x in left]}")
-
-    for program, wait in EARLY if kind == "told-while-starting" else ():
-        when = f"when it was told to stop {wait} s after its first `{program}`"
-        seen = os.path.getsize(log.name)
-        for path in bench.matching(os.path.join(results, "tiny"), "time-*.json"):
-            os.unlink(path)  # so that there's a first turn each time
-        p = all_of_it(False)
-        while p.poll() is None and "tiny: turn 1 of" not in bench.text_of(log.name)[seen:]:
-            time.sleep(0.05)
-        while p.poll() is None and not any(f"{program} " in x for x in programs(home)):
+def stopped(program, wait, args, server, number):
+    """Tell a whole run to stop at this moment. Returns what's wrong with how it took that."""
+    home, bad = os.path.join(args.out, f"stopped-{number}"), []
+    command = [sys.executable, os.path.join(bench.HERE, "bench.py"), server, "--out", home, "--size", "tiny", "--preset", "try", "--port-shift", str(args.port_shift + 100 * (number + 1)),
+               *(x for k in ("db", "server_cores", "client_cores", "work_cores", "quiet_cores", "quiet_client_cores", "lock", "cache") for x in ("--" + k.replace("_", "-"), getattr(args, k)))]
+    with open(home + ".log", "w") as log:
+        p = subprocess.Popen(command, stdout=log, stderr=log)
+        while p.poll() is None and not any(program in x for x in programs(home)):
             time.sleep(0.01)
         time.sleep(wait)
-        expect(p.poll() is None, f"it had ended by itself {when}, so this shows nothing")
+        bad += ["it had ended by itself, so this shows nothing"] if p.poll() is not None else []
         p.send_signal(signal.SIGTERM)
-        expect(p.wait() == 1, f"ended with {p.returncode} {when}, and not 1")
-        nothing_left(when)
-    if kind == "told-while-starting":
-        log.close()
-        return bad
-    p = all_of_it(False)
-    if kind in ("cut-off", "told-to-stop"):
-        while p.poll() is None and len(files_of(home)) < 4:
-            time.sleep(0.1)
-        p.send_signal(signal.SIGKILL if kind == "cut-off" else signal.SIGTERM)  # the first has no time to tidy up, as when the power goes
-        p.wait()
-        if kind == "told-to-stop":
-            nothing_left("when it was told to stop")
-            expect(not bench.matching(os.path.join(results, "tiny"), "failed-*"), "being told to stop counts as a failure")
-        expect(4 <= len(files_of(home)) < 20, f"{len(files_of(home))} results when it was cut off")
-        expect(bench.read_json(os.path.join(results, "all.json"))["finished"] is None, "a run that was cut off says it finished")
-        expect("This run isn't finished" in open(os.path.join(results, "README.md")).read(), "the page doesn't say that the run was cut off")
-    else:
-        code = p.wait()
-        expect(code == 1, f"ended with {code}, and not 1")
-        state = bench.read_json(os.path.join(results, "all.json"))
-        expect(state["finished"] and f"tiny, {step}" in state["failed"], f"all.json says {state}")
-        name = "-".join(filter(None, ["failed", step, VICTIM, workload])) + ".json"
-        path = os.path.join(results, "tiny", name)
-        found = bench.read_json(path) if os.path.exists(path) else {}
-        expect(found.get("kind") == words, f"{name} says {found.get('kind')}: {found.get('why')}, and not {words}")
-        page = open(os.path.join(results, "README.md")).read()
-        expect(f"**{words}**" in page, f"the page doesn't say it {words}")
-        rows = [r for r in page.splitlines() if r.startswith("| ") and "/" in r and r.split("|")[1].strip() in bench.Bench.spec_workloads]
-        expect(len(rows) == len(bench.Bench.spec_workloads), f"the first table has {len(rows)} rows")
-        header = next(r for r in page.splitlines() if r.startswith("| | ") and "ms" in r).split("|")
-        column = {n: next(i for i, h in enumerate(header) if n in h.lower()) for n in (VICTIM, OTHER)}
-        for r in rows:
-            w, cells = r.split("|")[1].strip(), r.split("|")
-            if step == "check" or w == workload:
-                expect(not any(c.isdigit() for c in cells[column[VICTIM]]), f"{w} shows {cells[column[VICTIM]]} for {VICTIM}")
-            elif w != "filtered_route":
-                expect(any(c.isdigit() for c in cells[column[VICTIM]]), f"{w} has no figure for {VICTIM}")
-            expect(any(c.isdigit() for c in cells[column[OTHER]]), f"{w} has no figure for {OTHER}")
-    before = files_of(home)
-    code = all_of_it(True).wait()
-    expect(code == 0, f"the second run ended with {code}")
-    after = files_of(home)
-    kept = [n for n in before if before[n] == after.get(n)]
-    # What was timed stands. Only a result that said it was no use may have been made again.
-    lost = [n for n in before if n not in kept and not any("void" in m["notes"] for m in json.loads(before[n][1])["measurements"])]
-    expect(not lost, f"the second run timed these again: {lost}")
-    expect(len(after) == 27, f"{len(after)} results in the end")  # 14 for Postgres and 13 for Hemolith
-    expect(not bench.matching(os.path.join(results, "tiny"), "failed-*"), "the second run left failures behind")
-    page = open(os.path.join(results, "README.md")).read()
-    expect("went wrong" not in page and "isn't finished" not in page and "| void |" not in page, "the page still says that something went wrong")
-    nothing_left("at the end")
-    log.close()
-    if not bad:
-        shutil.rmtree(os.path.join(home, "work"))
+        time.sleep(0.1)
+        p.send_signal(signal.SIGTERM)  # `timeout` and systemd can both pass it on
+        bad += [f"it ended with {p.returncode}, and not 1"] if p.wait() != 1 else []
+    for what, left in (("containers", containers_with(home)), ("programs", programs(home)), ("files", [n for n in (os.listdir(home) if os.path.exists(home) else []) if n not in ("page.md", "results.json")])):
+        bad += [f"it left these {what}: {[x[:200] for x in left]}"] if left else []
+    page = os.path.join(home, "page.md")
+    if os.path.exists(page) and "This run isn't finished" not in bench.text_of(page):
+        bad.append("its page doesn't say that it isn't finished")
+    print(f"{'right' if not bad else 'WRONG'}: told to stop {wait} s after its first `{program}`" + "".join(f"\n    {b}" for b in bad), flush=True)
     return bad
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--base")
-    p.add_argument("--data")
-    p.add_argument("--work", required=True)
-    p.add_argument("--only", default=",".join(KINDS))
-    p.add_argument("--at-once", type=int, default=3)
-    p.add_argument("--port-shift", type=int, default=4000)
-    p.add_argument("--cores", default="0-23")
-    p.add_argument("--quiet-sets", default="0-3:4-7/8-11:12-15/16-19:20-23")
-    p.add_argument("--server-cores", default="24-27")
-    p.add_argument("--client-cores", default="28-31")
-    p.add_argument("--lock", default="/mnt/data/databases/.timing.lock", help="nothing here is a real timing, but it uses the timing cores, so it waits its turn")
-    p.add_argument("--one", help=argparse.SUPPRESS)  # how it starts itself again, with one kind of trouble
-    p.add_argument("rest", nargs="*")
-    a = p.parse_args()
-    if a.one:
-        if a.one != "none" and any(KINDS[a.one]):
-            make(a.one, a)
-        sys.argv = ["bench.py", *a.rest]
-        try:
-            bench.main()
-        except bench.Stopped:
-            sys.exit(1)
-        return
-    a.work = os.path.realpath(a.work)  # what's left behind is found by this path
-    bench.Bench.spec_workloads = json.loads(bench.capture([os.path.join(a.base, "bin", "driver"), "spec"]))["workloads"]
-    os.makedirs(a.work, exist_ok=True)
-    room, failed, kinds, judged = threading.Semaphore(a.at_once), [], a.only.split(","), []
+    p = bench.options()
+    p.description = __doc__
+    p.set_defaults(size="tiny", preset="planted", clients=[8], lock="")
+    p.add_argument("--only", default="kinds,stops", help="kinds for one thing at a time, and stops for whole runs that are told to stop")
+    args = p.parse_args()
+    args.out = os.path.realpath(args.out)
+    # One order in 100 asks for too much, so a very short run may not have any. A result from this can't be taken for a measurement
+    bench.PRESETS["planted"] = {"reads": (3, 1.0, 0.2), "writes": (3, 1.0, 0.2), "settle": 6}
+    os.environ["PORT_SHIFT"] = str(args.port_shift)
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, bench.told_to_stop)
+    os.mkdir(args.out)
+    bad = []
+    try:
+        b = Bench(args)
+        b.build()
+        if "kinds" in args.only:
+            b.make_data()
+            for db in b.databases:
+                k = Kinds(b, db)
+                k.everything()
+                bad += k.bad
+        if "stops" in args.only:
+            server, found = os.path.join(args.out, "hemolith"), []
+            os.rename(b.program, server)
+            room = threading.Semaphore(4)
 
-    def one(kind, number):
-        with room:
-            began = time.time()
-            try:
-                bad = look(kind, a, number)
-            except (Exception, SystemExit) as e:  # that one would only end this thread, and nobody would hear of it
-                bad = [f"{type(e).__name__}: {e}"]
-            print(f"{'right' if not bad else 'WRONG'}: {kind}, in {time.time() - began:.0f} s" + "".join(f"\n    {b}" for b in bad), flush=True)
-            failed.extend(bad)
-            judged.append(kind)
+            def one(number, moment):
+                with room:
+                    found.append(stopped(*moment, args, server, number))
 
-    threads = [threading.Thread(target=one, args=(k, list(KINDS).index(k))) for k in kinds]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    if missing := [k for k in kinds if k not in judged]:
-        print(f"NOTHING IS KNOWN about {', '.join(missing)}")
-    sys.exit(1 if failed or missing else 0)
+            threads = [threading.Thread(target=one, args=x) for x in enumerate(MOMENTS)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            bad += ["a stop"] * (sum(map(bool, found)) + len(MOMENTS) - len(found))  # one that broke down hasn't shown anything
+    finally:
+        bench.TOLD.append("done")
+        bench.leave_nothing()
+        shutil.rmtree(os.path.join(args.out, "work"), ignore_errors=True)
+    print(f"WRONG: {', '.join(bad)}" if bad else "Everything was noticed")
+    sys.exit(1 if bad else 0)
 
 
 if __name__ == "__main__":

@@ -114,9 +114,7 @@ import (
 func init() {
 	register(Spec{
 		Name: "sqlite", Label: "SQLite 3.55", IsDatabase: true, Embedded: true,
-		UnsafeArgs:  []string{"-opt", "synchronous=OFF"},
-		LoadFiles:   []string{"schema.sql", "indexes.sql"},
-		LoadOptions: liteOptions,
+		UnsafeArgs: []string{"-opt", "synchronous=OFF"},
 		Isolation:  "serialisable (the only one it has): one writer at a time",
 		Notes:      []string{"Runs inside the client, so it skips the network."},
 	}, func(ctx context.Context, c Config) (DB, error) {
