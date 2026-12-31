@@ -7,10 +7,11 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cmp_to_key
 
-from .check import (All, Back, Both, Get, Heading, Local, Minus, Missing, Opposite, Routes, Row, Same, Sum, Total, Turn,
-                    Value, everything, outer_levels)
+from . import search
+from .check import (All, Back, Both, Get, Heading, Local, Minus, Missing, Opposite, Routes, Row, Same, Search, Sum, Total,
+                    Turn, Value, everything, outer_levels)
 from .errors import Refused
-from .values import (ANY_DECIMAL, FLOAT, INT, Ref, clean_float, exact, fits_decimal, to_float, to_json)
+from .values import (ANY_DECIMAL, FLOAT, INT, Ref, check_vector, clean_float, exact, fits_decimal, to_float, to_json)
 
 MOST_WORK = 1_000_000
 
@@ -145,7 +146,7 @@ class Evaluator:
     any_total = False       # generate.py has an evaluator that looks at totals an int can't hold.
 
     def __init__(self, state, most_work=MOST_WORK):
-        self.state, self.left, self.ones = state, most_work, {}
+        self.state, self.left, self.ones, self.counts = state, most_work, {}, {}
 
     def spend(self):
         self.left -= 1
@@ -153,8 +154,9 @@ class Evaluator:
             raise Refused("work_limit", "This request needs too much work. Nothing was changed or returned.")
 
     def look_up_ones(self, *nodes):
-        """Finds each `one` that doesn't mention an outer row, before the statement runs. Inner ones come first."""
-        self.ones = {}
+        """Finds each `one` that doesn't mention an outer row, before the statement runs. Inner ones come first.
+        Words are counted afresh for each statement, because an earlier one might have changed them."""
+        self.ones, self.counts = {}, {}
         for node in nodes:
             for n in reversed(list(everything(node))):
                 if isinstance(n, Local) and n.function == "one" and not outer_levels(n):
@@ -197,6 +199,9 @@ class Evaluator:
                 return self.logic(node, frame)
             case Turn():
                 return self.turn(node, self.value(node.value, frame))
+            case Search():
+                found = self.value(node.field, frame)
+                return None if found is None else self.search(node, found)
             case Total():
                 values = [True if node.arg is None else self.value(node.arg, f) for f in frame.group]
                 return total(node.function, node.how, values, node.type, node.at)
@@ -220,12 +225,29 @@ class Evaluator:
             return None
         if node.type == FLOAT:
             return to_float(Fraction(value), node.at)
+        if node.type.name == "vector":
+            return check_vector(value, node.type, node.at)
         if node.type.name in ("row", "table_and_id"):
             return Ref(node.value.type.tables[0], value)     # The ID's own table. The field might allow several.
         if not fits_decimal(value, node.type.places):
             raise Refused("bad_value", f"The value of {node.said!r} doesn't fit a {node.type}. Hemolith doesn't round.",
                           node.at)
         return Fraction(value)
+
+    def search(self, node, found):
+        """Looks in one row's text or vector. A score needs the words of the whole table, whatever the request leaves out."""
+        wanted, table = node.wanted.value, node.field.base.type.tables[0]
+        match node.function:
+            case "matches":
+                return search.matches(found, wanted)
+            case "matches_all":
+                return search.matches_all(found, wanted)
+            case "distance":
+                return search.distance(node.field.type.measure, found, wanted)
+        place = table, node.field.name
+        if place not in self.counts:
+            self.counts[place] = search.count_table(self.stored(row)[node.field.name] for row in self.table(table))
+        return search.score(found, wanted, self.counts[place])
 
     def stored(self, ref, at=None):
         row = self.state.rows.get(ref.table, {}).get(ref.id)
@@ -289,7 +311,7 @@ class Evaluator:
         if node.how:
             frames = self.different(frames)
         if node.order:
-            groups = rank(frames, self.keys(node.order))
+            groups = self.arrange(frames, node.order)
         elif isinstance(node.source, Get):
             groups = [[f] for f in frames]
         else:
@@ -323,8 +345,14 @@ class Evaluator:
             f.out = [self.value(c, f) for c in plan.columns]
         if plan.distinct:
             frames = self.different(frames)
-        groups = [[f.out for f in g] for g in rank(frames, self.keys(plan.order))]
+        groups = [[f.out for f in g] for g in self.arrange(frames, plan.order, plan.oldest)]
         return Answer(plan.headings, tuple(c.type for c in plan.columns), cut(groups, plan.limit, plan.offset))
+
+    def arrange(self, frames, order, oldest=False):
+        """Sorts frames and keeps ties together. With `oldest` each row has a place of its own, because rows that tie
+        on a score or a distance come back in the order they were added, which is the order they're kept in."""
+        groups = rank(frames, self.keys(order))
+        return [[f] for g in groups for f in g] if oldest else groups
 
     def gather(self, plan, frames):
         """Makes groups. With no `group by` there's always one, even with no rows in it."""

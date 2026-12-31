@@ -37,6 +37,9 @@ pub fn Query.new(v: Vector, measure: Measure) -> Query fails { Error } {
     Query { measure, length: v.numbers().len(), wide: move wide, square }
 }
 
+/// About how many bytes it holds, apart from itself.
+pub fn Query.weight(q: Query) -> u64 { heap_bytes(q.wide.cap() * 8) }
+
 /// The distance to a stored vector. Never NaN and never negative zero. A stored vector of the wrong
 /// length, or with a bad number in it, is an error.
 pub fn Query.distance(q: Query, stored: [f32]) -> f64 fails { Error } {

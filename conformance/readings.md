@@ -140,13 +140,34 @@ Someone building an app would run into these before the rest. The tables further
 | --- | --- |
 | `heading-text` | Without `as`, a column that's only a field, or only a dotted name such as `origin.name`, uses its last name. So does a dotted name after a function: `one(T).n` becomes `n`. Anything else uses its text exactly as written, however long it is. Brackets are part of the text, so `(n)` stays `(n)`. |
 
+## Search
+
+[search.md](search.md) has each of these in full.
+
+| Name | What the reference does |
+| --- | --- |
+| `search-words` | A word is letters and digits. Case and accents don't matter. `SKU-1042` is found by `sku`, `1042` and `sku1042`. Scripts without spaces, and Korean, go by single letters and pairs. |
+| `search-any-word` | `matches` finds rows with any of the words, and `matches_all` finds rows with all of them. |
+| `search-index-first` | Searching a field needs a text index on it. Without one it's `no_text_index`, and never a slow search. |
+| `search-needs-words` | A search with no words in it is refused (`no_words`), and so is a missing parameter. It isn't an empty answer. |
+| `search-fixed` | What to look for is quoted text or a parameter. It can't come from a field, so one search can't look for something different in each row. |
+| `text-index-changes` | When the structure changes, a text index is like any other index. It follows its field's new name, and the field can't be dropped while it's there. `drop index` takes its name, and `drop text index on T (f)` takes its field. Each of those finds only what it says, so `drop index on T (f)` never takes a text index. One that's made in the same list as another on the same field is `bad_rule` if both are there when the list ends. |
+| `search-word-limit` | A search has at most 1,000 different words and 65,536 bytes of text (`too_many_words`). |
+| `score-whole-table` | `score` counts words across the whole table, whatever the request filters out. It sees changes that earlier statements in the request made. |
+| `score-missing` | `score` is 0 for a text that doesn't match, and missing for a missing text. |
+| `search-ties` | Rows that tie on `score` or `distance` come back oldest first. |
+| `vector-rounding` | A vector's numbers are kept as 32-bit floats, and come back as the shortest decimal that gives the same one. `0.1` comes back as `0.1`. A number with more digits than that comes back shorter. |
+| `vector-refused` | `bad_value` for the wrong length, a number that's too big, or all zeros with cosine. A missing vector to compare with is `bad_value` too. |
+| `vector-opaque` | A vector can't be compared, sorted, grouped, made unique or given a starting value. |
+| `vector-measure` | The field says how `distance` measures, and cosine is the default. |
+
 ## Changing the structure
 
 George decided four things here. A request happens completely or not at all. Making a field required, or adding a unique or check rule, looks at the saved rows first. Anything that loses data waits for `with data`. No value changes without anyone being told. The rest are choices.
 
 | Name | What the reference does | The other option, and what it costs |
 | --- | --- | --- |
-| `convert-types` | These types convert: `int` to `decimal` or `float`, `decimal` to `decimal` or `int`, an enum to an enum, and a reference to a reference. Each value has to fit exactly. Every other pair of two types is `cannot_convert`, even in an empty table. | Convert more pairs, such as `int` to `text`. It's handy, but someone has to choose how each value is written, and turning it back can fail. |
+| `convert-types` | These types convert: `int` to `decimal` or `float`, `decimal` to `decimal` or `int`, an enum to an enum, and a reference to a reference. Each value has to fit exactly. Every other pair of two types is `cannot_convert`, even in an empty table. So is a vector of another length or measure. | Convert more pairs, such as `int` to `text`. It's handy, but someone has to choose how each value is written, and turning it back can fail. |
 | `same-type` | Any type can become itself, such as `int` to `int`, and nothing changes. A field that goes from its own choices to an enum type with the same ones does change type. Postgres allows it too. | Refuse it. That would catch a slip in a script, but the script couldn't run twice. |
 | `converted-default` | A default becomes the new type the way a row's value does. If it doesn't fit, that's `does_not_fit`. If it's a choice that the new ones leave out, it's `choice_in_use`, the same as for `drop value`. That's asked before any row is looked at. | Drop the default. The change would work, but new rows would be refused or missing a value later on. |
 | `check-after-type` | When a field changes type, its table's checks are read again once the list ends. One that makes no sense by then refuses the list, with the code that check would get in `create table`. If it uses a choice that would be gone, it's `choice_in_check` (see `words-in-checks`). The rows are only asked about the checks that use the field, and only if the field has to be written again in every row (see `one-rewrite`). There's one more case, because choices compare by their order. If a choice goes or gets another name, the rows are asked about each check that uses that field and another enum field, unless both use the same enum type. With `check (x > y)`, x could be 'b' and y 'a'. If the list turns 'b' into the only choice of x, and 'a' into the only choice of y, both under the name 'a', then x isn't greater than y any more. | Ask every check on the table. That would never find anything more, because nothing else can change what they say. But Hemolith would read every row for nothing, and a refusal could be about this table when another one's check was written first. Or drop the check. That loses a rule without anyone being told. |

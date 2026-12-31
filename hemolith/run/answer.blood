@@ -91,6 +91,8 @@ pub enum Type {
     Bool,
     Bytes,
     Json,
+    /// How many numbers it has. The field's measure isn't part of it.
+    Vector(u32),
     /// The number of the enum type in the schema.
     Enum(u32),
     Int,
@@ -130,6 +132,7 @@ pub fn Type.name(t: Type) -> str {
         .Bool => "boolean",
         .Bytes => "bytes",
         .Json => "json",
+        .Vector(length) => "vector($length)",
         .Enum(_) => "enum",
         .Int => "int",
         .Decimal(.Some(places)) => "decimal($places)",
@@ -153,12 +156,14 @@ pub fn Type.name(t: Type) -> str {
 @derive(Copy, Eq, Show)
 pub struct Limits {
     /// One unit for each row, link or index entry read, for each step of a walk, for each row that's sorted, and
-    /// for every 1,024 bytes that are copied, compared or hashed. So does working out 64 parts of an expression.
+    /// for every 1,024 bytes that are copied, compared or hashed. Each of these costs one as well: working out 64
+    /// parts of an expression, splitting 64 bytes of text into words (for a search or a text index), looking for 64
+    /// words in a row, and comparing 16 numbers of a vector.
     ///
     /// Some requests can go two ways, and try both. If that leaves one short of work or memory, it starts over and only goes
-    /// the plain way. So a request can do up to twice as much as this. One that changes something and then follows links can
-    /// start over twice, so that's up to three times as much. If someone changes the structure in between, it's checked again
-    /// and all of this starts from the beginning.
+    /// the plain way. So a request can do up to twice as much as this. One that goes through routes, or that changes something
+    /// and then follows links, can start over twice, so that's up to three times as much. `until` counts for all of it together.
+    /// If someone changes the structure in between, it's checked again and all of this starts from the beginning.
     pub work: u64,
     /// Bytes that this request holds at once. What other requests hold doesn't count. More than 32 GiB counts
     /// as 32 GiB.
@@ -201,6 +206,8 @@ pub enum Shown {
     Bytes([u8]),
     /// Valid JSON, exactly as it was saved.
     Json([u8]),
+    /// Four bytes for each number, lowest first. [[hemolith.value.vector_numbers]] reads them.
+    Vector([u8]),
     /// An enum's choice, as text.
     Choice([u8]),
     Int(i64),
@@ -250,6 +257,7 @@ priv fn Answer.show(a: Answer, cell: Cell) -> Shown from { a } {
         .Text(at) => .Text(lend(a.held, at)),
         .Bytes(at) => .Bytes(lend(a.held, at)),
         .Json(at) => .Json(lend(a.held, at)),
+        .Vector(at) => .Vector(lend(a.held, at)),
         .Enum(choice) => .Choice(a.choice_text(choice)),
         .Ref(to) => .Id(to.id),
         .Named(to) => .TableAndId { table: a.table_text(to.table), id: to.id },

@@ -115,7 +115,7 @@ priv fn push_value(mut out: Vec<u8>, s: hemolith.schema.Schema, v: hemolith.valu
             let .Some(text) = s.choice_text(choice) else { fail bad("", "has a choice that isn't one of its own.") }
             push_string(mut out, text)
         },
-        .Float(_) => hemolith.value.push_text(mut out, v) catch { e => fail bad("", e.message()) },
+        .Float(_) | .Vector(_) => hemolith.value.push_text(mut out, v) catch { e => fail bad("", e.message()) },
         .Decimal(_) | .Date(_) | .Time(_) | .Timestamp(_) => {
             out.push('"')
             hemolith.value.push_text(mut out, v) catch { e => fail bad("", e.message()) }
@@ -268,6 +268,7 @@ priv fn take_value(line: [u8], mut at: u64, s: hemolith.schema.Schema, kind: hem
         },
         // These two are plain in JSON, unless a whole number is so big that it's written as text.
         .Float => read_value(s, take_number(line, mut at)?, kind)?,
+        .Vector { .. } => read_value(s, take_list(line, mut at)?, kind)?,
         .Int => {
             let text = if next_is(line, at, b"\"") { take_text(line, mut at)? } else { take_number(line, mut at)? }
             read_value(s, text, kind)?
@@ -295,6 +296,16 @@ priv fn take_number(line: [u8], mut at: u64) -> str fails { Bad } {
     while at < line.len && line[at] != ',' && line[at] != '}' { at += 1 }
     // A number never has this many digits.
     if at == from || at - from > 400 { fail bad("", "isn't a number.") }
+    to_text(line[from..at])?
+}
+
+/// Everything up to the end of a list of numbers.
+priv fn take_list(line: [u8], mut at: u64) -> str fails { Bad } {
+    let from = at
+    if !next_is(line, at, b"[") { fail bad("", "should be a list of numbers.") }
+    while at < line.len && line[at] != ']' { at += 1 }
+    if at == line.len { fail bad("", "has a list that never ends.") }
+    at += 1
     to_text(line[from..at])?
 }
 

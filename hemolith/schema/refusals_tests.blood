@@ -136,7 +136,9 @@ test "a type or an index can't have a name the query language reads as something
     }
     for word in ["concurrently", "Concurrently"] {
         let index = NewIndex { name: .Some(word.clone()), fields: [NewIndexField { name: "number" }] }
-        assert refusal([.CreateIndex { table: "Shipment", index }])? == "reserved_name all: The query language reads $word as something else there, so an index can't be called that."
+        let refused = "reserved_name all: The query language reads $word as something else there, so an index can't be called that."
+        assert refusal([.CreateIndex { table: "Shipment", index }])? == refused
+        assert refusal([.CreateTextIndex { table: "Warehouse", name: .Some(word.clone()), field: "name" }])? == refused
         assert refusal([table(word, [field(word, .Int)])])? == "allowed"
     }
 }
@@ -189,6 +191,15 @@ test "names that clash are refused" {
     let old = apply(shop()?, [index_i("Shipment", "number")], 0)?.schema
     assert refusal_in(old, [index_i("Warehouse", "name"), .DropIndex(.Named("i"))]) == "index_taken 0: There's already an index called i."
     assert refusal_in(old, [.DropIndex(.Named("i")), index_i("Warehouse", "name")]) == "allowed"
+    // Both kinds of index get their names from one lot, whichever came first.
+    let text_i: Change = .CreateTextIndex { table: "Warehouse", name: .Some("i"), field: "name" }
+    let drop_text_i: Change = .DropTextIndex { table: "Warehouse", field: "name" }
+    assert refusal([index_i("Shipment", "number"), text_i.clone(), drop_text_i.clone()])?.starts_with("index_taken 1")
+    assert refusal([text_i.clone(), index_i("Shipment", "number"), drop_text_i.clone()])?.starts_with("index_taken 1")
+    assert refusal([text_i.clone(), drop_text_i.clone(), index_i("Shipment", "number")])? == "allowed"
+    let old = apply(shop()?, [text_i.clone()], 0)?.schema
+    assert refusal_in(old, [index_i("Shipment", "number"), drop_text_i.clone()]) == "index_taken 0: There's already an index called i."
+    assert refusal_in(old, [drop_text_i.clone(), index_i("Shipment", "number")]) == "allowed"
     assert refusal([.AddCheck { table: "Shipment", check: Check { name: .Some("c"), text: "cost > 1" } },
         .AddUnique { table: "Shipment", unique: NewUnique { name: .Some("c"), fields: ["cost"] } }])? == "rule_taken all: Shipment already has a rule called c."
 }
@@ -604,6 +615,7 @@ priv fn work_name(work: Work) -> str {
     match work {
         .LosesData => "loses data",
         .BuildIndex { .. } => "build index",
+        .BuildText { .. } => "build text",
         .CheckRows { .. } => "check rows",
         .BuildUnique { .. } => "build unique",
         .NeedsNoRows => "needs no rows",

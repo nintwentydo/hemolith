@@ -2,9 +2,9 @@
 namespace hemolith.run
 
 /// How often each thing happened, so that a test can tell it wasn't about nothing.
-priv struct PlainTally { finished: u64, clash: u64, blocked: u64, missing: u64, taken: u64, too_many: u64, undone: u64, left: u64, structures: u64, refused: u64, cleared: u64, cascaded: u64, moving: u64, same: u64, expired: u64, bad_id: u64, stale: u64, misfits: u64, saved_clashes: u64 }
+priv struct PlainTally { finished: u64, clash: u64, blocked: u64, missing: u64, taken: u64, too_many: u64, undone: u64, left: u64, structures: u64, refused: u64, cleared: u64, cascaded: u64, moving: u64, same: u64, expired: u64, bad_id: u64, stale: u64, misfits: u64, saved_clashes: u64, pointed_at: u64 }
 
-priv fn no_tally() -> PlainTally { PlainTally { finished: 0, clash: 0, blocked: 0, missing: 0, taken: 0, too_many: 0, undone: 0, left: 0, structures: 0, refused: 0, cleared: 0, cascaded: 0, moving: 0, same: 0, expired: 0, bad_id: 0, stale: 0, misfits: 0, saved_clashes: 0 } }
+priv fn no_tally() -> PlainTally { PlainTally { finished: 0, clash: 0, blocked: 0, missing: 0, taken: 0, too_many: 0, undone: 0, left: 0, structures: 0, refused: 0, cleared: 0, cascaded: 0, moving: 0, same: 0, expired: 0, bad_id: 0, stale: 0, misfits: 0, saved_clashes: 0, pointed_at: 0 } }
 
 /// A batch has to give something if there's more, and can't go over its size unless it's one item.
 priv fn check_batch(len: u64, room: u64, more: bool) {
@@ -339,7 +339,9 @@ priv fn change_rows(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) -> bo
             let there: u64 = 0
             for r in m.rows { if r.here { there += 1 } }
             let cleared: Vec<RowAt> = []
-            let got = try Changes.delete(t.number, numbers, most, Cutoff {}, mut cleared)
+            let was_here = [r.here for r in m.rows]
+            let pointed_from: Vec<u32> = []
+            let got = try Changes.delete(t.number, numbers, most, Cutoff {}, mut cleared, mut pointed_from)
             match plain_delete(mut m, t.number, numbers, most) {
                 .None => {
                     assert got == Result<u64, ChangeError>.Err(.TooManyRows)
@@ -354,11 +356,32 @@ priv fn change_rows(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) -> bo
                     if there > numbers.len() { tally.cascaded += 1 }
                     assert cleared.len() == want.len()
                     for row in want { assert cleared.contains(row) }
+                    let still = plain_pointed_from(m, was_here)
+                    pointed_from.sort()
+                    assert pointed_from == still
+                    if !still.is_empty() { tally.pointed_at += 1 }
                     true
                 },
             }
         },
     }
+}
+
+/// The tables with a row that points at one that has just gone, through a reference that refuses that.
+priv fn plain_pointed_from(m: Plain, was_here: [bool]) -> Vec<u32> {
+    let links = plain_links(m.schema)
+    let found: Vec<u32> = []
+    for r in m.rows {
+        if !r.here || found.contains(r.table) { continue }
+        for l in links {
+            if l.table != r.table || !(l.rule is .Restrict) { continue }
+            for j in 0..m.rows.len() {
+                if was_here[j] && !m.rows[j].here && !found.contains(r.table) && plain_points(r, l.field, m.rows[j].table, m.rows[j].id) { found.push(r.table) }
+            }
+        }
+    }
+    found.sort()
+    found
 }
 
 /// Changes the structure at random. False if it was refused.
@@ -558,6 +581,6 @@ test "the random requests reach everything they're meant to" {
     dbg("finished ${tally.finished} clash ${tally.clash} blocked ${tally.blocked} missing ${tally.missing} taken ${tally.taken} too_many ${tally.too_many} undone ${tally.undone} left ${tally.left} structures ${tally.structures} refused ${tally.refused} cleared ${tally.cleared} cascaded ${tally.cascaded} moving ${tally.moving} same ${tally.same} expired ${tally.expired} bad_id ${tally.bad_id} stale ${tally.stale} misfits ${tally.misfits} saved clashes ${tally.saved_clashes}")
     assert tally.finished > 200 && tally.clash > 20 && tally.blocked > 20 && tally.missing > 5
     assert tally.taken > 3 && tally.too_many > 5 && tally.undone > 50 && tally.left > 20
-    assert tally.structures > 50 && tally.refused > 10 && tally.misfits > 5 && tally.saved_clashes > 3 && tally.cleared > 20 && tally.cascaded > 20 && tally.moving > 50
+    assert tally.structures > 50 && tally.refused > 10 && tally.misfits > 5 && tally.saved_clashes > 3 && tally.cleared > 20 && tally.cascaded > 20 && tally.pointed_at > 20 && tally.moving > 50
     assert tally.same > 20 && tally.expired > 20 && tally.bad_id > 20 && tally.stale > 50
 }

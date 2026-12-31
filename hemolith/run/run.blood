@@ -40,7 +40,7 @@ pub fn changes_anything(request: hemolith.query.Request) -> bool {
 /// as the rows. `may` says what the login behind the request is allowed to do, as in [[check]].
 pub fn read_request(q: Question, mut known: Structure, may: Need -> bool) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
     look_up(mut known)?
-    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?
+    let ready = check_within(q, known, may)?
     read_until(ready, q.limits, q.stop)?
 }
 
@@ -68,7 +68,7 @@ priv fn look_up(mut known: Structure) needs { Rows } fails { Error } {
 /// structure, so it doesn't try them twice.
 pub fn change_request<T>(q: Question, mut known: Structure, may: Need -> bool, encode: (move Done) -> Option<T>) -> T needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
     look_up(mut known)?
-    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?
+    let ready = check_within(q, known, may)?
     change_until(ready, q.limits, q.stop, encode)?
 }
 
@@ -96,7 +96,7 @@ pub fn change_request<T>(q: Question, mut known: Structure, may: Need -> bool, e
 /// the fingerprint in `key` has to cover the login.
 pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may: Need -> bool, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
     look_up(mut known) catch { e => fail nobody_knows(e, true) }
-    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q)) catch { e => {
+    let ready = check_within(q, known, may) catch { e => {
         // Nothing has asked yet whether this write came before.
         if e.kind is .TimeLimit | .Stopped { fail nobody_knows(e, true) }
         return refuse_write(key, e, encode)?
@@ -108,23 +108,28 @@ pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may
 pub fn read(ready: Ready, limits: Limits) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } { read_until(ready, limits, .None)? }
 
 priv fn read_until(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
-    let is_short = false
-    match (try read_once(ready, limits, stop, ready.allowed, mut is_short)) {
-        .Ok(answer) => return move answer,
-        .Err(e) => if !is_short { fail e },
+    let allowed = ready.allowed
+    loop {
+        let again: Option<Allowed> = .None
+        match (try read_once(ready, limits, stop, allowed, mut again)) {
+            .Ok(answer) => return move answer,
+            .Err(e) => {
+                let .Some(next) = again else { fail e }
+                allowed = next
+            },
+        }
     }
-    read_once(ready, limits, stop, .OnlyPlainly, mut is_short)?
 }
 
-/// Reads everything from the start. `is_short` turns true if it failed and has to go the plain way. See [[ran_short]].
-priv fn read_once(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, allowed: Allowed, mut is_short: bool) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
+/// Reads everything from the start. `again` says how to read it again, if it has to be. By then it holds nothing any more. See [[next_try]].
+priv fn read_once(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, allowed: Allowed, mut again: Option<Allowed>) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
     let r = new_runner(ready, limits, stop)?
     r.allowed = allowed
     let result = try run_reads(ready, mut r, limits)
     match move result {
         .Ok(answer) => move answer,
         .Err(_) => {
-            is_short = ran_short(r)
+            again = next_try(r)
             fail reason(move r)
         },
     }

@@ -122,6 +122,8 @@ priv fn list_field(s: hemolith.schema.Schema, f: hemolith.schema.Field) -> Liste
         },
         .Int => "int",
         .Decimal(places) => "decimal($places)",
+        // As it's written in a structure.
+        .Vector { length, measure } => if measure is .Cosine { "vector($length)" } else { "vector($length, ${measure.name()})" },
         .Float => "float",
         .Date => "date",
         .Time => "time",

@@ -26,6 +26,7 @@ pub fn read_text(s: str, t: FieldType) -> Value fails { Error } {
             if targets.len() != 1 { fail bad(.NeedsNames) }
             .Reference(RowRef { table: targets[0], id: read_uuid(s)? })
         },
+        .Vector { length, measure } => .Vector(read_vector(s, length, measure)?),
     }
 }
 
@@ -46,6 +47,7 @@ pub fn push_text(mut out: Vec<u8>, v: Value) fails { Error } {
         .Time(x) => push_time(mut out, x)?,
         .Timestamp(x) => push_timestamp(mut out, x)?,
         .Reference(x) => out.push_str(x.id.text()),
+        .Vector(x) => push_vector(mut out, x)?,
     }
 }
 

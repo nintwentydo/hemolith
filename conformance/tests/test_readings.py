@@ -1,6 +1,7 @@
 """One test for each name in readings.md, in the same order, so the page and the reference can't drift apart."""
 import itertools
 import json
+import math
 import unittest
 
 from conformance.reader import known_readings
@@ -680,6 +681,139 @@ class Readings(StructureReadings, Case):
     def test_heading_text(self):
         reply = self.ask("select number, customer.name, qty +  1, sum(1 from tags), one(Post).title, (number), (customer.name) from Item limit 1")
         self.assertEqual([h for h, _ in reply["columns"]], ["number", "name", "qty +  1", "sum(1 from tags)", "title", "(number)", "(customer.name)"])
+
+    # Search
+
+    def notes(self):
+        """Four words in three rows, and a fourth row with no text. Only Note.body can be searched."""
+        self.works("create table Note (n int unique, body text optional, title text optional, spot vector(2) optional, flat vector(2, euclidean) optional, "
+                   "score float optional, data json optional); create text index on Note (body)")
+        self.works("insert into Note set n = 1, body = 'Red SKU-1042', spot = '[1, 0]'; insert into Note set n = 2, body = 'blue', spot = '[0, 2]'; "
+                   "insert into Note set n = 3, body = 'blue', flat = '[3, 4]'; insert into Note set n = 4, title = 'red'", 4)
+
+    def test_search_words(self):
+        self.notes()
+        for words in ("sku", "1042", "sku1042", "SKU-1042", "sku.1042", "réd", "nothing red"):
+            self.gives("select n from Note where matches(body, $w)", [[1]], w=words)
+        for words in ("sk", "042", "sku10", "re"):
+            self.gives("select n from Note where matches(body, $w)", [], w=words)
+        self.works("update Note set body = '東京都' where n = 4", 1)
+        for words, found in [("京", [[4]]), ("京都", [[4]]), ("東都", [[4]]), ("大", [])]:
+            self.gives("select n from Note where matches(body, $w)", found, w=words)
+        self.gives("select n from Note where matches_all(body, '東都')", [])        # Its letters are there, and that pair isn't.
+
+    def test_search_any_word(self):
+        self.notes()
+        self.gives("select n from Note where matches(body, 'red blue') order by n", [[1], [2], [3]])
+        self.gives("select n from Note where matches_all(body, 'red blue') order by n", [])
+        self.gives("select n from Note where matches_all(body, 'sku1042 red') order by n", [[1]])
+
+    def test_search_index_first(self):
+        self.notes()
+        self.refuses("no_text_index", "select n from Note where matches(title, 'red')", "select score(title, 'red') as s from Note where false",
+                     "select n from Note where matches(title, 'red'); create text index on Note (title)")
+        self.gives("create text index on Note (title); select n from Note where matches(title, 'red')", [[4]])
+
+    def test_search_needs_words(self):
+        self.notes()
+        for words in ("!!", "", " ", "- -", "\u0301", None):
+            self.refuses("no_words", *(f"select {f}(body, $w) as x from Note where false" for f in ("matches", "matches_all", "score")), w=words)
+
+    def test_search_fixed(self):
+        self.notes()
+        self.refuses("type_mismatch", "select matches(body, title) as x from Note", "select matches(body, 5) as x from Note", "select matches('red', 'red') as x from Note",
+                     "select distance(spot, flat) as x from Note", "select matches(n, 'red') as x from Note", "select distance(body, '[1, 0]') as x from Note",
+                     "select matches(spot, 'red') as x from Note", "select matches($w, 'red') as x from Note", w="red")
+
+    def test_text_index_changes(self):
+        self.notes()
+        self.refuses("field_in_use", "alter table Note drop column body with data")
+        self.gives("alter table Note rename column body to words, rename to Page; select n from Page where matches(words, 'red')", [[1]])
+        self.refuses("unknown_index", "drop index on Page (words)", "drop text index on Page (title)")
+        self.refuses("bad_rule", "create text index on Page (words)", "drop text index on Page (n)", "drop text index on Page (id)")
+        self.gives("create text index twice on Page (words); drop index twice; select n from Page where matches(words, 'red')", [[1]])
+        self.refuses("no_text_index", "drop text index on Page (words); select n from Page where matches(words, 'red')")
+        self.works("drop text index on Page (words); alter table Page drop column words with data")
+
+    def test_search_word_limit(self):
+        self.notes()
+        most = " ".join(f"w{n}" for n in range(1000))
+        self.gives("select count(*) as n from Note where matches(body, $w)", [[0]], w=most)
+        self.gives("select count(*) as n from Note where matches(body, $w)", [[1]], w=" ".join(["Red"] * 5000))
+        self.refuses("too_many_words", "select n from Note where matches(body, $w)", "select score(body, $w) as s from Note where false", w=most + " red")
+        self.refuses("too_many_words", "select n from Note where matches(body, $w)", w=most.replace("w998 w999", "w998-w999"))     # The joined form counts.
+        # The text is measured in bytes, whatever is in it, and before anything looks for words.
+        self.gives("select count(*) as n from Note where matches(body, $w)", [[1]], w="red" + " " * 65_533)
+        self.gives("select count(*) as n from Note where matches(body, $w)", [[0]], w="\u00e9" * 32_768)
+        self.refuses("no_words", "select n from Note where matches(body, $w)", w="!" * 65_536)
+        for words in ("red" + " " * 65_534, "\u00e9" * 32_768 + "a", "!" * 65_537):
+            self.refuses("too_many_words", "select n from Note where matches(body, $w)", w=words)
+
+    def test_score_whole_table(self):
+        self.notes()
+        # N = 3 and W = 6: red, sku, 1042, sku1042, blue, blue. `blue` is in 2 rows, once in each, and each has 1 word.
+        blue = math.log(1 + 1.5 / 2.5) * 2.2 / (1 + 1.2 * (0.5 + 0.5 * 1 * 3 / 6))
+        for more in ("", " and n = 2", " and not matches(body, 'red')"):
+            for (found,) in self.ask(f"select score(body, 'blue') as s from Note where matches(body, 'blue'){more}")["rows"]:
+                self.assertAlmostEqual(found, blue, delta=1e-12)
+        # Without row 3, N = 2 and W = 5, and `blue` is in one row.
+        found = self.ask("delete from Note where n = 3; select score(body, 'blue') as s from Note where n = 2")["rows"][0][0]
+        self.assertAlmostEqual(found, math.log(1 + 1.5 / 1.5) * 2.2 / (1 + 1.2 * (0.5 + 0.5 * 1 * 2 / 5)), delta=1e-12)
+
+    def test_score_missing(self):
+        self.notes()
+        self.gives("select n, score(body, 'red') = 0 as nothing, score(body, 'red') is null as missing from Note order by n",
+                   [[1, False, False], [2, True, False], [3, True, False], [4, None, True]])
+
+    def test_search_ties(self):
+        self.notes()
+        for column in ("body, 'blue'", "body, 'red blue nothing'"):
+            self.gives(f"select n from Note where n > 1 order by score({column}) desc", [[2], [3], [4]])
+        self.works("insert into Note set n = 0, id = $id, body = 'blue'", 1, id="00000000-0000-7000-8000-000000000001")
+        # The newest row has the lowest number and the lowest ID, and it still comes last.
+        reply = self.ask("select n from Note where matches(body, 'blue') order by score(body, 'blue')")
+        self.assertEqual(reply["rows"], [[2], [3], [0]])
+        self.assertEqual([n for n, _ in self.ask("select n, score(body, 'blue') * 2 as twice from Note where matches(body, 'blue') order by twice desc")["rows"]], [2, 3, 0])
+        self.gives("select n from Note where matches(body, 'blue') order by distance(flat, '[0, 0]'), n", [[3], [0], [2]])
+
+    def test_vector_rounding(self):
+        self.notes()
+        for sent, back in [([0.1, 1], [0.1, 1.0]), ([0.123456789, -0.0], [0.12345679, 0.0]), ("[1e-60, 16777217]", [0.0, 16777216.0]),
+                           ("[0.12345678901234567890, 100000000000000000000000]", [0.12345679, 1e23])]:
+            self.works("update Note set flat = $v where n = 1", 1, v=sent)
+            self.gives("select flat from Note where n = 1", [[back]], ["vector(2)"])
+            self.works("update Note set flat = $v where n = 1", 1, v=back)
+            self.gives("select flat from Note where n = 1", [[back]])
+
+    def test_vector_refused(self):
+        self.notes()
+        for bad in ([1], [1, 2, 3], [], [1, "2"], [1, None], [1, True], [1, [2]], [1, 3.5e38], "[1, 2", "1, 2", "x", "[1, NaN]", "{}", [0, 0], [1e-60, -0.0]):
+            self.refuses("bad_value", "update Note set spot = $v where n = 1", "select distance(spot, $v) as d from Note where false", v=bad)
+        self.refuses("bad_value", "select distance(spot, $v) as d from Note where false", "select distance(flat, $v) as d from Note", v=None)
+        self.works("update Note set flat = '[0, 0]' where n = 1; update Note set spot = null where n = 1", 2)
+        self.refuses("bad_value", "update Note set spot = flat where n = 1")       # Zeros are fine in flat, which isn't measured by cosine.
+        self.refuses("type_mismatch", "update Note set spot = $v where n = 1", v=5)
+
+    def test_vector_opaque(self):
+        self.notes()
+        self.refuses("type_mismatch", "select n from Note where spot = flat", "select n from Note where spot = '[1, 0]'", "select n from Note order by spot",
+                     "select count(*) as n from Note group by spot", "select distinct spot from Note", "select min(spot) as x from Note",
+                     "select count(distinct spot) as x from Note", "update Note set data = spot where true", "update Note set spot = data where true",
+                     "create table Other (long vector(3)); update Note set spot = one(Other).long where true")
+        self.table("bad_rule", "create table A (v vector(2) unique)", "create table A (v vector(2), n int, unique (n, v))", "create table A (v vector(2)); create index on A (v)",
+                   "create table A (v vector(2) default '[1, 2]')", "create table A (v vector(2)); create text index on A (v)")
+        self.gives("select n, count(spot) as c from Note where spot is not null group by n order by n", [[1, 1], [2, 1]])
+        self.gives("select list(spot from Note where n < 4 order by n) as x from Post", [[[[1.0, 0.0], [0.0, 2.0], None]]], ["list(vector(2))"])
+
+    def test_vector_measure(self):
+        self.table(None, "create table A (a vector(1), b vector(16000, COSINE), c vector(2, euclidean), d Vector(2, dot))")
+        self.table("bad_rule", "create table A (v vector(0))", "create table A (v vector(16001))", "create table A (v vector(99999999999999999999))")
+        self.table("syntax", "create table A (v vector)", "create table A (v vector())", "create table A (v vector(2, manhattan))", "create table A (v vector(2, 'dot'))",
+                   "create table A (v vector(-1))", "create table A (v vector(1.5))", "create table A (v vector(2, dot, dot))")
+        self.works("create table Spot (a vector(2), b vector(2, cosine), c vector(2, euclidean), d vector(2, dot)); "
+                   "insert into Spot set a = '[3, 4]', b = '[3, 4]', c = '[3, 4]', d = '[3, 4]'")
+        # a·b is 6, |a| is 5 and |b| is 2, so cosine is 1 - 6 / 10. (3, 4) to (2, 0) is the root of 1 + 16.
+        self.gives("select distance(a, $v) as a, distance(b, $v) as b, distance(c, $v) as c, distance(d, $v) as d from Spot", [[0.4, 0.4, 17**0.5, -6.0]], v=[2, 0])
 
     # The ones about changing the structure are in structure_readings.py.
 

@@ -1,0 +1,189 @@
+/// Text indexes from a layer that doesn't have them, gives them in small pieces, or gives them damaged.
+namespace hemolith.run
+
+/// How [[OddTables]] changes what the layer below says about text indexes.
+@derive(Copy, Eq, Show)
+priv enum Oddity {
+    /// Two entries in each batch, however many were asked for.
+    Few
+    /// It has none, like a layer that was written before there were any.
+    Unwritten
+    /// The settings are gone.
+    NoSettings
+    /// The settings are from some later version.
+    NewSettings
+    /// The totals are missing, or half there.
+    NoTotals
+    ShortTotals
+    /// A word is in fewer rows than it says, or more.
+    LostRow
+    ExtraRow
+    /// A row that comes twice, or that nobody asked for.
+    Repeated
+    OtherKeys
+    /// It says that there's more, and never gives any.
+    NeverEnds
+    /// It gives more answers than there were questions.
+    TooMany
+}
+
+priv fn item_value(batch: EntryBatch, i: u64) -> Vec<u8> { if batch.value(i) is .Some(v) { v.to_vec() } else { [] } }
+
+priv layer OddTables(how: Oddity): Rows needs { Rows } {
+    fn structure(mut known: Structure) fails { ReadError } { Rows.structure(mut known)? }
+    fn scan(table: u32, after: Option<u64>, mut batch: RowBatch) -> bool fails { ReadError } { Rows.scan(table, after, mut batch)? }
+    fn get(table: u32, numbers: [u64], mut batch: RowBatch) fails { ReadError } { Rows.get(table, numbers, mut batch)? }
+    fn find(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError } { Rows.find(table, ids, mut batch)? }
+    fn number_of(table: u32, id: std.Uuid) -> Option<u64> fails { ReadError } { Rows.number_of(table, id)? }
+    fn range(index: u32, keys: KeyRange, backwards: bool, mut place: Place, mut batch: NumberBatch) -> bool fails { ReadError } { Rows.range(index, keys, backwards, mut place, mut batch)? }
+    fn links(index: u32, target: RowAt, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } { Rows.links(index, target, after, mut batch)? }
+    fn targets(index: u32, table: u32, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } { Rows.targets(index, table, after, mut batch)? }
+    fn highest(table: u32) -> Option<u64> fails { ReadError } { Rows.highest(table)? }
+    fn text_entry(index: u32, key: [u8], mut value: Vec<u8>) -> bool fails { ReadError } {
+        if how is .Unwritten { fail no_text_indexes() }
+        let is_there = Rows.text_entry(index, key, mut value)?
+        let is_settings = std.bytes.eq(key, hemolith.search.Key.Settings.bytes())
+        let is_totals = std.bytes.eq(key, hemolith.search.Key.Totals.bytes())
+        match how {
+            .NoSettings => if is_settings { return false },
+            .NewSettings => if is_settings { value[0] = value[0] ^ 0x55 },
+            .NoTotals => if is_totals { return false },
+            .ShortTotals => if is_totals { value.truncate(value.len() / 2) },
+            _ => {},
+        }
+        is_there
+    }
+    fn text_entries(index: u32, keys: KeyList, from: u64, mut batch: EntryBatch) fails { ReadError } {
+        if how is .Unwritten { fail no_text_indexes() }
+        if how is .Few { batch.reset(2, 1_000_000) }
+        Rows.text_entries(index, keys, from, mut batch)?
+        if how is .TooMany { for _ in 0..keys.len() + 1 { batch.add_absent() } }
+    }
+    fn text_range(index: u32, keys: KeyRange, mut batch: EntryBatch) -> bool fails { ReadError } {
+        if how is .Unwritten { fail no_text_indexes() }
+        if how is .NeverEnds { return true }
+        if how is .Few { batch.reset(2, 1_000_000) }
+        let more = Rows.text_range(index, keys, mut batch)?
+        if batch.len() == 0 { return more }
+        let last = batch.len() - 1
+        let (key, value) = (batch.key(last).to_vec(), item_value(batch, last))
+        match how {
+            .LostRow => {
+                let kept: Vec<(Vec<u8>, Vec<u8>)> = [(batch.key(i).to_vec(), item_value(batch, i)) for i in 0..last]
+                batch.reset(1_000, 1_000_000)
+                for (k, v) in kept { batch.add(k, v) }
+            },
+            .ExtraRow => {
+                key[key.len() - 1] = key[key.len() - 1] ^ 0x40
+                batch.add(key, value)
+            },
+            .Repeated => batch.add(key, value),
+            .OtherKeys => batch.add(b"zzzz", value),
+            _ => {},
+        }
+        more
+    }
+}
+
+priv const SOUND: str = "$PAGES$SEARCHED_ROWS"
+priv const SOUND_ASKS: [str; 4] = [
+    // More rows than come in one piece.
+    "select code from Page where matches(body, 'words')",
+    "select code from Page where matches(body, 'cat dog')",
+    "select code from Page where matches_all(body, 'bird other')",
+    "select code, score(body, 'fox') as s from Page where matches(body, 'fox') order by s desc",
+]
+
+priv fn ask_oddly(store: MemoryStore, how: Oddity, text: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits: PLENTY }
+    provide { Tables.InMemory(store), OddTables(how) } {
+        match (try read_request(q, mut known, anything)) {
+            .Ok(a) => answer_text(a),
+            .Err(e) => e.code(),
+        }
+    }
+}
+
+test "a text index that comes in small pieces gives the same answers" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(SOUND)?
+        defer MemoryStore.release(move store)
+        for text in SOUND_ASKS {
+            let whole = say(store, text, Params.new(), anything)
+            assert whole.contains(" | ")
+            assert "changed 0 ${ask_oddly(store, .Few, text)}" == whole
+        }
+    }
+}
+
+test "a layer without text indexes says so, and anything damaged is an error and never a shorter answer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(SOUND)?
+        defer MemoryStore.release(move store)
+        for text in SOUND_ASKS { assert ask_oddly(store, .Unwritten, text) == "no_text_indexes" }
+        for how in [Oddity.NoSettings, .NewSettings, .NoTotals, .ShortTotals, .LostRow, .ExtraRow, .Repeated, .OtherKeys, .NeverEnds, .TooMany] {
+            let caught: u64 = 0
+            for text in SOUND_ASKS {
+                let whole = say(store, text, Params.new(), anything)
+                let said = ask_oddly(store, how, text)
+                if said == "damaged" { caught += 1 } else if "changed 0 $said" != whole {
+                    dbg("$how: $text\n  $said\n  $whole")
+                    assert false
+                }
+            }
+            if caught == 0 { dbg("$how made no difference") }
+            assert caught > 0
+        }
+    }
+}
+
+test "a text index that's only half changed can't be read until an undo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (t text); create text index on T (t); insert into T set t = 'fox'")?
+        defer MemoryStore.release(move store)
+        let schema = store.schema()
+        let .Some(t) = schema.table_named("T") else { assert false; return }
+        let index = t.text_indexes[0].number
+        let row: Vec<u8> = []
+        hemolith.value.push_row(mut row, t.version, t.slots(), [.Text("dog")])?
+        let key = hemolith.search.Key.Totals.bytes()
+        provide { Tables.InMemory(store) } {
+            let known = Structure.unknown()
+            Rows.structure(mut known)?
+            let (before, after) = (Vec<u8>.new(), Vec<u8>.new())
+            assert Rows.text_entry(index, key, mut before)?
+            Changes.begin(known.id, Cutoff {})?
+            // Its time is already up.
+            assert (try Changes.insert(t.number, .None, row, Cutoff { until: .Some(0) })) is .Err(.OutOfTime)
+            assert (try Rows.text_entry(index, key, mut after)) is .Err(e) && e.code == "must_undo"
+            assert (try Rows.text_range(index, KeyRange { from: [], to: .None }, mut EntryBatch.new())) is .Err(e) && e.code == "must_undo"
+            Changes.undo()
+            assert Rows.text_entry(index, key, mut after)? && after == before
+        }
+        assert check_text_indexes(store)? > 0
+    }
+}
+
+test "the calls for a text index fail in a layer that doesn't have them" {
+    provide { NoIndexes } {
+        let (value, batch, keys) = (Vec<u8>.new(), EntryBatch.new(), KeyList.new())
+        assert (try Rows.text_entry(1, b"a", mut value)) is .Err(e) && e.code == "no_text_indexes"
+        assert (try Rows.text_entries(1, keys, 0, mut batch)) is .Err(e) && e.code == "no_text_indexes"
+        assert (try Rows.text_range(1, KeyRange { from: [], to: .None }, mut batch)) is .Err(e) && e.code == "no_text_indexes"
+    }
+}
+
+/// It leaves out the calls for text indexes, as every layer did before there were any.
+priv layer NoIndexes: Rows {
+    fn structure(mut _known: Structure) fails { ReadError } { () }
+    fn scan(_table: u32, _after: Option<u64>, mut _batch: RowBatch) -> bool fails { ReadError } { false }
+    fn get(_table: u32, _numbers: [u64], mut _batch: RowBatch) fails { ReadError } { () }
+    fn find(_table: u32, _ids: [std.Uuid], mut _batch: RowBatch) fails { ReadError } { () }
+    fn number_of(_table: u32, _id: std.Uuid) -> Option<u64> fails { ReadError } { .None }
+    fn range(_index: u32, _keys: KeyRange, _backwards: bool, mut _place: Place, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
+    fn links(_index: u32, _target: RowAt, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
+    fn targets(_index: u32, _table: u32, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
+    fn highest(_table: u32) -> Option<u64> { .None }
+}
