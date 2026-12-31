@@ -102,17 +102,28 @@ pub fn PageView.cmp(p: PageView, at: u64, len: u64, key: [u8]) -> Option<Orderin
 @inline
 pub fn PageView.copy_out(p: PageView, at: u64, len: u64, mut out: Vec<u8>) -> bool {
     if !p.holds(at, len) { return false }
+    if len == 0 { return true }
     let had = out.len()
-    let i: u64 = 0
-    while i + 8 <= len {
-        let .Some(n) = p.u64(at + i) else { out.truncate(had); return false }
-        out.push_u64_le(n)
-        i += 8
+    // Every row that's read comes through here, so the bounds are checked and the room is made once, not for every step.
+    let from = at >> 3
+    let shift = (at & 7) << 3
+    let words = p.words[from..(at + len + 7) >> 3]
+    let whole = len >> 3
+    out.reserve(len)
+    let word = words[0].load(.Relaxed)
+    if shift == 0 {
+        for i in 0..whole { out.push_u64_le(words[i].load(.Relaxed)) }
+    } else {
+        for i in 1..=whole {
+            let next = words[i].load(.Relaxed)
+            out.push_u64_le((word >> shift) | (next << (64 - shift)))
+            word = next
+        }
     }
-    while i < len {
-        let .Some(n) = p.u8(at + i) else { out.truncate(had); return false }
-        out.push(n)
-        i += 1
+    let left = len & 7
+    if left > 0 {
+        let .Some(n) = p.few(at + (whole << 3), left) else { out.truncate(had); return false }
+        for i in 0..left { out.push((n >> (i << 3)).to_u8()) }
     }
     true
 }

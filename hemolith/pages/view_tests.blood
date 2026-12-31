@@ -55,6 +55,29 @@ test "comparing and copying through a view match the page's bytes" (seed: u64, m
     }
 }
 
+test "copying gives the page's bytes from every place in a word, for every short length, and right up to the page's end" (seed: u64, mut t: std.Tape) {
+    let bytes = noise(mut t, PAGE)
+    let .Some(words) = PageWords.from_bytes(bytes) else { std.test.fail_msg("a whole page wasn't accepted"); return }
+    let p = words.as_view()
+    let out: Vec<u8> = []
+    for from in [0u64, t.pick(PAGE / 8 - 20) * 8, PAGE - 64] {
+        for at in from..from + 8 {
+            for len in 0u64..=56 {
+                let had = out.len()
+                assert p.copy_out(at, len, mut out)
+                assert out.view_of()[had..] == bytes.view_of()[at..at + len]
+            }
+        }
+    }
+    for len in 0u64..=40 {
+        let had = out.len()
+        assert p.copy_out(PAGE - len, len, mut out)
+        assert out.view_of()[had..] == bytes.view_of()[PAGE - len..]
+        assert !p.copy_out(PAGE - len + 1, len, mut out)
+        assert out.len() == had + len
+    }
+}
+
 test "only a whole page makes a view" {
     let short = Vec.filled<u8>(PAGE - 1, 0)
     assert PageWords.from_bytes(short).is_none()

@@ -372,7 +372,7 @@ fn find_users(m: Here, plan: Plan, mut d: Desk, i: u64, target: RowKey, cutoff: 
         }
         if !more { return false }
         cutoff.check()?
-        more = d.trees.next_part(m, tree, plan.index_spot(i), d.from, to, .Forwards) catch { e => fail .Failed(e) }
+        more = d.trees.next_part(m, tree, plan.index_spot(i), d.from, to, .Forwards, MOST_COPIED) catch { e => fail .Failed(e) }
     }
 }
 

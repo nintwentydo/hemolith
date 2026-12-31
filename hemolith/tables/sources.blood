@@ -56,19 +56,22 @@ fn Trees.get_onto(mut t: Trees, m: Here, name: u64, spot: u64, key: [u8], mut ou
 }
 
 /// The most entries that `walk` copies out at a time, and about how many bytes.
-priv const MOST_COPIED: u64 = 1024
+const MOST_COPIED: u64 = 1024
 priv const MOST_COPIED_BYTES: u64 = 65_536
 
 /// Gives each entry in a range to `f`, in order, until it says false. See `Tree.part` for the range.
 ///
-/// It copies some out, then gives them to `f`, then copies more. `first` is how many to begin with. `f` has to look at one more entry
-/// than it wants to find out whether there is one, because a part can only say that there may be more.
-fn Trees.walk(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, first: u64, f: ([u8], hemolith.pages.Value) -> bool) needs { std.sys.Fs } fails { hemolith.run.ReadError } {
-    let more = t.first_part(m, name, spot, from, to, way, first)?
+/// It copies some out, then gives them to `f`, then copies more. `first` is how many to begin with. `looks` is how many `f` will look
+/// at, as far as the caller knows, so that no more are copied than that. It's only a guess: `f` can stop sooner, or go on for longer.
+/// `f` has to look at one more entry than it wants to find out whether there is one, because a part can only say that there may be more.
+fn Trees.walk(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, first: u64, looks: u64, f: ([u8], hemolith.pages.Value) -> bool) needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let left = looks
+    let more = t.first_part(m, name, spot, from, to, way, std.num.min(first, left))?
     loop {
         for i in 0..t.part.len() { if !f(t.part.key(i), t.part.value(i)) { return } }
         if !more { return }
-        more = t.next_part(m, name, spot, from, to, way)?
+        left = left.saturating_sub(t.part.len())
+        more = t.next_part(m, name, spot, from, to, way, if left == 0 { MOST_COPIED } else { left })?
     }
 }
 
@@ -78,14 +81,14 @@ fn Trees.first_part(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8], to:
     t.copy_part(m, name, spot, from, to, way, first)?
 }
 
-/// Copies the ones that come after those in `t.part`. The rest has to be the same as it was for [[Trees.first_part]].
-fn Trees.next_part(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+/// Copies the ones that come after those in `t.part`, but no more than `looks`. The rest has to be the same as it was for [[Trees.first_part]].
+fn Trees.next_part(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, looks: u64) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let count = t.part.len()
     if count == 0 { return false }
     t.mark.clear()
     t.mark.push_bytes(t.part.key(count - 1))
     t.most = std.num.clamp(MOST_COPIED_BYTES / (t.mark.len() + 64), 1, std.num.min(t.most * 4, MOST_COPIED))
-    let most = t.most
+    let most = std.num.min(t.most, looks)
     let mark = std.mem.take(mut t.mark)
     let more = if way is .Forwards {
         mark.push(0)
