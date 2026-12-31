@@ -3,9 +3,9 @@
 Run from the workspace root: python3 hemolith/store/checks/mistakes.py FOLDER [TEXT...]
 FOLDER is for the copies, and each TEXT picks mistakes by name.
 
-Each mistake names the tests that have to notice it, and only those run. The script fails if they miss it, if a patch no longer fits
+Each mistake names the tests that have to notice it, and only those run. With `pages/` in front, they're tests of the pages. The script fails if they miss it, if a patch no longer fits
 the code, or if a patched copy doesn't compile. Mistakes in how the store uses the log or the pages are sometimes easiest to plant in
-those packages, but it's always the store's own tests that have to notice.
+those packages, but apart from those with `pages/` it's the store's own tests that have to notice.
 
 A test that was still going after TIMEOUT seconds is "hung". That only counts for the mistakes in WAITS, which leave somebody waiting
 for ever. The model in model_tests.blood has its own planted mistakes, because it only shares the design.
@@ -23,9 +23,9 @@ SIDE_BY_SIDE = 4
 JOBS = 3
 TIMEOUT = 150
 
-STORE, TIDY, WRITE, OPEN, SESSION, LOAD, ROOTS = (f'hemolith/store/{name}.blood' for name in ('store', 'tidy', 'write', 'open', 'session', 'load', 'roots'))
+STORE, TIDY, WRITE, OPEN, SESSION, LOAD, ROOTS, DROP = (f'hemolith/store/{name}.blood' for name in ('store', 'tidy', 'write', 'open', 'session', 'load', 'roots', 'drop'))
 LOG, LOG_OPEN, LOG_BLOCK, LOG_RECORDS = (f'hemolith/log/{name}.blood' for name in ('log', 'open', 'block', 'records'))
-PAGES_FILE, PAGES_READER = 'hemolith/pages/file.blood', 'hemolith/pages/reader.blood'
+PAGES_FILE, PAGES_READER, PAGES_DROP = (f'hemolith/pages/{name}.blood' for name in ('file', 'reader', 'drop'))
 
 # The first flush in save_root is for the pages, and the second is for the root.
 FLUSH = '    store.flush()?\n'
@@ -56,7 +56,7 @@ MISTAKES = [
     ('1. says "saved" without a flush', 'power: any', '', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
     ('1. the same, with several writers', 'threads: the power', '0:4', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
     ('2. shows a change before the flush', 'threads: a refusal', '', [
-        (WRITE, 'names: sealed.names }, move sealed)\n    if looked', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    if looked'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
+        (WRITE, 'names: sealed.names }, move sealed)\n    if has_dropped', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    if has_dropped'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
     ("3. doesn't check that a root is whole", 'damage: to the newest', '', [(PAGES_FILE, '    if std.bytes.load_u32_le(b, PAGE - 4) != checksum(b.view_of()[..PAGE - 4]) { return .Damaged }\n', '')]),
     ("3. doesn't check that a block of the log is whole", 'damage:', '', [(LOG_BLOCK, '    if std.bytes.load_u32_le(block, 0) != std.hash.crc32(block[4..BLOCK]) { return .NotWhole }\n', '')]),
     ("3. doesn't check that a page is whole", 'damage: in any', '', [(PAGES_READER, '    if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }\n', '')]),
@@ -331,7 +331,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ('counts a page that finds memory full each time it asks', 'pace: a write that waits', '', [(WRITE, 'if !was_full { was_full = true; ', 'if true { ')]),
     ("whoever waits for room in memory doesn't look if the store has stopped", 'pace: a write that waits', '', [
         (TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    if !s.store.file_turn.try_acquire(1) { let _', '    if s.store.is_stopped() || !s.store.file_turn.try_acquire(1) { let _')]),
-    ("memory that's filling up doesn't make a tidy-up due", 'pace: memory', '', [(TIDY, 's.store.with_desk({ mut d => d.unwritten.len() }) >= std.num.max(s.store.most_unwritten * 3 / 4, 1)', 'false')]),
+    ("memory that's filling up doesn't make a tidy-up due", 'pace: memory', '', [(TIDY, 'd.unwritten.len() >= many || ', 'd.unwritten.len() > many * 1000 || ')]),
     ('waits for another tidy-up with the turn', 'pace: whoever wants', '', [
         (TIDY, '        s.store.turn.release(1)\n        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n        s.store.turn.acquire(1)\n', '        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n')]),
     ("writes don't keep in step with a tidy-up, and only stop at the end", 'pace: while a tidy-up', '', [(TIDY, 'if done >= whole { return top }', 'if done <= whole { return top }')]),
@@ -355,6 +355,48 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("a write waits for memory before a tidy-up is due", 'pace: a write never waits for memory', '', [(TIDY, 's.store.most_unwritten * 15 / 16', 's.store.most_unwritten / 16 * 15')]),
     ("doesn't count the zeros that a longer file needs", 'pace: a file that grows', '', [(TIDY, 'd.room = to; d.unflushed += to - have', 'd.room = to')]),
     ("counts pages that somebody else has flushed already", 'pace: a saved root', '', [(ROOTS, '    s.with_desk { mut d => d.unflushed = 0 }\n', '')]),
+    # Dropping a tree. What's planted in the pages, their own tests have to notice.
+    ("opening doesn't do the parts again", 'drop: opening needs', '', [(DROP, 'record.len() == 17 &&', 'record.len() == 18 &&')]),
+    ("a part can't use the space that's kept back", 'drop: on a full disk, a drop', '', [(DROP, 'part_record(tree.name, most), .Frees)', 'part_record(tree.name, most), .Ordinary)')]),
+    ('damage in a dropped tree stops the database', 'drop: a dropped tree with', '', [(DROP, '    n.close()\n    // Those', '    n.close()\n    if s.store.with_desk({ mut d => !d.damaged.is_empty() }) { fail Error.Stopped }\n    // Those')]),
+    ('a part reads its pages from the disk while others wait', 'drop: a part has read', '', [(DROP, 'if next is .Some(tree) { w.drop_some(tree.name, most)? }', 'if next is .Some(tree) { w.drop_some(tree.name, 1)? }')]),
+    ('does a part that somebody else has already done', 'drop: a part looks', '', [(DROP, 'tree.name)? == tree.root', 'tree.name)?.entries < std.u64.MAX')]),
+    ("one read that fails is the end of a dropped tree's turn", "drop: if the disk can't read a page", '', [(DROP, 'if why is .Disk { .. } {', 'if why is .Disk { .. } && false {')]),
+    ("a bad disk is asked for a dropped tree's page all the time", "drop: if the disk can't read a page", '', [(DROP, '{ d.rest = REST; return', '{ d.rest = 1; return')]),
+    ("a tree that's dropped now waits for one that can't be read", "drop: if the disk can't read a page", '', [(DROP, 'd.dropped = .Some(number); d.rest = 0', 'd.dropped = .Some(number)')]),
+    ('damage in a dropped tree keeps the database from opening', 'drop: a dropped tree with', '', [(DROP, 'if !(e is .Page { error: .Damaged { .. } }) { fail e }', '{ fail e }')]),
+    ("a page that can't be read now is taken for a damaged one", "drop: if the disk can't read a dropped", '', [(DROP, 'if !(e is .Page { error: .Damaged { .. } }) { fail e }', 'if !(e is .Page { .. }) { fail e }')]),
+    ("a drop leaves nothing for the next write on a full disk", 'drop: on a full disk, the next', '', [(WRITE, ' else if has_dropped { s.clear_first() ?? {} }', '')]),
+    ("whoever drops a tree does more than it has to", 'drop: a big tree', '', [(DROP, 'parts < MOST_PARTS && gone < enough && ', 'gone < std.num.max(enough, 1000) && ')]),
+    ('dropped trees are still listed', 'drop: a big tree', '', [(SESSION, '.Some(end.view_of()), .Forwards)', '.None, .Forwards)')]),
+    ('nobody hears that a tree was dropped', 'drop: a big tree', '', [(WRITE, '    if has_dropped { store.note_drop(base.number + 1) }\n    if looked', '    let _ = has_dropped\n    if looked')]),
+    ('nobody hears that a load took the place of a tree', 'drop: a load', '', [(WRITE, '    if has_dropped { s.store.note_drop(base.number + 1) }\n', '    let _ = has_dropped\n')]),
+    ("forgets a drop that readers can't see yet", "drop: a drop that isn't", '', [(DROP, 'if from <= number { d.dropped = .None }', 'if from <= number + 1 { d.dropped = .None }')]),
+    ("nobody looks for dropped trees after opening", 'drop: a power cut', '', [(OPEN, 'dropped: .Some(0)', 'dropped: .None')]),
+    ("parts never make a tidy-up due", 'drop: a tidy-up', '', [(TIDY, ' || d.cleared >= MANY_CLEARED', '')]),
+    ("nobody counts what the parts let go of", 'drop: a tidy-up', '', [(DROP, 'd.cleared += pages', 'd.cleared += pages * 0')]),
+    ("the count of what went never starts again", 'drop: a tidy-up', '', [(TIDY, '        d.cleared = 0\n', '')]),
+    ("without a keeper, a dropped tree stays for ever", 'drop: if nobody', '', [(WRITE, 's.never_kept() { if s.log is .Some(log) { s.clear_dropped(log, std.u64.MAX, PART_WAIT) ?? {} } }', 'false {}')]),
+    ("a write can use a dropped tree's number", "drop: a tree's number", '', [(WRITE, 'if tree >= hemolith.pages.DROPPED { fail Error.NotATree }', 'let _ = tree')]),
+    ("a delete can use a dropped tree's number", "drop: a tree's number", '', [(WRITE, '-> bool needs { std.sys.Fs } fails { Error } {\n    check_size(w, s)?\n    check_tree(tree)?\n', '-> bool needs { std.sys.Fs } fails { Error } {\n    check_size(w, s)?\n')]),
+    ("a save does the work of an upkeep that's only late", 'drop: if upkeep is only late', '', [(WRITE, 'if s.never_kept() {', 'if s.nobody_keeps() {')]),
+    ("damage that shows when a part gets its page numbers stops the database", 'drop: a dropped tree with two', '', [(DROP, '        Error.Page { error } => return s.after_trouble(base.number, tree, error),\n', '')]),
+    ("damage that only shows when a part is done again keeps the database from opening", 'drop: opening leaves', '', [(DROP, '    seal(s.store, s.reader(), move parked)?\n}', '    seal(s.store, s.reader(), move parked) catch { _ => fail Error.Stopped }\n}')]),
+    ("damage in a dropped tree holds up those from before it", 'drop: a damaged tree keeps', '', [(DROP, 'names, damaged)?', 'names, [])?'), (DROP, '        tree.is_some()\n', '        let _ = tree\n        false\n')]),
+    ("after a failed read, parts read from the disk while others wait", 'drop: after a read', '', [(DROP, '    s.seat.start_afresh()\n', '')]),
+    ("a part is done to another tree when the database opens", 'drop: a power cut', '', [(DROP, 'do_part_again(s, base, std.bytes.load_u64_le(record, 9),', 'do_part_again(s, base, std.bytes.load_u64_le(record, 9) + 1,')]),
+    ("a load can use a dropped tree's number", "drop: a tree's number", '', [(LOAD, '    if tree >= hemolith.pages.DROPPED { l.give_up(s); fail Error.NotATree }\n', '')]),
+    ("a page of a dropped tree goes while an older state still needs it", 'pages/a dropped tree goes', '', [(PAGES_DROP, '    let_go(mut w, at, born)\n', '    let_go(mut w, at, w.number)\n')]),
+    ("the pages of a dropped tree's long values stay in use", 'pages/a dropped tree goes', '', [(PAGES_DROP, '    for v in longs { let_go_value(mut w, v)? }\n', '')]),
+    ("what's left of a dropped tree says it has more entries", 'pages/a dropped tree goes', '', [(PAGES_DROP, 'now.entries -= count', 'now.entries -= 1')]),
+    ("what's left of a dropped tree keeps a top page over one other", 'pages/a dropped tree goes', '', [(PAGES_DROP, '    shorten(mut w, t)?\n', '')]),
+    ('two trees dropped in one write get the same name', 'pages/trees that are', '', [(PAGES_DROP, 'w.next_dropped = name_after(w, name)?', 'w.next_dropped = name')]),
+    ("a dropped tree gets the name of one that's still going", 'pages/trees that are', '', [(PAGES_DROP, 'else if last_dropped(w.s, w.trees[0].now, [])? is .Some(last) { name_after(w, last)? } else', 'else')]),
+    ("nobody notices that a dropped tree has more pages than its root says", 'pages/a dropped tree with another', '', [(PAGES_DROP, 'if left.entries == 0 && left != EMPTY {', 'if left.entries == 0 && left != EMPTY && false {')]),
+    ("nobody notices that a dropped tree has fewer pages than its root says", 'pages/a dropped tree with another', '', [(PAGES_DROP, '    if w.trees[t].now.entries > 0 { fail damaged(w.drafts', '    if w.trees[t].now.entries > 0 && false { fail damaged(w.drafts')]),
+    ("takes pages from a tree that was never dropped", 'pages/a dropped tree goes', '', [(PAGES_DROP, '    if name < DROPPED { return }\n', '')]),
+    ("takes pages from a tree in the write that drops it", 'pages/a dropped tree goes', '', [(PAGES_DROP, 'if w.trees[t].was.entries > 0 {', 'if w.trees[t].now.entries > 0 {')]),
+    ("believes a dropped tree's page that says it's newer than the write", "pages/a page that says it's newer", '', [(PAGES_DROP, 'if !ok || born > w.number || count', 'if !ok || count')]),
     ('leaves those zeros for a save to flush', 'pace: a file that grows', '', [(TIDY, '>= 2 * s.store.burst_pages() {', '>= 2 * s.store.burst_pages() && false {')]),
 ]
 
@@ -389,14 +431,16 @@ def try_one(root, parent, patches, tests, seeds):
                 return [], [], 'the script itself went wrong:\n' + (run.stdout + run.stderr)[-1500:]
             return ([f'roots.py: {found[1][:100]}'.replace('|', '/')] if found else []), [], ''
         # It stops at the first test that fails. One is enough.
-        run = subprocess.run(['blood', 'test', 'hemolith/store', '--release', '-x'] + [x for name in names for x in ('-k', name)] + (['--seeds', seeds] if seeds else []),
+        where = 'pages' if names[0].startswith('pages/') else 'store'
+        names = [name.removeprefix('pages/') for name in names]
+        run = subprocess.run(['blood', 'test', f'hemolith/{where}', '--release', '-x'] + [x for name in names for x in ('-k', name)] + (['--seeds', seeds] if seeds else []),
                              cwd=copy, capture_output=True, text=True, env=env)
         text = run.stdout + run.stderr
         total = re.search(r'executed=(\d+) passed=(\d+) failed=(\d+) skipped=\d+ refused=(\d+)', text)
         if not total or int(total[4]) or not int(total[1]):
             return [], [], "it doesn't compile:\n" + text[-1500:]
         failed, hung = [], []
-        for test, how in re.findall(r'^hemolith\.store\.(.+?) \(depth[^\n]*\n  (?!pass)(\w+)', text, re.M):
+        for test, how in re.findall(rf'^hemolith\.{where}\.(.+?) \(depth[^\n]*\n  (?!pass)(\w+)', text, re.M):
             (hung if how == 'timeout' else failed).append(test)
         if len(failed) + len(hung) != int(total[3]):
             return [], [], f'{total[3]} tests failed, and this script only found the names of {len(failed) + len(hung)}:\n' + text[-1500:]
@@ -416,7 +460,8 @@ def main():
         sys.exit(f'no mistake has any of these in its name: {rest}')
     # A test that fails anyway would seem to notice everything.
     names = {tests for _, tests, _, _ in chosen}
-    for tests in filter(None, (sorted(names - {'roots.py'}), ['roots.py'] if 'roots.py' in names else [])):
+    pages = {name for name in names if name.startswith('pages/')}
+    for tests in filter(None, (sorted(names - pages - {'roots.py'}), sorted(pages), ['roots.py'] if 'roots.py' in names else [])):
         failed, hung, wrong = try_one(root, parent, [], tests, '')
         if failed or hung or wrong:
             sys.exit(f'With nothing planted, this went wrong already: {failed} {hung} {wrong}')

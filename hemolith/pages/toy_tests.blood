@@ -46,6 +46,30 @@ fn Toy.accept(mut toy: Toy, move s: Sealed) {
     toy.shelve(std.mem.take(mut s.pages))
 }
 
+/// Lets go of about `most` pages of the tree that was dropped last. False if there isn't one.
+fn Write.drop_newest<S: PageReader + std.Copy>(mut w: Write<S>, most: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if w.stopped { fail Error.WriteStopped }
+    w.stopped = true
+    let next = next_to_go(w.s, w.trees[0].now, [])?
+    w.stopped = false
+    if next is .Some(tree) { w.drop_some(tree.name, most)? }
+    next.is_some()
+}
+
+/// Drops a tree in one write. Then it lets go of about `most` pages in each of the next ones, until nothing is left of it.
+fn Toy.drop_all(mut toy: Toy, file: std.os.Fd, tree: u64, most: u64) needs { std.sys.Fs } fails { Error } {
+    let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+    w.drop_tree(tree)?
+    let sealed = w.seal(mut toy.space)?
+    toy.accept(move sealed)
+    while true {
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+        if !w.drop_newest(most)? { return }
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+    }
+}
+
 /// An empty file, for a reader that should never need one.
 priv fn no_file() -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write("/none", Vec.new<u8>())?

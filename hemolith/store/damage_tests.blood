@@ -27,11 +27,15 @@ priv fn outcome(a: App) -> Outcome needs { std.sys.Fs, hemolith.direct.Disk } {
     }
 }
 
+/// How many problems the full check finds. Those in what's left of a dropped tree don't count, because nobody misses anything there. If a
+/// page is damaged that leads to others, the check can't tell whose those are, so then they don't count either.
 priv fn check_again(db: Store) -> Option<u64> needs { std.sys.Fs } {
     let s = db.open_session() ?? { return .None }
     defer s.close()
     let problems = s.check() ?? { return .None }
-    .Some(problems.len())
+    let others = [p for p in problems if !(p.tree is .Some(name) && name >= hemolith.pages.DROPPED)]
+    if others.len() < problems.len() && others.all({ p => p.what == .OnlyInMap }) { return .Some(0) }
+    .Some(others.len())
 }
 
 /// The ways one page can go bad: a flipped bit in several places, a wiped piece, or all of it wiped. Place 85 is inside the first

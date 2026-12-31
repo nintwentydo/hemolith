@@ -28,6 +28,8 @@ pub struct Write<S> {
     priv loaded: Bits,
     /// The pages of trees it was given that were loaded for another write.
     priv refused: Bits,
+    /// The name for the next tree that this write drops, or 0 before the first.
+    priv next_dropped: u64,
     // What's below only matters during one call. It's kept so that calls don't have to allocate.
     priv path: Vec<Step>,
     priv run: Run,
@@ -69,7 +71,7 @@ pub struct NewPage { pub at: PageRef, pub words: PageWords }
 pub fn Write.begin<S: PageReader + std.Copy>(s: S, names: Root, number: u64) -> Write<S> {
     Write {
         s, number, drafts: [], spare: [], emptied: 0, replaced: [], trees: [Open { name: 0, was: names, now: names }], places: Map.new<u64, u64>(),
-        stopped: false, made_long: false, loaded: Bits.new(), refused: Bits.new(), path: [], run: Run.new(), other: Run.new(), ups: Run.new(), cuts: [],
+        stopped: false, made_long: false, loaded: Bits.new(), refused: Bits.new(), next_dropped: 0, path: [], run: Run.new(), other: Run.new(), ups: Run.new(), cuts: [],
     }
 }
 

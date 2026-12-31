@@ -236,7 +236,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
             space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
             saved, roots,
             // `save_first` says which log file it is.
-            known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, pace: Pace { is_running: false, work: 0, done: 0, is_out: false, from: Line { done: 0, used: 0 }, idle: 0, is_counted: false, is_overdue: false }, held_back: 0, squeezes: 0, tidied: 0, written: 0,
+            known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, pace: Pace { is_running: false, work: 0, done: 0, is_out: false, from: Line { done: 0, used: 0 }, idle: 0, is_counted: false, is_overdue: false }, dropped: .Some(0), damaged: [], rest: 0, cleared: 0, held_back: 0, squeezes: 0, tidied: 0, written: 0,
         }),
         most_unwritten: frames - std.num.max(frames / 4, 1), never: std.sync.Semaphore.new(0),
         shown: std.sync.Mutex.new(Shown { state, stopped: false, looks: 0, readers: [], gone: [] }),
@@ -514,8 +514,10 @@ priv fn replay_next<E>(s: Session, mut opening: hemolith.log.Opening, apply: (mu
     let next = opening.next() catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
     let .Some(record) = next else { return false }
     let base = s.store.with_desk { mut d => d.newest }
-    let Write { inner, .. } = apply_one<E>(s, record, base, apply)?
-    let sealed = seal(s.store, s.reader(), move inner)?
+    let sealed = if record.time == NO_TIME { do_own_again(s, base, record.bytes)? } else {
+        let Write { inner, .. } = apply_one<E>(s, record, base, apply)?
+        seal(s.store, s.reader(), move inner)?
+    }
     s.store.make_room(highest(sealed), s.store.spare_after(.Frees))?
     put_pages(s, sealed)?
     s.store.add(State { number: base.number + 1, logged: record.number, names: sealed.names }, move sealed)
@@ -527,8 +529,7 @@ priv fn apply_one<E>(s: Session, record: hemolith.log.Record, base: State, apply
     // There's no limit here. It fitted when it was saved, so refusing it now would mean never opening again.
     let w = s.start(base, std.u64.MAX)
     errdefer drop_write(move w)
-    // One of ours, from `mark_root`, has nothing in it. Being there was its whole job.
-    if record.time != NO_TIME { apply(mut w, s, record)? }
+    apply(mut w, s, record)?
     move w
 }
 

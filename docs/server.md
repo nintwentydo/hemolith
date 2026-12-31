@@ -90,6 +90,8 @@ Make room on the disk then. A little space is kept back for requests that only d
 
 Deleting rows makes room for new ones in the same database. It doesn't make the files smaller.
 
+**After you drop a big table or index, its room comes back over seconds or minutes, not at once.** So if you drop something because the disk is full, wait a little before you save more. That works on a full disk too, and it goes on by itself after a restart.
+
 ## The log
 
 The server writes its log to standard error. This keeps it in a file:

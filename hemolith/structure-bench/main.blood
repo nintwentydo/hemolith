@@ -11,10 +11,13 @@
 ///     SOME_FOLDER/structure_bench SAME_FOLDER ROWS CACHE_MB drop [SAVERS] [SECONDS]
 ///
 /// This says how long dropping the table holds up somebody who saves one row at a time in another one, and somebody who reads one row at a
-/// time in a third, and when its space is back. It's in
-/// two runs, so that the file can be put out of the computer's memory in between. With more than one saver, none of them ever rests. The saves
-/// are timed for SECONDS before the drop too, which is 3 if you leave it out. On a busy computer, make that as long as the drop goes on for.
-/// The longest of a few saves is nearly always shorter than the longest of many.
+/// time in a third, and when its space is back. It's in two runs, so that the file can be put out of the computer's memory in between. With
+/// more than one saver, none of them ever rests. The saves are timed for SECONDS before the drop too, which is 3 if you leave it out. On a busy
+/// computer, make that as long as the drop goes on for. The longest of a few saves is nearly always shorter than the longest of many.
+///
+///     SOME_FOLDER/structure_bench SAME_FOLDER ROWS CACHE_MB open
+///
+/// This says how long opening takes. After a drop that was killed, opening does everything again that the log still has.
 namespace hemolith.structure_bench
 
 pub fn main() -> u8 needs { hemolith.direct.Disk } {
@@ -32,7 +35,15 @@ pub fn main() -> u8 needs { hemolith.direct.Disk } {
 }
 
 priv fn do_it(what: str, folder: str, rows: u64, cache: u64, savers: u64, first: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Trouble } {
-    match what { "fill" => fill(folder, rows, cache)?, "drop" => time_drop(folder, rows, cache, savers, first)?, _ => run(folder, rows, cache)? }
+    match what { "fill" => fill(folder, rows, cache)?, "drop" => time_drop(folder, rows, cache, savers, first)?, "open" => time_open(folder, cache)?, _ => run(folder, rows, cache)? }
+}
+
+priv fn time_open(folder: str, cache: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, hemolith.direct.Disk } fails { Trouble } {
+    let from = std.perf.now_ns()
+    let db = hemolith.tables.open(folder, options(cache)) catch { e => fail Trouble { what: "open it", why: "$e" } }
+    defer db.close()
+    let took = std.perf.now_ns() - from
+    std.sys.Stdio.write_out("open: ${took / 1_000_000} ms, and ${db.stats().live} pages are in use\n") catch { e => fail Trouble { what: "say so", why: "$e" } }
 }
 
 /// What went wrong, and during what.

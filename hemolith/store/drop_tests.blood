@@ -1,0 +1,822 @@
+/// Dropping a big tree: its pages go a part at a time, and nothing that goes wrong meanwhile can lose or bring back anything.
+namespace hemolith.store
+
+/// What tree 1 has after each step: this many entries. The first is loaded, and the others are writes.
+priv const HAS: [u64; 6] = [500, 0, 50, 0, 0, 30]
+
+/// Most are small, and some have pages of their own.
+priv fn value_at(step: u64, i: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled<u8>(if i % 40 == 7 { 20_000 } else if i % 5 == 0 { 1500 } else { 300 }, (i % 251).to_u8())
+    b.put_u64_le(0, step)
+    b
+}
+
+/// Step 4 only touches tree 2. After each step, that says which one it was.
+priv fn do_big_step(mut w: Write, s: Session, step: u64) needs { std.sys.Fs } fails { Error } {
+    if HAS[step] == 0 { w.drop_tree(s, 1)? } else { for i in 0u64..HAS[step] { w.put(s, 1, number_key(i).view_of(), value_at(step, i).view_of())? } }
+    w.put(s, 2, [1u8], number_key(step).view_of())?
+}
+
+priv fn big_step_again(mut w: Write, s: Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { Error } { do_big_step(mut w, s, std.bytes.load_u64_be(r.bytes, 0))? }
+
+priv fn save_step(s: Session, step: u64) needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    let made = try do_big_step(mut w, s, step)
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish(s, 0, number_key(step).view_of(), if HAS[step] == 0 { .Frees } else { .Ordinary })?
+}
+
+/// A new database, where tree 1 is as it is at step 0.
+priv fn with_big_tree(options: Options) needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
+    create("/db", options)?
+    let db = open<Error>("/db", options, big_step_again)?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    load_big_tree(s)?
+}
+
+/// Makes tree 1 again as it is at step 0, straight into the file.
+priv fn load_big_tree(s: Session) needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    let l = w.start_load(s, 100)
+    for i in 0u64..HAS[0] { if (try l.add(s, number_key(i).view_of(), value_at(0, i).view_of())) is .Err(e) { l.give_up(s); w.give_up(s, ()).wait(s)?; fail e } }
+    if (try w.take_load(s, move l, 1)) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish_without_log(s)?
+}
+
+/// Hands in a step and doesn't wait for it, so that whatever comes next starts from a write that isn't safe yet. If it drops a tree, all of
+/// that is still there. Gives the number of its record.
+priv fn hand_in_step(s: Session, step: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    let made = try do_big_step(mut w, s, step)
+    let Write { inner, base, .. } = move w
+    let handed = try hand_in(s, move inner, base, 0, number_key(step).view_of(), if HAS[step] == 0 { .Frees } else { .Ordinary })
+    made?
+    handed?
+}
+
+/// Which step a snapshot is at, once everything in it has been compared with what that step leaves.
+priv fn step_of(n: Snapshot) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { hemolith.pages.Error } {
+    let out: Vec<u8> = []
+    let step: u64 = if n.tree(2)?.get([1u8], mut out)? { std.bytes.load_u64_be(out, 0) } else { 0 }
+    let t = n.tree(1)?
+    // Step 4 changes nothing in tree 1, which step 3 had already dropped.
+    assert t.entries() == HAS[step]
+    for i in 0u64..HAS[step] { assert t.get(number_key(i).view_of(), mut out)? && out == value_at(step, i) }
+    assert n.trees()? == (if step == 0 { [1u64] } else if HAS[step] == 0 { [2u64] } else { [1u64, 2] })
+    step
+}
+
+/// [[step_of]] what readers get now.
+priv fn step_now(s: Session) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { Error, hemolith.pages.Error } {
+    let n = s.read()?
+    defer n.close()
+    step_of(n)?
+}
+
+priv fn may_be_left(s: Session) -> bool { s.store.with_desk { mut d => d.dropped.is_some() } }
+
+/// Calls `upkeep` until nothing is left of any dropped tree, and says how many calls that took.
+priv fn clear_all(s: Session) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let calls: u64 = 0
+    while may_be_left(s) { s.upkeep()?; calls += 1; assert calls < 400 }
+    calls
+}
+
+test "drop: a big tree goes at once, its pages go in parts, and others can write in between" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let other = db.open_session()?
+        defer other.close()
+        assert clear_all(s)? == 1
+        let old = other.read()?
+        defer old.close()
+        let all = db.stats().live
+        assert all > 80
+        let reads = Drive.counts().reads
+        let w = s.begin()?
+        let made = try do_big_step(mut w, s, 1)
+        let looked_at = Drive.counts().reads - reads
+        let done = try w.finish(s, 0, number_key(1).view_of(), .Frees)
+        // Dropping it never looked at the tree, so it read next to nothing. Then it let go of enough for the next write, and no more.
+        assert made.is_ok() && done.is_ok() && looked_at < 10
+        let gone = all - db.stats().live
+        assert gone + 5 > s.store.spare_after(.Ordinary) && gone < all / 2 && may_be_left(s)
+        let calls: u64 = 0
+        while may_be_left(s) {
+            let before = db.stats().live
+            s.upkeep()?
+            calls += 1
+            // A part is a few pages here, or one leaf and all of its long values.
+            assert before - db.stats().live <= MOST_PARTS * 40 && calls < 100
+            if calls == 2 { save_step(other, 2)? }
+            assert step_now(s)? == (if calls < 2 { 1 } else { 2 })
+        }
+        assert calls > 2 && db.stats().live < 40
+        // Whoever had it open can still read all of it.
+        assert step_of(old)? == 0
+        s.tidy()?
+        assert db.stats().free < all / 2
+    }
+}
+
+test "drop: a part has read its pages before it takes the turn, so nobody waits for the disk behind it" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        save_step(s, 1)?
+        let most = s.store.most_unwritten / 8
+        let (parts, ahead) = (0u64, 0u64)
+        while true {
+            let reads = Drive.counts().reads
+            let .Some(tree) = s.look_ahead(most)? else { break }
+            ahead += Drive.counts().reads - reads
+            let reads = Drive.counts().reads
+            assert s.do_part(most, tree, PART_WAIT)? is .Gone(_) && Drive.counts().reads == reads
+            parts += 1
+        }
+        assert parts > 3 && ahead > parts && db.stats().live < 5
+    }
+}
+
+test "drop: a part looks again if somebody else was first, and goes on if another tree was dropped" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let other = db.open_session()?
+        defer other.close()
+        s.upkeep()?
+        save_step(s, 1)?
+        save_step(s, 2)?
+        let most = s.store.most_unwritten / 8
+        // Both have read the same part, and only one of them does it.
+        let .Some(tree) = s.look_ahead(most)? else { assert false; return }
+        assert other.look_ahead(most)? == .Some(tree) && other.do_part(most, tree, PART_WAIT)? is .Gone(_)
+        let (live, reads, logged) = (db.stats().live, Drive.counts().reads, s.store.with_desk { mut d => d.newest.logged })
+        assert s.do_part(most, tree, PART_WAIT)? == .Changed
+        assert db.stats().live == live && Drive.counts().reads == reads && s.store.with_desk { mut d => d.newest.logged } == logged
+        // Another tree goes before the part has its turn. That changes nothing about this one.
+        let .Some(tree) = s.look_ahead(most)? else { assert false; return }
+        let logged = hand_in_step(other, 3)?
+        let reads = Drive.counts().reads
+        assert s.do_part(most, tree, PART_WAIT)? is .Gone(_) && Drive.counts().reads == reads
+        other.wait_for(logged)?
+        let .Some(newer) = s.look_ahead(most)? else { assert false; return }
+        assert newer.name > tree.name && s.do_part(most, newer, PART_WAIT)? is .Gone(_)
+        let _ = clear_all(s)?
+        assert db.stats().live < 5
+        is_healthy(s)?
+    }
+}
+
+/// Reading a bad place can take a real disk many seconds, and `upkeep` has other things to do. But the space mustn't be lost for good.
+test "drop: if the disk can't read a page, what's left waits a while, and then goes on" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        let options = Options { log_limit: 1 << 40, ..tight() }
+        with_big_tree(options)?
+        let db = open<Error>("/db", options, big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        save_step(s, 1)?
+        // The tree was loaded first, so its pages are at the start of the file.
+        Drive.set_faults(Faults { unreadable: std.u64.MAX << FIRST + 3 })
+        let calls: u64 = 0
+        while s.store.with_desk({ mut d => d.rest }) == 0 { s.upkeep()?; calls += 1; assert calls < 100 }
+        let (live, reads) = (db.stats().live, Drive.counts().reads)
+        for _ in 0u64..REST / 2 { s.upkeep()? }
+        assert live > 20 && db.stats().live == live && Drive.counts().reads == reads && may_be_left(s)
+        // One that's dropped now doesn't have to wait for that.
+        save_step(s, 2)?
+        save_step(s, 3)?
+        assert db.stats().live < live + 5 && step_now(s)? == 3
+        Drive.set_faults(Faults {})
+        for _ in 0u64..REST { s.upkeep()? }
+        let _ = clear_all(s)?
+        assert db.stats().live < 5
+        is_healthy(s)?
+    }
+}
+
+test "drop: a load that takes a big tree's place drops the old one" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let _ = clear_all(s)?
+        let all = db.stats().live
+        let w = s.begin()?
+        let l = w.start_load(s, 100)
+        let added = try l.add(s, [1u8], [1u8])
+        let took = try w.take_load(s, move l, 1)
+        let done = try w.finish_without_log(s)
+        assert added.is_ok() && took.is_ok() && done.is_ok()
+        assert db.stats().live > all && may_be_left(s)
+        assert clear_all(s)? > 1 && db.stats().live < 5
+        is_healthy(s)?
+    }
+}
+
+test "drop: a drop that isn't safe yet isn't forgotten" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let _ = clear_all(s)?
+        let logged = hand_in_step(s, 1)?
+        // Readers still have the tree, so there's nothing to clear in what they see.
+        for _ in 0u64..3 {
+            if s.log is .Some(log) { s.clear_dropped(log, std.u64.MAX, PART_WAIT)? }
+            assert step_now(s)? == 0 && may_be_left(s)
+        }
+        s.wait_for(logged)?
+        assert clear_all(s)? > 1 && db.stats().live < 5
+        is_healthy(s)?
+    }
+}
+
+test "drop: a tidy-up is due once a lot has gone since the last one" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        let options = Options { log_limit: 1 << 40, ..small() }
+        with_big_tree(options)?
+        let db = open<Error>("/db", options, big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (live, tidied) = (db.stats().live, db.stats().tidied)
+        save_step(s, 1)?
+        let _ = clear_all(s)?
+        // Every page that went counts, but this is far from a lot.
+        let cleared = s.store.with_desk { mut d => d.cleared }
+        assert live > 80 && db.stats().live < 5 && cleared + 5 > live && cleared < live * 2 && db.stats().tidied == tidied
+        for (much, due) in [(MANY_CLEARED - 1, false), (MANY_CLEARED, true)] {
+            save_step(s, 4)?
+            s.store.with_desk { mut d => d.cleared = much }
+            s.upkeep()?
+            assert (db.stats().tidied > tidied) == due
+        }
+        assert s.store.with_desk { mut d => d.cleared } == 0
+    }
+}
+
+/// The keeper may only be slow, because the disk is. Then a save that did its work would be slow too.
+test "drop: if upkeep is only late, no save does the work of clearing" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        save_step(s, 1)?
+        // Writes have waited a second for a tidy-up.
+        s.store.with_desk { mut d => d.pace.is_overdue = true }
+        assert s.nobody_keeps() && may_be_left(s)
+        let live = db.stats().live
+        for _ in 0u64..5 { save_step(s, 4)? }
+        assert db.stats().live + 5 > live
+        let _ = clear_all(s)?
+        assert db.stats().live < 5
+    }
+}
+
+test "drop: if nobody calls upkeep, the writes after it do its work" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        with_big_tree(tight())?
+        let db = open<Error>("/db", tight(), big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        save_step(s, 1)?
+        let saves: u64 = 0
+        while may_be_left(s) { save_step(s, 4)?; saves += 1; assert saves < 100 }
+        assert saves > 1 && db.stats().live < 5
+        is_healthy(s)?
+    }
+}
+
+/// Everything that one day does: it drops the big tree, makes it again while that one is still going, drops it again, and so on. `said` is
+/// the last step that was finished.
+priv fn big_day(options: Options, mut said: u64) needs { std.sys.Fs, hemolith.direct.Disk, std.test.Asserts } fails { Error } {
+    let db = open<Error>("/db", options, big_step_again)?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    for step in 1u64..6 {
+        // On a full disk there's only room again once enough has gone.
+        let tries: u64 = 0
+        loop {
+            match (try save_step(s, step)) {
+                .Ok(_) => break,
+                .Err(.DiskFull) => { tries += 1; assert HAS[step] > 0 && tries < 100; s.upkeep()? },
+                .Err(e) => fail e,
+            }
+        }
+        said = step
+        if step != 3 { s.upkeep()? }
+    }
+    let _ = clear_all(s)?
+}
+
+/// Cuts the power at `at` in a big day, or never with 0, and looks at what comes back. Gives how many writes and flushes the day had.
+priv fn cut_big_day(at: u64, mix: u64, is_full: bool) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { Error, hemolith.pages.Error, Wrong } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        // Every tidy-up here is one that something asked for, so that there's a lot to do again after a cut.
+        let options = Options { log_limit: 1 << 40, step: 4096, ..tight() }
+        with_big_tree(options)?
+        let room = if is_full { used() } else { std.u64.MAX }
+        Drive.set_faults(Faults { power: at, room })
+        let said: u64 = 0
+        let went = try big_day(options, mut said)
+        let edges = Drive.counts().edges
+        // If the power only goes while the database closes, nobody hears about it. Everything has been saved by then.
+        if at == 0 { went? } else { assert went.is_err() || said == 5 }
+        Drive.cut(mix)
+        for again in 0u64..3 {
+            // The power goes again soon after, twice.
+            Drive.set_faults(Faults { power: if again == 2 || at == 0 { 0 } else { 1 + stir(at * 31 + mix * 7 + again) % 40 }, room })
+            if again == 2 || at == 0 { said = come_back_big(options, said)?; continue }
+            let back: Option<u64> = try come_back_big(options, said)
+            if back is .Some(step) { said = step }
+            Drive.cut(mix + again)
+        }
+        edges
+    }
+}
+
+/// Opens it, and lets the rest of what was dropped go. Gives the step it was at.
+priv fn come_back_big(options: Options, said: u64) -> u64 needs { std.sys.Fs, hemolith.direct.Disk, std.test.Asserts } fails { Error, hemolith.pages.Error, Wrong } {
+    let db = open<Error>("/db", options, big_step_again)?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let step = step_now(s)?
+    assert step == said || step == said + 1
+    let _ = clear_all(s)?
+    // Nothing is left of what was dropped, and every page is either in use or free.
+    is_healthy(s)?
+    assert db.stats().live < (if step == 0 { 300 } else { 60 })
+    step
+}
+
+test "drop: a power cut anywhere loses nothing and brings nothing back" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for is_full in [false, true] {
+            let edges = cut_big_day(0, 0, is_full)?
+            assert edges > 60
+            let at = 1 + seed
+            while at <= edges { for mix in 0u64..3 { let _ = cut_big_day(at, mix + at * 3, is_full)? }; at += 8 }
+        }
+    }
+}
+
+/// Drops tree 1 while somebody is reading, so nothing that goes can be used again before they stop.
+///
+/// A few deletes first use some of the space that's kept back. So all of this only works if it can use that space too.
+priv fn drop_while_read(s: Session) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let n = s.read()?
+    defer n.close()
+    for i in 0u64..3 { save(s, 1, "k$i", "")? }
+    let w = s.begin()?
+    if (try w.drop_tree(s, 1)) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    // It can't be made again from its record, but nothing here opens the database again.
+    w.finish(s, 0, change(1, "nothing", "").view_of(), .Frees)?
+    for _ in 0u64..60 { s.upkeep()? }
+    assert !may_be_left(s)
+}
+
+test "drop: on a full disk, a drop makes room for as much as it had" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        Drive.set_faults(Faults { room: 900_000 })
+        let counts: Vec<u64> = []
+        for round in 0u64..4 {
+            let count: u64 = 0
+            while true {
+                let r = try save(s, 1, "k$count", long_value(count))
+                if r is .Err(e) { if e != Error.DiskFull { fail e }; break }
+                count += 1
+                assert count < 5000
+            }
+            counts.push(count)
+            // Until not even a small one fits.
+            for i in 0u64..5000 { if (try save(s, 1, "small $i", "x")) is .Err(e) { if e != Error.DiskFull { fail e }; break } }
+            drop_while_read(s)?
+            let _ = clear_all(s)?
+        }
+        let _ = dbg("saves before it was full: $counts")
+        assert counts[0] > 20 && counts.all({ c => c + 3 > counts[0] })
+        is_healthy(s)?
+    }
+}
+
+test "drop: on a full disk, the next write after a drop has room straight away" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        // With a small limit, writes wait for a tidy-up that never comes, and then do the work of `upkeep` themselves.
+        let options = Options { log_limit: 1 << 40, ..small() }
+        create("/db", options)?
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        Drive.set_faults(Faults { room: 900_000 })
+        for _ in 0u64..5 {
+            // Somebody calls `upkeep`, but not soon enough for any of these writes.
+            s.upkeep()?
+            let count: u64 = 0
+            while true {
+                let r = try save(s, 1, "k$count", long_value(count))
+                if r is .Err(e) { if e != Error.DiskFull { fail e }; break }
+                count += 1
+                assert count < 5000
+            }
+            assert count > 0 && !s.nobody_keeps()
+            let w = s.begin()?
+            if (try w.drop_tree(s, 1)) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+            w.finish(s, 0, change(1, "nothing", "").view_of(), .Frees)?
+            // The one that didn't fit a moment ago.
+            save(s, 2, "k", long_value(count))?
+        }
+        let _ = clear_all(s)?
+        is_healthy(s)?
+    }
+}
+
+/// Pages that came and went between two roots can be used again at once. Opening makes the same changes, so it has to let go of the same
+/// pages, or a disk that was big enough no longer is.
+test "drop: opening needs no more room than there was" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        let options = Options { log_limit: 1 << 40, step: 4096, ..small() }
+        create("/db", options)?
+        {
+            let db = open<Error>("/db", options, big_step_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let tidied = db.stats().tidied
+            for _ in 0u64..12 { save_step(s, 2)?; save_step(s, 3)?; let _ = clear_all(s)? }
+            save_step(s, 2)?
+            // All of it is still only in the log, and the power goes before a tidy-up.
+            assert db.stats().tidied == tidied
+            Drive.set_faults(Faults { power: 1 })
+        }
+        Drive.cut(0)
+        Drive.set_faults(Faults { room: used() })
+        let db = open<Error>("/db", options, big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        assert step_now(s)? == 2
+        is_healthy(s)?
+    }
+}
+
+/// Everything else in the database is fine, so nobody has to stop for it.
+test "drop: a dropped tree with a damaged page stays, and nothing stops because of it" {
+    provide { std.sys.MemFs } {
+        let (stayed, noticed) = (0u64, 0u64)
+        for part in 0u64..12 {
+            provide { DriveState, DiskFs, DiskItself } {
+                let options = Options { log_limit: 1 << 40, ..tight() }
+                with_big_tree(options)?
+                // The big tree has nearly all of the pages before this one.
+                let loaded = Drive.bytes(1, false).len() / hemolith.pages.PAGE
+                {
+                    let db = open<Error>("/db", options, big_step_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    save_step(s, 1)?
+                    if part % 2 == 1 { for _ in 0u64..2 { s.upkeep()? } }
+                    // After a power cut, opening does the parts again, and finds the damage then.
+                    if part % 3 > 0 { Drive.set_faults(Faults { power: 1 }) }
+                }
+                Drive.cut(part)
+                Drive.set_faults(Faults {})
+                // The tree was loaded first, so its pages are at the start of the file.
+                let b = Drive.bytes(1, false)
+                harm(mut b, (FIRST + 3 + part * 9) * hemolith.pages.PAGE, hemolith.pages.PAGE, 5)
+                Drive.replace(1, b.view_of())
+                let db = open<Error>("/db", options, big_step_again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                let _ = clear_all(s)?
+                save_step(s, 2)?
+                save_step(s, 3)?
+                let _ = clear_all(s)?
+                let problems = s.check()?
+                if db.stats().live > 5 { stayed += 1 }
+                if problems.len() > 0 { noticed += 1 }
+                // A page under the damaged one is still in use, and nothing can tell what for. But no other page may be, such as one that
+                // opening made for a part that it then left out.
+                for p in problems { assert if p.tree is .Some(name) { name >= hemolith.pages.DROPPED } else { p.what == .OnlyInMap && p.page.to_u64() < loaded } }
+                assert (problems.len() > 0) == (db.stats().live > 5)
+            }
+        }
+        // A drop doesn't read every page. Of a long value it only needs to know which pages it had.
+        assert stayed > 5 && noticed == stayed
+    }
+}
+
+/// What another page says to lead to this one: its number, and its checksum.
+priv fn leads_to(b: Vec<u8>, page: u64) -> u64 {
+    let at = page * hemolith.pages.PAGE
+    page | (hemolith.pages.checksum(b[at..at + hemolith.pages.PAGE]).to_u64() << 32)
+}
+
+/// Every place in a page that says this.
+priv fn places_of(b: Vec<u8>, page: u64, word: u64) -> Vec<u64> {
+    let start = page * hemolith.pages.PAGE
+    [at for at in start..start + hemolith.pages.PAGE - 8 if std.bytes.load_u64_le(b, at) == word]
+}
+
+/// Changes one place in a page, and then all that leads there. So every checksum is right again, and only the sense of it is wrong.
+priv fn change_and_mend(mut b: Vec<u8>, at: u64, word: u64) {
+    let page = at / hemolith.pages.PAGE
+    if page < FIRST {
+        b.put_u64_le(at, word)
+        let end = (page + 1) * hemolith.pages.PAGE - 4
+        let sum = std.hash.crc32(b[page * hemolith.pages.PAGE..end])
+        b.put_u32_le(end, sum)
+        return
+    }
+    let was = leads_to(b, page)
+    b.put_u64_le(at, word)
+    let now = leads_to(b, page)
+    for above in 1u64..b.len() / hemolith.pages.PAGE { for place in places_of(b, above, was) { change_and_mend(mut b, place, now) } }
+}
+
+/// Makes the second place in `page` that leads anywhere lead where the first one does. With `far`, it's the last one, and it leads where the
+/// middle one does, so that they go in different parts. False if there are no two, or if no root leads to this page.
+priv fn lead_twice(page: u64, far: bool) -> bool needs { std.sys.Fs, Drive } {
+    let b = Drive.bytes(1, false)
+    let pages = b.len() / hemolith.pages.PAGE
+    if page >= pages { return false }
+    let led: Vec<u64> = []
+    for to in FIRST..pages { led.append_move(places_of(b, page, leads_to(b, to))) }
+    if led.len() < 2 { return false }
+    let (from, at): (u64, u64) = if far { ((led.len() - 1) / 2, led.len() - 1) } else { (0, 1) }
+    let word = std.bytes.load_u64_le(b, led[from])
+    let slots = b[0..FIRST * hemolith.pages.PAGE].to_vec()
+    change_and_mend(mut b, led[at], word)
+    if std.bytes.eq(b[0..FIRST * hemolith.pages.PAGE], slots) { return false }
+    Drive.replace(1, b.view_of())
+    true
+}
+
+/// Only a mistake of ours could do this. But the engine opens a database again if `upkeep` fails, and it would do so for ever.
+test "drop: a dropped tree with two places that lead to one page stops nothing either" {
+    provide { std.sys.MemFs } {
+        let options = Options { log_limit: 1 << 40, ..tight() }
+        let clean: u64 = 0
+        provide { DriveState, DiskFs, DiskItself } {
+            with_big_tree(options)?
+            let db = open<Error>("/db", options, big_step_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            s.upkeep()?
+            save_step(s, 1)?
+            for _ in 0u64..60 { s.upkeep()? }
+            assert !may_be_left(s)
+            clean = db.stats().live
+        }
+        let tried: u64 = 0
+        for page in FIRST..FIRST + 200 {
+            provide { DriveState, DiskFs, DiskItself } {
+                with_big_tree(options)?
+                let pages = Drive.bytes(1, false).len() / hemolith.pages.PAGE
+                if !lead_twice(page, false) { continue }
+                tried += 1
+                let db = open<Error>("/db", options, big_step_again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                s.upkeep()?
+                save_step(s, 1)?
+                for _ in 0u64..60 { s.upkeep()? }
+                assert !may_be_left(s)
+                // Nothing leads to the page that this place led to before, so at least that one stays.
+                assert db.stats().live > clean
+                save_step(s, 2)?
+                assert step_now(s)? == 2
+                let problems = s.check()?
+                // What's left of the tree can lead to pages that went with an earlier part. Nothing else may have anything wrong with it.
+                assert !problems.is_empty() && problems.all({ p => if p.tree is .Some(name) { name >= hemolith.pages.DROPPED } else { p.page.to_u64() < pages } })
+            }
+        }
+        assert tried > 3
+    }
+}
+
+/// If the write before it isn't safe yet, a part can't tell that a page has gone already, and it gets its record all the same. Opening can
+/// tell. If that made it fail, the database would never open again.
+test "drop: opening leaves out a part that only went well because of when it ran" {
+    provide { std.sys.MemFs } {
+        let options = Options { log_limit: 1 << 40, ..tight() }
+        let (tried, stayed) = (0u64, 0u64)
+        for page in FIRST..FIRST + 200 {
+            provide { DriveState, DiskFs, DiskItself } {
+                with_big_tree(options)?
+                if !lead_twice(page, true) { continue }
+                tried += 1
+                {
+                    let db = open<Error>("/db", options, big_step_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    s.upkeep()?
+                    save_step(s, 1)?
+                    let parts: u64 = 0
+                    while may_be_left(s) {
+                        let _ = hand_in_step(s, 4)?
+                        if s.log is .Some(log) { s.clear_dropped(log, 1, PART_WAIT)? }
+                        parts += 1
+                        assert parts < 200
+                    }
+                    Drive.set_faults(Faults { power: 1 })
+                }
+                Drive.cut(0)
+                Drive.set_faults(Faults {})
+                for _ in 0u64..2 {
+                    let db = open<Error>("/db", options, big_step_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    let _ = clear_all(s)?
+                    let n = s.read()?
+                    defer n.close()
+                    assert n.tree(1)?.entries() == 0 && n.trees()? == [2u64]
+                    if db.stats().live > 5 { stayed += 1 }
+                }
+            }
+        }
+        assert tried > 3 && stayed > 0
+    }
+}
+
+test "drop: a damaged tree keeps its own space and no other's" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        let options = Options { log_limit: 1 << 40, ..tight() }
+        with_big_tree(options)?
+        // The big one is dropped first, then a smaller one that's damaged afterwards.
+        let top: u64 = 0
+        let size: u64 = 0
+        {
+            let db = open<Error>("/db", options, big_step_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            s.upkeep()?
+            s.wait_for(hand_in_step(s, 1)?)?
+            let live = db.stats().live
+            s.wait_for(hand_in_step(s, 2)?)?
+            size = db.stats().live - live
+            s.tidy()?
+            {
+                let n = s.read()?
+                defer n.close()
+                if n.tree(1)?.root.top() is .Some(at) { top = at.page.to_u64() }
+            }
+            s.wait_for(hand_in_step(s, 3)?)?
+        }
+        let b = Drive.bytes(1, false)
+        harm(mut b, top * hemolith.pages.PAGE, hemolith.pages.PAGE, 5)
+        Drive.replace(1, b.view_of())
+        let db = open<Error>("/db", options, big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        assert db.stats().live > 80 && size > 10 && top > 0
+        let _ = clear_all(s)?
+        let live = db.stats().live
+        assert live > size && live < size + 5
+        for _ in 0u64..3 {
+            save_step(s, 2)?
+            save_step(s, 3)?
+            let _ = clear_all(s)?
+            assert db.stats().live == live && step_now(s)? == 3
+        }
+    }
+}
+
+/// `upkeep` says nothing about a read that failed, so whoever calls it doesn't know that the session needs anything.
+test "drop: after a read that failed, a part still has its pages before it takes the turn" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        let options = Options { log_limit: 1 << 40, ..tight() }
+        with_big_tree(options)?
+        let db = open<Error>("/db", options, big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let other = db.open_session()?
+        defer other.close()
+        s.upkeep()?
+        save_step(other, 1)?
+        Drive.set_faults(Faults { unreadable: std.u64.MAX << FIRST + 3 })
+        let calls: u64 = 0
+        while s.store.with_desk({ mut d => d.rest }) == 0 { s.upkeep()?; calls += 1; assert calls < 100 }
+        Drive.set_faults(Faults {})
+        // A tree that came after that read. Its pages went straight to the file.
+        load_big_tree(other)?
+        other.wait_for(hand_in_step(other, 1)?)?
+        let most = s.store.most_unwritten / 8
+        let (parts, ahead) = (0u64, 0u64)
+        while true {
+            let reads = Drive.counts().reads
+            let .Some(tree) = s.look_ahead(most)? else { break }
+            ahead += Drive.counts().reads - reads
+            let reads = Drive.counts().reads
+            assert s.do_part(most, tree, PART_WAIT)? is .Gone(_) && Drive.counts().reads == reads
+            parts += 1
+        }
+        assert parts > 6 && ahead > parts && db.stats().live < 5
+    }
+}
+
+/// Leaving a part out would lose its space until the next opening, and a disk that can't read a page now may be able to in a moment.
+test "drop: if the disk can't read a dropped tree's page, opening says so, and works once it can" {
+    provide { std.sys.MemFs } {
+        let refused: u64 = 0
+        for page in 0u64..8 {
+            provide { DriveState, DiskFs, DiskItself } {
+                let options = Options { log_limit: 1 << 40, ..tight() }
+                with_big_tree(options)?
+                {
+                    let db = open<Error>("/db", options, big_step_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    save_step(s, 1)?
+                    let _ = clear_all(s)?
+                    Drive.set_faults(Faults { power: 1 })
+                }
+                Drive.cut(page)
+                Drive.set_faults(Faults { unreadable: 1u64 << FIRST + 3 + page * 5 })
+                match (try open<Error>("/db", options, big_step_again)) {
+                    // It's part of a long value, and nobody has to read that.
+                    .Ok(db) => db.close(),
+                    .Err(e) => { refused += 1; assert e is .Page { error: .Disk { .. } } },
+                }
+                Drive.set_faults(Faults {})
+                let db = open<Error>("/db", options, big_step_again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert step_now(s)? == 1
+                let _ = clear_all(s)?
+                assert db.stats().live < 5
+                is_healthy(s)?
+            }
+        }
+        assert refused > 4
+    }
+}
+
+test "drop: a tree's number can't be one that the store gives to dropped trees" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let last = hemolith.pages.DROPPED - 1
+        let w = s.begin()?
+        let put = [try w.put(s, tree, [1u8], [1u8]) for tree in [last, last + 1, std.u64.MAX]]
+        let gone = [(try w.delete(s, tree, [1u8])).err() for tree in [last + 1, std.u64.MAX]]
+        let dropped = [(try w.drop_tree(s, tree)).err() for tree in [last + 1, std.u64.MAX]]
+        let l = w.start_load(s, 100)
+        let added = try l.add(s, [1u8], [1u8])
+        let took = try w.take_load(s, move l, last + 1)
+        // Being refused does no harm to the write.
+        let done = try w.finish(s, 0, change(last, "a", "b").view_of(), .Ordinary)
+        assert put == [.Ok(()), .Err(Error.NotATree), .Err(Error.NotATree)]
+        assert gone == [.Some(Error.NotATree), .Some(Error.NotATree)] && dropped == gone
+        assert added.is_ok() && took == .Err(Error.NotATree) && done.is_ok()
+        assert s.store.with_desk { mut d => d.newest.number } > 0
+        is_healthy(s)?
+    }
+}

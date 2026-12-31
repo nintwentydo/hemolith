@@ -82,10 +82,12 @@ pub fn Snapshot.tree(n: Snapshot, name: u64) -> Tree from { n } needs { std.sys.
     Tree { reader: n.reader, root }
 }
 
-/// The name of every tree that has anything in it, lowest first.
+/// The name of every tree that has anything in it, lowest first. Those that were dropped aren't among them, even while they still have pages.
 pub fn Snapshot.trees(n: Snapshot) -> Vec<u64> needs { std.sys.Fs } fails { hemolith.pages.Error } {
     let names: Vec<u64> = []
-    let c = hemolith.pages.Cursor.open(n.reader, n.state.names, [], .None, .Forwards)
+    let end: Vec<u8> = []
+    end.push_u64_be(hemolith.pages.DROPPED)
+    let c = hemolith.pages.Cursor.open(n.reader, n.state.names, [], .Some(end.view_of()), .Forwards)
     while c.next()? {
         let key = c.key()
         // The full check reports a name that isn't one.
