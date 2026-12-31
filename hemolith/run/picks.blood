@@ -81,10 +81,13 @@ priv fn pick_out(p: Plan, r: Runner, mut x: Picks) -> bool {
 }
 
 /// Puts together the bytes that stand for the row's group. As in [[place_cells]], there has to be room for them first.
+///
+/// They're copied here and paid for later, so it says no to long keys, and to a great many. The long way pays for those bit by bit.
 @inline
 priv fn identify(p: Plan, r: Runner, row: hemolith.value.Row, mut x: Picks) -> bool {
     let long: u64 = 0
     for i in 0..x.keys.len() { long += picked_bytes(p, r, row, x.fields[x.keys[i].to_u64()].cell).len() }
+    if x.keys.len() * BYTES_PER_PART + long > BYTES_PER_UNIT { return false }
     if bytes_held(r) + 2 * long > r.memory { return false }
     x.long = long
     x.identity.clear()
@@ -120,9 +123,7 @@ priv fn place_picked(mut r: Runner, mut seen: Seen, mut x: Picks, mut row: Vec<C
     for i in 0..x.keys.len() { row.push(use_pick(mut r, x, x.keys[i])?) }
     pay_for_bytes(mut r, x.long)?
     let (number, is_new) = place_lately(mut x.lately, mut seen, r.hash_key, x.identity)
-    let size = x.identity.len()
-    if size > MOST_UNCOUNTED { x.identity = [] }
-    count_place(mut r, size, x.long, is_new)?
+    count_place(mut r, x.identity.len(), x.long, is_new)?
     (number, is_new)
 }
 

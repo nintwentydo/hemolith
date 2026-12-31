@@ -259,6 +259,19 @@ test "shortcuts: two rows are in one group only if their keys are equal" {
     }
 }
 
+/// No request can get a -0 this far today, because everything that makes or reads a float turns it into 0 or refuses it. But to
+/// [[same_cell]] they're the same, so they have to be here too.
+test "shortcuts: 0 and -0 stand for the same group" {
+    let bytes: Vec<Vec<u8>> = []
+    for x in [0.0f64, -0.0f64, 1.5f64, -1.5f64] {
+        let out: Vec<u8> = []
+        push_identity(mut out, .Float(x), b"")?
+        bytes.push(move out)
+    }
+    assert bytes[0] == bytes[1]
+    assert bytes[0] != bytes[2] && bytes[2] != bytes[3]
+}
+
 /// `count` rows with the numbers that `number` gives, as `n` and as the text `w`.
 priv fn numbered_store(count: u64, number: u64 -> u64) -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError, ChangeError, hemolith.value.Error } {
     let store = store_with("create table T (n int, w text)")?
@@ -466,37 +479,39 @@ test "shortcuts: time runs out at the same look at the clock, whichever way the 
     }
 }
 
-/// A row holds 1,114,112 bytes at most, and one text 1,048,576.
-test "shortcuts: there has to be room for a long key before it's copied" {
+test "shortcuts: there has to be room for a key before it's copied" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let store = store_with("create table T (n int, w text, v text)")?
-        defer MemoryStore.release(move store)
-        let s = store.schema()
-        let t = number_of_table(s, "T")
-        let (longest, rest) = ("a".repeat(1_048_576), "b".repeat(60_000))
-        provide { Tables.InMemory(store) } {
-            begin_now()?
-            for i in 0..6u64 { let _ = Changes.insert(t, .Some(uid(i + 1)), row_of(s, "T", [("n", .Int(i.to_i64())), ("w", .Text(longest.clone())), ("v", .Text(rest.clone()))])?)? }
-            Changes.finish(.None, Cutoff {})?
-        }
-        let text = "select count(*) as c, sum(n) as s from T group by w, v"
-        assert both_ways(store, text, 6, 0) == "c, s | 6, 15"
-        // Where each of its parts runs out: the first batch of rows, the key to look for, the one to keep, and the copy of it.
-        let codes: std.Map<str, u64> = std.Map.new()
-        for thousands in 0..80u64 {
-            for by in [0u64, 1] {
-                let memory = thousands * 125_000 + by * 7
-                let (one, picked, _) = run_inside(store, text, Trying { memory: .Some(memory) }, anything)
-                let (other, _, _) = run_inside(store, text, Trying { memory: .Some(memory), picks: false }, anything)
-                if one != other { dbg("$memory bytes\n$one\n$other") }
+        // The longest keys that are picked, a byte more, and the longest that fit in a row. How many bytes apart the limits are, and how many there are.
+        for (first, second, is_picked, step, steps) in [(900u64, 92u64, true, 97u64, 400u64), (900, 93, false, 97, 400), (1_048_576, 60_000, false, 125_007, 80)] {
+            let store = store_with("create table T (n int, w text, v text)")?
+            defer MemoryStore.release(move store)
+            let s = store.schema()
+            let t = number_of_table(s, "T")
+            provide { Tables.InMemory(store) } {
+                begin_now()?
+                for i in 0..6u64 {
+                    let row = row_of(s, "T", [("n", .Int(i.to_i64())), ("w", .Text("a".repeat(first))), ("v", .Text("b".repeat(second)))])?
+                    let _ = Changes.insert(t, .Some(uid(i + 1)), row)?
+                }
+                Changes.finish(.None, Cutoff {})?
+            }
+            let text = "select count(*) as c, sum(n) as s from T group by w, v"
+            let wanted: u64 = if is_picked { 6 } else { 0 }
+            assert both_ways(store, text, wanted, 6 - wanted) == "c, s | 6, 15"
+            // Where each of its parts runs out: the first batch of rows, the key to look for, the one to keep, and the copy of it.
+            let codes: std.Map<str, u64> = std.Map.new()
+            for i in 0..steps {
+                let (one, _, _) = run_inside(store, text, Trying { memory: .Some(i * step) }, anything)
+                let (other, _, _) = run_inside(store, text, Trying { memory: .Some(i * step), picks: false }, anything)
+                if one != other { dbg("$first, ${i * step} bytes\n$one\n$other") }
                 assert one == other
-                // If there's no room for it, it wasn't copied.
-                if one.said.starts_with("memory_limit") && memory < 2 * 1_108_576 { assert picked == 0 }
                 let code = std.text.split(one.said, " ")[0].clone()
                 codes.insert(code.clone(), (codes.get(code) ?? 0) + 1)
             }
+            let (refused, answered) = (codes.get("memory_limit") ?? 0, codes.get("c,") ?? 0)
+            if refused <= 20 || answered <= 20 { dbg("$first: $refused refused and $answered answered") }
+            assert refused > 20 && answered > 20
         }
-        assert (codes.get("memory_limit") ?? 0) > 20 && (codes.get("c,") ?? 0) > 20
     }
 }
 
@@ -523,29 +538,41 @@ test "shortcuts: a row whose bytes haven't been read isn't picked" {
     }
 }
 
-test "shortcuts: a long key doesn't leave its room behind" {
+/// Copying takes time and memory, so a request that can't pay for it mustn't get it first.
+test "shortcuts: a long key isn't copied before it's paid for" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let store = store_with("create table T (w text)")?
+        let store = store_with("create table T (n int, w text)")?
         defer MemoryStore.release(move store)
         let params = Params.new()
         params.set("w", .Text("a".repeat(500_000)))
-        assert say(store, "insert into T set w = $$w; insert into T set w = 'short'", params, anything) == "changed 2 "
-        let text = "select count(*) as c from T group by w"
+        params.set("x", .Text("b".repeat(300)))
+        assert say(store, "insert into T set n = 1, w = $$w; insert into T set n = 1, w = $$x; insert into T set n = 1, w = 'short'", params, anything) == "changed 3 "
         let known = Structure.unknown()
-        provide { Tables.InMemory(store) } {
-            Rows.structure(mut known)?
-            let ready = check(hemolith.query.parse(text)?, text, known, Params.new(), 0, anything)?
-            let r = new_runner(ready, PLENTY, .None)?
-            let .Read(s) = ready.steps[0] else { assert false; return }
-            let x = new_picks(ready.plan, r, s)
-            let seen = new_seen()
-            start(ready.plan, mut r, s.body)?
-            for size in [500_000u64, 5] {
-                assert next(ready.plan, mut r, s.body)? && pick_out(ready.plan, r, mut x)
-                assert x.identity.len() == size + 5
-                let row: Vec<Cell> = []
-                assert place_picked(mut r, mut seen, mut x, mut row)?.1
-                assert x.identity.cap() <= MOST_UNCOUNTED
+        // How many times the key is named, and which of the rows can be picked.
+        for (field, times, picked) in [("w", 1u64, [false, true, true]), ("w", 3, [false, true, true]), ("w", 4, [false, false, true]), ("w", 128, [false, false, false]),
+            ("n", 64, [true, true, true]), ("n", 65, [false, false, false])] {
+            let names: Vec<str> = [field.clone() for _ in 0..times]
+            let text = "select count(*) as c from T group by ${std.text.join(names, ", ")}"
+            provide { Tables.InMemory(store) } {
+                Rows.structure(mut known)?
+                let ready = check(hemolith.query.parse(text)?, text, known, Params.new(), 0, anything)?
+                let r = new_runner(ready, PLENTY, .None)?
+                let .Read(s) = ready.steps[0] else { assert false; return }
+                let x = new_picks(ready.plan, r, s)
+                start(ready.plan, mut r, s.body)?
+                for i in 0..picked.len() {
+                    assert next(ready.plan, mut r, s.body)?
+                    let found = pick_out(ready.plan, r, mut x)
+                    if found != picked[i] { dbg("$field $times times, row $i: $found") }
+                    assert found == picked[i] && x.identity.cap() <= 4_096
+                }
+            }
+            // The refusal is the same, too.
+            for work in 0..12u64 {
+                let (one, _, _) = run_inside(store, text, Trying { work: .Some(work) }, anything)
+                let (other, _, _) = run_inside(store, text, Trying { work: .Some(work), picks: false }, anything)
+                if one != other { dbg("$field $times times, work $work\n$one\n$other") }
+                assert one == other
             }
         }
     }

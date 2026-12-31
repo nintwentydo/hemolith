@@ -248,6 +248,8 @@ MISTAKES = [
      "        .Missing => out.push(0u8),\n", "        .Missing => {\n            out.push(1u8)\n            out.push_u32_le(0)\n        },\n"),
     ("0 and -0 are two groups", "cell.blood",
      "std.f64.to_bits(if x == 0.0f64 { 0.0f64 } else { x })", "std.f64.to_bits(x)"),
+    ("what was worked out for a row is let go before its keys are kept", "select.blood",
+     "            if found.1 {\n                for i in 0..row.len() {\n", "            release(mut r, before)\n            if found.1 {\n                for i in 0..row.len() {\n"),
     ("the last group comes first", "select.blood",
      "            r.group = turn\n", "            r.group = groups - 1 - turn\n"),
     # Totals.
@@ -285,8 +287,10 @@ MISTAKES = [
      "    if is_new { hold_other(mut r, size + SEEN_EXTRA)? }\n", ""),
     ("a row's totals cost nothing", "select.blood",
      "    pay_for_bytes(mut r, r.total_width * BYTES_PER_PART)?\n", ""),
-    ("a long key leaves its room behind", "picks.blood",
-     "    if size > MOST_UNCOUNTED { x.identity = [] }\n", ""),
+    ("a long key is copied before it's paid for", "picks.blood",
+     "    if x.keys.len() * BYTES_PER_PART + long > BYTES_PER_UNIT { return false }\n", ""),
+    ("a great many short keys are copied before they're paid for", "picks.blood",
+     "    if x.keys.len() * BYTES_PER_PART + long > BYTES_PER_UNIT { return false }\n", "    if long > BYTES_PER_UNIT { return false }\n"),
     ("a total takes more memory than it did", "adder.blood",
      "    priv exact_bytes: u64,\n}\n", "    priv exact_bytes: u64,\n    priv spare: Option<u64> = .None,\n}\n"),
     # Rights.

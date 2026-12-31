@@ -134,7 +134,8 @@ This is what happens to a row that's out of the ordinary:
 | The row is older than the field | picked | Both take the value that the field gives to older rows. |
 | A total gets too big for its type | picked | Sums are kept in 256 bits, so they can't overflow on the way. Whether the end result fits is only checked when something reads it, and that code is shared. |
 | Long text that's stored outside the row's page | picked | The storage puts the whole row together before the runner sees it. |
-| There isn't enough memory left for a long key | the long way | That's checked before a byte is copied. The long way then refuses at its usual place. |
+| The keys come to more than a unit of work (1 KiB, with 16 bytes for each key and all of any text) | the long way | Picking copies the keys before they're paid for, so it only takes short ones. The long way pays first. |
+| There isn't enough memory left for the keys | the long way | That's checked before a byte is copied. The long way then refuses at its usual place. |
 | The row is damaged | the long way | The long way finds the damage and refuses. |
 | A field is damaged, and a key or a total wants it | the long way | The same. If only a total that has failed already wants it, neither way refuses. |
 | A field is damaged, and nothing wants it | picked | Neither way looks at it, so neither can tell. |
