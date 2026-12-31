@@ -723,8 +723,11 @@ class Changer:
 
     def drop_index(self, tree):
         for table in self.schema.tables.values() if tree.name else [self.checker.table(tree.table, tree.at)]:
-            if not tree.name:       # Only its own kind counts, and a text index is on a text field.
-                self.declarer.text_field(table, tree.fields[0], tree.at) if tree.text else None
+            if tree.text:           # Only its own kind counts, and a text index is on a text field.
+                self.declarer.text_field(table, tree.fields[0], tree.at)
+            for name in () if tree.name else tree.fields:
+                if name not in table.fields:
+                    raise self.checker.no_field(table.name, name, table.fields, tree.at)
             for index in table.indexes:
                 if index[0] == tree.name if tree.name else not tree.text and index[1:] == (tree.fields, tree.down):
                     table.indexes.remove(index)

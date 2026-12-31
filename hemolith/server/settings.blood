@@ -71,6 +71,7 @@ pub struct Settings {
     /// A request that needs no more than this doesn't have to wait for the others. That can add up to
     /// this times `running`, on top of `max_reading_bytes`.
     pub small_reading_bytes: u64 = 1_048_576
+    /// The headers, from the first byte. They're part of the request, so they never get longer than all of it.
     pub head_time_ms: u64 = 10_000
     /// All of a request, from its first byte.
     pub request_time_ms: u64 = 30_000

@@ -22,7 +22,7 @@ test "a text index is on one text field, once" {
 
 test "the two kinds of index share their names" {
     let plain = Change.CreateIndex { table: "Warehouse", index: NewIndex { name: .Some("words"), fields: [NewIndexField { name: "name" }] } }
-    assert refusal([text_named("words", "Warehouse", "name"), plain.clone()])? == "index_taken all: There's already an index called words."
+    assert refusal([text_named("words", "Warehouse", "name"), plain.clone()])? == "index_taken 1: There's already an index called words."
     assert refusal([text_named("select", "Warehouse", "name")])?.starts_with("reserved_name")
     // Dropping by name finds either kind.
     assert refusal([text_named("words", "Warehouse", "name"), .DropIndex(.Named("words")), plain.clone(), .DropIndex(.Named("words")), text_named("words", "Warehouse", "name")])? == "allowed"
