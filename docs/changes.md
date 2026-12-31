@@ -179,8 +179,8 @@ Send exactly the same thing again. It says that it changed a row, and there's st
 - Make a new UUIDv7 for each change, with the time it has now. **Keep it with the change until you get an answer with `"complete":true`, or an error with `"settled":true`.** Keep it even if your program restarts.
 - Give each try a new name, in a `Hemolith-Request` header. **Only go by an answer that [has that name](http.md#naming-a-request).** Any other one can be about something else.
 - Send exactly the same request again: the same login, address, database, query, parameters, `row_limit` and `read_only`. Only `time_limit_ms` can be different.
-- **The ID only counts in one database.** If you send the change to another one, it happens there too. The same goes for a database that was removed and made again, or put back from an older copy.
-- If anything else is different, you get `write_id_reused` or another refusal. That says nothing about your change.
+- **The ID only counts in one database.** If you send the change to another one, it can happen there too. The same goes for a database that was removed and made again, or put back from an older copy.
+- If anything else is different, the answer says nothing about your change, whether it's `write_id_reused`, another refusal or a success.
 - **A refusal with `"settled":true` is kept too.** The same ID gets the same refusal, even if the change would work by now.
 - **An ID is good for a day from the time that's in it,** and not from when you first sent it. After that it can be refused with `write_id_too_old`, because nobody can tell any more whether the change happened. An ID from more than a day ahead is refused as well.
 - If the server's clock was far ahead and has been put right, even new IDs can get `write_id_too_old` for a while. Don't leave the ID out to get around that.

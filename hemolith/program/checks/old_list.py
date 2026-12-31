@@ -150,7 +150,10 @@ def made_by_hand(program):
         need(unknown(server) == ["2", "3", "5", "old shop"], f"it said: {server.log()}")
         c = server.client()
         for i in range(3):
-            c.manage("create_database", database=f"new {i}")
+            try:
+                c.manage("create_database", database=f"new {i}")
+            except Refused as e:
+                need(False, f"a folder that someone made was in the way of a new database: {e}")
             fill(c, f"new {i}", i)
         need(set(folders(server)) == {"1", "2", "3", "4", "5", "6", "7", "old shop"}, f"the folders are {folders(server)}")
         c.manage("remove_database", database="new 1")

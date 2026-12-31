@@ -328,13 +328,71 @@ priv fn code_and_mark(result: Result<Done, Error>) -> Vec<u8> {
     }
 }
 
+/// Sends a write whose answer takes until `hour` to make, and gives what it's told.
+priv fn say_late(store: MemoryStore, key: WriteKey, text: str, hour: i64) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits: PLENTY }
+    provide { Tables.InMemory(store) } {
+        match (try change_request_once(q, key, mut known, anything) { result => {
+            if result.is_ok() { set_hour(store, hour) }
+            code_and_mark(result)
+        } }) {
+            .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+            .Err(e) => "nothing: ${e.code()}, ${e.maybe_done}",
+        }
+    }
+}
+
+test "a write whose ID gets too old while it runs hears what a late one does, and that isn't kept" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let add = "insert into Shop set name = 'East'"
+        set_hour(store, 10)
+        assert say_late(store, WriteKey { id: write_id(10, 2), fingerprint: [1; 32] }, "update Shop set size = 5 where true", 10) == "changed 2"
+        let before = saved_rows(store, ["Shop"])?
+        // The reply to that one goes at hour 35, and this ID is older.
+        set_hour(store, 30)
+        let late = WriteKey { id: write_id(10, 1), fingerprint: [1; 32] }
+        assert say_late(store, late, add, 35) == "write_expired, true"
+        assert saved_rows(store, ["Shop"])? == before
+        assert say_late(store, late, add, 35) == "write_expired, true"
+        assert standing(store, late)? == .Expired
+    }
+}
+
+test "a write that's told its ID is no good, because the clock was wrong for a moment, can be sent again" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let key = WriteKey { id: write_id(110, 1), fingerprint: [1; 32] }
+        let request = hemolith.query.parse("insert into Shop set name = 'East'")?
+        let known = Structure.unknown()
+        let q = Question { request, text: "insert into Shop set name = 'East'", params: Params.new(), now: 0, limits: PLENTY }
+        set_hour(store, 100)
+        let before = saved_rows(store, ["Shop"])?
+        // At 85 the ID is from more than a day ahead. The clock is right again as soon as the write is refused.
+        for (hour, wanted) in [(85i64, "bad_write_id, false"), (100, "changed 1"), (100, "changed 1")] {
+            let bytes = provide { Tables.InMemory(store) } {
+                change_request_once(q, key, mut known, anything) { result => {
+                    set_hour(store, if result.is_ok() { hour } else { 100 })
+                    code_and_mark(result)
+                } }?
+            }
+            assert std.text.from_utf8_lossy(bytes) == wanted
+            assert (saved_rows(store, ["Shop"])? == before) == (hour == 85)
+        }
+    }
+}
+
 /// Everything the storage can refuse with, whether or not the call it comes from ever should.
 priv fn every_failure() -> Vec<ChangeError> {
     let (one, two) = (uid(1), uid(2))
     [
-        .StructureChanged, .BadWriteId, .IdTaken { table: 1, id: one }, .UniqueClash { table: 1, index: 1, ids: (one, two) },
+        .StructureChanged, .BadWriteId, .WriteExpired, .IdTaken { table: 1, id: one }, .UniqueClash { table: 1, index: 1, ids: (one, two) },
         .MissingRow { table: 1, slot: 0, id: one, target: hemolith.value.RowRef { table: 1, id: two } }, .DeleteBlocked([]), .TooManyRows,
-        .KeyTooLong { table: 1, index: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, id: one },
+        .KeyTooLong { table: 1, index: 1, id: one }, .RowTooLong { table: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, id: one },
         .Failed(ReadError { code: "torn", at: 4 }), .MaybeSaved(ReadError { code: "torn", at: 4 }), .Stopped, .OutOfTime,
     ]
 }
@@ -343,7 +401,10 @@ priv fn every_failure() -> Vec<ChangeError> {
 priv fn agrees(e: Error, has_id: bool) -> bool {
     let doubt = e.message.contains("obody knows")
     if e.message.contains("othing was changed") && e.maybe_done { return false }
-    if e.maybe_done && has_id && !(e.kind is .WriteExpired) && !e.message.contains("with the same ID") { return false }
+    // Sending it again with the same ID settles it. Without one, and with one that's too old, somebody has to look at the data, and another
+    // write can have undone the change since. Whoever takes "it isn't there" for "it never happened" could do it twice.
+    let can_ask = has_id && e.message.contains("with the same ID")
+    if e.maybe_done && !can_ask && !e.message.contains("Not finding the change doesn't prove that it never happened") { return false }
     if e.maybe_done && !has_id && e.message.contains("same ID") { return false }
     doubt == e.maybe_done
 }

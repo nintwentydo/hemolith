@@ -78,9 +78,9 @@ class Known:
         need(states, f"{what}, and that can't be. Before it: {'; '.join(self.story[-14:-1])}")
         self.possible = set(states)
 
-    def change(self, client, rng):
-        action = rng.choice(["create_user"] * 5 + ["remove_user"] * 5 + ["replace_password"] * 3 + ["create_database", "remove_database"])
-        name = f"u{rng.randrange(5)}" if "database" not in action else f"d{rng.randrange(2)}"
+    def change(self, client, rng, actions=("create_user",) * 5 + ("remove_user",) * 5 + ("replace_password",) * 3 + ("create_database", "remove_database"), name=None):
+        action = rng.choice(actions)
+        name = name or (f"u{rng.randrange(5)}" if "database" not in action else f"d{rng.randrange(2)}")
         password, fields = None, {"database" if "database" in action else "user": name}
         if action in ("create_user", "replace_password"):
             self.passwords += 1
@@ -98,6 +98,11 @@ class Known:
                 self.counts["nobody knew"] += 1
                 self.note(f"{asked}: nobody knows")
                 self.possible |= done
+                if "database" in action:
+                    self.counts[IN_DOUBT] += 1
+                    # A list that sounds certain now is only found out later, by what turns out to be there.
+                    if rng.random() < 0.7:
+                        self.look(client)
             elif e.code in ("name_taken", "unknown_user", "unknown_database"):
                 self.only([s for s, to in would.items() if to == e.code], f"{asked}: {e.code}")
             else:
@@ -107,6 +112,10 @@ class Known:
         else:
             self.counts["done"] += 1
             self.only(done, f"{asked}: done")
+
+    def database(self):
+        """The name of a database that's surely there."""
+        return min(frozenset.intersection(*(s[1] for s in self.possible)), default=None)
 
     def look(self, client, surely=False):
         try:
@@ -149,6 +158,7 @@ class Known:
 
 
 ENDINGS = ("kill", "plug", "stop")
+IN_DOUBT = "nobody knew about a database"
 
 
 def a_day(server, known, rng, how):
@@ -165,10 +175,17 @@ def a_day(server, known, rng, how):
     where = rng.choice(["users"] * 3 + ["databases"] * 2)
     for i in range(length):
         if i == breaks:
+            leaves_doubt = where == "users" and rng.random() < 0.7
+            if leaves_doubt and not known.database():
+                known.change(client, rng, ("create_database",))
             odds = rng.choice([50, 90, 100, 100])
             server.fail_flush(f"{server.data}/{where}", lose=rng.random() < 0.5, always=odds)
             known.counts[f"{where} failed"] += 1
             known.note(f"— {odds} in 100 flushes in {where} fail")
+            if leaves_doubt:
+                # Only the first save on a broken disk leaves anyone in doubt. After that, everything's refused for a while. A new database
+                # saves its number first, and nobody has to know about that one. So this removes one.
+                known.change(client, rng, ("remove_database",), known.database())
         if i == mends:
             server.mend()
             known.note("— the disk works again")
@@ -201,8 +218,8 @@ def answers(program, seconds, at_once, seed):
             server.client().ask("create table T (n int)")
             server.stop()
             try:
-                # Every kind of ending comes up, however slow the computer is.
-                while time.monotonic() < until or endings or days == 0:
+                # Every kind of ending comes up, and enough databases in doubt, however slow the computer is.
+                while time.monotonic() < until or endings or days == 0 or (known.counts[IN_DOUBT] < 6 and time.monotonic() < until + 300):
                     endings = endings or rng.sample(ENDINGS, len(ENDINGS))
                     a_day(server, known, rng, endings.pop())
                     days += 1
@@ -216,6 +233,7 @@ def answers(program, seconds, at_once, seed):
         for job in [pool.submit(one, n) for n in range(at_once)]:
             counts += job.result()
     print(f"  {dict(counts)}")
+    need(counts[IN_DOUBT] >= 6 * at_once, f"only {counts[IN_DOUBT]} times, {IN_DOUBT}")
     for what in ("nobody knew", "refused", "done", "kill", "plug", "stop", "rows in shop", "databases used", "users failed", "databases failed"):
         need(counts[what] > 0, f"this never happened: {what}")
 

@@ -39,10 +39,13 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, st
 priv fn start()
     needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (.Some(verb), .Some(folder)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else { fail Failed { text: USAGE } }
+    if folder.contains("\u{fffd}") { fail Failed { text: "The folder's name has to be UTF-8." } }
     if verb == "serve" { return serve(folder)? }
     if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
     let .Some(name) = std.sys.Env.arg(2) else { fail Failed { text: USAGE } }
     if std.sys.Env.arg(3).is_some() { fail Failed { text: USAGE } }
+    // Blood puts this in place of a byte that isn't UTF-8. So the name could be another one than the person typed, and that one could exist.
+    if name.contains("\u{fffd}") { fail Failed { text: "The name has to be UTF-8, without the character U+FFFD." } }
     match verb {
         "setup" => set_up(folder, name)?,
         "create-database" => {
@@ -74,8 +77,9 @@ priv fn nobody_knows(folder: str, name: str, what: str) -> str {
     "Nobody knows whether '$name' was $what, because the disk failed while that was being saved. Check the disk, then look at the list: hemolith databases $folder"
 }
 
-/// While it's serving, the server's log does this.
+/// While it's serving, the server's log does this. There's no next time here, so it says everything that happened.
 priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.Stdio } {
+    for text in e.last_notes() { std.sys.Stdio.eprintln(text) }
     if e.trouble() is .Some(text) { std.sys.Stdio.eprintln(text) }
 }
 
@@ -113,10 +117,29 @@ priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.s
 priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let e = open_folder(folder, hemolith.engine.Options {})?
     defer e.close()
-    for d in e.databases() {
-        let line = match d.1 { .None => "${d.0}\n", .Some(why) => "${d.0}\tcan't be used: $why\n" }
+    let (all, unusable) = (e.databases(), 0u64)
+    for d in all {
+        if d.1.is_some() { unusable += 1 }
+        let name = on_one_line(d.0)
+        let line = match d.1 { .None => "$name\n", .Some(why) => "$name\tcan't be used: $why\n" }
         std.sys.Stdio.write_out(line) catch { _ => fail Failed { text: "Can't write the list." } }
     }
+    // A script that makes copies only looks at how this ends.
+    if unusable > 0 { fail Failed { text: "$unusable of the ${all.len()} databases can't be used. The list says why." } }
+}
+
+/// A name can have a line break in it, and then it would look like two.
+priv fn on_one_line(name: str) -> str {
+    let out = std.text.Builder.new()
+    for c in name.chars() {
+        let n: u32 = c
+        if n < 0x20 || n == 0x5c || (n >= 0x7f && n < 0xa0) || n == 0x2028 || n == 0x2029 {
+            out.push_str("\\u{")
+            out.push_str(std.text.fmt_hex_u64(n.to_u64(), 1))
+            out.push_str("}")
+        } else { out.push_char(c) }
+    }
+    out.finish()
 }
 
 /// How long the databases get to finish their upkeep and close, once no request is running, and how much more for each of them. That's one
@@ -186,6 +209,9 @@ priv fn serve(folder: str)
         kept.release(1)
         std.tasks.Task.join_ok(move watcher)
     }
+    // The log told the rest while the server ran. These are from its last moment.
+    let last = shared.with { e => e.last_notes() }
+    if !last.is_empty() { hemolith.server.say_last(std.text.join(last, "\n")) }
     close_all(move shared, until)
     // Only now. Without this, a second signal would end the program while a database closes.
     ready.close()

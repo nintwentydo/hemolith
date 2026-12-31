@@ -35,7 +35,12 @@ priv fn add_how_to_ask(mut lines: Vec<str>, e: hemolith.client.Error, source: So
     }
     lines.push("Write ID: ${id.text()}")
     if !e.can_ask_again() { return }
-    lines.push(if source is .Shell { "To find out, type again on a line of its own." } else { "To find out, run exactly the same command again." })
+    lines.push(how_to_ask_again(source))
+}
+
+/// How to ask about a write that already has its ID.
+priv fn how_to_ask_again(source: Source) -> str {
+    if source is .Shell { "To find out, type again on a line of its own." } else { "To find out, run exactly the same command again." }
 }
 
 priv fn rows(n: u64) -> str { if n == 1 { "1 row" } else { "$n rows" } }

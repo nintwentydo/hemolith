@@ -46,9 +46,11 @@ priv fn is_about_the_id(code: str) -> bool {
 /// Puts a saved reply in place of everything the answer holds, finished or not. Afterwards the answer has
 /// ended, and is a refusal if the first reply was one.
 ///
-/// It fails with `damaged_reply` if the bytes aren't a saved reply, and leaves the answer as it was.
+/// It fails with `damaged_reply` if the bytes aren't a saved reply, and leaves the answer as it was. After
+/// [[AnswerWriter.drop_rest]] it always fails, because whoever dropped the answer has refused it.
 pub fn AnswerWriter.send_again(mut w: AnswerWriter, saved: [u8]) fails { Error } {
     if w.started { fail broken("part of another answer was already sent") }
+    if w.stage is .Dropped { fail broken("part of it was dropped") }
     let (kind, rows) = read_saved(saved) catch { Damaged {} => fail damaged() }
     let reply = saved[SAVED_HEAD_BYTES..]
     let refusal: Option<Refusal> = .None
@@ -59,7 +61,8 @@ pub fn AnswerWriter.send_again(mut w: AnswerWriter, saved: [u8]) fails { Error }
             _ => fail damaged(),
         }
     }
-    w.out.clear()
+    // No bigger than it has to be. The server can't refuse this for want of memory, because the write is saved.
+    w.out = std.bytes.Bytes.with_capacity(reply.len())
     w.out.push_bytes(reply)
     w.open.clear()
     w.stage = .Ended
@@ -118,5 +121,5 @@ pub fn reply_too_big() -> Error {
 
 priv fn damaged() -> Error {
     Error.new(.Broken, "damaged_reply",
-        "This write came before, but its saved reply is damaged, so Hemolith can't say how it went. Look at the data before you send it again with a new write_id.").with_maybe_done()
+        "This write came before, but its saved reply is damaged, so Hemolith can't say how it went. Look at the data before you send it again with a new write_id. Not finding the change doesn't prove that it never happened.").with_maybe_done()
 }

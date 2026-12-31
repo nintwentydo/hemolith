@@ -112,7 +112,7 @@ pub fn Error.message(e: Error) -> str {
         .UnknownChoice => "'$name' isn't one of the choices for $owner.",
         .UnknownRule => "$owner has no rule like that: $name.",
         .UnknownIndex => "There's no index like that: $name.",
-        .TableTaken => "There's already a table or enum type called $name.",
+        .TableTaken => if other.is_empty() { "There's already a table or enum type called $name." } else { "$other points to a new table called $name, so nothing else can take the name before that table is made." },
         .FieldTaken => if name == ROW_ID { "Every row already has an id, so no field of $owner can be called that." } else { "$owner already has a field called $name." },
         .InverseTaken => "$other can't be called $name from $owner, because $owner already has that name.",
         .RuleTaken => "$owner already has a rule called $name.",
@@ -126,7 +126,7 @@ pub fn Error.message(e: Error) -> str {
         .TargetTwice => "$owner.$name points to $other twice.",
         .CannotConvert => "The values in $owner.$name can't all become the new type. Add a new field, copy them across, then drop the old one.",
         .ConvertedTwice => "$owner.$name can't change type more than once in one request, or in the request that adds it.",
-        .BadDefault(why) => "The default for $owner.$name doesn't fit. ${why_not(why)}",
+        .BadDefault(why) => "The default for $owner.$name doesn't fit. ${if other.is_empty() { why_not(why) } else { other.clone() }}",
         .DefaultNotAllowed => "$owner.$name can't have that default. Leave the default out, and mark the field optional if it can be missing.",
         .NowNeedsTimestamp => "Only a timestamp can start as now(), and $owner.$name isn't one.",
         .NoChoices => "$owner needs at least one choice.",
@@ -165,6 +165,17 @@ priv fn why_not(kind: hemolith.value.Error.Kind) -> str { hemolith.value.Error {
 
 priv fn about(kind: Error.Kind, owner: str, name: str) -> Error {
     Error { kind, change: .None, owner: owner.clone(), name: name.clone(), other: "", suggestion: .None }
+}
+
+/// Refuses a default that doesn't fit its field.
+priv fn bad_default(why: hemolith.value.Error.Kind, kind: hemolith.value.FieldType, table: str, field: str) -> Error {
+    let hint: str = match kind {
+        .Decimal(places) if why is .Inexact => "Hemolith doesn't round, so write it with no more than $places decimal ${if places == 1 { "place" } else { "places" }}.",
+        .Int if why is .Inexact => "Hemolith doesn't round, so write a whole number.",
+        .Float if why is .Inexact => "A float can't keep that number exactly, and Hemolith doesn't round.",
+        _ => "",
+    }
+    clash(.BadDefault(why), table, field, hint)
 }
 
 priv fn clash(kind: Error.Kind, owner: str, name: str, other: str) -> Error {

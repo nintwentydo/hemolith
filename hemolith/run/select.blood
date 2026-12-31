@@ -156,8 +156,12 @@ priv fn make_answer(mut r: Runner, s: ReadStep, schema: hemolith.schema.Schema, 
     numbers.sort()
     // What each choice is called goes with the answer, and so does the name of each table. An enum type can have
     // thousands of choices, so there has to be room before it's copied.
+    // A hidden table's name isn't in the answer. It isn't counted, because the memory limit would give its length away.
     let words: u64 = 0
-    for number in numbers { if schema.table(number) is .Some(t) { words += std.mem.size_of<TableName>() + t.name.len() } }
+    for number in numbers {
+        if has_number(hidden, number) { continue }
+        if schema.table(number) is .Some(t) { words += std.mem.size_of<TableName>() + t.name.len() }
+    }
     let kinds = chosen.keys()
     kinds.sort()
     for number in kinds {

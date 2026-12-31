@@ -116,7 +116,8 @@ fn pointer_of(pointers: [Pointer], slot: u16) -> u64 {
     if at < pointers.len() && pointers[at].slot == slot { pointers[at].number } else { 0 }
 }
 
-/// Puts what comes after the row form at the end of `out`. The most fields a table can have take 45 KB, so the length fits.
+/// Puts what comes after the row form at the end of `out`. The most fields a table can have take 45 KB, so the length fits, and so does
+/// the longest row with all of that behind it. A tree takes 64 KB more than a row can be.
 fn push_tail(mut out: Vec<u8>, pointers: [Pointer], id: std.Uuid) {
     let start = out.len()
     for p in pointers {

@@ -345,6 +345,7 @@ test "a refusal from the storage says no more than the login can see" {
             (missing_target(person, thing, payroll), "Person.thing points at a Payroll that isn't there.", "Person.thing points at a row that isn't there."),
             (missing_target(person, thing, shop), "Person.thing points at a Shop that isn't there.", "Person.thing points at a Shop that isn't there."),
             (.KeyTooLong { table: person, index: code_index, id: one }, "What's in code of a Person is too long to index.", "What's in code of a Person is too long to index."),
+            (.RowTooLong { table: person, id: two }, "clears a reference in a Person with the ID $two. That writes the whole row again", "clears a reference in a Person. That writes the whole row again"),
             (.DeleteBlocked(move blockers), "2 in Person, through shop and 7 in Payroll, through person", "Rows still point at what this deletes: some that this login can't see."),
         ] {
             assert hear_failure(store, error, anything).contains(all)
@@ -500,16 +501,23 @@ test "a login that may only do one thing with a table still knows that it's ther
 /// A login that can use every table but one. Nothing's hidden from one that can change the structure, so it can't.
 priv fn sees_all_but(table: u32, need: Need) -> bool { !(need.action is .Structure) && need.table != table }
 
-/// How a request with little work left ends, for every amount up to `most`.
-priv fn ends_by_work(store: MemoryStore, text: str, params: Params, most: u64, may: Need -> bool) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
-    let request = hemolith.query.parse(text) catch { e => return ["not read: ${e.message}"] }
-    let ends: Vec<str> = []
-    for work in 0..most {
-        match (try send(store, request, text, params, Limits { work, ..PLENTY }, may)) {
-            .Ok(done) => ends.push("changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}"),
-            .Err(e) => ends.push(error_text(e)),
-        }
+@derive(Copy)
+priv enum Scarce { Work, Memory }
+
+/// How a request ends with little work left, or with little memory.
+priv fn limited_end(store: MemoryStore, text: str, params: Params, scarce: Scarce, amount: u64, may: Need -> bool) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let limits = if scarce is .Work { Limits { work: amount, ..PLENTY } } else { Limits { memory: amount, ..PLENTY } }
+    match (try send(store, request, text, params, limits, may)) {
+        .Ok(done) => "changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}",
+        .Err(e) => error_text(e),
     }
+}
+
+/// How a request ends for every amount of work up to `most`.
+priv fn ends_by_work(store: MemoryStore, text: str, params: Params, most: u64, may: Need -> bool) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
+    let ends: Vec<str> = []
+    for work in 0..most { ends.push(limited_end(store, text, params, .Work, work, may)) }
     ends
 }
 
@@ -668,6 +676,119 @@ test "shortcuts: what a login can't read stays out of a refusal, whatever order 
                 if !said.contains("$words.") { dbg("$text: $said") }
                 assert said.contains("$words.")
             }
+        }
+    }
+}
+
+/// How a request that only reads ends with this much memory, if its loops may only go this way. It doesn't start over when it runs short, so what
+/// each way holds shows.
+priv fn way_end(store: MemoryStore, text: str, allowed: Allowed, memory: u64, may: Need -> bool) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } {
+        Rows.structure(mut known) catch { e => return error_text(storage_error(e)) }
+        let ready = check(request, text, known, Params.new(), 0, may) catch { e => return error_text(e) }
+        ready.allowed = allowed
+        let limits = Limits { memory, ..PLENTY }
+        let r = new_runner(ready, limits, .None) catch { e => return error_text(e) }
+        match (try run_reads(ready, mut r, limits)) {
+            .Ok(answer) => "changed 0 ${answer_text(answer)}",
+            .Err(_) => if r.problem is .Some(why) { error_text(why) } else { "refused, and nothing says why" },
+        }
+    }
+}
+
+/// How a request ends in one of the two databases, with what's scarce. `allowed` is for [[way_end]].
+priv fn end_with(store: MemoryStore, text: str, allowed: Option<Allowed>, scarce: Scarce, amount: u64, may: Need -> bool) -> str needs { std.sys.Clock, std.sys.Random } {
+    if allowed is .Some(way) { return way_end(store, text, way, amount, may) }
+    limited_end(store, text, Params.new(), scarce, amount, may)
+}
+
+/// Finds the least that a request can do with in one database, and checks that everything around it ends the same way in the other. `last` is what
+/// the request says when it has enough.
+priv fn same_at_the_edge(a: MemoryStore, b: MemoryStore, text: str, allowed: Option<Allowed>, scarce: Scarce, last: str, may: Need -> bool) needs { std.sys.Clock, std.sys.Random } {
+    let (low, high): (u64, u64) = (0, 1_000_000)
+    let whole = end_with(a, text, allowed, scarce, high, may)
+    if !whole.starts_with(last) || !end_with(a, text, allowed, scarce, low, may).contains("_limit") { dbg("$text: $whole") }
+    assert whole.starts_with(last) && end_with(a, text, allowed, scarce, low, may).contains("_limit")
+    while low + 1 < high {
+        let half = (low + high) / 2
+        if end_with(a, text, allowed, scarce, half, may).contains("_limit") { low = half } else { high = half }
+    }
+    for amount in high.saturating_sub(80)..high + 80 {
+        let (one, other) = (end_with(a, text, allowed, scarce, amount, may), end_with(b, text, allowed, scarce, amount, may))
+        if one != other { dbg("$text with $amount, where $high is enough: $one, not $other") }
+        assert one == other
+    }
+}
+
+/// An answer comes with the names of the tables in it. A hidden one's isn't there, and neither is its length: with the memory limit just at the
+/// edge, that would be the difference between an answer and a refusal. Every way of finding rows has a request of its own here.
+test "a hidden table's name doesn't change how much memory a request takes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table Pay (n int); create table Shop (name text unique, size int);
+            create table Person (name text, age int, badge references Pay optional, spot references Pay | Shop optional, shop references Shop optional inverse staff, boss references Person optional inverse team);
+            create table Knows (x references Person, y references Person, between x and y inverse friends); create index on Person (name); create index on Person (shop, age);
+            insert into Shop set name = 'North', size = 1; insert into Pay set id = '${uid(9).text()}', n = 1;
+            insert into Person set id = '${uid(1).text()}', name = 'Ann', age = 40, badge = one(Pay), spot = one(Pay), shop = one(Shop);
+            insert into Person set id = '${uid(2).text()}', name = 'Bo', age = 30, badge = one(Pay), spot = one(Shop), shop = one(Shop), boss = '${uid(1).text()}';
+            insert into Knows set x = '${uid(1).text()}', y = '${uid(2).text()}'"
+        let long_name = "PayAndEverythingElseThatIsASecret"
+        let short = store_with(setup)?
+        defer MemoryStore.release(move short)
+        let long = store_with(setup.replace("Pay", long_name))?
+        defer MemoryStore.release(move long)
+        let hidden = number_of_table(short.schema(), "Pay")
+        assert number_of_table(long.schema(), long_name) == hidden
+        let known = Structure.unknown()
+        provide { Tables.InMemory(short) } { Rows.structure(mut known)? }
+        for (text, way) in [
+            ("select badge.id as b, spot.id as s from Person", "every row"),
+            ("select badge.id as b, spot.id as s from Person order by name limit 1", ", in order"),
+            ("select badge.id as b, spot.id as s from Person order by name, age limit 1", ", partly in order"),
+            ("select badge.id as b, spot.id as s from Person order by age", ""),
+            ("select distinct spot.id as s from Person", ""),
+            ("select badge.id as b, count(*) as n from Person group by badge.id", ""),
+            ("select list(badge.id, spot.id from staff) as x from Shop", ""),
+            ("select one(Person where name = 'Ann').spot.id as x, name from Person", ""),
+            // From the other side.
+            ("select badge.id as b, spot.id as s from Person where exists(team where name = 'Bo')", "the rows that this leads to"),
+            ("select badge.id as b, spot.id as s from Person where exists(friends where id = '${uid(1).text()}')", "the rows that this leads to"),
+            ("select badge.id as b, spot.id as s from Person where exists(team where badge = '${uid(9).text()}' and name = 'Bo')", "the rows that this leads to"),
+            ("select badge.id as b, spot.id as s from Person where shop.name = 'North'", "for each row that this finds"),
+            ("select badge.id as b, spot.id as s from Person where shop.name = 'North' order by age limit 1", "for each row that this finds"),
+            // Between two rows.
+            ("select badge.id as b, exists(friends where id = '${uid(1).text()}') as x from Person", "the links between"),
+            ("select end.badge.id as b, end.spot.id as s, hops from paths(Knows, 2) where start.id = '${uid(1).text()}'", ""),
+        ] {
+            let request = hemolith.query.parse(text)?
+            let ready = check(request, text, known, Params.new(), 0, { need => sees_all_but(hidden, need) }) catch { e => {
+                dbg("$text: ${error_text(e)}")
+                assert false
+                return
+            } }
+            let steps = ready.explain(text)
+            if !steps.contains(way) { dbg("$text\n$steps") }
+            assert steps.contains(way)
+            for allowed in [Allowed.Both, .OnlyByLead, .OnlyPlainly] { same_at_the_edge(short, long, text, .Some(allowed), .Memory, "changed 0", { need => sees_all_but(hidden, need) }) }
+            same_at_the_edge(short, long, text, .None, .Memory, "changed 0", { need => sees_all_but(hidden, need) })
+            same_at_the_edge(short, long, text, .None, .Work, "changed 0", { need => sees_all_but(hidden, need) })
+        }
+        let change = "update Person set name = name where true; select badge.id as b, spot.id as s from Person"
+        same_at_the_edge(short, long, change, .None, .Memory, "changed 2", { need => sees_all_but(hidden, need) })
+        same_at_the_edge(short, long, change, .None, .Work, "changed 2", { need => sees_all_but(hidden, need) })
+    }
+}
+
+test "how long a row is that a login can't read doesn't change what it takes to drop a column" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, a text optional, b int optional)"
+        let short = store_with("$setup; insert into T set n = 1, a = 'x'")?
+        defer MemoryStore.release(move short)
+        let long = store_with("$setup; insert into T set n = 1, a = '${"x".repeat(300)}'")?
+        defer MemoryStore.release(move long)
+        for text in ["alter table T drop column a", "alter table T drop column b", "drop table T"] {
+            same_at_the_edge(short, long, text, .None, .Memory, "loses_data", { need => !(need.action is .Read) })
         }
     }
 }
