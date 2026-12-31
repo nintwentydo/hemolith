@@ -351,6 +351,11 @@ class Bench:
                     self.may_time.pop(db["name"], None)
                     break
         self.size = self.args.size
+        if self.args.wait and any(self.may_time.values()):
+            go = os.path.join(self.out, "go")
+            say(f"READY TO TIME. Failed steps so far: {len(self.run['failed'])}. When the machine is quiet, make this file: {go}")
+            while not os.path.exists(go):
+                time.sleep(1)
         for db, workloads in self.jobs():
             if ws := [w for w in workloads if w in self.may_time.get(db["name"], ())]:
                 self.attempt(self.time, db, ws)
@@ -974,6 +979,7 @@ def options():
     p.add_argument("commit", help="the commit of Hemolith to build, or the path of a server that's built already")
     p.add_argument("--out", required=True, help="a new folder for the page, results.json and all that's needed on the way. It must be on a real disk")
     p.add_argument("--before", help="the results.json of an earlier run")
+    p.add_argument("--wait", action="store_true", help="before the first timing, wait for a file called go in that folder. The machine only has to be quiet from then on")
     p.add_argument("--db", default="hemolith,postgres", help="also neo4j and sqlite")
     p.add_argument("--size", default="small", choices=list(MOST_SECONDS))
     p.add_argument("--preset", default="again", choices=list(PRESETS), help="again takes about 45 minutes with --before. final measures for longer, and try is only a rehearsal")

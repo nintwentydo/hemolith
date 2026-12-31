@@ -847,6 +847,29 @@ class Runs(Quiet):
             self.assertEqual([d[2] for d in self.did if d[:2] == ("check", db)], ["tiny", "small"])
         self.assertEqual((run["program"]["commit"], self.left.count("work")), ("0123456789abcdef", 0))
 
+    def test_it_can_wait_for_a_quiet_machine_before_it_times(self):
+        def sleep(seconds):
+            self.did.append(("waits",))
+            if len([d for d in self.did if d == ("waits",)]) == 3:
+                bench.write(os.path.join(self.dir, "run-0", "go"), "")
+
+        self.patch(bench.time, "sleep", sleep)
+        code, run, text = self.go("--wait")
+        self.assertEqual(code, 0, text)
+        did = [d[0] for d in self.did if isinstance(d, tuple)]
+        first = did.index("waits")
+        self.assertEqual(did[first:first + 4], ["waits"] * 3 + ["time"])
+        self.assertEqual({"load", "check", "count_flushes", "time"} & set(did[:first]), {"load", "check", "count_flushes"})
+        self.assertEqual(set(did[first + 3:]), {"time"})
+        self.assertIn("READY TO TIME. Failed steps so far: 0.", self.said.getvalue())
+
+        def broken(*_):
+            raise bench.Trouble("failed", "it's broken")
+
+        self.did.clear()
+        self.assertEqual(self.go("--wait", steps={"load": broken})[0], 1)  # there's nothing to time, so there's nothing to wait for
+        self.assertNotIn(("waits",), self.did)
+
     def test_no_turn_with_the_lock_is_too_long(self):
         for preset, size in (("again", "small"), ("final", "small"), ("again", "large")):
             b = bench.Bench(bench.options().parse_args(["HEAD", "--out", self.dir, "--preset", preset, "--size", size]))

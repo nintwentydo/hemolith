@@ -914,14 +914,23 @@ def little_memory(program):
         check("cache_mb" not in made.stderr, f"a command can't know which cache_mb the server gets, and it said {made.stderr}")
         server.start()
         check(warnings(server) == [(7, 16, 112, 64)], f"after a new start it said {warnings(server)}")
-        # If there isn't enough, Linux can stop the server while it opens the databases. So it's said before that, also after a warning about the disk.
-        check(server.log().index("lower cache_mb") < server.log().index("Listening on"), f"it was said too late: {server.log()}")
         check(server.client().ask("select n from T", database="g")["complete"], "it warned, and then it didn't work")
         server.stop()
         server.settings["cache_mb"] = 8
         server.start()
         check(warnings(server) == [], f"with a lower cache_mb it still said {warnings(server)}")
         print("  7 databases and 64 MB of memory: a warning with cache_mb=16, and none with 8")
+    # If there isn't enough, Linux can stop the server while it opens the databases. So it has to say this before that, also if there's a warning
+    # about the disk to say first. Opening one takes seconds here, so it listens long after that.
+    with Real(program, ("a", "b"), pretend_mb=64, cache_mb=40, slow=(500, "databases/")) as server:
+        server.begin()
+        seen, until = {}, time.monotonic() + 60
+        while len(seen) < 2 and server.alive() and time.monotonic() < until:
+            for words in ("lower cache_mb", "Listening on"):
+                if words not in seen and words in server.log():
+                    seen[words] = time.monotonic()
+            time.sleep(0.01)
+        check(len(seen) == 2 and seen["Listening on"] - seen["lower cache_mb"] > 1, f"the warning about memory came too late, or never: {server.log()}")
     # Each request that can run at once needs a bit of the cache, so the usual number of them has to leave this room.
     with Real(program, ("a",), cache_mb=6) as server:
         server.start()
