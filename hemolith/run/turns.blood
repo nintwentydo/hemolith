@@ -11,13 +11,15 @@
 //
 // **Everything comes out of the request's own limits,** whichever way did it. So what the wrong way tried can leave the request short of work, or of
 // memory. Then the whole request starts over, and this time every loop goes the plain way. That run says whether it's refused. So a shortcut can never
-// get a request refused.
+// get a request refused, and it never makes one do more than twice the work it's allowed. See [[ran_short]].
 //
-// The same goes for two more shortcuts, though they take no turns. An index that only gives the start of an order can cost more than it saves. So can
-// taking routes in batches, and that's the first thing to be given up if a request did it. Everything else gets another go without it. So a request
-// can start over twice, and do up to three times the work it's allowed. See [[next_manner]].
+// A step after a change can have a second plan, and that can cost more than it saves too. So can taking routes in batches, which only happens in a
+// request that changes nothing. If a request that did either falls short, it starts over without them before anything else. So it can do up to three
+// times the work it's allowed. See [[next_try]].
 //
-// **Time isn't like that.** All the runs of a request share its one deadline, and one request to stop ends them all.
+// The same goes for an index that only gives the start of an order, though that takes no turns. It can cost more than it saves too.
+//
+// **Time isn't like that.** However often a request starts over, it has the one deadline, and it can be stopped at any point.
 //
 // **A turn that's lost leaves nothing half done.** What it was working on is dropped. What it found out is kept if it's just as true for the other way,
 // such as what a small table says that's the same for every row.
@@ -29,23 +31,10 @@ priv enum Going { ByLead, Plainly }
 
 /// Which ways a loop may go. A test can hold it to one, to see what each costs. Or it can cut the first turn off after some work and leave the
 /// rest to the other way, to see that a turn can be lost at any point.
+///
+/// With `Carefully`, no step takes its second plan, and routes come one by one. See [[planned]] and [[start_routes]].
 @derive(Copy, Eq, Show)
-priv enum Allowed { Both, OnlyByLead, OnlyPlainly, LeadCutAt(u64), PlainCutAt(u64) }
-
-/// How one run of a request goes about it.
-@derive(Copy, Eq, Show)
-priv struct Manner {
-    priv allowed: Allowed,
-    /// Whether routes may come in batches. See [[start_routes]].
-    priv batches: bool,
-}
-
-priv fn first_manner(ready: Ready) -> Manner { Manner { allowed: ready.allowed, batches: ready.shortcuts && !(ready.allowed is .OnlyPlainly) } }
-
-priv fn go_about(mut r: Runner, manner: Manner) {
-    r.allowed = manner.allowed
-    r.batches = manner.batches
-}
+priv enum Allowed { Both, Carefully, OnlyByLead, OnlyPlainly, LeadCutAt(u64), PlainCutAt(u64) }
 
 /// The work that a quick look gets. A small table is read in one, and so are the first few rows of an index if they're the ones wanted. The
 /// other table needs more, because it leads to rows that have to be read too.
@@ -93,8 +82,8 @@ priv fn choose_first(p: Plan, mut r: Runner, mut t: Turns) {
         _ => false,
     }
     r.states[i].declined = false
-    if r.changed || r.allowed is .OnlyPlainly | .OnlyByLead {
-        r.states[i].going = if r.changed || r.allowed is .OnlyPlainly { .Plainly } else { .ByLead }
+    if r.may_miss || r.allowed is .OnlyPlainly | .OnlyByLead {
+        r.states[i].going = if r.may_miss || r.allowed is .OnlyPlainly { .Plainly } else { .ByLead }
         t.has_choice = false
         return
     }
@@ -201,13 +190,17 @@ priv fn end_turn(p: Plan, mut r: Runner, mut t: Turns, failed: bool) -> bool {
     true
 }
 
-/// How a request that's been refused has to start over, if what it tried can be why. It gives up one thing at a time, so what's left can still pay
-/// for what the plain way can't. If it tried nothing, it would only be refused again.
+/// Whether a request that's been refused has to start over and go the plain way, because of what it tried first. If there was never a choice, it
+/// would only be refused again.
 ///
 /// A change that drops data is refused if there's no work left to look for any, and that's running short too.
-priv fn next_manner(r: Runner) -> Option<Manner> {
-    let .Some(why) = r.problem else { return .None }
-    if !(why.kind is .WorkLimit | .MemoryLimit || why.kind is .LosesData && r.work_left == 0) { return .None }
-    if r.took_batches { return .Some(Manner { allowed: r.allowed, batches: false }) }
-    if r.took_a_chance { .Some(Manner { allowed: .OnlyPlainly, batches: false }) } else { .None }
+priv fn ran_short(r: Runner) -> bool {
+    r.took_a_chance && if r.problem is .Some(why) { why.kind is .WorkLimit | .MemoryLimit || why.kind is .LosesData && r.work_left == 0 } else { false }
+}
+
+/// How a request starts over, if it ran short. First it goes without second plans and without batches of routes, because any of them can take more
+/// than it saves. That leaves exactly what there'd be without those. So it can start over once more, the plain way.
+priv fn next_try(r: Runner) -> Option<Allowed> {
+    if r.allowed is .OnlyPlainly || !ran_short(r) { return .None }
+    .Some(if (r.took_second_plan || r.took_batches) && !(r.allowed is .Carefully) { .Carefully } else { .OnlyPlainly })
 }

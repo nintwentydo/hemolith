@@ -9,7 +9,7 @@ STORIES = {}
 
 
 def story(*raises, needs=None, also=()):
-    """Adds a story. `needs` is something only some layers have, from `LAYERS` in `check.py`, or `not` and one. `also` is what to expect on top."""
+    """Adds a story. `needs` is something only some layers have, from `LAYERS` in `check.py`. `also` is what to expect on top."""
     def add(make):
         STORIES[make.__name__] = raises, needs, make, also
         return make
@@ -274,7 +274,7 @@ def ids_that_a_kept_refusal_can_name():
 
 # Keys
 
-@story("a key of the longest length", "a key one byte too long", needs="key_limit")
+@story("a key of the longest length", "a key one byte too long", "refused: saved_keys_too_long", needs="key_limit")
 def longest_keys():
     """Text of n bytes takes n + 3 bytes of a key, and the row number takes 8, so 1,013 bytes is the most for text alone."""
     events = restructure(table("A", field("t"), field("u"), field("n", "int"), field("free"), unique=[("u",)]), index("A", "t"), index("A", "-t", "n"))
@@ -312,24 +312,65 @@ def later_fields():
     return events + restructure({"DropTable": {"table": "A"}}) + restructure(table("A", field("n"))) + [["reopen"]]
 
 
-@story("structure: SetType", "structure: DropChoice", "structure: AddUnique", "structure changed under rows", needs="slow_changes")
+@story("structure: SetType", "structure: DropChoice", "structure: AddUnique", "structure changed under rows", "refused: does_not_fit")
 def changes_that_read_every_row():
     events = later_fields()
     return events[:next(i for i, e in enumerate(events) if "DropField" in json.dumps(e))] + [["finish"]]
 
 
-@story("refused: change_needs_every_row", needs="not slow_changes")
-def nothing_changes_if_every_row_is_needed():
-    """Right for a layer that can't do these yet, as long as the request leaves nothing behind. Then it works once the rows are gone."""
+@story("refused: one of several things that didn't fit", "refused: not_empty")
+def several_things_that_do_not_fit():
+    """Each request has a few changes that the rows break in their own ways, and only one of them is the right one to refuse for."""
+    needs = lambda t, f: {"SetOptional": {"table": t, "field": f, "optional": False}}
+    loses = lambda t, f, choice: {"DropChoice": {"table": t, "field": f, "choice": choice}}
+    turns = lambda t, f, name, **more: {"SetType": {"table": t, "field": f, "kind": {"name": name} | more}}
+    renames = lambda t, f, new: {"RenameField": {"table": t, "field": f, "to": new}}
+    new = lambda t, f: {"AddField": {"table": t, "field": field(f, optional=False)}}
+    fields = lambda: [field("c", "enum", list=["red", "green", "blue", "grey"]), field("n", "decimal", places=1), ref("r", "A", "B", "C", "D"), field("t")]
+    points = lambda *tables: turns("A", "r", "references", list=list(tables))
+    events = restructure(table("A", *fields()), table("B", *fields()), table("C", field("t")), table("D", field("t")))
+    events += request(put("c1", "C", t="c"), put("d1", "D", t="d"), *[put(f"{t}{i}", t.upper(), c=["red", "green", "blue", None][i % 4], n=["1.0", "1.5", None][i % 3],
+                                                 r=[to("a0", "A"), to("b0", "B"), None, to("c1", "C"), to("d1", "D")][i % 5], t=["x", None][i % 2])
+                                               for t in "ab" for i in range(14)])
+    tries = [
+        # Two choices go in two changes, with something else in between or on either side.
+        [loses("A", "c", "red"), needs("A", "t"), loses("A", "c", "blue")], [needs("A", "t"), loses("A", "c", "blue"), loses("A", "c", "red")],
+        [loses("A", "c", "grey"), loses("A", "c", "green"), loses("A", "c", "red")],
+        # One field, and two reasons.
+        [loses("A", "c", "red"), needs("A", "c")], [needs("A", "c"), loses("A", "c", "red")],
+        [turns("A", "n", "int"), needs("A", "n")], [needs("A", "n"), turns("A", "n", "int")],
+        [points("A", "C"), needs("A", "r")], [needs("A", "r"), points("B")], [points("B", "C"), turns("A", "n", "int")], [turns("A", "n", "int"), points("C")],
+        # Two tables go in two changes, and in the second of these one comes back.
+        [points("A", "B", "C"), points("A", "B")], [points("A", "C", "D"), needs("A", "c"), points("A", "B", "C")],
+        # The table that was made first, even if its change comes last. The names don't matter.
+        [needs("B", "t"), loses("A", "c", "red")], [loses("B", "c", "red"), turns("B", "n", "int"), loses("A", "c", "grey")],
+        [{"RenameTable": {"table": "B", "to": "E"}}, renames("E", "t", "a"), needs("E", "a"), renames("A", "c", "z"), loses("A", "z", "green")],
+        # Only the last time that a field was made required counts.
+        [needs("A", "t"), {"SetOptional": {"table": "A", "field": "t", "optional": True}}, loses("A", "c", "red"), needs("A", "t")],
+        # What's wrong went away again.
+        [loses("A", "c", "red"), {"DropField": {"table": "A", "field": "c"}}, needs("A", "t")], 
+        [needs("B", "t"), points("A", "C"), {"DropTable": {"table": "B"}}, needs("A", "t")],
+        # A new field that needs something comes before any of it.
+        [needs("A", "t"), new("B", "e")], [new("B", "e"), new("A", "e")],
+        [{"AddField": {"table": "B", "field": field("e")}}, new("A", "e"), needs("B", "e")],
+    ]
+    return events + [e for changes in tries for e in restructure(*changes)] + [["reopen"], ["look"]]
+
+
+@story("structure: AddUnique", "structure: CreateIndex", "structure: SetType", "structure: SetOptional", "refused: saved_rows_clash", "mixed: rows, then structure")
+def every_row_read_in_the_middle_of_a_request():
+    """Each change goes through rows that the same request has just added or changed."""
     two = {"AddUnique": {"table": "A", "fields": ["n"]}}
     events = restructure(table("A", field("n", "int"), ref("r", "A", delete="cascade")), index("A", "n")) + request(put("a", "A", n="1", r=to("a", "A")))
     for i, change_ in enumerate((two, index("A", "-n"), {"AddField": {"table": "A", "field": ref("s", "A")}}, {"SetOptional": {"table": "A", "field": "n", "optional": False}},
                     {"SetType": {"table": "A", "field": "n", "kind": {"name": "decimal", "places": 2}}})):
-        # A layer that manages one of these without reading the rows keeps it, so each table has its own name.
+        # Each of these is kept, so each table has its own name.
         events += request(put(f"b{i}", "A", n=str(i + 5), r=to("a", "A")), change("a", n="3"), ["restructure", {"changes": [table(f"B{i}", ref("a", "A")), change_]}])
         events += [["reopen"]]
-    return events + request(delete("a"), ["restructure", {"changes": [two]}], put("c", "A", n="1"), put("d", "A", n="1")) + request(
-        delete("a"), ["restructure", {"changes": [two]}], put("e", "A", n="1")) + request(put("f", "A", n="1"))
+    # Rows that clash, some saved before and some from this request, and then they don't any more.
+    events += restructure({"DropUnique": {"table": "A", "fields": ["n"]}}) + request(put("c", "A", n="1.00"), put("d", "A", n="1.00"))
+    events += request(put("e", "A", n="1.00"), change("c", n="3.00"), ["restructure", {"changes": [two]}]) + [["reopen"]]
+    return events + request(change("c", n="8.50"), change("a", n="7.50"), delete("d"), ["restructure", {"changes": [two]}], put("f", "A", n="1.00"))
 
 
 @story("a field added after rows were saved", "a delete that cleared something")

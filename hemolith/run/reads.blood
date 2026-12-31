@@ -55,18 +55,19 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
     if s.distinct { selected_only(mut c, q, order, columns)? }
 
     let ones = early_ones(c.plan, first_node)
-    let columns_safe = true
-    for i in 0..columns.len() { if !is_safe(c.plan, columns[i], c.changed) { columns_safe = false } }
-    let lazy = c.shortcuts && !s.distinct && can_be_lazy(c.plan, order, columns, limit.is_some(), c.changed)
+    // Without a limit, nothing stops early anyway.
+    let columns_safe = limit.is_some()
+    if columns_safe { for i in 0..columns.len() { if !safe_here(mut c, columns[i]) { columns_safe = false } } }
+    let lazy = c.shortcuts && !s.distinct && can_be_lazy(mut c, order, columns, limit.is_some())
     // An index is only worth reading in order if the rows come out one by one.
-    let wanted = if gathers { any_order() } else { wanted_order(c.plan, order, columns, 0, limit.is_some() && columns_safe, lazy) }
+    let wanted = if gathers { any_order() } else { wanted_order(c.plan, order, columns, 0, columns_safe, lazy) }
     let settled: Vec<u32> = []
     if c.shortcuts { source = pin_ends(mut c, q, move source, filters, mut settled)? }
     let body = add_loop(mut c, q, 0, move source, move filters, settled, wanted, true)?
     // It still has to find out whether the rows come in the right order.
     // Any pair of rows can have a lowest total that's too big for an int. With no rows wanted, nothing else would come across it.
     let hides_total = limit is .Some(0) && if c.plan.loops[body.to_u64()].source is .Routes(x) { x.ask is .Cheapest } else { false }
-    let stops_early = c.shortcuts && !gathers && limit.is_some() && c.plan.loops[body.to_u64()].all_safe && columns_safe && !hides_total
+    let stops_early = c.shortcuts && !gathers && c.plan.loops[body.to_u64()].all_safe && columns_safe && !hides_total
     ReadStep {
         body,
         ones,
@@ -83,7 +84,7 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
         offset,
         stops_early,
         lazy,
-        safe_having: lazy && if having is .Some(wish) { is_safe(c.plan, wish, c.changed) } else { false },
+        safe_having: lazy && if having is .Some(wish) { is_safe(c.plan, wish, c.may_miss) } else { false },
     }
 }
 
@@ -320,8 +321,10 @@ priv fn at_least_zero(r: hemolith.query.Request, op: hemolith.query.CompareOp, v
 
 /// Reads a check's text, by making it the `where` of a request.
 priv fn parse_condition(text: str) -> Option<hemolith.query.Request> {
-    (try hemolith.query.parse("select id from t where ($text)")).ok()
+    (try hemolith.query.parse(as_request(text))).ok()
 }
+
+priv fn as_request(text: str) -> str { "select id from t where ($text)" }
 
 /// The `where` of a request made by [[parse_condition]].
 priv fn only_filter(r: hemolith.query.Request) -> Option<hemolith.query.ExprId> {

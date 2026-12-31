@@ -199,7 +199,7 @@ priv struct IndexWay {
     priv sorted: bool,
     /// How many of the things to sort by its rows are in order of. If that isn't all of them, rows that tie on these still have to be sorted.
     priv leading: u64,
-    /// The way to go if the start of an order were no help, or [[NOTHING]] if this isn't used for that. See [[next_manner]].
+    /// The way to go if the start of an order were no help, or [[NOTHING]] if this isn't used for that. See [[ran_short]].
     priv plain: u32,
 }
 
@@ -299,6 +299,9 @@ priv struct DeleteStep {
     priv body: u32,
     /// The tables that can have a reference cleared, and need checking again: places in `Plan.tables`.
     priv cleared: Vec<u32>,
+    /// Whether something could still point at the rows once they're gone. Then the request is refused at the end, unless a later step sees
+    /// to it.
+    priv leaves_links: bool,
     priv at: hemolith.query.Span,
 }
 
@@ -328,6 +331,8 @@ priv struct StructureStep {
     priv again: Vec<u32>,
     /// Steps that would lose data, and whose statement doesn't say `with data`.
     priv unsaid: Vec<Unsaid>,
+    /// Steps that only work on a table with no rows, and the new field that such rows would have nothing in.
+    priv owing: Vec<(u64, str)>,
     /// Where each change was in the request.
     priv places: Vec<hemolith.query.Span>,
 }

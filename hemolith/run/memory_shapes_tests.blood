@@ -149,15 +149,19 @@ priv fn any_change(mut d: PlainDice, m: Plain) -> hemolith.schema.Change {
 /// Why a structure change can't happen.
 priv enum PlainRefusal {
     NotEmpty,
-    /// Any one of these rows is a good reason.
-    DoesNotFit(Vec<std.Uuid>),
-    Clash,
+    /// The first table and field with rows that don't fit, and every one of those rows, lowest ID first.
+    DoesNotFit { table: u32, slot: u16, ids: Vec<std.Uuid> },
+    /// The new unique rules with rows that clash.
+    Clash(Vec<PlainClashes>),
 }
+
+/// Every row that repeats what another has in a unique rule, with the lowest one that has it.
+priv struct PlainClashes { index: u32, all: Vec<Clash> }
 
 /// Does one structure change to the plain rows, by name.
 priv fn plain_change(mut m: Plain, change: hemolith.schema.Change, next: hemolith.schema.Schema) -> Option<PlainRefusal> fails { hemolith.value.Error } {
     let old = std.mem.replace(mut m.schema, next.clone())
-    let bad: Vec<std.Uuid> = []
+    let bad: Vec<(u32, u16, std.Uuid)> = []
     for t in next.tables() {
         let .Some(was) = old.table(t.number) else { continue }
         for i in plain_rows(m, t.number) {
@@ -173,23 +177,50 @@ priv fn plain_change(mut m: Plain, change: hemolith.schema.Change, next: hemolit
                     .Some(before) => match plain_turn(plain_cell(m.rows[i], from), before, f, old, next) {
                         .Some(x) => x,
                         .None => {
-                            bad.push(m.rows[i].id)
+                            bad.push((t.number, f.slot, m.rows[i].id))
                             .Missing
                         },
                     },
                 }
                 // An update or an insert already saw to it that a required field has a value.
-                if v.is_missing() && !f.optional { bad.push(m.rows[i].id) }
+                let spot = (t.number, f.slot, m.rows[i].id)
+                if v.is_missing() && !f.optional && !bad.contains(spot) { bad.push(spot) }
                 cells.push(PlainCell { field: f.name.clone(), value: v })
             }
             m.rows[i].cells = cells
         }
     }
-    if !bad.is_empty() { return .Some(.DoesNotFit(bad)) }
+    if !bad.is_empty() {
+        // One change, so one step for each table.
+        let (table, slot, _) = bad[0]
+        for b in bad { if (b.0, b.1.to_u32()) < (table, slot.to_u32()) { table = b.0; slot = b.1 } }
+        let ids = [b.2 for b in bad if b.0 == table && b.1 == slot]
+        ids.sort()
+        return .Some(.DoesNotFit { table, slot, ids })
+    }
     m.rows.retain { r => next.table(r.table).is_some() }
     let had = [x.number for x in plain_indexes(old)]
-    for x in plain_indexes(next) { if x.is_unique && !had.contains(x.number) && plain_has_clash(m, x)? { return .Some(.Clash) } }
-    .None
+    let clashes: Vec<PlainClashes> = []
+    for x in plain_indexes(next) {
+        if !x.is_unique || had.contains(x.number) { continue }
+        let all = plain_clashes(m, x)?
+        if !all.is_empty() { clashes.push(PlainClashes { index: x.number, all }) }
+    }
+    if clashes.is_empty() { .None } else { .Some(.Clash(clashes)) }
+}
+
+/// Each row next to every other one.
+priv fn plain_clashes(m: Plain, x: PlainIndex) -> Vec<Clash> fails { hemolith.value.Error } {
+    let all: Vec<Clash> = []
+    let rows = plain_rows(m, x.table)
+    for i in rows {
+        let id = m.rows[i].id
+        let lowest = id
+        for j in rows { if i != j && m.rows[j].id < lowest && plain_clash(x, m.rows[i], m.rows[j])? { lowest = m.rows[j].id } }
+        if lowest != id { all.push(Clash { lowest, repeat: id }) }
+    }
+    all.sort()
+    all
 }
 
 /// A value of a field in its next type. Choices go by their text.

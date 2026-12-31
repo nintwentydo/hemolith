@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -82,12 +83,14 @@ func run(command string, args []string) error {
 		count     = fs.Int("n", 200, "how many writes")
 		ledger    = fs.String("ledger", "", "ledger file")
 		plant     = fs.String("plant", "", "a mistake to make on purpose")
+		silent    = fs.Float64("quiet", quiet.Seconds(), "seconds without any answer, while loading or asking everything, before the server counts as hung. The settings, the rules and reading back get as long for all they do")
 	)
 	fs.Var(opts, "opt", "name=value for the adapter; can repeat")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	ctx := context.Background()
+	quiet = time.Duration(*silent * float64(time.Second))
 
 	switch command {
 	case "spec":
@@ -106,7 +109,10 @@ func run(command string, args []string) error {
 	if err != nil {
 		return err
 	}
-	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1]})
+	if command == "settings" || command == "rules" || command == "readback" { // these only do a few quick things
+		defer new(answers).watch(command)()
+	}
+	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1], Disk: *disk})
 	if err != nil {
 		return err
 	}
@@ -126,13 +132,23 @@ func run(command string, args []string) error {
 	case "wait":
 		var err error
 		for end := time.Now().Add(time.Duration(*seconds) * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
-			if _, err = d.Settings(ctx); err == nil {
+			// A server that hangs can take the connection and then say nothing.
+			probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, err = d.Settings(probe)
+			cancel()
+			if err == nil {
 				return nil
 			}
 		}
 		return fmt.Errorf("not ready: %w", err)
 	case "load":
-		return d.Load(ctx, *csv)
+		if err := d.Load(ctx, *csv); err != nil {
+			return err
+		}
+		if d, ok := d.(interface{ LoadStops() []Stop }); ok {
+			return printJSON(map[string]any{"stops": d.LoadStops()})
+		}
+		return nil
 	case "totals", "changes":
 		count := d.Totals
 		if command == "changes" {
@@ -242,19 +258,19 @@ func numbers(s string) (out []int, err error) {
 // bench.py holds the timing lock and moves the containers between GO and DONE.
 func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, repeats int, warm, seconds, settleFor float64, out, plant string, cores int) error {
 	secs := func(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
-	if _, err := b.connect(ctx, slices.Max(counts)); err != nil {
+	const settlers = 32 // many clients warm it up the fastest, and every run has to warm up the same way
+	if _, err := b.connect(ctx, max(settlers, slices.Max(counts))); err != nil {
 		return err
 	}
-	settling := map[string][]Stretch{}
+	settling, stops := map[string][]Stretch{}, map[string][]Stop{}
 	var mem runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&mem) // the questions and answers are nearly all of this
 	for _, w := range workloads {
-		s, err := b.settle(ctx, w, slices.Max(counts), secs(settleFor)) // the most clients warm it up the fastest
-		if err != nil {
+		var err error
+		if settling[w], stops[w], err = b.settle(ctx, w, settlers, secs(settleFor)); err != nil {
 			return fmt.Errorf("settling %s: %w", w, err)
 		}
-		settling[w] = s
 	}
 	runtime.GC()
 	stdin := bufio.NewReader(os.Stdin)
@@ -288,7 +304,7 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 			if err != nil {
 				return fmt.Errorf("%s with %d clients: %w", w, n, err)
 			}
-			m.Settling, m.PoolBytes, m.Flush = settling[w], int64(mem.HeapAlloc), flush
+			m.Settling, m.SettlingStops, m.PoolBytes, m.Flush = settling[w], stops[w], int64(mem.HeapAlloc), flush
 			results = append(results, m)
 			fmt.Printf("RESULT %s %d clients: %.0f/s, p50 %.0f us, p99 %.0f us, wrong %d, errors %d\n", w, n, median(m.Repeats), m.P50, m.P99, m.Wrong, m.Errors)
 			if m.StoppedEarly {
@@ -300,7 +316,12 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 	if err := writeJSON(filepath.Join(out, "measurements.json"), results); err != nil {
 		return err
 	}
-	return writeJSON(filepath.Join(out, "ledger.json"), b.ledger)
+	if err := writeJSON(filepath.Join(out, "ledger.json"), b.ledger); err != nil {
+		return err
+	}
+	// bench.py closes this when it has read how much memory we used. A container that has ended has nothing left to read.
+	_, err = io.Copy(io.Discard, stdin)
+	return err
 }
 
 func median(rs []Repeat) float64 {
@@ -386,8 +407,11 @@ func commits(ctx context.Context, d DB, pool string, n int) error {
 		}
 		saved[k] -= w.ledger.Refused - refused // a refused order saves nothing
 	}
+	if err := json.NewEncoder(os.Stdout).Encode(saved); err != nil {
+		return err
+	}
 	fmt.Println("END")
-	return json.NewEncoder(os.Stdout).Encode(saved)
+	return nil
 }
 
 // askEverything asks every question in the pool once and writes the answers for oracle.py to check.
@@ -409,11 +433,14 @@ func askEverything(ctx context.Context, d DB, pool, out, only string, clients in
 	wrongTotal := 0
 	want := func(w string) bool { return only == "" || strings.Contains(","+only+",", ","+w+",") }
 	report := func(w string, n, wrong int, first string, took time.Duration, err error) error {
+		wrongTotal += wrong // also when a later question failed: a wrong answer says something about the whole database
 		if err != nil {
+			if wrong > 0 {
+				fmt.Printf("  %-22s %d wrong before it failed %s\n", w, wrong, first)
+			}
 			return fmt.Errorf("%s: %w", w, err)
 		}
 		fmt.Printf("  %-22s %6d asked, %d wrong, %.1f s %s\n", w, n, wrong, took.Seconds(), first)
-		wrongTotal += wrong
 		return nil
 	}
 	type step struct {
@@ -497,20 +524,61 @@ func askEverything(ctx context.Context, d DB, pool, out, only string, clients in
 			return fmt.Errorf("%q isn't a question we have answers for", name)
 		}
 	}
+	// A workload that the database can't do says nothing about the others, so ask those too. bench.py reads these lines.
+	var failed []string
 	for _, s := range steps {
 		if !want(s.name) {
 			continue
 		}
 		n, wrong, first, took, err := s.do()
 		if err := report(s.name, n, wrong, first, took, err); err != nil {
-			return err
+			fmt.Printf("CAN'T %s\n", strings.ReplaceAll(err.Error(), "\n", " "))
+			failed = append(failed, s.name)
+			if err := os.Remove(filepath.Join(out, s.name+".jsonl")); err != nil { // half of the answers would look like all of them
+				return err
+			}
 		}
 	}
-	if wrongTotal > 0 {
+	switch {
+	case wrongTotal > 0:
 		return fmt.Errorf("%d wrong answers", wrongTotal)
+	case len(failed) > 0:
+		return fmt.Errorf("%s couldn't be answered", strings.Join(failed, ", "))
 	}
 	return nil
 }
+
+// quiet is the longest a server may leave all of our requests without an answer, outside the timed parts, which have a limit of their own.
+// The slowest single answer we know of is a minute. A server that hangs would otherwise hold everything up for the night.
+var quiet = 5 * time.Minute
+
+// answers notes when the last answer came, so that a server that has stopped answering is noticed.
+type answers struct{ last atomic.Int64 }
+
+func (a *answers) came() { a.last.Store(time.Now().UnixNano()) }
+
+// watch ends this program if no answer comes for too long. Some requests can't be given up on any other way. Call what it returns when done.
+func (a *answers) watch(what string) (stop func()) {
+	a.came()
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(quiet / 20):
+			}
+			if since := time.Since(time.Unix(0, a.last.Load())); since > quiet {
+				fmt.Fprintf(os.Stderr, "%s: no answer for %.0f s, so the server has stopped answering\n", what, since.Seconds())
+				os.Exit(exitHung)
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// exitHung is how this program ends when the server has stopped answering. bench.py knows it.
+const exitHung = 3
 
 func maybe(ok bool, v any) any {
 	if !ok {
@@ -531,6 +599,8 @@ func askPool[R interface{ question(string) []any }](cs []Client, rows []R, out, 
 	var mu sync.Mutex
 	var firstErr error
 	wrong, first := 0, ""
+	var heard answers
+	defer heard.watch(name)()
 	// A block at a time, so a million answers are never all in memory.
 	for from := 0; from < len(rows); from += askBlock {
 		block := rows[from:min(from+askBlock, len(rows))]
@@ -541,12 +611,13 @@ func askPool[R interface{ question(string) []any }](cs []Client, rows []R, out, 
 			wg.Go(func() {
 				for j := int(next.Add(1)) - 1; j < len(block); j = int(next.Add(1)) - 1 {
 					a, bad, err := ask(c, block[j])
-					if err != nil || bad != "" {
+					heard.came()
+					if err != nil || bad != "" { // with an error there's no answer that could be wrong
 						mu.Lock()
 						if err != nil && firstErr == nil {
 							firstErr = fmt.Errorf("question %d: %w", from+j+1, err)
 						}
-						if bad != "" {
+						if err == nil && bad != "" {
 							if wrong++; first == "" {
 								first = bad
 							}
@@ -563,14 +634,14 @@ func askPool[R interface{ question(string) []any }](cs []Client, rows []R, out, 
 		}
 		wg.Wait()
 		if firstErr != nil {
-			return fail(firstErr)
+			return 0, wrong, first, 0, firstErr
 		}
 		for _, l := range lines {
 			file.Write(l) // Flush reports any error
 		}
 	}
 	if err := file.Flush(); err != nil {
-		return fail(err)
+		return 0, wrong, first, 0, err
 	}
 	return len(rows), wrong, first, time.Since(start), nil
 }

@@ -27,7 +27,6 @@ func init() {
 		PlainCSV:  true,
 		Env:       map[string]string{"BOLT_PORT": neoPort},
 		LogDirs:   []string{"neo4j/transactions"},
-		LoadFiles: []string{"import.sh", "constraints.cypher", "import"},
 		Isolation: "read committed (its default)",
 		Notes: []string{
 			"Community Edition doesn't include Enterprise's faster parallel and pipelined query runtimes.",

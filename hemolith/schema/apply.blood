@@ -17,6 +17,8 @@ priv struct Draft {
     /// Which change this is, from 0.
     at: u64,
     now: i64,
+    /// How much more work this may be. See `budget.blood`.
+    left: u64,
 }
 
 priv struct Waiting { change: u64, table: u32, slot: u16, targets: Vec<Target> }
@@ -43,17 +45,46 @@ priv struct GoneEnum { change: u64, number: u32, name: str, choices: Vec<Choice>
 /// let applied = apply(schema, [.RenameTable { table: "Depot", to: "Warehouse" }], now)?
 /// ```
 pub fn apply(s: Schema, changes: [Change], now: i64) -> Applied fails { Error } {
-    let d = Draft { schema: s.clone(), notes: [], numbered: [], waiting: [], waited_for: std.Map.new(), gone_tables: [], gone_enums: [], at: 0, now }
+    let left = u64.MAX
+    apply_within(s, changes, now, mut left)?
+}
+
+/// The same for a list that comes from someone else, who could ask for more than there's time or memory for. `left` is how many units of
+/// work it may take, and goes down by what it took. One is about what comparing two names takes, and a step or a new number is
+/// [[UNITS_PER_THING]]. It fails with `TooMuchWork` when there's none left.
+///
+/// Copying `s` and checking the finished schema aren't in it. They're the same for any list.
+pub fn apply_within(s: Schema, changes: [Change], now: i64, mut left: u64) -> Applied fails { Error } {
+    let d = new_draft(s, now, left)
+    defer { left = d.left }
+    make_each(mut d, s, changes)?
+    find_waiting(mut d)?
+    check_gone(mut d)?
+    check_schema(d.schema)?
+    let steps = find_steps(s, mut d)?
+    Applied { schema: std.mem.replace(mut d.schema, Schema.new()), steps }
+}
+
+/// What's wrong with the first of these changes that can't be made, or `.None` if they all can.
+///
+/// It's for a list that isn't finished, so it leaves out the rules that wait until a list ends. A later
+/// change could still put those right. `left` is the same as for [[apply_within]].
+pub fn first_refused(s: Schema, changes: [Change], now: i64, mut left: u64) -> Option<Error> {
+    let d = new_draft(s, now, left)
+    defer { left = d.left }
+    (try make_each(mut d, s, changes)).err()
+}
+
+priv fn new_draft(s: Schema, now: i64, left: u64) -> Draft {
+    Draft { schema: s.clone(), notes: [], numbered: [], waiting: [], waited_for: std.Map.new(), gone_tables: [], gone_enums: [], at: 0, now, left }
+}
+
+/// `old` is the schema before the whole list.
+priv fn make_each(mut d: Draft, old: Schema, changes: [Change]) fails { Error } {
     for i in 0..changes.len() {
         d.at = i
-        make(mut d, s, changes[i]) catch { e => fail at_change(move e, i) }
+        make(mut d, old, changes[i]) catch { e => fail at_change(move e, i) }
     }
-    find_waiting(mut d)?
-    check_gone(d)?
-    check_schema(d.schema)?
-    let steps = find_steps(s, d)
-    let Draft { schema, .. } = move d
-    Applied { schema, steps }
 }
 
 priv fn at_change(move e: Error, change: u64) -> Error {
@@ -66,122 +97,123 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
     match change {
         .CreateTable(table) => create_table(mut d, table)?,
         .ExpectTable(name) => {
-            check_free(d.schema, name)?
+            check_free(mut d, name)?
             let at = empty_table(mut d, name)?
-            name_given(mut d, at)
+            name_given(mut d, at)?
         },
         .RenameTable { table, to } => {
-            let at = find_table(d.schema, table)?
+            let at = find_table(mut d, table)?
             if table != to {
                 check_name(to)?
-                check_not_taken(d, to)?
+                check_not_taken(mut d, to)?
             }
             d.schema.tables[at].name = to.clone()
         },
         .DropTable(table) => drop_table(mut d, table)?,
         .AddField { table, field } => {
-            let at = find_table(d.schema, table)?
+            let at = find_table(mut d, table)?
             add_field(mut d, at, field)?
             next_version(mut d.schema.tables[at])?
         },
         .RenameField { table, field, to } => {
-            let at = find_table(d.schema, table)?
-            let f = find_field(d.schema.tables[at], field)?
+            let at = find_table(mut d, table)?
+            let f = find_field(d.schema.tables[at], field, mut d.left)?
             if field == to { return }
-            check_free_field(d.schema.tables[at], to)?
+            check_free_field(d.schema.tables[at], to, mut d.left)?
             // We can't change the name inside a condition, because we can't tell what each word is.
-            if check_using(d.schema.tables[at], field) is .Some(user) { fail clash(.FieldInUse, table, field, user) }
+            if check_using(d.schema.tables[at], field, mut d.left)? is .Some(user) { fail clash(.FieldInUse, table, field, user) }
             d.schema.tables[at].fields[f].name = to.clone()
         },
         .DropField { table, field } => drop_field(mut d, table, field)?,
         .SetType { table, field, kind } => set_type(mut d, old, table, field, kind)?,
         .SetOptional { table, field, optional } => {
-            let at = find_table(d.schema, table)?
-            let f = find_field(d.schema.tables[at], field)?
+            let at = find_table(mut d, table)?
+            let f = find_field(d.schema.tables[at], field, mut d.left)?
             let was = d.schema.tables[at].fields[f].optional
             d.schema.tables[at].fields[f].optional = optional
-            if was && !optional { note(mut d, d.schema.tables[at].number, .Required(d.schema.tables[at].fields[f].slot)) }
+            if was && !optional { note(mut d, d.schema.tables[at].number, .Required(d.schema.tables[at].fields[f].slot))? }
         },
         .SetDefault { table, field, default } => {
-            let at = find_table(d.schema, table)?
-            let f = find_field(d.schema.tables[at], field)?
+            let at = find_table(mut d, table)?
+            let f = find_field(d.schema.tables[at], field, mut d.left)?
             let kind = d.schema.tables[at].fields[f].kind.clone()
-            let made = new_default(d.schema, table, field, kind, default)?
+            let made = new_default(mut d, table, field, kind, default)?
             d.schema.tables[at].fields[f].default = made
         },
         .SetOnDelete { table, field, rule } => {
-            let at = find_table(d.schema, table)?
-            let f = find_reference(d.schema.tables[at], field)?
+            let at = find_table(mut d, table)?
+            let f = find_reference(d.schema.tables[at], field, mut d.left)?
             d.schema.tables[at].fields[f].on_delete = rule
         },
         .SetInverse { table, field, inverse } => {
-            let at = find_table(d.schema, table)?
-            let f = find_reference(d.schema.tables[at], field)?
+            let at = find_table(mut d, table)?
+            let f = find_reference(d.schema.tables[at], field, mut d.left)?
             d.schema.tables[at].fields[f].inverse = inverse.clone()
         },
         .AddUnique { table, unique } => {
-            let at = find_table(d.schema, table)?
+            let at = find_table(mut d, table)?
             add_unique(mut d, at, unique)?
         },
         .AddCheck { table, check } => {
-            let at = find_table(d.schema, table)?
+            let at = find_table(mut d, table)?
             d.schema.tables[at].checks.push(check.clone())
-            note(mut d, d.schema.tables[at].number, .AddedCheck(check.clone()))
+            note(mut d, d.schema.tables[at].number, .AddedCheck(check.clone()))?
         },
         .DropRule { table, rule } => {
-            let at = find_table(d.schema, table)?
-            if drop_rule(mut d.schema.tables[at], rule)? is .Some(check) { forget_check(mut d, d.schema.tables[at].number, check) }
+            let at = find_table(mut d, table)?
+            if drop_rule(mut d.schema.tables[at], rule, mut d.left)? is .Some(check) { forget_check(mut d, d.schema.tables[at].number, check)? }
         },
         .SetEnds { table, ends } => set_ends(mut d, table, ends)?,
         .SetPairInverse { table, inverse } => {
-            let at = find_table(d.schema, table)?
+            let at = find_table(mut d, table)?
             let .Some(.Between { a, b, .. }) = d.schema.tables[at].ends else { fail about(.NotBothWays, table, "") }
             d.schema.tables[at].ends = .Some(.Between { a, b, inverse: inverse.clone() })
         },
         .SetNamedBy { table, field } => {
-            let at = find_table(d.schema, table)?
-            d.schema.tables[at].named_by = named_slot(d.schema.tables[at], field)?
+            let at = find_table(mut d, table)?
+            d.schema.tables[at].named_by = named_slot(d.schema.tables[at], field, mut d.left)?
         },
         .CreateIndex { table, index } => {
-            let at = find_table(d.schema, table)?
-            let fields = index_fields(d.schema.tables[at], index.fields)?
+            let at = find_table(mut d, table)?
+            let fields = index_fields(d.schema.tables[at], index.fields, mut d.left)?
             let number = next_number(mut d)?
             d.schema.tables[at].indexes.push(Index { number, name: index.name.clone(), fields })
         },
-        .DropIndex(name) => drop_index(mut d.schema, name)?,
+        .DropIndex(name) => drop_index(mut d, name)?,
         .CreateType { name, choices } => {
             check_type_name(name)?
-            check_not_taken(d, name)?
-            let _ = add_enum(mut d.schema, .Some(name.clone()), choices)?
+            check_not_taken(mut d, name)?
+            let _ = add_enum(mut d, .Some(name.clone()), choices)?
         },
         .RenameType { name, to } => {
-            let at = find_enum(d.schema, .Named(name.clone()))?
+            let at = find_enum(mut d, .Named(name.clone()))?
             if name != to {
                 check_type_name(to)?
-                check_not_taken(d, to)?
+                check_not_taken(mut d, to)?
             }
             d.schema.enums[at].name = .Some(to.clone())
         },
         .DropType(name) => {
-            let at = find_enum(d.schema, .Named(name.clone()))?
+            let at = find_enum(mut d, .Named(name.clone()))?
+            spend(mut d.left, UNITS_PER_THING + d.schema.enums[at].choices.len() * UNITS_PER_CHOICE)?
             d.gone_enums.push(GoneEnum { change: d.at, number: d.schema.enums[at].number, name: name.clone(), choices: d.schema.enums[at].choices.clone() })
             let _ = d.schema.enums.try_remove(at)
         },
         .AddChoice { of, choice } => {
-            let at = find_enum(d.schema, of)?
-            add_choice(mut d.schema, at, choice)?
+            let at = find_enum(mut d, of)?
+            add_choice(mut d, at, choice)?
         },
         .RenameChoice { of, choice, to } => {
-            let at = find_enum(d.schema, of)?
-            let c = find_choice(d.schema, at, choice)?
+            let at = find_enum(mut d, of)?
+            let c = find_choice(mut d, at, choice)?
             if choice == to { return }
-            check_free_choice(d.schema, at, to)?
-            check_not_quoted(d.schema, at, choice)?
-            check_not_quoted(d.schema, at, to)?
+            check_free_choice(mut d, at, to)?
+            check_not_quoted(mut d, at, choice)?
+            check_not_quoted(mut d, at, to)?
             d.schema.enums[at].choices[c].text = to.clone()
         },
         .DropChoice { of, choice } => {
-            let at = find_enum(d.schema, of)?
+            let at = find_enum(mut d, of)?
             drop_choice(mut d, at, choice)?
         },
     }
@@ -192,6 +224,7 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
 priv fn next_number(mut d: Draft) -> u32 fails { Error } {
     let number = d.schema.next_number
     if number == u32.MAX { fail about(.NumbersRanOut, "", "") }
+    spend(mut d.left, UNITS_PER_THING)?
     d.schema.next_number = number + 1
     d.numbered.push(d.at)
     number
@@ -209,93 +242,98 @@ priv fn next_version(mut t: Table) fails { Error } {
     t.version += 1
 }
 
-// Finding things by name.
+// Finding things by name. Each of these looks at all the others of its kind.
 
-priv fn find_table(s: Schema, name: str) -> u64 fails { Error } {
-    let at = table_named_at(s, name)
+priv fn find_table(mut d: Draft, name: str) -> u64 fails { Error } {
+    spend(mut d.left, 1 + d.schema.tables.len())?
+    let at = table_named_at(d.schema, name)
     // Only a new field can point at a table that's still to come.
-    if at == s.tables.len() || s.tables[at].version == 0 { fail unknown(.UnknownTable, "", name, table_names(s)) }
+    if at == d.schema.tables.len() || d.schema.tables[at].version == 0 { fail unknown(.UnknownTable, "", name, table_names(d.schema)) }
     at
 }
 
-priv fn find_field(t: Table, name: str) -> u64 fails { Error } {
+priv fn find_field(t: Table, name: str, mut left: u64) -> u64 fails { Error } {
+    spend(mut left, 1 + t.fields.len())?
     let at = field_named_at(t, name)
     if at == t.fields.len() { fail unknown(.UnknownField, t.name, name, field_names(t)) }
     at
 }
 
-priv fn find_reference(t: Table, name: str) -> u64 fails { Error } {
-    let at = find_field(t, name)?
+priv fn find_reference(t: Table, name: str, mut left: u64) -> u64 fails { Error } {
+    let at = find_field(t, name, mut left)?
     if !(t.fields[at].kind is .Reference(_)) { fail about(.NotReference, t.name, name) }
     at
 }
 
-priv fn find_slot(t: Table, name: str) -> u16 fails { Error } {
-    let at = find_field(t, name)?
+priv fn find_slot(t: Table, name: str, mut left: u64) -> u16 fails { Error } {
+    let at = find_field(t, name, mut left)?
     t.fields[at].slot
 }
 
-priv fn find_slots(t: Table, names: Vec<str>) -> Vec<u16> fails { Error } {
+priv fn find_slots(t: Table, names: Vec<str>, mut left: u64) -> Vec<u16> fails { Error } {
     let slots: Vec<u16> = Vec.with_capacity(names.len())
     for i in 0..names.len() {
-        let slot = find_slot(t, names[i])?
+        let slot = find_slot(t, names[i], mut left)?
         slots.push(slot)
     }
     slots
 }
 
-priv fn named_slot(t: Table, field: Option<str>) -> Option<u16> fails { Error } {
+priv fn named_slot(t: Table, field: Option<str>, mut left: u64) -> Option<u16> fails { Error } {
     let .Some(name) = field else { return .None }
-    let slot = find_slot(t, name)?
+    let slot = find_slot(t, name, mut left)?
     .Some(slot)
 }
 
-priv fn index_fields(t: Table, fields: Vec<NewIndexField>) -> Vec<IndexField> fails { Error } {
+priv fn index_fields(t: Table, fields: Vec<NewIndexField>, mut left: u64) -> Vec<IndexField> fails { Error } {
     let made: Vec<IndexField> = Vec.with_capacity(fields.len())
     for i in 0..fields.len() {
-        let slot = find_slot(t, fields[i].name)?
+        let slot = find_slot(t, fields[i].name, mut left)?
         made.push(IndexField { slot, descending: fields[i].descending })
     }
     made
 }
 
-priv fn find_enum(s: Schema, name: EnumName) -> u64 fails { Error } {
+priv fn find_enum(mut d: Draft, name: EnumName) -> u64 fails { Error } {
     match name {
         .Named(own) => {
-            let at = enum_named_at(s, own)
-            if at == s.enums.len() { fail unknown(.UnknownType, "", own, enum_names(s)) }
+            spend(mut d.left, 1 + d.schema.enums.len())?
+            let at = enum_named_at(d.schema, own)
+            if at == d.schema.enums.len() { fail unknown(.UnknownType, "", own, enum_names(d.schema)) }
             at
         },
         .On { table, field } => {
-            let t = find_table(s, table)?
-            let f = find_field(s.tables[t], field)?
-            let .Enum(number) = s.tables[t].fields[f].kind else { fail about(.UnknownType, "", "$table.$field") }
-            let at = enum_at(s, number)
+            let t = find_table(mut d, table)?
+            let f = find_field(d.schema.tables[t], field, mut d.left)?
+            let .Enum(number) = d.schema.tables[t].fields[f].kind else { fail about(.UnknownType, "", "$table.$field") }
+            let at = enum_at(d.schema, number)
             // An earlier change in the list can have dropped the type.
-            if at == s.enums.len() { fail about(.UnknownType, "", "$table.$field") }
+            if at == d.schema.enums.len() { fail about(.UnknownType, "", "$table.$field") }
             // Changing it from here would quietly change every other field that uses it.
-            if s.enums[at].name is .Some(own) { fail clash(.ChoicesAreShared, table, field, own) }
+            if d.schema.enums[at].name is .Some(own) { fail clash(.ChoicesAreShared, table, field, own) }
             at
         },
     }
 }
 
-priv fn find_choice(s: Schema, at: u64, text: str) -> u64 fails { Error } {
-    let e = s.enums[at]
+priv fn find_choice(mut d: Draft, at: u64, text: str) -> u64 fails { Error } {
+    let e = d.schema.enums[at]
+    spend(mut d.left, 1 + e.choices.len())?
     for i in 0..e.choices.len() { if e.choices[i].text == text { return i } }
-    fail unknown(.UnknownChoice, enum_label(s, e), text, choice_texts(e))
+    fail unknown(.UnknownChoice, enum_label(d.schema, e), text, choice_texts(e))
 }
 
 // Whether a name is free. `check_schema` looks for clashes too, but by then two things would
 // already have the same name, and a later change in the list could have picked the wrong one.
 
-priv fn check_free(s: Schema, name: str) fails { Error } {
+priv fn check_free(mut d: Draft, name: str) fails { Error } {
     check_name(name)?
-    if s.table_named(name) is .Some(t) {
+    spend(mut d.left, 1 + d.schema.tables.len() + d.schema.enums.len())?
+    if d.schema.table_named(name) is .Some(t) {
         // One that's still to be made only has a name because a reference points to it.
-        fail clash(.TableTaken, "", name, if t.version == 0 { what_points_to(s, t.number) } else { "" })
+        fail clash(.TableTaken, "", name, if t.version == 0 { what_points_to(d.schema, t.number) } else { "" })
     }
-    if s.enum_named(name).is_some() { fail about(.TableTaken, "", name) }
+    if d.schema.enum_named(name).is_some() { fail about(.TableTaken, "", name) }
 }
 
 /// The first field that points to a table, for a message.
@@ -317,32 +355,35 @@ priv fn what_waits(d: Draft, places: Vec<u64>) -> str {
 
 /// Whether something that isn't a new table can have a name. If a reference is waiting for a new table with that name,
 /// nothing else can take it first.
-priv fn check_not_taken(d: Draft, name: str) fails { Error } {
+priv fn check_not_taken(mut d: Draft, name: str) fails { Error } {
     if d.waited_for.lookup_str(name) is .Some(places) { fail clash(.TableTaken, "", name, what_waits(d, places)) }
-    check_free(d.schema, name)?
+    check_free(mut d, name)?
 }
 
-priv fn check_free_field(t: Table, name: str) fails { Error } {
+priv fn check_free_field(t: Table, name: str, mut left: u64) fails { Error } {
     check_name(name)?
+    spend(mut left, 1 + t.fields.len())?
     if name == ROW_ID || t.field_named(name).is_some() { fail about(.FieldTaken, t.name, name) }
 }
 
-priv fn check_free_choice(s: Schema, at: u64, text: str) fails { Error } {
-    for i in 0..s.enums[at].choices.len() {
-        if s.enums[at].choices[i].text == text { fail about(.ChoiceTaken, enum_label(s, s.enums[at]), text) }
-    }
+priv fn check_free_choice(mut d: Draft, at: u64, text: str) fails { Error } {
+    check_choice(text)?
+    let e = d.schema.enums[at]
+    spend(mut d.left, 1 + e.choices.len())?
+    for c in e.choices { if c.text == text { fail about(.ChoiceTaken, enum_label(d.schema, e), text) } }
 }
 
 // Tables and fields.
 
 priv fn create_table(mut d: Draft, table: NewTable) fails { Error } {
     // It only goes through the names once. A request can make thousands of tables in a structure with thousands more.
+    spend(mut d.left, 1 + d.schema.tables.len() + d.schema.enums.len())?
     let at = table_named_at(d.schema, table.name)
     if at == d.schema.tables.len() {
         check_name(table.name)?
         if d.schema.enum_named(table.name).is_some() { fail about(.TableTaken, "", table.name) }
         at = empty_table(mut d, table.name)?
-        name_given(mut d, at)
+        name_given(mut d, at)?
     } else if d.schema.tables[at].version != 0 {
         fail about(.TableTaken, "", table.name)
     }
@@ -350,8 +391,8 @@ priv fn create_table(mut d: Draft, table: NewTable) fails { Error } {
     d.schema.tables[at].checks = table.checks.clone()
     for i in 0..table.fields.len() { add_field(mut d, at, table.fields[i])? }
     for i in 0..table.uniques.len() { add_unique(mut d, at, table.uniques[i])? }
-    if table.ends is .Some(ends) { d.schema.tables[at].ends = .Some(ends_slots(d.schema.tables[at], ends)?) }
-    d.schema.tables[at].named_by = named_slot(d.schema.tables[at], table.named_by)?
+    if table.ends is .Some(ends) { d.schema.tables[at].ends = .Some(ends_slots(d.schema.tables[at], ends, mut d.left)?) }
+    d.schema.tables[at].named_by = named_slot(d.schema.tables[at], table.named_by, mut d.left)?
 }
 
 /// Adds a table with no fields, and gives its place.
@@ -362,23 +403,38 @@ priv fn empty_table(mut d: Draft, name: str) -> u64 fails { Error } {
 }
 
 priv fn drop_table(mut d: Draft, name: str) fails { Error } {
-    let at = find_table(d.schema, name)?
-    for i in 0..d.schema.tables[at].fields.len() {
-        let kind = d.schema.tables[at].fields[i].kind.clone()
-        drop_own_enum(mut d.schema, kind)
-    }
-    d.gone_tables.push(Gone { change: d.at, number: d.schema.tables[at].number, name: name.clone() })
+    let at = find_table(mut d, name)?
+    // The enum types that were written on its fields go with it, all in one go because there can be thousands.
+    spend(mut d.left, d.schema.tables[at].fields.len() + d.schema.enums.len())?
+    let used: std.Set<u32> = std.Set.new()
+    for f in d.schema.tables[at].fields { if f.kind is .Enum(own) { used.insert(own) } }
+    if !used.is_empty() { d.schema.enums.retain { e => e.name.is_some() || !used.contains(e.number) } }
+    let number = d.schema.tables[at].number
+    d.gone_tables.push(Gone { change: d.at, number, name: name.clone() })
     let _ = d.schema.tables.try_remove(at)
+    // This is what takes away the links to it. A field that has them still has to move to another type before
+    // the list ends, and that change isn't to blame for them.
+    for i in 0..d.schema.tables.len() {
+        for j in 0..d.schema.tables[i].fields.len() {
+            spend_numbers(mut d.left, targets_in(d.schema.tables[i].fields[j].kind))?
+            if !points_at(d.schema.tables[i].fields[j].kind, number) { continue }
+            let (table, slot) = (d.schema.tables[i].number, d.schema.tables[i].fields[j].slot)
+            note(mut d, table, .LostTarget { slot, target: number })?
+        }
+    }
 }
+
+/// How many tables a field can point at.
+priv fn targets_in(kind: hemolith.value.FieldType) -> u64 { if kind is .Reference(targets) { targets.len() } else { 0 } }
 
 /// Adds a field in the next slot. It doesn't change the version, because a new table's first one
 /// covers all of its fields.
 priv fn add_field(mut d: Draft, at: u64, field: NewField) fails { Error } {
-    check_free_field(d.schema.tables[at], field.name)?
+    check_free_field(d.schema.tables[at], field.name, mut d.left)?
     let slot = next_slot(mut d.schema.tables[at])?
     let kind = new_kind(mut d, at, slot, field.kind)?
     let table = d.schema.tables[at].name.clone()
-    let default = new_default(d.schema, table, field.name, kind, field.default)?
+    let default = new_default(mut d, table, field.name, kind, field.default)?
     let before: hemolith.value.Value = match default {
         .None => .Missing,
         .Some(.Now) => .Timestamp(d.now),
@@ -400,7 +456,7 @@ priv fn add_field(mut d: Draft, at: u64, field: NewField) fails { Error } {
         on_delete: field.on_delete,
         inverse: field.inverse.clone(),
     })
-    note(mut d, d.schema.tables[at].number, .AddedField(slot))
+    note(mut d, d.schema.tables[at].number, .AddedField(slot))?
 }
 
 /// The type a field in this slot gets, by number. It makes an enum type for a list of choices, and
@@ -417,21 +473,23 @@ priv fn new_kind(mut d: Draft, at: u64, slot: u16, kind: NewType) -> hemolith.va
         .Date => .Date,
         .Time => .Time,
         .Timestamp => .Timestamp,
-        .Choices(choices) => .Enum(add_enum(mut d.schema, .None, choices)?),
+        .Choices(choices) => .Enum(add_enum(mut d, .None, choices)?),
         .Enum(name) => {
-            let e = find_enum(d.schema, .Named(name.clone()))?
+            let e = find_enum(mut d, .Named(name.clone()))?
             .Enum(d.schema.enums[e].number)
         },
         .Reference(names) => {
             let targets: Vec<Target> = []
             let known: Vec<u32> = []
             for i in 0..names.len() {
+                spend(mut d.left, 1 + d.schema.tables.len())?
                 let t = table_named_at(d.schema, names[i])
                 if t < d.schema.tables.len() {
                     targets.push(.Known(d.schema.tables[t].number))
                     known.push(d.schema.tables[t].number)
                 } else {
                     // The table couldn't be made until the type is gone, and nothing waits for that.
+                    spend(mut d.left, d.schema.enums.len())?
                     if d.schema.enum_named(names[i]).is_some() { fail unknown(.UnknownTable, "", names[i], table_names(d.schema)) }
                     targets.push(.Named(names[i].clone()))
                     let place = d.waited_for.ensure_str(names[i], [])
@@ -446,7 +504,7 @@ priv fn new_kind(mut d: Draft, at: u64, slot: u16, kind: NewType) -> hemolith.va
     }
 }
 
-priv fn new_default(s: Schema, table: str, field: str, kind: hemolith.value.FieldType, default: Option<NewDefault>) -> Option<Default> fails { Error } {
+priv fn new_default(mut d: Draft, table: str, field: str, kind: hemolith.value.FieldType, default: Option<NewDefault>) -> Option<Default> fails { Error } {
     match default {
         .None => .None,
         .Some(.Now) => {
@@ -457,12 +515,13 @@ priv fn new_default(s: Schema, table: str, field: str, kind: hemolith.value.Fiel
             if v.is_missing() || kind is .Reference(_) { fail about(.DefaultNotAllowed, table, field) }
             if kind is .Enum(number) {
                 if v is .Text(text) {
-                    let choice = s.choice(number, text) catch { e => fail Error { owner: "$table.$field", ..e } }
+                    if d.schema.enum_type(number) is .Some(e) { spend(mut d.left, 1 + e.choices.len())? }
+                    let choice = d.schema.choice(number, text) catch { e => fail Error { owner: "$table.$field", ..e } }
                     return .Some(.Value(.Enum(choice)))
                 }
                 // It could have been dropped. If the rows that are here already showed it, no later check
                 // would notice.
-                if v is .Enum(choice) && choice.enum_type == number && s.choice_text(choice).is_none() {
+                if v is .Enum(choice) && choice.enum_type == number && d.schema.choice_text(choice).is_none() {
                     fail about(.UnknownChoice, "$table.$field", "${choice.choice}")
                 }
             }
@@ -488,32 +547,41 @@ priv fn written_as(v: hemolith.value.Value, kind: hemolith.value.FieldType) -> h
 }
 
 priv fn drop_field(mut d: Draft, table: str, field: str) fails { Error } {
-    let at = find_table(d.schema, table)?
-    let f = find_field(d.schema.tables[at], field)?
-    if user_of(d.schema.tables[at], f) is .Some(user) { fail clash(.FieldInUse, table, field, user) }
+    let at = find_table(mut d, table)?
+    let f = find_field(d.schema.tables[at], field, mut d.left)?
+    if user_of(d.schema.tables[at], f, mut d.left)? is .Some(user) { fail clash(.FieldInUse, table, field, user) }
     let kind = d.schema.tables[at].fields[f].kind.clone()
-    note(mut d, d.schema.tables[at].number, .DroppedField(d.schema.tables[at].fields[f].slot))
-    drop_own_enum(mut d.schema, kind)
+    note(mut d, d.schema.tables[at].number, .DroppedField(d.schema.tables[at].fields[f].slot))?
+    drop_own_enum(mut d, kind)?
     d.schema.tables[at].fields.try_remove(f)
     next_version(mut d.schema.tables[at])?
 }
 
 /// What still uses a field, in words.
-priv fn user_of(t: Table, at: u64) -> Option<str> {
+priv fn user_of(t: Table, at: u64, mut left: u64) -> Option<str> fails { Error } {
     let slot = t.fields[at].slot
     if t.ends is .Some(ends) {
         let (first, second) = both_ends(ends)
         if slot == first || slot == second { return .Some(ends_text(t, ends)) }
     }
-    for i in 0..t.uniques.len() { if t.uniques[i].fields.contains(slot) { return .Some(unique_text(t, t.uniques[i])) } }
-    for i in 0..t.indexes.len() { if index_uses(t.indexes[i], slot) { return .Some(index_text(t, t.indexes[i])) } }
+    for u in t.uniques {
+        spend(mut left, 1 + u.fields.len())?
+        if u.fields.contains(slot) { return .Some(unique_text(t, u)) }
+    }
+    for x in t.indexes {
+        spend(mut left, 1 + x.fields.len())?
+        if index_uses(x, slot) { return .Some(index_text(t, x)) }
+    }
     if t.named_by == .Some(slot) { return .Some("named by ${t.fields[at].name}") }
-    check_using(t, t.fields[at].name)
+    check_using(t, t.fields[at].name, mut left)?
 }
 
 /// The first check with this name in it. See `conditions.blood` for what that does and doesn't mean.
-priv fn check_using(t: Table, field: str) -> Option<str> {
-    for i in 0..t.checks.len() { if mentions(t.checks[i].text, field) { return .Some(check_text(t.checks[i])) } }
+priv fn check_using(t: Table, field: str, mut left: u64) -> Option<str> fails { Error } {
+    for k in t.checks {
+        spend_text(mut left, k.text)?
+        if mentions(k.text, field) { return .Some(check_text(k)) }
+    }
     .None
 }
 
@@ -528,8 +596,8 @@ priv fn index_uses(index: Index, slot: u16) -> bool {
 /// types, the field moves to a new slot. The old slot is never used again, so a row that hasn't been
 /// rewritten can't have its old bytes read as the new type.
 priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewType) fails { Error } {
-    let at = find_table(d.schema, table)?
-    let f = find_field(d.schema.tables[at], field)?
+    let at = find_table(mut d, table)?
+    let f = find_field(d.schema.tables[at], field, mut d.left)?
     let from = d.schema.tables[at].fields[f].slot
     let number = d.schema.tables[at].number
     // The rows have what the old schema says is in a slot. Two moves in one list would need a type
@@ -542,19 +610,23 @@ priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewTyp
     if try_in_place(mut d, at, f, kind)? { return }
     let was = d.schema.tables[at].fields[f].kind.clone()
     let to = next_slot(mut d.schema.tables[at])?
-    if kind is .Reference(names) { for i in 0..names.len() { find_table(d.schema, names[i])? } }
+    if kind is .Reference(names) { for i in 0..names.len() { find_table(mut d, names[i])? } }
     let made = new_kind(mut d, at, to, kind)?
     if !can_convert(was, made) { fail about(.CannotConvert, table, field) }
     // Matched here and now, because the next change could rename a choice.
     let choices: Vec<ChoiceMove> = []
     if was is .Enum(before) {
         if made is .Enum(after) {
-            choices = match_choices(choices_of(d, before), choices_of(d, after))
-            check_none_lost(d, at, field, choices_of(d, before), choices_of(d, after))?
+            let own = choices_of(mut d, before)?
+            let new = choices_of(mut d, after)?
+            choices = match_choices(own, new)
+            check_none_lost(mut d, at, field, own, choices)?
         }
     }
-    let default = moved_default(d, choices, table, field, d.schema.tables[at].fields[f].default, made)?
-    drop_own_enum(mut d.schema, was)
+    spend(mut d.left, targets_in(was))?
+    let targets: Vec<u32> = if was is .Reference(all) { [x for x in all if d.schema.table(x).is_some()] } else { [] }
+    let default = moved_default(mut d, choices, table, field, d.schema.tables[at].fields[f].default.clone(), made)?
+    drop_own_enum(mut d, was)?
     d.schema.tables[at].fields[f].slot = to
     d.schema.tables[at].fields[f].kind = made
     d.schema.tables[at].fields[f].default = default
@@ -562,7 +634,7 @@ priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewTyp
     d.schema.tables[at].fields[f].before = .Missing
     move_slot(mut d, at, f, from, to)?
     next_version(mut d.schema.tables[at])?
-    note(mut d, number, .Moved { from, to, choices })
+    note(mut d, number, .Moved { from, to, choices, targets })?
 }
 
 /// Makes the change without touching the bytes of any row, if that's possible.
@@ -580,7 +652,7 @@ priv fn try_in_place(mut d: Draft, at: u64, f: u64, kind: NewType) -> bool fails
         .Timestamp => was is .Timestamp,
         .Decimal(places) => was == .Decimal(places),
         .Enum(name) => {
-            let e = find_enum(d.schema, .Named(name.clone()))?
+            let e = find_enum(mut d, .Named(name.clone()))?
             was == .Enum(d.schema.enums[e].number)
         },
         .Choices(choices) => edit_choices(mut d, was, choices)?,
@@ -588,7 +660,7 @@ priv fn try_in_place(mut d: Draft, at: u64, f: u64, kind: NewType) -> bool fails
             let .Reference(targets) = was else { return false }
             let numbers: Vec<u32> = []
             for i in 0..names.len() {
-                let t = find_table(d.schema, names[i])?
+                let t = find_table(mut d, names[i])?
                 numbers.push(d.schema.tables[t].number)
             }
             if numbers == targets { return true }
@@ -597,7 +669,12 @@ priv fn try_in_place(mut d: Draft, at: u64, f: u64, kind: NewType) -> bool fails
             if targets.len() < 2 || numbers.len() < 2 { return false }
             let table = d.schema.tables[at].number
             let slot = d.schema.tables[at].fields[f].slot
-            for i in 0..targets.len() { if !numbers.contains(targets[i]) { note(mut d, table, .LostTarget { slot, target: targets[i] }) } }
+            spend(mut d.left, targets.len() + numbers.len())?
+            let kept = set_of(numbers)
+            for target in targets {
+                // A table that's been dropped was lost back then.
+                if !kept.contains(target) && d.schema.table(target).is_some() { note(mut d, table, .LostTarget { slot, target })? }
+            }
             d.schema.tables[at].fields[f].kind = .Reference(numbers)
             true
         },
@@ -614,6 +691,7 @@ priv fn edit_choices(mut d: Draft, was: hemolith.value.FieldType, choices: Vec<s
     let kept: u64 = 0
     let after: u64 = 0
     for i in 0..choices.len() {
+        spend(mut d.left, 1 + d.schema.enums[e].choices.len())?
         for j in 0..d.schema.enums[e].choices.len() {
             if d.schema.enums[e].choices[j].text != choices[i] { continue }
             if j < after || kept < i { return false }
@@ -624,9 +702,10 @@ priv fn edit_choices(mut d: Draft, was: hemolith.value.FieldType, choices: Vec<s
     if kept == 0 { return false }
     let going: Vec<str> = []
     for j in 0..d.schema.enums[e].choices.len() {
+        spend(mut d.left, 1 + choices.len())?
         if !choices.contains(d.schema.enums[e].choices[j].text) { going.push(d.schema.enums[e].choices[j].text.clone()) }
     }
-    for i in kept..choices.len() { add_choice(mut d.schema, e, choices[i])? }
+    for i in kept..choices.len() { add_choice(mut d, e, choices[i])? }
     for i in 0..going.len() { drop_choice(mut d, e, going[i])? }
     true
 }
@@ -644,23 +723,30 @@ priv fn can_convert(from: hemolith.value.FieldType, to: hemolith.value.FieldType
 }
 
 /// The choices of an enum type as they are now, or as they were when it was dropped.
-priv fn choices_of(d: Draft, number: u32) -> Vec<Choice> {
-    if d.schema.enum_type(number) is .Some(e) { return e.choices.clone() }
-    for i in 0..d.gone_enums.len() { if d.gone_enums[i].number == number { return d.gone_enums[i].choices.clone() } }
-    []
+priv fn choices_of(mut d: Draft, number: u32) -> Vec<Choice> fails { Error } {
+    spend(mut d.left, 1 + d.gone_enums.len())?
+    let found: Vec<Choice> = []
+    if d.schema.enum_type(number) is .Some(e) {
+        spend(mut d.left, e.choices.len() * UNITS_PER_CHOICE)?
+        found = e.choices.clone()
+    } else if (d.gone_enums.find_index { gone => gone.number == number }) is .Some(at) {
+        spend(mut d.left, d.gone_enums[at].choices.len() * UNITS_PER_CHOICE)?
+        found = d.gone_enums[at].choices.clone()
+    }
+    found
 }
 
 /// The same default in the field's new type. A choice goes where the rows that have it go.
-priv fn moved_default(d: Draft, choices: Vec<ChoiceMove>, table: str, field: str, default: Option<Default>, kind: hemolith.value.FieldType) -> Option<Default> fails { Error } {
+priv fn moved_default(mut d: Draft, choices: Vec<ChoiceMove>, table: str, field: str, default: Option<Default>, kind: hemolith.value.FieldType) -> Option<Default> fails { Error } {
     let .Some(.Value(v)) = default else { return .None }
     if v is .Enum(choice) {
         let .Enum(after) = kind else { fail about(.CannotConvert, table, field) }
+        spend(mut d.left, choices.len())?
         for m in choices { if m.from == choice.choice { return .Some(.Value(.Enum(hemolith.value.EnumChoice { enum_type: after, choice: m.to }))) } }
-        let texts: Vec<str> = []
-        for each in choices_of(d, after) { texts.push(each.text.clone()) }
         let missing: str = ""
-        for each in choices_of(d, choice.enum_type) { if each.number == choice.choice { missing = each.text.clone() } }
-        fail unknown(.UnknownChoice, "$table.$field", missing, texts)
+        for each in choices_of(mut d, choice.enum_type)? { if each.number == choice.choice { missing = each.text.clone() } }
+        // The same as when only that choice is dropped.
+        fail clash(.ChoiceInUse, "$table.$field", missing, "the default for $table.$field")
     }
     let fitted = hemolith.value.fit(v, kind) catch { e => fail bad_default(e.kind, kind, table, field) }
     .Some(.Value(fitted))
@@ -674,6 +760,7 @@ priv fn move_slot(mut d: Draft, at: u64, f: u64, from: u16, to: u16) fails { Err
         d.schema.tables[at].fields[f].index = .Some(number)
     }
     for i in 0..d.schema.tables[at].uniques.len() {
+        spend(mut d.left, 1 + d.schema.tables[at].uniques[i].fields.len())?
         if !d.schema.tables[at].uniques[i].fields.contains(from) { continue }
         let number = next_number(mut d)?
         d.schema.tables[at].uniques[i].number = number
@@ -682,6 +769,7 @@ priv fn move_slot(mut d: Draft, at: u64, f: u64, from: u16, to: u16) fails { Err
         }
     }
     for i in 0..d.schema.tables[at].indexes.len() {
+        spend(mut d.left, 1 + d.schema.tables[at].indexes[i].fields.len())?
         if !index_uses(d.schema.tables[at].indexes[i], from) { continue }
         let number = next_number(mut d)?
         d.schema.tables[at].indexes[i].number = number
@@ -702,14 +790,16 @@ priv fn moved(slot: u16, from: u16, to: u16) -> u16 { if slot == from { to } els
 // Rules, indexes and ends.
 
 priv fn add_unique(mut d: Draft, at: u64, unique: NewUnique) fails { Error } {
-    let fields = find_slots(d.schema.tables[at], unique.fields)?
+    let fields = find_slots(d.schema.tables[at], unique.fields, mut d.left)?
     let number = next_number(mut d)?
     d.schema.tables[at].uniques.push(Unique { number, name: unique.name.clone(), fields })
 }
 
 /// Rows don't have to fit a check that's gone again. If the table had the same check twice, it
 /// doesn't matter which note goes: rows fit the one that was there all along.
-priv fn forget_check(mut d: Draft, table: u32, check: Check) {
+priv fn forget_check(mut d: Draft, table: u32, check: Check) fails { Error } {
+    // Each is about twice as big as what the others look at.
+    spend(mut d.left, 1 + 2 * d.notes.len())?
     for i in 0..d.notes.len() {
         if d.notes[i].table != table { continue }
         if d.notes[i].what is .AddedCheck(own) {
@@ -722,18 +812,20 @@ priv fn forget_check(mut d: Draft, table: u32, check: Check) {
 }
 
 /// Gives back the check, if it was one.
-priv fn drop_rule(mut t: Table, rule: RuleName) -> Option<Check> fails { Error } {
+priv fn drop_rule(mut t: Table, rule: RuleName, mut left: u64) -> Option<Check> fails { Error } {
     let names: Vec<str> = []
+    spend(mut left, 1 + t.uniques.len() + t.checks.len())?
     match rule {
         .Named(wanted) => {
+            let named: Option<str> = .Some(wanted.clone())
             for i in 0..t.uniques.len() {
-                if t.uniques[i].name == .Some(wanted.clone()) {
+                if t.uniques[i].name == named {
                     let _ = t.uniques.try_remove(i)
                     return .None
                 }
             }
             for i in 0..t.checks.len() {
-                if t.checks[i].name == .Some(wanted.clone()) {
+                if t.checks[i].name == named {
                     return t.checks.try_remove(i)
                 }
             }
@@ -742,9 +834,10 @@ priv fn drop_rule(mut t: Table, rule: RuleName) -> Option<Check> fails { Error }
             fail unknown(.UnknownRule, t.name, wanted, names)
         },
         .Unique(fields) => {
-            let slots = find_slots(t, fields)?
+            let slots = find_slots(t, fields, mut left)?
             slots.sort()
             for i in 0..t.uniques.len() {
+                spend(mut left, UNITS_PER_CHOICE + t.uniques[i].fields.len())?
                 let own = t.uniques[i].fields.clone()
                 own.sort()
                 if own == slots {
@@ -756,6 +849,7 @@ priv fn drop_rule(mut t: Table, rule: RuleName) -> Option<Check> fails { Error }
         },
         .Check(text) => {
             for i in 0..t.checks.len() {
+                if t.checks[i].text.len() == text.len() { spend_text(mut left, text)? }
                 if t.checks[i].text == text {
                     return t.checks.try_remove(i)
                 }
@@ -765,46 +859,50 @@ priv fn drop_rule(mut t: Table, rule: RuleName) -> Option<Check> fails { Error }
     }
 }
 
-priv fn drop_index(mut s: Schema, name: IndexName) fails { Error } {
+priv fn drop_index(mut d: Draft, name: IndexName) fails { Error } {
     match name {
         .Named(wanted) => {
-            for i in 0..s.tables.len() {
-                for j in 0..s.tables[i].indexes.len() {
-                    if s.tables[i].indexes[j].name == .Some(wanted.clone()) {
-                        s.tables[i].indexes.try_remove(j)
+            let named: Option<str> = .Some(wanted.clone())
+            for i in 0..d.schema.tables.len() {
+                spend(mut d.left, 1 + d.schema.tables[i].indexes.len())?
+                for j in 0..d.schema.tables[i].indexes.len() {
+                    if d.schema.tables[i].indexes[j].name == named {
+                        d.schema.tables[i].indexes.try_remove(j)
                         return
                     }
                 }
             }
             let names: Vec<str> = []
-            for i in 0..s.tables.len() {
-                for j in 0..s.tables[i].indexes.len() { if s.tables[i].indexes[j].name is .Some(own) { names.push(own.clone()) } }
-            }
+            for t in d.schema.tables { for x in t.indexes { if x.name is .Some(own) { names.push(own.clone()) } } }
             fail unknown(.UnknownIndex, "", wanted, names)
         },
         .On { table, fields } => {
-            let at = find_table(s, table)?
-            let wanted = index_fields(s.tables[at], fields)?
-            for i in 0..s.tables[at].indexes.len() {
-                if s.tables[at].indexes[i].fields == wanted {
-                    s.tables[at].indexes.try_remove(i)
+            let at = find_table(mut d, table)?
+            let wanted = index_fields(d.schema.tables[at], fields, mut d.left)?
+            // It looks at the ones before it, and the ones after it move up.
+            spend(mut d.left, 1 + d.schema.tables[at].indexes.len())?
+            for i in 0..d.schema.tables[at].indexes.len() {
+                if d.schema.tables[at].indexes[i].fields.len() != wanted.len() { continue }
+                spend(mut d.left, wanted.len())?
+                if d.schema.tables[at].indexes[i].fields == wanted {
+                    d.schema.tables[at].indexes.try_remove(i)
                     return
                 }
             }
-            fail about(.UnknownIndex, "", index_text(s.tables[at], Index { number: 0, name: .None, fields: wanted }))
+            fail about(.UnknownIndex, "", index_text(d.schema.tables[at], Index { number: 0, name: .None, fields: wanted }))
         },
     }
 }
 
-priv fn ends_slots(t: Table, ends: NewEnds) -> Ends fails { Error } {
+priv fn ends_slots(t: Table, ends: NewEnds, mut left: u64) -> Ends fails { Error } {
     match ends {
         .From { start, end } => {
-            let first = find_slot(t, start)?
-            .From { start: first, end: find_slot(t, end)? }
+            let first = find_slot(t, start, mut left)?
+            .From { start: first, end: find_slot(t, end, mut left)? }
         },
         .Between { a, b, inverse } => {
-            let first = find_slot(t, a)?
-            .Between { a: first, b: find_slot(t, b)?, inverse: inverse.clone() }
+            let first = find_slot(t, a, mut left)?
+            .Between { a: first, b: find_slot(t, b, mut left)?, inverse: inverse.clone() }
         },
     }
 }
@@ -812,11 +910,12 @@ priv fn ends_slots(t: Table, ends: NewEnds) -> Ends fails { Error } {
 /// Changes no rows. But if the link starts or stops going both ways, a unique rule on both ends
 /// starts or stops treating "Ana, Ben" and "Ben, Ana" as the same. Its index has to be built again.
 priv fn set_ends(mut d: Draft, table: str, ends: Option<NewEnds>) fails { Error } {
-    let at = find_table(d.schema, table)?
+    let at = find_table(mut d, table)?
     let was: Vec<Option<(u64, u64)>> = []
+    for u in d.schema.tables[at].uniques { spend(mut d.left, 2 + 2 * u.fields.len())? }
     for i in 0..d.schema.tables[at].uniques.len() { was.push(d.schema.tables[at].either_way(d.schema.tables[at].uniques[i])) }
     d.schema.tables[at].ends = match ends {
-        .Some(new) => .Some(ends_slots(d.schema.tables[at], new)?),
+        .Some(new) => .Some(ends_slots(d.schema.tables[at], new, mut d.left)?),
         .None => .None,
     }
     for i in 0..was.len() {
@@ -830,30 +929,31 @@ priv fn set_ends(mut d: Draft, table: str, ends: Option<NewEnds>) fails { Error 
 // Enum types.
 
 /// Gives back the type's number.
-priv fn add_enum(mut s: Schema, move name: Option<str>, choices: Vec<str>) -> u32 fails { Error } {
-    let number = s.next_enum
+priv fn add_enum(mut d: Draft, move name: Option<str>, choices: Vec<str>) -> u32 fails { Error } {
+    let number = d.schema.next_enum
     if number == u32.MAX { fail about(.NumbersRanOut, "", "") }
-    s.next_enum = number + 1
-    let at = s.enums.len()
-    s.enums.push(EnumType { number, name, choices: [], next_choice: 0 })
-    for i in 0..choices.len() { add_choice(mut s, at, choices[i])? }
+    d.schema.next_enum = number + 1
+    let at = d.schema.enums.len()
+    d.schema.enums.push(EnumType { number, name, choices: [], next_choice: 0 })
+    for i in 0..choices.len() { add_choice(mut d, at, choices[i])? }
     number
 }
 
-priv fn add_choice(mut s: Schema, at: u64, text: str) fails { Error } {
-    check_free_choice(s, at, text)?
-    let number = s.enums[at].next_choice
+priv fn add_choice(mut d: Draft, at: u64, text: str) fails { Error } {
+    check_free_choice(mut d, at, text)?
+    let number = d.schema.enums[at].next_choice
     if number == u16.MAX { fail about(.NumbersRanOut, "", "") }
-    s.enums[at].next_choice = number + 1
-    s.enums[at].choices.push(Choice { number, text: text.clone() })
+    d.schema.enums[at].next_choice = number + 1
+    d.schema.enums[at].choices.push(Choice { number, text: text.clone() })
 }
 
 priv fn drop_choice(mut d: Draft, at: u64, text: str) fails { Error } {
-    let c = find_choice(d.schema, at, text)?
-    check_not_quoted(d.schema, at, text)?
+    let c = find_choice(mut d, at, text)?
+    check_not_quoted(mut d, at, text)?
     let number = d.schema.enums[at].number
     let gone = hemolith.value.EnumChoice { enum_type: number, choice: d.schema.enums[at].choices[c].number }
     for i in 0..d.schema.tables.len() {
+        spend(mut d.left, 1 + d.schema.tables[i].fields.len())?
         for j in 0..d.schema.tables[i].fields.len() {
             if d.schema.tables[i].fields[j].default is .Some(.Value(v)) {
                 if v.is_same(.Enum(gone)) {
@@ -866,7 +966,7 @@ priv fn drop_choice(mut d: Draft, at: u64, text: str) fails { Error } {
             // would turn the choice into a missing value without anyone being told.
         }
     }
-    note(mut d, 0, .DroppedChoice(gone))
+    note(mut d, 0, .DroppedChoice(gone))?
     let _ = d.schema.enums[at].choices.try_remove(c)
 }
 
@@ -876,45 +976,57 @@ priv fn drop_choice(mut d: Draft, at: u64, text: str) fails { Error } {
 /// A check is saved as text. If `sent` became `gone` and `open` then became `sent`, a check on `sent`
 /// would mean the other one, and nobody would be told. A text that only looks like the choice is
 /// refused too, because we can't tell them apart.
-priv fn check_not_quoted(s: Schema, at: u64, choice: str) fails { Error } {
-    let kind: hemolith.value.FieldType = .Enum(s.enums[at].number)
-    for i in 0..s.tables.len() {
-        let uses = false
-        for j in 0..s.tables[i].fields.len() { if s.tables[i].fields[j].kind == kind { uses = true } }
-        if uses { check_table_not_quoting(s.tables[i], enum_label(s, s.enums[at]), choice)? }
+priv fn check_not_quoted(mut d: Draft, at: u64, choice: str) fails { Error } {
+    let kind: hemolith.value.FieldType = .Enum(d.schema.enums[at].number)
+    let written = as_written(choice)
+    for t in d.schema.tables {
+        spend(mut d.left, 1 + t.fields.len())?
+        if !(t.fields.any { f => f.kind == kind }) { continue }
+        if check_quoting(t, written, mut d.left)? is .Some(check) { fail clash(.ChoiceInCheck, enum_label(d.schema, d.schema.enums[at]), choice, check) }
     }
 }
 
-priv fn check_table_not_quoting(t: Table, owner: str, choice: str) fails { Error } {
-    for i in 0..t.checks.len() {
-        if quotes(t.checks[i].text, choice) { fail clash(.ChoiceInCheck, owner, choice, "${t.name}'s ${check_text(t.checks[i])}") }
+/// The first check of a table with this choice in quotes, in words. `written` is from [[as_written]].
+priv fn check_quoting(t: Table, written: str, mut left: u64) -> Option<str> fails { Error } {
+    for k in t.checks {
+        spend_text(mut left, k.text)?
+        if quotes(k.text, written) { return .Some("${t.name}'s ${check_text(k)}") }
     }
+    .None
 }
 
-/// The same for a field that's getting another enum type, which might not have every choice.
-priv fn check_none_lost(d: Draft, at: u64, field: str, before: Vec<Choice>, after: Vec<Choice>) fails { Error } {
-    let t = d.schema.tables[at]
-    for i in 0..before.len() {
-        let kept = false
-        for j in 0..after.len() { if after[j].text == before[i].text { kept = true } }
-        if !kept { check_table_not_quoting(t, "${t.name}.$field", before[i].text)? }
+/// The same for a field that's getting another enum type, which might not have every choice. `kept` has the ones that it does have, in
+/// the order of `before`.
+priv fn check_none_lost(mut d: Draft, at: u64, field: str, before: Vec<Choice>, kept: Vec<ChoiceMove>) fails { Error } {
+    if d.schema.tables[at].checks.is_empty() { return }
+    let next: u64 = 0
+    for choice in before {
+        if next < kept.len() && kept[next].from == choice.number {
+            next += 1
+        } else if check_quoting(d.schema.tables[at], as_written(choice.text), mut d.left)? is .Some(check) {
+            fail clash(.ChoiceInCheck, "${d.schema.tables[at].name}.$field", choice.text, check)
+        }
     }
 }
 
 /// Drops the enum type of a field that's going, if the type was written on the field.
-priv fn drop_own_enum(mut s: Schema, kind: hemolith.value.FieldType) {
+priv fn drop_own_enum(mut d: Draft, kind: hemolith.value.FieldType) fails { Error } {
     let .Enum(number) = kind else { return }
-    let at = enum_at(s, number)
-    if at < s.enums.len() && s.enums[at].name.is_none() { let _ = s.enums.try_remove(at) }
+    let at = enum_at(d.schema, number)
+    if at == d.schema.enums.len() || d.schema.enums[at].name.is_some() { return }
+    // The ones after it all move up.
+    spend(mut d.left, d.schema.enums.len() - at)?
+    let _ = d.schema.enums.try_remove(at)
 }
 
 // When the list ends.
 
 /// Points every reference that was waiting for this table's name at it.
-priv fn name_given(mut d: Draft, at: u64) {
+priv fn name_given(mut d: Draft, at: u64) fails { Error } {
     let number = d.schema.tables[at].number
     let .Some(places) = d.waited_for.remove(d.schema.tables[at].name) else { return }
     for place in places {
+        spend(mut d.left, 1 + d.waiting[place].targets.len())?
         for j in 0..d.waiting[place].targets.len() {
             if d.waiting[place].targets[j] is .Named(name) && name == d.schema.tables[at].name { d.waiting[place].targets[j] = .Known(number) }
         }
@@ -934,6 +1046,7 @@ priv fn find_waiting(mut d: Draft) fails { Error } {
         }
         let t = table_at(d.schema, d.waiting[i].table)
         if t == d.schema.tables.len() { continue }
+        spend(mut d.left, 1 + d.schema.tables[t].fields.len())?
         let f = slot_at(d.schema.tables[t], d.waiting[i].slot)
         if f == d.schema.tables[t].fields.len() { continue }
         d.schema.tables[t].fields[f].kind = .Reference(numbers)
@@ -941,16 +1054,18 @@ priv fn find_waiting(mut d: Draft) fails { Error } {
 }
 
 /// Refuses to drop a table or a type that something still uses.
-priv fn check_gone(d: Draft) fails { Error } {
+priv fn check_gone(mut d: Draft) fails { Error } {
     if d.gone_tables.is_empty() && d.gone_enums.is_empty() { return }
     for i in 0..d.schema.tables.len() {
         for j in 0..d.schema.tables[i].fields.len() {
             let f = d.schema.tables[i].fields[j]
             for gone in d.gone_tables {
+                spend_numbers(mut d.left, targets_in(f.kind))?
                 if points_at(f.kind, gone.number) {
                     fail at_change(clash(.TableInUse, "", gone.name, "${d.schema.tables[i].name}.${f.name}"), gone.change)
                 }
             }
+            spend(mut d.left, d.gone_enums.len())?
             for gone in d.gone_enums {
                 if f.kind == .Enum(gone.number) {
                     fail at_change(clash(.TypeInUse, "", gone.name, "${d.schema.tables[i].name}.${f.name}"), gone.change)

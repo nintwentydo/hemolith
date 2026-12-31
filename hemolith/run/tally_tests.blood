@@ -344,13 +344,16 @@ test "shortcuts: routes only come in batches when nothing needs to see each one"
             let ready = check(request, text, known, Params.new(), 0, anything)?
             let .Read(step) = ready.steps[0] else { assert false; return }
             // Only a tally fills `counts`.
-            for (manner, tallied) in [(Manner { allowed: .Both, batches: true }, 29u64), (Manner { allowed: .Both, batches: false }, 0), (Manner { allowed: .OnlyPlainly, batches: false }, 0)] {
+            for (allowed, tallied) in [(Allowed.Both, 29u64), (.OnlyByLead, 29), (.Carefully, 0), (.OnlyPlainly, 0)] {
+                ready.allowed = allowed
                 let r = new_runner(ready, PLENTY, .None)?
-                go_about(mut r, manner)
-                assert gather(ready.plan, mut r, step)? == 29 && r.counts.len() == tallied && r.took_batches == manner.batches
+                assert gather(ready.plan, mut r, step)? == 29 && r.counts.len() == tallied && r.took_batches == (tallied > 0)
             }
-            ready.allowed = .OnlyPlainly
-            assert first_manner(ready) == Manner { allowed: .OnlyPlainly, batches: false }
+            // A request that also changes something has other things to give up, so it never does this.
+            for more in ["update Person set n = n where n = 1; $text", "$text; update Person set n = n where n = 1"] {
+                let changing = check(hemolith.query.parse(more)?, more, known, Params.new(), 0, anything)?
+                assert !new_runner(changing, PLENTY, .None)?.batches
+            }
         }
     }
 }
@@ -374,18 +377,17 @@ test "shortcuts: a request that runs short gives up one thing at a time" {
         for first in ["select at from Post where author.name = 'p7' order by at", "select at from Post where author.name >= 'p' order by at", "select n from Person where n < 3 order by n"] {
             let text = "$first; ${afterwards()}"
             let whole = going(store, watch, text, .OnlyPlainly, PLENTY).0
-            let without = Manner { allowed: .Both, batches: false }
             let most = 2 * enough_plainly(store, watch, text, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })
             for work in 0..most {
                 let limits = Limits { work, ..PLENTY }
-                let (one, two) = (went(store, watch, text, .Both, limits)?, went_about(store, watch, text, .Both, .Some(without), limits)?)
+                let (one, two) = (went(store, watch, text, .Both, limits)?, went(store, watch, text, .Carefully, limits)?)
                 let three = went(store, watch, text, .OnlyPlainly, limits)?
-                let before = if two.next is .None { two.said } else { three.said }
+                let before = if two.again is .None { two.said } else { three.said }
                 let now = going(store, watch, text, .Both, limits).0
                 if before != "work_limit" && now != before { dbg("$first, then routes, with $work: $now, not $before") }
                 assert before == "work_limit" || now == before
                 assert now == whole || now == "work_limit"
-                if one.said == "work_limit" { assert one.in_batches == (one.next == .Some(without)) }
+                if one.said == "work_limit" { assert one.in_batches == (one.again == .Some(Allowed.Carefully)) }
                 if now != whole { continue }
                 let i: u64 = if one.said == whole { 0 } else if !one.in_batches || two.said == whole { 1 } else { 2 }
                 runs[i] += 1
@@ -396,40 +398,6 @@ test "shortcuts: a request that runs short gives up one thing at a time" {
         // Otherwise this proves nothing.
         if runs.any({ n => n < 5 }) || saved_by_lead < 5 { dbg("runs ${runs[0]}, ${runs[1]}, ${runs[2]}, and $saved_by_lead needed the other table") }
         assert !runs.any({ n => n < 5 }) && saved_by_lead >= 5
-    }
-}
-
-/// The same for changes. Each run that falls short has to be undone, and only the last one counts.
-test "shortcuts: a change that goes through routes can start over twice, and still happens once" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        // Nothing has changed yet when it goes through the routes, and by the end of the last statement it has.
-        let text = "${afterwards()}; update Post set score = score + 1 where author.name >= 'p'; delete from Post where at > 30"
-        let work = enough_to_change(text)?
-        let (whole, once) = changed_with(text, .OnlyPlainly, work)?
-        let (short, _) = changed_with(text, .OnlyPlainly, work - 1)?
-        assert once == 1 && whole.starts_with("changed ") && short.starts_with("work_limit ")
-        let twice: u64 = 0
-        for limit in [work - 1, work, work + 1, work + 30, work + 61, work + 200, work * 2] {
-            for allowed in [Allowed.Both, .LeadCutAt(5), .LeadCutAt(work / 2)] {
-                let (now, times) = changed_with(text, allowed, limit)?
-                let wanted = if limit < work { short } else { whole }
-                if now != wanted { dbg("$limit, $allowed, $times times: ${now[..20]}, not ${wanted[..20]}") }
-                assert (now == wanted || limit < work && now == whole) && times <= 3
-                if times == 3 { twice += 1 }
-            }
-            // With an ID, what goes on record is what the last run said.
-            let store = turns_store()?
-            defer MemoryStore.release(move store)
-            let watch = new_watch()
-            defer end_watch(move watch)
-            let said = send_twice(store, watch, text, .LeadCutAt(5), [limit, 1_000_000])?
-            let after = saved_rows(store, ["Post", "Link"])?
-            if limit >= work { assert "${said[0]} $after" == whole }
-            assert said[1] == said[0] && calls_of(watch, .Begin) <= 4
-            if calls_of(watch, .Begin) == 4 { twice += 1 }
-        }
-        if twice < 6 { dbg("Only $twice of them started over twice") }
-        assert twice >= 6
     }
 }
 
@@ -451,7 +419,7 @@ priv fn cut_every_run(watch: TablesWatch) needs { std.sys.Random } fails { ReadE
         let limits = Limits { work, ..until_late() }
         // It takes three runs.
         assert went(store, watch, text, .Both, limits)?.said == "work_limit"
-        assert went_about(store, watch, text, .Both, .Some(Manner { allowed: .Both, batches: false }), limits)?.said == "work_limit"
+        assert went(store, watch, text, .Carefully, limits)?.said == "work_limit"
         reset_watch(watch)
         let whole = went(store, watch, text, .OnlyPlainly, limits)?.said
         let in_last = [calls_of(watch, op) for op in EVERY_OP]

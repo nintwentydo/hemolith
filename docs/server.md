@@ -20,7 +20,14 @@ Stop the server before you run any of the others. While it's running, you can ma
 
 The folder's name and any name you give have to be UTF-8, without the character U+FFFD. If a database's name has a line break in it, the list shows that as `\u{a}`.
 
-To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. If something takes longer, such as a disk that doesn't answer, the log says what it's waiting for. Soon after that the server ends anyway, with 1. That's [the same as after a crash](#after-a-crash): what was saved is safe. With systemd, set `TimeoutStopSec=60`, or more if you have over 20 databases.
+To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. Then it moves what's in the logs into the databases' own files, so that the next start is quicker, closes everything and ends with 0.
+
+**The last line of its log is `Stopped` if all went well.** Otherwise the last line says what went wrong, and the server ends with 1. Nothing comes after it. If the last line is something else, the server hasn't ended yet, it was killed, or whatever takes its log was too slow for the end of it.
+
+- **If you're in a hurry,** send `SIGTERM` a second time. The server gives up on running requests, and doesn't begin to tidy up another database. You lose nothing, and only the next start takes longer.
+- **If a long read or a disk holds it up,** it doesn't wait for ever. About 5 seconds after those 10 it ends with 1, and its log says what it was waiting for. If a disk hangs while the databases close, that takes about 20 seconds, and one more for each database. If the log itself goes to a disk that hangs, the server ends with 1 before it has closed its databases, and the next start has more to read back. It's as safe as [a crash](#after-a-crash).
+- **If a disk has failed,** and the server couldn't close a database properly, its last line says which one, and it ends with 1. Everything that was answered as saved is safe, but some of the latest changes may only be in that database's log files. Keep all its files together, and don't change or remove any of them until the server has started again. Otherwise the newest changes can be gone [without a word](differences.md#known-faults). You can copy the whole folder.
+- **A service manager has to allow for that.** With systemd and up to 20 databases, `TimeoutStopSec=60` is enough. If you've raised `stop_time_ms`, add as much to that.
 
 ## Settings
 
@@ -33,7 +40,7 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `time_limit_ms` | `30 seconds` | How long a request gets if it doesn't say |
 | `max_time_limit_ms` | `10 minutes` | The longest a request can ask for |
 | `connections` | `200` | Connections at once |
-| `running` | `64` | Requests running at once. Others wait a second for a turn, and then get `too_busy`. |
+| `running` | `86` | Requests running at once. One database can have three quarters of them, so one whose disk hangs can't stop the others. The rest wait a second for a turn, and then get `too_busy`. |
 | `memory_mb` | `128 MB` | The most memory that **one request** can use to work out its answer. It isn't a limit for the whole server. See [memory](#memory). |
 | `work` | `1000000000` | The most work that one request can do. Each row, link or index entry it reads counts as one. |
 | `rows` | `10000000` | The most rows in one answer |
@@ -48,7 +55,7 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 **If long loads keep stopping, try `log_mb=256`.** Every change goes to the database's log first. When the log is full, the server moves what's in it to the data file. If changes come in faster than that, they have to wait. A bigger log puts that off, and costs this:
 
 - **Disk space.** The log can take up to four times `log_mb` for each database, and its files never get shorter.
-- **Time to start after a crash.** The server goes through the whole log before it listens.
+- **Time to start after a crash.** The server goes through the whole log of a database before it can be used.
 
 `hemolith/program/README.md` says what was measured.
 
@@ -58,9 +65,9 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 
 A cache usually takes its memory as it fills, but plan for all of them to be full.
 
-To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Checking a very big request before it runs can take hundreds of MB more. Answers over 1 MB that clients read slowly can take another 256 MB between them (`max_answers_bytes`). Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
+To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and nothing counts them together. With 86 at once, that could be 11 GB if they all took the most they can. With `running=64` it would be 8 GB. Each can take more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Checking a very big request before it runs can take hundreds of MB more. Answers over 1 MB that clients read slowly can take another 256 MB between them (`max_answers_bytes`). Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
 
-If all the caches together could take more than the computer or the container has, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. It doesn't notice a limit that's set on a systemd service, such as `MemoryMax`.
+If all the caches together could take more than there is, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. A limit counts too, such as a container's, or `MemoryMax` on a systemd service or on a group around it. When the server reaches it, Linux ends the server on the spot. That's like any other [crash](#after-a-crash).
 
 ## Open files
 
@@ -72,7 +79,7 @@ A new database takes about 50 MB, even when it's empty. Most of that is two log 
 
 When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
 
-Make room on the disk then. A little space is kept back for requests that only delete, so a small delete may still work, but a big one can be refused as well, and so can dropping a table.
+Make room on the disk then. A little space is kept back for requests that only delete rows or drop things. So a small one may still work, but a big one can be refused as well.
 
 Deleting rows makes room for new ones in the same database. It doesn't make the files smaller.
 
@@ -103,13 +110,13 @@ Request 2 to /query is 17 s past its time limit. It has been in Database.run for
 
 The log never has a password, a value or the text of a query in it. If the log can't be written fast enough, lines are left out, and a line says how many.
 
-`GET /health` says whether the server is up. It needs no login.
+`GET /health` says `{"status":"up"}` if every database can be used, as far as the server knows, and `{"status":"partly_up"}` if one can't. Then the log usually says which one, and why. A disk that stops answering while a database is in use doesn't show here. Both answers have the status 200, because starting the server again rarely helps. It needs no login.
 
 ## After a crash
 
 **If the disk gave errors, [copy the folder](#backups) to another disk before you start the server again.** Keep your last good copy as well.
 
-Then start the server. It finishes what was saved but not yet tidied up, and then it listens.
+Then start the server. It finishes what was saved but not yet tidied up, and then it listens. If that takes a database more than 5 seconds, the server listens without it. Until that one is ready, requests to it get `database_unavailable`, so send them again in a moment.
 
 - **If you got a whole answer with `"complete":true`, the change is still there,** apart from what's in [known faults](differences.md#known-faults). The server only answers once the change is on the disk. An error [says what it means](changes.md#what-an-error-tells-you).
 - A change that wasn't answered happened as a whole, or not at all. If it had a [`write_id`](changes.md#if-you-dont-hear-back), send it again to find out which.
@@ -181,6 +188,6 @@ Without that, you get `unknown_host`. The check is there so that a web page can'
 One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again.
-- **Its disk doesn't answer, and gives no error.** Requests that need it wait until it does, whatever their time limit, and new ones soon get `too_busy`. The other databases go on.
+- **Its disk doesn't answer, and gives no error.** Requests that need it wait until it does, whatever their time limit, and new ones soon get `too_busy`. The other databases go on. If it happens while the server starts, it runs without that database, and opens it once the disk answers.
 - **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `"maybe_done":true`.
 - **Its disk fails just as you make it or remove it.** If the answer has `"maybe_done":true`, nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.

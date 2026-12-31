@@ -34,7 +34,7 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
             let found = eval(p, mut r, base)?
             // It's the same ID that the reference has, so the row only matters if it might be gone. Someone who
             // can't read its table doesn't get to know. If it is gone, the request can't be saved anyway.
-            if found is .Ref(to) { if node.can_fail && r.changed && !has_number(r.unseen, to.table) { let _ = follow_row(mut r, to, node.at)? } }
+            if found is .Ref(to) { if node.can_fail && r.may_miss && !has_number(r.unseen, to.table) { let _ = follow_row(mut r, to, node.at)? } }
             found
         },
         .Part { part, .. } => settle(mut r, route_part(p, mut r, part)?)?,
@@ -79,7 +79,7 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
 }
 
 /// [[eval]], for a caller that can do with a row's number instead of its ID. That saves reading a row that a route goes through. The rest
-/// of the request might have changed what's there, so once it's changed anything this is the same as `eval`.
+/// of the request might have left a reference to a missing row, and then this is the same as `eval`.
 @inline
 priv fn loose(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
     let op = p.nodes[id.to_u64()].op
@@ -88,7 +88,7 @@ priv fn loose(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Clo
 }
 
 priv fn loose_row(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
-    if r.changed || !r.shortcuts { return eval(p, mut r, id)? }
+    if r.may_miss || !r.shortcuts { return eval(p, mut r, id)? }
     pay_for_bytes(mut r, BYTES_PER_PART)?
     match p.nodes[id.to_u64()].op {
         .Part { part, .. } => route_part(p, mut r, part)?,

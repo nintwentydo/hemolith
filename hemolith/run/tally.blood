@@ -62,7 +62,7 @@ priv fn grow_tally(mut t: Tally) {
 
 /// Which end of its routes a statement counts by, if that's all it does with them. The loop has been started, and its routes come in batches.
 priv fn end_counted(p: Plan, r: Runner, s: ReadStep) -> Option<RoutePart> {
-    if r.routes.whole || r.changed || s.group.len() != 1 || s.end_total == s.first_total { return .None }
+    if r.routes.whole || s.group.len() != 1 || s.end_total == s.first_total { return .None }
     if !(p.loops[s.body.to_u64()].source is .Routes(_)) { return .None }
     let .Part { level: 0, part } = p.nodes[s.group[0].to_u64()].op else { return .None }
     if !(part is .Start | .End) { return .None }

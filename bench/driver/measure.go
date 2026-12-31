@@ -66,8 +66,11 @@ type Measurement struct {
 	Wrong        int64    `json:"wrong"`
 	Examples     []string `json:"examples,omitempty"`
 	StoppedEarly bool     `json:"stopped_early,omitempty"`
-	ClientLimit  int      `json:"client_cores_allowed"`
-	PoolBytes    int64    `json:"client_pool_bytes"` // the client's own memory, before it asked anything
+	// When no client got an answer for a second or more, in the repeats that count and while settling. An empty list says that we looked.
+	Stops         []Stop `json:"stops"`
+	SettlingStops []Stop `json:"settling_stops,omitempty"`
+	ClientLimit   int    `json:"client_cores_allowed"`
+	PoolBytes     int64  `json:"client_pool_bytes"` // the client's own memory, before it asked anything
 	// Warming up, before the lock was taken.
 	Settling []Stretch `json:"settling"`
 	// One small write and flush on this disk, just before a workload that writes was timed.
@@ -275,6 +278,14 @@ type tally struct {
 	examples                []string
 	last                    time.Time
 	none                    bool
+	unanswered              bool // its last request got no answer in time
+}
+
+// seen is what one burst found out.
+type seen struct {
+	tallies []tally
+	start   time.Time
+	stops   []Stop
 }
 
 func (t *tally) example(s string) {
@@ -288,21 +299,21 @@ func (t *tally) example(s string) {
 var lateAfter, lookFor = 15 * time.Second, 15 * time.Second
 
 // stillThere asks the server something small on another connection. If it answers, only the request that's late is in trouble.
-func (b *Bench) stillThere(ctx context.Context) string {
+func (b *Bench) stillThere(ctx context.Context) (said string, answers bool) {
 	ctx, cancel := context.WithTimeout(ctx, lookFor)
 	defer cancel()
 	began := time.Now()
 	if _, err := b.db.Settings(ctx); err != nil {
-		return fmt.Sprintf("and another connection got no answer in %.1f s: %v", time.Since(began).Seconds(), err)
+		return fmt.Sprintf("and another connection got no answer in %.1f s: %v", time.Since(began).Seconds(), err), false
 	}
-	return fmt.Sprintf("but another connection got its answer in %.3f s", time.Since(began).Seconds())
+	return fmt.Sprintf("but another connection got its answer in %.3f s", time.Since(began).Seconds()), true
 }
 
-// burst runs one workload with n clients for a while, and returns what each saw.
-func (b *Bench) burst(ctx context.Context, workload string, n int, length time.Duration) ([]tally, time.Time, error) {
+// burst runs one workload with n clients for a while, and returns what each saw, and when none of them saw anything.
+func (b *Bench) burst(ctx context.Context, workload string, n int, length time.Duration) (*seen, error) {
 	clients, err := b.connect(ctx, n)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
 	b.seed++
 	limited := slowKind(workload)
@@ -314,14 +325,17 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 	late := time.AfterFunc(length+lateAfter, func() {
 		fmt.Printf("LATE %s with %d clients\n", workload, n)
 		time.AfterFunc(lookFor, giveUp)
-		fmt.Printf("LATE %s\n", b.stillThere(ctx))
+		said, _ := b.stillThere(ctx)
+		fmt.Printf("LATE %s\n", said)
 	})
 	defer late.Stop()
 	watchdog := time.AfterFunc(length+60*time.Second, func() {
 		fmt.Fprintf(os.Stderr, "%s with %d clients hung for a minute past its end\n", workload, n)
-		os.Exit(3)
+		os.Exit(exitHung)
 	})
 	defer watchdog.Stop()
+	beats := make([]beat, n)
+	stops := watchForStops(b.meter.disk, beats, nil)
 	start := time.Now()
 	end := start.Add(length)
 	for i := range n {
@@ -337,7 +351,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 				}
 				wrong, err := w.do(rctx, workload)
 				after := time.Now()
-				if err != nil && rctx.Err() != nil {
+				if t.unanswered = err != nil && rctx.Err() != nil; t.unanswered {
 					t.timeouts++
 				}
 				if cancel != nil {
@@ -345,6 +359,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 				}
 				switch {
 				case err == nil:
+					beats[i].now(after)
 					t.took.add(after.Sub(before))
 					if wrong != "" {
 						t.wrong++
@@ -376,10 +391,20 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 		})
 	}
 	wg.Wait()
-	if e := fatal.Load(); e != nil {
-		return nil, start, fmt.Errorf("reconnecting: %w", *e)
+	found := &seen{tallies, start, stops()} // before we ask anything else, or that would count as waiting too
+	// A client's last request got no answer. Was that only slow, or has the server gone for good?
+	if ctx.Err() == nil && slices.ContainsFunc(tallies, func(t tally) bool { return t.unanswered }) {
+		said, answers := b.stillThere(ctx)
+		fmt.Printf("LATE %s\n", said)
+		if !answers {
+			fmt.Fprintf(os.Stderr, "%s with %d clients: it didn't answer in time, and not on another connection either, so the server has stopped answering\n", workload, n)
+			os.Exit(exitHung)
+		}
 	}
-	return tallies, start, nil
+	if e := fatal.Load(); e != nil {
+		return nil, fmt.Errorf("reconnecting: %w", *e)
+	}
+	return found, nil
 }
 
 // Stretch is a few seconds of settling, and what each request cost. Speed alone can't show whether a database is warm, because
@@ -398,17 +423,17 @@ const (
 )
 
 // settle runs a workload until each request costs the same as before, or until most.
-func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) ([]Stretch, error) {
-	var out []Stretch
+func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) (out []Stretch, stops []Stop, err error) {
 	began := time.Now()
 	from, requests, seconds := b.meter.now(), int64(0), 0.0
 	for {
-		ts, start, err := b.burst(ctx, workload, n, time.Second)
+		s, err := b.burst(ctx, workload, n, time.Second)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		last, none := start, false
-		for _, t := range ts {
+		stops = append(stops, s.stops...)
+		last, none := s.start, false
+		for _, t := range s.tallies {
 			requests += t.took.total
 			if t.last.After(last) {
 				last = t.last
@@ -421,7 +446,7 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 			}
 			none = none || t.none
 		}
-		seconds += last.Sub(start).Seconds()
+		seconds += last.Sub(s.start).Seconds()
 		now := b.meter.now()
 		cpu := now.server - from.server
 		if b.meter.embedded || b.meter.cgroup == "" { // the database is in this program, or there isn't one
@@ -434,7 +459,7 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 			from, requests, seconds = now, 0, 0
 		}
 		if over || level(out) {
-			return out, nil
+			return out, stops, nil
 		}
 	}
 }
@@ -461,13 +486,13 @@ func level(s []Stretch) bool {
 }
 
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
-	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores}
-	ts, _, err := b.burst(ctx, workload, n, warm)
+	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores, Repeats: []Repeat{}, Stops: []Stop{}}
+	warming, err := b.burst(ctx, workload, n, warm)
 	if err != nil {
 		return nil, err
 	}
 	// Nothing here is timed, but a failure still matters. It can leave a write with an unknown outcome.
-	for _, t := range ts {
+	for _, t := range warming.tallies {
 		for _, e := range t.examples {
 			if strings.HasPrefix(e, "error") {
 				fmt.Fprintf(os.Stderr, "while warming up %s with %d clients: %s\n", workload, n, e)
@@ -479,11 +504,12 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		retries, refused := b.db.Retries(), b.ledger.Refused
 		before := b.meter.now()
 		watch := watchForFreezes()
-		ts, start, err := b.burst(ctx, workload, n, length)
+		s, err := b.burst(ctx, workload, n, length)
 		frozen := watch.stop()
 		if err != nil {
 			return nil, err
 		}
+		ts, start := s.tallies, s.start
 		after := b.meter.now()
 		last := start
 		r := Repeat{Load1: load1(), FrozenSeconds: frozen}
@@ -521,10 +547,13 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 			}
 			m.StoppedEarly = m.StoppedEarly || t.none
 		}
+		if m.StoppedEarly { // so this isn't a whole repeat, and says nothing about the speed
+			break
+		}
 		took := after.at.Sub(before.at)
 		// Never throw away more than we keep. A very busy database might starve the thread that watches for freezes, and then every slow
 		// repeat would look frozen.
-		if frozen > 0 && b.spare >= took && len(m.ThrownAway) < repeats && !m.StoppedEarly {
+		if frozen > 0 && b.spare >= took && len(m.ThrownAway) < repeats {
 			b.spare -= took
 			m.ThrownAway = append(m.ThrownAway, r)
 			continue
@@ -532,13 +561,10 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		for _, t := range ts {
 			all.merge(t.took)
 		}
-		m.Repeats = append(m.Repeats, r)
+		m.Repeats, m.Stops = append(m.Repeats, r), append(m.Stops, s.stops...)
 		m.Requests += r.Requests
 		m.Retries += b.db.Retries() - retries
 		m.Refused += b.ledger.Refused - refused
-		if m.StoppedEarly {
-			break
-		}
 	}
 	m.P50, m.P95, m.P99, m.Slowest = all.at(0.50), all.at(0.95), all.at(0.99), float64(all.slowest)/1000
 	return m, nil

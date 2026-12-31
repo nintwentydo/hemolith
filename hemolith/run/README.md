@@ -81,24 +81,38 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
   and only reads the people whose count is high enough to be in the answer.
 
 Each one only chooses which rows to read. Every condition is still checked on every row,
-so a shortcut can find a row too many without harm, but never one too few. Five rules
-are easy to break:
+so a shortcut can find a row too many without harm, but never one too few. These are easy
+to get wrong:
 
 - **A row past the limit can still refuse the request**, by dividing by zero for
   example. So nothing stops early unless no later row could refuse.
-- **After a change in the same request, a reference can point at a row that's gone.** The
-  shortcuts that start from another row aren't taken then.
+- **After a change in the same request, a reference can point at a row that isn't there.**
+  Reading through it is refused, and a shortcut could miss that. So a step after a change
+  has a second plan without those shortcuts, and `change.blood` decides which one runs:
+  - An insert or an update looks up the rows it points at, if a later step has a shortcut
+    to lose. If they're all there, the shortcuts stay.
+  - A delete ends them if another table refuses to lose the row (`on delete restrict`, which
+    is the default). So does a change to the structure. Both are quick to tell, but they can
+    be wrong about it: the rows after them are read the slow way for nothing.
+  - Once they've ended, they stay ended for the rest of the request.
+  - Some loops have the same plan either way and still run slower while a reference could
+    point at a missing row. `runs_slower` in `choose.blood` has to know about each of them,
+    or nothing finds out that every row is there.
+- **A unique rule only has to hold once the request ends.** Until then, two people can have
+  a hundred links between them where the rule says one.
 - **A shortcut that turns out to be no help is given up.** Starting from another table is
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that
   leaves the request short of work or memory, it starts over and only goes the plain way.
-  The start of an order is given up like that too, and so is taking routes in batches. So
-  none of those can get a request refused for its work or memory. A request can do up to
-  twice the work it's allowed, or three times if it goes through routes. Its time limit
-  still counts for all of it together. `turns.blood` has the details.
-- **An index for a range or a whole order isn't given up.** When most rows match, it can
-  cost up to twice as much as reading the table. A request that's close to its limit can
-  then be refused, though it would have had enough work without the index.
+  The start of an order is given up like that too. So neither can get a request refused, and
+  neither makes one do more than twice the work it's allowed. If a second plan falls short,
+  or going through routes in batches does, the request first starts over without those, so
+  then it's three times. Its time limit still counts for all of it together. `turns.blood`
+  has the details.
+- **An index isn't given up.** Finding the rows that point at one person costs a lookup and
+  two units for each row, where looking at the whole table costs one for each. If nearly
+  every row is wanted, a request can need up to about twice the limit that `check_plainly`
+  needs.
 - **A request never starts from a table that its login can't read.** It can name a row
   there, as in `author.id = $x`, without asking for that right. If it read the table
   anyway, the work and the time would say whether the row is there.
@@ -160,7 +174,9 @@ looking at the clock.
   each comparison while sorting
 - every 64 parts of an expression that are worked out
 
-Looking for rows costs at least one, even if there are none.
+Looking for rows costs at least one, even if there are none. A change to the structure
+looks at the rows that are there already, and those don't count, because nobody could ask
+for less of that.
 
 **Memory** is the bytes that this request holds at once. Rows that belong to the
 database don't count, and neither does anything another request holds. A delete needs
@@ -172,8 +188,10 @@ write could be refused for good because of what someone else was doing.
 **Checking** a request, before it runs, also has a limit on its work that nobody sets. It
 only matters for requests that are made to be slow, such as thousands of inserts into a
 table with thousands of fields, or a request that keeps changing the structure of a very
-large database. They're refused with `work_limit`. The memory that checking takes isn't in
-the memory limit. The most we know of is about 330 MB.
+large database. They're refused with `work_limit`. A field that loses a choice is one step,
+and a request can have about 400,000 of those. A field that loses a table it could point
+at counts twice. The memory that checking takes isn't in the memory limit. The most we
+know of is about 330 MB.
 
 ## Speed
 
@@ -209,7 +227,7 @@ blood bench hemolith/run
 | `sight.blood` | what a login can see |
 | `ready.blood`, `plan.blood` | a request that has been checked |
 | `choose.blood`, `lead.blood`, `explain.blood` | choosing how to read, and saying so in words |
-| `runner.blood`, `loops.blood`, `turns.blood`, `select.blood`, `between.blood`, `walks.blood`, `tally.blood`, `small.blood`, `change.blood` | running it |
+| `runner.blood`, `loops.blood`, `turns.blood`, `select.blood`, `between.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
 | `evaluate.blood`, `cell.blood`, `adder.blood`, `keeper.blood`, `seen.blood` | values, totals, sorting and repeats |
 | `answer.blood`, `error.blood` | what goes in and what comes out |
 | `memory.blood` and the other `memory_*.blood` | the in-memory layer |

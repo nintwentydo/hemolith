@@ -145,7 +145,9 @@ priv fn say_refusal(e: hemolith.run.ChangeError) -> Refusal {
         .KeyTooLong { table, index, id } => Refusal { code: "key_too_long", table: .Some(table), index: .Some(index), ids: [id.text()] },
         .RowTooLong { table, id } => Refusal { code: "row_too_long", table: .Some(table), ids: [id.text()] },
         .NotEmpty { step: work } => Refusal { code: "not_empty", step: .Some(work) },
-        .DoesNotFit { step: work, slot, id } => Refusal { code: "does_not_fit", step: .Some(work), slot, ids: [id.text()] },
+        .DoesNotFit { step: work, slot, rows } => Refusal { code: "does_not_fit", step: .Some(work), slot, count: .Some(rows.count), ids: [id.text() for id in rows.first] },
+        .SavedRowsClash { table, index, count, first } => Refusal { code: "saved_rows_clash", table: .Some(table), index: .Some(index), count: .Some(count), pairs: [[c.lowest.text(), c.repeat.text()] for c in first] },
+        .SavedKeysTooLong { table, index, rows } => Refusal { code: "saved_keys_too_long", table: .Some(table), index: .Some(index), count: .Some(rows.count), ids: [id.text() for id in rows.first] },
         .Failed(why) => Refusal { code: why.code.clone(), detail: "at ${why.at}: ${why.detail}" },
         .MaybeSaved(why) => Refusal { code: "maybe_saved", detail: "${why.code} at ${why.at}: ${why.detail}" },
     }

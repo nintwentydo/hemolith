@@ -1,0 +1,99 @@
+/// What becomes of a request when others change the structure under it.
+namespace hemolith.engine
+
+/// Somebody who changes the structure once in each start of a request: after it has looked, and before it has its turn to write. A new start comes
+/// after a sleep, and the first look at the clock comes before the turn, so that's when this does it.
+///
+/// It's also the request's clock, which only moves when something here says so. Each start takes 10 ms, and the request sees that at its first
+/// look.
+priv layer Meddler(o: Opened, who: Who, times: std.sync.Atomic<u64>, is_new: std.sync.Atomic<bool>, clock: std.sync.Atomic<u64>, slept: std.sync.Mutex<Vec<u64>>): std.sys.Clock
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn now() -> u64 {
+        if is_new.swap(false, .Relaxed) && times.load(.Relaxed) > 0 {
+            let n = times.fetch_sub(1, .Relaxed)
+            assert asked_for(o, work(who, .Structure, "create table Another$n (n int)", .None, std.u64.MAX)).is_none()
+            let _ = clock.fetch_add(10 * MS, .Relaxed)
+        }
+        clock.load(.Relaxed)
+    }
+    fn sleep(d: std.time.Duration) {
+        slept.with { mut all => all.push(d.ns.to_u64()) }
+        let _ = clock.fetch_add(d.ns.to_u64(), .Relaxed)
+        is_new.store(true, .Relaxed)
+    }
+    ..
+}
+
+/// An admin, and what they may do.
+priv struct Who { by: hemolith.access.Login, allowed: hemolith.access.Allowed }
+
+priv fn an_admin() -> Who needs { std.sys.Random } fails { hemolith.access.Error } {
+    let s = hemolith.access.State.new()?
+    if move s.add_admin_without_login("root", .Some("a-password-just-for-root"))? is .Some(made) { let _ = made.into_text() }
+    let by = s.log_in("root", "a-password-just-for-root")?
+    Who { by, allowed: s.allowed(by, 1, { _ => true }) }
+}
+
+priv fn work(who: Who, kind: hemolith.server.RequestKind, query: str, once: Option<hemolith.server.Once>, until: u64) -> hemolith.server.Work {
+    hemolith.server.Work { by: who.by, allowed: who.allowed.clone(), kind, request: hemolith.wire.Request { database: "db", query: query.clone() }, once, until, place: 0 }
+}
+
+/// Runs a request and gives what it's refused with.
+priv fn asked_for(o: Opened, w: hemolith.server.Work) -> Option<hemolith.wire.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let answer = hemolith.wire.AnswerWriter.new()
+    (try answer_request(o, Options {}, w, mut answer) { mut _ => .None }).err()
+}
+
+/// An ID for a write that's made now.
+priv fn an_id() -> hemolith.server.Once needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    hemolith.server.Once { id: std.Uuid { hi: ms << 16 | 0x7000, lo: 0x8000_0000_0000_0001 }, fingerprint: [7u8; 32] }
+}
+
+priv fn add_beside(o: Opened, who: Who, times: std.sync.Atomic<u64>, is_new: std.sync.Atomic<bool>, clock: std.sync.Atomic<u64>, slept: std.sync.Mutex<Vec<u64>>, once: Option<hemolith.server.Once>,
+                   limit: u64) -> Option<hemolith.wire.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { Meddler(o, who, times, is_new, clock, slept) } { asked_for(o, work(who, .Query, "insert into Thing set n = 1", once, limit)) }
+}
+
+/// Adds a row while the structure changes in each of the first `changes` starts. Gives what it was refused with, how long each wait was in
+/// milliseconds, and how many rows there are after it.
+priv fn add_while(changes: u64, has_id: bool, limit: u64) -> (Option<hemolith.wire.Error>, Vec<u64>, u64) fails { hemolith.tables.Error, hemolith.access.Error, hemolith.run.Error } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        hemolith.tables.create("/db", small_options())?
+        let who = an_admin()?
+        let o = open_database("/db", 1, small_options())?
+        assert asked_for(o, work(who, .Structure, "create table Thing (n int)", .None, std.u64.MAX)).is_none()
+        let (times, is_new, clock, slept) = (std.sync.Atomic.new(changes), std.sync.Atomic.new(true), std.sync.Atomic.new(0u64), std.sync.Mutex.new<Vec<u64>>([]))
+        let once: Option<hemolith.server.Once> = if has_id { .Some(an_id()) } else { .None }
+        let refused = add_beside(o, who, times, is_new, clock, slept, once, limit)
+        // Only dividing by zero is refused, and that says how many rows there are.
+        let rows: u64 = 0
+        while rows < 5 && asked_for(o, work(who, .Query, "select 1 / (count(*) - $rows) as x from Thing", .None, std.u64.MAX)).is_none() { rows += 1 }
+        close_opened(move o);
+        (move refused, [ns / MS for ns in std.sync.Mutex.into_inner(move slept)], rows)
+    }
+}
+
+test "starting again: a write goes on for as long as it takes, and waits a little longer each time" {
+    for changes in [0u64, 1, 4, 5, 9] {
+        for has_id in [false, true] {
+            let (refused, waits, rows) = add_while(changes, has_id, std.u64.MAX)?
+            assert refused.is_none() && rows == 1
+            assert waits == [1u64, 2, 4, 8, 16, 32, 64, 64, 64][..changes].to_vec()
+        }
+    }
+}
+
+test "starting again: a write ends at its time limit if the structure never stops changing" {
+    // One start begins after 937 ms, and the next after 1,011. A start that finds its time gone doesn't get as far as the structure.
+    for (limit, code, wanted) in [(940u64, "out_of_time", 17u64), (1_000, "structure_changed", 17), (1_011, "structure_changed", 17), (1_012, "out_of_time", 18), (1_022, "structure_changed", 18)] {
+        for has_id in [false, true] {
+            let (refused, waits, rows) = add_while(std.u64.MAX, has_id, limit * MS)?
+            let .Some(e) = refused else { assert false; return }
+            if e.code != code || waits.len() != wanted { dbg("$limit ms: ${e.code} after ${waits.len()} waits") }
+            assert e.code == code && waits.len() == wanted && rows == 0
+            // With an ID, an earlier copy of it could have been saved. Nothing has looked.
+            assert e.maybe_done() == has_id && !e.settled()
+        }
+    }
+}
