@@ -13,8 +13,6 @@ from conformance.reader import known_codes  # noqa: E402
 
 # No question means any of these, so a question that gets one has to fail.
 ON_PURPOSE = {
-    # Changing a structure that's in use, or has rows. The reference can only create.
-    "table_in_use", "type_in_use", "field_in_use", "choice_in_use", "loses_data", "not_empty", "does_not_fit",
     # Limits of what can be stored, which the reference doesn't have.
     "numbers_ran_out", "slots_ran_out", "key_too_long", "reply_too_long",
     # Writes with an ID. No question sends one.
@@ -44,6 +42,10 @@ def main():
     # A code can stand for a few of theirs, if both words are fair.
     for c, to in sorted(translated.items()):
         problems += [f"{c} becomes {t}, which isn't in format.md" for t in ([to] if isinstance(to, str) else to) if t not in known]
+    # refusals.json has the exact code for a refusal, and what a code means in some places.
+    listed = json.loads((TOP / "hemolith/conform/refusals.json").read_text())
+    exact = {c for part in ("every", "some") for titles in listed[part].values() for codes in titles.values() for c in codes}
+    problems += [f"{c} is in refusals.json, but nothing gives it" for c in sorted((exact | {c for codes in listed.get("places", {}).values() for c in codes}) - found)]
     problems += [f"{c} is left out on purpose, but nothing gives it" for c in sorted(ON_PURPOSE - found)]
     print("\n".join(problems) or f"All {len(found)} codes are known, translated or left out on purpose.")
     return 1 if problems else 0
