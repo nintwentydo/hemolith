@@ -54,7 +54,7 @@ import pages  # noqa: E402
 import refusals  # noqa: E402
 import second  # noqa: E402
 import shell  # noqa: E402
-from real import Real, build, uuid7  # noqa: E402
+from real import Real, build, need_tested_disk, uuid7  # noqa: E402
 
 CHECKS = Path(__file__).resolve().parent
 UUID7 = r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
@@ -654,6 +654,8 @@ def main():
     with_refusals = not given.pages or refusals.CODES in paths
     paths = [p for p in paths if p != refusals.CODES]
     entries = refusals.read(refusals.CODES.read_text())
+    if any("hemolith setup" in p.read_text() for p in paths):
+        need_tested_disk()
     program = given.program or build()
     if not given.program:
         print(f"note     this took a while, so next time say --program {program}", flush=True)

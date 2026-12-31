@@ -34,7 +34,7 @@ priv enum Step {
     FlushGrown,
     /// The data file, with no root in it. That's the first half of a tidy-up, or a save that has too many pages waiting.
     FlushPages,
-    /// The data file, with a tidy-up's root in it.
+    /// The data file, with a tidy-up's root in it. There are two of these, because it goes in two slots, one after the other.
     FlushRoot,
     /// The data file, with a root that was written straight after a save's own flush. `why` is `.None` if there was no need for it.
     FlushAgain { why: Option<Again> },
@@ -117,8 +117,8 @@ priv layer Shaking: Shaker {
             for f in mut s.files {
                 if f.fd != fd { continue }
                 match f.what {
-                    // The page before the roots says what kind of file it is.
-                    .Data => if at >= hemolith.pages.PAGE && at < (1 + hemolith.pages.ROOT_SLOTS) * hemolith.pages.PAGE { f.has_root = true },
+                    // The first page says what kind of file it is, and the root slots are after that. They're one page apart in these tests.
+                    .Data => if at >= hemolith.pages.PAGE && at < hemolith.pages.PLACES * hemolith.pages.PAGE { f.has_root = true },
                     .Log0 | .Log1 => if end > size { f.is_resized = true } else { is_new = end > (if f.what == .Log0 { s.told.0 } else { s.told.1 }) },
                     .Other => {},
                 }
@@ -161,12 +161,12 @@ priv fn note_flush(mut s: Shaken, fd: i32) {
 
 /// How long the newest root says that the log's files are. The store keeps that among its own bytes in the root.
 priv fn sizes_in_root(data: std.os.Fd) -> (u64, u64) needs { std.sys.Fs } {
-    let slots = hemolith.pages.read_slots(data) catch { _ => { assert false; return (0, 0) } }
+    let slots = hemolith.pages.read_slots(data, hemolith.pages.Layout { gap: 1 }) catch { _ => { assert false; return (0, 0) } }
     let .Some(newest) = hemolith.pages.newest_slot(slots) else { return (0, 0) }
     let .Valid { root } = slots[newest] else { return (0, 0) }
     // If the store changes what it keeps there, this has to change with it.
-    assert root.extra.len() == 48 && std.bytes.load_u32_le(root.extra, 0) == 1
-    (std.bytes.load_u64_le(root.extra, 24), std.bytes.load_u64_le(root.extra, 32))
+    assert root.extra.len() == 44 && std.bytes.load_u32_le(root.extra, 0) == 2
+    (std.bytes.load_u64_le(root.extra, 20), std.bytes.load_u64_le(root.extra, 28))
 }
 
 /// Files in memory whose flushes can fail.
@@ -299,7 +299,7 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
         let at: u64 = 1
         while true {
             let ran_out = false
-            provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
                 let all: Vec<Told> = []
                 {
                     create("/db", options)?
@@ -392,7 +392,7 @@ priv enum Middle { Asked, SetOffByASave, AskedAndTheLogGrows }
 /// its end or been wiped.
 test "saving: a save flushes the log once, and the data file only if the root has to say something new" {
     for middle in [Middle.Asked, .SetOffByASave, .AskedAndTheLogGrows] {
-        provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let options = small()
             if middle != .AskedAndTheLogGrows { options.store.log.first_size = 2_097_152 }
             create("/db", options)?
@@ -431,7 +431,7 @@ test "saving: a save flushes the log once, and the data file only if the root ha
                 want.push(.FlushLog)
                 if n == 1 || n == 11 || n == 16 || is_new { want.push(.FlushAgain { why: .Some(if n == 1 { .Opened } else if n == 11 || n == 16 { .TidiedUp } else { .NewPart }) }) }
                 // That's what a tidy-up flushes.
-                if sets_it_off { want.push(.FlushPages); want.push(.FlushRoot) }
+                if sets_it_off { want.push(.FlushPages); want.push(.FlushRoot); want.push(.FlushRoot) }
                 let flushes = [x for x in Shaker.steps() if x != .NewPart]
                 if flushes != want { let _ = dbg("$middle, save $n: $flushes, and it should be $want") }
                 assert flushes == want
@@ -439,7 +439,7 @@ test "saving: a save flushes the log once, and the data file only if the root ha
                 if n == 15 || (n == 10 && !sets_it_off) {
                     Shaker.plan(0, false)
                     other.tidy()?
-                    assert Shaker.steps() == [Step.FlushPages, .FlushRoot]
+                    assert Shaker.steps() == [Step.FlushPages, .FlushRoot, .FlushRoot]
                 }
             }
             assert (new_parts > 2) == (middle == .AskedAndTheLogGrows)
@@ -465,7 +465,7 @@ priv fn save_a_row(m: Moment, id: u64, size: u64) -> Vec<Step> needs { std.sys.F
 // Were the tidy-up's root not to count as telling anything, saves would save the root again for nothing. And if that failed, an app
 // would hear that nobody knows about a write that was safe.
 test "saving: once a tidy-up has told the root how long the log's files are, saves in them don't save it again" {
-    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [text_field("body")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -477,7 +477,7 @@ test "saving: once a tidy-up has told the root how long the log's files are, sav
         for id in [2u64, 3] {
             Shaker.plan(0, false)
             s.tidy()?
-            assert Shaker.steps() == [Step.FlushPages, .FlushRoot]
+            assert Shaker.steps() == [Step.FlushPages, .FlushRoot, .FlushRoot]
             // The second time, that's in the first file again.
             assert save_a_row(m, id, if id == 2 { 100 } else { 40_000 })? == [Step.FlushLog, .FlushAgain { why: .Some(.TidiedUp) }]
         }
@@ -485,12 +485,12 @@ test "saving: once a tidy-up has told the root how long the log's files are, sav
         assert save_a_row(m, 4, 30_000)? == [Step.FlushLog]
         Shaker.plan(0, false)
         s.tidy()?
-        assert Shaker.steps() == [Step.FlushPages, .FlushRoot]
+        assert Shaker.steps() == [Step.FlushPages, .FlushRoot, .FlushRoot]
     }
 }
 
 test "saving: a log file that can't grow on a full disk is cut back, and that saves nothing" {
-    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let options = small()
         // The data file has room to spare, so only the log has to grow.
         options.store.step = 524_288
@@ -555,7 +555,7 @@ priv fn call_in(schema: hemolith.schema.Schema, who: Caller, begun: std.sync.Lat
 }
 
 test "saving: when the disk fails, everyone who was waiting hears it, and nobody waits for ever" {
-    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         {
             let db = database_of([new_table("T", [int_field("n")], [], .None)])?
             defer db.close()
@@ -608,7 +608,7 @@ test "saving: when the disk fails, everyone who was waiting hears it, and nobody
 }
 
 test "saving: once nobody knows whether a request was saved, nothing reads from before it" {
-    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -628,7 +628,7 @@ test "saving: once nobody knows whether a request was saved, nothing reads from 
 }
 
 test "saving: a structure change that didn't fit on the disk leaves the old structure, and the next one works" {
-    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let numbers: Vec<u64> = []
         {
             let db = database_of([new_table("T", [text_field("body")], [], .None)])?
@@ -685,7 +685,7 @@ test "saving: a structure change that didn't fit on the disk leaves the old stru
 }
 
 test "saving: rows can be deleted from a disk that's full, and then there's room again" {
-    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, Shaking, ShakyFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for size in [3000u64, 40_000] {
             let folder = "/db$size"
             create(folder, small())?
