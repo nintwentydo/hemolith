@@ -118,6 +118,7 @@ priv fn goes_on(mut s: Scan, mut first: bool, close: u8) -> bool fails { Trouble
 }
 
 /// One whole value, exactly as it's written. It can be 128 levels deep, wherever it is.
+/// Blood checks that its text is UTF-8.
 priv fn take_raw(mut s: Scan) -> [u8] from { s } fails { Trouble } {
     let _ = peek(mut s)?
     let start = s.at
@@ -155,13 +156,6 @@ priv fn take_text(mut s: Scan) -> str fails { Trouble } {
 priv fn decode_text(raw: [u8]) -> str fails { Trouble } {
     let p = std.json.Pull.with_surrogates(raw, .Reject)
     p.read_str() catch { std.json.Bad { .. } => fail Trouble { at: 0, kind: .HalfCharacter } }
-}
-
-/// Moves past a value that nobody here knows, and only checks that it's JSON in UTF-8.
-priv fn skip(mut s: Scan) fails { Trouble } {
-    let _ = peek(mut s)?
-    let start = s.at
-    if !std.bytes.is_valid_utf8(take_raw(mut s)?) { fail Trouble { at: start, kind: .NotUtf8 } }
 }
 
 /// A whole number the way Hemolith writes nearly all of them: up to 18 digits, right up to the comma or bracket after it.

@@ -11,9 +11,9 @@ priv fn in_pieces(body: [u8], cuts: [u64], drops: bool) -> str {
     for to in cuts {
         held.push_bytes(body[from..to])
         from = to
-        let used = r.read(held.view_of()) catch { AnswerError.NotValid { .. } => return "not valid", _ => return "the wrong error" }
-        held.consume(used)
-        if drops { add_rows(mut rows, r.table()); r.drop_rows() }
+        held.consume(r.read(held.view_of()))
+        // It says early that a type is unknown. What the rest of the answer is like still counts.
+        if drops && (try r.rows_so_far()) is .Ok(.Some(t)) { add_rows(mut rows, t); r.drop_rows() }
     }
     held.push_bytes(body[from..])
     let a = r.finish(held.view_of()) catch {
@@ -35,7 +35,7 @@ priv fn add_rows(mut rows: Vec<str>, t: Table) {
 
 priv fn each_byte(body: [u8]) -> Vec<u64> { [i for i in 0..body.len()] }
 
-priv const GOOD: [str; 11] = [
+priv const GOOD: [str; 14] = [
     r#"{"columns":[{"name":"n","type":"int"},{"name":"t","type":"text"}],"rows":[[1,"a"],[2,"b"],[3,null]],"changed":0,"complete":true}"#,
     r#"{"columns":[{"name":"n","type":"int"}],"rows":[],"changed":0,"complete":true}"#,
     r#"{"changed":4,"complete":true}"#,
@@ -47,6 +47,10 @@ priv const GOOD: [str; 11] = [
     r#"{"columns":[{"name":"r","type":"table_and_id"},{"name":"i","type":"id"}],"rows":[[{"table":"Post","id":"019b7e00-0000-7000-8000-000000000001"},"019b7e00-0000-7000-8000-000000000001"],[{"table":null,"id":"019b7e00-0000-7000-8000-000000000001"},null]],"changed":0,"complete":true}"#,
     r#"{"columns":[{"name":"n","type":"int"}],"rows":[[1],[-20],[0],[-0],[123456789012345678],[1234567890123456789]],"error":{"code":"out_of_time","message":"Too slow."}}"#,
     r#"{"columns":[{"name":"n","type":"int"},{"name":"m","type":"list(money)"}],"rows":[[1,["a"]],[2,{"x":[1]}]],"changed":0,"complete":true}"#,
+    r#"{"columns":[{"name":"v","type":"vector(2)"},{"name":"w","type":"list(int, vector(1))"}],"rows":[[[0.5,-2.0],[[1,[3e-5]],[2,[0.25]]]],[null,[]]],"changed":0,"complete":true}"#,
+    // The start of a number is often a number too, and this JSON number is only right if it's whole.
+    r#"{"changed":1234,"new":-1.5e3,"newer":10,"complete":true}"#,
+    r#"{"columns":[{"name":"j","type":"json"},{"name":"f","type":"float"}],"rows":[[10000000000000000000.0,1.25e-3],[[10000000000000000000.0],-0.5]],"changed":0,"complete":true}"#,
 ]
 
 test "an answer reads the same wherever it's cut, and one byte at a time" {
@@ -116,6 +120,19 @@ test "a damaged answer is refused in pieces just when it's refused whole" {
     assert whole > 1000 && refused > 1000
 }
 
+test "the last rows only come from an answer that ended well" {
+    let body: [u8] = GOOD[0]
+    let after_rows = body.len() - ",\"changed\":0,\"complete\":true}".len()
+    let r = AnswerReader.new()
+    // All three rows are there, but not the bracket after them.
+    let used = r.read(body[..after_rows - 1])
+    assert used == after_rows - 1 && r.rows_so_far()? is .Some(t) && t.row_count() == 3
+    let _ = r.read(body[used..after_rows])
+    assert r.rows_so_far()?.is_none()
+    let a = r.finish(body[after_rows..])?
+    assert a.table is .Some(t) && t.row_count() == 3
+}
+
 test "a long row in small pieces isn't read from its start each time" {
     let r = AnswerReader.new()
     let held = std.bytes.Bytes.new()
@@ -125,14 +142,35 @@ test "a long row in small pieces isn't read from its start each time" {
     for _ in 0..50_000 {
         held.push_bytes(piece)
         if held.len() >= r.look_at { looks += 1 }
-        held.consume(r.read(held.view_of())?)
+        held.consume(r.read(held.view_of()))
         // Whoever holds the bytes can tell from them how long the row is so far.
-        assert r.table().row_count() == 1
+        assert r.rows_so_far()? is .Some(t) && t.row_count() == 1
+        assert looks < 30
     }
-    assert looks < 30 && held.len() > 50_000 * 64
+    assert held.len() > 50_000 * 64
     held.push_str("\"]],\"changed\":0,\"complete\":true}")
     let a = r.finish(held.view_of())?
     assert a.table is .Some(t) && t.row_count() == 2 && t.row(1) is .Some(cells) && cells[0] is .Value(.Text(x)) && x.len() == 50_000 * 64
+}
+
+test "short rows don't pile up behind a long one" {
+    let long: u64 = 5 << 20
+    let body = "{\"columns\":[{\"name\":\"t\",\"type\":\"text\"}],\"rows\":[[\"a\"],[\"${std.text.repeat("x", long)}\"]${std.text.repeat(",[\"b\"]", 1_000_000)}"
+    let bytes: [u8] = body
+    let r = AnswerReader.new()
+    let held = std.bytes.Bytes.new()
+    let (from, most, rows): (u64, u64, u64) = (0, 0, 0)
+    while from < bytes.len() {
+        let to = std.num.min(from + 65_536, bytes.len())
+        held.push_bytes(bytes[from..to])
+        from = to
+        most = std.num.max(most, held.len())
+        held.consume(r.read(held.view_of()))
+        if r.rows_so_far()? is .Some(t) { rows += t.row_count(); r.drop_rows() }
+    }
+    // That's the long row, one wait and two pieces.
+    assert most < long + MOST_BEFORE_A_LOOK + 2 * 65_536
+    assert rows > 990_000
 }
 
 test "a type that nobody knows only counts if the rest of the answer is right" {
@@ -141,14 +179,24 @@ test "a type that nobody knows only counts if the rest of the answer is right" {
         ("1]],\"changed\":0,\"complete\":true}", "unknown type: money"), ("{\"any\":[\"thing\"]}],[null]],\"changed\":0,\"complete\":true}", "unknown type: money"),
         ("1]],\"changed\":0}", "incomplete"), ("1]],\"changed\":0,\"complete\":true", "incomplete"), ("1", "incomplete"),
         ("1]],\"changed\":0,\"complete\":false}", "not valid"), ("1]],\"complete\":true}", "not valid"), ("1,2]],\"changed\":0,\"complete\":true}", "not valid"),
+        ("1]]}", "incomplete"), ("1]],\"changed\":0,\"more\":{\"complete\":true}}", "incomplete"), ("1]],\"changed\":0,\"complete\":1}", "not valid"),
+        ("1]],\"changed\":0,\"complete\":true}x", "not valid"), ("1]],\"changed\":0,\"complete\":true}{}", "not valid"),
+        ("1]],\"changed\":0,\"complete\":true,\"error\":null}", "not valid"), ("1]],\"changed\":0,\"complete\":true,\"next\":1}", "not valid"),
+        ("1]],\"changed\":0,\"complete\":true,\"complete\":false}", "not valid"), ("1]],\"changed\":0,\"error\":{},\"complete\":true}", "not valid"),
         ("nope]],\"changed\":0,\"complete\":true}", "not valid"), ("1]],\"changed\":0,\"complete\":true}]", "not valid"),
         ("1]],\"error\":{\"code\":\"a\",\"message\":\"b\"}}", "refused: a"),
+        // None of these could be in a column of `json`, but a new type can have rules of its own.
+        ("1234567890123456789012345]],\"changed\":0,\"complete\":true}", "unknown type: money"), ("3.14159265358979323846264]],\"changed\":0,\"complete\":true}", "unknown type: money"),
+        ("{\"a\":1,\"a\":2}]],\"changed\":0,\"complete\":true}", "unknown type: money"),
+        ("[${std.text.repeat("1,", 600_000)}1]]],\"changed\":0,\"complete\":true}", "unknown type: money"),
     ]
     for (rest, want) in cases { std.test.assert_eq(rest, in_pieces("$head$rest", [], false), want) }
-    // It's known as soon as the columns are, and read_answer has no name for it.
+    // It says so as soon as there's a row, and read_answer has no name for it.
     let r = AnswerReader.new()
-    let _ = r.read(head)?
-    assert r.unknown_type() == .Some("money")
+    let used = r.read(head)
+    assert r.rows_so_far()?.is_none()
+    let _ = r.read("${head[used..]}1],")
+    assert (try r.rows_so_far()) is .Err(UnknownType { name, at: 31 }) && name == "money"
     assert (try read_answer("$head${cases[0].0}")) is .Err(.NotValid { at: 31 })
 }
 
@@ -160,4 +208,34 @@ test "text that isn't UTF-8 is refused, wherever it is" {
         std.test.assert_eq(std.text.from_utf8_lossy(body), in_pieces(body, [], false), "not valid")
         std.test.assert_eq(std.text.from_utf8_lossy(body), in_pieces(body, each_byte(body), false), "not valid")
     }
+    // Blood looks at long text many bytes at a time, so one bad byte goes in each place.
+    let good = std.bytes.of_str("{\"x\":[\"${std.text.repeat("é日", 40)}\"],\"changed\":0,\"complete\":true}")
+    assert in_pieces(good, [], false).starts_with("whole")
+    for at in 7..207 {
+        let body = good.clone()
+        body[at] = 0xff
+        assert in_pieces(body, [], false) == "not valid"
+    }
+}
+
+test "a whole number is read right or not at all, however it's written" {
+    let texts: Vec<str> = ["", "-", "+1", "01", "-01", "00", "1.0", "1e2", "0x1", "1 2", "--1", "- 1", "1-", "0", "-0", "7", "-7", " 8", "9 ",
+        "99999999999999999", "999999999999999999", "-999999999999999999", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809", "123456789012345678901234567890"]
+    for seed in 0..5000u64 {
+        let t = std.tape.fresh(seed)
+        texts.push("${if t.pick(2) == 0 { "-" } else { "" }}${t.pick(1 << t.pick(63))}")
+    }
+    let numbers: u64 = 0
+    for text in texts {
+        // JSON allows spaces around it. The value's own reader allows zeros at its front, and JSON doesn't.
+        let digits = text.trim().replace("-", "")
+        let want: Option<i64> = match try hemolith.value.read_int(std.bytes.of_str(text.trim())) { .Ok(n) if digits == "0" || !digits.starts_with("0") => .Some(n), _ => .None }
+        let got: Option<i64> = match try read_answer("{\"columns\":[{\"name\":\"n\",\"type\":\"int\"},{\"name\":\"m\",\"type\":\"int\"}],\"rows\":[[$text,$text]],\"changed\":0,\"complete\":true}") {
+            .Ok(a) => if a.table is .Some(t) && t.row(0) is .Some(cells) && cells[0] is .Value(.Int(n)) && cells[1] is .Value(.Int(m)) && n == m { .Some(n) } else { .None },
+            .Err(_) => .None,
+        }
+        if want.is_some() { numbers += 1 }
+        if got != want { std.test.fail_msg("'$text' was read as $got, and it's $want") }
+    }
+    assert numbers > 5000
 }

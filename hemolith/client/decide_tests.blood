@@ -209,15 +209,6 @@ test "only the server's own way of saying it proves that a write happened" {
     assert !nameless(refused(500, hemolith.wire.saved_without_answer(), .None)).happened
 }
 
-test "an answer is only complete if it's whole, says so, and has no error in it" {
-    let start = r#"{"columns":[{"name":"t","type":"money(2)"}],"rows":[]"#
-    for end in [r#","changed":0,"complete":true}"#, ",\"complete\":true}\n"] { assert says_complete(std.bytes.of_str("$start$end")) }
-    for end in ["", "}", r#","complete":false}"#, r#","complete":1}"#, r#","complete":true"#, r#","complete":true}x"#, r#","complete":true}{}"#,
-                r#","error":{},"complete":true}"#, r#","complete":true,"error":null}"#, r#","complete":true,"next":1}"#, r#","complete":true,"complete":false}"#, r#","more":{"complete":true}}"#, r#","rows":[,"complete":true}"#] {
-        assert !says_complete(std.bytes.of_str("$start$end"))
-    }
-}
-
 test "a write ID that came before with something else puts no doubt on this write" {
     let said = hemolith.wire.write_id_reused().message
     assert unknown_message("write_id_reused", said, .Some(std.Uuid.nil()), false) == said && said.contains("may have happened")
