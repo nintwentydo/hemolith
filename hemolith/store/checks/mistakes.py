@@ -45,6 +45,10 @@ STOPPED_IN_ROOM = '    // The database may have stopped while this write was mak
 STOPPED_IN_BATCH = "        // Somebody else's flush may have failed since the last batch.\n        if s.store.is_stopped() { fail Error.Stopped }\n"
 STOPPED_IN_ROOT = '    // It may have stopped since the last flush, and then nothing more is written.\n    if store.is_stopped() { fail Error.Stopped }\n'
 LOOK_AHEAD = '    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }\n'
+# Keeping writes and tidy-ups in step.
+SQUEEZE_TURN = '    if !s.store.file_turn.try_acquire(1) { let _ = s.store.never.acquire_timeout(1, std.time.millis(1)); return true }\n    defer s.store.file_turn.release(1)\n'
+HELD_BACK_LOG = 'used > most + limit / 4 / 1024 * patience'
+HELD_BACK_MEMORY = 'd.unwritten.len() > s.store.most_unwritten / 16 * 15 + s.store.most_unwritten / 32 * patience / 1024'
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
 
 # What it does wrong, the tests that have to notice and the seeds they get if it isn't the usual eight, then (file, code, code to put there instead) for each
@@ -127,11 +131,11 @@ MISTAKES = [
     # Being shared.
     ("two can open it at once", 'odd: only', '', [(OPEN, '    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch', '    if false { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch')]),
     ("uses another database's write", 'odd: a write', '', [(WRITE, '    if store != s.store.id { fail Error.OtherDatabase }\n    if time', '    let _ = store\n    if time')]),
-    ('two at once can write to the data file', 'threads: whoever runs', '', [(TIDY, '    s.store.file_turn.acquire(1)\n    defer s.store.file_turn.release(1)\n    let _ = s.write_waiting()?\n', '    let _ = s.write_waiting()?\n')]),
-    ("never waits for a tidy-up that can't keep up", 'threads: writes', '0:4', [(TIDY, '{ limit.saturating_mul(2) } else { limit }) { s.tidy()? }', '{ std.u64.MAX } else { limit }) { s.tidy()? }')]),
+    ('two at once can write to the data file', 'threads: whoever runs', '', [(TIDY, SQUEEZE_TURN, '')]),
+    ("never waits for a tidy-up that can't keep up", 'threads: writes', '0:4', [(TIDY, f'{HELD_BACK_LOG} || {HELD_BACK_MEMORY}', f'false && ({HELD_BACK_LOG} || {HELD_BACK_MEMORY})')]),
     ("the full check doesn't hold what it reads", 'threads: a full check', '', [
         ('hemolith/store/check.blood', '        let _ = d.space.hold(d.saved.number)\n', ''), ('hemolith/store/check.blood', '    store.with_desk { mut d => let _ = d.space.release(root.number) }\n', '')]),
-    ("a tidy-up doesn't give the file's turn back", 'ordinary:', '', [(TIDY, '    let store = s.store\n    defer store.file_turn.release(1)\n    let Tidy', '    let store = s.store\n    let Tidy')]),
+    ("a tidy-up doesn't give the file's turn back", 'ordinary:', '', [(TIDY, '    defer store.file_turn.release(1)\n    defer store.with_desk', '    defer store.with_desk')]),
     ("never tries a disk that was full again", 'full: a disk', '', [(TIDY, '    s.store.with_desk { mut d => d.no_room_for = std.u64.MAX; d.refusals = 0 }\n    if s.log is .Some(log) { log.try_again() }\n', '')]),
     ("only tries again for the data file, and not for the log", 'full: a disk', '', [(TIDY, '    if s.log is .Some(log) { log.try_again() }\n', '')]),
     ("only tries again for the log, and not for the data file", 'full: a disk', '', [(TIDY, 'd.no_room_for = std.u64.MAX; d.refusals = 0 }\n    if s.log', 'd.refusals = 0 }\n    if s.log')]),
@@ -154,7 +158,7 @@ MISTAKES = [
     ("a write that's refused early keeps the tree it loaded", 'ordinary: after a write', '', [(WRITE, 'room)) is .Err(e) { s.drop_pages(move inner); fail e }', 'room)) is .Err(e) { fail e }')]),
     ("a structure change that's refused early keeps the tree it loaded", 'ordinary: after a write', '', [(WRITE, '.Ordinary)) is .Err(e) { s.drop_pages(move inner); s.count', '.Ordinary)) is .Err(e) { s.count')]),
     ("a write with a bad time keeps the tree it loaded", 'ordinary: after a write', '', [(WRITE, 'if time == NO_TIME { s.drop_pages(move inner); ', 'if time == NO_TIME { ')]),
-    ("starts a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { s.store.turn.release(1); fail Error.Stopped }\n', '')]),
+    ("starts a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { if got { s.store.turn.release(1) }; fail Error.Stopped }\n', '')]),
     ("reads after the database has stopped", 'errors: nothing', '', [(SESSION, 'if v.stopped { Option<State>.None } else {', 'if v.stopped && false { Option<State>.None } else {')]),
     ("saves a write after the database has stopped", 'errors: nothing', '', [
         (WRITE, 'if s.store.is_stopped() || s.log.is_none() {', 'if s.log.is_none() {'), (WRITE, STOPPED_IN_ROOM, ''), (WRITE, STOPPED_IN_WAIT, '    if (try log.wait')]),
@@ -166,7 +170,7 @@ MISTAKES = [
         (TIDY, '    if mark.number != state.logged { fail Error.BadRoot }\n', '    if mark.number != state.logged { fail Error.BadRoot }\n    let before = store.with_desk { mut d => d.saved.generation }\n'), (TIDY, '    let generation = saved.generation + 1\n', '    let generation = before + 1\n')]),
     ("a write waits for a whole tidy-up because the log's file grew", 'damage: a log file that grows', '', [
         (TIDY, '    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n    if store', '    store.file_turn.acquire(1)\n    defer store.file_turn.release(1)\n    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n    if store')]),
-    ("starts a write without its turn", 'ordinary: a write that', '', [(WRITE, 'acquire_timeout(1, wait)', 'acquire_timeout(1, wait) || true')]),
+    ("starts a write without its turn", 'ordinary: a write that', '', [(WRITE, 'acquire_timeout(1, std.time.nanos(left))', 'acquire_timeout(1, std.time.nanos(left)) || true')]),
     ("waits for a turn that will never come", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { if got {', 'if got && s.store.is_stopped() { if got {')]),
     ("keeps a turn that it can't use", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { if got { s.store.turn.release(1) }; fail Error.Stopped }', 'if s.store.is_stopped() { fail Error.Stopped }')]),
     ("looks at the wrong log file's size during a tidy-up", 'damage: a log file that has', '', [(TIDY, 'd.log_file = 1 - d.log_file; ', '')]),
@@ -240,7 +244,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("only ever makes the data file longer by a whole step", 'full: opening', '', [(TIDY, 'step * step, want] {', 'step * step] {')]),
     ("makes changes again without the space that's kept back", 'full: deletes', '', [(OPEN, 's.store.spare_after(.Frees)', 's.store.spare_after(.Ordinary)')]),
     ("every save flushes the data file", 'ordinary: saves', '', [(TIDY, 'if logged >= d.first && d.known.reached < d.first { logged }', 'if logged > d.known.reached { logged }')]),
-    ("gives its turn back as soon as it has it", 'ordinary: a write that', '', [(WRITE, 'if got { .Some(s.begin_in_turn()) }', 'if got { s.store.turn.release(1); .Some(s.begin_in_turn()) }')]),
+    ("gives its turn back as soon as it has it", 'ordinary: a write that', '', [(WRITE, '? { .Some(s.begin_in_turn()) }', '? { s.store.turn.release(1); .Some(s.begin_in_turn()) }')]),
     ("saves the last root again without a new number", 'wiped:', '', [(TIDY, 'generation: root.generation + 1, extra: extra_bytes', 'generation: root.generation, extra: extra_bytes')]),
     ("the same, for the start of the data file", 'full: making', '', [(OPEN, '[0u8; 16]) catch { e => fail new_file_error(e) }', '[0u8; 16]) catch { e => fail page_error(e) }')]),
     # What the last review found.
@@ -251,10 +255,29 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
         (TIDY, '    if due {\n        s.flush_turn.acquire(1)\n        defer s.flush_turn.release(1)\n', '    if due {\n')]),
     ("says a save is safe without knowing how long the log's file is", 'errors: a save', '', [(WRITE, '    if looked.is_err() { store.stop(); fail Error.Stopped }\n', '    let _ = looked\n')]),
     ("closing tells the root about a save that hasn't been flushed", 'wiped: closing', '', [(TIDY, '    let logged = s.shown.with { mut v => v.state.logged }\n', '    let logged = s.with_desk { mut d => d.newest.logged }\n')]),
+    # Keeping writes and tidy-ups in step.
+    ('a write that finds memory full writes out everything', 'pace: a write that finds', '', [(TIDY, 's.write_some(s.store.burst_pages())?', 's.write_some(std.u64.MAX)?')]),
+    ('a write gives up once it has found memory full', "pace: a write that's bigger", '', [(WRITE, 'if !(s.squeeze()?) { tries += 1 }', '{ let _ = s.squeeze()?; tries += TRIES }')]),
+    ("whoever waits for room in memory doesn't look if the store has stopped", 'pace: a write that waits', '', [
+        (TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    s.store.with_desk { mut d => d.squeezes += 1 }', '    s.store.with_desk { mut d => d.squeezes += 1 }'),
+        (TIDY, '    if !s.store.file_turn.try_acquire(1) { let _', '    if s.store.is_stopped() || !s.store.file_turn.try_acquire(1) { let _')]),
+    ("memory that's filling up doesn't make a tidy-up due", 'pace: memory', '', [(TIDY, 's.store.with_desk({ mut d => d.unwritten.len() }) >= s.store.most_unwritten / 4 * 3', 'false')]),
+    ('waits for another tidy-up with the turn', 'pace: whoever wants', '', [
+        (TIDY, '        s.store.turn.release(1)\n        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n        s.store.turn.acquire(1)\n', '        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n')]),
+    ("writes don't keep in step with a tidy-up, and only stop at the end", 'pace: while a tidy-up', '', [(TIDY, 'limit / 2 + limit / 1024 * done / 4 * 5', 'limit / 4 * 7')]),
+    ("writes aren't held back when memory is nearly full", 'pace: writes stop', '', [(TIDY, f' || {HELD_BACK_MEMORY}', '')]),
+    ('new writes overtake whoever has waited longest', 'pace: while a tidy-up', '', [(TIDY, ' + limit / 4 / 1024 * patience', '')]),
+    ('every write is held back once a tidy-up runs', 'pace: while a tidy-up', '', [(TIDY, 'limit / 2 + limit / 1024', '0 * limit + limit / 1024')]),
+    ('a lone writer is held back with plenty of room', 'pace: a lone writer', '', [(TIDY, 'else { limit / 4 * 7 }', 'else { limit / 2 }')]),
+    ('a delete is held back for as long as it takes', 'pace: on a full disk', '', [(WRITE, 'if idle >= OVERDUE || !s.is_behind()', 'if !s.is_behind()')]),
+    ("doesn't count the zeros that a longer file needs", 'pace: a file that grows', '', [(TIDY, 'd.room = to; d.unflushed += to - have', 'd.room = to')]),
+    ("counts pages that somebody else has flushed already", 'ordinary: looking after', '', [(TIDY, '    s.with_desk { mut d => d.unflushed = 0 }\n', '')]),
+    ('leaves those zeros for a save to flush', 'pace: a file that grows', '', [(TIDY, '>= 2 * s.store.burst_pages() {', '>= 2 * s.store.burst_pages() && false {')]),
 ]
 
 # These leave a caller waiting for ever, so a test that never ends is what noticing them looks like.
-WAITS = {"a tidy-up doesn't give the file's turn back", "a tidy-up can't finish while a write waits for it", "keeps a turn that it can't use"}
+WAITS = {"a tidy-up doesn't give the file's turn back", "a tidy-up can't finish while a write waits for it", "keeps a turn that it can't use",
+         "whoever waits for room in memory doesn't look if the store has stopped", 'a lone writer is held back with plenty of room', 'a delete is held back for as long as it takes'}
 
 
 def copy_workspace(root, to):
