@@ -11,11 +11,11 @@ priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { R
         answer = .None
         let schema: view hemolith.schema.Schema = schema_before(ready, i)
         // A request that starts over can't take the same chance again, even if nothing has changed yet.
-        let careful = r.may_miss || r.allowed is .OnlyPlainly
+        let careful = r.may_miss || r.allowed is .Carefully | .OnlyPlainly
         // Once nothing after it can use the answer, a step doesn't find out whether every row is there.
         let look = !careful && !ready.quicker.is_empty() && i < ready.quicker[ready.quicker.len() - 1].at
         // With next to no rows, a shortcut can take a little more than looking at all of them. If that's too much, the request starts over without.
-        if !careful && quicker_for(ready, i).is_some() { r.took_a_chance = true }
+        if !careful && quicker_for(ready, i).is_some() { take_second_plan(mut r) }
         match step_at(ready, i, careful) {
             .Read(s) => {
                 let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
@@ -32,6 +32,12 @@ priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { R
         end_step(mut r)
     }
     Done { answer: move answer, changed }
+}
+
+/// Notes that the request does something for a second plan, so it starts over without them if it runs short. See [[next_try]].
+priv fn take_second_plan(mut r: Runner) {
+    r.took_a_chance = true
+    r.took_second_plan = true
 }
 
 /// The structure that step `i` sees.
@@ -75,8 +81,8 @@ priv fn look_for(mut r: Runner, mut t: Targets, v: hemolith.value.Value) needs {
         t.all_there = false
         return
     }
-    // Only a shortcut needs this, so it can't be what the request is refused for. See `turns.blood`.
-    r.took_a_chance = true
+    // Only a second plan needs this, so it can't be what the request is refused for.
+    take_second_plan(mut r)
     pay_for(mut r, 1)?
     let number = Rows.number_of(to.table, to.id) catch { e => fail read_failed(mut r, e) }
     t.all_there = number.is_some()

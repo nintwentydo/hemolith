@@ -101,9 +101,10 @@ to get wrong:
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that
   leaves the request short of work or memory, it starts over and only goes the plain way.
-  The start of an order is given up like that too, and so is a second plan. So none of these
-  can get a request refused, and none makes one do more than twice the work it's allowed.
-  `turns.blood` has the details.
+  The start of an order is given up like that too. So neither can get a request refused, and
+  neither makes one do more than twice the work it's allowed. If a second plan falls short,
+  the request first starts over without those, so then it's three times. `turns.blood` has
+  the details.
 - **An index isn't given up.** Finding the rows that point at one person costs a lookup and
   two units for each row, where looking at the whole table costs one for each. If nearly
   every row is wanted, a request can need up to about twice the limit that `check_plainly`

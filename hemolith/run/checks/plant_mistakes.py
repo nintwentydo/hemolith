@@ -13,6 +13,7 @@ It fails if a mistake's code isn't there any more, or the broken code doesn't co
 import argparse
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -101,7 +102,7 @@ MISTAKES = [
     ("a second delete from the same table forgets that it leaves links", "writes.blood",
      "return (c.reached[i].cleared.clone(), c.reached[i].leaves_links)", "return (c.reached[i].cleared.clone(), false)"),
     ("a step runs as if every row was there, though one may not be", "change.blood",
-     "match step_at(ready, i, careful) {", "match step_at(ready, i, r.allowed is .OnlyPlainly) {"),
+     "match step_at(ready, i, careful) {", "match step_at(ready, i, r.allowed is .Carefully | .OnlyPlainly) {"),
     ("a later step that's fine takes the note back", "change.blood",
      "        let careful = r.may_miss ||", "        if ready.steps[i] is .Insert(_) { r.may_miss = false }\n        let careful = r.may_miss ||"),
     ("only the last row that a step points at counts", "change.blood",
@@ -109,13 +110,13 @@ MISTAKES = [
     ("whether a hidden row is there shows in the work", "change.blood",
      "    if has_number(r.unseen, to.table) {\n        t.all_there = false\n        return\n    }\n", ""),
     ("a request can be refused for the work of looking for a row", "change.blood",
-     "    r.took_a_chance = true\n    pay_for(mut r, 1)?\n    let number", "    pay_for(mut r, 1)?\n    let number"),
+     "    take_second_plan(mut r)\n    pay_for(mut r, 1)?\n    let number", "    pay_for(mut r, 1)?\n    let number"),
     ("looking for a row isn't counted as work", "change.blood",
-     "    r.took_a_chance = true\n    pay_for(mut r, 1)?\n    let number", "    r.took_a_chance = true\n    let number"),
+     "    take_second_plan(mut r)\n    pay_for(mut r, 1)?\n    let number", "    take_second_plan(mut r)\n    let number"),
     ("a request that starts over looks for rows again", "change.blood",
      "let look = !careful && !ready", "let look = !r.may_miss && !ready"),
     ("a request that starts over takes the same chance again", "change.blood",
-     "let careful = r.may_miss || r.allowed is .OnlyPlainly\n", "let careful = r.may_miss\n"),
+     "let careful = r.may_miss || r.allowed is .Carefully | .OnlyPlainly\n", "let careful = r.may_miss\n"),
     ("the last change before a read doesn't look for its rows", "change.blood",
      "&& i < ready.quicker[ready.quicker.len() - 1].at", "&& i + 1 < ready.quicker[ready.quicker.len() - 1].at"),
     ("a second plan that takes too much gets the request refused", "ready.blood",
@@ -141,7 +142,7 @@ MISTAKES = [
     ("nothing is found that points at a missing row", "loops.blood",
      "if number is .None && (!r.shortcuts || r.may_miss) {", "if number is .None && !r.shortcuts {"),
     ("a request that runs short with the quick plans doesn't try without", "change.blood",
-     "quicker_for(ready, i).is_some() { r.took_a_chance = true }", "quicker_for(ready, i).is_some() { r.took_a_chance = r.took_a_chance }"),
+     "quicker_for(ready, i).is_some() { take_second_plan(mut r) }", "quicker_for(ready, i).is_some() { r.took_a_chance = r.took_a_chance }"),
     ("nothing notes that a loop runs slower after a change", "choose.blood",
      "if c.may_miss && runs_slower(c.plan, source, way) {", "if false && runs_slower(c.plan, source, way) {"),
     ("nothing notes what a row that was found would have allowed", "choose.blood",
@@ -149,17 +150,19 @@ MISTAKES = [
     ("a batch from a unique rule isn't counted as memory", "between.blood",
      "        count_buffers(mut r, n)?\n        r.states[n.to_u64()].numbers.reset(0)\n", "        r.states[n.to_u64()].numbers.reset(0)\n"),
     ("a step looks for rows though the shortcuts have ended", "change.blood",
-     "let look = !careful && !ready", "let look = !(r.allowed is .OnlyPlainly) && !ready"),
+     "let look = !careful && !ready", "let look = !(r.allowed is .Carefully | .OnlyPlainly) && !ready"),
     ("a read that starts over tries both ways again", "run.blood",
      "    read_once(ready, limits, stop, .OnlyPlainly, mut is_short)?", "    read_once(ready, limits, stop, ready.allowed, mut is_short)?"),
-    ("a change that starts over tries both ways again", "run.blood",
-     "    change_as(ready, limits, stop, encode, .OnlyPlainly, mut is_short)?", "    change_as(ready, limits, stop, encode, ready.allowed, mut is_short)?"),
+    ("a change that starts over without second plans can't go the plain way after that", "turns.blood",
+     "    if r.allowed is .OnlyPlainly || !ran_short(r)", "    if r.allowed is .Carefully | .OnlyPlainly || !ran_short(r)"),
+    ("a second plan that falls short costs the steps before it their shortcuts", "turns.blood",
+     "{ .Carefully } else { .OnlyPlainly })", "{ .OnlyPlainly } else { .OnlyPlainly })"),
     ("a change that runs short is refused", "run.blood",
-     "            is_short = ran_out\n", ""),
+     "            give_up(false)?\n            again = next\n", "            give_up(false)?\n"),
     ("a write with an ID that runs short is refused for good", "run.blood",
-     "            if ran_out {\n", "            if ran_out && key.fingerprint.len() == 0 {\n"),
+     "            if next.is_some() {\n", "            if next.is_some() && key.fingerprint.len() == 0 {\n"),
     ("a write with an ID keeps the changes of the run that fell short", "run.blood",
-     "            if ran_out {\n                give_up(true)?\n", "            if ran_out {\n"),
+     "            if next.is_some() {\n                give_up(true)?\n", "            if next.is_some() {\n"),
     ("a turn that's lost isn't paid for", "turns.blood",
      "    r.work_left = t.left - (t.given - std.num.min(t.given, r.work_left))\n", "    r.work_left = t.left\n"),
     ("a turn that runs out ends the request", "turns.blood",
@@ -223,17 +226,19 @@ def fresh_copy(folder):
     shutil.copytree(WORKSPACE, folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", ".blood", "__pycache__", ".planning"))
 
 
-def ask_at_random(folder):
-    """Whether random requests differ from the reference, and what went wrong if they couldn't be asked. They're the same ones each time."""
+def ask_at_random(folder, *until):
+    """How many random requests it asked, whether one differed from the reference, and what went wrong if they couldn't be asked. They're the same
+    ones each time."""
     code, said = run(folder, 240, "blood", "build", "hemolith.conform.main", "--release", "-o", "./planted")
     if code != 0:
-        return False, "it doesn't build"
-    code, said = run(folder, 100, sys.executable, str(folder / PACKAGE / "checks/shortcuts.py"), "./planted", "--count", "1000000", "--seconds", "50",
-                     "--quick", "--stop-after", "1", "--seed", "7")
-    # Only a difference counts. If the check itself broke or never ended, that proves nothing.
-    if code == 1 and "\nFirst: " in "\n" + said:
-        return True, ""
-    return False, "" if code == 0 else "the random requests " + ("never ended" if code is None else f"broke: {said[-300:]}")
+        return 0, False, "it doesn't build"
+    code, said = run(folder, 200, sys.executable, str(folder / PACKAGE / "checks/shortcuts.py"), "./planted", "--count", "1000000", *until, "--quick", "--stop-after", "1", "--seed", "7")
+    asked = re.search(r"^(\d+) requests in ", said, re.M)
+    if code is None or not asked:
+        return 0, False, "the random requests " + ("never ended" if code is None else f"broke: {said[-300:]}")
+    # Only a difference counts. If the check itself broke, that proves nothing.
+    differs = "\nFirst: " in "\n" + said
+    return int(asked[1]), differs, "" if differs or code == 0 else f"the random requests broke: {said[-300:]}"
 
 
 def try_one(folder, mistake, always_random):
@@ -245,7 +250,7 @@ def try_one(folder, mistake, always_random):
     path.write_text(text.replace(now, broken))
     try:
         by = []
-        code, said = run(folder, 400, "blood", "test", "hemolith.run", "-k", "shortcuts:")
+        code, said = run(folder, 900, "blood", "test", "hemolith.run", "-k", "shortcuts:")
         if code is None:
             return False, "the tests took too long"
         if "executed=" not in said or "executed=0" in said:
@@ -254,13 +259,13 @@ def try_one(folder, mistake, always_random):
             failed = [line.split(" (depth")[0].split("shortcuts: ")[-1] for line, after in zip(said.splitlines(), said.splitlines()[1:]) if after.startswith("  fail")]
             by.append("the test “" + "” and “".join(failed) + "”" if failed else "a test")
         if not by or always_random:
-            differs, why = ask_at_random(folder)
+            asked, differs, why = ask_at_random(folder, "--seconds", "50")
             if why:
                 return False, why
             if differs:
                 # If the same requests differ without the mistake, they didn't notice it.
                 path.write_text(text)
-                differs, why = ask_at_random(folder)
+                _, differs, why = ask_at_random(folder, "--count", str(asked))
                 if differs or why:
                     return False, why or "the random requests differ without the mistake too"
                 by.append("the random requests")

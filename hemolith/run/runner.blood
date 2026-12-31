@@ -44,6 +44,8 @@ priv struct Runner {
     priv work_left: u64,
     /// Whether a loop went a way that can cost more than the plain one. See [[ran_short]].
     priv took_a_chance: bool,
+    /// Whether any of that was for a step's second plan. See [[next_try]].
+    priv took_second_plan: bool,
     /// Bytes that haven't added up to a unit of work yet.
     priv unpaid: u64,
     /// The most bytes it may hold.
@@ -117,6 +119,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         problem: .None,
         work_left: limits.work,
         took_a_chance: false,
+        took_second_plan: false,
         unpaid: 0,
         memory: std.num.min(limits.memory, MOST_MEMORY),
         other_bytes: 0,

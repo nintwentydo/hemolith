@@ -705,17 +705,21 @@ class Two(Checks):
 
     def agree(self, case):
         """Compares the four ways with each other, for when the reference can't say what's right."""
-        codes, saved = {}, {}
+        codes, saved, rows = {}, {}, {}
         for how, checks in self.ways.items():
             if checks.program.open(case.schema, case.rows):
                 return
-            codes[how] = code_of(checks.program.ask(case.text, case.params))
-            saved[how] = checks.program.dump()
+            reply = checks.program.ask(case.text, case.params)
+            codes[how], saved[how] = code_of(reply), checks.program.dump()
+            rows[how] = sorted(json.dumps(x, sort_keys=True) for x in reply.get("rows") or [])
         # Which refusal comes first can depend on the order it reads rows in, but not whether there is one.
         if len({code is None for code in codes.values()}) > 1:
             raise Different(f"They don't agree, and it's too much for the reference. {codes}")
         if any(x != saved["With shortcuts"] for x in saved.values()):
             raise Different("They don't agree about what to save, and it's too much for the reference.")
+        # Which rows come within a limit, and the order of a list, can be up to the program.
+        if not any(word in case.text for word in ("limit", "list(")) and None in codes.values() and any(x != rows["With shortcuts"] for x in rows.values()):
+            raise Different("They don't agree about the rows, and it's too much for the reference.")
 
     def check(self, case):
         case = with_fitting_indexes(case)

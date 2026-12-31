@@ -23,6 +23,9 @@ test "shortcuts: a change that leaves every row in place keeps the ones after it
             "select at, one(Person where name = 'p1').name as who from Post order by score, at limit 2",
             "select at, one(Person where name = 'p1').name as who from Post order by score, at, id limit 2",
             "select at from Post where author = ${crowd_id(8_888)}",
+            // Each of these loses its shortcut in one place only, so nothing else can make up for a note that's missing.
+            "select name from Person where exists(posts where at = 3)",
+            "select list(author.name from Post limit 2) as l from Person where id = $quiet",
             "update Post set score = 1 where author.name = 'p7'; select at from Post where author.name = 'p7' order by at, id",
         ]
         // An ID can only be used once, so each NEW is another one.
@@ -275,8 +278,8 @@ priv fn said_so_far(setup: str, text: str, plainly: bool) -> str needs { std.sys
         Rows.structure(mut known) catch { e => fail storage_error(e) }
         let ready = if plainly { check_plainly(request, text, known, Params.new(), 0, anything)? } else { check(request, text, known, Params.new(), 0, anything)? }
         Changes.begin(ready.known.id, Cutoff {}) catch { _ => fail refusal(.Unsupported, .None, "It couldn't begin.") }
-        let ran_out = false
-        let ran = try run_to_end(ready, PLENTY, .None, ready.allowed, mut ran_out)
+        let again: Option<Allowed> = .None
+        let ran = try run_to_end(ready, PLENTY, .None, ready.allowed, mut again)
         give_up(false)?
         let (done, _) = ran?
         let .Some(answer) = done.answer else { return "nothing" }
@@ -301,6 +304,58 @@ test "shortcuts: a pair that's linked many times for a while is counted in full"
     }
 }
 
+/// `Carefully` is what a request does that has no second plans at all. Whatever those cost, and whatever came before them, a limit that's enough
+/// without them has to be enough with them.
+test "shortcuts: a second plan never needs a higher limit than going without" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let p = crowd_id(1)
+        let posts = std.text.join(["insert into Post set author = $p, at = $i" for i in 0..100u64], "; ")
+        let setup = "create table Person (name text unique); create table Post (author references Person, at int); create table Blank (author references Person); insert into Person set id = $p, name = 'p'; $posts"
+        // Starting from the person is what makes the first look cheap. It has to keep that when it starts over.
+        let first = "select at from Post where author.name = 'q'"
+        // Here it's a waste, because the person leads to every post.
+        let wasteful = "select count(*) as n from Post where author.name >= 'p'"
+        let (twice, thrice) = (0u64, 0u64)
+        for rest in ["insert into Post set author = $p, at = 100; select author.name as who from Blank", "insert into Person set name = 'x'; select at from Post where author.id = $p",
+            "insert into Person set name = 'x'; select at from Post where author.name = 'p' order by at", "update Person set name = 'p' where true; select count(*) as n from Post where author.id = $p"] {
+            for text in ["$first; $rest", "$wasteful; $rest"] {
+                // Without second plans, it could try both ways first, and only go the plain way if that fell short.
+                let least = std.num.min(least_to_start(setup, text, .Carefully)?, least_to_start(setup, text, .OnlyPlainly)?)
+                for work in [least, least + 1, least + 20, least * 2, least * 4] {
+                    let (said, times) = with_work(setup, text, work, .Both)?
+                    if said != "changed 1" { dbg("$text with $work, $least without: $said") }
+                    assert said == "changed 1" && times <= 3
+                    if times == 2 { twice += 1 }
+                    if times == 3 { thrice += 1 }
+                }
+            }
+        }
+        // Otherwise this proves nothing.
+        if twice == 0 || thrice == 0 { dbg("$twice started over once, and $thrice twice") }
+        assert twice > 0 && thrice > 0
+    }
+}
+
+/// The least work that's enough for a request that starts out like this.
+priv fn least_to_start(setup: str, text: str, allowed: Allowed) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let (low, high) = (0u64, 4_096u64)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if with_work(setup, text, middle, allowed)?.0 == "work_limit" { low = middle } else { high = middle }
+    }
+    high
+}
+
+/// What a request says with this much work, and how often it started.
+priv fn with_work(setup: str, text: str, work: u64, allowed: Allowed) -> (str, u64) needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = store_with(setup)?
+    defer MemoryStore.release(move store)
+    let watch = new_watch()
+    defer end_watch(move watch)
+    let said = refused_code(try change_in(store, watch, text, allowed, work))
+    (said, calls_of(watch, .Begin))
+}
+
 /// Links are read a batch at a time, and a batch takes memory like anything else.
 test "shortcuts: the links between two rows are counted as memory while they're read" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
@@ -308,15 +363,17 @@ test "shortcuts: the links between two rows are counted as memory while they're 
         let people = "insert into Person set id = $p, n = 0; insert into Person set id = $q, n = 0"
         // With a unique rule, it reads the rule. That can only find so many while the rule is broken.
         let ruled = "create table Person (n int); create table Link (a references Person, b references Person, between a and b inverse friends, unique (a, b)); $people"
-        let links = std.text.join(["insert into Link set a = $p, b = $q" for _ in 0..340u64], "; ")
-        let broken = "$links; update Person set n = count(friends where id = $q) where id = $p; delete from Link where true; select n from Person where id = $p"
+        // Each is deleted by itself, so that nothing else in the request needs as much memory as reading the rule.
+        let links = std.text.join(["insert into Link set id = ${crowd_id(500 + i)}, a = $p, b = $q" for i in 0..336u64], "; ")
+        let mends = std.text.join(["delete from Link where id = ${crowd_id(500 + i)}" for i in 0..336u64], "; ")
+        let broken = "$links; update Person set n = count(friends where id = $q) where id = $p; $mends; select n from Person where id = $p"
         // Without one, it reads the links of both. They have one in common.
         let free = "create table Person (n int); create table Link (a references Person, b references Person, between a and b inverse friends); $people"
         let others = std.text.join(["; insert into Person set id = ${crowd_id(100 + i)}, n = 0; insert into Link set a = $p, b = ${crowd_id(100 + i)}; insert into Link set a = ${crowd_id(100 + i)}, b = $q" for i in 0..340u64], "")
         let look = "insert into Person set n = 5; select count(friends where id = $q) as n from Person where id = $p"
         // A batch has up to 256 links, and each takes a number of 8 bytes at the very least.
-        for (setup, text, wanted) in [(ruled.clone(), broken.clone(), "changed 681"), ("$free; insert into Link set a = $p, b = $q$others", look.clone(), "changed 1")] {
-            assert with_limits(setup, text, Limits { memory: 256 * 8, ..PLENTY }, false)? == "memory_limit"
+        for (setup, text, wanted, too_little) in [(ruled.clone(), broken.clone(), "changed 673", 4_096u64), ("$free; insert into Link set a = $p, b = $q$others", look.clone(), "changed 1", 256 * 8)] {
+            assert with_limits(setup, text, Limits { memory: too_little, ..PLENTY }, false)? == "memory_limit"
             let said = with_limits(setup, text, Limits { memory: 256 * 1_024, ..PLENTY }, false)?
             if said != wanted { dbg("$text: $said") }
             assert said == wanted
