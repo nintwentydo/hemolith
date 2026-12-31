@@ -589,6 +589,25 @@ test "changing the structure counts everything that's copied" {
     }
 }
 
+test "the links that deletes follow are only listed once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table A (n int); create table B (n int, a references A on delete cascade); create table C (n int, b references B on delete cascade)")?
+        defer MemoryStore.release(move store)
+        let schema = structure_of(store)?
+        let text = "delete from A where false"
+        let request = hemolith.query.parse(text)?
+        let params = Params.new()
+        let asked = Asked { request, text, everything: schema, hidden: [], may_restructure: false, params, now: 0 }
+        let c = new_checker(true)
+        let _ = reach(mut c, asked, number_of_table(schema, "A"), NOWHERE)?
+        assert c.links.len() == 2
+        // A delete from B would find the link from C, if it made a list of its own.
+        c.links.clear()
+        let _ = reach(mut c, asked, number_of_table(schema, "B"), NOWHERE)?
+        assert c.links.is_empty()
+    }
+}
+
 @tag("slow")
 test "long parameters that are equal aren't compared, and links are only looked for once" {
     // Neither of these can be stopped, because a request has no time limit while it's checked. With the mistake,
@@ -623,8 +642,9 @@ test "the memory limit counts the values of a row that's about to be written" {
         let params = Params.new()
         params.set("w", .Text("a".repeat(size)))
         let sets = std.text.join(["f$i = $$w" for i in 0..200u64], ", ")
-        assert say(store, "insert into W set n = 1; insert into W set n = 2, $sets", params, anything) == "changed 2 "
-        // It holds the values and the row they make, and then only the row.
+        assert say(store, "insert into W set n = 1", params, anything) == "changed 1 "
+        // Even a row with nothing in it has a list of values. There's no long row yet, because finding the row to
+        // change would hold more than the change does.
         let empty = 200 * std.mem.size_of<hemolith.value.Value>()
         let narrow = store_with("create table W (n int); insert into W set n = 1")?
         defer MemoryStore.release(move narrow)
@@ -633,10 +653,18 @@ test "the memory limit counts the values of a row that's about to be written" {
             if wide < one + empty { dbg("$text: $wide with 200 more fields, and $one without") }
             assert wide >= one + empty
         }
-        for text in ["insert into W set n = 3, $sets", "update W set $sets where n = 1", "update W set n = 2 where n = 2"] {
+        assert say(store, "insert into W set n = 2, $sets", params, anything) == "changed 1 "
+        for (text, copies) in [
+            // The values, and the row they make.
+            ("insert into W set n = 3, $sets", 2u64),
+            // The row as it was, the values that stay, the new ones, and the new row.
+            ("update W set $sets where n = 2", 4),
+            // The same without any new ones.
+            ("update W set n = 2 where n = 2", 3),
+        ] {
             let needed = memory_needed(store, text, params)
-            if needed < 2 * 200 * size || needed > 5 * 200 * size { dbg("${text[..30]}: $needed") }
-            assert needed >= 2 * 200 * size && needed <= 5 * 200 * size
+            if needed < copies * 200 * size || needed > (copies + 1) * 200 * size { dbg("${text[..30]}: $needed") }
+            assert needed >= copies * 200 * size && needed <= (copies + 1) * 200 * size
         }
         // The next statement can have all of it again.
         let once = memory_needed(store, "insert into W set n = 3, $sets", params)
