@@ -135,6 +135,79 @@ pub fn Write.part<S: PageReader + std.Copy>(w: Write<S>, tree: u64, from: [u8], 
     part_from(source_of(w), root, range(from, to, way, most), mut out)?
 }
 
+/// Reads entries from `from` on, in order, and adds their values to the end of `into`. `out` says where each one is. True means that there
+/// are more after them.
+///
+/// It stops at `most` entries, or at the first page that makes `into`, plus the lengths of the long values found, reach `full`. But if there
+/// are any entries, it always gives one. `into` can end up a page longer than `full`, or than it was if that's already more, but no longer.
+/// To carry on, ask again from the last key with a zero byte added.
+///
+/// It mostly copies whole pages, so `into` also gets what's between the values. They aren't always in the order of their keys, and there can
+/// be other bytes after the last one.
+///
+/// It uses the memory of `out` again, so once that and `into` are big enough nothing is allocated. If it fails, `into` stays as it was and
+/// `out` is left empty.
+pub fn part_onto<S: PageReader + std.Copy>(s: S, root: Root, from: [u8], most: u64, full: u64, mut into: Vec<u8>, mut out: Places) -> bool needs { std.sys.Fs } fails { Error } {
+    part_onto_from(Source { s, drafts: .None }, root, from, most, full, mut into, mut out)?
+}
+
+/// Like `part_onto`, in a tree as this write has it now. To load a long value from it, use `Write.load`.
+pub fn Write.part_onto<S: PageReader + std.Copy>(w: Write<S>, tree: u64, from: [u8], most: u64, full: u64, mut into: Vec<u8>, mut out: Places) -> bool needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    let root = current(w, tree)?
+    part_onto_from(source_of(w), root, from, most, full, mut into, mut out)?
+}
+
+priv fn part_onto_from<S: PageReader + std.Copy>(src: Source<S>, root: Root, from: [u8], most: u64, full: u64, mut into: Vec<u8>, mut out: Places) -> bool needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    let start = into.len()
+    errdefer { into.truncate(start); out.clear() }
+    let r = range(from, .None, .Forwards, std.num.max(most, 1))
+    let aim = Aim.Key
+    // The caller loads the long values. A page can name hundreds, so they have to count, or it would copy pages that nobody has room for.
+    let apart: u64 = 0
+    let next = first_at(src, root, r, mut out.way)?
+    while next is .Some(at) {
+        let had = out.longs.len()
+        let is_cut = place_leaf(src, at, r, aim, mut into, mut out)?
+        for i in had..out.longs.len() { apart = apart.saturating_add(out.longs[i].len) }
+        if out.len() > 0 && (out.len() == r.most || into.len().saturating_add(apart) >= full) { return is_cut || leads_on(out.way) }
+        aim = .First
+        next = next_at(src, root, r, mut out.way)?
+    }
+    false
+}
+
+/// Whether any branch above the last leaf has an entry after the one we took. No page is empty, so then there's a key after that leaf.
+priv fn leads_on(way: Entries) -> bool { way.path.any({ step => step.index + 1 < step.count }) }
+
+/// Adds the part of the range that's in a leaf to `into`, and says whether the leaf has more of it than was asked for.
+@inline
+priv fn place_leaf<S: PageReader + std.Copy>(src: Source<S>, at: PageRef, r: Range, aim: Aim, mut into: Vec<u8>, mut out: Places) -> bool needs { std.sys.Fs } fails { Error } {
+    let had = into.len()
+    let n = out.marks.len()
+    let longs = out.longs.len()
+    let took: Option<bool> = .None
+    if at.page == 0 {
+        if src.draft(at) is .Some(p) { took = place_part(p, r, aim, mut into, mut out) }
+    } else {
+        // This can run more than once, and only the last time counts.
+        read(src.s, at) { p => into.truncate(had); out.back_to(n, longs); took = place_part(p, r, aim, mut into, mut out) }?
+    }
+    let .Some(is_cut) = took else { fail damaged(src.name(at)) }
+    if !belongs(src, out.way, 0)? { fail damaged(src.name(at)) }
+    is_cut
+}
+
+@inline
+priv fn place_part<P: Raw>(p: P, r: Range, aim: Aim, mut into: Vec<u8>, mut out: Places) -> Option<bool> {
+    let .Some(h) = head_of(p) else { return .None }
+    if h.level != 0 || !take_ends(p, h, mut out.way) { return .None }
+    let .Some(some) = stretch_in(p, h, r, aim, r.most - out.len()) else { return .None }
+    if !place_entries(mut out, p, h, some.from, some.to, mut into) { return .None }
+    .Some(some.is_cut)
+}
+
 priv fn range(from: [u8], to: Option<[u8]>, way: Direction, most: u64) -> Range { Range { from, to: to ?? [], ends: to.is_some(), back: way == .Backwards, most } }
 
 priv fn part_from<S: PageReader + std.Copy>(src: Source<S>, root: Root, r: Range, mut out: Entries) -> bool needs { std.sys.Fs } fails { Error } {
@@ -162,13 +235,27 @@ priv enum Aim { First, Last, Key }
 
 /// Copies the part of the range in the first leaf that could hold any of it, and says whether there may be more.
 priv fn first_leaf<S: PageReader + std.Copy>(src: Source<S>, root: Root, r: Range, mut got: Entries) -> bool needs { std.sys.Fs } fails { Error } {
-    got.path.clear()
-    if root.entries == 0 { return false }
-    go_to_leaf(src, root.at, root.level, r, .Key, mut got)?
+    let .Some(at) = first_at(src, root, r, mut got)? else { return false }
+    copy_leaf(src, at, r, .Key, mut got)?
 }
 
 /// The same for the leaf after that one, or before it when going backwards.
 priv fn next_leaf<S: PageReader + std.Copy>(src: Source<S>, root: Root, r: Range, mut got: Entries) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(at) = next_at(src, root, r, mut got)? else { return false }
+    copy_leaf(src, at, r, if r.back { .Last } else { .First }, mut got)?
+}
+
+/// The first leaf that could hold any of the range. `.None` if there isn't one.
+@inline
+priv fn first_at<S: PageReader + std.Copy>(src: Source<S>, root: Root, r: Range, mut got: Entries) -> Option<PageRef> needs { std.sys.Fs } fails { Error } {
+    got.path.clear()
+    if root.entries == 0 { return .None }
+    .Some(go_to_leaf(src, root.at, root.level, r, .Key, mut got)?)
+}
+
+/// The leaf after the last one, or before it when going backwards.
+@inline
+priv fn next_at<S: PageReader + std.Copy>(src: Source<S>, root: Root, r: Range, mut got: Entries) -> Option<PageRef> needs { std.sys.Fs } fails { Error } {
     while got.path.try_pop() is .Some(step) {
         if (if r.back { step.index == 0 } else { step.index + 1 >= step.count }) { continue }
         let index = if r.back { step.index - 1 } else { step.index + 1 }
@@ -180,11 +267,11 @@ priv fn next_leaf<S: PageReader + std.Copy>(src: Source<S>, root: Root, r: Range
             read(src.s, step.at) { p => to = onwards(p, level, step.index, index, r) }?
         }
         let .Some(on) = to else { fail damaged(src.name(step.at)) }
-        if on.past { return false }
+        if on.past { return .None }
         got.path.push(Step { index, ..step })
-        return go_to_leaf(src, on.at, level - 1, r, if r.back { .Last } else { .First }, mut got)?
+        return .Some(go_to_leaf(src, on.at, level - 1, r, if r.back { .Last } else { .First }, mut got)?)
     }
-    false
+    .None
 }
 
 @derive(Copy)
@@ -207,9 +294,9 @@ priv fn onwards<P: Raw>(p: P, level: u8, was: u64, index: u64, r: Range) -> Opti
     .Some(Onwards { at, past })
 }
 
-/// Goes down from a page to a leaf, and copies the leaf's part of the range.
+/// Goes down from a page to a leaf.
 @inline
-priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_level: u8, r: Range, aim: Aim, mut got: Entries) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_level: u8, r: Range, aim: Aim, mut got: Entries) -> PageRef needs { std.sys.Fs } fails { Error } {
     let at = top
     let level = from_level
     while level > 0 {
@@ -225,6 +312,12 @@ priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_
         at = s.1
         level -= 1
     }
+    at
+}
+
+/// Copies a leaf's part of the range, and says whether there may be more after it.
+@inline
+priv fn copy_leaf<S: PageReader + std.Copy>(src: Source<S>, at: PageRef, r: Range, aim: Aim, mut got: Entries) -> bool needs { std.sys.Fs } fails { Error } {
     let had = got.n
     let bytes = got.bytes.len()
     let took: Option<bool> = .None
@@ -307,6 +400,18 @@ priv fn take_ends<P: Raw>(p: P, h: Head, mut got: Entries) -> bool {
 priv fn copy_part<P: Raw>(p: P, r: Range, aim: Aim, mut got: Entries) -> Option<bool> {
     let .Some(h) = head_of(p) else { return .None }
     if h.level != 0 || !take_ends(p, h, mut got) { return .None }
+    let .Some(some) = stretch_in(p, h, r, aim, r.most - got.n) else { return .None }
+    if !add_entries(mut got, p, h, some.from, some.to, r.back) { return .None }
+    .Some(some.is_cut || (if r.back { some.from == 0 } else { some.to == h.count }))
+}
+
+/// Entries `from` to `to` of a leaf. `is_cut` if the leaf has more of the range than that.
+@derive(Copy)
+priv struct Stretch { from: u64, to: u64, is_cut: bool }
+
+/// Which of a leaf's entries are in the range, and no more than `room` of them. `.None` if the leaf makes no sense.
+@inline
+priv fn stretch_in<P: Raw>(p: P, h: Head, r: Range, aim: Aim, room: u64) -> Option<Stretch> {
     let from: u64 = 0
     let to = h.count
     if r.from.len() > 0 && (r.back || aim is .Key) {
@@ -317,11 +422,8 @@ priv fn copy_part<P: Raw>(p: P, r: Range, aim: Aim, mut got: Entries) -> Option<
         let .Some(spot) = seek(p, h, r.to) else { return .None }
         to = spot.at
     }
-    if from >= to { return .Some(if r.back { from == 0 } else { to == h.count }) }
     // Only the ones nearest to where the range starts, if there are more than asked for.
-    let room = r.most - got.n
-    let cut = to - from > room
-    if cut { if r.back { from = to - room } else { to = from + room } }
-    if !add_entries(mut got, p, h, from, to, r.back) { return .None }
-    .Some(cut || (if r.back { from == 0 } else { to == h.count }))
+    let is_cut = from < to && to - from > room
+    if is_cut { if r.back { from = to - room } else { to = from + room } }
+    .Some(Stretch { from, to, is_cut })
 }
