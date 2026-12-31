@@ -215,7 +215,7 @@ def a_second_reply_on_a_clock_that_went_back(s):
     key, other = s.key("w"), s.key("w", 2)
     s.start()
     s.keep(key, "no", "new")
-    for word, why, theirs in (("same", "write_id_used", "different"), ("expired", "write_id_expired", "expired")):
+    for word, why, theirs in (("same", "write_id_used", "different"), ("expired", "write_expired", "expired")):
         if word == "expired":
             s.move_clock(2 * DAY)
             s.keep(s.key("later", at=2 * DAY), "no", "new")
