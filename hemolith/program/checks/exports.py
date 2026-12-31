@@ -374,6 +374,7 @@ def refused(server, says, *words):
     """It has to say what's wrong, and end with 1 rather than fall over."""
     ran = run(server, *words)
     check(ran.returncode == 1 and says in ran.stderr and "trap" not in ran.stderr, f"hemolith {[str(w) for w in words]} ended with {ran.returncode} and said: {ran.stderr[-400:]}. It should say: {says}")
+    return ran.stderr
 
 
 # As long as a name can be. Postgres cuts off anything after that.
@@ -673,7 +674,9 @@ def check_in_use(program, old, vault, people):
                 else:
                     path.write_text("keep this too")
             before = sorted((str(p.relative_to(folder)), p.is_symlink() or p.is_dir() or p.read_text()) for p in folder.rglob("*"))
-            refused(new, "something in it already", "load", folder, "shop", vault)
+            half = all(name.split("/")[0] in ("users", "databases") and "/" in name for name in names)
+            said = refused(new, "something in it already", "load", folder, "shop", vault)
+            check(("only half made" in said) == half, f"loading into a folder with {names} says {said}")
             refused(new, "something in it already", "load-users", folder, people)
             after = sorted((str(p.relative_to(folder)), p.is_symlink() or p.is_dir() or p.read_text()) for p in folder.rglob("*") if p.name != "lock" or "lock" in names)
             check(after == before, f"a load changed a folder with {names} in it: {after}")

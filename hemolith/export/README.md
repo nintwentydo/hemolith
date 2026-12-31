@@ -77,7 +77,7 @@ python3 hemolith/export/to_postgres.py monday | psql -v ON_ERROR_STOP=1 --single
 
 - **`export` runs the quick check by itself.** It reads what the computer gives it, and that can come from memory. To know that the disk has it too, copy the export to another computer and run the quick check there.
 - **No check can tell that an export is old, or that someone replaced all of it.** Look at the time that each one prints.
-- **A failed `load` leaves no database.** Neither does a power cut. The files that an interrupted one left go at the next `load`, or when the server starts. If the disk fails at the very end, nobody knows whether the database is there. Then it says so, and the next start finds out.
+- **A failed `load` leaves no database.** Neither does a power cut. The files that an interrupted one left go at the next `load`, or when the server starts. If it was stopped while it made a new server, the next `load` can refuse that folder. Remove it then, because there's nothing in it yet. If the disk fails at the very end, nobody knows whether the database is there. Then it says so, and the next start finds out.
 - **`load` makes a new server if the folder isn't there or is empty.** It refuses a folder with anything else in it, unless that's a server already.
 - An export can come from someone you don't trust. Nothing in it can stop Hemolith or write outside the new database. It can still have any rows its maker wanted.
 - **`load` and `full-check` say so if an export is from later than this computer's clock.** One of the two clocks is wrong. Until that time comes, a database made from it refuses every write that has a `write_id`.
