@@ -241,7 +241,8 @@ def kill_again_and_again(programs, parent, seed, kills):
                 time.sleep(rnd.uniform(0.02, 0.25))
             else:
                 wait_until_open(folder + '/said', p)
-                time.sleep(rnd.uniform(0, 0.25))
+                # A load takes a while on a busy disk, so some get longer.
+                time.sleep(rnd.uniform(0, 1.5 if run % 5 == 2 else 0.25))
             early = p.poll()
             p.send_signal(signal.SIGKILL)
             p.wait()

@@ -289,6 +289,8 @@ priv fn place_root(store: Core, slot: u64, root: hemolith.pages.SavedRoot) needs
 ///    gets a second one.
 /// 2. Now that one is safe, and the other place gets the next number. That says so, even if the program is killed right after. It needs no
 ///    flush of its own.
+/// 3. A slot that the disk can't read may have a newer root in it, and the disk may be able to read it again one day. Its pages will have
+///    been used for other things by then. So if there is one, this root is saved again as a newer one than that could be.
 fn secure_root(store: Core) needs { std.sys.Fs } fails { Error } {
     let (slots, newest) = slots_now(store)?
     let (first, last) = copies_of(slots, newest)
@@ -297,7 +299,13 @@ fn secure_root(store: Core) needs { std.sys.Fs } fails { Error } {
     place_root(store, place, numbered(root, number)?)?
     store.flush()?
     place_root(store, first, numbered(root, number + 1)?)?
+    let unreadable = [i for i in 0u64..slots.len() if slots[i] is .Unreadable].len()
+    if unreadable > 0 { save_as(store, store.with_desk({ mut d => d.known }), root.generation + 1 + unreadable * PAST)? }
 }
+
+/// How far to go past a root that couldn't be read. One is nearly always enough, because each root's generation is one more than the last.
+/// But the one that couldn't be read may have gone past another one itself.
+priv const PAST: u64 = 16
 
 /// The same root, as copy `number`.
 priv fn numbered(root: hemolith.pages.SavedRoot, number: u64) -> hemolith.pages.SavedRoot fails { Error } {
@@ -423,13 +431,15 @@ fn Core.tell_end(s: Core) needs { std.sys.Fs } fails { Error } {
 }
 
 /// The same root again, with this about the log. It has to be certain. The caller has `flush_turn`, or nobody else is here.
-fn save_again(store: Core, known: Known) needs { std.sys.Fs } fails { Error } {
+fn save_again(store: Core, known: Known) needs { std.sys.Fs } fails { Error } { save_as(store, known, store.with_desk({ mut d => d.saved.generation }) + 1)? }
+
+priv fn save_as(store: Core, known: Known, generation: u64) needs { std.sys.Fs } fails { Error } {
     let (slots, newest) = slots_now(store)?
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
     let .Some(e) = read_extra(root.extra) else { fail Error.BadRoot }
-    let next = hemolith.pages.SavedRoot { generation: root.generation + 1, extra: extra_bytes(Extra { copy: 0, mark: e.mark, known }), ..root }
+    let next = hemolith.pages.SavedRoot { generation, extra: extra_bytes(Extra { copy: 0, mark: e.mark, known }), ..root }
     write_root(store, slots, next)?
-    store.with_desk { mut d => d.known = known; d.saved = Saved { generation: d.saved.generation + 1, ..d.saved } }
+    store.with_desk { mut d => d.known = known; d.saved = Saved { generation, ..d.saved } }
 }
 
 /// Notices when a save goes in a part of the log's file that the root doesn't know about. The caller has the turn. Only a write makes a file longer, and that's flushed before it goes on,

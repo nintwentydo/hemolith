@@ -118,6 +118,8 @@ MISTAKES = [
 
     # Damage.
     ("a root slot that can't be read stops the database", 'damage: a root slot', '0:2', [(PAGES_FILE, 'slots.push(.Unreadable); continue', 'fail disk_error(e, page.to_u32())')]),
+    ("opening doesn't go past a root that it can't read", 'damage: a root that', '0:2', [(TIDY, 'if unreadable > 0 { save_as', 'if unreadable > 99 { save_as')]),
+    ("the same, and only by one", 'damage: a root that', '0:2', [(TIDY, 'root.generation + 1 + unreadable * PAST', 'root.generation + 1')]),
     ("a root goes in a slot that can't be read", 'damage: a root slot', '0:2', [(PAGES_FILE, 'if unreadable is .Some(i) && good < 3', 'if unreadable is .Some(i) && good < 9')]),
     ('one copy of the root after a structure change', 'damage: to the newest', '', [(TIDY, '; s.copy_root()? }', ' }')]),
     ('nothing in the log about a structure change', 'damage: to the newest', '', [(TIDY, 'let marked = mark_root(store, log) catch { _ => { store.stop(); fail Error.Stopped } }', 'let marked = state.logged')]),
@@ -205,7 +207,7 @@ MISTAKES = [
     ("the root only says so about the first log file", 'wiped: a log', '', [(TIDY, 'd.log_file = 1 - d.log_file; d.first = switched.covers() + 1', 'd.log_file = 1 - d.log_file')]),
     ("a tidy-up's root forgets it again", 'wiped: a log', '', [(TIDY, 'reached: std.num.max(d.known.reached, mark.number)', 'reached: mark.number')]),
     ("closing doesn't say where the log ends", 'wiped: after', '', [(STORE, 'if !core.is_stopped() { core.tell_end() ?? {} }', '')]),
-    ("opening doesn't look at where the log has to end", 'wiped:', '', [(OPEN, 'if last < saved {', 'if last < saved && false {')]),
+    ("opening doesn't look at where the log has to end", 'wiped:', '', [(OPEN, 'if opening.last() < saved {', 'if opening.last() < saved && false {')]),
     ("opening doesn't make sure how long the log's files are", 'errors: a log file', '', [(OPEN, '    settle_sizes(core, log.used())?\n', '')]),
     ("opening looks at the wrong log file's size", 'damage: a log file', '', [(OPEN, 'd.log_file = mark.generation % 2; ', '')]),
     ("saves an older root again when the newest is damaged", 'damage: to the newest root, while', '', [(TIDY, 'root } && root.generation == known)', 'root } && root.generation <= known)')]),
@@ -265,7 +267,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("makes changes again without the space that's kept back", 'full: deletes', '', [(OPEN, 's.store.spare_after(.Frees)', 's.store.spare_after(.Ordinary)')]),
     ("every save flushes the data file", 'ordinary: saves', '', [(TIDY, 'if logged >= d.first && d.known.reached < d.first { logged }', 'if logged > d.known.reached { logged }')]),
     ("gives its turn back as soon as it has it", 'ordinary: a write that', '', [(WRITE, 'if got { .Some(s.begin_in_turn()) }', 'if got { s.store.turn.release(1); .Some(s.begin_in_turn()) }')]),
-    ("saves the last root again without a new number", 'wiped:', '', [(TIDY, 'generation: root.generation + 1, extra: extra_bytes', 'generation: root.generation, extra: extra_bytes')]),
+    ("saves the last root again without a new number", 'wiped:', '', [(TIDY, 'with_desk({ mut d => d.saved.generation }) + 1)?', 'with_desk({ mut d => d.saved.generation }))?')]),
     ("the same, for the start of the data file", 'full: making', '', [(OPEN, '[0u8; 16]) catch { e => fail new_file_error(e) }', '[0u8; 16]) catch { e => fail page_error(e) }')]),
     # What the last review found.
     ("a root is written after the database has stopped", 'threads: nothing', '', [(TIDY, STOPPED_IN_ROOT, '')]),

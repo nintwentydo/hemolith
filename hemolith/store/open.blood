@@ -221,14 +221,14 @@ fn log_error(e: hemolith.log.Error) -> Error { if e == hemolith.log.Error.Stoppe
 priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> hemolith.log.Log needs { std.sys.Fs } fails { Error, E } {
     let s = {
         errdefer opening.close()
-        // The log makes sense, so this is the root to go on from.
+        // The root names a record that was flushed. If the log ends before that, it isn't because of a power cut.
+        let saved = core.with_desk { mut d => d.known.reached }
+        if opening.last() < saved { fail Error.LogEndsEarly { last: opening.last(), saved } }
+        // Everything has been checked now, so this is the root to go on from.
         secure_root(core)?
         let s = Session { store: core, log: .None, seat: take_seat(core)? }
         errdefer s.close()
         while replay_next<E>(s, mut opening, apply)? {}
-        // The root names a record that was flushed. If the log ends before that, it isn't because of a power cut.
-        let (last, saved) = core.with_desk { mut d => (d.newest.logged, d.known.reached) }
-        if last < saved { fail Error.LogEndsEarly { last, saved } }
         s
     }
     defer s.close()

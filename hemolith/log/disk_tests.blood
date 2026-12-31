@@ -411,6 +411,7 @@ priv fn come_back(mut a: App, options: Options) -> Opening needs { std.sys.Fs } 
         last = r.number
     }
     if last < a.said { fail Wrong.Lost }
+    if last != o.last() { fail Wrong.WrongNumber }
     a.tried.truncate(last)
     a.sums.truncate(last + 1)
     a.salt += 1

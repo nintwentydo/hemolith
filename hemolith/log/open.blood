@@ -42,6 +42,8 @@ pub linear struct Opening {
     /// How many blocks to read of the mark's generation and the one after.
     priv found: (u64, u64),
     priv root_proven: bool,
+    /// The number of the last whole record, or the mark's if there are none.
+    priv last: u64,
 
     /// Which of the two it's reading, and the next block.
     priv second: bool,
@@ -80,7 +82,7 @@ pub fn open(folder: str, mark: Mark, options: Options) -> Opening needs { std.sy
     if second.safe_blocks > second.found { fail damaged_at(second) }
 
     Opening {
-        files: move files, options, mark, size0, size1, found: (first.found, second.found), root_proven,
+        files: move files, options, mark, size0, size1, found: (first.found, second.found), root_proven, last: after.last,
         second: false, at: 0, read: std.bytes.Bytes.new(), read_from: 0, joiner: new_joiner(mark.number, true), done: false, refused: .None,
     }
 }
@@ -178,6 +180,9 @@ priv fn read_next(mut o: Opening, found: u64) needs { std.sys.Fs } fails { std.s
 /// Whether the log shows that the caller's newest root reached the disk. If it doesn't, the root may only be in memory after a
 /// flush that failed, so the caller must not write over the root before it.
 pub fn Opening.root_proven(o: Opening) -> bool { o.root_proven }
+
+/// The number of the last record that `next` will give. If there aren't any, it's the mark's.
+pub fn Opening.last(o: Opening) -> u64 { o.last }
 
 /// Gives up without changing anything.
 pub fn Opening.close(move o: Opening) needs { std.sys.Fs } {

@@ -267,6 +267,45 @@ test "damage: a root slot that's broken for good loses nothing, and doesn't stop
     let _ = dbg("refused $refused")
 }
 
+/// The power goes at `at`, during a day or just after it. Then the disk can't read the newest root, and the program dies at `dies` while it
+/// opens, or some time after that. After that the disk is fine again. Gives false once `dies` is past the end.
+priv fn unreadable_for_a_while(seed: u64, at: u64, dies: u64, cuts: bool) -> (bool, Outcome) needs { std.sys.Fs } fails { Wrong, Error, hemolith.pages.Error, std.sys.IoError } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        new_folder()?
+        let a = new_app()
+        if !live(mut a, small(), seed, 9)? { fail Wrong.Unhealthy }
+        Drive.set_faults(Faults { power: at })
+        let _ = live(mut a, small(), seed + 1, 6)?
+        Drive.cut(at + seed)
+        let newest = {
+            let data = std.sys.Fs.open("/db/data", .Read)?
+            defer std.sys.Fs.close_quiet(move data)
+            hemolith.pages.newest_slot(hemolith.pages.read_slots(data)?) ?? { fail Wrong.Unhealthy }
+        }
+        Drive.set_faults(Faults { bad_page: 1 + newest, power: dies })
+        let went = try live(mut a, small(), seed + 2, 2)
+        Drive.set_faults(Faults {})
+        if cuts { Drive.cut(dies + at) } else { Drive.all_let_go() }
+        (went != .Ok(true), outcome(a))
+    }
+}
+
+test "damage: a root that can't be read for a while doesn't get mixed up with a later one" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let lost: u64 = 0
+        let at = 1 + seed % 4
+        while at < 30 {
+            for dies in 1u64..26 {
+                let (died, o) = unreadable_for_a_while(seed, at, dies, (at + dies) % 2 == 0)?
+                if o != .Right { lost += 1; let _ = dbg("cut at $at, died at $dies: $o") }
+                if !died { break }
+            }
+            at += 4
+        }
+        assert lost == 0
+    }
+}
+
 /// What comes next after the newest root has been damaged.
 @derive(Copy, Eq, Show)
 priv enum Next { Save, Tidy, Load, Close }
