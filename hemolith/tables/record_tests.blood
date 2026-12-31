@@ -62,7 +62,7 @@ priv fn is_refused(s: hemolith.store.Session, bytes: [u8]) -> bool needs { std.s
 }
 
 /// Where each kind of step is in the list below. A new kind doesn't compile until it has a place here.
-priv fn place_of(work: hemolith.schema.Work) -> u64 {
+priv fn kind_at(work: hemolith.schema.Work) -> u64 {
     match work {
         .LosesData => 0,
         .BuildIndex { .. } => 1,
@@ -79,7 +79,7 @@ test "each kind of step has a number of its own in the log, and comes back as it
         .LosesData, .BuildIndex { index: 1 }, .BuildText { index: 300 }, .CheckRows { why: .Choice { slot: 7, choice: 300 } }, .BuildUnique { index: 4_000_000_000 }, .NeedsNoRows,
         .Rewrite { from: 7, to: 65_535, choices: [hemolith.schema.ChoiceMove { from: 0, to: 2 }] },
     ]
-    assert [place_of(work) for work in kinds] == [i for i in 0..kinds.len()]
+    assert [kind_at(work) for work in kinds] == [i for i in 0..kinds.len()]
     let steps = [hemolith.schema.Step { change: i, table: 9, work: kinds[i].clone() } for i in 0..kinds.len()]
     let record: Vec<u8> = []
     push_structure(mut record, 5, [1, 2, 3], steps)
