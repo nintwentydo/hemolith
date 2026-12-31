@@ -662,6 +662,23 @@ test "how much a delete counts says nothing about hidden tables" {
     }
 }
 
+test "shortcuts: what a login can't read stays out of a refusal, whatever order the tables are named in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(std.text.join(["create table $t (n int unique); insert into $t set n = 1" for t in ["A", "B", "C", "D", "E"]], "; "))?
+        defer MemoryStore.release(move store)
+        for order in [["A", "B", "C", "D", "E"], ["E", "D", "C", "B", "A"], ["C", "E", "A", "D", "B"], ["D", "A", "E", "B", "C"], ["B", "C", "D", "E", "A"]] {
+            for clash in order {
+                let text = std.text.join(["insert into $t set n = ${if t == clash { 1u64 } else { 2 }}" for t in order], "; ")
+                // Only someone who can read them hears what's the same and which row has it.
+                assert say(store, text, Params.new(), anything).contains("Another $clash already has the same n, 1, which has to be unique: ")
+                let said = say(store, text, Params.new(), { need => need.action is .Add })
+                if !said.contains("Two rows of $clash have the same n, which has to be unique.") { dbg("$text: $said") }
+                assert said.contains("Two rows of $clash have the same n, which has to be unique.") && !said.contains("already")
+            }
+        }
+    }
+}
+
 /// How a request that only reads ends with this much memory, if its loops may only go this way. It doesn't start over when it runs short, so what
 /// each way holds shows.
 priv fn way_end(store: MemoryStore, text: str, allowed: Allowed, memory: u64, may: Need -> bool) -> str needs { std.sys.Clock, std.sys.Random } {

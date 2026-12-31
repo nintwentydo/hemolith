@@ -132,10 +132,14 @@ pub service Changes {
     /// caller can check it again. If more than `most` rows would be removed or cleared, it fails with
     /// `TooManyRows`.
     ///
+    /// `pointed_from` gets the tables that still have a row pointing at one that this removed, each once. If there's none, no reference
+    /// can point at one of those rows later in the request either, except one that [[Changes.insert]] or [[Changes.update]]
+    /// is given after this.
+    ///
     /// Gives how many rows it removed, so that the request pays for them all. Each counts once, and so do the
     /// ones that went because of `on delete cascade`. Rows that were already gone don't count, and rows that
     /// only had a reference cleared are in `cleared` instead.
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError }
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>, mut pointed_from: Vec<u32>) -> u64 fails { ChangeError }
 
     /// Moves the database to a new schema, doing every step in `steps`, which come from `schema.apply`.
     ///
@@ -476,6 +480,12 @@ pub fn NumberBatch.add(mut b: NumberBatch, number: u64) { b.numbers.push(number)
 pub fn NumberBatch.add_link(mut b: NumberBatch, number: u64, other: u64) {
     b.numbers.push(number)
     b.others.push(other)
+}
+
+/// Adds many links at once. The two lists have to be as long as each other, and there has to be room.
+pub fn NumberBatch.add_links(mut b: NumberBatch, numbers: Vec<u64>, others: Vec<u64>) {
+    b.numbers.append_copy(numbers)
+    b.others.append_copy(others)
 }
 
 @inline

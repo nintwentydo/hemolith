@@ -76,6 +76,9 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
   reads the newest few of each friend and stops when no other post can be newer.
 - **A list that's the same for every row** is read once and kept.
 - **A walk of up to three steps** (`where hops <= 3`) never takes a fourth.
+- **Counting routes by where they end.** People who share the most friends with you are
+  `group by end` with `count(*)`, over thousands of routes. It counts them by row number,
+  and only reads the people whose count is high enough to be in the answer.
 
 Each one only chooses which rows to read. Every condition is still checked on every row,
 so a shortcut can find a row too many without harm, but never one too few. These are easy
@@ -88,9 +91,12 @@ to get wrong:
   has a second plan without those shortcuts, and `change.blood` decides which one runs:
   - An insert or an update looks up the rows it points at, if a later step has a shortcut
     to lose. If they're all there, the shortcuts stay.
-  - A delete ends them if another table refuses to lose the row (`on delete restrict`, which
-    is the default). So does a change to the structure. Both are quick to tell, but they can
-    be wrong about it: the rows after them are read the slow way for nothing.
+  - A delete ends them if something still points at a row that it took. `Changes.delete` says
+    so, because it has to look for that anyway.
+    A row in a table that the login can't read doesn't count, or the work would say that it's
+    there. Nothing that this login can ask goes through its links, so no answer depends on it.
+  - A change to the structure always ends them, even if every row is there. Then the rows
+    after it are read the slow way for nothing.
   - Once they've ended, they stay ended for the rest of the request.
   - Some loops have the same plan either way and still run slower while a reference could
     point at a missing row. `runs_slower` in `choose.blood` has to know about each of them,
@@ -103,8 +109,9 @@ to get wrong:
   leaves the request short of work or memory, it starts over and only goes the plain way.
   The start of an order is given up like that too. So neither can get a request refused, and
   neither makes one do more than twice the work it's allowed. If a second plan falls short,
-  the request first starts over without those, so then it's three times. `turns.blood` has
-  the details.
+  or going through routes in batches does, the request first starts over without those, so
+  then it's three times. Its time limit still counts for all of it together. `turns.blood`
+  has the details.
 - **An index isn't given up.** Finding the rows that point at one person costs a lookup and
   two units for each row, where looking at the whole table costs one for each. If nearly
   every row is wanted, a request can need up to about twice the limit that `check_plainly`
