@@ -709,7 +709,8 @@ def run(server, given, seed):
         looks, last = [], None
         while len(looks) < rounds or growing(looks) and len(looks) < 2 * rounds:
             before()
-            if not server.alive() or len(problems) >= 20:
+            # A server that never gets quiet again takes half a minute at each look, and two of those say enough.
+            if not server.alive() or len(problems) >= 20 or sum("after everyone stopped" in p for p in problems) >= 2:
                 break
             now, last = everyone.rest()
             looks.append(now)
