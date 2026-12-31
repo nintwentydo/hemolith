@@ -2,7 +2,7 @@
 namespace hemolith.run
 
 /// Sends each request to its own copy of a store, and checks everything it's told.
-priv fn all_say(setup: str, wanted: Vec<(str, str)>) needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+priv fn each_says(setup: str, wanted: Vec<(str, str)>) needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
     let all_right = true
     for (text, words) in wanted {
         let store = store_with(setup)?
@@ -18,7 +18,7 @@ priv fn all_say(setup: str, wanted: Vec<(str, str)>) needs { std.sys.Clock, std.
 
 test "a refusal says how to write a value once, and only what would work" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        all_say(TWO_TABLES, [
+        each_says(TWO_TABLES, [
             ("select name from Person where at = 'soon'", ": 'soon' isn't a timestamp. Write a timestamp as a date, a T, a time with its seconds, and a time zone, like 2026-12-31T09:30:00Z or 2026-12-31T09:30:00+11:00. There can be up to 6 digits after a point. []"),
             ("select name from Person where day = 'soon'", ": 'soon' isn't a date. Write a date as a year, a month and a day, like 2026-12-31. []"),
             ("select name from Person where day = '2026-02-30'", ": '2026-02-30' isn't a date. There's no such date or time, or it's outside the years 1 to 9999. Times stop at 23:59:59.999999, and time zones are at most 15:59 from UTC. []"),
@@ -49,7 +49,7 @@ test "something too long is refused with the most there can be" {
 test "text in a refusal has one pair of quotes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let long = "'${"a".repeat(80)}'"
-        all_say(TWO_TABLES, [
+        each_says(TWO_TABLES, [
             ("select name from Person where 'a' = true", "Can't compare 'a', which is text, with 'true', which is a boolean. []"),
             ("select name from Person where 'it''s' = true", "Can't compare 'it''s', which is text, with"),
             ("select name from Person where '' = true", "Can't compare '', which is text, with"),
@@ -62,7 +62,7 @@ test "text in a refusal has one pair of quotes" {
 
 test "a route that can't carry on says where its links go" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        all_say("create table Inspector (name text); create table Shipment (n int); create table Inspection (by references Inspector, of references Shipment, from by to of)", [
+        each_says("create table Inspector (name text); create table Shipment (n int); create table Inspection (by references Inspector, of references Shipment, from by to of)", [
             ("select hops from paths(Inspection, 3)", ": Inspection goes from Inspector to Shipment, so a route can't carry on after one step. Use paths(Inspection, 1). []"),
         ])?
     }
@@ -71,7 +71,7 @@ test "a route that can't carry on says where its links go" {
 test "an average that never ends says what to do instead" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let instead = "This average needs more digits than a decimal has, and Hemolith doesn't round. Ask for the sum and the count, and divide in your app. []"
-        all_say("create table T (g int); create table Kid (n int, of references T inverse kids);
+        each_says("create table T (g int); create table Kid (n int, of references T inverse kids);
             insert into T set g = 1; insert into Kid set n = 1, of = one(T); insert into Kid set n = 1, of = one(T); insert into Kid set n = 2, of = one(T)", [
             ("select avg(n) as x from Kid", instead.clone()),
             ("select of.g as g, avg(n) as x from Kid group by of.g", instead.clone()),
@@ -87,7 +87,7 @@ test "a name that a reference is waiting for says so" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let pin = "create table Pin (n int, city references City)"
         let waits = "Pin.city points to a new table called City, so nothing else can take the name before that table is made. []"
-        all_say(TWO_TABLES, [
+        each_says(TWO_TABLES, [
             ("$pin; alter table Chat rename to City; create table City (n int)", waits.clone()),
             ("$pin; select n from Pin; alter table Chat rename to City; create table City (n int)", waits.clone()),
             ("$pin; select n from Pin; create type City as enum ('a'); create table City (n int)", waits),
@@ -139,7 +139,7 @@ test "dropping a column only needs with data if a row has something in it" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let setup = "create table T (n int, a int optional, b int optional, c text optional, d int optional); create table Other (x int optional, y int optional, z int optional);
             insert into T set n = 1; insert into T set n = 2, b = 5; insert into T set n = 3, c = ''; insert into Other set x = 1"
-        all_say(setup, [
+        each_says(setup, [
             ("alter table T drop column a", "changed 0"),
             ("alter table T drop column a, drop column d", "changed 0"),
             ("alter table T drop column n", "This would lose what's in T.n, and there's data in it. If that's what you want, add with data. []"),
@@ -214,7 +214,7 @@ test "a clash in a unique rule shows what's already taken, and only IDs that can
             insert into Seat set id = '${uid(3).text()}', line = 4, spot = 1.5, kind = 'big'; insert into Pass set id = '${uid(4).text()}', who = one(Person where n = 1)"
         let (ana, ben, seat, pass) = (uid(1), uid(2), uid(3), uid(4))
         let long = "x".repeat(80)
-        all_say(setup, [
+        each_says(setup, [
             ("insert into Person set name = 'Ana', n = 3", "unique_clash at nowhere: Another Person already has the same name, 'Ana', which has to be unique: $ana. []"),
             ("insert into Person set name = 'Cy', n = 3; insert into Person set name = 'Cy', n = 4", "unique_clash at nowhere: This request adds two rows to Person with the same name, 'Cy', which has to be unique. []"),
             ("update Person set name = 'Ana' where n = 2", "unique_clash at nowhere: Two rows of Person have the same name, 'Ana', which has to be unique: $ana and $ben. []"),
@@ -275,7 +275,7 @@ test "two enum fields that can't be compared say why, and giving them one type w
         let dropped = "alter table T alter column x drop value 'b'"
         let differ = "They're enums that don't have the same choices in the same order. []"
         let look_same = "Their choices look the same, but one list has been changed since it was made, so Hemolith can't match them up. Make an enum type, and give both fields that type. []"
-        all_say(setup, [
+        each_says(setup, [
             ("select n from T where x = y", ": Can't compare 'x' with 'y'. $differ"),
             ("select n from T where y > z", ": Can't compare 'y' with 'z'. $differ"),
             ("$dropped; select n from T where x = y", ": Can't compare 'x' with 'y'. $look_same"),
@@ -286,7 +286,7 @@ test "two enum fields that can't be compared say why, and giving them one type w
             ("select n from T where x = true", ": Can't compare 'x', which is an enum, with 'true', which is a boolean. []"),
         ])?
         // Both lists are ('a') at the end, and x > y isn't true of them any more. So the row would break its own check.
-        all_say("create table T (x enum ('a', 'b'), y enum ('a', 'b'), check (x > y)); insert into T set x = 'b', y = 'a'", [
+        each_says("create table T (x enum ('a', 'b'), y enum ('a', 'b'), check (x > y)); insert into T set x = 'b', y = 'a'", [
             ("alter table T alter column x drop value 'a', alter column x rename value 'b' to 'a', alter column y drop value 'b'", "type_mismatch"),
         ])?
     }
@@ -295,7 +295,7 @@ test "two enum fields that can't be compared say why, and giving them one type w
 // The shared questions take `syntax` for these as well, so they can't notice a change.
 test "a keyword in place of a name and a comparison with null have codes of their own" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        all_say("create table T (n int)", [
+        each_says("create table T (n int)", [
             ("select n as null from T", "not read: reserved_word "),
             ("select n from null", "not read: reserved_word "),
             ("select n from T where n = null", "not read: null_comparison "),

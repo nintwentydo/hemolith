@@ -551,7 +551,7 @@ test "choices dropped from two enum types at once are looked for in the rows of 
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let setup = "create type A as enum ('x', 'y'); create type B as enum ('x', 'y'); create table T (n int, a A); create table U (n int, b B);
             insert into T set n = 1, a = 'x'; insert into U set n = 1, b = 'x'"
-        all_say(setup, [
+        each_says(setup, [
             ("alter type A drop value 'y'; alter type B drop value 'y'", "changed 0"),
             ("alter type A drop value 'x'; alter type B drop value 'y'", "does_not_fit at 24..27"),
             ("alter type A drop value 'y'; alter type B drop value 'x'", "does_not_fit at 53..56"),
