@@ -3908,6 +3908,62 @@ create index both on Item (b)
 --- changed 0
 --- after
 
+=== Two indexes can't share a name in the middle of a list
+why: The name has to be free when its turn comes. Dropping the first index after that is too late, and a drop by name would have to guess. Dropping it before is fine, and then the name means the new one.
+reading: structure-in-turn
+--- schema
+create table Item (a int, b int);
+create table Other (c int)
+--- ask
+create index quick on Item (a);
+create index quick on Item (b);
+drop index on Item (a)
+--- refuse duplicate_name
+--- ask
+create index quick on Item (a);
+create index quick on Other (c);
+drop table Item
+--- refuse duplicate_name
+--- ask
+create index quick on Item (a);
+drop index quick;
+create index quick on Other (c);
+drop index quick;
+create index quick on Item (b)
+--- changed 0
+--- after
+--- ask
+create index quick on Item (a);
+drop index quick
+--- refuse duplicate_name
+--- ask
+drop index on Item (b);
+create index quick on Item (a)
+--- changed 0
+--- after
+
+=== Dropping an index by a field that isn't there
+why: That's a slip in the field's name, so the refusal is about the field. After a rename, only the new name works.
+reading: structure-in-turn, drop-nothing
+--- schema
+create table Item (a int, b int);
+create index on Item (a)
+--- ask
+drop index on Item (c)
+--- refuse unknown_field
+--- ask
+alter table Item rename column a to c;
+drop index on Item (a)
+--- refuse unknown_field
+--- ask
+alter table Item rename column a to c;
+drop index on Item (c)
+--- changed 0
+--- after
+--- ask
+drop index on Item (c)
+--- refuse unknown_index
+
 # Everything or nothing
 
 === The last change fails, so none of them happen

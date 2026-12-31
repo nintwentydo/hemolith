@@ -58,6 +58,8 @@
       "The change that drops a table is to blame for its links": ["does_not_fit", "does_not_fit"],
       "A type can go before the fields that use it": ["type_in_use", "type_in_use", "loses_data", "type_in_use", "does_not_fit", "converted_twice"],
       "Only a new table can take a name that a reference waits for": ["table_taken", "table_taken", "table_taken", "table_taken", "table_taken"],
+      "Two indexes can't share a name in the middle of a list": ["index_taken", "index_taken", "index_taken"],
+      "Dropping an index by a field that isn't there": ["unknown_field", "unknown_field", "unknown_index"],
       "Making and dropping an index": ["index_twice", "index_taken", "unknown_index", "unknown_index", "unknown_index", "unknown_index"],
       "The last change fails, so none of them happen": ["does_not_fit"],
       "A failed structure change undoes the rows as well": ["does_not_fit"],

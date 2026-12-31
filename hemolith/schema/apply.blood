@@ -14,6 +14,8 @@ priv struct Draft {
     /// Tables and enum types that are gone. Something may still use one until the list ends.
     gone_tables: Vec<Gone>,
     gone_enums: Vec<GoneEnum>,
+    /// Every name that an index has, or had at any time since the old schema. One that isn't here is free.
+    index_names: std.Set<str>,
     /// Which change this is, from 0.
     at: u64,
     now: i64,
@@ -78,7 +80,9 @@ pub fn first_refused(s: Schema, changes: [Change], now: i64, mut left: u64, carr
 }
 
 priv fn new_draft(s: Schema, now: i64, left: u64) -> Draft {
-    Draft { schema: s.clone(), notes: [], numbered: [], waiting: [], waited_for: std.Map.new(), gone_tables: [], gone_enums: [], at: 0, now, left }
+    let index_names: std.Set<str> = std.Set.new()
+    for t in s.tables { for x in t.indexes { if x.name is .Some(name) { let _ = index_names.insert(name.clone()) } } }
+    Draft { schema: s.clone(), notes: [], numbered: [], waiting: [], waited_for: std.Map.new(), gone_tables: [], gone_enums: [], index_names, at: 0, now, left }
 }
 
 /// `old` is the schema before the whole list.
@@ -179,6 +183,7 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
         .CreateIndex { table, index } => {
             let at = find_table(mut d, table)?
             let fields = index_fields(d.schema.tables[at], index.fields, mut d.left)?
+            if index.name is .Some(name) { check_free_index(mut d, name)? }
             let number = next_number(mut d)?
             d.schema.tables[at].indexes.push(Index { number, name: index.name.clone(), fields })
         },
@@ -361,6 +366,17 @@ priv fn what_waits(d: Draft, places: Vec<u64>) -> str {
 priv fn check_not_taken(mut d: Draft, name: str) fails { Error } {
     if d.waited_for.lookup_str(name) is .Some(places) { fail clash(.TableTaken, "", name, what_waits(d, places)) }
     check_free(mut d, name)?
+}
+
+/// Index names are shared by the whole database. Nearly every new one has never been used, and then nothing has to look through the others.
+/// Otherwise a file with thousands of tables would cost too much to load.
+priv fn check_free_index(mut d: Draft, name: str) fails { Error } {
+    if d.index_names.insert(name.clone()) { return }
+    let named: Option<str> = .Some(name.clone())
+    for t in d.schema.tables {
+        spend(mut d.left, 1 + t.indexes.len())?
+        for x in t.indexes { if x.name == named { fail about(.IndexTaken, "", name) } }
+    }
 }
 
 priv fn check_free_field(t: Table, name: str, mut left: u64) fails { Error } {

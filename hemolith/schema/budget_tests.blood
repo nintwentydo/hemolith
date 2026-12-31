@@ -68,6 +68,9 @@ priv fn looks_for_names() -> Vec<Heavy> fails { Error } {
         heavy("the fields of an index", [table("T", fields(1_000, .Int))], [.CreateIndex { table: "T", index: NewIndex { fields: [NewIndexField { name: "f$i" } for i in 0..900u64] } }], 900 * 1_000)?,
         heavy("an index by name", indexed, [.DropIndex(.Named("i$i")) for i in 0..1_000u64], 1_000 * 1_000 / 2)?,
         heavy("an index by its field", indexed, [.DropIndex(.On { table: "T", fields: [NewIndexField { name: "f${999 - i}" }] }) for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000)?,
+        // Its name was used before, so this looks at every table and every index to see whether it's free again.
+        heavy("an index's old name", both(small_tables(1_000), [.CreateIndex { table: "A$i", index: NewIndex { name: .Some("i$i"), fields: [NewIndexField { name: "n" }] } } for i in 0..999u64]),
+            over(500, [.CreateIndex { table: "A999", index: NewIndex { name: .Some("i"), fields: [NewIndexField { name: "n" }] } }, .DropIndex(.On { table: "A999", fields: [NewIndexField { name: "n" }] })]), 500 * (2 * 1_000 + 1_000 + 999 + UNITS_PER_THING))?,
         // The first one goes each time, so all the others move.
         heavy("the indexes after one that goes", indexed, [.DropIndex(.On { table: "T", fields: [NewIndexField { name: "f$i" }] }) for i in 0..1_000u64], 1_000 * 1_000 + 1_000 * 1_000 / 2)?,
         heavy("an index on more fields than the others", paired, over(20, on_all), 20 * (2 * 30 * 30 + 870 + UNITS_PER_THING))?,
@@ -201,6 +204,19 @@ priv fn check_counted(lists: Vec<Heavy>) {
 test "looking for a name counts, whatever it's the name of" { check_counted(looks_for_names()?) }
 
 test "looking for what uses something counts" { check_counted(looks_for_uses()?) }
+
+/// The printed structure of a database with thousands of tables has to load in one request.
+test "a new index's name costs next to nothing, however many there are" {
+    let tables = small_tables(1_000)
+    let used: Vec<u64> = []
+    for is_named in [false, true] {
+        let changes = both(tables, [.CreateIndex { table: "A$i", index: NewIndex { name: if is_named { .Some("i$i") } else { .None }, fields: [NewIndexField { name: "n" }] } } for i in 0..1_000u64])
+        let left = u64.MAX
+        let _ = apply_within(Schema.new(), changes, 0, mut left) { true }?
+        used.push(u64.MAX - left)
+    }
+    assert used[1] < used[0] + 10 * 1_000
+}
 
 test "moving a field to another type counts" { check_counted(moves()?) }
 

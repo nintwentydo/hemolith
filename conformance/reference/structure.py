@@ -720,6 +720,9 @@ class Changer:
 
     def drop_index(self, tree):
         for table in self.schema.tables.values() if tree.name else [self.checker.table(tree.table, tree.at)]:
+            for name in () if tree.name else tree.fields:
+                if name not in table.fields:
+                    raise self.checker.no_field(table.name, name, table.fields, tree.at)
             for index in table.indexes:
                 if index[0] == tree.name if tree.name else index[1:] == (tree.fields, tree.down):
                     table.indexes.remove(index)

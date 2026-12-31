@@ -97,6 +97,7 @@ MISTAKES = [
     ("update one never finds a table called one", "text.py", 'if self.ahead().word == "set":', "if False:"),
     ("create index forgets the rows", "database.py", "self.rows.setdefault(name, {})", "self.rows[name] = {}"),
     ("two indexes can share a name", "schema.py", "if new.name and any(", "if False and any("),
+    ("two indexes on different tables can share a name", "schema.py", "others = [i for t in self.schema.tables.values() for i in t.indexes]", "others = table.indexes"),
     ("two tables can each have an index with one name", "schema.py", "for t in self.schema.tables.values() for i in t.indexes]", "for t in [table] for i in t.indexes]"),
     ("the same index can be made twice", "schema.py", 'if index in found:', 'if False:'),
     ("indexes on the same fields in another order clash", "schema.py", 'if index in found:', 'if any(set(index[0]) == set(other[0]) for other in found):'),
