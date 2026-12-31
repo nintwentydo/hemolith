@@ -2456,7 +2456,7 @@ def compare_some(workload, seed):
     every = EveryOrder()
     if workload == "lists":
         return every.compare(every.small_lists, Pretend, every.LISTS, seed, SMALL // PARTS)
-    with unittest.mock.patch.object(history_ledger, "MOST_STARTS", 2):  # There's no room for five in a history that's this small.
+    with unittest.mock.patch.object(history_ledger, "FEWEST_STARTS", 2):  # There's no room for five in a history that's this small.
         return every.compare(every.small_ledger, PretendLedger, PretendLedger.empty(), seed, SMALL // PARTS)
 
 

@@ -39,9 +39,10 @@ PARTS = 64  # The ledger's big rows are read a part at a time.
 BIG = 4  # They're this many times bigger than those of the lists, because there are far fewer of them.
 KIDS = {"Child": 8, "Loose": 5, "Strict": 3}  # Tables whose rows have a parent, and how many names each has.
 PARENTS = 6
-# How many times the server starts a write again when the structure isn't what it was checked against. That's MOST_STARTS in
-# hemolith/engine/answer.blood. It waits until a change is safe before it starts again, so each start meets another change.
-MOST_STARTS = 5
+# How many times the server starts a write, at least, before it gives up because the structure isn't what the write was checked against. It
+# goes on until the write's time is up, and the waits before the first five starts come to 15 ms in all (see hemolith/engine/answer.blood). It
+# waits until a change is safe before it starts again, so each start meets another change.
+FEWEST_STARTS = 5
 MOST_WAYS = 3000  # how many ways to put things in order are tried
 NEEDS = {"units that happened": 300, "units that overlapped an earlier one": 100, "repeats that got the first answer again": 20, "refused with unique_clash": 10, "refused with not_one": 10,
          "refused with delete_blocked": 3, "refused with unknown_field": 3, "rows that went with their parent": 10, "changes to the structure": 10,
@@ -637,8 +638,8 @@ class Loose:
 
 class Restarted:
     """A try that was told that the structure keeps changing. The server starts a write again when it meets a structure that's newer than
-    the one it checked the write against, and gives up after five of those. So five changes came one after the other while this try was
-    going on, and each time its fields were all there, or it would have been refused for that."""
+    the one it checked the write against, and doesn't give up before five of those. So at least five changes came one after the other while
+    this try was going on, and each time its fields were all there, or it would have been refused for that."""
 
     def __init__(self, replay, unit, t):
         self.replay, self.unit, self.t = replay, unit, t
@@ -653,7 +654,7 @@ class Restarted:
 
     def last_change(self, n):
         """The ticket of the change that ends the last start, if the first one sees the state after ticket n."""
-        for _ in range(MOST_STARTS):
+        for _ in range(FEWEST_STARTS):
             i = bisect.bisect_right(self.changes, n)
             while not self.is_ready(n) and i < len(self.changes):
                 n, i = self.changes[i], i + 1
@@ -677,7 +678,7 @@ class Restarted:
         first, _ = self.replay.known_before(self.t.sent)
         last = bisect.bisect_right(at, self.t.over, 0, len(at) - 1) - 1
         during = [n for n in self.changes if first < n <= last]
-        self.replay.wrong(WRONG, "the structure didn't keep changing", f"Copy {self.t.copy} gave up on that. The server starts again {MOST_STARTS} times first, and each time it has to meet another change after "
+        self.replay.wrong(WRONG, "the structure didn't keep changing", f"Copy {self.t.copy} gave up on that. The server starts at least {FEWEST_STARTS} times first, and each time it has to meet another change after "
                           f"the write's fields were found. It ran after ticket {first} and no later than {last}, and the structure changed at {during}.", self.unit)
 
 
