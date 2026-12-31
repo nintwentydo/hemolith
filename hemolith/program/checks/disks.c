@@ -67,8 +67,9 @@ struct disk {
 };
 struct control {
     // The program is killed when it's about to make this step, or this many steps after a fault struck on disk 1 or 2, or at the first
-    // moment from step `stop_both` on when both of them have something in a file that isn't flushed yet.
-    volatile uint64_t stop_at, stop_after, stop_both;
+    // moment from step `stop_both` on when both of them have something in a file that isn't flushed yet. Or when disk `stop_disk` is about to
+    // make its step `stop_disk_at`, counted by its `steps`.
+    volatile uint64_t stop_at, stop_after, stop_both, stop_disk, stop_disk_at;
     volatile uint64_t step, stopped_kind, stopped_disk;
     struct disk disks[DISKS];
     char paths[DISKS][16][240];  // those of disk 0 are looked at first
@@ -238,7 +239,7 @@ static void step(uint32_t kind, int disk) {
     uint64_t struck = 0;
     for (int d = 1; d < DISKS; d++) if (c->disks[d].struck > struck) struck = c->disks[d].struck;
     if (c->step == c->stop_at || (c->stop_after && struck && c->step >= struck + c->stop_after) ||
-        (c->stop_both && c->step >= c->stop_both && both_have_some())) {
+        (c->stop_both && c->step >= c->stop_both && both_have_some()) || (disk && c->stop_disk == (uint64_t)disk && c->disks[disk].steps == c->stop_disk_at)) {
         c->stopped_kind = kind;
         c->stopped_disk = disk;
         kill(getpid(), SIGKILL);

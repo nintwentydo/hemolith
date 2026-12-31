@@ -39,7 +39,7 @@ Six things are known to be wrong, and don't fail this. It prints them after KNOW
   - After being killed seven times in a row at one moment of opening, a server refuses to start or to open a database, and blames the disk.
 
 `--every 1` tries every step. `--one` runs one case again, with the number that a problem came with. CHECK_FOLDER says where the files go.
-That can be in memory, because what a power cut takes comes from disks.c and not from a real disk. A case needs up to 400 MB there.
+That can be in memory, because what a power cut takes comes from disks.c and not from a real disk. Count on 700 MB there for each case at once.
 """
 
 import argparse
@@ -62,7 +62,7 @@ import tempfile
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
 import plug
@@ -123,7 +123,7 @@ class Fields:
 
 
 class Disks:
-    CONTROL = ("stop_at", "stop_after", "stop_both", "step", "stopped_kind", "stopped_disk")
+    CONTROL = ("stop_at", "stop_after", "stop_both", "stop_disk", "stop_disk_at", "step", "stopped_kind", "stopped_disk")
     DISK = ("fault", "start", "times", "room", "hangs", "steps", "flushes", "struck", "hits", "hanging", "log_writes", "last_hit")
 
     def __init__(self, path, split):
@@ -153,7 +153,7 @@ class Disks:
 
     def forget(self):
         """Before another start. What a fault did before doesn't count for the next one."""
-        self.all.stop_at = self.all.stop_after = self.all.stop_both = 0
+        self.all.stop_at = self.all.stop_after = self.all.stop_both = self.all.stop_disk = 0
         for d in self.disks:
             d.struck = d.hits = d.hanging = 0
 
@@ -487,6 +487,7 @@ class Case:
         self.others = Writer("other", 9, random.Random(rng.random()))
         self.names = Names(self.roles, ("shop", "other"), random.Random(rng.random()))
         self.longest = self.looks = self.cautious = 0
+        self.back = [0, 0, 0]  # what a power cut gave back of each disk's room
         self.late = []       # answers that came long after their time limit, while a disk was hanging
         self.has_hung = self.is_fine = False
 
@@ -710,10 +711,15 @@ class Case:
     def break_after(self, steps, i, fault, **how):
         self.disks.break_it(i, fault, start=self.disks.all.step + steps, **how)
 
-    def start_and_stop_at(self, step):
-        """Starts it, to be killed `step` steps into opening. Gives back whether it got that far, because it can be open before that."""
+    def start_and_stop_at(self, step, disk=0):
+        """Starts it, to be killed `step` steps into opening, or that many steps on one disk. Gives back whether it got that far, because it
+        can be open before that."""
         self.disks.forget()
-        self.disks.all.stop_at = (plug.steps(self.journal) if self.journal.exists() else 0) + step
+        if disk:
+            self.disks[disk].steps = 0
+            self.disks.all.stop_disk, self.disks.all.stop_disk_at = disk, step
+        else:
+            self.disks.all.stop_at = (plug.steps(self.journal) if self.journal.exists() else 0) + step
         self.server.begin()
         until = time.monotonic() + 60
         while self.server.alive() and time.monotonic() < until and not self.server.find_port():
@@ -723,7 +729,7 @@ class Case:
             return False
         code = self.server.process.returncode
         need(code == -signal.SIGKILL, f"it ended with {code} while it was opening: {self.server.log()[-400:]}")
-        self.note(f"started again, and killed at step {step} of opening")
+        self.note(f"started again, and killed at step {step} of opening" + (f" on {SPLITS[self.split]['names'][disk - 1]}" if disk else ""))
         return True
 
     # Looking
@@ -825,7 +831,7 @@ class Case:
             for folder in databases:
                 # Opening it changes the files, and nothing would know of that if the power goes later. So this gets a copy.
                 mine = self.folder / "copy"
-                subprocess.run(["cp", "-rL", "--reflink=auto", folder, mine], check=True)
+                subprocess.run(["cp", "-rL", "--reflink=auto", "--sparse=always", folder, mine], check=True)
                 went, found = ask("Open", folder=str(mine), make=False, log_limit=None)
                 need(went == "Fine", f"tables_check can't open {folder.name}: {found}")
                 ask("Start")
@@ -873,7 +879,7 @@ class Case:
 
 
 def copy_files(a, b):
-    subprocess.run(["cp", "-a", "--reflink=auto", a, b], check=True)
+    subprocess.run(["cp", "-a", "--reflink=auto", "--sparse=always", a, b], check=True)
 
 
 class Kit:
@@ -1149,35 +1155,43 @@ def case_hangs(kit, split, number, step, rng):
 
 def case_again(kit, split, number, step, rng):
     with ready(kit, split, "again", number, rng) as c:
-        before = ("power", "flush", "full")[number % 3]
+        before = ("power", "flush", "full", "flush")[number % 4]
         c.start()
-        if before == "power":
+        if before == "power" and number % 8:
             c.disks.all.stop_at = c.disks.all.step + step
+        elif before == "power":
+            c.disks.all.stop_both = c.disks.all.step + step // 2
         elif before == "flush":
             c.disks.all.stop_after = rng.choice((1, 2, 3, 5, 10))
-            c.break_after(step, 1 + number // 3 % 2, rng.choice((FAIL, LOSE)))
+            c.break_after(step, 1 + number // 2 % 2, rng.choice((FAIL, LOSE)))
         else:
             for i in (1, 2):
                 c.break_after(step, i, FULL)
         c.run(SMALL)
         c.end(None if before == "flush" else ("some", rng.choice(HOWS), rng.choice(HOWS)))
-        if before == "full":
-            for i in (1, 2):
-                c.disks.break_it(i, FULL, room=c.back[i])
-        for _ in range(rng.choice((1, 2, 2))):
+        back = c.back
+        c.put_aside()
+        for _ in range(kit.endings):
+            c.bring_back()
+            if before == "full":
+                for i in (1, 2):
+                    c.disks.break_it(i, FULL, room=back[i])
+            for _ in range(rng.choice((1, 2, 2))):
+                c.restarted(False)
+                # Any step at all, or one of the few that opening makes on one of the two disks.
+                disk = rng.choice((0, 1, 2, 2))
+                c.found["killed while it opened"] += c.start_and_stop_at(rng.randrange(1, 10 if disk else 31), disk)
+                if rng.random() < 0.7:
+                    c.cut((rng.choice(HOWS), rng.choice(HOWS), rng.choice(HOWS)))
+                    c.found["and the power went"] += 1
             c.restarted(False)
-            c.found["killed while it opened"] += c.start_and_stop_at(rng.randrange(1, 31))
-            if rng.random() < 0.6:
-                c.cut((rng.choice(HOWS), rng.choice(HOWS), rng.choice(HOWS)))
-                c.found["and the power went"] += 1
-        c.restarted(False)
-        need(c.look() == "all there", "it isn't all there")
+            need(c.look() == "all there", "it isn't all there")
         c.found[f"after {'a power cut' if before == 'power' else 'a failed flush' if before == 'flush' else 'full disks'}"] += 1
         return c
 
 
 # For each: how many a quick run does of each split, and the disks that have to have struck.
-CASES = {"power": (case_power, 14), "flush": (case_flush, 14), "lied": (case_lied, 9), "full": (case_full, 12), "hangs": (case_hangs, 12), "again": (case_again, 15),
+CASES = {"power": (case_power, 14), "flush": (case_flush, 14), "lied": (case_lied, 9), "full": (case_full, 12), "hangs": (case_hangs, 12), "again": (case_again, 12),
          "together": (case_together, 8)}
 HAS_FAULTS = {"flush", "full", "hangs", "together"}
 # What has to have happened at least once, or the run shows nothing about it.
@@ -1200,7 +1214,11 @@ def ready(kit, split, kind, number, rng, **settings):
 
 def one(kit, split, kind, number, step, seed):
     rng = random.Random(f"{seed}/{split}/{kind}/{number}")
-    return CASES[kind][0](kit, split, number, step, rng)
+    try:
+        return CASES[kind][0](kit, split, number, step, rng)
+    except Exception as e:
+        e.at = time.monotonic()
+        raise
 
 
 def measure(kit, split):
@@ -1368,8 +1386,12 @@ def main():
                 for number, step in enumerate(range(1 + given.seed % every, steps + 1, every)):
                     if given.one is None or number == given.one:
                         jobs.append((kind, split, number, pool.submit(one, kit, split, kind, number, step, given.seed)))
-        known = [pool.submit(check, kit) for check in (known_crowd, known_links, known_kills_users, known_kills_shop, known_start) if (not only or "known" in only) and given.split in "log | data"]
+        checks = (known_crowd, known_links, known_kills_users, known_kills_shop, known_start)
+        known = [pool.submit(check, kit) for check in checks if (not only or "known" in only) and given.split in "log | data"]
         found, tried, late, cautious = collections.defaultdict(collections.Counter), collections.Counter(), [], 0
+        # If it's stopped, it still says what it did. `timeout` stops the programs that this uses too, so a case that breaks after that shows nothing.
+        stopped, left = [], 0
+        signal.signal(signal.SIGTERM, lambda *_: (stopped.append(time.monotonic()), [job.cancel() for *_, job in [*jobs, *((k,) for k in known)]]))
         for kind, split, number, job in jobs:
             tried[kind, split] += 1
             try:
@@ -1377,13 +1399,15 @@ def main():
                 found[kind, split] += c.found
                 late += c.late
                 cautious += c.cautious
-            except Bad as e:
+            except (Exception, CancelledError) as e:
+                if isinstance(e, CancelledError) or stopped and e.at > stopped[0]:
+                    left += 1
+                    tried[kind, split] -= 1
+                    continue
                 problems += 1
                 if problems <= 12:
-                    print(f"PROBLEM  {kind}, {split}, number {number}: {str(e)[:1800]}", flush=True)
-            except Exception:
-                problems += 1
-                print(f"PROBLEM  {kind}, {split}, number {number} broke: {traceback.format_exc()[-1200:]}", flush=True)
+                    what = f": {str(e)[:1800]}" if isinstance(e, Bad) else f" broke: {traceback.format_exc()[-1200:]}"
+                    print(f"PROBLEM  {kind}, {split}, number {number}{what}", flush=True)
             if problems >= 12:
                 for *_, other in jobs:
                     other.cancel()
@@ -1392,11 +1416,14 @@ def main():
             try:
                 wrong, right = job.result()
                 print(f"KNOWN    {wrong}" if wrong else f"This is right now, so take it off the list of known faults: {right}", flush=True)
+            except CancelledError:
+                left += 1
             except Bad as e:
-                problems += 1
-                print(f"PROBLEM  {e}", flush=True)
+                problems += not stopped
+                left += bool(stopped)
+                print(f"PROBLEM  {e}" if not stopped else "One of the known faults wasn't looked at.", flush=True)
         kit.close()
-    is_whole = given.one is None and not problems
+    is_whole = given.one is None and not problems and not left
     for (kind, split), n in tried.items():
         counts = found[kind, split]
         print(f"{kind}, {split}: {n} cases. " + ", ".join(f"{what}: {k}" for what, k in sorted(counts.items())))
@@ -1417,6 +1444,8 @@ def main():
     print(f"{sum(tried.values())} cases in {time.monotonic() - began:.0f} s, seed {given.seed}")
     if problems:
         sys.exit(f"{problems} problems")
+    if left:
+        sys.exit(f"Every promise was kept, but it was stopped with {left} cases to go")
     print("Every promise was kept.")
 
 
