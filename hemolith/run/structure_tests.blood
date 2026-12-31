@@ -952,6 +952,18 @@ test "a type that a request makes counts for the changes that come after it" {
     }
 }
 
+test "rules that one request adds to two tables are checked on the rows of both" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int); create table U (n int); insert into T set n = 1; insert into U set n = 5"
+        each_says(setup, [
+            ("alter table T add check (n > 0); alter table U add check (n > 0)", "changed 0"),
+            ("alter table T add check (n > 3); alter table U add check (n > 3)", "check_failed at nowhere: 1 row of T breaks a rule, which is check (n > 3)."),
+            ("alter table U add check (n > 3); alter table T add check (n > 3)", "check_failed at nowhere: 1 row of T breaks a rule, which is check (n > 3)."),
+            ("alter table T add check (n > 0); alter table U add check (n > 7)", "check_failed at nowhere: 1 row of U breaks a rule, which is check (n > 7)."),
+        ])?
+    }
+}
+
 test "choices dropped from two enum types at once are looked for in the rows of both" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let setup = "create type A as enum ('x', 'y'); create type B as enum ('x', 'y'); create table T (n int, a A); create table U (n int, b B);
