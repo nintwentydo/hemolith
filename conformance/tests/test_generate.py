@@ -185,6 +185,22 @@ class Translating(unittest.TestCase):
             with self.subTest(text, value=value), self.assertRaises(Disagree):
                 sql(f"select shop.id from Pin where {text}", {"x": value}, schema=schema)
 
+    def test_a_heading_already_has_its_type(self):
+        schema = SCHEMA + "; create table Pin (n int, what references Shop | Trip)"
+        params = {"x": {"table": "Shop", "id": generate.row_id(1)}}
+        engine = SQLite()
+        self.addCleanup(engine.close)
+        engine.load("x", tables_from(schema), {**ROWS, "Pin": [
+            {"id": generate.row_id(7), "n": 1, "what": params["x"]},
+            {"id": generate.row_id(8), "n": 2, "what": {"table": "Trip", "id": generate.row_id(4)}}]})
+        for text, wanted in [("select n, what.id as x from Pin order by x = $x, n", [2, 1]), ("select n, $x as x from Pin order by x = what.id, n", [2, 1]),
+                             ("select n, $x as x from Pin order by x = $x, n desc", [2, 1])]:
+            with self.subTest(text):
+                self.assertEqual([r[0] for r in engine.run(sql(text, params, schema=schema).sql)], wanted)
+        for text in ["select n, $x as x from Pin order by x = one(Shop)", "select n, '5' as x from Pin order by x = n"]:
+            with self.subTest(text), self.assertRaises(Disagree):
+                sql(text, params, schema=schema)
+
 
 class Making(unittest.TestCase):
     @classmethod

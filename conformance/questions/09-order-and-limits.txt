@@ -235,6 +235,44 @@ select number, -number as cost, cost + 1 as more from Shipment where number < 4 
 [2, -2, 501]
 [1, -1, 501]
 
+=== A heading that says which row can be compared inside a longer sort
+why: Item 1 is about a post and item 2 is about a photo. Is it about the post? That's true for item 1 and false for item 2, and false goes first, so item 2 does. When the heading is the parameter itself, it's the same as the parameter for every item, so the number decides.
+reading: output-name-wins, several-tables, reference-parameter
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Item (n int, about references Post | Photo)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+f1 ["sunset"]
+table Item n about
+i1 [1, {"table": "Post", "id": "@p1"}]
+i2 [2, {"table": "Photo", "id": "@f1"}]
+--- ask
+select n, about.id as x from Item order by x = $ref, n limit 1
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int", "x": "table_and_id"}
+[2, {"table": "Photo", "id": "@f1"}]
+--- ask
+select n, $ref as x from Item order by x = about.id, n limit 1
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int", "x": "table_and_id"}
+[2, {"table": "Post", "id": "@p1"}]
+--- ask
+select n, $ref as x from Item order by x = $ref, n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int", "x": "table_and_id"}
+[1, {"table": "Post", "id": "@p1"}]
+[2, {"table": "Post", "id": "@p1"}]
+
 === A heading never stands in before a dot
 why: `origin` by itself is the heading, which is the number upside down. `origin.name` is still the warehouse's name. Shipments 1, 2 and 3 leave A, so they come first, from -3 up. Shipment 4 leaves B.
 reading: output-name-wins

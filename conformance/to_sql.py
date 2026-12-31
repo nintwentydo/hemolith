@@ -779,7 +779,8 @@ class Translator:
             if isinstance(c, Rows) or c.kind in ("row", "route"):
                 raise Disagree("The reference let a row be a column.")
         having = self.condition(s.having, scope) if s.having else None
-        headings = {c.heading: sql for c, sql in zip(s.columns, columns)}
+        # A column has its type by now, so what it's compared with can't change it.
+        headings = {c.heading: replace(sql, raw=None, soft="") for c, sql in zip(s.columns, columns)}
         names, shapes = [c.heading for c in s.columns], [shape(c.value) for c in s.columns]
         order = []
         for tree, down in s.order:
