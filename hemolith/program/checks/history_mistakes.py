@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from plant_mistakes import copy_workspace
-from real import build
+from real import WORKSPACE, build
 
 HERE = Path(__file__).resolve().parent
 S, T, R, E = "hemolith/store/", "hemolith/tables/", "hemolith/run/", "hemolith/engine/"
@@ -76,11 +76,12 @@ MISTAKES = [
     Mistake("a write starts from what readers see, and not from the newest state",
             [(S + "write.blood", "    let base = s.store.with_desk { mut d => d.newest }\n", "    let base = s.store.shown.with { mut v => v.state }\n")],
             (*LISTS, "--kills", "0"), (NONE + "a lost update, where two writes took the same place", SAVED[1])),
-    # One of a link's two ends comes from the newest state, and the other from the moment that the request began with.
+    # The rows come from the newest state, and everything that finds them from the moment that the request began with. It can't be the
+    # other way round: then a link points at a row that isn't there yet, and Hemolith itself says "damaged" instead of answering.
     Mistake("a read sees half of a transaction",
             [(S + "session.blood", "    let root = hemolith.pages.find_tree(n.reader, n.state.names, name)?\n",
-              "    let names = if name >> 32 == 3 || name >> 32 == 6 && name % 2 == 1 { n.store.shown.with { mut v => v.state.names } } else { n.state.names }\n    let root = hemolith.pages.find_tree(n.reader, names, name)?\n")],
-            (*LISTS, "--kills", "0"), (NONE + "one transaction was seen in part", WRONG + "the table and its links don't agree in one answer")),
+              "    let names = if name >> 32 == 3 { n.store.shown.with { mut v => v.state.names } } else { n.state.names }\n    let root = hemolith.pages.find_tree(n.reader, names, name)?\n")],
+            (*LISTS, "--kills", "0"), (NONE + "one transaction was seen in part", WRONG + "the table and its links don't agree in one answer", WRONG + "a counter doesn't match its list")),
     Mistake("a link goes in at one end only",
             [(T + "entries.blood", "    let near = pointer_of(p.pointers, slot)\n", "    let near = if number % 7 == 0 && slot % 2 == 0 { 0 } else { pointer_of(p.pointers, slot) }\n")],
             LISTS, (WRONG + "the table and its links don't agree in one answer", NONE + "one transaction was seen in part")),
@@ -115,7 +116,7 @@ class Programs:
 
     def get(self, name, edits):
         """The program with these edits, built if it isn't there. Raises ValueError if an edit doesn't fit the code."""
-        copy = copy_workspace(self.base / f"{name}-workspace")
+        copy = copy_workspace(WORKSPACE, self.base / f"{name}-workspace")
         for file, old, new in edits:
             code = (copy / file).read_text()
             if code.count(old) != 1:
