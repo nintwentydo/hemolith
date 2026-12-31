@@ -326,7 +326,7 @@ def removed_while_used(program):
         server.start()
         admin = server.client()
         # Four rows of stops, with a road from each stop to every one in the next row. So there are STOPS ** 4 routes of three roads.
-        stops = 26
+        stops = 40
         admin.ask("create table Stop (number int unique); create table Road (a references Stop inverse out, b references Stop inverse back, from a to b)", database="shop")
         admin.ask(";".join(f"insert into Stop set number = {n}" for n in range(4 * stops)), database="shop")
         for row in range(3):
@@ -350,19 +350,30 @@ def removed_while_used(program):
         admin.manage("remove_database", database="shop")
         took = time.monotonic() - started
         check(refusal(admin.ask, "select number from Order", database="shop") == "unknown_database", "a removed database still answers")
-        # A deleted file can still be read by whoever has it open, so the query's answer wouldn't show that its files went too early.
-        looks = 0
+        # A deleted file can still be read by whoever has it open, so the query's answer wouldn't show that its files went too early. Linux
+        # does: it says which of the files that the server has open are deleted. Whether the client has its answer yet says nothing,
+        # because the server is done with the files before it sends that, and on a busy computer the rest can take a second.
+        held, looks, early = Path(f"/proc/{server.process.pid}/fd"), 0, set()
         while t.is_alive():
-            files = list((server.data / "databases").iterdir())
-            if t.is_alive():
-                looks += 1
-                check(files, "its files went while the query was using them")
-        print(f"  looked at its files {looks} times while the query was running")
+            for n in held.iterdir():
+                try:
+                    file = os.readlink(n)
+                except FileNotFoundError:
+                    continue
+                if file.startswith(str(server.data / "databases")):
+                    looks += 1
+                    if file.endswith(" (deleted)"):
+                        early.add(file)
+        check(not early, f"these files went while the query was using them: {sorted(early)}")
+        print(f"  saw its files open {looks} times while the query was running")
         check(looks > 0, "the query was over before anyone looked at the files")
         print(f"  was it running: {was_running}. Removing took {took * 1000:.0f} ms, and the query said {got}")
         check(was_running, "the query was too quick for this to test anything")
         check(got == [right], f"the query that was running should have said {right}")
-        time.sleep(0.5)
+        # Deleting them flushes the folder, and that can take seconds on a busy disk.
+        until = time.monotonic() + 20
+        while list((server.data / "databases").iterdir()) and time.monotonic() < until:
+            time.sleep(0.01)
         check(not list((server.data / "databases").iterdir()), "its files are still there")
 
 
