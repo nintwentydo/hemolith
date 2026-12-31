@@ -80,7 +80,8 @@ pub struct SealedBytes {
 /// Starts a write from the state that `names` leads to. `number` has to be higher than any write before it.
 pub fn Write.begin<S: PageReader + std.Copy>(s: S, names: Root, number: u64) -> Write<S> { Write.begin_with(s, names, number, []) }
 
-/// `begin`, with memory for new pages. It's best if each list has room for a page already. What's in them doesn't matter.
+/// `begin`, with memory for new pages. Give each list room for one page and no more, or `Parked.pages` counts it wrong. What's in them
+/// doesn't matter.
 pub fn Write.begin_with<S: PageReader + std.Copy>(s: S, names: Root, number: u64, move memory: Vec<Vec<u8>>) -> Write<S> {
     Write {
         s, number, drafts: [], spare: [], emptied: 0, replaced: [], trees: [Open { name: 0, was: names, now: names }], places: Map.new<u64, u64>(),

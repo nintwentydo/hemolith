@@ -1,11 +1,12 @@
 /// Making pages in memory that an earlier write has finished with. Whatever was in it, nothing may be different.
 namespace hemolith.pages
 
-/// Memory with all sorts in it: nothing, a few bytes, a whole page of them, or more than a page.
+/// Memory with room for one page, and all sorts in it: nothing, a few bytes, or a whole page of them. All of it has been used, so
+/// there's something past the end too.
 priv fn rubbish(mut t: std.rand.Rng) -> Vec<u8> {
-    let len = match t.below(5) { 0 => 0, 1 => t.below(PAGE), 2 => PAGE + 1 + t.below(PAGE), _ => PAGE }
-    let b = if t.below(3) == 0 { Vec.filled<u8>(len, 0xA5) } else { std.rand.stream_bytes(t.next(), len) }
-    if t.below(2) == 0 { b.reserve(PAGE) }
+    let b = Vec.with_capacity<u8>(PAGE)
+    b.push_bytes(if t.below(3) == 0 { Vec.filled<u8>(PAGE, 0xA5) } else { std.rand.stream_bytes(t.next(), PAGE) })
+    b.truncate(match t.below(4) { 0 => 0, 1 => t.below(PAGE), _ => PAGE })
     b
 }
 
@@ -24,6 +25,13 @@ test "a whole page is copied, whatever was in the memory it goes to" (seed: u64)
         let old: Vec<u8> = []
         assert words.as_view().copy_out(0, PAGE, mut old)
         assert out == old
+        // More than a page, and no room at all.
+        let more = std.rand.stream_bytes(t.next(), PAGE + 1 + t.below(PAGE))
+        assert words.as_view().copy_page(mut more)
+        assert more == page
+        let none: Vec<u8> = []
+        assert words.as_view().copy_page(mut none)
+        assert none == page
         let .Some(bytes) = PageBytes.over(page) else { std.test.fail_msg("a whole page wasn't accepted"); return }
         for i in 0u64..WORDS + 2 { assert PageSource.word(bytes, i) == words.as_view().word(i) }
     }
@@ -105,7 +113,7 @@ test "a write in used memory makes the same pages as one in new memory" (seed: u
             again += given - two.unused.len()
             left += two.unused.len()
             // A store keeps the pages somewhere else, and the memory they were made in goes to the next write.
-            for b in two.bytes { memory.push(b.clone()) }
+            for _ in two.bytes { memory.push(rubbish(mut t)) }
             memory.append_move(std.mem.take(mut two.unused))
             // More than any of these writes needs, so that some of it is left over.
             memory.truncate(12 + round % 9)
