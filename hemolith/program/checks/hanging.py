@@ -3,7 +3,7 @@
 
     python3 hemolith/program/checks/hanging.py [--program HEMOLITH] [--only WORDS]
 
-The disks are pretend, as in both.py. That one tries every kind of failure at every step, with a few clients. This one has crowds. Nine
+The disks are pretend, as in both.py. That one tries every kind of failure at every step, with a few clients. This one has crowds. Ten
 servers run at the same time, each with a disk that hangs until this script says otherwise:
 
   crowds   Two databases are on that disk, and far more writes wait for it than can run at once. A third database is on a good disk. Its
@@ -12,6 +12,7 @@ servers run at the same time, each with a disk that hangs until this script says
   back     The disk works again after a while, and the server never stops. Everyone who waited hears how it went, the answers match the
            rows, and the next writes work.
   users    The server's own users are on that disk. A crowd of changes to them waits, and every database goes on.
+  making   The disk hangs just as a new database on it gets its name. Whoever asks for another one is told in time that it can't have its turn.
   closing  The disk starts to hang when nobody uses the database. The server has to write to it once more as it closes the database.
   reads_untested, closing_untested
            The same on a file system that Hemolith wasn't tested on. The last line has to say what to copy before the next start, because
@@ -51,7 +52,7 @@ from real import ANY_DISK, BTRFS, Incomplete, Real, Refused, build, uuid7
 
 # What's on the disk that hangs.
 ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "reads_untested": ("data/databases/1",), "back": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",), "closing_untested": ("data/databases/1",),
-         "hurried_untested": ("data/databases/1",),
+         "hurried_untested": ("data/databases/1",), "making": tuple(f"data/databases/{n}" for n in range(4, 9)),
          "logs": ("logs",)}
 CROWD = 90      # Writes that wait at once. More than the 86 that can run.
 LIMIT = 1.0     # Their time limit, in seconds.
@@ -372,6 +373,39 @@ def users(h):
     return f"{CROWD} changes to users need the disk that hangs. Meanwhile {went}. Ended {took:.1f} s after SIGTERM"
 
 
+def making(h):
+    def make(name):
+        c, began = h.client("one"), time.monotonic()
+        try:
+            c.manage("create_database", database=name)
+            code = "saved"
+        except Refused as e:
+            code = "it may have happened" if e.maybe_done else e.code
+        except (ConnectionError, Incomplete, http.client.IncompleteRead):
+            code = "no answer"
+        return code, time.monotonic() - began
+    with ThreadPoolExecutor(6) as pool:
+        # One of them gets the name. The others leave the files that were made for them to whoever comes next.
+        got, folder = [code for code, _ in pool.map(make, ["same"] * 5)], h.folder / "disks/data/databases"
+        for n in range(5):
+            # Numbers 4 to 8 are on the disk that's going to hang, so the next one mustn't be.
+            if not (folder / "8").exists():
+                make(f"more{n}")
+        left = len(list(folder.iterdir())) - len(h.client("one").manage("list_databases")["databases"])
+        need(got.count("saved") == 1 and left > 0 and (folder / "8").exists(), f"making: five for the same name got {got}, and {left} are left, so this shows nothing")
+        h.hang()
+        stuck = pool.submit(make, "stuck")
+        need(until(lambda: h.disks[1].hanging or stuck.done()) and not stuck.done(), "making: nothing waited for the disk, so this shows nothing")
+        waiting = pool.submit(make, "late")
+        need(until(waiting.done, LIMIT + SLACK), "making: another new database is still waiting for one whose disk hangs")
+        code, took = waiting.result()
+        need(code == "management_busy", f"making: another new database got '{code}'")
+        went = ", ".join(f"'{d}' had {h.go_on(d, 1, first=k * 1_000_000, hanging=1)}" for k, d in enumerate(h.names, 1))
+        ended = h.stop(("Still waiting for ", "to /manage", FAILED_TO_WAIT, ALL_IS_SAVED), STOP + GIVE_UP)
+        need(stuck.result(30)[0] != "saved", "making: a database was made on a disk that hangs")
+    return f"a new database hung as it got its name, and another one was told so after {took:.1f} s. Meanwhile {went}. Ended {ended:.1f} s after SIGTERM"
+
+
 def closing(h, advice=ALL_IS_SAVED, is_hurried=False):
     c = h.client("one")
     writes = [Write(i).send(c, 5) for i in range(50)]
@@ -415,11 +449,11 @@ def main():
     options.add_argument("--only", default="", help="only the ones with this in their name")
     given = options.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    chosen = [w for w in (crowds, reads, reads_untested, back, users, closing, closing_untested, hurried_untested, logs) if given.only in w.__name__]
+    chosen = [w for w in (crowds, reads, reads_untested, back, users, making, closing, closing_untested, hurried_untested, logs) if given.only in w.__name__]
     if not chosen:
         sys.exit(f"nothing here has '{given.only}' in its name")
     problems, late, began, open_now = 0, [], time.monotonic(), []
-    with tempfile.TemporaryDirectory(prefix="hemolith-hanging-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(9) as pool:
+    with tempfile.TemporaryDirectory(prefix="hemolith-hanging-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(10) as pool:
         base = Path(base).resolve()
         program = Path(given.program or build(into=base)).resolve()
         library = base / "libdisks.so"

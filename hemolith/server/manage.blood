@@ -79,7 +79,7 @@ priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>, 
         let entered = look_at(users) { s => try enter(s, ready) }
         answer = if entered is .Err(why) { .Err(why) }
         else if only_looks(ready.wanted) && is_sure(users) && (look_beside_changes(users, ready)) is .Some(found) { found }
-        else if (try prepare_files(users, ready, stop)) is .Err(why) { .Err(why) }
+        else if (try prepare_files(users, ready, wait_ns, stop)) is .Err(why) { .Err(why) }
         else {
             with_turn(users, std.sys.Clock.now() + wait_ns) {
                 if stop() is .Some(why) { .Err(why) }
@@ -236,8 +236,8 @@ priv fn shown_once(move made: Option<hemolith.access.Password>) -> hemolith.wire
 // --- Databases ------------------------------------------------------------------------------------
 
 /// The slow part of making a database, so that other changes don't have to wait for it. Only call this once [[enter]] has let
-/// the login in. Everything is checked again when it's this change's turn.
-priv fn prepare_files(users: Users, ready: ReadyToManage, stop: || -> Option<Refusal>) needs { Management } fails { Refusal } {
+/// the login in. Everything is checked again when it's this change's turn. If another change has to go first, it waits up to `wait_ns` for that.
+priv fn prepare_files(users: Users, ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) needs { Management, std.sys.Clock } fails { Refusal } {
     let .CreateDatabase { database } = ready.wanted else { return }
     // Then nobody gets an answer about anything until that's settled, and this change will try to when it has its turn.
     if !is_sure(users) { return }
@@ -246,7 +246,7 @@ priv fn prepare_files(users: Users, ready: ReadyToManage, stop: || -> Option<Ref
     // Whoever asks may have been removed since, and then can't hear about a database that was made after that.
     let _ = look_at(users) { s => try enter(s, ready) }?
     check_new_name(ready.wanted, there, database)?
-    if (try Management.prepare_database()) is .Err(e) {
+    if (try Management.prepare_database(std.sys.Clock.now() + wait_ns)) is .Err(e) {
         // It can have taken a while.
         if stop() is .Some(why) { fail why }
         fail did_nothing(e)

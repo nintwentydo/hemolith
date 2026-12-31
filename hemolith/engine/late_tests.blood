@@ -104,3 +104,37 @@ test "the files of a database that couldn't be made are left to one keeper" {
         }
     }
 }
+
+/// Whoever has the turn can be waiting for a disk that hangs.
+test "late: a new database whose turn doesn't come gives up in time, and leaves nothing behind" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (e, _) = with_ann(Options { database: small_options() })?
+        defer e.close()
+        let now = std.sys.Clock.now()
+        let next = e.list.with { mut l => l.next }
+        e.turn.acquire(1)
+        let is_over = std.sync.Atomic.new(false)
+        provide { std.tasks.PoolTasks } { scope {
+            // One that never gave up would get the turn after three seconds, and then the database would be made.
+            let other = fork {
+                for _ in 0..3_000 { if !is_over.load(.Acquire) { std.tasks.sleep(std.time.millis(1)) ?? {} } }
+                e.turn.release(1)
+            }
+            for wait in [0u64, 20_000_000] {
+                let made = try e.prepare_database(now + wait)
+                assert made is .Err(.TurnTaken)
+                if made is .Err(why) {
+                    let told = not_saved(why).refusal()
+                    assert told.kind == .Busy && told.code == "management_busy" && !told.maybe_done
+                }
+            }
+            is_over.store(true, .Release)
+            other.join_ok()
+        } }
+        assert e.list.with({ mut l => l.next }) == next
+        // Nor do those two count as still being made.
+        for _ in 0..MOST_PREPARED { e.prepare_database(now + 1_000_000_000)? }
+        assert e.prepared.with({ mut all => all.len_linear() }) == MOST_PREPARED
+        e.create_database("shop")?
+    }
+}

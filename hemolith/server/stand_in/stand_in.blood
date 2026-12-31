@@ -56,7 +56,7 @@
 /// | `table NAME` | makes a table in this database |
 /// | `drop NAME` | drops a table of this database |
 /// | `disk LETTERS` | says how the next saves for `/manage` go, with a letter for each. `registry.blood` lists them. |
-/// | `files HOW` | how often files were made for a new database. From now on that will `hold`, `fail`, or `work` |
+/// | `files HOW` | how often files were made for a new database. From now on that will `hold`, `fail`, `work`, or be `busy` until its time is up |
 /// | `shut yes`, `shut maybe` or `shut no` | whether `/manage` is told that no tables can be read, and whether with `maybe_done` |
 /// | `hold tables` or `hold databases` | The next time `/manage` asks for those, it waits until there's another `hold`, such as `hold nothing`. The answer is how often it has had to wait so far. |
 /// | `hold` | the same answer, and nothing else |

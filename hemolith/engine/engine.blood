@@ -378,10 +378,12 @@ priv const MOST_PREPARED: u64 = 4
 /// nobody up. If the name never comes, the next start of the server deletes them.
 ///
 /// It does nothing if there are enough already. Then whoever comes too late for one of those makes their own in `create_database`.
-pub fn Engine.prepare_database(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
+///
+/// If it hasn't had its turn by `until`, it fails with `TurnTaken`. Whoever has the turn can be waiting for a disk that hangs.
+pub fn Engine.prepare_database(e: Engine, until: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     let is_mine = e.prepared.with { mut all => e.coming.with { mut n => if all.len_linear() + n < MOST_PREPARED { n += 1; true } else { false } } }
     if !is_mine { return }
-    let made = try e.make_one()
+    let made = try e.make_one(.Some(until))
     e.prepared.with { mut all =>
         e.coming.with { mut n => n -= 1 }
         match move made {
@@ -391,9 +393,9 @@ pub fn Engine.prepare_database(e: Engine) needs { std.sys.Fs, std.sys.Random, st
     }?
 }
 
-priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
+priv fn Engine.make_one(e: Engine, until: Option<u64> = .None) -> Prepared needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     // Whether the number was saved makes no difference to anyone. Nothing has a name yet, so there's no database either way.
-    let (number, id) = e.take_number() catch { Error.MaybeSaved => fail Error.Own { why: .Stopped }, why => fail why }
+    let (number, id) = e.take_number(until) catch { Error.MaybeSaved => fail Error.Own { why: .Stopped }, why => fail why }
     match move (try e.make_files(number, id)) {
         .Ok(opened) => Prepared { number, id, opened: move opened, is_empty: true },
         .Err(why) => {
@@ -405,9 +407,11 @@ priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Rando
 }
 
 /// Takes a number that no database had before, and a new ID. They're saved first, so after a power cut the server knows that it can
-/// delete the files.
-fn Engine.take_number(e: Engine) -> (u32, std.Uuid) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
-    e.turn.acquire(1)
+/// delete the files. If it hasn't had its turn by `until`, it fails with `TurnTaken`.
+fn Engine.take_number(e: Engine, until: Option<u64> = .None) -> (u32, std.Uuid) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
+    if until is .Some(end) {
+        if !e.turn.acquire_timeout(1, std.time.nanos(end.saturating_sub(std.sys.Clock.now()))) { fail Error.TurnTaken }
+    } else { e.turn.acquire(1) }
     defer e.turn.release(1)
     e.be_sure()?
     let list = e.list.with { mut l => l.clone() }

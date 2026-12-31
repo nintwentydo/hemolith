@@ -33,6 +33,7 @@ def databases(words):
 
 SHUT = databases("stays_shut")
 SHUT_TESTS = ("blood", "test", "hemolith/engine/shut_tests.blood")
+LATE_TESTS = ("blood", "test", "hemolith/engine/late_tests.blood")
 
 
 def cuts(words):
@@ -141,7 +142,9 @@ MISTAKES = [
      ("        .Ok(_) => if is_set(asked.hint) { .StartAgain(never()) } else { .Answered },\n",
       "{ hint.store(true, .Release) }\npriv fn is_set(hint: std.sync.Atomic<bool>) -> bool { hint.load(.Acquire) }\n"), HINTS),
     ("a database's files are made while everyone waits", "hemolith/server/manage.blood",
-     "    if (try Management.prepare_database()) is .Err(e) {", "    if (try { if false { Management.prepare_database()? } }) is .Err(e) {", databases("busy_disk")),
+     "    if (try Management.prepare_database(std.sys.Clock.now() + wait_ns)) is .Err(e) {", "    if (try { if false { Management.prepare_database(wait_ns)? } }) is .Err(e) {", databases("busy_disk")),
+    ("a new database waits for its turn for as long as it takes", E + "engine.blood",
+     "e.make_one(.Some(until))", "e.make_one()", LATE_TESTS),
     ("setup puts password hashes where others can read them", E + "engine.blood", "    check_private(own_folder(folder))?\n", "", databases("private_folders")),
     ("setup makes a new list over databases that are there", E + "engine.blood",
      "    if is_beheaded(folder)? { fail Error.UsersGone }\n    private_folder", "    private_folder", databases("damaged")),
