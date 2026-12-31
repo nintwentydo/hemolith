@@ -182,7 +182,7 @@ Every error has an `ending`. Look at that first.
 | `.NoAnswer` | Nothing changed, but there's no answer either. It couldn't connect, or a read was cut off. |
 | `.Unknown` | **A write or a change may or may not have happened.** For a write, `write_id` says which. |
 
-The library already tries again when that could help: up to 6 times, for up to a minute. So don't put a loop of your own around it. A change to users, roles or databases is only tried again if it surely did nothing.
+The library already tries again when that could help: up to 6 times, for up to a minute. So don't put a loop of your own around it. A change to users, roles or databases is only tried again if it surely did nothing. After a refusal that needs someone to step in first, such as a database that can't be opened, it doesn't try again.
 
 **If `e.happened` is true, the write surely happened, and only its answer is missing.** It still ends as `.Unknown`. Don't send it again as a new write. The codes are `saved_without_answer` and `unknown_column_type`, but go by `e.happened`: a broken reply can have the same codes and prove nothing.
 

@@ -344,8 +344,11 @@ priv fn random_number() -> u64 needs { std.sys.Random } {
 
 priv fn final_error(ending: Ending, move came: Came, work: Work, tries: u64) -> Error {
     let happened = came.happened && ending is .Unknown && work.sort == .Write
+    // This copy surely did nothing, so it's an earlier one that nobody knows about.
+    let was_earlier = ending is .Unknown && came.outcome is .Refused { certain: true, .. }
     let Came { trouble, refusal, .. } = move came
     let (code, said) = match refusal { .Some(e) => (e.code.clone(), e.message.clone()), .None => (trouble.code.clone(), trouble.message.clone()) }
+    if was_earlier { said = "An earlier copy of it may have worked, and the last one was refused: $said" }
     let message = if !(ending is .Unknown) { said } else if work.sort == .Change { unknown_change(said) } else { unknown_message(code, said, work.write_id, happened) }
     if tries > 1 { message.push(" It was tried $tries times.") }
     Error { ending, code, message, refusal, write_id: work.write_id, happened, tries }
