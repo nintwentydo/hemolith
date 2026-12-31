@@ -731,6 +731,8 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "length: .None, keep: stays_open(s.keep, shared) }", "length: .None, keep: true }", attack("says when it closes")),
     ("an answer while the server stops doesn't say that the connection will close", S + "connection.blood",
      "could && phase(shared) == SERVING", "could", attack("every answer says close")),
+    ("an answer is lost because the server closes too soon when it stops", S + "connection.blood",
+     "    if ms > 0 { linger(fd, mut c, ms, shared) }\n", "    let _ = ms\n", attack("no answer is lost when")),
     ("an answer from /manage while the server stops doesn't say that the connection will close", S + "manage.blood",
      "let keep = stays_open(ready.keep, shared)", "let keep = ready.keep", attack("every answer says close")),
     ("a detail that's set twice is sent twice", W + "error.blood",

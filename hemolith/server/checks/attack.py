@@ -977,6 +977,43 @@ def says_close_when_stopping(server, ann):
         expect(code == 0, f"exit {code}")
 
 
+def nothing_lost_when_stopping(server, ann):
+    """An answer that says the connection stays open still arrives whole when the server is told to stop right after it, and the
+    client's next request is on its way by then. Idle connections don't make stopping slower."""
+    with Server(server.program, idle_time_ms=60_000, stop_time_ms=20_000) as other:
+        ann = basic("ann", other.passwords["ann"]).encode()
+        idle = connect(other.port, 20)
+        idle.sendall(post(ann))
+        expect(b"200" in idle.recv(65536)[:20], "no first answer")
+        time.sleep(3)
+        before = other.log().count("code=ok")
+        # Most of each answer waits on the server's side, because nobody reads it and the client's side has hardly any room.
+        waiting = [connect(other.port, 20, small_window=True) for _ in range(8)]
+        for s in waiting:
+            s.sendall(post(ann, query("echo", parameters={"a": "x" * 60_000})))
+        until = time.monotonic() + 10
+        while other.log().count("code=ok") < before + len(waiting):
+            expect(time.monotonic() < until, "the answers never went out")
+            time.sleep(0.01)
+        told = time.monotonic()
+        other.process.send_signal(signal.SIGTERM)
+        # Before, together with and after the look that finds out that the server is stopping.
+        for i, s in enumerate(waiting):
+            time.sleep(0.1)
+            send(s, post(ann, query("who")))
+        time.sleep(0.3)
+        for i, s in enumerate(waiting):
+            got, end = read_all(s)
+            s.close()
+            expect(got.count(b"x") >= 60_000 and end == "closed", f"answer {i} was cut off after {len(got)} bytes, and the connection was {end}")
+        # Without another signal, because that would end every wait.
+        other.stopped = True
+        code = other.ended(20)
+        took = time.monotonic() - told
+        idle.close()
+        expect(code == 0 and took < 5, f"exit {code} after {took:.1f} s")
+
+
 def in_chunks(body, size):
     """A body in chunks of up to this many bytes."""
     return b"".join(b"%x\r\n%s\r\n" % (len(body[i:i + size]), body[i:i + size]) for i in range(0, len(body), size)) + b"0\r\n\r\n"
@@ -2723,6 +2760,7 @@ SLOW_ATTACKS = [
     ("what a stopped walk says", what_a_stopped_walk_says, {"idle_time_ms": 60_000}, 0),
     ("nobody else is stopped", nobody_else_is_stopped, {"running": 16, "turn_wait_ms": 20_000, "idle_time_ms": 60_000}, 0),
     ("every answer says close when the server stops", says_close_when_stopping, {}, 0),
+    ("no answer is lost when the server stops", nothing_lost_when_stopping, {}, 0),
     ("the biggest body in chunks", biggest_body_in_chunks, {}, 0),
     ("says when it closes", says_when_it_closes, {"first_piece_bytes": 1024, "piece_bytes": 1024, "idle_time_ms": 60_000}, 0),
     ("waiting for a turn ends in time", waiting_ends, {}, 0),

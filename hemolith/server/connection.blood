@@ -59,7 +59,13 @@ priv fn with_conn(move fd: std.os.Fd, shared: Shared, body: |std.os.Fd, mut Conn
 /// Waits for one request and answers it. Says whether the connection can take another.
 priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if c.rx.is_empty() && receive(fd, mut c, idle_until(c, shared.settings), FINISHING, shared) != .More { return false }
+    if c.rx.is_empty() {
+        match receive(fd, mut c, idle_until(c, shared.settings), FINISHING, shared) {
+            .More => (),
+            .Stopping => { end_kept(fd, mut c, shared); return false },
+            .Closed | .Late => return false,
+        }
+    }
     c.id = ""
     let started = std.sys.Clock.now()
     let number = shared.requests.fetch_add(1, .Relaxed) + 1
@@ -73,7 +79,20 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     // Not before this, because all that it used has only been freed now. It looks first, so that threads don't take turns to
     // write what's there already.
     if !shared.leftovers.load(.Acquire) { shared.leftovers.store(true, .Release) }
-    keep && phase(shared) == SERVING
+    c.answered_at = std.sys.Clock.now()
+    if keep && phase(shared) != SERVING { end_kept(fd, mut c, shared); return false }
+    keep
+}
+
+/// Ends a connection that was told it stays open, because the server is stopping now.
+///
+/// The next request may be on its way, and if Linux gets that after the connection has closed, it throws away what the client hasn't got
+/// yet of the answer before it. So this lingers, unless that answer went out longer ago than that would take. An idle connection
+/// doesn't make stopping slower.
+priv fn end_kept(fd: std.os.Fd, mut c: Conn, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.answered_at == 0 { return }
+    let ms = LINGER_MS.saturating_sub(std.sys.Clock.now().saturating_sub(c.answered_at) / MS)
+    if ms > 0 { linger(fd, mut c, ms, shared) }
 }
 
 /// How long a connection may sit before its next request.
