@@ -107,9 +107,13 @@ fn read_find(m: Here, plan: Plan, mut d: Desk, table: u32, ids: [std.Uuid], mut 
 }
 
 /// Goes along the tree of IDs, and gets each row by its number, the way [[read_find]] does for one.
+///
+/// It looks at every key in the stretch, and one that can't be an ID is an error, never a row that's quietly missing. A stretch from the ID of
+/// all zeros starts at the lowest key there can be, because a damaged key could sort before that ID.
 fn read_in_order(m: Here, plan: Plan, mut d: Desk, table: u32, ids: hemolith.run.IdRange, backwards: bool, mut batch: hemolith.run.RowBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let t = need_table(plan, table)?
-    let from = id_key(ids.from)
+    let first = id_key(ids.from)
+    let from = if ids.from == std.Uuid.nil() { first[..0] } else { first[..] }
     let end = id_key(ids.to ?? std.Uuid.nil())
     let to: Option<[u8]> = if ids.to.is_some() { .Some(end) } else { .None }
     if ids.to is .Some(last) { if !(ids.from < last) { return false } }
