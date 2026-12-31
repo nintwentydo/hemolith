@@ -62,9 +62,9 @@ priv fn first_turn(p: Plan, mut r: Runner, n: u32) -> Turns {
 
 priv fn choose_first(p: Plan, mut r: Runner, mut t: Turns) {
     let i = t.number.to_u64()
-    let from_one: bool = match p.loops[i].way {
-        .Lead(x) => x.from_one,
-        .Each(x) => x.from_one,
+    let is_likely: bool = match p.loops[i].way {
+        .Lead(x) => x.is_likely,
+        .Each(x) => x.is_likely,
         _ => false,
     }
     r.states[i].declined = false
@@ -73,8 +73,8 @@ priv fn choose_first(p: Plan, mut r: Runner, mut t: Turns) {
         t.has_choice = false
         return
     }
-    t.round = if r.wary { 4 } else if from_one { LIKELY_ROUND } else { FIRST_ROUND }
-    let way: Going = if from_one { .ByLead } else { .Plainly }
+    t.round = if r.wary { 4 } else if is_likely { LIKELY_ROUND } else { FIRST_ROUND }
+    let way: Going = if is_likely { .ByLead } else { .Plainly }
     if r.states[i].last_best is .Some(best) {
         // The same loop has run before, for another row. What was quicker then most likely is again.
         way = best
