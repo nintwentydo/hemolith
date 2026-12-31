@@ -140,7 +140,7 @@ test "a write tries once if the structure has changed, because the same moment n
         assert refused_code(try send_watched(store, watch, text, PLENTY, anything)) == "changed 2"
         reset_watch(watch)
         fail_change(watch, .Begin, 1, .StructureChanged)
-        assert say_once(store, watch, test_key(7, 7), text, anything) == "nobody knows: schema_changed"
+        assert say_once(store, watch, test_key(7, 7), text, anything) == "not this time: schema_changed"
         assert calls_of(watch, .Structure) == 1 && calls_of(watch, .Begin) == 1 && calls_of(watch, .Update) == 0
         assert say_once(store, watch, test_key(7, 7), text, anything) == "changed 2"
     }
@@ -154,7 +154,7 @@ priv fn say_once(store: MemoryStore, watch: TablesWatch, key: WriteKey, text: st
     provide { Tables.InMemory(store), WatchedTables(watch) } {
         match (try change_request_once(q, key, mut known, may) { result => std.bytes.of_str(refused_code(result)) }) {
             .Ok(bytes) => std.text.from_utf8_lossy(bytes),
-            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+            .Err(e) => what_became(e),
         }
     }
 }
@@ -200,8 +200,9 @@ test "a write with an ID says nothing if its reply couldn't be kept" {
             let watch = new_watch()
             defer end_watch(move watch)
             fail_change(watch, op, 1, torn)
-            // Before `earlier` has answered, there could have been a copy that worked.
-            assert say_once(store, watch, key, text, anything) == if op is .Finish | .Insert { "nothing changed: torn" } else { "nobody knows: torn" }
+            // Before `earlier` has answered, there could have been a copy that worked. A refusal that couldn't be kept could be there all the same.
+            let wanted = if op is .Finish | .Insert { "nothing changed: torn" } else if op is .KeepRefusal { "nobody knows: torn" } else { "not this time: torn" }
+            assert say_once(store, watch, key, text, anything) == wanted
             // Whatever it read has to be saved before anyone hears a thing.
             if op is .Earlier | .Insert { assert order_of(watch)[order_of(watch).len() - 1] is .Settle }
             // It isn't on record, so a repeat really does run.
@@ -210,6 +211,25 @@ test "a write with an ID says nothing if its reply couldn't be kept" {
         }
     }
 }
+
+test "a write that came before and whose reply is damaged may have worked, and sending it again doesn't tell" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        fail_change(watch, .Earlier, 1, .Failed(ReadError { code: "damaged_reply", at: 0 }))
+        let .Some(e) = error_once(store, watch, "insert into Shop set name = 'East'") else { assert false; return }
+        assert is_a_dead_end(e)
+        // The same when the request is refused before anybody looks, because a refusal is only kept if there's no earlier copy.
+        fail_change(watch, .KeepRefusal, 1, .Failed(ReadError { code: "damaged_reply", at: 0 }))
+        let .Some(e) = error_once(store, watch, "insert into Shop set colour = 'red'") else { assert false; return }
+        assert is_a_dead_end(e)
+    }
+}
+
+/// Whether an error says that there's no asking what became of an earlier copy.
+priv fn is_a_dead_end(e: Error) -> bool { e.maybe_done && e.message.contains("damaged_reply") && e.message.contains("Look at the data before you try again.") && !e.message.contains("same ID") }
 
 /// Frees the name that the write needs, then sends the write again with the same ID.
 priv fn other_copy(text: str) -> str needs { Rows, Changes, std.sys.Clock, std.sys.Random } {
@@ -401,10 +421,19 @@ priv fn every_failure() -> Vec<ChangeError> {
     ]
 }
 
+/// Whether an error warns that an earlier copy of the write could have worked.
+priv fn warns(e: Error) -> bool { e.message.contains("If you sent this write before, that one may have worked, so send it again with the same ID") }
+
+/// What an error tells the app about its write, with the error's code.
+priv fn what_became(e: Error) -> str {
+    let what: str = if e.maybe_done { "nobody knows" } else if warns(e) { "not this time" } else { "nothing changed" }
+    "$what: ${e.code()}"
+}
+
 /// What an error says about the changes has to agree with its mark.
 priv fn agrees(e: Error, has_id: bool) -> bool {
     let doubt = e.message.contains("obody knows")
-    if e.message.contains("othing was changed") && e.maybe_done { return false }
+    if (e.message.contains("othing was changed") || e.message.contains("changed nothing")) && e.maybe_done { return false }
     // Sending it again with the same ID settles it. Without one, and with one that's too old, somebody has to look at the data, and another
     // write can have undone the change since. Whoever takes "it isn't there" for "it never happened" could do it twice.
     let can_ask = has_id && e.message.contains("with the same ID")
@@ -417,6 +446,7 @@ test "no error says that nothing was changed when nobody knows" {
     let text = "insert into Shop set name = 'East'; delete from Shop where name = 'South'"
     let doubts: u64 = 0
     let sure: u64 = 0
+    let warned: u64 = 0
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for op in EVERY_OP {
             for failure in every_failure() {
@@ -431,12 +461,22 @@ test "no error says that nothing was changed when nobody knows" {
                     let .Some(e) = move heard else { continue }
                     if !agrees(e, has_id) { dbg("$op $failure $has_id: ${e.maybe_done} ${e.message}") }
                     assert agrees(e, has_id)
+                    // If nothing could look for an earlier copy, the app has to hear that there may be one. A bad ID never had one.
+                    if has_id && op is .Structure | .Begin | .Earlier && !(failure is .BadWriteId) {
+                        // Nobody can tell what became of a write that's too old. Reading the structure can't leave a save in doubt, so there both of
+                        // these are a failure like any other.
+                        let unsure = failure is .MaybeSaved(_) | .WriteExpired && !(op is .Structure)
+                        if e.maybe_done != unsure || warns(e) == unsure { dbg("$op $failure: ${e.maybe_done} ${e.message}") }
+                        assert e.maybe_done == unsure && warns(e) != unsure
+                        warned += 1
+                    }
                     if e.maybe_done { doubts += 1 } else { sure += 1 }
                 }
             }
         }
     }
-    assert doubts > 40 && sure > 40
+    // Only a save, a wait or a refusal that couldn't be kept leaves any doubt.
+    assert doubts > 15 && sure > 200 && warned > 40
 }
 
 /// The error for a write with an ID, whether it's in the reply or instead of one.

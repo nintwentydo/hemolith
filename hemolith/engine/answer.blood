@@ -268,6 +268,7 @@ priv fn not_kept(why: hemolith.run.ChangeError) -> hemolith.wire.Error {
     match why {
         .BadWriteId => hemolith.wire.write_id_too_new("The time in this write_id is more than a day ahead of the server's clock. Check the clock that made it."),
         .Failed(e) if e.code == "disk_full" => hemolith.wire.disk_full("The disk is full, so this refusal couldn't be saved. This try changed nothing.").with_maybe_done(),
+        .Failed(e) if e.code == "damaged_reply" => hemolith.wire.Error.new(.Broken, e.code, "This write came before, but its saved reply is damaged, so nobody knows how it went. Look at the data before you try again. Not finding the change doesn't prove that it never happened.").with_maybe_done(),
         .Failed(e) | .MaybeSaved(e) => hemolith.wire.Error.new(.Broken, e.code, "The storage couldn't save this refusal, so nobody knows whether an earlier copy of this write was made. Send it again with the same ID.").with_maybe_done(),
         _ => hemolith.wire.Error.new(.Broken, "not_kept", "The storage refused to save this refusal. Send it again with the same ID.").with_maybe_done(),
     }

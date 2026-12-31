@@ -26,7 +26,7 @@ After each, this is what has to be true:
   - Every write that was answered as saved is there, whole, once, as it was sent. So is everything that anyone was shown. Nothing refused is
     there, nothing that nobody sent, and nothing that somebody saw to be deleted.
   - A write with `maybe_done` is there once or not at all, and sending it again with its ID settles it. That mark is only for when nobody
-    can know. A full disk refuses before anything reaches the log, so there it's always wrong. Every write with an ID is sent again after that,
+    can know. A full disk refuses before anything reaches the log, so there it's always wrong. Every other write with an ID is sent again later,
     and has to get its first answer without changing anything.
   - No folder of a database is without its data file. After a lie, one that was being made or removed can be left with only its logs, or with a
     data file that has lost its start, if the server says so in its log.
@@ -41,7 +41,7 @@ After each, this is what has to be true:
 Two things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
 
   - A write that's being saved waits for a hanging disk without end.
-  - A write that was still waiting for its turn when the disk failed or hung gets `maybe_done`, though it surely wasn't saved.
+  - A write whose save waited behind another one gets `maybe_done` if that one fails, though nothing of it had reached the log.
 
 This can't show everything:
 
@@ -94,6 +94,8 @@ SLACK = 2.0        # seconds past its time limit that an answer may come, becaus
 # What a server can say about a write when a disk is in trouble. Anything else is for something that these clients never do.
 UP, PARTLY_UP = (200, b'{"status":"up"}'), (200, b'{"status":"partly_up"}')
 TROUBLE = {"not_saved", "maybe_saved", "database_stopped", "database_unavailable", "disk_full", "out_of_time", "too_busy", "damaged_page"}
+# The only ones that can leave a save in doubt. Everything else happens before anything of a write is saved, so it has to be sure.
+IN_DOUBT = {"maybe_saved", "not_saved"}
 # What it says about a name that's there already, or isn't.
 NAMES = {"create_role": "name_taken", "create_database": "name_taken", "remove_role": "unknown_role", "remove_database": "unknown_database"}
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
@@ -468,10 +470,11 @@ class Writer:
         amount, letter = self.rng.randint(1, 100), self.rng.choice("xyz")
         self.sent[n] = amount, letter, size
         given = {"w": self.number, "n": n, "amount": amount, "pad": letter * size}
-        body = self.body(ADD, given, **more, **({"write_id": uuid7()} if has_id else {}))
+        write_id = {"write_id": uuid7()} if has_id else {}
+        body, later = self.body(ADD, given, **more, **write_id), self.body(ADD, given, **write_id)
         self.could[n] = {True, False}
         if has_id:
-            self.unsettled[n] = body
+            self.unsettled[n] = later  # without a time limit of its own, because this machine can be slow on a healthy disk too
         self.sent_at[n] = started = time.monotonic()
         answer = judge(client, body, self.database, ADD_ROWS)
         if answer.went == "yes":
@@ -479,10 +482,13 @@ class Writer:
             self.events.append((n, True, started, time.monotonic()))
         elif answer.went == "no":
             self.could[n] = {False}
-        if has_id and answer.went != "maybe":
+        is_final = answer.went == "yes" or answer.error.get("settled")
+        # Anything that isn't final is sent again later, also after a sure "not this time". But a full disk refuses so many that all of them
+        # together would be more than one read can hold.
+        if has_id and (is_final or answer.went == "no" and answer.code == "disk_full"):
             del self.unsettled[n]
-            if answer.went == "yes" or answer.error["settled"]:
-                self.replies[n] = body, answer
+        if has_id and is_final:
+            self.replies[n] = later, answer
         return answer.went
 
     def delete(self, client, judge, **more):
@@ -791,9 +797,10 @@ class Case:
         if error["maybe_done"]:
             if struck == {FULL}:
                 self.problem(f"its disk was only full, and it said {error}")
+            elif code not in IN_DOUBT:
+                self.problem(f"that only happens before anything is saved, so it's sure, and it said {error}")
             elif disks.log_writes(number) == before:
-                # A write that was still waiting for its turn when the disk failed or hung gets this too, though it surely wasn't saved.
-                # That's known.
+                # Its save can wait behind another one, and be given up with that one. The server doesn't tell those apart, and that's known.
                 if not homes or max(disks[i].last_hit for i in homes) < started - 0.2 and not disks.hanging(homes):
                     self.problem(f"nothing failed during this write, and nothing of it had reached the log, and it said {error}")
                 self.cautious += 1
@@ -1879,7 +1886,7 @@ def main():
     if late:
         print(f"KNOWN    {len(late)} answers came more than {SLACK:.0f} s after their time limit, because a write waits for a hanging disk without end. The latest took {max(late):.1f} s.")
     if cautious:
-        print(f"KNOWN    {cautious} writes heard that nobody knows whether they're saved, though nothing of them had reached the log when the disk failed or hung.")
+        print(f"KNOWN    {cautious} writes heard that nobody knows whether they're saved, though their save had waited behind one that failed, and nothing of them had reached the log.")
     print(f"{sum(tried.values())} cases in {time.monotonic() - began:.0f} s, seed {given.seed}")
     if problems:
         sys.exit(f"{problems} problems")

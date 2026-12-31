@@ -25,7 +25,7 @@ Apart from `back`, each of them ends with SIGTERM while the disk still hangs. Th
 log what it was waiting for, and ends with an error. Nobody is told that a write was saved while its disk hangs, and nobody loses their
 connection before SIGTERM. After a new start on a healthy disk, every row that was there before is still there once, and so is every write
 that was answered as saved. Every other one is there once or not at all, until it's sent again.
-A write that ran out of time isn't there, whether or not its answer was sure of that.
+A write that ran out of time isn't there, and its answer has to be sure of that.
 
 It takes about 40 seconds. The last lines say how long the disk kept people waiting past their time limit.
 """
@@ -88,9 +88,7 @@ class Write:
             self.could, self.code = {1}, "saved"
         except Refused as e:
             self.code, self.is_settled, self.is_sure = e.code, bool(e.settled), not e.maybe_done
-            # Its time can be up before it had its turn, when nobody has looked for an earlier copy with its ID yet. That's all that the
-            # answer isn't sure about, and there's no earlier copy here. So this one can't be there either.
-            if self.is_sure or self.ran_out():
+            if self.is_sure:
                 self.could = {0}
         except (ConnectionError, Incomplete, http.client.IncompleteRead):
             self.code = "no answer"
@@ -102,8 +100,8 @@ class Write:
         return self
 
     def ran_out(self):
-        """Whether it ran out of time. Without an ID, there's no earlier copy to wonder about, so then its answer has to be sure."""
-        return self.code == "out_of_time" and (self.is_sure or not self.action)
+        """Whether it ran out of time. That's only checked before it changes anything, so its answer has to be sure."""
+        return self.code == "out_of_time" and self.is_sure
 
 
 def until(is_so, seconds=30):
@@ -357,7 +355,7 @@ def back(h):
     took = time.monotonic() - works
     for w in writes:
         need(w.code == "saved" or w.ran_out(), f"back: write {w.n} waited for the disk, and once that worked it got {w.trouble or w.code}")
-    got = collections.Counter(w.code if w.is_sure or w.code == "saved" else f"{w.code} before its turn" for w in writes)
+    got = collections.Counter(w.code for w in writes)
     h.compare("once the disk was back")
     went = h.go_on("one", 1)
     code = h.server.stop()
