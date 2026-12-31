@@ -26,7 +26,7 @@ TIMEOUT = 150
 STORE, TIDY, WRITE, OPEN, SESSION, LOAD, ROOTS = (f'hemolith/store/{name}.blood' for name in ('store', 'tidy', 'write', 'open', 'session', 'load', 'roots'))
 CACHE = 'hemolith/cache/changes.blood'
 LOG, LOG_OPEN, LOG_BLOCK, LOG_RECORDS = (f'hemolith/log/{name}.blood' for name in ('log', 'open', 'block', 'records'))
-PAGES_FILE, PAGES_READER, PAGES_WRITE, PAGES_RUN = (f'hemolith/pages/{name}.blood' for name in ('file', 'reader', 'write', 'run'))
+PAGES_FILE, PAGES_READER, PAGES_WRITE, PAGES_RUN, PAGES_VIEW = (f'hemolith/pages/{name}.blood' for name in ('file', 'reader', 'write', 'run', 'view'))
 
 # The first flush in save_root is for the pages, and the second is for the root.
 FLUSH = '    store.flush()?\n'
@@ -261,8 +261,8 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("says a save is safe without knowing how long the log's file is", 'errors: a save', '', [(WRITE, '    if looked.is_err() { store.stop(); fail Error.Stopped }\n', '    let _ = looked\n')]),
     ("closing tells the root about a save that hasn't been flushed", 'wiped: closing', '', [(TIDY, '    let logged = s.shown.with { mut v => v.state.logged }\n', '    let logged = s.with_desk { mut d => d.newest.logged }\n')]),
     ("puts the wrong page's bytes in memory", 'power: a day', '', [(WRITE, 'put_page(s, p.at, bytes[i])?', 'put_page(s, p.at, bytes[i / 2])?')]),
-    ('keeps memory once every write is safe', 'memory: the next write', '', [(STORE, '        spare_memory(s, mut d, mut extra)\n', '')]),
-    ('the same, in a made-up day', 'power: a day', '', [(STORE, '        spare_memory(s, mut d, mut extra)\n', '')]),
+    ('keeps memory once every write is safe', 'memory: the next write', '', [(STORE, '        spare_memory(s, mut d)\n    }\n}\n\n/// Makes the newest', '        []\n    }\n}\n\n/// Makes the newest')]),
+    ('the same, in a made-up day', 'power: a day', '', [(STORE, '        spare_memory(s, mut d)\n    }\n}\n\n/// Makes the newest', '        []\n    }\n}\n\n/// Makes the newest')]),
     ('keeps as much memory as the biggest write used', "memory: there's never", '', [(STORE, 'let most = std.num.min(waiting, std.num.min(MOST_KEPT, s.options.write_bytes / hemolith.pages.PAGE))', 'let most = waiting')]),
     ("loses the memory that a write didn't need", 'memory: the next write', '', [(WRITE, '    unused.append_move(move bytes)\n', '    unused.clear()\n    unused.append_move(move bytes)\n')]),
     ('never uses the memory again', 'memory: the next write', '', [(PAGES_WRITE, 'w.memory.try_pop() ?? Vec.with_capacity<u8>(PAGE)', 'Vec.with_capacity<u8>(PAGE)')]),
@@ -270,6 +270,11 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ('a write that fails late keeps its memory', 'memory: a write that fails', '', [
         (WRITE, '    } catch { e => { undo(store, sealed); if', '    } catch { e => { undo(store, sealed); store.with_desk { mut d => d.memory.push(Vec.filled<u8>(8192, 1)) }; if')]),
     ("puts a page in memory that isn't there", 'memory: a page whose bytes', '', [(CACHE, '    if !page.is_whole() { fail .NotWhole { page: at.page } }\n', '')]),
+    ("reads a page that isn't there", 'memory: a page whose bytes', '', [(PAGES_VIEW, '{ p.words.len() == WORDS && len <= PAGE && at <= PAGE - len }', '{ len <= PAGE && at <= PAGE - len }')]),
+    ("keeps a page that isn't there", 'memory: a page whose bytes', '', [(CACHE, '    if !page.is_whole() { c.locked { mut b => c.finish_read(mut b, seat) }; return }\n', '')]),
+    ('a quiet database keeps the empty list', 'memory: the next write', '', [(STORE, 'if most == 0 { 0 } else { LONGEST_LIST }', 'LONGEST_LIST')]),
+    ('keeps a list as long as the biggest write needed', "memory: there's never", '', [(STORE, 'if most == 0 { 0 } else { LONGEST_LIST }', 'if most == 0 { 0 } else { std.u64.MAX }')]),
+    ('makes the new list for used memory too long', "memory: there's never", '', [(STORE, 'Vec.with_capacity<Vec<u8>>(stays)', 'Vec.with_capacity<Vec<u8>>(waiting)')]),
 
     # The rule for the root slots. The README says why each part of it has to be there. `roots.py` is the script beside this one.
     ("a slot that couldn't be read is written over at once", 'roots: which', '', [(ROOTS, '    between < NEW_OPENING || (', '    true || (')]),

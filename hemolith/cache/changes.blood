@@ -102,6 +102,7 @@ pub fn Cache.forget<S: Steps + std.Shareable>(c: Cache<S>, page: u32) {
 fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) {
     // `look` doesn't count this one as a read under way, so it mustn't count as one that's over.
     if at.page == NO_PAGE { return }
+    if !page.is_whole() { c.locked { mut b => c.finish_read(mut b, seat) }; return }
     let spare = c.seats[seat].take_spare()
     let claim = match spare {
         .Some(claim) => claim,
@@ -367,7 +368,7 @@ fn Cache.retire<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, page: u32) 
 }
 
 /// Copies a page into a frame that we claimed. Nobody can find the frame yet, and nobody is still looking at it. The page
-/// is the caller's own, and no other thread writes it, so the copy needs no check afterwards.
+/// is the caller's own, and no other thread writes it, so the copy needs no check afterwards. The caller has made sure that it's whole.
 fn Cache.fill<S: Steps + std.Shareable, P: hemolith.pages.PageSource>(c: Cache<S>, f: u32, holds: u64, page: P) {
     c.steps.at(.Filling)
     if c.steps.skips(.FillFirst) { c.locked { mut _b => c.publish(f, holds) } }
