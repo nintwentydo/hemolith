@@ -589,7 +589,7 @@ to: /manage
 # Too much for one request
 
 --- out_of_time
-select count(*) from Shipment as a where exists(Shipment as b where exists(Shipment as c where exists(Shipment as d where a.cost + b.cost + c.cost + d.cost = 7)))
+select count(*) from Shipment as a where exists(Shipment as b where exists(Shipment as c where exists(Shipment as d where exists(Shipment as e where exists(Shipment as f where a.cost + b.cost + c.cost + d.cost + e.cost + f.cost = 7)))))
 server: time_limit_ms=1
 --- work_limit
 select number from Shipment order by number
