@@ -774,6 +774,14 @@ class Failures(unittest.TestCase):
         self.assertEqual(went, ["prepare", "from the start", "carry on", "prepare", "from the start"])
         self.assertFalse(os.path.exists(os.path.join(b.base(db), "carry on")))
         self.assertEqual(b.marker("load", "a")["result"]["goes"], 1)
+        # If it couldn't even be tried, because another run has the container, what's loaded so far stays.
+        went.clear()
+        ends[:] = [stop(), bench.Trouble("wasn't tried", "another run is using it")]
+        self.assertRaises(bench.Stopped, b.load_one, db)
+        self.assertRaises(bench.Trouble, b.load_one, db)
+        self.assertEqual(went, ["prepare", "from the start", "carry on"])
+        self.assertTrue(os.path.exists(os.path.join(b.base(db), "from the start")))
+        os.unlink(partly)
         went.clear()
         ends[:] = [stop(), None]
         self.assertRaises(bench.Stopped, b.load_one, db)
@@ -786,6 +794,16 @@ class Failures(unittest.TestCase):
         b = self.bench(db="a", opt=["log_mb=1024", "feed=plain"])
         self.assertEqual(b.server_args({"args": ["serve", "port=1", "log_mb=64", "log_mbs=2"]}), ["serve", "port=1", "log_mb=1024", "log_mbs=2"])
         self.assertEqual(b.server_args({}), [])
+
+    def test_a_server_that_isnt_built_says_so(self):
+        b = self.bench(db="a", server_cores="1", port_shift=0)
+        db = b.spec["databases"][0] | {"program": "p"}
+        b.swap = 0
+        os.makedirs(b.bin, exist_ok=True)
+        with self.assertRaisesRegex(bench.Trouble, "isn't built yet"):
+            b.docker_args(db, None, "0")
+        open(b.program(db), "w").close()
+        self.assertIn(f"{b.program(db)}:/program:ro", b.docker_args(db, None, "0"))
 
     def test_a_load_that_carries_on_waits_longer_and_clears_the_log(self):
         b = self.bench(db="a", work_cores="0", port_shift=0)

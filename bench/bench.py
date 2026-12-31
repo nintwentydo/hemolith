@@ -368,6 +368,8 @@ class Bench:
         if db.get("needs_pool") or db.get("embedded"):
             a += ["-v", f"{self.driver}:/driver:ro", "-v", f"{self.pool}:/pool:ro"]
         if db.get("program"):
+            if not os.path.isfile(self.program(db)):  # Docker would make an empty folder there
+                raise Trouble("wasn't tried", "its server isn't built yet. The build step does that")
             a += ["-v", f"{self.program(db)}:/program:ro"]
         for k, v in (db.get("env") or {}).items():
             a += ["-e", f"{k}={v}"]
@@ -656,6 +658,8 @@ class Bench:
             try:
                 return self.load_now(db, partly, old)
             except (Exception, SystemExit) as e:
+                if trouble_of(e).kind == "wasn't tried":
+                    raise  # that says nothing about what's loaded so far
                 say(f"{self.size}, {db['name']}: carrying on didn't work, so it's loaded from the start. It {trouble_of(e).kind}. {trouble_of(e).why}")
         self.load_now(db, partly, None)
 
