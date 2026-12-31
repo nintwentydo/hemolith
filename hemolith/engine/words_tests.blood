@@ -44,6 +44,10 @@ test "a change that isn't built yet says so, and doesn't blame the disk" {
     assert !e.message.contains("storage")
 }
 
+test "a request can put lists as deep as an answer can name, and no deeper" {
+    assert hemolith.run.MOST_LISTS == hemolith.wire.MAX_LIST_DEPTH
+}
+
 test "short rows go out sixteen at a time, and long ones as soon as a megabyte is waiting" {
     assert [row for row in 0u64..40 if is_time_to_send(row, 100 * (row % 16 + 1))] == [15, 31]
     assert is_time_to_send(0, 8_388_608)
