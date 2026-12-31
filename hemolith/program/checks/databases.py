@@ -746,6 +746,7 @@ def last_words(program):
                 c.manage("remove_database", database=names[-1])
                 check(server.stop() == 0, "it didn't stop")
                 said = server.log()
+                check(said.count("\nStopped\n") == 1, f"it said 'Stopped' before it had said everything: {said[-600:]}")
                 server.start()
                 time.sleep(3)
                 said += server.log()

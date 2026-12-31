@@ -1248,7 +1248,7 @@ def accepting_cannot_start(server, ann):
             starting.wait()
         # The stand-in has nowhere to write its notes either, and ends with 1 for that too. What `serve` failed with comes first.
         text = said.read_text(errors="replace")
-        expect(code == 1 and text.splitlines()[-2:] == ["Stopped", "Can't accept connections: Too many open files"], f"it ended with {code}, and said {text!r}")
+        expect(code == 1 and text.splitlines()[-2:] == ["Stopping", "Can't accept connections: Too many open files"], f"it ended with {code}, and said {text!r}")
         # Whoever starts a server waits for this, and takes it that the server is up.
         expect("Listening on" not in text, f"it said that it was listening, and then it couldn't accept anyone: {text!r}")
         return
@@ -1829,7 +1829,7 @@ def log_nobody_reads(server, ann):
                 left_out = sum(int(re.match(r"(\d+) lines were left out", line)[1]) for line in lines if "left out" in line)
                 expect(len(asked) == len(set(asked)) and all(line.endswith('"') for line in lines if " request=" in line), "a line was cut, or came twice")
                 expect(len(asked) + left_out == count + 1 and left_out > 0, f"{len(asked)} lines, and {left_out} left out, of {count + 1}")
-                expect("Stopping" in lines and "Stopped" in lines, "the last lines are missing")
+                expect("Stopping" in lines and lines[-1] == "Stopped", "the last lines are missing")
                 print(f"      with nobody reading the log, {count} requests took {took:.1f} s, the slowest {worst * 1000:.0f} ms, and {left_out} lines were left out")
         finally:
             process.kill()
@@ -1868,7 +1868,7 @@ def log_has_everything(server, ann):
     code, _ = server.stop()
     after = [int(n) for n in re.findall(r"^\S+ request=(\d+) ", server.log(), re.M)]
     expect(code == 0 and sorted(after) == list(range(1, 801)), f"{len(after)} lines for 800 requests, and {before} of them before it stopped")
-    expect(server.log().index("\nStopped\n") > server.log().index(" request=800 "), "it said Stopped before the last line")
+    expect(server.log().endswith("\nStopped\n") and server.log().count("\nStopped\n") == 1, "something came after Stopped, which has to be the last line")
 
 
 def last_lines_wait_for_a_reader(server, ann):
@@ -1886,6 +1886,42 @@ def last_lines_wait_for_a_reader(server, ann):
     numbers = [int(n) for n in re.findall(r"^\S+ request=(\d+) ", server.log(), re.M)]
     expect(code == 0 and numbers == list(range(1, 3001)), f"exit {code}, and {len(numbers)} lines for 3,000 requests")
     expect(server.log().endswith("\nStopping\nStopped\n"), f"the log ends with {server.log()[-100:]!r}")
+
+
+def reader_misses_some(server, ann):
+    """The reader only comes back once the server has given up on some lines, and just before its last one. Then the log says how many
+    are missing, and still ends with a line that's only "Stopped"."""
+    asked = 2000  # Far more than the 64 KB that the pipe holds.
+    # The server gives up a second after its last request, and on the last line a second later. A busy machine can miss that moment.
+    for wait in (1.5, 1.7, 1.3, 1.5, 1.6):
+        port = free_port()
+        read, write = os.pipe()
+        process = start_with_log(server.program, server.folder, port, write)
+        os.close(write)
+        try:
+            c = Client(port, "ann", server.passwords["ann"])
+            for _ in range(asked):
+                c.value("who")
+            c.close()
+            process.send_signal(signal.SIGTERM)
+            time.sleep(wait)
+            log = read_pipe(read).decode()
+            code = process.wait(20)
+        finally:
+            process.kill()
+            process.wait()
+            os.close(read)
+        if not log.endswith("Stopped\n"):
+            continue  # It came too late for the last line too.
+        lines = log.splitlines()
+        whole = sum(bool(re.search(r' request=\d+ .*"$', line)) for line in lines) + ("Stopping" in lines)
+        missing = sum(int(re.match(r"(\d+) lines were left out", line)[1]) for line in lines if "left out" in line)
+        expect(code == 0 and lines[-1] == "Stopped", f"exit {code}, and the last line is {lines[-1]!r}")
+        # One line can be cut just before its line break. Then it's counted as missing and looks whole.
+        expect(whole + missing - (asked + 1) in (0, 1), f"{whole} lines, and {missing} left out, of {asked + 1}")
+        if missing:
+            return
+    raise Wrong("the reader never came back at the right moment")
 
 
 # --- Stopping ----------------------------------------------------------------------------------------------
@@ -1972,6 +2008,7 @@ SLOW_ATTACKS = [
     ("a log that nobody reads", log_nobody_reads, {}, 0),
     ("a log with every request", log_has_everything, {"idle_time_ms": 60_000}, 1),
     ("a log that's read too late", last_lines_wait_for_a_reader, {"piped": True}, 1),
+    ("a log with a gap before its last line", reader_misses_some, {}, 0),
     ("named requests", named_requests, {"request_time_ms": 1000}, 0),
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),

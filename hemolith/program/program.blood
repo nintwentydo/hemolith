@@ -171,25 +171,31 @@ priv const START_NS: u64 = 5_000_000_000
 /// has to give up. Then nothing watches how long closing takes, which only matters if a disk hangs on the same day.
 priv fn is_on_its_own(go: std.sync.Semaphore) -> bool { go.acquire_timeout(1, std.time.nanos(START_NS)) }
 
-/// Ends the program, because a disk keeps it from closing something.
-priv fn give_up() needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
-    hemolith.server.say_last("Ended without closing every database, because a disk doesn't answer or is very slow. Everything that was answered as saved is saved. Until the next start has read it, don't change or remove any of the server's files.")
+/// Says what happened in the server's last moment. Its log told the rest while it ran.
+priv fn say_notes(end: hemolith.server.LogEnd, shared: std.sync.Shared<hemolith.engine.Engine>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    let last = shared.with { e => e.last_notes() }
+    if !last.is_empty() { end.say_last(std.text.join(last, "\n")) }
+}
+
+/// Ends the program, because a disk keeps it from closing something. This line is the last one.
+priv fn give_up(end: hemolith.server.LogEnd) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    end.say_last("Ended without closing every database, because a disk doesn't answer or is very slow. Everything that was answered as saved is saved. Until the next start has read it, don't change or remove any of the server's files.")
     std.sys.Process.exit(1)
 }
 
 /// Ends the program if closing isn't done by then. The server does the same for requests.
-priv fn see_it_close(go: std.sync.Semaphore, closed: std.sync.Semaphore, until: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+priv fn see_it_close(end: hemolith.server.LogEnd, go: std.sync.Semaphore, closed: std.sync.Semaphore, until: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     if !is_on_its_own(go) { return }
-    if !closed.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now()))) { give_up() }
+    if !closed.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now()))) { give_up(end) }
 }
 
 /// Closes everything, but doesn't wait for ever. Gives what to say if that wasn't a normal stop. See [[hemolith.engine.Engine.close_and_tell]].
-priv fn close_all(move shared: std.sync.Shared<hemolith.engine.Engine>, until: u64) -> Option<str>
+priv fn close_all(end: hemolith.server.LogEnd, move shared: std.sync.Shared<hemolith.engine.Engine>, until: u64) -> Option<str>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let (go, closed) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     let unfinished: Option<str> = .None
     scope {
-        let watcher = fork { see_it_close(go, closed, until) }
+        let watcher = fork { see_it_close(end, go, closed, until) }
         go.release(1)
         std.sync.Shared.release_with(move shared) { move e => unfinished = e.close_and_tell() }
         closed.release(1)
@@ -204,13 +210,14 @@ priv fn serve(folder: str)
     let e = hemolith.engine.open_for_keepers(folder, options) catch { why => fail cant_open(folder, why) }
     settings.other_files = e.more_files()
     let shared = std.sync.Shared.new(move e)
+    let end = hemolith.server.LogEnd.new()
     // This has to come before any thread starts, and so before anything is said. Otherwise SIGTERM could end the program there and then.
     let done = try hemolith.server.get_ready(settings)
     let ready = match move done {
         .Ok(ready) => ready,
         .Err(why) => {
             // It hasn't opened a database or saved anything yet, so there's nothing to say about that.
-            let _ = close_all(move shared, std.sys.Clock.now() + CLOSE_NS)
+            let _ = close_all(end, move shared, std.sys.Clock.now() + CLOSE_NS)
             fail Failed { text: why.message.clone() }
         },
     }
@@ -251,7 +258,7 @@ priv fn serve(folder: str)
         settings.other_files = shared.with { e => e.more_files() }
         let ended: Result<bool, hemolith.server.StartError> = if is_told { hemolith.server.say_last("Told to stop before it listened."); .Ok(false) }
             else if is_missing.load(.Acquire) { .Err(hemolith.server.StartError { message: "This machine didn't start the few threads that look after databases. Try again when it's less busy, or allow the server more threads." }) }
-            else { provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve_ready(settings, ready) } }
+            else { provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve_ready(settings, ready, end) } }
         if ended is .Err(why) { served = .Some(why.message.clone()) }
         let now = std.sys.Clock.now()
         // If it never served anyone, nothing is new, and whoever started it wants to know what's wrong. A second signal means that someone
@@ -262,19 +269,21 @@ priv fn serve(folder: str)
         let still_busy = KEEPERS + 1
         while still_busy > 0 {
             if over.try_acquire(1) { still_busy -= 1; continue }
-            if std.sys.Clock.now() >= until { give_up() }
+            if std.sys.Clock.now() >= until {
+                say_notes(end, shared)
+                give_up(end)
+            }
             if ready.is_told_to_stop(1_000_000) { shared.with { e => e.stop_clearing() } }
         }
         for k in move keepers { std.tasks.Task.join_ok(move k) }
     }
     let _ = std.sync.Mutex.into_inner(move unknown)
-    // The log told the rest while the server ran. These are from its last moment.
-    let last = shared.with { e => e.last_notes() }
-    if !last.is_empty() { hemolith.server.say_last(std.text.join(last, "\n")) }
-    let unfinished = close_all(move shared, until)
-    if unfinished is .Some(text) { hemolith.server.say_last(text) }
+    say_notes(end, shared)
+    let unfinished = close_all(end, move shared, until)
+    if served.is_some() && unfinished is .Some(text) { end.say_last(text) }
+    // Nothing may be said after this. Whoever reads the log, or a script, tells from the last line how it ended.
+    end.say_last(served ?? unfinished ?? "Stopped")
     // Only now. Without this, a second signal would end the program while a database closes, or before anyone hears that one couldn't be.
     ready.close()
-    if served is .Some(text) { fail Failed { text: text.clone() } }
-    if unfinished.is_some() { std.sys.Process.exit(1) }
+    if served.is_some() || unfinished.is_some() { std.sys.Process.exit(1) }
 }
