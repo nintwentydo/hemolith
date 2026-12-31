@@ -12,7 +12,8 @@ are in the table afterwards. Run it on two builds to see what a change does to c
   a write with an ID The same, with a look just before it's saved.
   a write that waits The server runs one request at a time here, and something slow is running. By its turn its client has gone.
   a read that waits  The same. It would be quick, and it's still looked at before it runs, because it came long ago by then.
-  left half way      A write that takes a while. Its client goes after it has begun, and before it can have been saved.
+  left half way      A write that takes a while. Its client goes after it has begun, and before it can have been saved. Then the same
+                     with an ID. They take about 30 ms, because a read isn't looked at for 50, and no write may count as one.
 
 Whatever the numbers are, these have to be true: every request has one line in the log, a write is saved if the log says so and only
 then, a request that waited never runs, a write that was left half way is never saved, and no slow read gets to its end.
@@ -138,10 +139,11 @@ def run(server, clients, rows):
     def write(note, **more):
         return lambda login, i: request(login, f"insert into Done set n = {i}, note = '{note}'", **{k: v() for k, v in more.items()})
 
-    for way in WAYS:
-        before = hold.value("select n from One")
-        found, in_time = leave(server, lambda login, i: request(login, SLOW_WRITE), way, clients, after=part / 3)
-        rows.append(("left half way", way, found, hold.value("select n from One") - before, clients - in_time))
+    for kind, more in (("left half way", dict), ("left half way, ID", lambda: {"write_id": uuid7()})):
+        for way in WAYS:
+            before = hold.value("select n from One")
+            found, in_time = leave(server, lambda login, i: request(login, SLOW_WRITE, **more()), way, clients, after=part / 3)
+            rows.append((kind, way, found, hold.value("select n from One") - before, clients - in_time))
     for way in WAYS:
         found, _ = leave(server, lambda login, i: request(login, f"select n, note from Done where n = {i}"), way, clients)
         rows.append(("a quick read", way, found, None, None))
@@ -181,9 +183,9 @@ def check(rows):
             yield f"{kind}, {way}: {there} are saved, and the log says {said}"
         if kind.endswith("waits") and set(found) != {"client_left"}:
             yield f"{kind}, {way}: some ran, and their clients had gone before their turn, {dict(found)}"
-        if kind == "left half way" and there > late:
+        if kind.startswith("left half way") and there > late:
             yield f"{kind}, {way}: {there} were saved, and all but {late} of their clients had gone before that"
-        if kind == "left half way" and late > sum(found.values()) / 2:
+        if kind.startswith("left half way") and late > sum(found.values()) / 2:
             yield f"{kind}, {way}: {late} clients left too late, so this shows nothing"
         if kind == "a slow read" and set(found) != {"client_left"}:
             yield f"{kind}, {way}: it went on to its end, {dict(found)}"
