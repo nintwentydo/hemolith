@@ -205,8 +205,7 @@ priv fn mem_leave(store: MemoryStore, is_ours: bool) {
 /// - A key can be any length, so nothing is ever `KeyTooLong`.
 /// - Calls in the wrong order are refused with `not_begun`, `already_begun` or `must_undo`. The last is
 ///   for anything but a read or an undo after a change that failed.
-/// - `finish` refuses a reply for a write ID that already has one, with `write_id_used`, and one that's
-///   too old, with `write_id_expired`.
+/// - `finish` refuses a reply for a write ID that already has one, with `write_id_used`.
 /// - The structure's number can go up by more than one, because one that was undone isn't used again.
 /// - Time only moves when someone calls [[MemoryStore.read_clock]]. That's for the age of saved replies. A
 ///   [[Cutoff]] goes by the clock itself.
@@ -440,7 +439,7 @@ priv fn mem_finish(mut s: MemState, reply: Option<SavedReply>, cutoff: MemCutoff
         // that the write happened twice.
         match mem_standing(s, r.write)? {
             .New => {},
-            .Expired => fail .Failed(mem_fault("write_id_expired", 0)),
+            .Expired => fail .WriteExpired,
             .Same(_) | .Different => fail .Failed(mem_fault("write_id_used", 0)),
         }
     }
