@@ -395,9 +395,11 @@ class Reads:
 
     def two_steps(self, unit):
         """It found no way of two steps from a list. So there can't have been one: two links, one after the other, that were both saved
-        before it was sent."""
+        before it was sent. If nobody heard back from whoever wrote one, someone may have seen it by then."""
         def saved(value):
-            return self.sent[value][0].state == "happened" and self.sent[value][0].ended < unit.sent
+            writer, a, b, _ = self.sent[value]
+            return writer.state == "happened" and (writer.ended < unit.sent or any(
+                reader.ended < unit.sent and any(e[0] == value for e in entries) for key in ((a, "gone"), (b, "came")) for reader, entries in self.of_list[key]))
 
         out = collections.defaultdict(list)
         for value, (_, a, b, _) in self.sent.items():

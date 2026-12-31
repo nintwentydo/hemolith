@@ -6,6 +6,7 @@ A history is a file with one JSON object on each line. `what` says what the line
   server    `did` is began, up or ended, with the time and the server's number. Each start has a new number.
   try       one request: its unit, its client, which copy it was, what it was meant to do, the exact body, the write ID, when it was
             sent, when the whole answer was in, and the raw answer or what went wrong. `server` is the one its connection was made to.
+            `named` is whether the answer had the name of this request. One without it settles nothing, whatever it says.
   client    `did` is finished: this client got to its end by itself.
   problem   something the run saw by itself, such as a client that crashed.
   finished  the run got to its end, and `lines` is how many there are before this one. It's the last line.
@@ -80,17 +81,17 @@ class Try:
         for name in ("unit", "client", "copy", "wants", "body", "write_id", "server", "sent", "answered", "answer"):
             setattr(self, name, line[name])
         self.wrong = line.get("wrong")
-        self.went, self.error = how_it_went(self.answer, self.wrong == CUT)
+        self.went, self.error = how_it_went(self.answer, self.wrong == CUT, line.get("named", True))
         self.over = self.answered  # Or when its server ended, if that was earlier. `judge` sees to that.
 
 
 CUT = "cut off"  # what a try says is wrong if its answer stopped before HTTP's own end
 
 
-def how_it_went(answer, is_cut=False):
+def how_it_went(answer, is_cut=False, is_named=True):
     """"whole", "settled", "nothing" (this try changed nothing), "maybe" (nobody knows) or "broken" (no answer may look like that), and the
-    error if there is one. Only an answer that's missing or cut off leaves anyone in the dark."""
-    if answer is None:
+    error if there is one. Only an answer that's missing, cut off or about no request in particular leaves anyone in the dark."""
+    if answer is None or not is_named:
         return "maybe", None
     answer = answer.rstrip()
     if answer.endswith(WHOLE) and not answer.startswith('{"error"'):
@@ -298,7 +299,7 @@ class Ids:
     def could_have_it(self, those, unit, t):
         """Who can have had the ID by the time that this try of `unit` was told that someone else did."""
         others = [u for u in those if u is not unit and u.write_id]
-        others = [u for u in others if u.has_id] or [u for u in others if not any(map(was_reused, u.tries))]
+        others = [u for u in others if u.has_id] or [u for u in others if u.state != "refused" and not any(map(was_reused, u.tries))]
         return [u for u in others if u.windows and u.windows[0][0] <= t.over]
 
     def settle(self, must_have_happened=lambda unit: False):

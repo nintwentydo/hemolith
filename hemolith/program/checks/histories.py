@@ -155,7 +155,7 @@ class Place:
                 self.recorder.tally[MOVES] += 1
 
     def began(self):
-        self.is_ready = False
+        self.is_ready, self.moves = False, 0  # One that never gets to be up has no moves.
         self.server.begin()
         self.recorder.write(what="server", did="began", server=self.server.starts, at=time.monotonic_ns())
 
@@ -297,6 +297,7 @@ class Someone(threading.Thread):
         copy, unit.copies = unit.copies, unit.copies + 1
         line = {"what": "try", "unit": unit.number, "client": self.number, "copy": copy, "wants": unit.wants, "body": unit.body, "write_id": unit.write_id, "server": connection.number, "wrong": None}
         connection.http.forget()
+        connection.named = True  # until an answer comes that isn't
         try:
             if hang_up is None:
                 connection.send(unit.body)
@@ -320,9 +321,9 @@ class Someone(threading.Thread):
             if went.has_run_out:
                 self.recorder.problem(f"client {self.number}, unit {unit.number}: it ran out of time. {line['wrong']}")
             if went.sent is not None:
-                line.update(sent=went.sent, answered=went.answered, status=went.status, answer=None if went.answer is None else went.answer.decode(errors="replace"))
+                line.update(sent=went.sent, answered=went.answered, status=went.status, named=connection.named, answer=None if went.answer is None else went.answer.decode(errors="replace"))
                 self.recorder.write(**line)
-        went, error = how_it_went(line.get("answer"), line["wrong"] == CUT)
+        went, error = how_it_went(line.get("answer"), line["wrong"] == CUT, connection.named)
         self.recorder.count(unit, went, error, connection.number)
         if unit.went not in ("whole", "settled"):
             unit.went, unit.error = went, error

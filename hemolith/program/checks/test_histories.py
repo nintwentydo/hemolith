@@ -585,6 +585,16 @@ class HandWritten(unittest.TestCase):
         s.write(3, 12, 13, 2, 3, refusal("write_id_reused"), write_id="w")
         self.assertEqual(s.found().kinds(), {(TOO_LITTLE, "who has a write ID")})
 
+    def test_an_id_that_only_one_that_never_ran_can_have_had(self):
+        """The first was told that nothing had changed, so the ID was free. If its server ended first, it may have run all the same."""
+        for answer, named, wanted in ((refusal("stopping"), True, "no"), (refusal("stopping"), False, "yes"), (None, True, "yes")):
+            with self.subTest(answer=answer, named=named):
+                s = Story()
+                s.write(1, 12, 13, 1, answer and 2, answer, write_id="w")
+                s.lines[-1]["named"] = named
+                s.write(2, 12, 13, 3, 4, refusal("write_id_reused"), write_id="w")
+                self.expect(s, wanted, *(["a write ID was refused as used, and nobody else can have had it by then"] if wanted == "no" else []))
+
     def test_the_owner_of_an_id_is_never_refused_it(self):
         for answer, wanted, kinds in ((refusal("write_id_reused"), "no", ["the write that has an ID was told that another one has it"]), (refusal("stopping"), "yes", [])):
             with self.subTest(answer=answer):
@@ -638,6 +648,16 @@ class HandWritten(unittest.TestCase):
                 s.write(2, 12, 13, 2, 3, refusal("write_id_reused"), write_id="w")
                 s.unit({"read": {"lists": [12], "names": [7]}}, sent, 5, whole([[12, 0, 0, [], [], []]]))
                 self.expect(s, wanted)
+
+    def test_a_walk_that_missed_what_someone_had_seen(self):
+        """Nobody heard back from the write. So only whoever saw its links says that they were there by then, at either end."""
+        for ended, saw, wanted in ((3, {12: ([1], [2]), 13: ([2], [1])}, "late"), (3, {12: ([1], [2])}, "late"), (4.5, {12: ([1], [2]), 13: ([2], [1])}, "yes"), (3, {12: ([], []), 13: ([], [])}, "yes")):
+            with self.subTest(ended=ended, saw=saw):
+                s = Story()
+                s.unit({"links": [[1, 12, 13, 5], [2, 13, 12, 5]], "read": {"lists": [12], "names": []}}, 1, None, None)
+                s.read(2, ended, saw)
+                s.unit({"read": {"group": 1, "walk": 2, "from": 12, "table": False}}, 4, 5, whole([]))
+                self.expect(s, wanted, *(["a saved write is missing from what was read later"] if wanted == "late" else []))
 
     def test_a_walk_never_uses_a_link_twice(self):
         for links, wanted in (([(12, 12)], "yes"), ([(12, 13)], "yes"), ([(12, 12), (12, 12)], "late"), ([(12, 13), (13, 13)], "late"), ([(13, 12), (13, 13)], "yes")):
@@ -1352,7 +1372,7 @@ class Recording(unittest.TestCase):
                 histories.Place(real, self.recorder).end(how, random.Random(7))
                 self.assertGreater(self.recorder.problems, before)
 
-    def wire(self, client, answer, number=1, at_read=lambda: None):
+    def wire(self, client, answer, number=1, at_read=lambda: None, named=True):
         """Gives a client a connection to a pretend server that always says this. Gives back when it really sent and heard."""
         times = types.SimpleNamespace(sent=None, answered=None)
 
@@ -1363,7 +1383,7 @@ class Recording(unittest.TestCase):
                 self.headers, self.name = self, name
 
             def get_all(self, _):
-                return [self.name]
+                return [self.name] if named else None
 
             def getheader(self, _):
                 return None
@@ -1389,6 +1409,41 @@ class Recording(unittest.TestCase):
         connection.http, connection.number = histories.Timed(Http()), number
         client.connections[0] = connection
         return times
+
+    def test_an_answer_without_a_name_settles_nothing(self):
+        """The server said that it's stopping before it had read whose request it was. The write is there, and that's allowed."""
+        for named, went, wanted in ((True, "nothing", "no"), (False, "maybe", "yes")):
+            with self.subTest(named=named):
+                self.setUp()
+                writer, reader = self.client(1), self.client(2)
+                self.wire(writer, refusal("stopping"), named=named), self.wire(reader, seen({12: ([1], [1])}))
+                self.assertEqual(writer.send(writer.want({"links": [[1, 12, 12, 5]], "read": {"lists": [12], "names": []}})), went)
+                self.read(reader)
+                self.assertEqual((verdict(histories.judge(History(self.lines()))), self.recorder.tally["tries with no whole answer"]), (wanted, int(not named)))
+
+    def test_a_server_that_never_got_to_be_up_has_no_moves(self):
+        """The log goes on to its other file once. Then two servers are ended while they're starting."""
+        folder = self.folder / "databases" / "1"
+        folder.mkdir(parents=True)
+        for name in ("log0", "log1", "data"):
+            (folder / name).write_text("x")
+
+        def touch(name, at):
+            os.utime(folder / name, (at, at))
+
+        server = types.SimpleNamespace(starts=0, data=self.folder, process=types.SimpleNamespace(returncode=-9), find_port=lambda: 1, alive=lambda: True, log=lambda: "", stop=lambda *_, **__: None, odd_lines=list)
+        server.begin = lambda: setattr(server, "starts", server.starts + 1)
+        self.place.server, rng = server, random.Random(1)
+        touch("log0", 100), touch("log1", 50)
+        self.place.start()
+        touch("log1", 200)
+        self.place.watch_the_log()
+        self.place.end("killed", rng)
+        for _ in range(2):
+            self.place.began()
+            self.place.end("killed", rng)
+        self.assertEqual([line["moves"] for line in self.lines() if line.get("did") == "ended"], [1, 0, 0])
+        self.assertEqual((self.recorder.tally[histories.MOVES], self.problems()), (1, []))
 
     def test_times_are_those_of_the_request(self):
         """Another client reads after the write's last byte is in, and before its client has looked at the answer. It has missed the write."""
@@ -1783,6 +1838,24 @@ class Mistakes(unittest.TestCase):
                 with self.subTest(mistake=m.name):
                     self.assertEqual((histories.WORKSPACE / file).read_text().count(old), 1)
                     self.assertNotEqual(old, new)
+
+    def test_what_gets_built_is_a_copy_with_the_mistake_in_it(self):
+        """Up to the build itself. That's pretended, and it only looks at what it was given."""
+        m, built = history_mistakes.MISTAKES[0], []
+
+        def build(source, into):
+            built.append([(new in text, old in text.replace(new, "")) for file, old, new in m.edits for text in [(source / file).read_text()]])
+            (into / "server").write_text("a program")
+            return into / "server"
+
+        with tempfile.TemporaryDirectory(prefix="hemolith-plant-", dir=os.environ.get("CHECK_FOLDER")) as folder, unittest.mock.patch.object(history_mistakes, "build", build):
+            base = Path(folder)
+            programs = history_mistakes.Programs(base, base / "programs")
+            first, sound, again = programs.get("one", m.edits), programs.get("two", ()), programs.get("three", m.edits)
+            self.assertEqual((first.read_text(), again == first, sound == first), ("a program", True, False))
+            with self.assertRaises(ValueError):
+                programs.get("four", [("package.lock", "this isn't there", "")])
+        self.assertEqual(built, [[(True, False)] * len(m.edits), [(False, True)] * len(m.edits)])
 
     def test_a_kept_server_belongs_to_its_source(self):
         with tempfile.TemporaryDirectory(prefix="hemolith-hash-", dir=os.environ.get("CHECK_FOLDER")) as folder:
