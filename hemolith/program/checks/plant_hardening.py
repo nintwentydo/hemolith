@@ -67,8 +67,8 @@ MISTAKES = [
     ("the server ends as if all was well",
      [("hemolith/server/ending.blood", "    std.sys.Process.exit(1)\n}\n\n/// What a server that", "    std.sys.Process.exit(0)\n}\n\n/// What a server that")], hanging("reads"), "it ended with 0"),
     ("the server says something before SIGTERM can't end it any more",
-     [("hemolith/program/program.blood", "    let ready = try hemolith.server.get_ready(settings)\n",
-       "    hemolith.server.say_last(\"Opening $folder.\")\n    let ready = try hemolith.server.get_ready(settings)\n")],
+     [("hemolith/program/program.blood", "    let done = try hemolith.server.get_ready(settings)\n",
+       "    hemolith.server.say_last(\"Opening $folder.\")\n    let done = try hemolith.server.get_ready(settings)\n")],
      hanging("logs"), "-15"),  # Whichever end comes first: the one while the disk hangs, or the one after the new start.
     ("nothing ends the server while it closes its databases",
      [("hemolith/program/program.blood", "    std.sys.Process.exit(1)\n}\n\n/// Closes everything,", "}\n\n/// Closes everything,")], hanging("closing"), "still hadn't ended"),

@@ -11,7 +11,7 @@ The disks are pretend. disks.c sits between the server and Linux, and says which
 
 A third disk never fails. It has a database called `other`, and that one has to carry on whatever happens.
 
-  power     The power goes at any step, and each disk loses its own part of what it hadn't flushed: all, none or some.
+  power     The power goes at any step, and each disk loses its own part of what it hadn't flushed: all, none, some, or all but the newest.
   flush     A flush fails on one disk, and the server is killed a few steps later. Or it isn't, and has to open again and go on by itself.
   lied      One disk said that its last few flushes worked, and lost them when the power went. The other kept everything.
   full      One disk is full from any step on, or both are. Later there's room again. Or it's killed first, and has to open while full.
@@ -85,7 +85,7 @@ from talk import Crashed, Program  # noqa: E402
 
 SLACK = 2.0        # seconds past its time limit that an answer may come, because this machine can stand still for a moment
 # What a server can say about a write when a disk is in trouble. Anything else is for something that these clients never do.
-TROUBLE = {"not_saved", "maybe_saved", "database_unavailable", "disk_full", "out_of_time", "too_busy", "damaged_page"}
+TROUBLE = {"not_saved", "maybe_saved", "database_stopped", "database_unavailable", "disk_full", "out_of_time", "too_busy", "damaged_page"}
 # What it says about a name that's there already, or isn't.
 NAMES = {"create_role": "name_taken", "create_database": "name_taken", "remove_role": "unknown_role", "remove_database": "unknown_database"}
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
@@ -95,7 +95,7 @@ FAULTS = ("nothing", "a failed flush", "a failed flush that loses what was in me
 HANG_WRITE, HANG_FLUSH, HANG_OPEN = 1, 2, 4
 WRITES = (plug.WRITE, plug.ZEROS)  # over something, and over nothing but zeros
 PAGE = 4096
-HOWS = ("all", "none", "some")
+HOWS = ("all", "none", "some", "older")  # with the last, only the newest write to each file got there, and nothing from before it
 NUMBERS = {"shop": "1", "other": "2"}  # the folders of these databases. Nobody here knows the numbers of the ones that are made later.
 # How a refusal says that something is gone or damaged.
 DAMAGE = re.compile(r"[Dd]amaged|is missing, or it's from another database|doesn't have a finished database in it|BadRoot|changes keep failing to reach the disk")
@@ -313,7 +313,7 @@ def write_all(f, data, at):
 
 
 def cut_power(journal, root, disks, hows, rng, lies=()):
-    """Each disk loses all, none or some of what isn't safe. Gives back how many sectors and names went on each, and whose files lost
+    """Each disk loses all, none, some or the older part of what isn't safe. Gives back how many sectors and names went on each, and whose files lost
     something that's only gone because of a lie."""
     gone, robbed = [0, 0, 0], set()
     files, names = read_unsafe(journal, root, disks, lies)
@@ -329,6 +329,7 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
             if how == "none" or not (u.sizes or any(u.pages.values())):
                 continue
             sizes = [size[2] for size in u.sizes]
+            newest = max((change[0] for changes in u.pages.values() for change in changes), default=0)
             with open(u.path, "r+b") as f:
                 now = os.fstat(f.fileno()).st_size
                 put = []  # what goes back in the file, with where. Pieces that follow each other are written together, or this takes most of the time.
@@ -340,7 +341,10 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
                             sectors[at].append((a, b, None if data is None else data + a - start, made))
                     for versions in sectors.values():
                         # Linux can have written the page at any moment, so any version could be the one that got there.
-                        first = 0 if how == "all" else rng.choice([len(versions), rng.randrange(len(versions))])
+                        if how == "older":
+                            first = len(versions) if versions[-1][3] == newest else 0
+                        else:
+                            first = 0 if how == "all" else rng.choice([len(versions), rng.randrange(len(versions))])
                         gone[u.disk] += first < len(versions)
                         for a, b, data, made in reversed(versions[first:]):
                             if lies and made not in honest:
@@ -356,7 +360,7 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
                                 put.append((a, bytearray(piece)))
                 for at, pieces in put:
                     write_all(f, pieces, at)
-                size = max(sizes[0] if how == "all" and sizes else rng.choice([now, *sizes]), u.at_least)
+                size = now if how == "older" else max(sizes[0] if how == "all" and sizes else rng.choice([now, *sizes]), u.at_least)
                 f.truncate(size)
                 gone[u.disk] += size != now
                 if lies and size != now and any(made not in honest for made, *_ in u.sizes):
@@ -400,6 +404,7 @@ class Writer:
         self.unseen = set()  # what somebody has seen to be deleted
         self.events = []     # every change that was answered as saved, in order: a number, whether it was added, and when it was sent and answered
         self.next = 1
+        self.forgotten = set()  # what `may_forget` found
         self.tables = {True} # whether the tables are there, for a database that was made here
 
     def body(self, query, parameters, **more):
@@ -502,6 +507,12 @@ class Writer:
         need(ways, f"{self.database}, writer {self.number}: there are writes {sorted(there)}, and it was never like that. In order: {[e[:2] for e in self.events]}")
         return ways
 
+    def may_forget(self, there, most):
+        """For a disk that lied, when nothing seems to be gone. If a row was added and deleted just before the end, both can be gone, and
+        that looks the same. Then the server doesn't know the write any more, and sending it again puts the row back."""
+        last = self.events[len(self.events) - most:]
+        self.forgotten = {n for n, is_added, *_ in last if is_added and n not in there}
+
     def settle(self, client, judge):
         """Sends everything again that has an ID. What had no final answer has to be there once after that, and then it's sent again as well.
         Each has to get its first answer, and nothing may change."""
@@ -514,6 +525,8 @@ class Writer:
         for n, (body, first) in self.replies.items():
             answer = judge(client, body, self.database, ADD_ROWS, again=first)
             need(answer.got == first.got, f"{self.database}, writer {self.number}, write {n}: first {first.got!r}, and now {answer.got!r}")
+            if n in self.forgotten:
+                self.could[n] = {True, False}
 
 
 ROWS = "select number, part, amount, pad, counter.name from Entry"
@@ -1042,15 +1055,20 @@ class Case:
             need(True in could, f"{name} has tables, and they were refused or never sent")
             writers[0].tables = {True}
         there = read_all(c, name, writers)
-        if is_forgiven and can_agree(writers, [w.lost_at_the_end(found) for w, found in zip(writers, there)]):
-            return False
+        if is_forgiven:
+            ways = [w.lost_at_the_end(found) for w, found in zip(writers, there)]
+            if can_agree(writers, ways):
+                return False
+            for w, found, each in zip(writers, there, ways):
+                w.may_forget(found, max(each))
         gone = [w.check(found, may_come_back=is_forgiven) for w, found in zip(writers, there)]
         if any(gone):
             need(is_forgiven, f"{name}: writes {gone} of its writers were saved or shown, and they're gone")
             return False
         for w in writers:
             w.settle(c, self.judge)
-            need(w.add(c, 10, self.judge, True) == "yes", f"{name} doesn't take a write on healthy disks")
+            went = w.add(c, 10, self.judge, True)
+            need(went == "yes", f"{name} doesn't take a write on healthy disks, but says {went}: {self.problems[-1:]}")
         gone = [w.check(found) for w, found in zip(writers, read_all(c, name, writers))]
         need(not any(gone), f"{name}: writes {gone} were lost while it was running")
         return True
@@ -1096,12 +1114,6 @@ class Case:
                 says("Fine", "Close")
                 shutil.rmtree(mine)
                 need(rows == {"all": []} and pages == {"all": []}, f"the full check of {folder.name} says {rows} and {pages}")
-
-    def restarted(self, is_so):
-        """Whether whoever starts the server says that the computer was restarted. It needn't be said, even if it's true."""
-        self.server.settings.pop("machine_restarted", None)
-        if is_so:
-            self.server.settings["machine_restarted"] = "yes"
 
     def last_lines(self):
         lines = [line for line in self.server.log().splitlines() if " code=ok " not in line] if self.server.process else []
@@ -1241,11 +1253,10 @@ def case_power(kit, split, number, step, rng):
         at = c.disks.all.stopped_disk
         where = "after the last step" if not c.disks.all.stopped else f"at a step of {SPLITS[split]['names'][at - 1] if at else 'the good disk'}"
         c.put_aside()
-        ends = [("all", "none"), ("none", "all"), ("some", "some"), (rng.choice(HOWS), rng.choice(HOWS))]
+        ends = [("all", "none"), ("none", "all"), ("some", "some"), (rng.choice(HOWS), "older")]
         for one, two in rng.sample(ends, kit.endings):
             c.bring_back()
             gone, _ = c.cut((rng.choice(HOWS), one, two))
-            c.restarted(rng.random() < 0.5)
             need(c.look() == "all there", "it isn't all there")
             c.found["power cuts"] += 1
             c.found["that took something from each of the two"] += bool(gone[1] and gone[2])
@@ -1263,13 +1274,11 @@ def after_faults(c, rng):
         c.bring_back()
         if power:
             c.cut(("some", rng.choice(HOWS), rng.choice(HOWS)))
-        c.restarted(power and rng.random() < 0.5)
         need(c.look() == "all there", "it isn't all there")
         c.found["power cuts" if power else "kills"] += 1
         if not power:
             # After a kill, Linux still shows what never got to the disk. Now that goes as well.
             c.cut(("all",) * 3)
-            c.restarted(False)
             need(c.look() == "all there", "it isn't all there after the power went as well")
             c.found["power cuts after a kill and a new start"] += 1
 
@@ -1329,7 +1338,6 @@ def case_lied(kit, split, number, step, rng):
                 hows[disk] = rng.choice(("all", "all", "some"))
                 lies = lie(c.journal, c.root, c.disks, disk, count)
                 _, robbed = c.cut(hows, lies)
-                c.restarted(rng.random() < 0.5)
                 broken = c.broken_files()
                 name = SPLITS[split]["names"][disk - 1]
                 # One that was just being made when it ended can be anything.
@@ -1383,7 +1391,6 @@ def case_full(kit, split, number, step, rng):
                 c.start_and_stop_at(rng.randrange(1, 30))
             else:
                 c.cut(("some", rng.choice(HOWS), rng.choice(HOWS))) if rng.random() < 0.5 else None
-                c.restarted(False)
         c.look_while_full()
         need(c.look() == "all there", "it isn't all there")
         c.found["opened while it was full"] += 1
@@ -1475,7 +1482,6 @@ def case_again(kit, split, number, step, rng):
                 for i in (1, 2):
                     c.disks.break_it(i, FULL, room=room[i])
             for again in range(rng.choice((1, 2, 2))):
-                c.restarted(False)
                 # Any step at all, or one of the few that opening makes on one of the two disks.
                 is_aimed = is_root and not again
                 disk = 2 if is_aimed else rng.choice((0, 1, 2, 2))
@@ -1485,7 +1491,6 @@ def case_again(kit, split, number, step, rng):
                     gone, _ = c.cut((rng.choice(HOWS), rng.choice(HOWS), rng.choice(("all", "some") if is_aimed else HOWS)))
                     c.found["and the power took something"] += was_killed and bool(sum(gone))
                     c.found["the same, and before that a root had only been in memory"] += is_aimed and has_struck and was_killed and bool(gone[2])
-            c.restarted(False)
             need(c.look() == "all there", "it isn't all there")
         return c
 
