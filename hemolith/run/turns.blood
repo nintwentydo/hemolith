@@ -15,8 +15,8 @@
 // get a request refused, and it never makes one do more than twice the work it's allowed. See [[ran_short]].
 //
 // A step after a change can have a second plan, and that can cost more than it saves too. If a request that took one falls short, it starts over
-// without them before anything else. A request that changes nothing has no second plans, but it can have extra shortcuts: so far that's taking routes
-// in batches. They go in the same way, all at once. So however many there are, a request never does more than three times the work it's allowed. See
+// without them before anything else. A request that changes nothing has no second plans, but it can have extra shortcuts: taking routes in batches, a
+// quick look that goes on, and dropping rows sooner once there are enough. They go in the same way, all at once. So however many there are, a request never does more than three times the work it's allowed. See
 // [[take_extra]] and [[next_try]].
 //
 // The same goes for an index that only gives the start of an order, though that takes no turns. It can cost more than it saves too.
@@ -128,7 +128,7 @@ priv fn begin_turn(mut r: Runner, mut t: Turns, way: Going) {
     r.took_a_chance = true
     r.states[t.number.to_u64()].going = way
     r.work_left = t.given
-    let can_go_on = t.looking && t.is_likely && way is .ByLead && !r.wary
+    let can_go_on = t.looking && t.is_likely && way is .ByLead && !r.wary && may_take_extra(r)
     r.look = Look { more: if can_go_on { std.num.min(LIKELY_ROUND - LEAD_LOOK, t.left - t.given) } else { 0 }, got: 0 }
 }
 
@@ -137,6 +137,8 @@ priv fn begin_turn(mut r: Runner, mut t: Turns, way: Going) {
 priv fn go_on_if_few(mut r: Runner, table: u32, found: u64) needs { Rows } fails { Stop } {
     let more = r.look.more
     if more == 0 || found > share_of(mut r, table, FEW, 0)? { return }
+    // It can use up what the plain way would have needed.
+    take_extra(mut r)
     r.look = Look { more: 0, got: more }
     r.work_left += more
 }
@@ -228,6 +230,10 @@ priv fn end_turn(p: Plan, mut r: Runner, mut t: Turns, failed: bool) -> bool {
 priv fn ran_short(r: Runner) -> bool {
     r.took_a_chance && if r.problem is .Some(why) { why.kind is .WorkLimit | .MemoryLimit || why.kind is .LosesData && r.work_left == 0 } else { false }
 }
+
+/// Whether this run may take a shortcut that `Carefully` leaves out. Whoever does calls [[take_extra]] first.
+@inline
+priv fn may_take_extra(r: Runner) -> bool { r.extras && !(r.allowed is .Carefully | .OnlyPlainly) }
 
 /// Notes that the request takes a shortcut that `Carefully` leaves out. All of those are given up together, before the ones that every request had
 /// already. **Only for a request that changes nothing.** One that does would need another try for them, before it gives up its second plans.

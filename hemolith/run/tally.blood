@@ -145,7 +145,7 @@ priv fn take_groups(mut r: Runner, t: Tally, table: u32, left_out: Vec<EndTest>)
 @inline
 priv fn count_too_far(k: Keeper, r: Runner, by_count: Option<bool>) -> bool {
     let .Some(descending) = by_count else { return false }
-    let .Some(last) = last_wanted(k) else { return false }
+    let .Some(last) = k.last else { return false }
     let .Int(least) = k.cells[last * k.stride + k.width] else { return false }
     let count = r.counts[r.group].to_i64()
     if descending { count < least } else { count > least }
