@@ -1,0 +1,149 @@
+/// Why a request was refused.
+namespace hemolith.run
+
+/// There's no part of an answer, and nothing was changed unless `maybe_done` says so. The code never
+/// changes, and the message can.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    /// Where in the request it is, if it's somewhere.
+    pub at: Option<hemolith.query.Span>,
+    /// What's wrong and how to put it right, in words a person can use.
+    pub message: str,
+    /// For `DeleteBlocked`: what still points at a row that would go.
+    pub blockers: Vec<InTheWay>,
+    /// For `DeleteBlocked`: whether rows that this login can't read are in the way, too. There's nothing
+    /// more to say about those.
+    pub hidden_blockers: bool,
+    /// Whether the changes may have been made all the same, because nobody can tell. When it's false,
+    /// this request changed nothing. For a write with an ID, that covers every copy sent before it as
+    /// well, so an app that hears false can forget about the write.
+    pub maybe_done: bool,
+}
+
+/// Rows that stop a delete, through one reference field.
+@derive(Eq, Show)
+pub struct InTheWay {
+    pub table: str,
+    pub field: str,
+    /// How many there are.
+    pub count: u64,
+    /// The first few, up to [[MOST_BLOCKERS_SHOWN]]. They're only there for a login that can read the table.
+    pub first: Vec<std.Uuid>,
+}
+
+@derive(Eq, Show)
+pub enum Error.Kind {
+    // Names.
+    UnknownTable, UnknownField, UnknownParam, DuplicateName,
+    /// The login behind the request may not do this to a table it knows about, or to the structure.
+    MissingPermission,
+    // What goes with what.
+    TypeMismatch, BadValue, ManyRows, WholeRow, SameBothSides, Unsupported, TooDeep,
+    // Totals, groups and order.
+    MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, DistinctTotal, MisplacedOrder, BadSort, BadCount,
+    // Links and structure.
+    BadEnds, BadCost, BadRule, LosesData,
+    /// The structure can't change like that. This is the code from `hemolith.schema`.
+    Structure(str),
+    // Only once it runs.
+    NeedsValue, IdTaken, IdFixed, NotOne, CheckFailed, UniqueClash, MissingRow, DeleteBlocked, KeyTooLong,
+    NumberOverflow, Underflow, Inexact, DivideByZero, NotEmpty, DoesNotFit,
+    // Limits.
+    WorkLimit, MemoryLimit, RowLimit, TimeLimit, ReplyTooLong, SchemaChanged,
+    /// Whoever sent it stopped it, with [[Question.stop]].
+    Stopped,
+    /// Another write used this write's ID.
+    WriteIdReused,
+    /// The write's ID is so old that its record would have gone, so it might have run before.
+    WriteExpired,
+    BadWriteId,
+    /// A saved row makes no sense. It's never treated as a missing value.
+    Damaged,
+    /// The storage couldn't do it. This is its own code.
+    Storage(str),
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e.kind {
+        .UnknownTable => "unknown_table",
+        .UnknownField => "unknown_field",
+        .UnknownParam => "unknown_param",
+        .DuplicateName => "duplicate_name",
+        .MissingPermission => "missing_permission",
+        .TypeMismatch => "type_mismatch",
+        .BadValue => "bad_value",
+        .ManyRows => "many_rows",
+        .WholeRow => "whole_row",
+        .SameBothSides => "same_both_sides",
+        .Unsupported => "unsupported",
+        .TooDeep => "too_deep",
+        .MisplacedTotal => "misplaced_total",
+        .NotFixed => "not_fixed",
+        .HavingNeedsGroup => "having_needs_group",
+        .Repeats => "repeats",
+        .CountRow => "count_row",
+        .DistinctOrder => "distinct_order",
+        .DistinctTotal => "distinct_total",
+        .MisplacedOrder => "misplaced_order",
+        .BadSort => "bad_sort",
+        .BadCount => "bad_count",
+        .BadEnds => "bad_ends",
+        .BadCost => "bad_cost",
+        .BadRule => "bad_rule",
+        .LosesData => "loses_data",
+        .Structure(code) => code.clone(),
+        .NeedsValue => "needs_value",
+        .IdTaken => "id_taken",
+        .IdFixed => "id_fixed",
+        .NotOne => "not_one",
+        .CheckFailed => "check_failed",
+        .UniqueClash => "unique_clash",
+        .MissingRow => "missing_row",
+        .DeleteBlocked => "delete_blocked",
+        .KeyTooLong => "key_too_long",
+        .NumberOverflow => "number_overflow",
+        .Underflow => "underflow",
+        .Inexact => "inexact",
+        .DivideByZero => "divide_by_zero",
+        .NotEmpty => "not_empty",
+        .DoesNotFit => "does_not_fit",
+        .WorkLimit => "work_limit",
+        .MemoryLimit => "memory_limit",
+        .RowLimit => "row_limit",
+        .TimeLimit => "time_limit",
+        .ReplyTooLong => "reply_too_long",
+        .SchemaChanged => "schema_changed",
+        .Stopped => "stopped",
+        .WriteIdReused => "write_id_reused",
+        .WriteExpired => "write_expired",
+        .BadWriteId => "bad_write_id",
+        .Damaged => "damaged",
+        .Storage(code) => code.clone(),
+    }
+}
+
+@cold
+priv fn refusal(kind: Error.Kind, at: Option<hemolith.query.Span>, move message: str) -> Error {
+    Error { kind: kind.clone(), at, message, blockers: [], hidden_blockers: false, maybe_done: false }
+}
+
+/// The same error, for when nobody can tell whether the changes were made. The words are made again here,
+/// because the ones it came with could say that nothing was changed.
+@cold
+priv fn nobody_knows(e: Error, has_id: bool) -> Error {
+    let what: str = match e.kind {
+        .Storage(_) => e.message.clone(),
+        .SchemaChanged => "The structure of the database keeps changing.",
+        .TimeLimit => "This request took too long.",
+        .Stopped => "This request was stopped.",
+        _ => "The storage refused this in a way that it never should: ${e.code()}.",
+    }
+    let advice: str = if has_id { "Send it again with the same ID." } else { "Look for the changes before you try again." }
+    Error { maybe_done: true, ..refusal(e.kind, .None, "$what Nobody knows whether this write was made. $advice") }
+}
+
+/// Refuses after this point only need to say that they did. The reason waits in the runner, so nearly
+/// every function in it can fail without carrying a big error around.
+@derive(Copy, Eq, Show)
+priv enum Stop { Refused }
