@@ -218,7 +218,7 @@ priv fn read_head(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> (ht
             .Refused { status, .. } => fail .Refused(bad_head(status, s)),
             .More => (),
         }
-        match receive(fd, mut c, until, FINISHING, shared) {
+        match receive_more(fd, mut c, until, shared) {
             .More => (),
             .Closed => fail .Left,
             .Late => fail refuse(408, .Limit, "head_too_slow", "The headers have to arrive within ${s.head_time_ms} ms."),
@@ -242,7 +242,7 @@ priv fn bad_head(status: u16, s: Settings) -> Refusal {
 /// Waits for more of a body.
 priv fn more_body(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
-    match receive(fd, mut c, until, FINISHING, shared) {
+    match receive_more(fd, mut c, until, shared) {
         .More => (),
         .Closed => fail .Left,
         .Late => fail refuse(408, .Limit, "request_too_slow", "All of a request has to arrive within ${shared.settings.request_time_ms} ms."),

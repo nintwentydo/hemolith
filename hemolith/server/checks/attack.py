@@ -417,6 +417,59 @@ def chunks_never_end(server, ann):
         s.close()
 
 
+def always_more(server, ann, seconds):
+    """Sends a body that never ends, and always has its next bytes ready, so the server never waits for any. Gives back the answer, and how
+    long it took.
+
+    Each byte of the body comes in a chunk of its own with 4,000 that don't count, so its size never gets near the limit. If nothing ends
+    it, the client gives up after so many seconds. One call sends 32 MB, so that Python isn't needed in between and leaves no gap."""
+    pieces = (b"1;" + b"e" * 4000 + b"\r\n \r\n") * 8000
+    s = connect(server.port, seconds + 20)
+    started = time.monotonic()
+    s.sendall(post(ann, b"", b"Transfer-Encoding: chunked", length=False))
+
+    def keep_sending():
+        while time.monotonic() < started + seconds:
+            try:
+                s.sendall(pieces)
+            except OSError:
+                return
+
+    sender = threading.Thread(target=keep_sending)
+    sender.start()
+    try:
+        got = read_to(s, b"}}")
+        return got, took_since(started)
+    finally:
+        # That stops the sender too.
+        s.shutdown(socket.SHUT_RDWR)
+        sender.join()
+        s.close()
+
+
+def never_a_gap(server, ann):
+    """It hears that its time is up while it's still sending, and not only when it first makes a pause."""
+    # Three, because a busy machine can make one of them pause.
+    for got, took in side_by_side([lambda: always_more(server, ann, 12)] * 3, 3):
+        expect(got.startswith(b"HTTP/1.1 408 ") and b"request_too_slow" in got, f"got {got[:300]!r}")
+        expect(took > 1, f"it had only {took:.2f} s of its 1 s")
+        in_time(took < 4, f"it had 1 s, and heard that after {took:.1f} s")
+
+
+def stop_while_more_comes(server, ann):
+    """Nothing else ends these within a minute."""
+
+    def stop():
+        time.sleep(0.5)
+        return server.stop()
+
+    *answers, (code, took) = side_by_side([lambda: always_more(server, ann, 12)] * 3 + [stop], 4)
+    for got, _ in answers:
+        expect(got.startswith(b"HTTP/1.1 503 ") and b'"stopping"' in got, f"got {got[:300]!r}")
+    expect(code == 0, f"exit {code} after {took:.1f} s")
+    in_time(took < 5, f"it took {took:.1f} s to stop")
+
+
 def endless_head(server, ann):
     """It's refused at once. The server drops what still comes for 2 seconds, then closes."""
     s = connect(server.port)
@@ -2335,6 +2388,8 @@ SLOW_ATTACKS = [
     ("a body at one byte a time", slow_body, {}, 0),
     ("a body that never comes", body_never_comes, {}, 0),
     ("chunks that never end", chunks_never_end, {}, 0),
+    ("a body with never a gap", never_a_gap, {"request_time_ms": 1000}, 0),
+    ("stopping while more of a body comes", stop_while_more_comes, {"request_time_ms": 60_000, "stop_time_ms": 60_000}, 1),
     ("a head that never ends", endless_head, {}, 0),
     ("a big body before a login", login_before_body, {}, 0),
     ("a refusal to someone still sending", refusal_reaches_a_sender, {}, 0),

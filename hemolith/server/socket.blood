@@ -33,6 +33,9 @@ priv const READ_BYTES: u64 = 65_536
 priv const LOOK_NS: u64 = 500_000_000
 
 /// Waits for more bytes and adds them to `c.rx`. It gives up once the server reaches `phase_limit`.
+///
+/// **It takes what's there first, and only looks at the time if there's nothing.** So the first bytes of a request always count. For more of a
+/// request, use [[receive_more]].
 priv fn receive(fd: std.os.Fd, mut c: Conn, until: u64, phase_limit: u32, shared: Shared) -> Got
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop {
@@ -46,6 +49,15 @@ priv fn receive(fd: std.os.Fd, mut c: Conn, until: u64, phase_limit: u32, shared
         if now >= until { return .Late }
         if !wait(fd, mut c, false, until - now) { return .Closed }
     }
+}
+
+/// Waits for more of a request that has begun. A client that always has some ready would never run out of time in [[receive]], so this looks at
+/// that first. What completes the request still counts, even if its time is up once that's been read.
+priv fn receive_more(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Nothing that isn't running yet starts any more, so there's no point in reading the rest.
+    if phase(shared) >= FINISHING { return .Stopping }
+    if std.sys.Clock.now() >= until { return .Late }
+    receive(fd, mut c, until, FINISHING, shared)
 }
 
 /// Whether trying again may work: nothing was ready, or a signal got in the way.
