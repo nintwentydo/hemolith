@@ -146,3 +146,127 @@ test "pace: whoever wants a tidy-up while one is running doesn't keep anyone fro
         }
     }
 }
+
+test "pace: a lone writer never waits, however often there's a tidy-up" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..600 {
+            save(s, 1, "k${i % 200}", long_value(i))?
+            // A quiet time now and then, and a burst of saves in between.
+            if i % 5 == 0 { s.upkeep()? }
+        }
+        let _ = dbg("${db.stats()}")
+        assert db.stats().tidied > 5 && db.stats().held_back == 0 && db.stats().squeezes == 0
+    }
+}
+
+/// A save that has to begin within `wait`. False if it couldn't.
+priv fn save_within(s: Session, key: str, value: str, wait: std.time.Duration, room: Room) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(w) = s.begin_within(wait)? else { return false }
+    let k = std.bytes.of_str(key)
+    let made: Result<(), Error> = if value == "" { try { let _ = w.delete(s, 1, k.view_of())? } } else { try w.put(s, 1, k.view_of(), std.bytes.of_str(value).view_of()) }
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish(s, 0, change(1, key, value).view_of(), room)?
+    true
+}
+
+/// Saves with a new session each time, the way that requests do, until one is held back. Gives how many it saved.
+priv fn save_until_held(db: Store, name: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    for i in 0u64..2000 {
+        let s = db.open_session()?
+        defer s.close()
+        if !(save_within(s, "$name$i", long_value(i), std.time.millis(0), .Ordinary)?) { return i }
+    }
+    2000
+}
+
+/// As if a tidy-up had written this many of its 100 pages. `.None` is as if none was running.
+priv fn pretend(db: Store, done: Option<u64>) {
+    db.core.with_desk { mut d => d.pace = Pace { is_running: done.is_some(), work: 100, done: done ?? 0, is_overdue: false } }
+}
+
+test "pace: while a tidy-up runs, the log grows in step with it, and whoever has waited longest goes first" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let limit: u64 = 262_144
+        let db = open<Error>("/db", Options { log_limit: limit, ..small() }, again)?
+        defer db.close()
+        let old = db.open_session()?
+        defer old.close()
+        // Somebody looks after it, so writes don't do that themselves.
+        old.upkeep()?
+        let sizes: Vec<u64> = []
+        for done in [0u64, 30, 60, 100] {
+            pretend(db, .Some(done))
+            let saves = save_until_held(db, "at $done ")?
+            sizes.push(db.stats().log_bytes)
+            assert saves > 3 && saves < 2000
+            // Nobody has the turn while they wait.
+            assert db.core.turn.try_acquire(1)
+            db.core.turn.release(1)
+        }
+        // A request that keeps asking gets in before new ones do, though nothing more has been written.
+        let tries: u64 = 0
+        while tries < 200 && !(save_within(old, "old", "x", std.time.millis(20), .Ordinary)?) { tries += 1 }
+        let new = save_until_held(db, "new")?
+        let most = db.stats().log_bytes
+        pretend(db, .None)
+        let _ = dbg("the log had $sizes bytes. The one that waited got in after $tries tries, and then $new new ones did. ${db.stats()}")
+        assert sizes[0] >= limit / 2 && sizes[0] < limit * 3 / 4 && sizes[1] > sizes[0] && sizes[2] > sizes[1] && sizes[3] > sizes[2]
+        // One record more at most, because it only looks before it adds one.
+        assert most <= 2 * limit + 8192
+        assert tries < 60 && new == 0
+        assert db.stats().squeezes == 0
+    }
+}
+
+test "pace: writes stop just before memory is full, and go on when there's room" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", Options { log_limit: 1 << 30, ..tight() }, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        // A tidy-up is running, but it hasn't written anything yet.
+        pretend(db, .Some(0))
+        let saves = save_until_held(db, "k")?
+        let full = db.stats()
+        pretend(db, .None)
+        let _ = dbg("after $saves saves: $full, with room for ${db.core.most_unwritten}")
+        assert saves > 3 && saves < 2000 && full.squeezes == 0 && full.unwritten <= db.core.most_unwritten
+        // One burst is enough to let the next one in.
+        assert s.squeeze()?
+        assert save_within(s, "next", "x", std.time.millis(0), .Ordinary)?
+    }
+}
+
+test "pace: on a full disk with nobody to tidy up, deletes still get through" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        // Somebody promises to look after it, and then never does.
+        s.upkeep()?
+        Drive.set_faults(Faults { room: used() + 900_000 })
+        let count: u64 = 0
+        let late: u64 = 0
+        while true {
+            match (try save_within(s, "k$count", long_value(count), std.time.millis(4000), .Ordinary)) {
+                .Ok(true) => count += 1,
+                .Ok(false) => { late += 1; break },
+                .Err(e) => { if e != Error.DiskFull { fail e }; break },
+            }
+        }
+        for i in 0u64..count { if !(save_within(s, "k$i", "", std.time.millis(4000), .Frees)?) { late += 1 } }
+        let _ = dbg("$count saves, $late late, ${db.stats()}")
+        assert count > 20 && late == 0
+        is_healthy(s)?
+    }
+}

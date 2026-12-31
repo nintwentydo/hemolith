@@ -172,10 +172,23 @@ struct Desk {
     promised: u64,
     /// How many pages went to the data file since `keep_pace` last flushed it.
     unflushed: u64,
+    pace: Pace,
     /// For `Stats`.
+    held_back: u64,
     squeezes: u64,
     tidied: u64,
     written: u64,
+}
+
+/// How far the tidy-up that's running has got, so that writes can keep in step with it.
+@derive(Copy)
+struct Pace {
+    is_running: bool,
+    /// How many pages it had to write when it began, and how many have been written since.
+    work: u64,
+    done: u64,
+    /// A write waited for a tidy-up that never came. Until somebody calls `upkeep` again, writes do them.
+    is_overdue: bool,
 }
 
 /// How many snapshots are open on one state.
@@ -322,6 +335,8 @@ pub struct Stats {
     /// the data file.
     pub tidied: u64,
     pub written: u64,
+    /// How many times a write had to wait before it got the turn, because the data file was too far behind.
+    pub held_back: u64,
     /// How many times a write found memory full while it had the turn, so that everyone else had to wait. That should hardly ever happen.
     pub squeezes: u64,
 }
@@ -333,7 +348,7 @@ pub fn Store.stats(s: Store) -> Stats {
     let states_read = s.core.shown.with { mut v => v.readers.len() }
     let log_bytes = s.log.used()
     s.core.with_desk { mut d =>
-        Stats { pages: d.length(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written, squeezes: d.squeezes }
+        Stats { pages: d.length(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written, held_back: d.held_back, squeezes: d.squeezes }
     }
 }
 
