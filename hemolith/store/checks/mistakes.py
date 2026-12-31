@@ -25,7 +25,7 @@ TIMEOUT = 150
 
 STORE, TIDY, WRITE, OPEN, SESSION, LOAD = (f'hemolith/store/{name}.blood' for name in ('store', 'tidy', 'write', 'open', 'session', 'load'))
 LOG, LOG_OPEN, LOG_BLOCK, LOG_RECORDS = (f'hemolith/log/{name}.blood' for name in ('log', 'open', 'block', 'records'))
-PAGES_FILE, PAGES_READER = 'hemolith/pages/file.blood', 'hemolith/pages/reader.blood'
+PAGES_FILE, PAGES_READER, PAGES_WRITE, PAGES_RUN = (f'hemolith/pages/{name}.blood' for name in ('file', 'reader', 'write', 'run'))
 
 # The first flush in save_root is for the pages, and the second is for the root.
 FLUSH = '    store.flush()?\n'
@@ -53,7 +53,7 @@ MISTAKES = [
     ('1. says "saved" without a flush', 'power: any', '', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
     ('1. the same, with several writers', 'threads: the power', '0:4', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
     ('2. shows a change before the flush', 'threads: a refusal', '', [
-        (WRITE, 'names: sealed.names }, move sealed)\n    if looked', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    if looked'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
+        (WRITE, 'names: sealed.names }, move sealed, move unused)\n    if looked', 'names: sealed.names }, move sealed, move unused)\n    store.publish(logged)\n    if looked'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
     ("3. doesn't check that a root is whole", 'damage: to the newest', '', [(PAGES_FILE, '    if std.bytes.load_u32_le(b, PAGE - 4) != checksum(b.view_of()[..PAGE - 4]) { return .Damaged }\n', '')]),
     ("3. doesn't check that a block of the log is whole", 'damage:', '', [(LOG_BLOCK, '    if std.bytes.load_u32_le(block, 0) != std.hash.crc32(block[4..BLOCK]) { return .NotWhole }\n', '')]),
     ("3. doesn't check that a page is whole", 'damage: in any', '', [(PAGES_READER, '    if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }\n', '')]),
@@ -116,7 +116,7 @@ MISTAKES = [
 
     # Room.
     ('keeps nothing back for deletes', 'full:', '', [(TIDY, '(if room == .Ordinary { s.options.kept_back / hemolith.pages.PAGE } else { 0 })', '0')]),
-    ("doesn't check for room before a write goes in the log", 'full:', '', [(WRITE, '    s.room_for(pages + FEW, room)?\n', ''), (WRITE, '        store.make_room(highest(sealed), store.spare_after(room))?\n        put_pages(s, sealed)?\n        append', '        put_pages(s, sealed)?\n        append')]),
+    ("doesn't check for room before a write goes in the log", 'full:', '', [(WRITE, '    s.room_for(pages + FEW, room)?\n', ''), (WRITE, '        store.make_room(highest(sealed), store.spare_after(room))?\n        put_pages(s, sealed, bytes)?\n        append', '        put_pages(s, sealed, bytes)?\n        append')]),
     ("doesn't tidy up when it runs out", 'full:', '', [(TIDY, 'if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }', 'if e != Error.DiskFull || !s.tidy_in_turn()? || e == Error.DiskFull { fail e }')]),
     ('a refused write keeps its pages', 'full:', '', [(WRITE, 'e => { undo(store, sealed); if', 'e => { if')]),
     ("leaves an old page in memory when a tidy-up uses its number", 'threads: many', '0:16', [(TIDY, '    store.with_desk { mut d => for p in sealed.pages { hide_page(store, mut d, p.at.page) } }\n', '')]),
@@ -251,6 +251,15 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
         (TIDY, '    if due {\n        s.flush_turn.acquire(1)\n        defer s.flush_turn.release(1)\n', '    if due {\n')]),
     ("says a save is safe without knowing how long the log's file is", 'errors: a save', '', [(WRITE, '    if looked.is_err() { store.stop(); fail Error.Stopped }\n', '    let _ = looked\n')]),
     ("closing tells the root about a save that hasn't been flushed", 'wiped: closing', '', [(TIDY, '    let logged = s.shown.with { mut v => v.state.logged }\n', '    let logged = s.with_desk { mut d => d.newest.logged }\n')]),
+    ("puts the wrong page's bytes in memory", 'power: a day', '', [(WRITE, 'put_page(s, p.at, bytes[i])?', 'put_page(s, p.at, bytes[i / 2])?')]),
+    ('keeps memory once every write is safe', 'memory: the next write', '', [(STORE, '        spare_memory(s, mut d, mut extra)\n', '')]),
+    ('the same, in a made-up day', 'power: a day', '', [(STORE, '        spare_memory(s, mut d, mut extra)\n', '')]),
+    ('keeps more memory than one write may use', "memory: there's never", '', [(STORE, 'let most = std.num.min(waiting, std.num.min(MOST_KEPT, s.options.write_bytes / hemolith.pages.PAGE))', 'let most = waiting')]),
+    ("loses the memory that a write didn't need", 'memory: the next write', '', [(WRITE, '    unused.append_move(move bytes)\n', '    unused.clear()\n    unused.append_move(move bytes)\n')]),
+    ('never uses the memory again', 'memory: the next write', '', [(PAGES_WRITE, 'w.memory.try_pop() ?? Vec.with_capacity<u8>(PAGE)', 'Vec.with_capacity<u8>(PAGE)')]),
+    ('lays a page out over what was in the memory', 'power: a day', '', [(PAGES_RUN, '    b.clear()\n    b.resize_u8(PAGE, 0)\n', '    b.resize_u8(PAGE, 0)\n'), (PAGES_WRITE, '    bytes.clear()\n    w.drafts.push(', '    w.drafts.push(')]),
+    ('a write that fails late keeps its memory', 'memory: a write that fails', '', [
+        (WRITE, '    } catch { e => { undo(store, sealed); if', '    } catch { e => { undo(store, sealed); store.with_desk { mut d => d.memory.push(Vec.filled<u8>(8192, 1)) }; if')]),
 ]
 
 # These leave a caller waiting for ever, so a test that never ends is what noticing them looks like.
