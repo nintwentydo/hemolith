@@ -135,6 +135,7 @@ class Place:
     def __init__(self, server, recorder):
         self.server, self.recorder, self.up, self.over, self.is_lost = server, recorder, threading.Event(), threading.Event(), False
         self.is_ready = False  # whether this server got as far as being up
+        self.took = 0.25  # how many seconds the last start took
         self.logs, self.log_now, self.moves = [], None, 0  # the database's two log files, the one it wrote last, and how often that changed
 
     def lose(self):
@@ -161,11 +162,13 @@ class Place:
 
     def start(self, timeout=150):
         self.began()
-        until = time.monotonic() + timeout
+        began = time.monotonic()
+        until = began + timeout
         while not self.server.find_port():
             if time.monotonic() > until or not self.server.alive():
                 raise RuntimeError(f"The server didn't start:\n{self.server.log()[-2000:]}")
             time.sleep(0.005)
+        self.took = time.monotonic() - began
         self.recorder.write(what="server", did="up", server=self.server.starts, at=time.monotonic_ns())
         # Opening a database tidies up as well, and that isn't what's counted here.
         self.logs, self.log_now, self.moves = sorted(self.server.data.glob("databases/*/log[01]")), None, 0
@@ -523,7 +526,7 @@ def break_now_and_then(place, recorder, rng, given, kills, needs):
         while rng.random() < 0.3 or since == 4:  # At least once in four, so that a run surely has some.
             since = 0
             place.began()
-            time.sleep(rng.random() * 0.25)
+            time.sleep(rng.random() * min(place.took, 3))  # Anywhere in what it does first, going by the last one.
             place.end(hard, rng)
         place.start()
     if waited_for:

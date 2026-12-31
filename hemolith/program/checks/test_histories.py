@@ -1680,9 +1680,18 @@ class Recording(unittest.TestCase):
         start()
         self.place.is_lost = False
         self.place.watch_the_log, self.place.start = watch, start
-        self.place.began = lambda: up_since.__setitem__(0, None)
-        # An ending while it's starting is none of a server that was up.
-        self.place.end = lambda how, _: ends.append((clock.now, self.place.moves)) if up_since[0] is not None else None
+        began, self.cut_short = [0], []  # when the last server began, and how long after that each one was ended that never got to be up
+
+        def begin():
+            up_since[0], began[0] = None, clock.now
+
+        def end(*_):
+            if up_since[0] is None:
+                self.cut_short.append(clock.now - began[0])
+            else:
+                ends.append((clock.now, self.place.moves))
+
+        self.place.began, self.place.end = begin, end
         self.place.server.alive, self.place.server.process, self.place.server.log = lambda: not died, types.SimpleNamespace(returncode=1), lambda: ""
         with unittest.mock.patch.object(histories, "time", clock):
             histories.break_now_and_then(self.place, self.recorder, random.Random(3), types.SimpleNamespace(seconds=20, plug=False), kills, {histories.MOVES: 1} if needs is None else needs)
@@ -1699,6 +1708,24 @@ class Recording(unittest.TestCase):
         self.assertAlmostEqual(self.pace(needs={"units that happened": 5})[0], 60, delta=0.05)
         self.assertLess(self.pace(needs={"units that happened": 5}, died=True)[0], 1)
         self.assertTrue(self.place.is_lost)
+
+    def test_a_start_is_cut_short_anywhere_in_it(self):
+        """The last part of it too, however long that takes. Only a very slow one isn't waited for."""
+        for took, longest in ((0.1, 0.1), (1, 1), (100, 3)):
+            with self.subTest(took=took):
+                self.place.took = took
+                self.pace(kills=60)
+                self.assertGreater(len(self.cut_short), 10)
+                self.assertLess(min(self.cut_short), longest * 0.3)
+                self.assertGreater(max(self.cut_short), longest * 0.7)
+                self.assertLessEqual(max(self.cut_short), longest + 0.001)
+
+    def test_how_long_a_start_takes_is_measured(self):
+        clock, ports = PretendClock(), iter((None, None, 1))
+        self.place.server = types.SimpleNamespace(starts=1, begin=lambda: clock.sleep(0.4), find_port=lambda: clock.sleep(0.5) or next(ports), alive=lambda: True, data=self.folder)
+        with unittest.mock.patch.object(histories, "time", clock), unittest.mock.patch.object(self.place, "watch_the_log"):
+            self.place.start()
+        self.assertAlmostEqual(self.place.took, 1.5, delta=0.02)
 
     def test_a_longer_run_says_so(self):
         for number, (fills, wanted) in enumerate(((lambda at: True, ""), (lambda at: at > 35, f"went on for 15 s after their 20 s, until the run had enough of these: {histories.MOVES}."))):
