@@ -66,17 +66,19 @@ test "a 64 MB cache takes memory as its frames are used, and never more than its
         let frames = c.stats().frames
         let others = std.perf.heap_bytes() - heap - frames * hemolith.pages.PAGE
         assert others <= 2 * 1024 * 1024
+        // Counting the frames that were written to would read them all, and then Linux gives no huge pages. So that waits.
         weigh("empty", before, others / 2, others)?
-        assert touched(c) == 0
+        assert unused(c) == frames
         for (what, want) in [("a quarter used", frames / 4), ("full", frames)] {
             for p in c.stats().pages.to_u32()..want.to_u32() { assert c.written(c.put(at(p, 1), page.as_view())?) }
             weigh(what, before, want * hemolith.pages.PAGE, others + want * hemolith.pages.PAGE)?
-            assert touched(c) == want && unused(c) == frames - want
+            assert unused(c) == frames - want
         }
         // As many again, now that every one of them has to make room.
         for p in 0u32..frames.to_u32() { assert c.written(c.put(at(100_000 + p, 1), page.as_view())?) }
         assert c.stats().dropped == frames
         weigh("full, and every page dropped once", before, frames * hemolith.pages.PAGE, bytes)?
+        assert touched(c) == frames
     }
 }
 
