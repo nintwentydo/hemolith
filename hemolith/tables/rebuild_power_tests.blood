@@ -1,0 +1,368 @@
+/// Cuts the power, fails writes and flushes, and fills the disk at every place in a request that changes the structure of tables with
+/// rows in them. Then it does the same while the database opens again and does that work over.
+///
+/// There are only two states that may ever be there afterwards: all of the request, or none of it.
+namespace hemolith.tables
+
+/// Two tables whose rows are in the data file and not in the log, with a few pages of rows each.
+priv fn before_it() needs { std.sys.Fs, std.sys.Random } fails { Wrong } { provide { At(MORNING) } { fill_both() catch { _ => fail wrong("the start didn't work") } } }
+
+priv fn fill_both() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let price = hemolith.schema.NewField { name: "price", kind: .Decimal(2), optional: true }
+    let db = database_of([
+        new_table("P", [text_field("name"), int_field("n"), price], [["name"]], .None),
+        new_table("Q", [end_field("a", "P", .Cascade), end_field("b", "P", .Cascade), ref_field("to", ["P"], .SetNull), int_field("k")], [], .Some(.From { start: "a", end: "b" })),
+    ])?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    {
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let p = number_of_table(schema, "P")
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            for i in 1u64..=60 { let _ = put_row(schema, "P", i, [("name", .Text("person $i, ${"x".repeat(i * 7)}")), ("n", .Int(i.to_i64())), ("price", whole_price(i))])? }
+            for i in 1u64..=60 { let _ = put_row(schema, "Q", 1000 + i, [("a", ref_to(p, 1 + i % 9)), ("b", ref_to(p, 1 + i % 7)), ("to", ref_to(p, 60 - i % 11))])? }
+            save_it()?
+        }
+    }
+    s.tidy()?
+}
+
+priv fn whole_price(i: u64) -> hemolith.value.Value { match (try hemolith.value.fit(.Int(i.to_i64()), .Decimal(2))) { .Ok(v) => v, .Err(_) => .Missing } }
+
+/// Changes rows before, between and after two structure changes. One reference waits for its row across the first of them.
+priv fn big_change(schema: hemolith.schema.Schema) needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let now = schema.clone()
+    let p = number_of_table(now, "P")
+    begin_now()?
+    let _ = put_row(now, "P", 101, [("name", .Text("before")), ("n", .Int(101))])?
+    change_it(now, "P", 1, [("name", .Text("one")), ("n", .Int(1001)), ("price", whole_price(3))])?
+    let _ = remove(now, "P", [3], 100)?
+    let _ = put_row(now, "Q", 1101, [("a", ref_to(p, 1)), ("b", ref_to(p, 101)), ("to", ref_to(p, 150))])?
+    reshape(mut now, [
+        .SetType { table: "P", field: "n", kind: .Decimal(1) },
+        .SetEnds { table: "Q", ends: .Some(.Between { a: "a", b: "b" }) },
+        .SetType { table: "Q", field: "to", kind: .Reference(["P", "Q"]) },
+    ])?
+    let _ = put_row(now, "P", 150, [("name", .Text("between"))])?
+    let _ = remove(now, "P", [5], 100)?
+    reshape(mut now, [
+        .AddUnique { table: "P", unique: hemolith.schema.NewUnique { fields: ["n"] } },
+        .SetType { table: "P", field: "price", kind: .Int },
+        new_index("P", ["-price", "name"]),
+    ])?
+    let _ = put_row(now, "P", 151, [("name", .Text("after")), ("price", .Int(7))])?
+    save_it()?
+}
+
+/// Points at a table, adds rows, and only then makes that table. The second list has something slow in it too.
+priv fn ahead_change(schema: hemolith.schema.Schema) needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let now = schema.clone()
+    let p = number_of_table(now, "P")
+    begin_now()?
+    reshape(mut now, [
+        new_table("Team", [text_field("name"), ref_field("captain", ["Player"], .SetNull)], [["name"]], .None),
+        .AddField { table: "P", field: ref_field("plays", ["Player"], .Restrict) },
+        .ExpectTable("Player"),
+    ])?
+    let team = number_of_table(now, "Team")
+    let reds = put_row(now, "Team", 201, [("name", .Text("Reds"))])?
+    change_it(now, "P", 1, [("name", .Text("one")), ("n", .Int(1001))])?
+    reshape(mut now, [
+        .SetType { table: "P", field: "n", kind: .Decimal(1) },
+        new_table("Player", [text_field("name"), ref_field("team", ["Team"], .Cascade)], [["name"]], .None),
+        new_index("Player", ["team", "-name"]),
+    ])?
+    let player = number_of_table(now, "Player")
+    let _ = put_row(now, "Player", 301, [("name", .Text("Ana")), ("team", ref_to(team, 201))])?
+    change_it(now, "Team", reds, [("name", .Text("Reds")), ("captain", ref_to(player, 301))])?
+    let _ = put_row(now, "P", 160, [("name", .Text("plays")), ("plays", ref_to(player, 301))])?
+    let _ = put_row(now, "Q", 1102, [("a", ref_to(p, 2)), ("b", ref_to(p, 160))])?
+    save_it()?
+}
+
+/// Which of the two requests a test sends.
+@derive(Copy, Eq)
+priv enum Request { Big, Ahead }
+
+priv fn send_it(db: Database, r: Request) -> Heard needs { std.sys.Fs, std.sys.Random } { provide { At(MORNING) } { send_now(db, r) } }
+
+/// Sends it in a session of its own. If it's refused, it's undone.
+priv fn send_now(db: Database, r: Request) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let s = db.open_session() catch { e => return .Failed(e.code()) }
+    defer s.close()
+    let m = s.start() catch { e => return .Failed(e.code()) }
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        let done = match r { .Big => try big_change(m.schema()), .Ahead => try ahead_change(m.schema()) }
+        if done is .Err(e) {
+            let heard = heard_error(e)
+            if heard is .Failed(_) { hemolith.run.Changes.undo(); let _ = try hemolith.run.Changes.settle() }
+            return heard
+        }
+        .Yes("")
+    }
+}
+
+/// Opens the database, looks for damage, and gives what's in every tree.
+priv fn state_here() -> Vec<(u64, u64, u64)> needs { std.sys.Fs, std.sys.Random } fails { Wrong } {
+    let db = ok(try open("/db", small()))?
+    defer db.close()
+    let s = ok(try db.open_session())?
+    defer s.close()
+    check_everything(mut s)?
+    trees_now(mut s)?
+}
+
+/// The request with nothing going wrong. `told` is the first write or flush where a power cut leaves the app with a yes, and `again` is
+/// how many there are in opening after that. `used` and `data` are the bytes in all files and in the data file before it, and `most` is all
+/// of them after it.
+priv struct Smooth { request: Request, before: Vec<(u64, u64, u64)>, after: Vec<(u64, u64, u64)>, edges: u64, told: u64, again: u64, used: u64, most: u64, data: u64 }
+
+priv fn smooth(r: Request) -> Smooth needs { std.sys.Fs } fails { Wrong } {
+    let q = Smooth { request: r, before: [], after: [], edges: 0, told: 0, again: 0, used: 0, most: 0, data: 0 }
+    provide { DiskState, DiskFs, Drawn(1) } {
+        before_it()?
+        q.before = state_here()?
+        q.used = Disk.used()
+        q.data = Disk.size(Disk.find("/db/data") ?? 0)
+        Disk.set_trouble(Trouble {})
+        {
+            let db = ok(try open("/db", small()))?
+            defer db.close()
+            let heard = send_it(db, r)
+            if heard != .Yes("") { fail wrong("with nothing going wrong it heard $heard") }
+        }
+        q.edges = Disk.done().edges
+        q.most = Disk.used()
+        q.after = state_here()?
+    }
+    // The answer is yes from some edge on.
+    let (low, high): (u64, u64) = (1, q.edges + 1)
+    while low < high {
+        let middle = (low + high) / 2
+        if (provide { DiskState, DiskFs, Drawn(1) } { cut_it(r, middle)? }) == .Yes("") { high = middle } else { low = middle + 1 }
+    }
+    q.told = low
+    provide { DiskState, DiskFs, Drawn(1) } {
+        let _ = cut_it(r, q.told)?
+        Disk.cut(0)
+        Disk.set_trouble(Trouble {})
+        let db = ok(try open("/db", small()))?
+        q.again = Disk.done().edges
+        db.close()
+    }
+    q
+}
+
+/// Starts afresh, and cuts the power at one write or flush of the request.
+priv fn cut_it(r: Request, at: u64) -> Heard needs { std.sys.Fs, std.sys.Random, Disk } fails { Wrong } {
+    before_it()?
+    Disk.set_trouble(Trouble { power: at })
+    let .Ok(db) = move (try open("/db", small())) else { return .Failed("it didn't open") }
+    defer db.close()
+    send_it(db, r)
+}
+
+/// What's there has to be what the app heard. Whatever was lost has to work when it's sent again.
+priv fn settle_it(q: Smooth, heard: Heard) -> bool needs { std.sys.Fs, std.sys.Random } fails { Wrong } {
+    let there = state_here()?
+    let is_done = there == q.after
+    if !is_done && there != q.before { fail wrong("it heard $heard, and half of it is there") }
+    if heard is .Yes(_) && !is_done { fail wrong("it heard yes, and it's gone") }
+    if heard is .Failed(_) && is_done { fail wrong("it heard $heard, and it's there") }
+    if is_done { return true }
+    {
+        let db = ok(try open("/db", small()))?
+        defer db.close()
+        let again = send_it(db, q.request)
+        if again != .Yes("") { fail wrong("sent again it heard $again") }
+    }
+    if state_here()? != q.after { fail wrong("sent again it ended up different") }
+    false
+}
+
+/// The parts of a test that has eight seeds, so that each has a different eighth of the edges.
+priv fn is_mine(at: u64, seed: u64) -> bool { at % 8 == seed % 8 }
+
+@tag("slow")
+test "rebuild power: a cut at any write or flush leaves all of a slow change or none of it" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let q = smooth(.Big)?
+        let there: u64 = 0
+        for at in 1..=q.edges + 1 {
+            if !is_mine(at, seed) { continue }
+            for mix in [at / 8 * 8 + seed, at / 8 * 8 + (seed + 3) % 8] {
+                let done = provide { DiskState, DiskFs, Drawn(1) } { try { let heard = cut_it(q.request, at)?; Disk.cut(mix); settle_it(q, heard)? } }
+                match done { .Ok(yes) => if yes { there += 1 }, .Err(w) => say_wrong("write or flush $at of ${q.edges}, mix $mix", w.why) }
+            }
+        }
+        // It's safe before the tidy-up ends, so some of these did the work again.
+        assert q.edges > 40 && q.told < q.edges && there > 0
+    }
+}
+
+test "rebuild power: a cut while a slow change is done again from the log loses nothing" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let q = smooth(.Big)?
+        for at in 1..=q.again + 1 {
+            if !is_mine(at, seed) { continue }
+            for mix in [at / 8 * 8 + seed, at / 8 * 8 + (seed + 5) % 8] {
+                let done = provide { DiskState, DiskFs, Drawn(1) } {
+                    try {
+                        let heard = cut_it(q.request, q.told)?
+                        Disk.cut(0)
+                        Disk.set_trouble(Trouble { power: at })
+                        if move (try open("/db", small())) is .Ok(db) { db.close() }
+                        Disk.cut(mix)
+                        settle_it(q, heard)?
+                    }
+                }
+                if done is .Err(w) { say_wrong("write or flush $at of ${q.again}, mix $mix", w.why) }
+            }
+        }
+        assert q.again > 20
+    }
+}
+
+test "rebuild power: a write or a flush that fails during a slow change says whether anybody knows" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let q = smooth(.Big)?
+        let (yes, no, maybe): (u64, u64, u64) = (0, 0, 0)
+        for at in 1..=q.edges {
+            if !is_mine(at, seed) { continue }
+            for (kind, t) in [("flush", Trouble { flush: at }), ("flush that shows what it lost", Trouble { flush: at, shows_lost: true }), ("write", Trouble { write: at }), ("half a write", Trouble { short: at })] {
+                let done = provide { DiskState, DiskFs, Drawn(1) } {
+                    try {
+                        before_it()?
+                        Disk.set_trouble(t)
+                        let heard = Heard.Failed("it didn't open")
+                        if move (try open("/db", small())) is .Ok(db) {
+                            defer db.close()
+                            heard = send_it(db, q.request)
+                        }
+                        // Without a cut, what a failed flush lost can still be there to read.
+                        if at / 8 % 2 == 0 { Disk.drop_locks() } else { Disk.cut(at) }
+                        match heard { .Yes(_) => yes += 1, .MaybeSaved(_) => maybe += 1, _ => no += 1 }
+                        settle_it(q, heard)?
+                    }
+                }
+                if done is .Err(w) { say_wrong("$kind $at", w.why) }
+            }
+        }
+        assert yes > 0 && no > 0
+        let _ = dbg("seed $seed: $yes heard yes, $no heard no, and nobody knew about $maybe")
+    }
+}
+
+@tag("slow")
+test "rebuild power: a disk that fills up during a slow change leaves everything as it was" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let q = smooth(.Big)?
+        let (full, worked): (u64, u64) = (0, 0)
+        for i in 0u64..12 {
+            let room = q.used + (q.most - q.used) * (i * 8 + seed) / 90
+            let done = provide { DiskState, DiskFs, Drawn(1) } {
+                try {
+                    before_it()?
+                    Disk.set_trouble(Trouble { room })
+                    {
+                        let db = ok(try open("/db", small()))?
+                        defer db.close()
+                        let heard = send_it(db, q.request)
+                        if heard is .Yes(_) { worked += 1 } else {
+                            full += 1
+                            if heard != .Failed("disk_full") { fail wrong("it heard $heard") }
+                            {
+                                let s = ok(try db.open_session())?
+                                defer s.close()
+                                if trees_now(mut s)? != q.before { fail wrong("something changed") }
+                                check_everything(mut s)?
+                                // There's room again.
+                                Disk.set_trouble(Trouble {})
+                                ok(try s.tidy())?
+                            }
+                            let again = send_it(db, q.request)
+                            if again != .Yes("") { fail wrong("with room again it heard $again") }
+                        }
+                    }
+                    Disk.set_trouble(Trouble {})
+                    let db = ok(try open("/db", small()))?
+                    defer db.close()
+                    let s = ok(try db.open_session())?
+                    defer s.close()
+                    check_everything(mut s)?
+                    // One that was sent twice has another number for its structure, so this goes by what an app sees.
+                    if picture_now(mut s)?.len() < 1000 { fail wrong("the rows are gone") }
+                }
+            }
+            if done is .Err(w) { say_wrong("room for $room bytes", w.why) }
+        }
+        let _ = dbg("seed $seed: $full had no room, and $worked did")
+        assert full > 0
+    }
+}
+
+test "rebuild power: opening with no room to do a slow change again says so, and works once there is" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let q = smooth(.Big)?
+        let (full, worked): (u64, u64) = (0, 0)
+        for i in 0u64..12 {
+            let done = provide { DiskState, DiskFs, Drawn(1) } {
+                try {
+                    let heard = cut_it(q.request, q.told)?
+                    Disk.cut(0)
+                    // The first try made the data file longer, and that length was safe. This is a disk that lost it, so all of the room is
+                    // needed again.
+                    let .Some(data) = Disk.find("/db/data") else { fail wrong("there's no data file") }
+                    Disk.truncate(data, q.data)
+                    Disk.cut(1)
+                    let start = Disk.used()
+                    Disk.set_trouble(Trouble { room: start + (q.most - start) * (i * 8 + seed) / 80 })
+                    match move (try open("/db", small())) {
+                        .Ok(db) => { worked += 1; db.close() },
+                        .Err(e) => { full += 1; if e.code() != "disk_full" { fail wrong("it said $e") } },
+                    }
+                    Disk.set_trouble(Trouble {})
+                    settle_it(q, heard)?
+                }
+            }
+            if done is .Err(w) { say_wrong("try $i", w.why) }
+        }
+        let _ = dbg("seed $seed: $full had no room, and $worked did")
+        assert full > 0
+    }
+}
+
+@tag("slow")
+test "rebuild power: a table that rows point at before it's made is all there after a cut, or none of it" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let q = smooth(.Ahead)?
+        let there: u64 = 0
+        for at in 1..=q.edges + 1 {
+            if at % 2 != seed % 2 { continue }
+            let done = provide { DiskState, DiskFs, Drawn(1) } { try { let heard = cut_it(.Ahead, at)?; Disk.cut(at * 8 + seed); settle_it(q, heard)? } }
+            match done { .Ok(yes) => if yes { there += 1 }, .Err(w) => say_wrong("write or flush $at of ${q.edges}", w.why) }
+        }
+        // Then the same while the log is read again.
+        for at in 1..=q.again + 1 {
+            if at % 2 != seed % 2 { continue }
+            let done = provide { DiskState, DiskFs, Drawn(1) } {
+                try {
+                    let heard = cut_it(.Ahead, q.told)?
+                    Disk.cut(0)
+                    Disk.set_trouble(Trouble { power: at })
+                    if move (try open("/db", small())) is .Ok(db) { db.close() }
+                    Disk.cut(at * 8 + (seed + 5) % 8)
+                    settle_it(q, heard)?
+                }
+            }
+            if done is .Err(w) { say_wrong("write or flush $at of ${q.again} in opening", w.why) }
+        }
+        let _ = dbg("${q.edges} in the request, a yes from ${q.told} on, ${q.again} in opening, and it was there $there times")
+        assert q.told < q.edges && q.again > 10 && there > 0
+    }
+}

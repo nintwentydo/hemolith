@@ -29,6 +29,7 @@
 /// | `replies.blood` | the replies kept for writes that are sent again |
 /// | `record.blood` | what goes in the log, and doing it again |
 /// | `structure.blood` | moving to a new schema |
+/// | `rebuild.blood` | what a move does when it has to go through every row |
 /// | `check.blood` | the full check |
 namespace hemolith.tables
 
@@ -36,6 +37,9 @@ pub struct Options {
     pub store: hemolith.store.Options = hemolith.store.Options {},
     /// How long the reply to a write is kept, so that the same write can be sent again. At least 1.
     pub keep_writes_hours: u64 = 24,
+    /// About how much memory to sort in when a change to the structure builds indexes. More than that goes through a file in the
+    /// database's folder.
+    pub sort_bytes: u64 = 67_108_864,
 }
 
 @derive(Eq)
@@ -79,6 +83,7 @@ pub struct Database {
     /// The first one is in use.
     priv keys: Vec<IdKey>,
     priv keep_ms: u64,
+    priv sorting: Sorting,
     /// For maps of things that people could choose.
     priv map_key: std.crypto.SipKey,
     /// Empty while a write has it. Whoever has the store's turn has this too.
@@ -153,7 +158,7 @@ fn change_error(e: hemolith.run.ChangeError) -> Error {
 pub fn create(folder: str, options: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let made = try hemolith.store.create(folder, options.store)
     if made is .Err(e) { if e != hemolith.store.Error.AlreadyThere { fail store_error(e) } }
-    let store = open_store(folder, options.store)?
+    let store = open_store(folder, options)?
     defer store.close()
     let s = store.open_session() catch { e => fail store_error(e) }
     defer s.close()
@@ -162,9 +167,10 @@ pub fn create(folder: str, options: Options) needs { std.sys.Fs, std.sys.Clock, 
     set_up(s)?
 }
 
-priv fn open_store(folder: str, options: hemolith.store.Options) -> hemolith.store.Store needs { std.sys.Fs } fails { Error } {
+priv fn open_store(folder: str, options: Options) -> hemolith.store.Store needs { std.sys.Fs } fails { Error } {
     let again = Replay.new()
-    let opened = try hemolith.store.open<hemolith.store.Error>(folder, options) { mut w, s, r => again.apply(mut w, s, r)? }
+    again.sorting = sorting_in(folder, options)
+    let opened = try hemolith.store.open<hemolith.store.Error>(folder, options.store) { mut w, s, r => again.apply(mut w, s, r)? }
     match move opened {
         .Ok(store) => store,
         .Err(e) => fail again.why ?? store_error(e),
@@ -175,13 +181,13 @@ priv fn open_store(folder: str, options: hemolith.store.Options) -> hemolith.sto
 pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let map_key = std.crypto.SipKey.random() catch { _ => fail Error.NoRandomness }
     let opened = std.Uuid.v4() catch { _ => fail Error.NoRandomness }
-    let store = open_store(folder, options.store)?
+    let store = open_store(folder, options)?
     errdefer store.close()
     let known = read_known(store)?
     let maker = Maker.starting_after(known.ids) catch { e => fail read_error(e) }
     Database {
         store: move store, id: known.id, opened, keys: known.keys, map_key,
-        keep_ms: std.num.clamp(options.keep_writes_hours, 1, MOST_HOURS) * HOUR_MS,
+        keep_ms: std.num.clamp(options.keep_writes_hours, 1, MOST_HOURS) * HOUR_MS, sorting: sorting_in(folder, options),
         common: std.sync.Mutex.new([Common { maker, next: std.SecureMap.with_key(map_key), oldest: .None, structures: 0 }]),
     }
 }

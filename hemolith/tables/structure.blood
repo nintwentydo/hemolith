@@ -1,23 +1,14 @@
 /// Moving to a new schema.
 ///
-/// Saving and replaying both go through [[start_move]], with the old plan and the new one. Only quick changes work so far. One that has
-/// to read every row of a table that has some is refused with `change_needs_every_row`, before anything changes.
+/// Saving and replaying both go through [[start_move]], with the old plan and the new one. Most changes are quick. For one that has to
+/// go through every row of a table, it calls [[rebuild]], which does all of that before anything is dropped.
+///
+/// The log only has the new schema and the steps, so a replay does the work again. It has to come out the same from the rows alone.
 ///
 /// A request can be stopped between two trees, and not while one is dropped, because the store does that in one call. So dropping a very
 /// big table can hold everyone up for a while.
 ///
-/// For whoever builds the slow ones:
-///
-/// - Rewrite the rows first, then check them, then build indexes. A field that's rewritten moves to a new slot, and its indexes get new
-///   numbers, so old and new entries never mix.
-/// - The log only has the new schema and the steps, so a replay does the work again. It has to come out the same from the rows alone.
-/// - Setting the ends of a link gives no step, but both of its trees have to be built again. [[is_same_index]] notices.
-/// - The numbers in a row's tail go by slot, so a reference that's rewritten needs its number moved to the new slot. That goes for one
-///   to a row that this request deleted too, or `finish` can't see that it's in the way.
-/// - **`Work.pending` goes by index number.** A reference that's still waiting when it gets a new one has to be moved, or nobody checks it
-///   and it's saved pointing at nothing. That can't happen yet, because the row it's in makes the change a slow one.
-/// - `Kit.suspects` only has keys that went into a unique rule one row at a time. A new rule needs its own look for two rows that clash.
-///   The older one comes first, and a key with a missing field never clashes.
+/// `Kit.suspects` only has keys that went into a unique rule one row at a time. [[rebuild]] looks for clashes in a new rule by itself.
 namespace hemolith.tables
 
 fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: hemolith.run.Cutoff) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
@@ -29,7 +20,12 @@ fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Sche
     d.work.is_restructured = true
     // Rows changed until now were for the old structure, so they get a part of the record to themselves.
     close_rows(mut d.work, cutoff)?
-    for tree in start_move(mut d.trees.write[0], m.s.inner, plan, new, steps)? {
+    let moved = start_move(mut d.trees.write[0], m.s.inner, plan, new, steps, m.s.db.sorting, cutoff)?
+    d.work.is_slow = d.work.is_slow || moved.is_slow
+    d.work.has_drops = d.work.has_drops || !moved.drop.is_empty()
+    d.work.has_additions = d.work.has_additions || moved.is_slow || adds_something(plan, new, bytes.len())
+    move_pending(mut d.work, plan, new, steps, cutoff)?
+    for tree in moved.drop {
         cutoff.check()?
         d.trees.write[0].drop_tree(m.s.inner, tree) catch { e => fail store_refusal(e) }
     }
@@ -40,6 +36,13 @@ fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Sche
 
 /// The schema's own message can name tables, and this goes to whoever sent the request. So it doesn't say more than the code.
 fn schema_refusal(_e: hemolith.schema.Error) -> hemolith.run.ChangeError { refused("bad_schema", 0) }
+
+/// Whether a change takes room for good: a new table or index, or a structure that's longer to save. If it takes something else away as
+/// well, it still isn't only giving room back.
+priv fn adds_something(old: Plan, new: Plan, size: u64) -> bool {
+    if new.tables.any({ t => old.table_at(t.number).is_none() }) || new.indexes.any({ x => old.index_at(x.number).is_none() }) { return true }
+    match (try hemolith.schema.save(old.schema)) { .Ok(was) => size > was.len(), .Err(_) => true }
+}
 
 /// Moves the changed rows into the record, and starts a new list.
 priv fn close_rows(mut w: Work, cutoff: hemolith.run.Cutoff) needs { std.sys.Clock } fails { hemolith.run.ChangeError } {
@@ -78,44 +81,35 @@ priv fn unmatched(plan: Plan, other: Plan) -> Vec<u64> {
     out
 }
 
-/// Refuses a change that needs to look at every row of a table that has some. It changes nothing.
-priv fn check_quick(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+/// Refuses a change that only an empty table can have, if there are rows. It changes nothing.
+priv fn check_empty(mut w: hemolith.store.Write, s: hemolith.store.Session, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     for i in 0..steps.len() {
         if !(steps[i].work is .NeedsNoRows) { continue }
         let rows = w.entries(s, rows_tree(steps[i].table)) catch { e => fail page_refusal(e) }
         if rows > 0 { fail .NotEmpty { step: i } }
     }
-    let build = unmatched(new, old)
-    for t in 0..old.tables.len() {
-        let number = old.tables[t].number
-        let .Some(at) = new.table_at(number) else { continue }
-        let is_slow = steps.any({ x => x.table == number && x.work is .CheckRows | .Rewrite { .. } }) || build.any({ i => new.indexes[i].table == at && !is_new_reference(old.tables[t], new.indexes[i]) })
-        if !is_slow { continue }
-        let rows = w.entries(s, rows_tree(number)) catch { e => fail page_refusal(e) }
-        if rows > 0 { fail refused("change_needs_every_row", number.to_u64()) }
-    }
-}
-
-/// Whether an index is for a reference field that the table didn't have. The field is missing in every row there is, so none of them has
-/// an entry.
-priv fn is_new_reference(was: TablePlan, index: IndexPlan) -> bool {
-    let .Points(points) = index.job else { return false }
-    points.far.is_none() && index.parts[0].slot.to_u64() >= was.slots.len()
 }
 
 /// Changes every tree from what the old plan needs to what the new one does. This is for a replay, which nothing cuts short.
-fn move_trees(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
-    for tree in start_move(mut w, s, old, new, steps)? { w.drop_tree(s, tree) catch { e => fail store_refusal(e) } }
+fn move_trees(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step], sorting: Sorting) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    // Nothing reads the clock without a time limit.
+    let moved = provide { std.sys.Clock.Fixed } { start_move(mut w, s, old, new, steps, sorting, hemolith.run.Cutoff {})? }
+    for tree in moved.drop { w.drop_tree(s, tree) catch { e => fail store_refusal(e) } }
 }
 
+/// What [[start_move]] leaves to do, and whether it had to go through every row of a table.
+priv struct Moved { drop: Vec<u64>, is_slow: bool }
+
 /// Does all of a move but dropping trees, and gives the ones to drop.
-priv fn start_move(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step]) -> Vec<u64> needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
-    check_quick(mut w, s, old, new, steps)?
-    let trees = [old.indexes[i].tree for i in unmatched(old, new)]
+priv fn start_move(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step], sorting: Sorting, cutoff: hemolith.run.Cutoff) -> Moved needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+    check_empty(mut w, s, steps)?
+    let is_slow = rebuild(mut w, s, old, new, steps, sorting, cutoff)?
+    // Two ends of a link can share a tree that one of them had to itself before, or the other way round. It has the new entries by now.
+    let drop = [old.indexes[i].tree for i in unmatched(old, new) if !new.indexes.any({ x => x.tree == old.indexes[i].tree })]
     for t in old.tables {
         if new.table_at(t.number).is_some() { continue }
-        for tree in [rows_tree(t.number), ids_tree(t.number), used_tree(t.number)] { trees.push(tree) }
+        for tree in [rows_tree(t.number), ids_tree(t.number), used_tree(t.number)] { drop.push(tree) }
         let _ = w.delete(s, META, next_key(t.number)) catch { e => fail store_refusal(e) }
     }
-    trees
+    Moved { drop, is_slow }
 }
