@@ -181,19 +181,18 @@ priv fn Engine.put_in_place(e: Engine, number: u32, move opened: Opened) needs {
     Vec.drain_with(move share) { move o => let_go(move o) }
 }
 
-/// Waits until every database has been tried once, but never past `until`. The keepers have to be running.
-pub fn Engine.wait_for_databases(e: Engine, until: u64) needs { std.sys.Clock } {
-    while std.sys.Clock.now() < until && (e.places.all.with { mut all => any_opening(all) }) { std.sys.Clock.sleep(std.time.nanos(MS)) }
+/// Whether there's a database that hasn't been tried yet, or is being opened for the first time.
+pub fn Engine.is_opening(e: Engine) -> bool {
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() { if !all[i].is_removed && all[i].health == .Opening { return true } }
+        false
+    }
 }
 
-priv fn any_opening(all: Vec<Place>) -> bool {
-    for i in 0..all.len_linear() { if !all[i].is_removed && all[i].health == .Opening { return true } }
-    false
-}
-
-/// Whether every database can be used, and the users can be changed.
+/// Whether every database can be used, and the users can be changed, as far as anyone knows. If a disk fails while nobody uses it, that
+/// comes to light when a keeper looks, which is a second later at most.
 fn Engine.is_whole(e: Engine) -> bool {
-    if (e.own_trouble.with { mut why => why.is_some() }) { return false }
+    if (e.own_trouble.with { mut why => why.is_some() }) || (e.own_tries.with { mut t => t.is_down }) { return false }
     e.places.all.with { mut all =>
         for i in 0..all.len_linear() { if !all[i].is_removed && all[i].why_shut().is_some() { return false } }
         true

@@ -8,9 +8,11 @@ The pretend disks are the ones of both.py and hanging.py.
   stuck     Two of three databases are on a disk that hangs from the first moment. The server listens after five seconds, and the third
             database works. Requests to the other two hear that they're being opened, and never that they don't exist. One is removed and
             made again meanwhile. Once the disk answers, the other one has every row, and the new one has only its own.
-  stopping  The same disk, and SIGTERM while the server waits for it. It ends with an error, and nothing is lost.
+  stopping  One is on such a disk, and SIGTERM comes once the server listens. It ends with an error, and nothing is lost.
+  early     The same, and SIGTERM comes before it listens.
   twenty    Twenty databases on good disks, each with a full log to play back. It shows how long the start took and how much memory. With
             --against it does the same with an older server, takes turns with it, and fails if this one is slower or takes more.
+            It also starts where Linux allows only as many open files as the server says it needs.
 """
 
 import argparse
@@ -36,7 +38,7 @@ from real import Real, Refused, build
 OPEN = 5.0            # How long the server waits for its databases. See program.blood.
 ALL = HANG_FLUSH | HANG_WRITE | HANG_OPEN
 MANY, ROWS, TIMES = 20, 400, 7
-hanging.ON_IT.update(stuck=("data/databases/1", "data/databases/2"), stopping=("data/databases/1",))
+hanging.ON_IT.update(stuck=("data/databases/1", "data/databases/2"), stopping=("data/databases/1",), early=("data/databases/1",))
 
 
 def health(server):
@@ -58,19 +60,21 @@ def refused(what, code, words, do):
     raise Bad(f"{what}: it worked and gave {got}")
 
 
-def start_on_hanging_disk(h):
+def start_on_hanging_disk(h, databases):
+    """Every one of these has its own keeper waiting for the disk. The folder isn't looked at by anyone else until the disk is back."""
     need(h.server.stop() == 0, "it didn't stop cleanly on a healthy disk")
     h.hang(ALL)
     began = time.monotonic()
     h.server.start()
     took = time.monotonic() - began
-    need(h.disks[1].hanging, "nothing waits for the disk, so this shows nothing")
-    need(took < OPEN + SLACK, f"it took {took:.1f} s until the server listened")
+    h.need_hanging(databases)
+    need(OPEN - 0.1 < took < OPEN + SLACK, f"it took {took:.1f} s until the server listened, and it should give the disk {OPEN:.0f} s")
     return took
 
 
 def stuck(h):
-    took = start_on_hanging_disk(h)
+    took = start_on_hanging_disk(h, 2)
+    touched = h.disks[1].hits
     need(health(h.server) == (200, b'{"status":"partly_up"}'), f"/health said {health(h.server)} while two databases can't be used")
     one, two = h.client("one"), h.client("two")
     for name, c in (("one", one), ("two", two)):
@@ -85,6 +89,7 @@ def stuck(h):
     refused("a read of 'two' after it was removed", "unknown_database", "", lambda: two.ask("select n from T", database="two"))
     two.manage("create_database", database="two")
     two.ask("create table T (n int unique); insert into T set n = 7; insert into T set n = 8", database="two")
+    need(h.disks[1].hits == touched, "someone else went to the folders of 'one' or 'two' while they were being opened")
     need((data / "2").exists(), "the files of the old 'two' went while the server was still opening them")
     need({f: (f.stat().st_size, f.stat().st_mtime_ns) for f in (data / "1").iterdir()} == before, "someone wrote to the files of 'one'")
     until = time.monotonic() + 5
@@ -106,8 +111,19 @@ def stuck(h):
     return f"the server listened after {took:.1f} s, and the third database had {went}"
 
 
+def early(h):
+    """SIGTERM while it still waits for its databases."""
+    need(h.server.stop() == 0, "it didn't stop cleanly on a healthy disk")
+    h.hang(ALL)
+    h.server.begin()
+    h.need_hanging(1)
+    need(not h.server.find_port(), "it listened already, so this shows nothing")
+    ended = h.stop(("Told to stop before it listened.", "Ended without closing every database"), CLOSE + len(h.names) * CLOSE_EACH)
+    return f"it was told to stop before it listened, and ended {ended:.1f} s after that"
+
+
 def stopping(h):
-    took = start_on_hanging_disk(h)
+    took = start_on_hanging_disk(h, 1)
     ended = h.stop(("Ended without closing every database",), CLOSE + len(h.names) * CLOSE_EACH)
     return f"it listened after {took:.1f} s, and ended {ended:.1f} s after SIGTERM"
 
@@ -133,22 +149,26 @@ def many(base, program):
 
 
 def one_start(base, program, passwords, n):
-    """How long until it listens and every database answers, and the most memory it had by then."""
+    """How long until it listens, how long until every database can be used, and the most memory it had by then."""
     folder = base / f"start-{n}"
     shutil.copytree(base / "many", folder)
     server = Real(program, there=(folder, passwords), cache_mb=8, log_mb=4)
     try:
         began = time.monotonic()
         server.start()
+        listened = time.monotonic() - began
+        c = server.client(timeout=60)
+        while health(server) != (200, b'{"status":"up"}'):
+            need(time.monotonic() < began + 60, f"a minute after the start, some database still can't be used: {server.log()[-600:]}")
+            time.sleep(0.002)
         took = time.monotonic() - began
         most = int(re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{server.process.pid}/status").read_text())[1]) / 1024
-        c = server.client(timeout=60)
         for i in range(MANY):
             got = c.value("select count(*) as n from T", database=f"d{i}")
             need(got == ROWS, f"database d{i} has {got} rows, and {ROWS} were saved")
         c.close()
         need(server.stop() == 0, "it didn't stop cleanly")
-        return took, most
+        return listened, took, most
     finally:
         server.__exit__()
         shutil.rmtree(folder, ignore_errors=True)
@@ -161,10 +181,15 @@ def twenty(base, program, against):
     for n in range(TIMES):
         for name, which in programs if n % 2 else reversed(programs):
             found[name].append(one_start(base, which, passwords, f"{n}-{name[:4].strip()}"))
+    # Each connection needs 2 files, and the server keeps room for 144, 4 for each database and 48 more databases. That has to be enough.
+    few = base / "few-files"
+    few.write_text(f"#!/bin/sh\nexec prlimit --nofile={2 * 200 + 144 + 4 * (MANY + 48) + 40} {program} \"$@\"\n")
+    few.chmod(0o755)
+    one_start(base, few, passwords, "few")
     middle = {name: tuple(statistics.median(x) for x in zip(*all_of)) for name, all_of in found.items()}
-    said = ", ".join(f"{name} listened after {took * 1000:.0f} ms with {most:.0f} MB" for name, (took, most) in middle.items())
+    said = ", ".join(f"{name} listened after {listened * 1000:.0f} ms, had everything open after {took * 1000:.0f} ms, and took {most:.0f} MB" for name, (listened, took, most) in middle.items())
     if against:
-        (took, most), (took_before, most_before) = middle["this one"], middle["the older one"]
+        (_, took, most), (_, took_before, most_before) = middle["this one"], middle["the older one"]
         need(took <= took_before * 1.05 + 0.005, f"it starts later than before: {said}")
         need(most <= most_before * 1.05, f"it takes more memory than before: {said}")
     return said
@@ -188,15 +213,15 @@ def main():
             h = Hanging(base, program, library, what.__name__)
             try:
                 went = what(h)
-                if what is stopping:
+                if what is not stuck:
                     h.look()
                 return went
             except (*both.GONE, Refused) as e:
                 raise Bad(f"{type(e).__name__} {e}\n         The server's log ends with: {h.server.log()[-600:]}") from None
             finally:
                 h.close()
-        jobs = [("stuck", lambda: on_disks(stuck)), ("stopping", lambda: on_disks(stopping))]
-        with ThreadPoolExecutor(2) as pool:
+        jobs = [("stuck", lambda: on_disks(stuck)), ("stopping", lambda: on_disks(stopping)), ("early", lambda: on_disks(early))]
+        with ThreadPoolExecutor(3) as pool:
             started = [(name, pool.submit(job)) for name, job in jobs if given.only in name]
             for name, job in started:
                 try:

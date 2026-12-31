@@ -13,7 +13,7 @@
 /// let shared = std.sync.Shared.new(move e)
 /// scope {
 ///     let keeper = fork { shared.with { e => e.look_after() } }
-///     shared.with { e => e.wait_for_databases(std.sys.Clock.now() + 5_000_000_000) }
+///     // It can wait here for a while, for as long as `e.is_opening()`.
 ///     provide { Databases(shared) } { hemolith.server.serve(settings) }
 ///     shared.with { e => e.stop() }
 ///     Task.join_ok(move keeper)
@@ -75,7 +75,12 @@ pub struct Engine {
 
 /// How the small database has been doing, and when it may be opened again if it isn't open. With `.None` that's never.
 @derive(Copy)
-struct OwnTries { tries: Tries, next: Option<u64> }
+struct OwnTries {
+    tries: Tries,
+    next: Option<u64>,
+    /// It stopped, and nothing has worked since.
+    is_down: bool = false,
+}
 
 /// Makes a folder that a server can use, or does nothing if there's one already.
 pub fn set_up(folder: str) needs { std.sys.Fs } fails { Error } {
@@ -181,12 +186,13 @@ fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { s
     if done is .Err(.MaybeSaved) {
         Vec.drain_with(move taken) { move o => o.close() }
         let now = std.sys.Clock.now()
-        e.own_tries.with { mut t => t.next = .Some(t.tries.stopped(now)) }
+        e.own_tries.with { mut t => t.next = .Some(t.tries.stopped(now)); t.is_down = true }
         e.note("The server's own small database stopped, because its disk failed. It'll be opened again.")
         fail Error.MaybeSaved
     }
     let old = e.own.with { mut o => std.mem.replace(mut o, move taken) }
     Vec.drain_with(move old) { move o => o.close() }
+    if done.is_ok() { e.own_tries.with { mut t => t.is_down = false } }
     done?
 }
 
