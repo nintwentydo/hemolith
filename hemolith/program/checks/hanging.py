@@ -152,7 +152,8 @@ class Hanging:
     def go_on(self, database, seconds, what=("read", "write"), first=1000, hanging=0):
         """Eight clients use a database that nothing is wrong with. Every one of their requests has to work, and in time. All the while,
         at least this many threads wait for the other disk."""
-        self.need_hanging(hanging)
+        # If they never do, it's said at the end. A server that lets one database have everything fails the requests below, and that says more.
+        until(lambda: self.disks[1].hanging >= hanging)
         end, done, worst, writes = time.monotonic() + seconds, collections.Counter(), collections.Counter(), []
 
         def one(i):
@@ -178,7 +179,7 @@ class Hanging:
         with ThreadPoolExecutor(8) as pool:
             for job in [pool.submit(one, i) for i in range(8)]:
                 job.result()
-        need(self.disks[1].hanging >= hanging, f"{self.name}: the other disk stopped hanging meanwhile, so this shows nothing")
+        need(self.disks[1].hanging >= hanging, f"{self.name}: {self.disks[1].hanging} threads wait for the other disk afterwards, not {hanging}, so this shows nothing")
         self.waiting.append((database, writes, []))
         return " and ".join(f"{done[kind]} {kind}s, the slowest {worst[kind] * 1000:.0f} ms" for kind in what)
 
