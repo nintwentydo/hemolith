@@ -169,6 +169,7 @@ priv fn read_settings() -> hemolith.server.Settings needs { std.sys.Env } fails 
         else if name == "max_bodies_bytes" { s.max_bodies_bytes = number }
         else if name == "max_structure_body_bytes" { s.max_structure_body_bytes = number }
         else if name == "max_manage_body_bytes" { s.max_manage_body_bytes = number }
+        else if name == "other_files" { s.other_files = number }
         else if name == "max_answers_bytes" { s.max_answers_bytes = number }
         else if name == "structures_running" { s.structures_running = number }
         else if name == "max_reading_bytes" { s.max_reading_bytes = number }
