@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import checks
-from checks import MADE, NASTY, UNSAFE, Relay, Terminal, client, ends, hostile, in_bash, wait_until
+from checks import MADE, NASTY, SURE, UNSAFE, Relay, Terminal, client, ends, hostile, in_bash, wait_until
 
 CHECKS = []
 MINE = "Marmalade-Trombone-9914"          # A new password that someone chose.
@@ -471,6 +471,15 @@ def csv_line(name):
     return out.getvalue()
 
 
+class Slow(Relay):
+    """One that takes a moment to look at what it was sent, so that some changes are stopped by then."""
+
+    def carry(self, one, other, name):
+        if name == "asked":
+            time.sleep(0.03)
+        super().carry(one, other, name)
+
+
 @check
 def a_stopped_change_is_never_a_failure(b):
     """Stops 160 changes at random moments. Each happened once at most, and what the tool said about it is so."""
@@ -478,7 +487,7 @@ def a_stopped_change_is_never_a_failure(b):
 
     def stop_one(job):
         k, stage, after, signalled, makes = job
-        relay = Relay(m.server.port, drops=k // 16 % 2 == 0)
+        relay = Slow(m.server.port, drops=k // 16 % 2 == 0)
         name = f"n{k}"
         p = subprocess.Popen([m.tool, "user" if makes else "role", "add", name, "--password-file", m.file], env=m.env(relay.port), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if stage != "started":
@@ -498,8 +507,10 @@ def a_stopped_change_is_never_a_failure(b):
         if code == -signalled:
             assert (out, said) == ("", "") and not there, "it was sent, and ended without a word"
         elif code == 4:
-            look = f"To find out, run: hemolith-cli {'user' if makes else 'role'} list --server"
-            assert "Stopped. This change may or may not have happened.\nCode: stopped\n" in said and look in said and out == "", said
+            # If its connection drops at that very moment, it says that instead, and it's just as true.
+            look = f"\nTo find out, run: hemolith-cli {'user' if makes else 'role'} list --server"
+            assert "This change may or may not have happened." in said and re.search("\nCode: (stopped|lost_connection)\n", said) and look in said, said
+            assert out == "" and not SURE.search(said), f"nobody knows, and it sounds sure: {said}"
         elif code == 5:
             assert there and "The change happened" in said and (not makes or "run: hemolith-cli user password" in said), said
         else:

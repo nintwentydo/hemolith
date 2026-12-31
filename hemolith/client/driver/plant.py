@@ -38,6 +38,11 @@ def tool(words):
     return "tool", words
 
 
+def managing(words):
+    """A check of the tool's commands for users, roles and databases."""
+    return "managing", words
+
+
 PAGE = ("page", "")
 
 # What's planted, the file, the code to look for, what goes in its place, and the check that has to notice.
@@ -357,6 +362,66 @@ MISTAKES = [
      "if c == 0x5c { out.push(\"\\\\\\\\\") }", "if c == 0x5c { out.push(\"\\\\\") }", tool("a stopped shell gives the whole command")),
     ("a stopped shell's command leaves out the database", C + "stop.blood",
      "    if o.database is .Some(name) { command.push(\" --database ${quoted(name)}\") }\n", "", tool("a stopped shell gives the whole command")),
+    # --- The tool's commands for users, roles and databases
+    ("a stopped change says that nothing changed", C + "manage.blood",
+     '"Stopped. This change may or may not have happened."', '"Stopped. Nothing changed."', managing("a stopped change is never a failure")),
+    ("a stopped change says that, as well as not knowing", C + "manage.blood",
+     '"Stopped. This change may or may not have happened."', '"Stopped. This change may or may not have happened. No answer came, so most likely nothing changed."', managing("a stopped change is never a failure")),
+    ("an unclear change sounds refused", L + "manage.blood",
+     "The server gave a code that", "The server refused this with a code that", reply("when it may have happened")),
+    ("a stopped change says that it happened", C + "manage.blood",
+     "    say_lines(lines)\n    UNKNOWN\n}\n\n/// The same, once", "    say_lines(lines)\n    WORKED\n}\n\n/// The same, once", managing("a stopped change ends at once")),
+    ("a change isn't watched for a stop", C + "manage.blood",
+     "    send_watched(db, .Change(e), .Command).code", "    send_change(db, e, std.sync.Atomic.new(SENDING)).code", managing("a stopped change ends at once")),
+    ("a made password is in the message too", C + "manage.blood",
+     'if found is .Password(_) { lines[0].push(" The password is', 'if found is .Password(text) { lines[0].push(" The password $text is', managing("a made password comes out once")),
+    ("a made password isn't on a line of its own", C + "manage.blood",
+     'std.bytes.of_str("$text\\n")', 'std.bytes.of_str("Password: $text\\n")', managing("a made password comes out once")),
+    ("a password that can't be written out is lost without a word", C + "manage.blood",
+     "if wrote is .Err(why) {", "if wrote is .Err(why) && false {", managing("a password that cannot be written out")),
+    ("a password that can't be written out is in the error", C + "manage.blood",
+     "couldn't be written out: ${why.kind.message()}.", "couldn't be written out: ${why.kind.message()} ${if found is .Password(text) { text } else { \"\" }}.", managing("a password that cannot be written out")),
+    ("a password may go to a closed output", C + "manage.blood",
+     "if !chosen.choose_password && goes_nowhere() {", "if !chosen.choose_password && goes_nowhere() && false {", managing("a password that cannot be written out")),
+    ("names that couldn't be shown are lost without a word", C + "manage.blood",
+     "if told.is_err() && matters {", "if told.is_err() && matters && false {", managing("a password that cannot be written out")),
+    ("a stop while the password is written says nothing about it", C + "manage.blood",
+     "    if makes_one { say_lines", "    if makes_one && false { say_lines", managing("a stop while the password is written")),
+    ("Hemolith may make your own password", C + "manage.blood",
+     "if is_own(o.name, o.login) && !o.chosen", "if is_own(o.name, o.login) && false && !o.chosen", managing("your own password has to be chosen")),
+    ("the steps for your own password try the old one first", C + "manage.blood",
+     "let new = Login { password_file: if e.from is .File(path) { .Some(path.clone()) } else { .None }, ..e.login.clone() }", "let new = e.login.clone()", managing("a lost change of your own password")),
+    ("the second time that a password is typed doesn't matter", C + "manage.blood",
+     '    if ask_password("The same again: ")? != password {', '    if ask_password("The same again: ")?.is_empty() {', managing("a chosen password never shows")),
+    ("a new password in a file that others can read is fine", C + "connect.blood",
+     'read_own_file(option, path) catch', 'std.sys.Fs.read_regular_bounded(path, MAX_PASSWORD_FILE + 1) catch', managing("a chosen password never shows")),
+    ("an option with a password in it is only checked at its start", C + "main.blood",
+     'if name.contains("pass") ||', 'if name.starts_with("--pass") ||', managing("a new password is never an option")),
+    ("with no table, a role gets all of them", [
+        (C + "manage.blood", "if narrow && o.table.is_empty() != o.all_tables {", "if false {"),
+        (C + "manage.blood", "if o.all_tables { found.push(", "if o.all_tables || o.table.is_empty() { found.push(")], managing("nothing is wider than what was typed")),
+    ("structure can stand beside a table", C + "manage.blood",
+     "if wide && (narrow ||", "if wide && false && (narrow ||", managing("nothing is wider than what was typed")),
+    ("export of one database is export of them all", C + "manage.blood",
+     "{ found.push(.Export { database: .Some(database.clone()) }); continue }", "{ found.push(.Export { database: .None }); continue }", managing("nothing is wider than what was typed")),
+    ("add allows change", C + "manage.blood",
+     ".Read => .Read, .Add => .Add,", ".Read => .Read, .Add => .Change,", managing("nothing is wider than what was typed")),
+    ("a database goes without being asked about", C + "manage.blood",
+     "if !o.yes { make_sure(o.name)? }", "if !o.yes && std.sys.Stdio.is_tty(0) { make_sure(o.name)? }", managing("a database goes only if")),
+    ("any name will do to remove a database", C + "manage.blood",
+     "if typed != name {", "if typed.is_empty() {", managing("a database goes only if")),
+    ("a lost change says to look at the wrong list", C + "manage.blood",
+     '=> "role list",', '=> "user list",', managing("a lost change is sent once")),
+    ("a lost user add doesn't say how to get a password that works", C + "manage.blood",
+     '            "If that says name_taken, the user may be yours from this time. To get a password that works, run: ${command("user password", [user.clone()], e.login)}",\n', "", managing("a lost change is sent once")),
+    ("a lost change is explained as a write", C + "manage.blood",
+     "if !(why.ending is .Unknown) { return", "if true { return", managing("a lost change is sent once")),
+    ("nobody hears who else was removed", C + "manage.blood",
+     "for name in names if name != user]", "for name in names if name != user && false]", managing("every command does what it says")),
+    ("a role that allows nothing isn't in the list", C + "lists.blood",
+     "if permissions.is_empty() { rows.push(", "if permissions.is_empty() && false { rows.push(", managing("lists are what the server says")),
+    ("a list doesn't say how far a permission goes", C + "lists.blood",
+     '(action_name(action), "all tables"', '(action_name(action), "one table"', managing("lists are what the server says")),
 ]
 
 
@@ -389,7 +454,7 @@ def check(folder, stand_in, built, which):
     else:
         if trouble := program(folder, built, "hemolith/cli", "hemolith-cli"):
             return False, [], trouble
-        command = [C + "checks/checks.py", "--tool", "hemolith-cli", "--stand-in", stand_in, "--only", words]
+        command = [C + ("checks/manage.py" if kind == "managing" else "checks/checks.py"), "--tool", "hemolith-cli", "--stand-in", stand_in, "--only", words]
     _, said, code = run([sys.executable, *command], folder)
     if kind != "page" and code == 0 and "fine " not in said:
         return False, [], f"nothing is called '{words}'"
@@ -420,10 +485,10 @@ def plant(folder, stand_in, mistake):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--only", default="", help="plant only the mistakes with these words in their description, with | between choices")
+    parser.add_argument("--only", default="", help="plant only the mistakes with these words in their description, or that this kind of check has to notice, with | between choices")
     parser.add_argument("--at-once", type=int, default=10, help="how many to run at the same time")
     a = parser.parse_args()
-    chosen = [m for m in MISTAKES if any(words in m[0] for words in a.only.split("|"))]
+    chosen = [m for m in MISTAKES if any(words in m[0] or words == m[-1][0] for words in a.only.split("|"))]
     if not chosen:
         sys.exit("No mistake has those words.")
     started = time.monotonic()

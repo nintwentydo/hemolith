@@ -154,8 +154,8 @@ priv fn try_rows(c: Client, work: Work, id: str, until: u64, mut given: u64, mut
 priv fn exchange(c: Client, work: Work, id: str, until: u64, take: |std.os.Fd, mut Line, mut Body, u64| -> Came) -> Came
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
     let started = std.sys.Clock.now()
-    // The server may be closing a kept connection just as this goes out. A write can be asked about after that, and
-    // a change can't, so it goes on one of its own.
+    // The server may be closing a kept connection just as this goes out, and then nobody knows whether it had the
+    // request. A write can be asked about after that. A change can't, so it always gets a new connection.
     let idle: Option<Link> = if work.sort == .Change { .None } else { take_idle(c) }
     let opened: Result<Link, Trouble> = match move idle {
         .Some(link) => .Ok(move link),

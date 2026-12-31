@@ -55,6 +55,8 @@ ROW_ID = "019b7e00-0000-7000-8000-000000000001"
 
 CHECKS = []
 MANAGING = ("user", "role", "database")
+# What only a change that surely did nothing may say.
+SURE = re.compile("(?i)refused|nothing (was )?(changed|sent)|no answer|didn't happen")
 # What Hemolith makes when nobody chose a password. Nothing else that these checks show looks like one.
 MADE = re.compile("(?<![A-Za-z0-9])[A-Za-z0-9]{32}(?![A-Za-z0-9])")
 
@@ -148,6 +150,7 @@ class Bench:
             listed = watch.end()
         out, said = (out or b"").decode("utf-8"), said.decode("utf-8")
         self.search(args, out, said, listed)
+        assert p.returncode != 4 or words == 1 or not SURE.search(said), f"nobody knows, and it sounds sure: {said}"
         return p.returncode, out, said
 
 
@@ -640,8 +643,6 @@ class Relay:
     def serve(self, near):
         with near, socket.create_connection(("127.0.0.1", self.port_after)) as far:
             self.reached["connected"].set()
-            if self.slow:
-                time.sleep(0.03)
             threading.Thread(target=self.carry, args=(far, near, "answered"), daemon=True).start()
             self.carry(near, far, "asked")
 

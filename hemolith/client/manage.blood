@@ -117,7 +117,7 @@ priv const UNKNOWN_REFUSAL: str = "unknown_refusal"
 priv fn in_own_words(about: About, e: hemolith.wire.Error) -> hemolith.wire.Error {
     let said = match words_for(about, e.code, e.message) {
         .Some(words) => hemolith.wire.Error.new(e.kind, e.code, words),
-        .None => hemolith.wire.Error.new(e.kind, UNKNOWN_REFUSAL, "The server refused this with a code that this version of the library doesn't know. A newer one may."),
+        .None => hemolith.wire.Error.new(e.kind, UNKNOWN_REFUSAL, "The server gave a code that this version of the library doesn't know. A newer one may."),
     }
     if e.maybe_done() { said.with_maybe_done() } else { said }
 }
@@ -161,7 +161,7 @@ priv fn words_for(about: About, code: str, message: str) -> Option<str> {
         "not_a_manager" => "$user isn't a manager, and only managers hand out roles.",
         "maker_cannot_hand_out" => "A manager made $user, and can't hand out ${role ?? "that role"}. Whoever has that manager's login could use the role too. Let the manager hand it out first, or make another user. The list of users says who made this one.",
         "too_many_listed" => "It has more than ${hemolith.wire.MAX_LISTED} roles or permissions. Send them in parts.",
-        "management_busy" => "Other changes to users, roles or databases took too long, so this one never started.",
+        "management_busy" => "Other changes to users, roles or databases are taking too long.",
         "not_saved" => "The server's disk failed, or hasn't recovered from an earlier failure yet.",
         "disk_full" => "The server's disk is full. Someone has to make room on it first.",
         "ids_run_out" => "The server has used every number it has for users and roles.",

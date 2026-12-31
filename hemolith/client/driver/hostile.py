@@ -448,8 +448,24 @@ def as_in_the_table(run):
         assert got["outcome"] == ("unknown" if advice == "look first" or status == "500" else "refused"), f"{code} ended as {got['outcome']}"
 
 
+def by_code_and_unsure(p):
+    status, code = json.loads(p.body)["role"].split(" ")
+    p.reply(error(False, True, code), int(status))
+    return True
+
+
+# Only an error that knows that nothing happened may say any of this.
+SURE = ("refused", "Refused", "othing changed", "othing was sent", "never started", "o answer", "didn't happen")
+
+
+def all_unsure(run):
+    for (status, code, _), got in zip(CODES, sorted(run.said, key=lambda s: s["id"])):
+        copies = sum(json.loads(s[4])["role"] == f"{status} {code}" for s in run.server.seen)
+        assert (got["outcome"], copies) == ("unknown", 1), f"{code} ended as {got['outcome']}, and was sent {copies} times"
+
+
 def managed_cases():
-    unknown = both(ends("unknown", tries=1), sent(1), says("may or may not have happened"), never_says("write ID", "exactly the same"))
+    unknown = both(ends("unknown", tries=1), sent(1), says("may or may not have happened"), never_says("write ID", "exactly the same", *SURE))
     refused = lambda code, tries=1: both(ends("refused", code, tries), sent(tries), never_says("may or may not"))
     # Whatever came back wasn't a refusal of this very request, so it may have happened. It's never sent a second time.
     for what, step in [
@@ -475,6 +491,7 @@ def managed_cases():
     yield "a change with a code from a later version", Server(reply(error(False, False, "brand_new"), 409)), [CHANGE], [], both(refused("unknown_refusal"), never_says("brand_new"))
     yield "a change never uses a kept connection", Server(reply(EMPTY)), [CHANGE, answered(1), CHANGE], [], both(ends("worked"), connections(2))
     yield "every code in the format's table", Server(by_code), [manage("create_role", role=f"{status} {code}") for status, code, _ in CODES], ["tries=2", "longest_wait_ms=20"], as_in_the_table
+    yield "every code in the format's table, when it may have happened", Server(by_code_and_unsure), [manage("create_role", role=f"{status} {code}") for status, code, _ in CODES], ["tries=2"], both(all_unsure, never_says(*SURE))
     # A list is a read.
     yield "a list that's cut", Server(hang_up, lambda p: p.reply(b'{"roles":[]', length=99), reply(b'{"roles":[],"complete":true}')), [manage("list_roles")], [], both(ends("worked"), gives({"roles": []}), sent(3))
     yield "a list that nobody answers", Server(hang_up), [manage("list_users")], ["tries=3"], ends("no_answer", "lost_connection", 3)
