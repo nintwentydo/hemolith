@@ -193,6 +193,32 @@ test "errors: a file that couldn't grow isn't tried again until a switch" {
     }
 }
 
+test "errors: a file that couldn't grow is tried again without a switch, once somebody asks" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        let full = Drive.size(0) + Drive.size(1) + Drive.size(2) + BLOCK
+        Drive.set_faults(Faults { room: full })
+        for _ in 0u64..4 { app_adds(mut a, log, ROOM - PREFIX, false)? }
+        for _ in 0u64..3 {
+            // The disk is still full, so asking costs one try and changes nothing.
+            log.try_again()
+            Drive.set_faults(Faults { room: full })
+            for _ in 0u64..5 { assert answer(try app_added(mut a, log, 9000)) == "disk_full" }
+            assert Drive.counts().writes > 0 && Drive.counts().writes < 3
+        }
+        // Somebody else made room. The log can't know until it's told to look.
+        Drive.set_faults(Faults {})
+        assert answer(try app_added(mut a, log, 9000)) == "disk_full"
+        log.try_again()
+        for _ in 0u64..5 { app_adds(mut a, log, 9000, false)? }
+        app_waits(mut a, log, a.tried.len())?
+        assert Drive.size(1) > 8 * BLOCK
+        assert log.used() > 8 * BLOCK
+    }
+}
+
 test "errors: a file that couldn't grow a lot can still grow a little" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         let a = new_app(1)
