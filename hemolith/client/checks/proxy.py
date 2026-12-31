@@ -360,6 +360,9 @@ class Proxy:
         reply = self.server(seen, whole, len(whole))
         if reply is None:
             return False, fault.reset
+        if length_of(reply) is None:        # The server ended it partway, so that's what went wrong with this one.
+            sock.sendall(reply)
+            return False, fault.reset
         reply = reply if fault.names else unnamed(reply)
         with self.lock:
             others = [r for t, r in self.old if t != seen.tag]
