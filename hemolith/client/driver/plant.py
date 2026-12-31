@@ -272,6 +272,8 @@ MISTAKES = [
      "        if std.sys.Clock.now() >= line.stop_at { return .Late }\n", "", test("only until the last moment")),
     ("bytes that are here don't count once they're late", L + "socket.blood",
      "if std.sys.Clock.now() >= line.stop_at {", "if std.sys.Clock.now() >= std.num.min(until, line.stop_at) {", test("only until the last moment")),
+    ("an answer that came while the program was stopped is lost", L + "socket.blood",
+     "        late = !wait_until(fd, mut line, .In, until)\n", "        if !wait_until(fd, mut line, .In, until) { return .Late }\n", test("while the program was stopped")),
     ("the app's own time counts against the server", L + "attempt.blood",
      "line.stop_at = line.stop_at.saturating_add(", "let _ = line.stop_at.saturating_add(", reply("an app that's slow over its rows")),
     ("a long type is only a bad answer", L + "attempt.blood",

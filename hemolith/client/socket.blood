@@ -107,6 +107,7 @@ priv fn wait_until(fd: std.os.Fd, mut line: Line, way: Way, until: u64) -> bool 
 /// that a program that was held up doesn't lose a good answer. That ends at `stop_at`, or a server that never
 /// stops sending could go on for ever.
 priv fn receive(fd: std.os.Fd, mut line: Line, until: u64) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let late = false
     loop {
         if std.sys.Clock.now() >= line.stop_at { return .Late }
         let got = try std.sys.Net.recv_upto(fd, mut line.rx, READ_BYTES)
@@ -114,7 +115,9 @@ priv fn receive(fd: std.os.Fd, mut line: Line, until: u64) -> Got needs { std.sy
             .Ok(n) => return if n == 0 { .Closed } else { .More },
             .Err(e) => if !is_early(e) { return .Closed },
         }
-        if !wait_until(fd, mut line, .In, until) { return .Late }
+        // A signal can end the wait early and say that nothing came, so look once more before giving up.
+        if late { return .Late }
+        late = !wait_until(fd, mut line, .In, until)
     }
 }
 

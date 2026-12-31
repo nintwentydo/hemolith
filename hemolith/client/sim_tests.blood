@@ -60,6 +60,17 @@ priv layer Waiting: std.sys.Poll needs { std.sys.Poll, Server, std.sim.NetCtrl, 
     ..
 }
 
+/// Someone stops the program while it waits. When it goes on, its time is up and the wait says that nothing came.
+priv layer Stopped: std.sys.Poll needs { std.sys.Poll, std.sim.NetCtrl, std.sim.ClockCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let now = std.sim.ClockCtrl.peek_ns().saturating_add(timeout_ns ?? 0) + 1
+        std.sim.ClockCtrl.set_mono(now)
+        std.sim.NetCtrl.deliver_due(now)
+        0
+    }
+    ..
+}
+
 priv fn serve(mut far: Far) -> bool needs { std.sim.NetCtrl, std.sim.ClockCtrl, std.sim.TapeCtrl } {
     let now = std.sim.ClockCtrl.peek_ns()
     std.sim.NetCtrl.deliver_due(now)
@@ -299,6 +310,23 @@ test "bytes that are here late still count, but only until the last moment" {
         // It really was there to read.
         link.line.stop_at = 9_001
         assert receive(link.fd, mut link.line, until) is .More && link.line.rx.len() == 12
+    }
+}
+
+test "an answer that came while the program was stopped still counts" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        std.sim.ClockCtrl.set_mono(1_000)
+        let listener = open_listener(7654)
+        let link = open_link(std.sys.SocketAddr.localhost(7654), 2_000)?
+        defer close_link(move link)
+        let far = std.sim.NetCtrl.accept(listener, true, 1_000, false)?
+        let until: u64 = 5_000
+        link.line.stop_at = 9_000
+        std.sim.NetCtrl.send_chunk(far, std.bytes.of_str("answer"), 1_000, std.sim.NetDecision { delay_ns: 2_000 })?
+        assert provide { Stopped } { receive(link.fd, mut link.line, until) } is .More && link.line.rx.len() == 6
+        // Nothing more comes, so that one extra look is the last.
+        link.line.stop_at = 90_000
+        assert provide { Stopped } { receive(link.fd, mut link.line, 20_000) } is .Late && link.line.rx.len() == 6
     }
 }
 
