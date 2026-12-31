@@ -24,7 +24,7 @@ test "shortcuts: a change that leaves every row in place keeps the ones after it
             "select at, one(Person where name = 'p1').name as who from Post order by score, at, id limit 2",
             "select at from Post where author = ${crowd_id(8_888)}",
             // Each of these loses its shortcut in one place only, so nothing else can make up for a note that's missing.
-            "select name from Person where exists(posts where at = 3)",
+            "select name from Person where exists(posts where score = 3 and at = 38)",
             "select list(author.name from Post limit 2) as l from Person where id = $quiet",
             "update Post set score = 1 where author.name = 'p7'; select at from Post where author.name = 'p7' order by at, id",
         ]
@@ -329,6 +329,10 @@ test "shortcuts: a second plan never needs a higher limit than going without" {
                     if times == 3 { thrice += 1 }
                 }
             }
+        }
+        // These are what the first two needed before any step had a second plan.
+        for (rest, before) in [("insert into Post set author = $p, at = 100; select author.name as who from Blank", 3u64), ("insert into Person set name = 'x'; select at from Post where author.id = $p", 110)] {
+            assert with_work(setup, "$first; $rest", before, .Both)?.0 == "changed 1"
         }
         // Otherwise this proves nothing.
         if twice == 0 || thrice == 0 { dbg("$twice started over once, and $thrice twice") }
