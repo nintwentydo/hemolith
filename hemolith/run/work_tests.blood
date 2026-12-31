@@ -20,7 +20,7 @@ priv fn least_that_works(store: MemoryStore, text: str) -> u64 needs { std.sys.C
 
 /// `exists` counts the links between two rows by walking along every one of them, 8 bytes each. Doing it again for the next post
 /// has to be charged for that again, at one unit for every 1,024 bytes compared.
-test "walking the same links again for each row is charged each time" {
+test "shortcuts: walking the same links again for each row is charged each time" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let links: u64 = 1_024
         let costs: Vec<u64> = []
@@ -45,7 +45,7 @@ test "walking the same links again for each row is charged each time" {
 
 /// `author.name = 'Ann'` and `not (author.name != 'Ann')` keep the same rows here. Only the first can start from Person. That's meant to save
 /// work, so it can't be allowed to cost far more than the index that was there all along.
-test "starting from another table never costs far more than the index it replaces" {
+test "shortcuts: starting from another table never costs far more than the index it replaces" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table Person (name text); create index on Person (name); create table Post (n int, tag text, author references Person inverse posts); create index on Post (tag); create index on Post (n);
             insert into Person set id = '${uid(1).text()}', name = 'Ann'; insert into Person set id = '${uid(2).text()}', name = 'Bo'")?

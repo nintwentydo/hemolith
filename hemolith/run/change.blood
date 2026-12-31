@@ -165,7 +165,7 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
     look_up_ones(p, mut r, s.ones)?
     let turns = first_turn(p, mut r, s.body)
     let result = try new_rows(p, mut r, s, t)
-    while another_turn(mut r, mut turns, result.is_err()) { result = try new_rows(p, mut r, s, t) }
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try new_rows(p, mut r, s, t) }
     let Matched { numbers, ids, bytes, ends, why } = result?
     check_one(mut r, s.one, numbers.len(), "update", t.name, s.at)?
     raise(mut r, move why)?
@@ -247,7 +247,7 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     look_up_ones(p, mut r, s.ones)?
     let turns = first_turn(p, mut r, s.body)
     let result = try numbers_found(p, mut r, s.body)
-    while another_turn(mut r, mut turns, result.is_err()) { result = try numbers_found(p, mut r, s.body) }
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try numbers_found(p, mut r, s.body) }
     let numbers = result?
     check_one(mut r, s.one, numbers.len(), "delete", table_name(schema, s.table), s.at)?
     if numbers.is_empty() { return 0 }

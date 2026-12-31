@@ -8,11 +8,12 @@ priv fn small_answer(p: Plan, mut r: Runner, number: u32, node: Node) -> Cell ne
     let s: view Small = p.smalls[number.to_u64()]
     let turns = first_turn(p, mut r, s.body)
     let result = try small_once(p, mut r, s, node.at)
-    while another_turn(mut r, mut turns, result.is_err()) { result = try small_once(p, mut r, s, node.at) }
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try small_once(p, mut r, s, node.at) }
     let found = result?
     if fixed {
         let kept = keep(p, mut r, found, .Known)?
         r.known[number.to_u64()] = .Some(kept)
+        r.known_order.push(number)
         return kept
     }
     found

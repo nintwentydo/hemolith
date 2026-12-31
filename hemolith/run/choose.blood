@@ -179,6 +179,11 @@ priv fn clue(p: Plan, level: u32, op: hemolith.query.CompareOp, field: u32, valu
         .Own { level: l, field: f } if l == level => .Some(Clue { field: f, op, value }),
         .OwnId(l) if l == level => .Some(Clue { field: NOTHING, op, value }),
         .Row(l) if l == level => .Some(Clue { field: NOTHING, op, value }),
+        // `author.id = $x` says the same as `author = $x`. After a change it isn't safe to use, because then it says so if the row is gone.
+        .ThroughId(base) if op is .Equal => {
+            let .Own { level: l, field: f } = p.nodes[base.to_u64()].op else { return .None }
+            if l == level && points_one_way(p, f) { .Some(Clue { field: f, op, value }) } else { .None }
+        },
         _ => .None,
     }
 }

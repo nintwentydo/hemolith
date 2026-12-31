@@ -66,6 +66,15 @@ pub fn check_warily(request: hemolith.query.Request, text: [u8], known: view Str
     ready
 }
 
+/// [[check]], for a request that sticks to every shortcut, however slow it turns out to be. Otherwise the plain way soon wins on a small
+/// table, and a test never sees what the shortcut would have said. The answers have to be the same.
+pub fn check_stubbornly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
+    let effort: u64 = 0
+    let ready = check_as(request, text, known, params, now, true, may, mut effort)?
+    ready.allowed = .OnlyByLead
+    ready
+}
+
 /// Allows everything, for when nobody's logged in, such as in a test.
 pub fn anything(_: Need) -> bool { true }
 
