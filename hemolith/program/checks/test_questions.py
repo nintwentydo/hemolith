@@ -74,6 +74,32 @@ class Ends(unittest.TestCase):
                 self.assertEqual(answer(text), "")
                 self.assertIn("Knows should have a new row", answer(text, turned))
 
+    def test_two_links_that_only_differ_in_their_ends_need_ids(self):
+        """Both can come back the same way round, in any order. The runner would pair them up as it likes, and once the link stops going both
+        ways, a right answer could look wrong."""
+        def alike(message, reply):
+            for row in reply.get("tables", {}).get("Knows", ()):
+                if not dropped:
+                    row["a"], row["b"] = sorted((row["a"], row["b"]))
+            for rows in reply.get("tables", {}).values():
+                rows.reverse()
+            dropped.extend(["drop"] * ("drop between" in str(message.get("ask"))))
+            return reply
+
+        def text(*ids):
+            links = [(ids[:1], 2, 1), (ids[1:], 1, 2)]
+            asked = ";\n".join(f"insert into Knows set {''.join(f"id = '{i}', " for i in id)}a = one(Shop where n = {a}), b = one(Shop where n = {b})" for id, a, b in links)
+            rows = "".join(f"+ Knows {json.dumps({**{'id': i for i in id}, 'a': '@' + ' pq'[a], 'b': '@' + ' pq'[b]})}\n" for id, a, b in links)
+            return f"{asked}\n--- changed 2\n--- after\n{rows}--- ask\nalter table Knows drop between a and b\n--- changed 0\n--- after\n"
+        for ids in ((), ("019b0000-0000-7000-8000-000000000001", "019b0000-0000-7000-8000-000000000002"), ("019b0000-0000-7000-8000-000000000001",)):
+            for change in (lambda _, reply: reply, alike):
+                dropped = []
+                with self.subTest(ids=ids, change=change.__name__):
+                    found = answer(text(*ids), change)
+                    self.assertIn("give them IDs", found) if not ids else self.assertEqual(found, "")
+        dropped = []
+        self.assertEqual(answer(text().split("--- ask")[0], alike), "")     # They're no trouble while the link goes both ways.
+
     def test_they_stop_counting_once_it_goes_both_ways_again(self):
         text = f"alter table Knows drop between a and b;\nalter table Knows add between a and b;\n{self.LINK}\n--- changed 1\n--- after\n{self.NEW}"
         self.assertEqual(answer(text, turned), "")

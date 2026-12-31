@@ -33,7 +33,7 @@ class Step:
     exact: str | None = None            # the program's own code for that, if only one is right
     mentions: list = field(default_factory=list)
     blockers: list = field(default_factory=list)
-    misfits: dict | None = None         # empty if the reply mustn't have any
+    misfits: dict | None = None         # if there are none, the reply mustn't have any
     changed: int | None = None
     after: list | None = None
     sql: dict = field(default_factory=dict)

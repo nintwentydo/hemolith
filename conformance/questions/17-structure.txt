@@ -705,6 +705,7 @@ alter table Shop rename to Shop
 alter table Shop rename column name to name, rename column a to a;
 insert into Shop set name = 't', a = 0
 --- refuse check_failed
+misfits none
 --- ask
 alter table Shop rename column a to a, rename to Shop, rename column a to a
 --- changed 0
@@ -1990,7 +1991,7 @@ alter table Item alter column n set inverse things
 # Choices
 
 === A new choice goes last
-why: A sorts after b and a because it was added last. By letter it would come before both. Adding one that's there is refused, even though nothing uses it.
+why: A sorts after b and a because it was added last. By letter it would come before both. Adding one that's there is refused.
 reading: new-choice-last
 --- schema
 create table Item (n int, s enum('b', 'a'))
@@ -2584,6 +2585,7 @@ misfits Item 1 @x+019b0000-0000-7000-8000-0000000000bb
 alter table Item add unique (c);
 insert into Item set n = 2, c = 5
 --- refuse unique_clash
+misfits none
 --- ask
 insert into Item set n = 2, c = 5;
 delete from Item where n = 1;
@@ -2662,6 +2664,7 @@ alter table Item add constraint once unique (a);
 insert into Item set a = 1, b = 1;
 insert into Item set a = 1, b = 2
 --- refuse unique_clash
+misfits none
 --- ask
 delete from Item where true;
 alter table Item add constraint once unique (a), drop constraint once;
@@ -2730,6 +2733,7 @@ x [1, 2]
 alter table Item add constraint pair unique (a, b), rename column a to c;
 insert into Item set c = 1, b = 2
 --- refuse unique_clash
+misfits none
 --- ask
 alter table Item add constraint pair unique (a, b), rename column a to c, drop constraint pair;
 insert into Item set c = 1, b = 2
@@ -2854,6 +2858,7 @@ misfits Item 1 019b0000-0000-7000-8000-0000000000bb
 alter table Item add check (c > 0);
 insert into Item set n = 2, c = -5
 --- refuse check_failed
+misfits none
 
 === A check can go by its words or by its name
 why: Spaces, and brackets that change nothing, don't make another check. Once each is gone, a value it stopped can be saved.
@@ -3839,6 +3844,7 @@ create index named on Thing (size);
 insert into Thing set n = 2;
 insert into Thing set n = 1
 --- refuse unique_clash
+misfits none
 --- ask
 create type Size as enum ('one');
 create table Thing (s Size);
@@ -4508,6 +4514,7 @@ update Item set at = one(Bin where n = 2) where n = 2
 update Item set s = 'a' where n = 2;
 alter table Item alter column s type enum('a', 'b', 'c', 'd')
 --- refuse unique_clash
+misfits none
 
 === A new type that writes the rows again looks for clashes first
 why: These also put the clash right before the request ends. But b now comes before a, so every row has to be written again, and that builds the unique rule again while both rows have a. An enum type with a name always means writing the rows again, even with the same choices. Without a clash, both are fine.
@@ -4699,6 +4706,7 @@ alter table Item add check (n < 9);
 insert into Item set n = 0;
 create table Other (n int)
 --- refuse check_failed
+misfits none
 
 === A check is read once the list ends
 why: a < b would compare a float with an int after the first change, and that makes no sense. After the second it does. A new check can name a field that comes later in the list, and one that the list drops again is never read. A read ends the list, so the check has to make sense by then. The rows are still asked: g is 1 in x.
@@ -5000,10 +5008,12 @@ drop index on Item (m);
 alter table Item add unique (n, m), drop unique (m, n), add check (n > 0), drop check (n > 0);
 insert into Item set n = 1, m = 1
 --- refuse unique_clash
+misfits none
 --- ask
 alter table Item add check (n > 0), drop check (n > 0);
 insert into Item set n = 0, m = 1
 --- refuse check_failed
+misfits none
 --- ask
 alter table Item add unique (m), add unique (m), drop unique (m)
 --- refuse unique_clash

@@ -201,14 +201,14 @@ The parts, in the order they happen:
 | `--- answer` | The headings and types as one JSON object, then one JSON array per row. The rows are in order. |
 | `--- answer any order` | The same, but the rows can come in any order |
 | `--- answer tied` | The same, with blank lines between groups of rows that tie. Order only matters between groups. Start a group with `take 2` if a limit keeps only two of its rows. |
-| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. `misfits Item 2 @i1 @i3` checks which saved rows don't fit a structure change, and a unique rule's are pairs: `misfits Item 1 @i1+@i2`. `misfits none` says no row is to blame, so the reply can't have any. |
+| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. `misfits Item 2 @i1 @i3` checks which saved rows don't fit a structure change, and a unique rule's are pairs: `misfits Item 1 @i1+@i2`. Without such a line the reply can't have any, because no saved row is to blame. `misfits none` says so where that's the point. |
 | `--- changed 1` | How many rows changed. **Required after any change.** On its own, with no `answer`, it means the request ended in a change. |
 | `--- after` | What's different now, compared with just before the request. **Required after any change.** |
 | `--- sql` | The same question for SQLite and Postgres. `--- sqlite` or `--- postgres` is for one of them. |
 
 A row in `after` starts with `+` for a new row, `-` for one that's gone, or `~` for one that's changed. The runner compares the whole database, so anything you don't list has to be the same as before. After a refusal or a plain read, nothing may change at all, and you don't have to say so.
 
-- **A new row** can have a label, as in `+ Warehouse F {"name": "F"}`. Then `"@F"` works in the same part and in later asks of that question. The runner finds the row by its fields and ignores its ID, unless the line gives an `id`. A field you leave out has to be missing.
+- **A new row** can have a label, as in `+ Warehouse F {"name": "F"}`. Then `"@F"` works in the same part and in later asks of that question. The runner finds the row by its fields and ignores its ID, unless the line gives an `id`. A field you leave out has to be missing. If two new links go both ways and only differ in which end comes first, nobody can tell them apart over HTTP. So give them IDs if a later request makes them go one way.
 - **A new table** is listed as `+ table Thing`, and its rows as usual. A new table that isn't listed is a failure, and so is one left behind after a refusal, even if it's empty.
 
 - **A changed table** gets a line of its own, as the next section says.

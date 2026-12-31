@@ -38,6 +38,7 @@ class Expected:
         self.labels = dict(data.labels)
         self.tables = {name: {row["id"]: row for row in rows} for name, rows in data.rows.items()}
         self.used = {name: set(rows) for name, rows in self.tables.items()}
+        self.alike = set()      # The new two-way links that only differ from another in which end comes first.
 
     def said(self, id):
         """An ID as its label, if it has one."""
@@ -52,10 +53,20 @@ class Expected:
                 self.data.stored(value, fields[name].type, "--- after", self.labels, pending)
                 for name, value in given.items()}
 
+    def swapped(self, table, row):
+        """A two-way link's row the other way round."""
+        ends = self.schema.tables[table].ends if table in self.schema.tables else None
+        return row | {ends.a: row[ends.b], ends.b: row[ends.a]} if ends and ends.both_ways else None
+
     def follow(self, step, actual):
         """Applies --- after. New rows take their IDs from the dump, if one there matches them."""
         after.follow([line for sign, line, _, _ in step.after or () if sign == "table"], self.schema, self.tables, self.used,
                      self.labels, step.ask, step.there)
+        for name, rows in self.tables.items():
+            ends = self.schema.tables[name].ends
+            if self.alike & set(rows) and not (ends and ends.both_ways):
+                raise BadQuestion(f"Two {name} rows only differed in which end came first, and now that counts. Over HTTP nobody could tell which "
+                                  "was which until now, so give them IDs in the request that adds them, and in its --- after.")
         before = {name: set(rows) for name, rows in self.tables.items()}
         for sign, table, label, given in step.after or ():
             if sign in "-~":
@@ -88,6 +99,8 @@ class Expected:
             near = [r for r in fresh.get(table, ())]
             said = json.dumps(near[0], ensure_ascii=False) if near else "nothing new"
             raise Wrong(f"{table} should have a new row {plain(row)}, and it has {said}.")
+        self.alike |= {row["id"] for (table, _, new), row in found if "id" not in new
+                       and any(name == table and other == self.swapped(table, new) != new for name, _, other in wanted)}
         for (table, label, _), row in found:
             self.tables[table][row["id"]] = row
             self.used[table].add(row["id"])
@@ -202,7 +215,7 @@ def check_reply(step, reply, expected, codes):
                     map(str, map(key_of, step.blockers))):
                 wanted = ", ".join(f"{b['table']}.{b['field']} {b['count']}" for b in step.blockers)
                 raise Wrong(f"The blockers should be {wanted}, and they are {json.dumps(found)}.")
-        if step.misfits == {} and error.get("misfits") is not None:
+        if not step.misfits and error.get("misfits") is not None:
             raise Wrong(f"No row is to blame, so the reply shouldn't have misfits. It has {json.dumps(error['misfits'])}.")
         if step.misfits and key_of(relabel(step.misfits, expected.labels)) != key_of(error.get("misfits")):
             raise Wrong(f"The rows that don't fit should be {json.dumps(relabel(step.misfits, expected.labels))}, and they are "

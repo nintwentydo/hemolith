@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from conformance import after, run
-from conformance.reader import BadQuestion, Reader
+from conformance.reader import BadQuestion, Codes, Reader
 from conformance.reference.serve import Server
 from conformance.targets import Program
 from conformance.tests.test_meddling import harmless, meddle, places
@@ -197,6 +197,18 @@ class After(unittest.TestCase):
         found = {"table": "Item", "count": 1, "first": [START]}
         self.assertIn("No row is to blame", outcome(default, Reference(lambda m, r: {"error": {**r["error"], "misfits": found}} if "error" in r else r)))
         self.fails(ask + "misfits Item 1 @y", "they are null", Reference(lambda m, r: {"error": {"code": "does_not_fit"}} if "error" in r else r))
+
+    def test_no_refusal_can_blame_a_row_that_its_question_does_not_name(self):
+        """An insert that breaks a new rule isn't about the rows that are saved, and the clash of two rows can wait until the request ends. A
+        program that looks too early would name those rows."""
+        questions, _ = Reader(run.HERE).read_all()
+        steps = [step for q in questions if q.file == "17-structure.txt" for step in q.steps if step.code and not step.misfits]
+        self.assertGreater(len(steps), 300)
+        for step in steps:
+            error = {"code": step.code, "message": " ".join(step.mentions), "blockers": step.blockers}
+            run.check_reply(step, {"error": error}, None, Codes())
+            with self.subTest(step.ask), self.assertRaisesRegex(run.Wrong, "No row is to blame"):
+                run.check_reply(step, {"error": {**error, "misfits": {"table": "Item", "count": 1, "first": ["019b"]}}}, None, Codes())
 
 
 class Meddling(unittest.TestCase):
