@@ -49,6 +49,7 @@ NUMBERS = itertools.count()  # so that containers started side by side never sha
 LONGEST_TURN = 290  # seconds. The lock may be held for five minutes at most
 HUNG = 3  # how the driver ends when the server has stopped answering
 START_SECONDS = 180  # the longest a server may take to start
+LOAD_TRIES = 3  # how often one run tries a load that can carry on
 NOTE_SECONDS = 20  # how often a load writes down how long it has taken, so that a power cut doesn't make it look shorter
 CARRY_ON_START_SECONDS = 3600  # and after a load was cut off, when it first has to go through its log. Giving up would throw away hours of loading
 QUIET_SECONDS = 300  # the longest it may leave every request without an answer, while it's loaded or asked every question
@@ -657,17 +658,28 @@ class Bench:
         return (asked.stdout.strip().splitlines() + asked.stderr.strip().splitlines() or ["it said nothing"])[0].strip()[:300]
 
     def load_one(self, db):
-        """Load a database, or carry on with a load that was cut off. If that doesn't work, start once more from nothing."""
+        """Load a database, or carry on with a load that was cut off, in this run or an earlier one. It only starts over if the server can't use
+        what's there. If it failed for another reason, that would throw away hours of loading."""
         partly = os.path.join(self.home, db["name"], "partly.json")
-        old = read_json(partly) if os.path.exists(partly) else {}
-        if db.get("resumes") and not self.args.again and os.path.isdir(self.base(db)) and old.get("depends_on") == self.depends_on("load", db):
+
+        def cut_off():
+            old = read_json(partly) if os.path.exists(partly) else {}
+            return old if db.get("resumes") and os.path.isdir(self.base(db)) and old.get("depends_on") == self.depends_on("load", db) else None
+
+        old = None if self.args.again else cut_off()
+        for left in reversed(range(LOAD_TRIES)):
             try:
                 return self.load_now(db, partly, old)
             except (Exception, SystemExit) as e:
-                if trouble_of(e).kind == "wasn't tried":
-                    raise  # that says nothing about what's loaded so far
-                say(f"{self.size}, {db['name']}: carrying on didn't work, so it's loaded from the start. It {trouble_of(e).kind}. {trouble_of(e).why}")
-        self.load_now(db, partly, None)
+                t, tried, old = trouble_of(e), old, cut_off()
+                if t.kind == "wasn't tried" or not left:
+                    raise
+                if t.kind == "never started" and tried and old and not self.why_not_even_empty(db):
+                    old = None  # it works, but not with these files
+                elif not old and not (tried and t.kind == "has the wrong rows"):
+                    raise
+                say(f"{self.size}, {db['name']}: the load was cut off. It {t.kind}. {t.why}. "
+                    + ("Carrying on with what's loaded so far" if old else "This server can't use what's there, so it's loaded from the start"))
 
     def load_now(self, db, partly, old):
         """`old` is what's known about the load to carry on with, if there's one."""

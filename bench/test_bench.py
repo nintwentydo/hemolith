@@ -769,8 +769,9 @@ class Failures(unittest.TestCase):
                 if ends and (e := ends.pop(0)):
                     raise e
                 return ""
-            return json.dumps({"orders": 5})
+            return json.dumps(sums.pop(0) if sums else {"orders": 5})
 
+        sums = []
         b.drive = drive
         stop = lambda: bench.Stopped("told to stop")
         ends[:] = [stop(), stop(), None]
@@ -789,7 +790,8 @@ class Failures(unittest.TestCase):
         went.clear()
         b.load_one(db)  # nothing is left to carry on with
         self.assertEqual(went, ["prepare", "from the start"])
-        # One that can't carry on starts once more from nothing. And one that rests on other data never carries on.
+        # A server that starts, but not with these files, loads them once more from nothing. And one that rests on other data never carries on.
+        b.why_not_even_empty = lambda db: None
         went.clear()
         ends[:] = [stop(), bench.Trouble("never started", "other format"), None]
         self.assertRaises(bench.Stopped, b.load_one, db)
@@ -797,6 +799,35 @@ class Failures(unittest.TestCase):
         self.assertEqual(went, ["prepare", "from the start", "carry on", "prepare", "from the start"])
         self.assertFalse(os.path.exists(os.path.join(b.base(db), "carry on")))
         self.assertEqual(b.marker("load", "a")["result"]["goes"], 1)
+        # A server that dies says nothing about what's loaded so far, whether that's in the first go or a later one.
+        for kind in ("stopped by itself", "stopped answering", "failed"):
+            went.clear()
+            ends[:] = [bench.Trouble(kind, "exit code 137"), bench.Trouble(kind, "exit code 137"), None]
+            b.load_one(db)
+            self.assertEqual(went, ["prepare", "from the start", "carry on", "carry on"])
+            self.assertEqual(b.marker("load", "a")["result"]["goes"], 3)
+        # But it doesn't go on for ever, and what's there stays for the next run. The same goes for a server that doesn't work at all.
+        for trouble, even_empty in ((bench.Trouble("stopped by itself", "exit code 137"), None), (bench.Trouble("never started", "exit code 1"), bench.Trouble("never started", "exit code 1"))):
+            went.clear()
+            b.why_not_even_empty = lambda db: even_empty
+            ends[:] = [stop()] + [trouble] * bench.LOAD_TRIES
+            self.assertRaises(bench.Stopped, b.load_one, db)
+            self.assertRaises(bench.Trouble, b.load_one, db)
+            self.assertEqual(went, ["prepare", "from the start"] + ["carry on"] * bench.LOAD_TRIES)
+            self.assertTrue(os.path.exists(os.path.join(b.base(db), "from the start")))
+            os.unlink(partly)
+        # Carrying on from wrong rows gives wrong rows again, so that starts over. If they're wrong from the start, that's a failure.
+        went.clear()
+        sums = [{"orders": 4}, {"orders": 5}]
+        ends[:] = [stop()]
+        self.assertRaises(bench.Stopped, b.load_one, db)
+        b.load_one(db)
+        self.assertEqual(went, ["prepare", "from the start", "carry on", "prepare", "from the start"])
+        went.clear()
+        sums = [{"orders": 4}]
+        with self.assertRaisesRegex(bench.Trouble, "wrong rows"):
+            b.load_one(db)
+        self.assertEqual(went, ["prepare", "from the start"])
         # If it couldn't even be tried, because another run has the container, what's loaded so far stays.
         went.clear()
         ends[:] = [stop(), bench.Trouble("wasn't tried", "another run is using it")]

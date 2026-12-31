@@ -37,13 +37,21 @@ func init() {
 		Entrypoint: "/program",
 		// 2 GB of the 3 GB for pages, as Hemolith keeps its own instead of leaving it to Linux. The other limits only make room for adding
 		// everything up after a run, which goes through every row in one request.
-		Args:      []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "log_mb=64", "work=1000000000", "memory_mb=512", "rows=100000000"},
+		//
+		// Why 256 MB of log is in the notes below. A bigger log doesn't help, because after about 600 MB the 2 GB of memory is full of changed
+		// pages. It does make a start after a crash slower: that goes through all of the log, at about 15 seconds of processor time for each 100 MB.
+		Args:      []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "log_mb=256", "work=1000000000", "memory_mb=512", "rows=100000000"},
 		LoadFiles: []string{"schema.txt"},
 		// Files here, and not folders as in the others. The server keeps its users in a database of its own.
 		LogDirs:   []string{"server/databases/*/log?", "server/users/log?"},
 		Cannot:    map[string]string{"filtered_route": "a search can't leave out links yet"},
 		Isolation: "serialisable (the only one it has)",
-		Notes: []string{"Each request goes over HTTP, as JSON, with a password.", "It has no way to turn saving off, so the safety check can't be shown one that does.",
+		Notes: []string{"Each request goes over HTTP, as JSON, with a password.",
+			"It clears its log at 256 MB (`log_mb`). **That isn't its default, which is 64.** Postgres has 8 GB here (`max_wal_size`). We loaded further from a " +
+				"copy with 18.5 million rows, two servers side by side for five minutes: 64 MB saved 0.73 million rows and 1,024 MB saved 2.30 million. " +
+				"In a second pair, 256 MB saved 3.39 million and 4,096 MB saved 3.34 million. The disk was much busier during the first pair, so the " +
+				"two pairs can't be compared with each other.",
+			"It has no way to turn saving off, so the safety check can't be shown one that does.",
 			"`friend_feed` is one request for the 10 newest posts of each friend. The client then picks the 10 newest of them all, and that's in the time."},
 	}, openHemolith)
 }

@@ -38,8 +38,8 @@ format has changed, or a sum is off, they're loaded again.
 A server that doesn't start even with nothing in it is broken, so then the files stay.
 
 **A Hemolith load that's cut off carries on** where it stopped the next time, even with another build. The page says how many goes it took, and
-which builds did it. Every row is added up at the end, as always. If the server can't use what's there, it starts again from nothing. The others load
-fast enough to start again.
+which builds did it. If the server dies on the way, the same run carries on up to twice. Every row is added up at the end, as always. It only starts
+again from nothing if the server can't use what's there, or a sum is off. The others load fast enough to start again.
 
 **Then Hemolith's log is cleared.** Stopping its server leaves the log as it is, and every start goes through it again. Postgres clears its log by
 itself when it stops. So after a load the runner starts Hemolith once more, which clears the log, and then again to see how long a start takes. The page
@@ -145,6 +145,8 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 - **Hemolith's `friend_feed`** is one request for the newest posts of each friend, and the client picks the newest of them all. Asked for those
   directly, Hemolith reads every post there is, and takes seconds. `--opt feed=plain` times it that way.
 - **Hemolith can't do `filtered_route` yet.** A search for the shortest route can't leave out some of the links, so the results say it wasn't asked.
+- **Hemolith clears its log at 256 MB** (`log_mb`), where the usual is 64. Postgres gets 8 GB here. `--opt log_mb=64 --tag +log64` times Hemolith with
+  the usual size, in a row of its own.
 - **SQLite's writers** queue on a lock in the client, in order. Without it they'd sleep and try again.
 
 ### What we tried
