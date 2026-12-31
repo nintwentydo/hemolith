@@ -181,7 +181,7 @@ priv fn serve(folder: str)
             fail Failed { text: why.message.clone() }
         },
     }
-    // Before any database is opened. A cache can take all its memory as it opens, so if there isn't enough, Linux may stop the server in the
+    // Before any database is opened. Playing back the logs fills the caches, so if there isn't enough memory, Linux may stop the server in the
     // middle of that, and this is the only thing that says why.
     if shared.with({ e => e.warning() }) is .Some(text) { hemolith.server.say_last("Warning: $text") }
     let served: Option<str> = .None

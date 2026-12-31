@@ -6,7 +6,7 @@
 It needs systemd, which has to let whoever runs this start something with `systemd-run --user`.
 
   seen      The limit can be on the server's own group of programs or on one around it. The server has to know of it either way. It warns
-            that its caches could take more, and it does that before it opens any database, because Linux may stop it straight after that.
+            that its caches could take more, and it does that before it opens any database, because Linux may stop it while it opens them.
             It refuses to open a database with a cache that can't fit at all.
   reached   Clients ask for more than fits while others write. Linux then stops the server at once, as `kill -9` does. After the next
             start, every write that was answered as saved is there once, and every other one is there once or not at all.
