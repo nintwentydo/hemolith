@@ -21,12 +21,52 @@ python3 bench/bench.py all --size small --preset first   # shorter runs, one siz
 python3 bench/bench.py compare RESULTS_FOLDER ANOTHER_FOLDER
 ```
 
-`all` builds the client, then starts with the tiny data, where it checks every answer and plants mistakes to prove that the checks work. Then for
-each size it makes the data, loads it, checks every answer, counts flushes and times everything. Last, it writes the results page.
+`all` builds the client and Hemolith's server, then starts with the tiny data, where it checks every answer and plants mistakes to prove that the
+checks work. Then it takes one size at a time: it makes the data, loads it, checks every answer, counts flushes and times everything. It writes the
+results page again after each step.
 
 Each step also runs alone: `build`, `gen`, `answers`, `load`, `check`, `safety`, `clone-test`, `plant`, `time` and `report`. Finished steps are
-skipped, so an interrupted run picks up where it stopped. A step runs again if something it rests on has changed, such as the data, the settings
-or the preset, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
+skipped, so an interrupted run picks up where it stopped. A step runs again if something it rests on has changed, such as the data, the settings,
+the preset or Hemolith's server, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
+
+**A new Hemolith server doesn't load its data again.** It's checked and timed again, but with the files that an older one loaded, and the results say
+which build that was. If the files' format has changed, the new server refuses them, and `load --db hemolith --again` is what's needed.
+
+**To see that everything works,** `all --size tiny --preset try --no-lock` does every step in minutes. Its page starts by saying that nobody should
+use its figures.
+
+### A run that nobody watches
+
+- **It says what it's doing.** Each line has the time in UTC. `=== part 4 of 16` says how far it is, and a line comes every five minutes even if a step has nothing to say.
+- **It checks the disk first.** It stops at once if there might not be enough space.
+- **One database that fails doesn't stop the others.** See below.
+- **It ends with `ALL DONE`,** and with exit code 1 if anything failed.
+- **Nothing it does alone is limited by guesswork, but nothing can hang for ever either.** Every command has a limit far above what it has ever needed.
+
+### When something goes wrong
+
+A failure is written down as what it is, and the rest goes on: it **never started**, **stopped by itself**, **stopped answering**, **gave a wrong
+answer**, **couldn't do everything**, **has the wrong rows** or **didn't flush every commit**. The page lists them at the top. Starting the same
+command again tries only what's missing.
+
+A failure also decides which figures can be shown. These are void, whatever their own run looked like:
+
+- every figure of a database that gave a wrong answer when it was checked, on that size
+- figures of a database whose answers weren't checked, or were checked with another build or other settings
+- figures for a workload that the database couldn't answer every question of
+- write figures, if we couldn't show that every commit was flushed
+- figures from another build of the server than the newest ones
+
+A workload that fails while it shares a server with others is tried once more by itself, so one bad workload can't take good ones with it. A server that
+doesn't start three times in a row isn't tried again on that size.
+
+`trouble.py` proves all this. It makes a real server die, hang, never start and give a wrong answer, cuts a whole run off, and looks at the results:
+
+```sh
+python3 bench/bench.py all --size tiny --preset try --no-lock --work WORK --data DATA    # something to start from
+python3 bench/trouble.py --base WORK --data DATA --work FOLDER
+```
+
 `--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run. Don't time writes in two runs at once. One would be
 flushing to the disk while the other was being timed.
 
@@ -66,6 +106,8 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 - **Same start.** Each write workload starts from a new copy of the same loaded database. On small it's a full copy. On large that would take too
   long, so the data files are clones, and only the log files are really copied. The first write to a cloned block is slower. `clone-test` measures
   how much that matters, and it has to run on a quiet disk before anyone relies on the large write figures.
+- **Cores of their own.** `--server-cores` and `--client-cores` are only used while something is timed, and one database runs at a time. Making
+  data, loading and marking use `--work-cores`, and warming up uses `--quiet-sets`. If the client has too few cores, the results say it was the limit.
 - **Tuned.** Each database is set up the way its own documentation advises. What we tried is below. Neo4j keeps the settings its image comes with,
   and ours are added at the end. The settings and Java options in the results are read back from the running server.
 - **Warmed up.** Before any timing, each workload runs with 32 clients until requests stop getting cheaper. We compare the processor time and the disk
@@ -138,7 +180,8 @@ in the other two sizes to test anything, so `all` checks tiny first, and the ora
 - The 95th percentile needs at least 200 requests, and the 99th needs 1,000. Otherwise there's a dash.
 - **Timed out** requests are failures and are always shown.
 - **Client was the limit** means the client used over 80% of its cores, so the database could have gone faster.
-- **Void** means don't use the number.
+- **Void** means don't use the number. The note says why.
+- **Memory, after timing** is what Linux counted for each database. "Its own" leaves out files that Linux keeps in memory for it.
 - **Still speeding up** means requests were still getting cheaper when timing began, so the real speed is probably higher. For writes, it can also
   mean the disk got faster or slower.
 - **Other programs took** some of the timing cores means the number may be too low.

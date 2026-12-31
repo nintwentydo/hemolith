@@ -33,6 +33,8 @@ SETTINGS = os.path.join(HERE, "settings")
 TOOLS = "baselines-tools"
 MEMORY = 3 << 30
 PRESETS = {
+    # Only to see that everything works, in minutes. The results say that nobody should use its figures.
+    "try": {"repeats": 1, "seconds": 0.5, "warm": 0.2, "settle": 5.0},
     # The warm-up here comes after settling, so it only has to wake things up on the timing cores.
     # Settling stops as soon as requests stop getting cheaper. The most is there for Neo4j on a crowded machine.
     "first": {"repeats": 3, "seconds": 3.0, "warm": 1.0, "settle": 240.0},
@@ -45,10 +47,51 @@ SIZES = ["tiny", "small", "large"]
 SEED = 20261230
 NUMBERS = itertools.count()  # so that containers started side by side never share a name
 LONGEST_TURN = 290  # seconds. The lock may be held for five minutes at most
+HUNG = 3  # how the driver ends when the server has stopped answering
+START_SECONDS = 180  # the longest a server may take to start
+QUIET_SECONDS = 300  # the longest it may leave every request without an answer, while it's loaded or asked every question
+# The most minutes one command of the driver may take, for each size. These are far more than any has needed. They're for a server that hangs in a
+# way the driver can't notice by itself.
+MOST_MINUTES = {"load": (20, 60, 360), "totals": (5, 20, 90), "changes": (5, 20, 90), "readback": (5, 20, 40), "ask": (20, 60, 180), "rules": (3, 5, 10),
+                "settings": (1, 1, 2), "commits": (5, 10, 15)}
+
+
+class Stopped(BaseException):
+    """Somebody told this run to stop. It isn't a failure of any database, so nothing may take it for one."""
+
+
+class Trouble(SystemExit):
+    """A step failed. `kind` says how, in words that go in the results."""
+
+    def __init__(self, kind, why=""):
+        super().__init__(f"{kind}: {why}" if why else kind)
+        self.kind, self.why = kind, why
+
+
+class SomeFailed(SystemExit):
+    """One or more databases failed a step. Each has been written down already, and the others are done."""
+
+
+def trouble_of(e):
+    """Any failure, as a Trouble."""
+    if isinstance(e, Trouble):
+        return e
+    if isinstance(e, subprocess.TimeoutExpired):
+        return Trouble("stopped answering", f"gave up after {e.timeout / 60:.0f} minutes")
+    if isinstance(e, subprocess.CalledProcessError):
+        words = [w for w in map(str, e.cmd) if w] if isinstance(e.cmd, (list, tuple)) else [str(e.cmd)]
+        return Trouble("stopped answering" if e.returncode == HUNG else "failed", f"exit code {e.returncode} from {os.path.basename(words[0])} {' '.join(words[-6:])}"[:300])
+    if isinstance(e, SystemExit):
+        return Trouble("failed", str(e))
+    return Trouble("failed", f"{type(e).__name__}: {e}")
 
 
 def say(text):
-    print(f"{datetime.datetime.now(datetime.timezone.utc):%H:%M:%S} {text}", flush=True)
+    print(f"{now():%H:%M:%S} {text}", flush=True)
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def run(command, **kw):
@@ -179,6 +222,7 @@ class Bench:
         changed = self.changed(step, db)
         if changed == [] and not self.args.again:
             say(f"{what} is already done")
+            self.show_again(step, db)
             return True
         if changed:
             say(f"{what} was done before, and has to run again because this changed: {', '.join(changed)}")
@@ -187,8 +231,72 @@ class Bench:
         return False
 
     def mark(self, step, db=None, **more):
+        """A step has finished. What it found goes in the results as well, and stays here for results that are started later."""
         write_json(self.done(*([step, db["name"]] if db else [step])),
-                   {"finished": datetime.datetime.now(datetime.timezone.utc).isoformat(), "depends_on": self.depends_on(step, db)} | more)
+                   {"finished": now().isoformat(), "depends_on": self.depends_on(step, db)} | more)
+        if db and "result" in more:
+            self.show_again(step, db)
+
+    def show_again(self, step, db):
+        """Put what a finished step found in this results folder. Without it, a page made from another run's work would leave the step out."""
+        if not db:
+            return
+        kept = self.marker(step, db["name"])
+        path = os.path.join(self.raw, f"{step}-{db['name']}.json")
+        if step == "plant" and "result" in kept:
+            self.keep_planted(kept["result"]["planted"])
+        elif "result" in kept:
+            write_json(path, kept["result"] | {"finished": kept["finished"], "depends_on": kept["depends_on"]})
+        self.forget_failure(step, db)
+
+    # ------------------------------------------------------------ what went wrong
+
+    def failure_path(self, step, db=None, workload=None):
+        return os.path.join(self.raw, "-".join(filter(None, ["failed", step, db and db["name"] + (self.args.tag if workload else ""), workload])) + ".json")
+
+    def failed(self, step, db, e, workload=None):
+        """Write down that a step failed, so that the results say it, and go on."""
+        t = trouble_of(e)
+        t.why = self.without_paths(t.why)
+        what = ": ".join(filter(None, [db and db["name"], step, workload]))
+        say(f"FAILED: {self.size}, {what}. It {t.kind}. {t.why}")
+        write_json(self.failure_path(step, db, workload), {"size": self.size, "step": step, "database": db and db["name"], "label": db and db["label"],
+                                                           "workload": workload, "kind": t.kind, "why": t.why, "when": now().isoformat(timespec="seconds"),
+                                                           "program": self.program_made(db) if db else None})
+
+    def without_paths(self, text):
+        """Results get published, and nobody else needs to know where things are on this machine."""
+        for path, name in ((self.work, "WORK"), (self.args.data, "DATA"), (os.path.dirname(HERE), "REPO"), (os.path.expanduser("~"), "HOME")):
+            for form in {path, os.path.realpath(path)}:
+                text = text.replace(form, name) if len(form) > 1 else text
+        return text.replace(platform.node(), "MACHINE") if len(platform.node()) > 2 else text
+
+    def forget_failure(self, step, db=None, workload=None):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.failure_path(step, db, workload))
+
+    def for_each(self, step, dbs, job):
+        """Do a step for each database that still needs it. One that fails is written down, and doesn't hold up the others."""
+        bad = []
+        for db in dbs:
+            if self.skip(step, db):
+                continue
+            with contextlib.suppress(FileNotFoundError):  # what an older run found says nothing about this one
+                os.unlink(os.path.join(self.raw, f"{step}-{db['name']}.json"))
+            began = time.time()
+            say(f"{self.size}, {db['name']}: {step} begins")
+            try:
+                if step != "load" and db["is_database"] and self.changed("load", db) != []:
+                    raise Trouble("wasn't tried", "its data isn't loaded")
+                job(db)
+            except (Exception, SystemExit) as e:
+                self.failed(step, db, e)
+                bad.append(db["name"])
+            else:
+                self.forget_failure(step, db)
+                say(f"{self.size}, {db['name']}: {step} took {time.time() - began:.0f} s")
+        if bad:
+            raise SomeFailed(f"{step} failed for {', '.join(bad)}")
 
     # ------------------------------------------------------------ files
 
@@ -209,8 +317,16 @@ class Bench:
         os.makedirs(os.path.dirname(target), exist_ok=True)
         run(["cp", "-a", "--reflink=" + ("never" if full else "always"), source, target])
         for log in logs:
-            shutil.rmtree(os.path.join(target, log))
-            run(["cp", "-a", "--reflink=never", os.path.join(source, log), os.path.join(target, log)])
+            found = glob.glob(os.path.join(glob.escape(source), log))
+            if not found:
+                raise SystemExit(f"{source} has no log at {log}")
+            for path in found:
+                clone = os.path.join(target, os.path.relpath(path, source))
+                if os.path.isdir(path):
+                    shutil.rmtree(clone)
+                else:
+                    os.unlink(clone)
+                run(["cp", "-a", "--reflink=never", path, clone])
         run(["sync", "-f", target])
 
     @staticmethod
@@ -287,17 +403,34 @@ class Bench:
         run(command + [self.image(db)] + (db.get("args") or []) + list(extra), stdout=subprocess.DEVNULL)
         try:
             if not self.wait_until_ready(db):
-                run(["docker", "logs", "--tail", "40", self.container(db)], check=False)
-                raise SystemExit(f"{db['name']} didn't start")
-            yield Server(self.container(db))
+                raise Trouble("never started", self.how_it_ended(db) or f"it runs, but gave no answer in {START_SECONDS} s")
+            try:
+                yield Server(self.container(db))
+            except (Exception, SystemExit) as e:
+                # What the driver saw is only the result, if the server has gone.
+                if ended := self.how_it_ended(db):
+                    raise Trouble("stopped by itself", ended) from e
+                raise
+            if ended := self.how_it_ended(db):
+                raise Trouble("stopped by itself", ended)
         finally:
-            state = capture(["docker", "inspect", "-f", "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}", self.container(db)], check=False).split()
-            if state[:1] != ["true"]:
-                say(f"WARNING: {db['name']} stopped by itself (running, out of memory, exit code: {state})")
             self.stop(db)
 
+    def how_it_ended(self, db):
+        """Nothing if a server still runs. Otherwise, how it ended and the last it said."""
+        state = capture(["docker", "inspect", "-f", "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}", self.container(db)], check=False).split()
+        if state[:1] == ["true"]:
+            return None
+        if not state:
+            return "its container is gone"
+        logs = run(["docker", "logs", "--tail", "40", self.container(db)], check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+        print(logs, end="", flush=True)
+        last = [line.strip() for line in logs.splitlines() if line.strip()][-1:]
+        return (f"exit code {state[2]}" + (", because Linux killed it for going over its memory cap" if state[1] == "true" else "")
+                + (f". The last it said: {last[0][:200]}" if last else ". It said nothing"))
+
     def wait_until_ready(self, db):
-        end = time.time() + 180
+        end = time.time() + START_SECONDS
         while time.time() < end:
             c = self.driver_command(db, "wait", "-seconds", "3")
             if subprocess.run(c, stderr=subprocess.DEVNULL).returncode == 0:
@@ -308,7 +441,7 @@ class Bench:
 
     def driver_command(self, db, command, *args, data=None, cores=None, name=None, options=(), memory=MEMORY):
         """The driver runs on the host, or, for an embedded database, in a container with the same memory cap."""
-        extra = list(args)
+        extra = [*args, "-quiet", str(QUIET_SECONDS)]
         for o in options:
             extra += ["-opt", o]
         if db.get("embedded"):
@@ -326,12 +459,24 @@ class Bench:
 
     def drive(self, db, command, *args, data=None, quiet=False, options=(), cores=None, check=True, memory=MEMORY):
         c = self.driver_command(db, command, *args, data=data, options=options, cores=cores, memory=memory)
-        r = subprocess.run(c, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE if quiet else None)
+        r = self.within(db, command, c, stderr=subprocess.PIPE if quiet else None)
         if check and r.returncode:
             if quiet and r.stderr:
                 print(r.stderr, file=sys.stderr)
             raise subprocess.CalledProcessError(r.returncode, c, r.stdout)
         return r.stdout
+
+    def most_seconds(self, command):
+        return 60 * MOST_MINUTES[command][SIZES.index(self.size)]
+
+    def within(self, db, command, c, **kw):
+        """Run the driver, but never for longer than that command could need."""
+        try:
+            return subprocess.run(c, text=True, stdout=subprocess.PIPE, timeout=self.most_seconds(command), **kw)
+        except subprocess.TimeoutExpired:
+            if db.get("embedded"):  # stopping docker's own command leaves the container running
+                remove_containers(c[c.index("--name") + 1])
+            raise Trouble("stopped answering", f"`{command}` wasn't done after {self.most_seconds(command) / 60:.0f} minutes") from None
 
     # ------------------------------------------------------------ steps
 
@@ -340,22 +485,49 @@ class Bench:
         if not capture(["docker", "images", "-q", TOOLS]).strip() or self.args.again:
             say("building the tools image")
             run(["docker", "build", "-q", "-t", TOOLS, DRIVER_DIR], stdout=subprocess.DEVNULL)
-        run([os.path.join(DRIVER_DIR, "build.sh"), self.args.cache, self.bin])
+        run([os.path.join(DRIVER_DIR, "build.sh"), self.args.cache, self.bin], env=os.environ | {"CORES": self.args.work_cores})
         say("driver built")
         self._spec = None
         for db in self.databases():
             if db.get("program"):
-                if self.args.program:
-                    shutil.copy(self.args.program, self.program(db))
-                else:
-                    run(["blood", "build", db["program"], "--release", "-o", self.program(db)], cwd=os.path.dirname(HERE))
-                say(f"{db['name']} built")
+                self.build_program(db)
+
+    def build_program(self, db):
+        """Build a server from this repository, or take one that's built already. Keeps which commit it's from, for the results."""
+        path = self.program(db)
+        if self.args.program:
+            new = {"id": file_id(self.args.program), "commit": self.args.program_commit or "", "edited": False, "source": None}
+            if not (os.path.exists(path) and file_id(path) == new["id"]):  # a server that's running keeps its file, so this makes a new one
+                shutil.copy(self.args.program, path + ".part")
+                os.replace(path + ".part", path)
+        else:
+            new = source_of(os.path.dirname(HERE))
+            old = self.program_made(db) or {}
+            # A build isn't sure to give the same bytes twice, and other bytes mean that everything has to be checked and timed again.
+            if new["source"] and new["source"] == old.get("source") and not self.args.again:
+                say(f"{db['name']} is already built from this source, commit {old['commit'][:12]}")
+                return
+            run(["blood", "build", db["program"], "--release", "-o", path + ".part"], cwd=os.path.dirname(HERE))
+            os.replace(path + ".part", path)
+            new["id"] = file_id(path)
+        write_json(path + ".json", new)
+        say(f"{db['name']} built: {program_words(new)}")
+
+    def program_made(self, db):
+        """What we know about the server's program: the ID of its file, and the commit it was built from. None for a database we don't build."""
+        if not db.get("program") or not os.path.exists(self.program(db)):
+            return None
+        made = {}
+        with contextlib.suppress(FileNotFoundError, ValueError):
+            made = read_json(self.program(db) + ".json")
+        found = file_id(self.program(db))
+        return made if made.get("id") == found else {"id": found, "commit": "", "edited": False, "source": None}
 
     def gen(self):
         if self.skip("gen"):
             return
         began = time.time()
-        run(["taskset", "-c", "0-23", self.driver, "gen", "-size", self.size, "-seed", str(SEED), "-out", self.csv])
+        run(["taskset", "-c", self.args.work_cores, self.driver, "gen", "-size", self.size, "-seed", str(SEED), "-out", self.csv])
         m = read_json(os.path.join(self.csv, "manifest.json"))
         say(f"generated {self.size} in {time.time() - began:.0f} s")
         for name, f in sorted(m["files"].items()):
@@ -367,7 +539,7 @@ class Bench:
         if self.skip("answers"):
             return
         began = time.time()
-        run(["taskset", "-c", "0-23", "python3", os.path.join(HERE, "oracle.py"), "answers", "--csv", self.csv,
+        run(["taskset", "-c", self.args.work_cores, "python3", os.path.join(HERE, "oracle.py"), "answers", "--csv", self.csv,
              "--out", self.pool, "--workers", str(self.args.workers)])
         say(f"right answers worked out in {time.time() - began:.0f} s")
         files = sorted(glob.glob(os.path.join(self.pool, "*")))
@@ -387,73 +559,86 @@ class Bench:
         return folder
 
     def load(self):
-        for db in self.databases(only_real=True):
-            if self.skip("load", db):
-                continue
-            began = time.time()
-            data = self.base(db)
-            self.remove(data)
-            os.makedirs(data)
-            plain = self.plain_csv() if db.get("plain_csv") else None
-            # Loading isn't timed, so it may use more memory and cores than the measurements do.
-            for step in db.get("prepare") or []:
-                c = self.docker_args(db, data, "0-23", 5 << 30) + ["--rm", "--cpus", "8", "-v", f"{self.csv}:/csv:ro"]
-                c[c.index("--name") + 1] += f"-prepare-{self.size}"
-                if step.get("entrypoint"):
-                    c += ["--entrypoint", step["entrypoint"]]
-                log = os.path.join(self.home, db["name"], "prepare.log")
-                with open(log, "w") as f:
-                    if subprocess.run(c + [self.image(db)] + (step.get("args") or []), stdout=f, stderr=f).returncode:
-                        print(open(log).read()[-3000:], file=sys.stderr)
-                        raise SystemExit(f"{db['name']}: preparing failed")
-            if plain:
-                shutil.rmtree(plain)
-            if db.get("embedded"):
-                self.drive(db, "load", "-csv", "/csv", data=data, cores="0-23", memory=5 << 30)
-                got = json.loads(self.drive(db, "totals", data=data, cores="0-23"))
-            else:
-                loading = dict(db)
-                loading["name"] = db["name"]
-                with self.server_for_loading(loading, data):
-                    self.drive(db, "load", "-csv", self.csv, cores="0-23")
-                    got = json.loads(self.drive(db, "totals", cores="0-23"))
-            want = read_json(os.path.join(self.pool, "totals.json"))
-            if got != want:
-                raise SystemExit(f"{db['name']}: totals after loading are wrong\n got      {got}\n expected {want}")
-            size = folder_size(data)
-            logs = sum(folder_size(os.path.join(data, p)) for p in db.get("log_dirs") or [])
-            took = time.time() - began
-            say(f"{db['name']}: loaded in {took:.0f} s, {size / 1e9:.2f} GB, of which {logs / 1e9:.2f} GB is its log. Totals agree with the CSV")
-            write_json(os.path.join(self.raw, f"load-{db['name']}.json"),
-                       {"seconds": round(took), "bytes": size, "log_bytes": logs, "totals": got})
-            self.mark("load", db)
+        self.for_each("load", self.databases(only_real=True), self.load_one)
+
+    def load_one(self, db):
+        began = time.time()
+        data = self.base(db)
+        self.remove(data)
+        os.makedirs(data)
+        plain = self.plain_csv() if db.get("plain_csv") else None
+        # Loading isn't timed, so it may use more memory and cores than the measurements do.
+        for step in db.get("prepare") or []:
+            c = self.docker_args(db, data, self.args.work_cores, 5 << 30) + ["--rm", "--cpus", "8", "-v", f"{self.csv}:/csv:ro"]
+            c[c.index("--name") + 1] += f"-prepare-{self.size}"
+            if step.get("entrypoint"):
+                c += ["--entrypoint", step["entrypoint"]]
+            log = os.path.join(self.home, db["name"], "prepare.log")
+            with open(log, "w") as f:
+                try:
+                    code = subprocess.run(c + [self.image(db)] + (step.get("args") or []), stdout=f, stderr=f, timeout=self.most_seconds("load")).returncode
+                except subprocess.TimeoutExpired:
+                    remove_containers(c[c.index("--name") + 1])
+                    raise Trouble("stopped answering", "preparing it took too long") from None
+            if code:
+                said = text_of(log)[-3000:]
+                print(said, file=sys.stderr)
+                raise Trouble("never started", f"preparing it failed with exit code {code}. The last it said: {(said.strip().splitlines() or ['nothing'])[-1][:200]}")
+        if plain:
+            shutil.rmtree(plain)
+        if db.get("embedded"):
+            self.drive(db, "load", "-csv", "/csv", data=data, cores=self.args.work_cores, memory=5 << 30)
+            got = json.loads(self.drive(db, "totals", data=data, cores=self.args.work_cores))
+        else:
+            with self.server_for_loading(db, data):
+                self.drive(db, "load", "-csv", self.csv, cores=self.args.work_cores)
+                got = json.loads(self.drive(db, "totals", cores=self.args.work_cores))
+        want = read_json(os.path.join(self.pool, "totals.json"))
+        if got != want:
+            off = {k: got.get(k, 0) - want.get(k, 0) for k in sorted({*got, *want}) if got.get(k, 0) != want.get(k, 0)}
+            raise Trouble("has the wrong rows", f"totals after loading are off by {off}")
+        size = folder_size(data)
+        logs = sum(folder_size(found) for p in db.get("log_dirs") or [] for found in glob.glob(os.path.join(glob.escape(data), p)))
+        took = time.time() - began
+        say(f"{db['name']}: loaded in {took:.0f} s, {size / 1e9:.2f} GB, of which {logs / 1e9:.2f} GB is its log. Totals agree with the CSV")
+        self.mark("load", db, result={"seconds": round(took), "bytes": size, "log_bytes": logs, "totals": got, "program": self.program_made(db)})
 
     @contextlib.contextmanager
     def server_for_loading(self, db, data):
         original = self.docker_args
         self.docker_args = lambda *a, **k: original(*a, **k) + ["-v", f"{self.csv}:/csv:ro", "--cpus", "8"]
         try:
-            with self.server(db, data, "0-23", memory=5 << 30):
+            with self.server(db, data, self.args.work_cores, memory=5 << 30):
                 yield
         finally:
             self.docker_args = original
 
     def check(self):
         """Ask every question in the pool, and let the oracle mark the answers."""
-        ok = True
         self.workloads()  # refuses a name it doesn't know, before anything else can hide that
-        for db in self.databases():
-            if not self.args.workloads and self.skip("check", db):  # a check of a few workloads leaves the marker for all of them alone
-                continue
-            ok &= self.check_one(db)
-        if not ok:
-            raise SystemExit("at least one database gave a wrong answer")
+
+        def job(db):
+            if not self.check_one(db):
+                raise Trouble("gave a wrong answer", "; ".join(self.last_problems[:3]) or "the client noticed, and the marking didn't")
+
+        if not self.args.workloads:
+            self.for_each("check", self.databases(), job)
+            return
+        for db in self.databases():  # a check of a few workloads leaves the marker for all of them alone
+            job(db)
 
     def check_one(self, db, plant=None):
         out = os.path.join(self.home, db["name"], "answers")
         self.remove(out)
         os.makedirs(out)
         data = self.fresh(db, f"check-{os.getpid()}") if db["is_database"] else None
+        try:
+            return self.ask_and_mark(db, plant, out, data)
+        finally:
+            if data:
+                self.remove(data)
+
+    def ask_and_mark(self, db, plant, out, data):
         args = ["-out", self.inside(db, out), "-clients", "8"]
         # Everything, unless we were asked for a few or it can't do them all.
         only = ",".join(self.workloads(writes=False, db=db)) if db.get("cannot") else self.args.workloads
@@ -463,37 +648,51 @@ class Bench:
             args += ["-workloads", only]
         with self.server(db, data, self.args.quiet_cores):
             c = self.driver_command(db, "ask", *args, data=data, options=self.args.opt)
-            asked = subprocess.run(c, text=True, stdout=subprocess.PIPE)
+            asked = self.within(db, "ask", c, stderr=subprocess.PIPE)
             print(asked.stdout, end="")
+            print(asked.stderr, end="", file=sys.stderr, flush=True)
+            last = (asked.stderr.strip().splitlines() or ["it said nothing"])[-1][:300]
+            # An answer that's wrong is for the oracle to mark. Anything else means it didn't get through every question.
+            if asked.returncode and not re.search(r"[0-9]+ wrong answers$|couldn't be answered$", last):
+                raise Trouble("stopped answering" if asked.returncode == HUNG else "failed", last)
             rules = None
             if data and self.size != "large" and not plant and not self.args.workloads:  # the rules are the same on every size
                 rules = json.loads(self.drive(db, "rules", data=data, options=self.args.opt))
-        if data:
-            self.remove(data)
         if not db["is_database"]:
             # The stand-ins hand back the expected answers, with made-up people in the middle of each route, so the driver's word has to do.
             if asked.returncode == 0 and not self.args.workloads:
                 self.mark("check", db)
             say(f"{db['name']}: " + ("the driver was happy with every answer" if asked.returncode == 0 else f"THE DRIVER FAILED, exit code {asked.returncode}"))
             return asked.returncode == 0
-        r = subprocess.run(["taskset", "-c", "0-23", "python3", os.path.join(HERE, "oracle.py"), "compare", "--csv", self.csv,
-                            "--pool", self.pool, "--got", out, "--only", only], text=True, capture_output=True)
+        # What it couldn't do has no answers to mark. The rest still has to be right.
+        failed = dict(line.removeprefix("CAN'T ").split(": ", 1) for line in asked.stdout.splitlines() if line.startswith("CAN'T "))
+        marked = [w for w in (only or ",".join(self.workloads(writes=False, db=db))).split(",") if w not in failed]
+        r = subprocess.run(["taskset", "-c", self.args.work_cores, "python3", os.path.join(HERE, "oracle.py"), "compare", "--csv", self.csv,
+                            "--pool", self.pool, "--got", out, "--only", ",".join(marked) if failed else only], text=True, capture_output=True)
         print(r.stdout[-2500:], end="")
         self.last_problems = [line.strip() for line in r.stdout.split("\n") if "WRONG" in line]
+        if rules and rules["problems"]:
+            self.last_problems += ["an order that must be refused: " + p for p in rules["problems"]]
         if r.returncode not in (0, 1) or r.stderr:
             raise SystemExit("the oracle failed: " + r.stderr[-2000:])
-        say(f"{db['name']}: " + ("every answer is right" if r.returncode == 0 else "WRONG ANSWERS"))
+        say(f"{db['name']}: " + ("every answer is right" if r.returncode == 0 else "WRONG ANSWERS") + "".join(f". It couldn't do {w}: {why}" for w, why in failed.items()))
         if rules:
             say(f"{db['name']}: tried {rules['tried']} orders that must be refused, and "
                 + ("all were" if not rules["problems"] else "WASN'T RIGHT: " + "; ".join(rules["problems"])))
         ok = r.returncode == 0 and not (rules and rules["problems"])
-        if ok and asked.returncode:
+        if ok and asked.returncode and not failed:
             say(f"{db['name']}: the oracle found nothing wrong, but THE DRIVER FAILED, exit code {asked.returncode}")
+            self.last_problems = [f"the client says {last}, and the marking found nothing"]
             ok = False
-        if ok and not plant and not self.args.workloads:
-            write_json(os.path.join(self.raw, f"check-{db['name']}.json"),
-                       {"answers_checked": r.stdout.strip().split("\n"), "refused": rules and rules["tried"]})
-            self.mark("check", db)
+        if not plant and not self.args.workloads:
+            found = {"answers_checked": r.stdout.strip().split("\n"), "refused": rules and rules["tried"], "wrong": not ok, "failed": failed,
+                     "not_asked": db.get("cannot") or {}, "client": client_id(), "program": self.program_made(db)}
+            if ok and not failed:
+                self.mark("check", db, result=found)
+            else:  # it isn't finished, but the results need what it did find
+                write_json(os.path.join(self.raw, f"check-{db['name']}.json"), found | {"finished": now().isoformat(), "depends_on": self.depends_on("check", db)})
+        if ok and failed:
+            raise Trouble("couldn't do everything", "; ".join(f"{w}: {why}" for w, why in failed.items())[:600])
         return ok
 
     def fresh(self, db, purpose, full=False):
@@ -518,20 +717,25 @@ class Bench:
     # ------------------------------------------------------------ is saving really on?
 
     def safety(self):
-        for db in self.databases(only_real=True):
-            if self.skip("safety", db):
-                continue
-            r = self.count_flushes(db)
-            write_json(os.path.join(self.raw, f"safety-{db['name']}.json"), r)
-            say(f"{db['name']}: {r['commits']} commits, {r['flushes']} flushes ({r['calls']}). "
-                + ("Every commit was flushed" if r["ok"] else "NOT ENOUGH FLUSHES"))
-            if not r["ok"]:
-                raise SystemExit(f"{db['name']} didn't flush every commit")
-            self.mark("safety", db)
+        self.for_each("safety", self.databases(only_real=True), self.safety_one)
+
+    def safety_one(self, db):
+        r = self.count_flushes(db)
+        say(f"{db['name']}: {r['commits']} commits, {r['flushes']} flushes ({r['calls']}). "
+            + ("Every commit was flushed" if r["ok"] else "NOT ENOUGH FLUSHES"))
+        if not r["ok"]:
+            raise Trouble("didn't flush every commit", f"{r['commits']} commits, and only {r['flushes']} flushes")
+        self.mark("safety", db, result=r | {"program": self.program_made(db)})
 
     def count_flushes(self, db, unsafe=False, n=150):
         """Count the flush system calls the database makes while one client saves n of each kind of write."""
         data = self.fresh(db, f"safety-{os.getpid()}")
+        try:
+            return self.flushes_seen(db, data, unsafe, n)
+        finally:
+            self.remove(data)
+
+    def flushes_seen(self, db, data, unsafe, n):
         extra = (db.get("unsafe_args") or []) if unsafe else []
         embedded = db.get("embedded")
         options = ["synchronous=OFF"] if embedded and unsafe else []
@@ -541,7 +745,8 @@ class Bench:
             settings = json.loads(self.drive(db, "settings", data=data, options=options))
             p = subprocess.Popen(self.driver_command(db, "commits", "-n", str(n), data=data, name=name, options=options),
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            expect(p, "BEGIN")
+            guard = Guard(p, self.most_seconds("commits"), name if embedded else None)
+            expect(p, "BEGIN", guard.why)
             pids = open(os.path.join(cgroup_of(name), "cgroup.procs")).read().split()
             trace = os.path.join(self.home, db["name"], "flushes.txt")
             run(["rm", "-f", trace])
@@ -554,13 +759,13 @@ class Bench:
             wait_for_trace(pids)
             p.stdin.write("GO\n")
             p.stdin.flush()
-            expect(p, "END")
+            expect(p, "END", guard.why)
             saved = json.loads(p.stdout.readline())
+            guard.cancel()
             run(["docker", "stop", "-s", "INT", "-t", "10", strace], stdout=subprocess.DEVNULL, check=False)
             tracer.wait()
             p.stdin.close()
             p.wait()
-        self.remove(data)
         calls = {}
         # A call another thread interrupts is printed on two lines. Count the first.
         with open(trace) as f:
@@ -581,7 +786,7 @@ class Bench:
         p = PRESETS[self.args.preset]
         return len(self.counts()) * (p["warm"] + p["repeats"] * p["seconds"])
 
-    def turns(self):
+    def turns(self, dbs=None):
         """Plan the turns of the timing lock. Each is a list of (database, workloads).
 
         A turn takes every database in order, one running at a time. Each does a few workloads, and never more than one that
@@ -591,7 +796,9 @@ class Bench:
         every workload gets a server to itself.
         """
         alone, most = self.size == "large", 3  # each may use 3 GB while it waits
-        dbs = self.databases()
+        dbs = self.databases() if dbs is None else dbs
+        if not dbs:
+            return []
         room = max(1, int(min(self.args.turn, LONGEST_TURN - 15) // self.workload_seconds()))
         if self.args.no_lock:
             room = 10**6  # nothing to share, so each database does everything it can in one go
@@ -626,12 +833,54 @@ class Bench:
         return out
 
     def time(self):
-        turns = self.turns()
+        ready, missing = [], []
+        for db in self.databases():
+            for w in self.workloads(db=db):  # whatever went wrong before is being tried again
+                self.forget_failure("time", db, w)
+            if not db["is_database"] or self.changed("load", db) == []:
+                ready.append(db)
+            else:
+                missing.append(db)
+        for db in missing:
+            self.failed("time", db, Trouble("wasn't tried", "its data isn't loaded"))
+        for db in ready:
+            self.forget_failure("time", db)
+        turns = self.turns(ready)
         jobs = sum(len(ws) for t in turns for _, ws in t)
-        say(f"{jobs} workloads to time in {len(turns)} turns of the lock: about {jobs * self.workload_seconds() / 60:.0f} min measuring, and "
-            f"{len(turns) * 1.5:.0f} to {len(turns) * 4} min of copying, starting, settling and checking, plus any wait for the lock")
-        for turn in turns:
-            self.time_turn(turn)
+        say(f"{self.size}: {jobs} workloads to time in {len(turns)} turns: about {jobs * self.workload_seconds() / 60:.0f} min measuring, and "
+            f"{len(turns) * 1.5:.0f} to {len(turns) * 4} min of copying, starting, settling and checking"
+            + ("" if self.args.no_lock else ", plus any wait for the lock"))
+        bad, again, starts = {db["name"] for db in missing}, [], {}
+
+        def go(turn):
+            """Time these. A few workloads that fail together say nothing about each one, so each is tried once more by itself."""
+            turn = [(db, ws) for db, ws in turn if starts.get(db["name"], 0) < 3]
+            for r in self.time_turn(turn, keep_going=True) if turn else []:
+                name = r.db["name"]
+                never = r.trouble is not None and r.trouble.kind == "never started"
+                starts[name] = starts.get(name, 0) + 1 if never else 0
+                if r.trouble is None:
+                    continue
+                if len(r.workloads) > 1:
+                    say(f"{name}: {', '.join(r.workloads)} failed together, so each will be tried by itself. It {r.trouble.kind}. {r.trouble.why}")
+                    again.extend([(r.db, [w])] for w in r.workloads)
+                    continue
+                self.failed("time", r.db, r.trouble, r.workloads[0])
+                bad.add(name)
+
+        for n, turn in enumerate(turns, 1):
+            say(f"{self.size}: turn {n} of {len(turns)}: " + "; ".join(f"{db['name']}: {', '.join(ws)}" for db, ws in turn))
+            go(turn)
+        for n, turn in enumerate(again, 1):  # this list doesn't grow, because each has one workload
+            say(f"{self.size}: second try {n} of {len(again)}: {turn[0][0]['name']}: {turn[0][1][0]}")
+            go(turn)
+        for db in ready:
+            left = [w for w in self.workloads(db=db) if not os.path.exists(self.result_path(db, w)) and not os.path.exists(self.failure_path("time", db, w))]
+            for w in left:
+                self.failed("time", db, Trouble("wasn't tried", "the server didn't start three times in a row"), w)
+                bad.add(db["name"])
+        if bad:
+            raise SomeFailed(f"timing failed for {', '.join(sorted(bad))}")
 
     def timed(self, db, workload):
         """Is there already a result worth keeping?"""
@@ -644,11 +893,26 @@ class Bench:
     def result_path(self, db, workload):
         return os.path.join(self.raw, f"time-{db['name']}{self.args.tag}-{workload}.json")
 
-    def time_turn(self, turn, **how):
-        """Get everything ready outside the lock, on the quiet cores. Take the lock, measure one at a time, and let go."""
+    def time_turn(self, turn, keep_going=False, **how):
+        """Get everything ready outside the lock, on the quiet cores. Take the lock, measure one at a time, and let go.
+
+        A run that fails keeps its trouble. With `keep_going` the others carry on without it. Otherwise the first trouble ends the turn."""
         runs = [Run(self, db, ws, number=k, **how) for k, (db, ws) in enumerate(turn)]
+
+        def each(step):
+            def job(r):
+                if r.trouble is None:
+                    try:
+                        step(r)
+                    except (Exception, SystemExit) as e:
+                        r.trouble = r.explain(e)
+                        r.close()  # its server and its copy are in the way of the rest
+                        if not keep_going:
+                            raise r.trouble from e
+            return job
+
         try:
-            at_once([r.start for r in runs])
+            at_once([lambda r=r: each(Run.start)(r) for r in runs])
             waited = time.time()
             with held_lock(self.args.lock, self.args.no_lock):
                 waited = time.time() - waited
@@ -656,12 +920,15 @@ class Bench:
                 left = lambda: LONGEST_TURN - (time.time() - began)
                 for i, r in enumerate(runs):
                     # Whatever the plan doesn't need can go on repeating what a freeze spoiled.
-                    planned = sum(len(x.workloads) for x in runs[i:]) * (self.workload_seconds() + 1)
-                    r.measure(None if self.args.no_lock else began + LONGEST_TURN + 8,
-                              10**6 if self.args.no_lock else max(0, left() - planned))
+                    planned = sum(len(x.workloads) for x in runs[i:] if x.trouble is None) * (self.workload_seconds() + 1)
+                    spare = 10**6 if self.args.no_lock else max(0, left() - planned)
+                    # With no lock to give back, the limit is only for a server that hangs. Repeating what a freeze spoiled can double the time.
+                    most = 3 * len(r.workloads) * self.workload_seconds() + 900 if self.args.no_lock else left() + 8
+                    each(lambda r: r.measure(time.time() + most, spare))(r)
                 held = time.time() - began
-            say(f"held the lock for {held:.0f} s after waiting {waited:.0f} s")
-            at_once([r.finish for r in runs])
+            if not self.args.no_lock:
+                say(f"held the lock for {held:.0f} s after waiting {waited:.0f} s")
+            at_once([lambda r=r: each(Run.finish)(r) for r in runs])
         finally:
             for r in runs:
                 r.close()
@@ -685,15 +952,20 @@ class Bench:
             raise SystemExit(f"{db['name']}: the memory cap is {cap}, expected {MEMORY}")
         if swap != "0":
             raise SystemExit(f"{db['name']}: it may use {swap} bytes of swap, and it must have none")
-        return {"cap": cap, "swap_cap": swap, "used": int(open(os.path.join(group, "memory.current")).read())}
+        own = re.search(r"^anon ([0-9]+)$", text_of(os.path.join(group, "memory.stat")), re.M)
+        return {"cap": cap, "swap_cap": swap, "used": int(open(os.path.join(group, "memory.current")).read()),
+                # What the program itself holds, without the files that Linux keeps in memory for it, and the most of both together so far.
+                "own": int(own[1]) if own else None, "peak": int(text_of(os.path.join(group, "memory.peak"))),
+                "times_at_cap": int(re.search(r"^max ([0-9]+)$", text_of(os.path.join(group, "memory.events")), re.M)[1])}
 
     def balance(self, db, data, out):
         """After writing: do the counts and sums match the ledger, and can we read the rows back?"""
         ledger = os.path.join(out, "ledger.json")
+        self.drive(db, "settings", data=data)  # a server that has stopped answering shows here in a minute, and not in an hour
         # Adding up every loaded row again takes Neo4j a quarter of an hour on the large data. There, count everything and add up what's new.
         quick = self.size == "large"
-        got = json.loads(self.drive(db, "changes" if quick else "totals", data=data, cores="0-23"))
-        want = json.loads(capture(["taskset", "-c", "0-23", "python3", os.path.join(HERE, "oracle.py"), "after", "--csv", self.csv,
+        got = json.loads(self.drive(db, "changes" if quick else "totals", data=data, cores=self.args.work_cores))
+        want = json.loads(capture(["taskset", "-c", self.args.work_cores, "python3", os.path.join(HERE, "oracle.py"), "after", "--csv", self.csv,
                                    "--pool", self.pool, "--ledger", ledger, *(["--changes"] if quick else [])]))
         back = json.loads(self.drive(db, "readback", "-ledger", self.inside(db, ledger), data=data))
         unknown = read_json(ledger)["unknown"]
@@ -715,21 +987,47 @@ class Bench:
             benches.append(Bench(argparse.Namespace(**vars(self.args) | {
                 "db": db["name"], "clients": "8", "workloads": "", "no_lock": True,
                 "server_cores": cores, "client_cores": client, "quiet_cores": cores, "quiet_client_cores": client})))
-        at_once([b.plant_in_one for b in benches])
-        caught = [c for b in benches for c in b.caught]
+        bad = []
+
+        def one(b):
+            db = b.databases()[0]
+            if self.skip("plant", db):
+                return
+            try:
+                if self.changed("load", db) != []:
+                    raise Trouble("wasn't tried", "its data isn't loaded")
+                b.plant_in_one()
+                missed = [c["mistake"] for c in b.caught if c["caught"] is False]
+                if missed:
+                    raise Trouble("a check missed a mistake", "; ".join(missed))
+            except (Exception, SystemExit) as e:
+                bad.append(db["name"])
+                self.failed("plant", db, e)
+            else:
+                self.mark("plant", db, result={"planted": b.caught, "program": self.program_made(db)})
+            finally:
+                if getattr(b, "caught", None):
+                    self.keep_planted(b.caught)
+
+        at_once([lambda b=b: one(b) for b in benches])
+        if bad:
+            raise SomeFailed(f"plant failed for {', '.join(sorted(bad))}")
+
+    def keep_planted(self, caught):
+        """What the checks caught, for the results. Each database's list takes the place of its older one."""
         path = os.path.join(self.raw, "planted.json")
         with held_lock(os.path.join(self.work, "planted.lock"), False):
             others = [c for c in (read_json(path) if os.path.exists(path) else []) if c["database"] not in {c["database"] for c in caught}]
             write_json(path, others + caught)
-        if not all(c["caught"] for c in caught):
-            raise SystemExit("a check missed a mistake")
 
     def plant_in_one(self):
         db, self.caught, self.settle_most = self.databases()[0], [], 6
 
         def note(mistake, check, noticed, detail=""):
-            self.caught.append({"mistake": mistake, "database": db["name"], "check": check, "caught": bool(noticed), "detail": str(detail)[:300]})
-            say(f"{'caught' if noticed else 'MISSED'}: {mistake} on {db['name']}, by {check}. {str(detail)[:200]}")
+            """`noticed` is None for a mistake that can't be made here."""
+            self.caught.append({"mistake": mistake, "database": db["name"], "check": check, "caught": None if noticed is None else bool(noticed),
+                                "detail": str(detail)[:300]})
+            say(f"{'not tried' if noticed is None else 'caught' if noticed else 'MISSED'}: {mistake} on {db['name']}, by {check}. {str(detail)[:200]}")
 
         def ask(workloads, plant=None):
             """Which of these workloads did the oracle find wrong answers in?"""
@@ -750,6 +1048,9 @@ class Bench:
                 ("ties go to the lowest ID, not the highest", "wrong-tie", "customer_orders,friend_feed"),
                 ("friendships made exactly on the date left out", "date-left-out", "filtered_route"),
                 ("friendships made up to a day too early let in", "day-too-early", "filtered_route")):
+            if cannot := [w for w in workloads.split(",") if w in (db.get("cannot") or {})]:
+                note(mistake, marking, None, f"it can't be asked {' or '.join(cannot)}")
+                continue
             wrong = ask(workloads, plant)
             note(mistake, marking, wrong == set(workloads.split(",")), "; ".join(self.last_problems[:1] + self.last_problems[-1:]))
         r, _ = timed("order_by_id", "wrong-answer")
@@ -783,6 +1084,8 @@ class Bench:
         if db.get("unsafe_args"):
             f = self.count_flushes(db, unsafe=True)
             note("saving turned off", "counting flushes", not f["ok"], f"{f['commits']} commits, {f['flushes']} flushes")
+        elif not db.get("embedded"):
+            note("saving turned off", "counting flushes", None, "it has no way to turn saving off")
 
     def clone_test(self):
         """Does starting from a clone change write speed, compared with a full copy? Takes turns, so a busy moment hits both."""
@@ -845,46 +1148,127 @@ def real_databases(args):
 
 
 def do_all(args, sizes):
-    """Everything, from an empty folder to a results page. Steps that are already done are skipped."""
+    """Everything, from an empty folder to a results page. Steps that are already done are skipped, and one that fails doesn't stop the others.
+    Returns whether all of it worked."""
+    state = {"started": now().isoformat(timespec="seconds"), "finished": None, "failed": []}
+    path = os.path.join(Bench(argparse.Namespace(**vars(args) | {"size": sizes[0]})).results, "all.json")
+    write_json(path, state)
     do(args, "build", sizes[0])
     say(estimate(args, sizes))
+    say(room_on_disk(args, sizes))
+    plan = []
     # tiny goes first. It has the cases that would catch a slightly wrong query, and planting mistakes proves that the checks work.
+    # Then one size after the other, so that a night that ends too soon still leaves the first one whole.
     for size in dict.fromkeys(["tiny", *sizes]):
-        for step in ("gen", "answers", "load", "check", "plant" if size == "tiny" else "safety"):
-            do(args, step, size)
-    if "tiny" in sizes:
-        do(args, "safety", "tiny")
-    for size in sizes:
-        # The stand-ins answer from memory, so the size makes no difference to them.
-        do(argparse.Namespace(**vars(args) | {"db": args.db if size == sizes[0] else real_databases(args)}), "time", size, bool(args.db or args.workloads))
+        plan += [(size, step) for step in ("gen", "answers", "load", "check")]
+        plan += [("tiny", "plant")] if size == "tiny" else []
+        plan += [(size, "safety"), (size, "time")] if size in sizes else []
+    useless = set()  # sizes with no data or no answers, where nothing else can be done
+    with heartbeat() as beat:
+        for n, (size, step) in enumerate(plan, 1):
+            if size in useless:
+                continue
+            beat.now = f"part {n} of {len(plan)}: {size}, {step}"
+            say(f"=== {beat.now}")
+            # The stand-ins answer from memory, so the size makes no difference to them.
+            mine = argparse.Namespace(**vars(args) | {"db": args.db if step != "time" or size == sizes[0] else real_databases(args)})
+            bench = Bench(argparse.Namespace(**vars(mine) | {"size": size}))
+            try:
+                do(mine, step, size, bool(args.db or args.workloads) if step == "time" else None)
+            except (Exception, SystemExit) as e:
+                if not isinstance(e, SomeFailed):  # those are written down already, one for each database
+                    bench.failed(step, None, e)
+                say(f"{size}, {step}: {e}. Going on with the rest")
+                state["failed"].append(f"{size}, {step}")
+                if step in ("gen", "answers"):
+                    useless.add(size)
+                    say(f"nothing else can be done with the {size} data")
+            else:
+                bench.forget_failure(step)
+            write_json(path, state)
+            do(args, "report", sizes[0])  # so that a run that's cut off still leaves a page
+    state["finished"] = now().isoformat(timespec="seconds")
+    write_json(path, state)
     do(args, "report", sizes[0])
+    say("ALL DONE, and everything worked" if not state["failed"] else f"ALL DONE, but these had failures: {'; '.join(state['failed'])}. The results page says what they were")
+    return not state["failed"]
 
 
-# Seconds each step took on the machine in results, with other work running. `start` and `finish` are for one turn of timing, and
-# `settle` is for one workload in the slowest database. Nothing has been timed on this large data yet, so its last three are guesses.
+@contextlib.contextmanager
+def heartbeat(every=300):
+    """Say every five minutes that we're still here, and what we're doing. Some steps say nothing for an hour."""
+    class Beat:
+        now = ""
+
+    beat, done, began = Beat(), threading.Event(), time.time()
+
+    def go():
+        while not done.wait(every):
+            say(f"... still going, {(time.time() - began) / 3600:.1f} hours in. {beat.now}")
+
+    threading.Thread(target=go, daemon=True).start()
+    try:
+        yield beat
+    finally:
+        done.set()
+
+
+# Seconds each step took for each database on the machine in results, with other work running. Databases load, get checked and have their flushes
+# counted one after another, and have their mistakes planted side by side. `start` and `finish` are for one turn of timing, and `settle` is for one
+# workload in the slowest database. Nothing has been timed on this large data yet, so its last three are guesses.
 STEP_SECONDS = {
-    "tiny": {"gen": 1, "answers": 1, "load": 100, "check": 50, "safety": 60, "plant": 1070, "start": 30, "settle": 40, "finish": 10},
-    "small": {"gen": 2, "answers": 44, "load": 160, "check": 370, "safety": 60, "start": 45, "settle": 120, "finish": 60},
-    "large": {"gen": 190, "answers": 200, "load": 3640, "check": 1000, "safety": 240, "start": 90, "settle": 240, "finish": 240},
+    "tiny": {"gen": 1, "answers": 1, "load": {"neo4j": 60}, "check": {"neo4j": 25}, "safety": {"neo4j": 30}, "plant": {"any": 1070}, "start": 30, "settle": 40, "finish": 10},
+    "small": {"gen": 2, "answers": 44, "load": {"neo4j": 96, "postgres": 37, "sqlite": 24, "hemolith": 121}, "check": {"any": 120, "hemolith": 220},
+              "safety": {"any": 20}, "start": 45, "settle": 120, "finish": 60},
+    "large": {"gen": 190, "answers": 200, "load": {"neo4j": 1990, "postgres": 908, "sqlite": 743, "hemolith": 7200}, "check": {"any": 400, "hemolith": 1200},
+              "safety": {"any": 80}, "start": 90, "settle": 240, "finish": 240},
 }
 
 
+def usual_seconds(size, step, name):
+    took = STEP_SECONDS[size][step]
+    return took.get(name, took.get("any", 15)) if isinstance(took, dict) else took
+
+
 def estimate(args, sizes):
-    """About how long `all` takes, from what each step really took."""
+    """About how long `all` takes for what isn't done yet, from what each step really took."""
     preset, total, parts = PRESETS[args.preset], 0, []
     for size in dict.fromkeys(["tiny", *sizes]):
-        s = STEP_SECONDS[size]
-        steps = sum(s.get(k, 0) for k in ("gen", "answers", "load", "check", "safety", "plant") if size in sizes or k not in ("check", "safety"))
-        timing = 0
+        s, steps, timing = STEP_SECONDS[size], 0, 0
+        b = Bench(argparse.Namespace(**vars(args) | {"size": size, "db": args.db if size in (sizes[0], "tiny") else real_databases(args)}))
+        dbs = b.databases(only_real=True)
+        have = os.path.exists(os.path.join(b.csv, "manifest.json"))  # nothing can be done before there's data
+        todo = lambda step, db=None: args.again or not have or b.changed(step, db) != []
+        steps += sum(s[k] for k in ("gen", "answers") if todo(k))
+        for step in ("load", "check", "plant" if size == "tiny" else "safety"):
+            took = [usual_seconds(size, step, db["name"]) for db in dbs if todo(step, db)]
+            steps += max(took, default=0) if step == "plant" else sum(took)
         if size in sizes:
-            b = Bench(argparse.Namespace(**vars(args) | {"size": size, "again": True, "db": args.db or (None if size == sizes[0] else real_databases(args))}))
-            for turn in b.turns():
+            for turn in b.turns() if have else Bench(argparse.Namespace(**vars(b.args) | {"again": True})).turns():
                 timing += s["start"] + s["finish"] + max(len(ws) for _, ws in turn) * min(s["settle"], args.settle or preset["settle"])
                 timing += sum(len(ws) for _, ws in turn) * b.workload_seconds()
         parts.append(f"{size} {steps / 60:.0f} min of preparing and checking" + (f" and {timing / 60:.0f} min of timing" if timing else ""))
         total += steps + timing
-    return (f"about {total / 3600:.1f} hours if every step has to run: " + ", ".join(parts)
+    return (f"about {total / 3600:.1f} hours for what isn't done yet: " + ", ".join(parts)
             + ("" if args.no_lock else ". Waiting for the timing lock comes on top"))
+
+
+# GB on disk. `loaded` is all the databases, and `copies` is the most that the copies of one turn have needed. A clone shares its blocks until they change.
+STEP_GB = {"tiny": {"data": 0, "loaded": 7, "copies": 7}, "small": {"data": 0.5, "loaded": 6, "copies": 12}, "large": {"data": 12, "loaded": 110, "copies": 40}}
+
+
+def room_on_disk(args, sizes):
+    """How much space is free, and whether that's enough for what isn't there yet. A full disk in the night would spoil everything after it."""
+    need = 0
+    for size in dict.fromkeys(["tiny", *sizes]):
+        b = Bench(argparse.Namespace(**vars(args) | {"size": size}))
+        need += 0 if os.path.exists(os.path.join(b.csv, "manifest.json")) else STEP_GB[size]["data"]
+        need += 0 if all(b.changed("load", db) == [] for db in b.databases(only_real=True)) else STEP_GB[size]["loaded"]
+    need += max(STEP_GB[size]["copies"] for size in sizes)
+    free = shutil.disk_usage(args.work).free / 1e9
+    if free < need:
+        raise SystemExit(f"this could need {need:.0f} GB more on the disk with {args.work}, and only {free:.0f} GB is free")
+    return f"this could need {need:.0f} GB more on the disk, and {free:.0f} GB is free"
 
 
 def clean_up():
@@ -914,7 +1298,18 @@ class Run:
         self.full_copy = self.write and bench.size != "large" if full_copy is None else full_copy
         self.quiet_cores = self.quiet_client = None
         self.results, self.balance, self.proc, self.data, self.server, self.context = [], None, None, None, None, None
-        self.settings, self.memory, self.lines, self.out, self.began, self.overran, self.late = {}, None, [], None, time.time(), False, None
+        self.settings, self.memory, self.lines, self.out, self.began, self.overran, self.late = {}, None, [], None, time.time(), "", None
+        self.trouble = None
+
+    def explain(self, e):
+        """Why this run failed. If its server has gone, then that's why, whatever the driver made of it."""
+        t = trouble_of(e)
+        if self.server and t.kind not in ("never started", "stopped by itself"):
+            if ended := self.bench.how_it_ended(self.db):
+                return Trouble("stopped by itself", ended)
+        if self.proc and self.proc.poll() == HUNG or self.overran and t.kind == "failed":
+            return Trouble("stopped answering", self.overran or t.why)
+        return t
 
     def start(self):
         with self.bench.quiet_place(self.embedded) as (self.quiet_cores, self.quiet_client):
@@ -945,15 +1340,21 @@ class Run:
         cores = self.quiet_cores if self.embedded else self.quiet_client
         self.proc = subprocess.Popen(b.driver_command(db, "time", *args, data=self.data, name=self.client, options=self.options, cores=cores),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        expect(self.proc, "READY", self.why_it_stopped)
+        # The driver stops settling by itself. This is for one that can't, and for a server that takes connections and never answers.
+        most = len(self.workloads) * (3 * (b.settle_most or b.args.settle or p["settle"]) + 180) + 600
+        guard = daemon_timer(most, self.give_up, [f"it was still warming up after {most / 60:.0f} minutes"])
+        guard.start()
+        try:
+            expect(self.proc, "READY", self.why_it_stopped)
+        finally:
+            guard.cancel()
         self.memory = b.memory_seen(db, self.server, self.client)
 
     def measure(self, deadline, spare):
         a = self.bench.args
-        guard = None
-        if deadline:
-            guard = threading.Timer(max(1, deadline - time.time()), self.give_up)
-            guard.start()
+        why = "its measurements took three times as long as they should" if a.no_lock else "its turn with the timing lock was running over"
+        guard = daemon_timer(max(1, deadline - time.time()), self.give_up, [why])
+        guard.start()
         try:
             if self.embedded:
                 move_container(self.client, a.server_cores)
@@ -965,8 +1366,8 @@ class Run:
             self.proc.stdin.flush()
             self.lines = expect(self.proc, "DONE", self.why_it_stopped, self.look_inside)
         finally:
-            if guard:
-                guard.cancel()
+            guard.cancel()
+        self.memory = self.bench.memory_seen(self.db, self.server, self.client)
         if self.server:  # off the timing cores before the next database starts
             move_container(self.server.name, self.quiet_cores)
 
@@ -991,9 +1392,9 @@ class Run:
             run(["docker", "logs", "--tail", "50", self.server.name], stdout=f, stderr=f, check=False)
         say(f"what the server was doing is in {self.late}")
 
-    def give_up(self):
-        """The turn is running over, and other people are waiting for the lock."""
-        self.overran = True
+    def give_up(self, why):
+        """It's taking too long, and others are waiting."""
+        self.overran = why
         if self.embedded:  # killing docker's own command would leave the container running
             remove_containers(self.client)
         self.proc.kill()
@@ -1001,7 +1402,7 @@ class Run:
     def why_it_stopped(self):
         code = self.proc.returncode
         if self.overran:
-            return "we stopped it, because its turn with the timing lock was running over"
+            return f"we stopped it, because {self.overran}"
         if self.embedded and code == 137:
             seen = capture(["docker", "events", "--since", f"{self.began:.0f}", "--until", f"{time.time():.9f}", "--filter", f"container={self.client}",
                             "--format", "{{.Action}}"], check=False).split()
@@ -1014,12 +1415,16 @@ class Run:
         self.proc.stdin.close()
         if self.proc.wait(60):
             raise SystemExit(f"{db['name']}: the driver failed")
+        if self.server and (ended := b.how_it_ended(db)):  # reads from a server that has gone are only errors, and fast ones
+            raise Trouble("stopped by itself", ended)
         for line in self.lines:
             if line.startswith("RESULT"):
                 print(f"  {db['name']:9}{line[6:]}", flush=True)
         self.results = read_json(os.path.join(self.out, "measurements.json"))
         if self.write and db["is_database"]:
             self.balance = b.balance(db, self.data, self.out)
+            if self.server and (ended := b.how_it_ended(db)):
+                raise Trouble("stopped by itself", ended)
         for m in self.results:
             wrote = m["workload"] in b.spec["writes"]
             m["notes"] = verdict(m, self.balance if wrote else None)
@@ -1032,7 +1437,7 @@ class Run:
                 "client_cores": a.server_cores if self.embedded else a.client_cores, "memory": self.memory, "settings": self.settings,
                 "balance": self.balance if w in b.spec["writes"] else None,
                 "flush_us": next((m["flush_us"] for m in self.results if m["workload"] == w and m.get("flush_us")), None),
-                "data": b.data_id(), "depends_on": b.depends_on("time", db), "client": client_id(), "started_from": "a full copy" if self.full_copy else "a clone",
+                "data": b.data_id(), "depends_on": b.depends_on("time", db), "client": client_id(), "program": b.program_made(db), "started_from": "a full copy" if self.full_copy else "a clone",
                 "measurements": [m for m in self.results if m["workload"] == w]})
 
     def close(self):
@@ -1043,12 +1448,45 @@ class Run:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
         if self.context:
-            self.context.__exit__(None, None, None)
-            self.context = None
+            context, self.context = self.context, None
+            if self.server:  # it never got that far if the server didn't start
+                with contextlib.suppress(Trouble):  # we've looked at how it ended already, before saving anything
+                    context.__exit__(None, None, None)
         for folder in (self.data, self.out):
             if folder:
                 self.bench.remove(folder)
         self.data = self.out = None
+
+
+def daemon_timer(seconds, job, args=()):
+    """A timer that can't keep this program alive."""
+    t = threading.Timer(seconds, job, args)
+    t.daemon = True
+    return t
+
+
+class Guard:
+    """Stops a driver that takes too long, and says so."""
+
+    def __init__(self, proc, seconds, container=None):
+        self.proc, self.seconds, self.container, self.ran_out = proc, seconds, container, False
+        self.timer = daemon_timer(seconds, self.stop)
+        self.timer.start()
+
+    def stop(self):
+        self.ran_out = True
+        if self.container:  # killing docker's own command would leave the container running
+            remove_containers(self.container)
+        self.proc.kill()
+
+    def cancel(self):
+        self.timer.cancel()
+
+    def why(self):
+        self.cancel()
+        if self.ran_out:
+            raise Trouble("stopped answering", f"nothing more came in {self.seconds / 60:.0f} minutes")
+        return f"exit code {self.proc.returncode}"
 
 
 def at_once(jobs):
@@ -1117,8 +1555,8 @@ def core_list(text):
 
 
 def folder_size(path):
-    """Bytes on disk, counting a clone's shared blocks as its own."""
-    total = 0
+    """Bytes on disk of a folder, or of one file, counting a clone's shared blocks as its own."""
+    total = os.lstat(path).st_blocks * 512 if os.path.isfile(path) else 0
     for root, _, names in os.walk(path):
         total += sum(os.lstat(os.path.join(root, n)).st_blocks * 512 for n in names)
     return total
@@ -1256,6 +1694,9 @@ def verdict(m, balance):
     if balance and not balance["ok"]:
         lost = balance.get("off_by") or (balance.get("read_back") or {}).get("wrong") or not balance.get("unknown_outcomes")
         notes.append("void: writes don't balance" if lost else f"void: {balance['unknown_outcomes']} writes had an unknown outcome")
+    silent = sum(1 for r in m["repeats"] if r.get("requests") == 0)
+    if silent:
+        notes.append(f"void: nothing was answered in {silent} of {len(m['repeats'])} repeats")
     if m["timeouts"]:
         notes.append(f"{m['timeouts']} timed out")
     if m["errors"] > m["timeouts"]:
@@ -1322,7 +1763,8 @@ def with_thrown_away(m):
 def shaky(m):
     """Does this deserve a `~`?"""
     settled = m.get("settling") or []
-    return spread(m) > 0.2 or with_thrown_away(m) is not None or still_climbing(settled) or len(settled) <= 3 or bool(m.get("odd"))
+    return (spread(m) > 0.2 or with_thrown_away(m) is not None or still_climbing(settled) or len(settled) <= 3 or bool(m.get("odd"))
+            or m.get("errors", 0) > 0 or m.get("timeouts", 0) > 0)
 
 
 def summary(files, spec):
@@ -1347,7 +1789,29 @@ def summary(files, spec):
             "- The repeats differed by more than a fifth.",
             "- Some repeats were thrown away because the machine froze, and counting them would move the median by more than a tenth.",
             "- It was still getting faster when timing began, or it didn't warm up for long enough to tell.",
-            "- It wasn't made the same way as the others.", ""]
+            "- It wasn't made the same way as the others.",
+            "- Some requests failed or timed out.", ""]
+
+
+def source_of(repo):
+    """What a server built from this repository now would be built from: the commit, and an ID that changes when any of the source does."""
+    git = lambda *a: capture(["git", "-C", repo, *a]).strip()
+    # The package's own files and the ones at the top that say how to build. What's changed in bench/ makes no difference to the server.
+    paths = [p for p in ("hemolith", "workspace.blood", "package.lock") if os.path.exists(os.path.join(repo, p))]
+    edited = git("status", "--porcelain", "--", *paths)
+    trees = git("ls-tree", "HEAD", "--", *paths)
+    blood = capture(["blood", "--version"]).strip()
+    source = hashlib.sha256(f"{trees}\n{blood}".encode()).hexdigest()[:12]
+    return {"commit": git("rev-parse", "HEAD"), "edited": bool(edited), "source": None if edited else source, "blood": blood}
+
+
+def program_words(made):
+    """Which build of the server this was, in words."""
+    if not made:
+        return "a build that nobody kept a note of"
+    if not made.get("commit"):
+        return f"a program that was built already, and nobody said from which commit (file {made['id']})"
+    return f"commit {made['commit'][:12]}" + (", with changes that weren't committed" if made.get("edited") else "") + f" (file {made['id']})"
 
 
 def client_id():
@@ -1355,15 +1819,60 @@ def client_id():
     return hashlib.sha256("".join(file_id(p) for p in sorted(glob.glob(os.path.join(DRIVER_DIR, "*.go"))) if not p.endswith("_test.go")).encode()).hexdigest()[:12]
 
 
+NOT_CHECKED = "void: its answers weren't checked"
+
+
+def unproven(f, check, failures, newest):
+    """Why nobody should use a result, however well its own run went: the database's answers weren't right, or weren't checked, or it was timed
+    with another build of the server than the rest. `check` is what the check of this database and size found."""
+    out, db, w = [], f["database"].split("+")[0], f["workload"]
+    if not f.get("is_database", True):
+        return out
+    if (f.get("program") or {}).get("id") != (newest.get(db) or {}).get("id"):
+        out.append(f"void: timed with another build of the server, {program_words(f.get('program'))}")
+    failed = {(x["step"], x["workload"]) for x in failures if x["database"] == db}
+    if ("time", w) in failed and "+" not in f["database"]:
+        out.append("void: timing it again failed")
+    if ("safety", None) in failed and f.get("balance"):
+        out.append("void: we couldn't show that every commit was flushed")
+    if check is None:
+        return [*out, NOT_CHECKED]
+    if check.get("wrong"):
+        out.append("void: this database gave wrong answers when it was checked")
+    if w in (check.get("failed") or {}):
+        out.append("void: it couldn't answer every question when it was checked")
+    rests, made = check.get("depends_on"), f.get("depends_on") or {}
+    if rests:  # results from before we kept this have nothing to compare
+        other = [k for k in ("data", "image", "loading", "settings", "program") if rests.get(k) != made.get(k)]
+        if other:
+            out.append(f"void: its answers were checked with different {' and '.join(other)}")
+    return out
+
+
+def results_in(raw):
+    """Every timed result of one size, each with what it can't be used for, and everything that went wrong."""
+    files = [read_json(p) for p in sorted(glob.glob(os.path.join(raw, "time-*.json")))]
+    failures = [read_json(p) for p in sorted(glob.glob(os.path.join(raw, "failed-*.json")))]
+    newest = {}
+    for f in sorted(files, key=lambda f: max((m.get("started", "") for m in f["measurements"]), default="")):
+        newest[f["database"].split("+")[0]] = f.get("program")
+    for f in files:
+        path = os.path.join(raw, f"check-{f['database'].split('+')[0]}.json")
+        f["unproven"] = unproven(f, read_json(path) if os.path.exists(path) else None, failures, newest)
+        for m in f["measurements"]:
+            m["notes"] = "; ".join(filter(None, [*f["unproven"], verdict(m, f.get("balance"))]))  # worked out again, so a new check also marks older results
+    return files, failures, newest
+
+
 def made_differently(files, now):
     """What each result was made with that isn't what the repo has now, or isn't what most of its neighbours had. One list for each file."""
-    same_for_all = {"data", "preset", "clients", "limit"}  # the rest can differ between databases
+    same_for_all = {"data", "preset", "clients", "limit"}  # the rest can differ between databases. `unproven` looks at the program
     in_repo = {"image", "loading", "settings", "client"}
     made = [(f.get("depends_on") or {}) | {"client": f.get("client")} for f in files]
     out = []
     for f, mine in zip(files, made):
         odd = {k for k in in_repo if mine.get(k) != now.get(f["database"].split("+")[0], {}).get(k)}
-        for k in {k for m in made for k in m} - in_repo - ({"options"} if f.get("options") else set()):
+        for k in {k for m in made for k in m} - in_repo - {"program"} - ({"options"} if f.get("options") else set()):
             others = [json.dumps(m.get(k), sort_keys=True) for g, m in zip(files, made)
                       if k in same_for_all or (g["database"] == f["database"] and not g.get("options"))]
             if others and json.dumps(mine.get(k), sort_keys=True) != max(sorted(set(others)), key=others.count):
@@ -1374,11 +1883,13 @@ def made_differently(files, now):
 
 def render(folder, spec, now):
     m = read_json(os.path.join(folder, "machine.json"))
-    out = ["# Results", "",
+    everything = {size: results_in(os.path.join(folder, size)) for size in SIZES}
+    out = ["# Results", "", *how_whole(folder, everything),
            "Generated by `bench.py report` from the JSON files and `notes.md` beside it. Don't edit it by hand.", "",
            f"- **Machine:** {m['processor']}, {m['cores']} cores, {m['memory_gb']} GB, Linux {m['kernel']}, {m['file_system']}",
-           f"- **Cores:** servers on {m['server_cores']}, the client on {m['client_cores']}. SQLite and its client share {m['server_cores']}",
-           f"- **Memory cap:** {m['memory_cap_bytes'] / 2**30:.0f} GB each, page cache included, no swap", "",
+           *core_lines(everything, m),
+           f"- **Memory cap:** {m['memory_cap_bytes'] / 2**30:.0f} GB each, page cache included, no swap",
+           *builds(spec, everything), *preset_lines(everything), "",
            "Each client sends its next request as soon as it has the last answer. Speeds are requests per second, the median of the repeats. "
            "Spread is the highest repeat minus the lowest, over the median. Times are in milliseconds. "
            "A dash means there were too few requests to say.", "",
@@ -1389,18 +1900,18 @@ def render(folder, spec, now):
     if os.path.exists(notes):
         with open(notes) as f:
             out += [f.read().strip(), ""]
+    out += [f"- **{d['label']}:** {note}" for d in spec["databases"] if d["is_database"] and d.get("program") for note in d.get("notes") or []] + [""]
     top, odd_ones, old_client = len(out), [], []
     for size in ("tiny", "small", "large"):
         raw = os.path.join(folder, size)
         if size == "tiny" and not glob.glob(os.path.join(raw, "time-*.json")):
             continue  # it's only for planting mistakes
-        files = [read_json(p) for p in sorted(glob.glob(os.path.join(raw, "time-*.json")))]
+        files, failures, _ = everything[size]
         if len({f.get("data") for f in files}) > 1:
             raise SystemExit(f"{raw} has results from different data. Delete the old ones")
         differs = made_differently(files, now)
         for f, odd in zip(files, differs):
             for x in f["measurements"]:
-                x["notes"] = verdict(x, f.get("balance"))  # so a new check also marks older results
                 x["odd"] = [k.replace("_", " ") for k in odd if k != "client"]
                 if x["odd"]:
                     x["notes"] = "; ".join(filter(None, [x["notes"], "made with different " + " and ".join(x["odd"])]))
@@ -1415,12 +1926,14 @@ def render(folder, spec, now):
         if loads:
             out += ["| Loaded size | GB | of which log | Load time |", "| --- | ---: | ---: | ---: |"]
             out += [f"| {n} | {v['bytes'] / 1e9:.2f} | {v['log_bytes'] / 1e9:.2f} | {v['seconds']} s |" for n, v in loads.items()] + [""]
+            out += [f"{n} was loaded by {program_words(v['program'])}." for n, v in loads.items() if v.get("program")] + [""]
         raw_checks = {os.path.basename(p)[6:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "check-*.json")))}
         checks = {n: c["answers_checked"] for n, c in raw_checks.items()}
         if checks:
             out += ["| Marked against the CSV files | Answers | Verdict |", "| --- | ---: | --- |"]
             count = lambda lines: sum(map(int, re.findall(r": (\d+) answers checked", "\n".join(lines))))
-            out += [f"| {n} | {count(v):,} | {v[-1].strip()} |" for n, v in checks.items()] + [""]
+            out += [f"| {n} | {count(v):,} | {v[-1].strip()}" + "".join(f". **Couldn't do {w}**" for w in raw_checks[n].get("failed") or {}) + " |"
+                    for n, v in checks.items()] + [""]
             tried = {n: c["refused"] for n, c in raw_checks.items() if c.get("refused")}
             if tried:
                 out += ["Orders that must be refused, such as one for a product that doesn't exist, all were, and changed nothing: "
@@ -1429,6 +1942,11 @@ def render(folder, spec, now):
         if safety:
             out += ["| Saving, one client | Commits | Flushes seen |", "| --- | ---: | ---: |"]
             out += [f"| {n} | {v['commits']:,} | {v['flushes']:,} |" for n, v in safety.items()] + [""]
+        names = [d["name"] for d in spec["databases"] if d["is_database"]]
+        for what, have in (("Answers", raw_checks), ("Flushes", safety)):
+            if missing := [n for n in names if n not in have]:
+                out += [f"**{what} not checked on this size:** {', '.join(missing)}.", ""]
+        out += memory_table(files)
         clones = os.path.join(raw, "clone-test.json")
         if os.path.exists(clones):
             out += clone_table(read_json(clones))
@@ -1487,8 +2005,74 @@ def render(folder, spec, now):
     if planted:
         out += ["## Mistakes made on purpose", "", "`bench.py plant` makes each one, on the tiny data, and says whether the check noticed.", "",
                 "| Mistake | Database | Check | Noticed? |", "| --- | --- | --- | --- |"]
-        out += [f"| {c['mistake']} | {c['database']} | {c['check']} | {'yes' if c['caught'] else '**no**'} |" for c in planted] + [""]
+        out += [f"| {c['mistake']} | {c['database']} | {c['check']} | {'yes' if c['caught'] else '**no**' if c['caught'] is False else 'not tried: ' + c['detail']} |" for c in planted] + [""]
     return "\n".join(out)
+
+
+def how_whole(folder, everything):
+    """What a reader must know first: is this a real run, is it finished, and what went wrong?"""
+    out = []
+    presets = {f.get("preset") for files, _, _ in everything.values() for f in files}
+    if "try" in presets:
+        out += ["**This was only a trial, to see that everything works. Don't use its figures.**", ""]
+    path = os.path.join(folder, "all.json")
+    if os.path.exists(path) and not read_json(path)["finished"]:
+        out += [f"**This run isn't finished.** It started at {read_json(path)['started'][:16].replace('T', ' ')} UTC. Either it's still going or something cut it off. "
+                "What's here is done, and the same command goes on from here.", ""]
+    failures = [x for size in SIZES for x in everything[size][1]]
+    if failures:
+        out += ["**What went wrong.** Each of these was left out, or is void below:", ""]
+        out += [f"- {x['size']}, {x['label'] + ', ' if x['label'] else ''}{x['step']}{', ' + x['workload'] if x['workload'] else ''}: "
+                f"{'' if x['kind'].startswith('a check') or not x['label'] else 'it '}**{x['kind']}**" + (f". {one_line(x['why'])}" if x["why"] else "") for x in failures] + [""]
+    return out
+
+
+def one_line(text):
+    return " ".join(text.replace("|", "/").replace("`", "'").split())
+
+
+def core_lines(everything, machine):
+    """Which cores were timed on, from the results themselves. The page can be made again later with other options."""
+    used = {(f["server_cores"], f["client_cores"]) for files, _, _ in everything.values() for f in files if f.get("server_cores") and not f.get("embedded")}
+    return [f"- **Cores:** servers on {server}, the client on {client}. SQLite and its client share {server}"
+            for server, client in sorted(used or {(machine["server_cores"], machine["client_cores"])})]
+
+
+def builds(spec, everything):
+    """Which build of each server we made ourselves the figures are for."""
+    out = []
+    for d in spec["databases"]:
+        if d.get("program"):
+            made = {json.dumps(newest[d["name"]], sort_keys=True) for _, _, newest in everything.values() if d["name"] in newest}
+            out += [f"- **{d['label']}'s server:** {' and '.join(program_words(json.loads(x)) for x in sorted(made))}"] if made else []
+            if len(made) > 1:
+                out.append(f"- **Careful:** the sizes were timed with different builds of {d['label']}, so don't compare one size with another")
+    return out
+
+
+def preset_lines(everything):
+    found = {json.dumps([f.get("preset"), (f.get("depends_on") or {}).get("preset")], sort_keys=True) for files, _, _ in everything.values() for f in files}
+    out = []
+    for name, p in sorted(map(json.loads, found), key=str):
+        if p:
+            out.append(f"- **Length:** preset `{name}`, {p['repeats']} repeats of {p['seconds']:g} s for each number of clients")
+    return out
+
+
+def memory_table(files):
+    """The most memory each database was seen to hold, just after its measurements."""
+    seen = {}
+    for f in files:
+        if f["is_database"] and (f.get("memory") or {}).get("own") is not None:
+            seen.setdefault(f["label"], []).append((f["memory"], f["workload"]))
+    if not seen:
+        return []
+    out = ["| Memory, after timing | Most of its own | In | Most with Linux's file cache | Stopped at the cap |", "| --- | ---: | --- | ---: | ---: |"]
+    for name, found in seen.items():
+        most, where = max(found, key=lambda x: x[0]["own"])
+        out.append(f"| {name} | {most['own'] / 1e6:,.0f} MB | {where} | {max(m['peak'] for m, _ in found) / 1e6:,.0f} MB | "
+                   f"{'yes' if any(m['times_at_cap'] for m, _ in found) else 'never'} |")
+    return [*out, "", "Reaching the cap is normal for a database that leaves its files to Linux. Linux then drops the ones that were read longest ago.", ""]
 
 
 def clone_table(speeds):
@@ -1517,14 +2101,20 @@ def compare(a, b):
                 found[(f["size"], f["workload"], " ".join([f["database"], *f.get("options", [])]), m["clients"])] = m
         return found
 
+    def spoiled(folder):
+        """What a results page would call void because of the database, and not because of the run itself."""
+        return {(f["size"], f["workload"], " ".join([f["database"], *f.get("options", [])])) for size in SIZES for f in results_in(os.path.join(folder, size))[0]
+                if set(f["unproven"]) - {NOT_CHECKED}}
+
     one, two = index(a), index(b)
+    bad = spoiled(a) | spoiled(b)
     both = sorted(set(one) & set(two))
     if not both:
         raise SystemExit("these two result sets have no measurement in common")
     print(f"{'size':6} {'workload':21} {'database':20} {'clients':>7} {'first':>10} {'second':>10} {'change':>8}")
     moved = 0
     for k in both:
-        if any("void" in s[k]["notes"] for s in (one, two)):
+        if k[:3] in bad or any("void" in s[k]["notes"] for s in (one, two)):
             print(f"{k[0]:6} {k[1]:21} {k[2]:20} {k[3]:>7} void in one of them, so there's nothing to compare")
             continue
         x, y = (statistics.median(r["per_second"] for r in s[k]["repeats"]) for s in (one, two))
@@ -1549,10 +2139,12 @@ def main():
     p.add_argument("--workloads", default="", help="only these workloads, comma-separated")
     p.add_argument("--clients", default=",".join(map(str, CLIENTS)))
     p.add_argument("--program", help="a Hemolith server that's already built, for the build step to use")
+    p.add_argument("--program-commit", help="the commit that --program was built from, for the results")
     p.add_argument("--opt", action="append", default=[], help="name=value for the adapter, such as isolation=serializable")
     p.add_argument("--tag", default="", help="added to the database's name in the results, for a second configuration")
     p.add_argument("--server-cores", default="24-27")
     p.add_argument("--client-cores", default="28-31")
+    p.add_argument("--work-cores", default="0-23", help="for building, making data, loading and marking. Never used while something is timed with --no-lock")
     p.add_argument("--quiet-cores", default="20-23", help="where servers sit outside the lock")
     p.add_argument("--quiet-client-cores", default="16-19", help="where the client sits outside the lock")
     p.add_argument("--limit", type=float, default=10, help="seconds before a slow request counts as failed")
@@ -1569,7 +2161,11 @@ def main():
     p.add_argument("--workers", type=int, default=8, help="processes the oracle may use")
     p.add_argument("--again", action="store_true", help="repeat a step that's already done")
     a = p.parse_args()
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so containers are stopped on the way out
+
+    def told_to_stop(number, _):
+        raise Stopped(f"told to stop by {signal.Signals(number).name}")  # so containers are stopped on the way out
+
+    signal.signal(signal.SIGTERM, told_to_stop)
     if a.step == "compare":
         if len(a.folders) != 2:
             p.error("compare needs two results folders")
@@ -1587,11 +2183,16 @@ def main():
     os.makedirs(a.work, exist_ok=True)
     atexit.register(clean_up)
     if a.step == "all":
-        do_all(a, sizes)
+        if not do_all(a, sizes):
+            sys.exit(1)
     else:
         for size in sizes[:1] if a.step in ("build", "report") else sizes:
             do(a, a.step, size)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Stopped as e:
+        say(f"STOPPED: {e}. Start the same command again to go on from here")
+        sys.exit(1)

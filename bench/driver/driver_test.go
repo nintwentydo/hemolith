@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"math"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -432,5 +434,69 @@ func TestARequestWithNoAnswerIsCounted(t *testing.T) {
 		if said := b.stillThere(context.Background()); strings.HasPrefix(said, "but another connection got its answer") != answers {
 			t.Errorf("when the server answers is %v, it says: %s", answers, said)
 		}
+	}
+}
+
+func TestHemolithRowsOneAtATime(t *testing.T) {
+	read := func(status int, text string) (out []string, err error) {
+		err = readRows(strings.NewReader(text), status, func(r hemolithRow) error {
+			out = append(out, string(bytes.Join(func() (b [][]byte) {
+				for _, v := range r {
+					b = append(b, v)
+				}
+				return
+			}(), []byte(" "))))
+			return nil
+		})
+		return
+	}
+	got, err := read(200, `{"columns":[{"name":"n","type":"int"}],"rows":[[1,"a"],[2,[3,4]]],"changed":0,"complete":true}`)
+	if err != nil || !slices.Equal(got, []string{`1 "a"`, "2 [3,4]"}) {
+		t.Fatal(got, err)
+	}
+	if got, err := read(200, `{"columns":[],"rows":[],"changed":0,"complete":true}`); err != nil || len(got) != 0 {
+		t.Fatal(got, err)
+	}
+	// None of these is a whole answer, however many good rows came first.
+	for _, c := range []struct {
+		status int
+		text   string
+	}{
+		{200, `{"rows":[[1]],"changed":0,"complete":false}`},
+		{200, `{"rows":[[1]],"changed":0}`},
+		{200, `{"rows":[[1],[2]`},
+		{200, `{"rows":[[1]],"complete":true`},
+		{200, `{"rows":[[1]],"complete":false,"error":{"code":"time_limit","message":"too long"}}`},
+		{400, `{"error":{"code":"syntax","message":"no"}}`},
+		{500, `{"rows":[],"complete":true}`},
+		{200, ``},
+		{200, `[]`},
+	} {
+		if _, err := read(c.status, c.text); err == nil {
+			t.Errorf("status %d with %s passed for a whole answer", c.status, c.text)
+		}
+	}
+	var refused *hemolithError
+	if _, err := read(200, `{"rows":[[1]],"complete":false,"error":{"code":"time_limit","message":"too long"}}`); !errors.As(err, &refused) || refused.Code != "time_limit" {
+		t.Error(err)
+	}
+}
+
+func TestAServerThatStopsAnsweringIsNoticed(t *testing.T) {
+	if os.Getenv("STOPS_ANSWERING") != "" {
+		quiet = 300 * time.Millisecond
+		_, _, _, _, err := askPool([]Client{nil}, []PoolRow[int64]{{}, {}}, t.TempDir(), "x", func(Client, PoolRow[int64]) (any, string, error) {
+			time.Sleep(10 * time.Second)
+			return nil, "", nil
+		})
+		t.Fatal("it waited", err)
+	}
+	c := exec.Command(os.Args[0], "-test.run=TestAServerThatStopsAnsweringIsNoticed")
+	c.Env = append(os.Environ(), "STOPS_ANSWERING=1")
+	began := time.Now()
+	out, err := c.CombinedOutput()
+	var ended *exec.ExitError
+	if !errors.As(err, &ended) || ended.ExitCode() != exitHung || time.Since(began) > 8*time.Second {
+		t.Fatalf("%v after %v: %s", err, time.Since(began), out)
 	}
 }

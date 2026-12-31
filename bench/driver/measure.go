@@ -319,7 +319,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 	defer late.Stop()
 	watchdog := time.AfterFunc(length+60*time.Second, func() {
 		fmt.Fprintf(os.Stderr, "%s with %d clients hung for a minute past its end\n", workload, n)
-		os.Exit(3)
+		os.Exit(exitHung)
 	})
 	defer watchdog.Stop()
 	start := time.Now()

@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import glob
 import io
 import itertools
 import json
@@ -379,7 +380,7 @@ class Runner(unittest.TestCase):
                 "workloads": ["order_by_id", "customer_orders", "friend_feed", "insert_order", "mixed"], "writes": ["insert_order", "mixed"]}
         args = {"work": folder, "size": "small", "data": folder, "results": folder, "preset": "first", "name": "", "db": "", "workloads": "", "tag": "",
                 "clients": "1,8,32", "again": False, "no_lock": False, "turn": 240, "opt": [], "limit": 10, "settle": None, "server_cores": "24-27", "client_cores": "28-31",
-                "quiet_sets": "0-3:4-7/8-11:4-7"} | args
+                "quiet_sets": "0-3:4-7/8-11:4-7", "work_cores": "0-23", "program": None, "program_commit": None} | args
         b = bench.Bench(argparse.Namespace(**args))
         b._spec = spec
         os.makedirs(b.csv, exist_ok=True)
@@ -493,6 +494,357 @@ class Runner(unittest.TestCase):
                 order.append("me")
             t.join()
             self.assertEqual(order, ["me", "other"])
+
+
+class Failures(unittest.TestCase):
+    """One database that fails is written down as what it is, and the others go on."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = d.name
+        out = io.StringIO()
+        redirect = contextlib.redirect_stdout(out)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+        self.said = out
+
+    def bench(self, **args):
+        return Runner.bench(None, self.dir, **args)
+
+    def loaded(self, b):
+        for db in b.spec["databases"]:
+            b.mark("load", db)
+        return b
+
+    def failure(self, *parts):
+        return bench.read_json(os.path.join(self.dir, "small", "-".join(["failed", *parts]) + ".json"))
+
+    def test_the_others_go_on_and_only_they_are_done(self):
+        b = self.loaded(self.bench())
+        asked = []
+
+        def check_one(db):
+            asked.append(db["name"])
+            b.last_problems = ["WRONG order_by_id [7]"]
+            if db["name"] == "a":
+                raise bench.Trouble("stopped by itself", "exit code 101")
+            return db["name"] != "b"
+
+        b.check_one = check_one
+        with self.assertRaises(bench.SomeFailed) as e:
+            b.check()
+        self.assertEqual(str(e.exception), "check failed for a, b")
+        self.assertEqual(asked, ["a", "b", "c", "d"])
+        self.assertEqual((self.failure("check", "a")["kind"], self.failure("check", "a")["why"]), ("stopped by itself", "exit code 101"))
+        self.assertEqual((self.failure("check", "b")["kind"], self.failure("check", "b")["why"]), ("gave a wrong answer", "WRONG order_by_id [7]"))
+        self.assertIsNone(b.changed("check", b.spec["databases"][0]))  # so the next run tries it again
+        # Once it works, nothing is left that says it failed.
+        b.check_one = lambda db: True
+        b.check()
+        self.assertEqual([p for p in os.listdir(os.path.join(self.dir, "small")) if p.startswith("failed-")], [])
+
+    def test_a_step_that_was_done_stops_counting_when_it_fails(self):
+        b = self.loaded(self.bench())
+        db = b.spec["databases"][0]
+        b.mark("check", db, result={"wrong": False})
+        b.args.again, b.args.db, b.check_one = True, "a", lambda db: False
+        b.last_problems = []
+        with self.assertRaises(bench.SomeFailed):
+            b.check()
+        self.assertIsNone(b.changed("check", db))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "small", "check-a.json")))
+
+    def test_being_told_to_stop_is_not_a_failure(self):
+        b = self.loaded(self.bench())
+
+        def stop(db):
+            raise bench.Stopped("told to stop")
+
+        b.check_one = stop
+        with self.assertRaises(bench.Stopped):
+            b.check()
+        self.assertEqual(glob.glob(os.path.join(self.dir, "small", "failed-*")), [])
+
+    def test_a_database_that_is_not_loaded_is_not_tried(self):
+        b = self.bench()
+        b.mark("load", b.spec["databases"][1])
+        b.check_one = lambda db: True
+        with self.assertRaises(bench.SomeFailed):
+            b.check()
+        self.assertEqual(self.failure("check", "a")["kind"], "wasn't tried")
+        self.assertFalse(os.path.exists(b.failure_path("check", b.spec["databases"][1])))
+
+    def test_what_a_finished_step_found_goes_in_new_results_too(self):
+        b = self.loaded(self.bench())
+        db = b.spec["databases"][0]
+        b.mark("check", db, result={"wrong": False, "answers_checked": ["x"]})
+        later = self.bench(results=os.path.join(self.dir, "later"))
+        self.assertTrue(later.skip("check", db))
+        self.assertEqual(bench.read_json(os.path.join(self.dir, "later", "small", "check-a.json"))["answers_checked"], ["x"])
+
+    def test_a_step_that_is_done_after_all_did_not_fail(self):
+        """The marker is written before the note of an older failure goes, and a run can be cut off between the two."""
+        b = self.loaded(self.bench())
+        db = b.spec["databases"][0]
+        b.failed("check", db, bench.Trouble("stopped by itself"))
+        b.mark("check", db)
+        self.assertTrue(b.skip("check", db))
+        self.assertFalse(os.path.exists(b.failure_path("check", db)))
+
+    def runs(self, b, fails):
+        """Stand in for the servers. `fails` says which (database, workload) fail, and how."""
+        tried = []
+
+        def time_turn(turn, keep_going=False, **how):
+            self.assertTrue(keep_going)
+            out = []
+            for db, ws in turn:
+                tried.append((db["name"], tuple(ws)))
+                kinds = [fails[db["name"], w] for w in ws if (db["name"], w) in fails]
+                out.append(argparse.Namespace(db=db, workloads=ws, trouble=bench.Trouble(kinds[0], "why") if kinds else None))
+                for w in ws if not kinds else ():
+                    bench.write_json(b.result_path(db, w), {"measurements": [{"notes": ""}], "depends_on": b.depends_on("time", db)})
+            return out
+
+        b.time_turn = time_turn
+        return tried
+
+    def test_workloads_that_failed_together_are_tried_one_by_one(self):
+        b = self.loaded(self.bench(no_lock=True, db="a,b"))
+        tried = self.runs(b, {("a", "friend_feed"): "stopped answering"})
+        with self.assertRaises(bench.SomeFailed) as e:
+            b.time()
+        self.assertEqual(str(e.exception), "timing failed for a")
+        self.assertTrue(any("friend_feed" in ws and len(ws) > 1 for db, ws in tried if db == "a"))  # it did share a turn
+        self.assertEqual(self.failure("time", "a", "friend_feed")["kind"], "stopped answering")
+        dbs = {d["name"]: d for d in b.spec["databases"]}
+        have = {(n, w) for n in "ab" for w in b.workloads() if b.timed(dbs[n], w)}
+        self.assertEqual(have, {(n, w) for n in "ab" for w in b.workloads()} - {("a", "friend_feed")})
+        # The next run only tries what's missing.
+        tried = self.runs(b, {})
+        b.time()
+        self.assertEqual(tried, [("a", ("friend_feed",))])
+        self.assertEqual(glob.glob(os.path.join(self.dir, "small", "failed-*")), [])
+
+    def test_gives_up_on_a_server_that_never_starts(self):
+        b = self.loaded(self.bench(size="large", no_lock=True, db="a,b"))
+        tried = self.runs(b, {("a", w): "never started" for w in b.workloads()})
+        with self.assertRaises(bench.SomeFailed):
+            b.time()
+        self.assertEqual(len([t for t in tried if t[0] == "a"]), 3)
+        self.assertEqual(len([t for t in tried if t[0] == "b"]), len(b.workloads()))
+        kinds = sorted(bench.read_json(p)["kind"] for p in glob.glob(os.path.join(self.dir, "large", "failed-time-a-*")))
+        self.assertEqual(kinds, ["never started"] * 3 + ["wasn't tried"] * (len(b.workloads()) - 3))
+
+    def test_a_size_without_data_does_not_stop_another_size(self):
+        done = []
+
+        def do(args, step, size, part=None):
+            done.append((step, size))
+            if step == "gen" and size == "small":
+                raise OSError("no space left")
+            if step == "check" and size == "large":
+                raise bench.SomeFailed("check failed for a")
+
+        b = self.bench()
+        with unittest.mock.patch.object(bench, "do", do), unittest.mock.patch.object(bench, "estimate", lambda *_: ""), \
+                unittest.mock.patch.object(bench, "room_on_disk", lambda *_: ""), unittest.mock.patch.object(bench.Bench, "spec", b.spec):
+            self.assertFalse(bench.do_all(b.args, ["small", "large"]))
+        self.assertNotIn(("load", "small"), done)
+        self.assertNotIn(("time", "small"), done)
+        self.assertIn(("time", "large"), done)
+        self.assertEqual(done[-1], ("report", "small"))
+        state = bench.read_json(os.path.join(self.dir, "all.json"))
+        self.assertEqual(state["failed"], ["small, gen", "large, check"])
+        self.assertTrue(state["finished"])
+        self.assertEqual(self.failure("gen")["why"], "OSError: no space left")
+
+    def test_a_command_that_never_ends_is_stopped(self):
+        b = self.bench()
+        with unittest.mock.patch.dict(bench.MOST_MINUTES, {"totals": (0, 0.01, 0)}), self.assertRaises(bench.Trouble) as e:
+            b.within({"name": "a"}, "totals", ["sleep", "20"])
+        self.assertEqual(e.exception.kind, "stopped answering")
+
+    def test_a_driver_that_waits_for_ever_is_stopped(self):
+        p = subprocess.Popen(["sleep", "20"], stdout=subprocess.PIPE, text=True)
+        guard = bench.Guard(p, 0.2)
+        with self.assertRaises(bench.Trouble) as e:
+            bench.expect(p, "BEGIN", guard.why)
+        p.stdout.close()
+        self.assertEqual(e.exception.kind, "stopped answering")
+
+    def test_failures_do_not_say_where_things_are_on_this_machine(self):
+        b = self.bench()
+        b.failed("load", b.spec["databases"][0], SystemExit(f"no such file {self.dir}/small/x, or {os.path.expanduser('~')}/y"))
+        self.assertEqual(self.failure("load", "a")["why"], "no such file WORK/small/x, or HOME/y")
+
+
+class Page(unittest.TestCase):
+    """The results page never shows a figure that isn't what it looks like."""
+
+    spec = {"databases": [{"name": "a", "label": "A", "is_database": True, "program": "p", "notes": ["The client does the last step."], "cannot": {"mixed": "it can't yet"}},
+                          {"name": "b", "label": "B", "is_database": True}],
+            "workloads": ["order_by_id", "insert_order", "mixed"], "writes": ["insert_order", "mixed"]}
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = d.name
+        bench.write_json(self.path("machine.json"), {"processor": "x", "cores": 8, "memory_gb": 9, "kernel": "k", "file_system": "xfs", "server_cores": "0-3",
+                                                     "client_cores": "4-7", "memory_cap_bytes": 3 << 30})
+        self.made = {"data": "d", "preset": {"repeats": 5, "seconds": 10, "warm": 5, "settle": 240}, "settings": "s", "loading": "l", "image": "i", "options": []}
+        for db in "ab":
+            self.checked(db)
+            for w in ("order_by_id", "insert_order"):
+                self.timed(db, w)
+
+    def path(self, *p):
+        return os.path.join(self.dir, *p)
+
+    def program(self, db, build="one"):
+        return {"id": build, "commit": "c" * 40, "edited": False} if db == "a" else None
+
+    def checked(self, db, build="one", **more):
+        bench.write_json(self.path("small", f"check-{db}.json"), {"answers_checked": ["  order_by_id: 9 answers checked", "every answer is right"], "refused": 6,
+                         "wrong": False, "failed": {}, "depends_on": self.made | ({"program": build} if db == "a" else {})} | more)
+
+    def timed(self, db, workload, build="one", preset="final", started="1", speed=1234, **more):
+        m = measurement([speed, speed]) | {"clients": 1, "notes": "", "started": started, "requests": 9000, "p50_us": 1, "p95_us": 2, "p99_us": 3}
+        for r in m["repeats"]:
+            r.update({"requests": 9000, "server_cores": 1, "read_bytes": 0, "write_bytes": 0, "seconds": 0, "load_1min": 0, "other_read_bytes": 0, "other_write_bytes": 0})
+        bench.write_json(self.path("small", f"time-{db}-{workload}.json"), {
+            "database": db, "label": db.upper(), "is_database": True, "embedded": False, "workload": workload, "size": "small", "preset": preset, "options": [],
+            "balance": {"ok": True} if workload == "insert_order" else None, "data": "d", "depends_on": self.made | ({"program": build} if db == "a" else {}),
+            "client": "c", "program": self.program(db, build), "measurements": [m]} | more)
+
+    def failed(self, step, db, kind, workload=None):
+        name = "-".join(filter(None, ["failed", step, db, workload]))
+        bench.write_json(self.path("small", name + ".json"), {"size": "small", "step": step, "database": db, "label": db.upper(), "workload": workload, "kind": kind,
+                                                              "why": "exit code 101", "when": "", "program": None})
+
+    def page(self):
+        now = {db: {"image": "i", "loading": "l", "settings": "s", "client": "c"} for db in "ab"}
+        return bench.render(self.dir, self.spec, now)
+
+    def row(self, workload):
+        """What the first table shows for A and then for B."""
+        cells = next(line for line in self.page().splitlines() if line.startswith(f"| {workload} |")).split("|")
+        return cells[2].strip(), cells[4].strip()
+
+    def test_a_good_run(self):
+        page = self.page()
+        self.assertEqual(self.row("order_by_id"), ("1,234", "1,234"))
+        self.assertNotIn("void: ", page)
+        self.assertNotIn("went wrong", page)
+        self.assertIn("5 repeats of 10 s", page)
+        self.assertIn("**A's server:** commit cccccccccccc (file one)", page)
+        self.assertIn("**A:** The client does the last step.", page)
+        self.assertIn("- A: mixed, because it can't yet", page)
+        self.assertIn("**Flushes not checked on this size:** a, b.", page)
+
+    def test_the_cores_are_the_ones_that_were_used(self):
+        self.assertIn("servers on 0-3, the client on 4-7", self.page())  # nothing in the results says, so it's what the machine file has
+        for db in "ab":
+            for w in ("order_by_id", "insert_order"):
+                self.timed(db, w, server_cores="48-51", client_cores="40-47")
+        self.assertIn("servers on 48-51, the client on 40-47. SQLite and its client share 48-51", self.page())
+        self.assertNotIn("0-3", self.page())
+
+    def test_no_figure_for_a_database_with_a_wrong_answer(self):
+        self.checked("a", wrong=True)
+        for w in ("order_by_id", "insert_order"):
+            self.assertEqual(self.row(w), ("void", "1,234"))
+        self.assertIn("void: this database gave wrong answers when it was checked", self.page())
+
+    def test_no_figure_without_a_check(self):
+        os.unlink(self.path("small", "check-a.json"))
+        self.assertEqual(self.row("order_by_id"), ("void", "1,234"))
+        self.assertIn("**Answers not checked on this size:** a.", self.page())
+
+    def test_no_figure_when_another_build_was_checked(self):
+        self.checked("a", build="two")
+        self.assertEqual(self.row("order_by_id"), ("void", "1,234"))
+        self.assertIn("void: its answers were checked with different program", self.page())
+
+    def test_only_the_workload_it_could_not_do_is_left_out(self):
+        self.checked("a", failed={"order_by_id": "too much memory"})
+        self.assertEqual(self.row("order_by_id"), ("void", "1,234"))
+        self.assertEqual(self.row("insert_order"), ("1,234", "1,234"))
+        self.assertIn("**Couldn't do order_by_id**", self.page())
+
+    def test_two_builds_never_share_a_table(self):
+        self.timed("a", "insert_order", build="two", started="2")
+        self.checked("a", build="two")
+        self.assertEqual(self.row("order_by_id"), ("void", "1,234"))
+        self.assertEqual(self.row("insert_order"), ("1,234", "1,234"))
+        self.assertIn("timed with another build of the server, commit cccccccccccc (file one)", self.page())
+
+    def test_an_old_figure_does_not_hide_a_new_failure(self):
+        self.failed("time", "a", "stopped by itself", "order_by_id")
+        self.assertEqual(self.row("order_by_id"), ("void", "1,234"))
+        self.assertIn("- small, A, time, order_by_id: it **stopped by itself**. exit code 101", self.page())
+
+    def test_no_write_figure_without_every_flush(self):
+        self.failed("safety", "a", "didn't flush every commit")
+        self.assertEqual(self.row("order_by_id"), ("1,234", "1,234"))
+        self.assertEqual(self.row("insert_order"), ("void", "1,234"))
+
+    def test_a_trial_or_a_run_that_was_cut_off_says_so_first(self):
+        bench.write_json(self.path("all.json"), {"started": "2026-12-31T08:00:00+00:00", "finished": None, "failed": []})
+        self.timed("a", "order_by_id", preset="try")
+        top = self.page().split("- **Machine:**")[0]
+        self.assertIn("only a trial", top)
+        self.assertIn("isn't finished", top)
+        bench.write_json(self.path("all.json"), {"started": "x", "finished": "y", "failed": []})
+        self.timed("a", "order_by_id")
+        top = self.page().split("- **Machine:**")[0]
+        self.assertNotIn("only a trial", top)
+        self.assertNotIn("isn't finished", top)
+
+    def test_comparing_leaves_out_a_database_with_a_wrong_answer(self):
+        def compared():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bench.compare(self.dir, self.dir)
+            return out.getvalue()
+
+        self.assertNotIn("void", compared())
+        self.checked("a", wrong=True)
+        self.assertEqual(compared().count("void in one of them"), 2)
+
+    def test_a_figure_with_nothing_behind_it(self):
+        m = measurement([0, 0])
+        for r in m["repeats"]:
+            r["requests"] = 0
+        self.assertIn("void: nothing was answered in 2 of 2 repeats", bench.verdict(m, None))
+        self.assertTrue(bench.shaky(measurement([100, 100], errors=1)))
+        self.assertTrue(bench.shaky(measurement([100, 100], timeouts=1)))
+
+
+class Copies(unittest.TestCase):
+    def test_logs_that_are_files_get_real_copies_too(self):
+        with tempfile.TemporaryDirectory() as d:  # it may not be able to clone files, so `run` asks for "auto" and we look at what was wanted
+            source, target, ran = os.path.join(d, "loaded"), os.path.join(d, "copy"), []
+            for p in ("server/databases/1/data", "server/databases/1/log0", "server/databases/1/log1", "server/users/log0", "wal/one"):
+                os.makedirs(os.path.dirname(os.path.join(source, p)), exist_ok=True)
+                with open(os.path.join(source, p), "w") as f:
+                    f.write(p)
+            b = Runner.bench(None, d)
+
+            def run(command, **kw):
+                ran.append(command)
+                return subprocess.run([c.replace("--reflink=always", "--reflink=auto") for c in command], check=True)
+
+            with unittest.mock.patch.object(bench, "run", run):
+                b.copy(source, target, ["server/databases/*/log?", "server/users/log?", "wal"])
+                real = {os.path.relpath(c[-2], source) for c in ran if "--reflink=never" in c}
+                self.assertEqual(real, {"server/databases/1/log0", "server/databases/1/log1", "server/users/log0", "wal"})
+                with open(os.path.join(target, "server/databases/1/log1")) as f:
+                    self.assertEqual(f.read(), "server/databases/1/log1")
+                self.assertTrue(os.path.exists(os.path.join(target, "wal", "one")))
+                with self.assertRaises(SystemExit):  # a log that has moved must not pass for one that was copied
+                    b.copy(source, target, ["server/journal"])
 
 
 if __name__ == "__main__":
