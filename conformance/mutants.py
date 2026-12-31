@@ -580,19 +580,28 @@ STEPS = "where", "group", "having", "columns", "distinct", "order", "offset", "l
 FEWER = tuple(s for s in STEPS if s not in ("group", "having"))     # what a list has, and a read with no totals
 STAGES = '''
         def in_stages(groups, plan, columns, distinct, total=False, having=None, one=lambda f: f.out):
-            stages, done = STAGES_HERE if total == GROUPED else STAGES_ELSEWHERE, set()
+            stages = STAGES_HERE if total == GROUPED else STAGES_ELSEWHERE
+
+            class Late(dict):       # Works a column out when something first asks for it, so a sort key needs only its own.
+                def __init__(late, f):
+                    late.f = f
+
+                def __missing__(late, i):
+                    late[i] = self.value(columns[i], late.f)
+                    return late[i]
+
+            def late(f):
+                f.out = f.out if isinstance(f.out, Late) else Late(f)
+                return f.out
 
             def out(f):
-                if id(f) not in done:
-                    done.add(id(f))
-                    f.out = [self.value(c, f) for c in columns]
-                return tuple(f.out)
+                return tuple(late(f)[i] for i in range(len(columns)))
 
             def only(test):
                 return [kept for g in groups if (kept := [f for f in g if test(f)])]
 
             def key(node):
-                return lambda f: ("Heading(" in repr(node) and out(f), self.value(node, f))[1]
+                return lambda f: (late(f), self.value(node, f))[1]
 
             for stage in stages:
                 flat, seen = [f for g in groups for f in g], set()
@@ -617,6 +626,8 @@ STAGES = '''
                 elif stage == "limit" and plan.limit is not None:
                     groups = [[f] for f in flat[:plan.limit]]
             cuts = (plan.limit, plan.offset) if stages[-2:] == ("offset", "limit") else (None, 0)
+            for f in (f for g in groups for f in g):
+                f.out = list(out(f))
             return cut([[one(f) for f in g] for g in groups], *cuts)
 '''
 
