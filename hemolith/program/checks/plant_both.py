@@ -41,7 +41,7 @@ BACK = r"was refused or deleted, and it's there|refused or deleted, and somebody
 # What goes wrong, then each file with the code as it is and the broken version, how both.py is run, and the problem that it has to find.
 MISTAKES = [
     ("a new root isn't flushed before the old pages and the old log are used again",
-     [(S + "tidy.blood", "    store.flush()?\n    // Only now can the old root's pages be used again.", "    // Only now can the old root's pages be used again.")],
+     [(S + "tidy.blood", "next_slot(slots), root) catch { e => fail page_error(e) }\n    store.flush()?\n", "next_slot(slots), root) catch { e => fail page_error(e) }\n")],
      look("power", "log", "--every", "1"), BROKEN),
     ("the pages aren't flushed before the root that points to them",
      [(S + "tidy.blood", "    store.flush()?\n    let (slots, _) = slots_now(store)?", "    let (slots, _) = slots_now(store)?")],
