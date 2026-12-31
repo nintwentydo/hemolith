@@ -300,6 +300,54 @@ test "a row that has gone can still be pointed at until the request ends" {
     }
 }
 
+/// A delete stops at one of the rows it deletes, so nothing may trust where that row was. Until the request ends, other rows can still point at
+/// it. Each of these is one request, and another one reads what it saved.
+test "a row that has just been deleted isn't found where it was" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (one, two, note, new) = ("'${uid(1).text()}'", "'${uid(2).text()}'", "'${uid(3).text()}'", "'${uid(9).text()}'")
+        let setup = "create table P (n int); create table Note (about references P inverse notes, x int);
+            insert into P set id = $two, n = 2; insert into P set id = $one, n = 1;
+            insert into Note set id = $note, about = $one, x = 0; insert into Note set id = '${uid(4).text()}', about = $two, x = 0"
+        for deleted in ["id = $one", "n = 1", "exists(notes where id = $note)", "id = $one and exists(notes where id = $note)"] {
+            for (after, count, wanted) in [
+                ("update Note set x = 1 where about = $one; update Note set about = $two where true", 4u64, "1, 2 | 0, 2"),
+                ("update Note set about = $two, x = 5 where about = $one", 2, "5, 2 | 0, 2"),
+                ("update Note set about = $two, x = 5 where about = $one or x = 9", 2, "5, 2 | 0, 2"),
+                ("update Note set about = $two, x = count(P) + count(Note where about = $one) where about = $one", 2, "2, 2 | 0, 2"),
+                ("update Note set x = 7 where exists(Note where about = $one); delete from Note where about = $one", 4, "7, 2"),
+                ("delete from Note where about = $one", 2, "0, 2"),
+                ("delete from P where n = 5; delete from Note where about = $one", 2, "0, 2"),
+                ("insert into P set id = $new, n = 9; update Note set about = $new where about = $one; update Note set x = 3 where about = $new", 4, "3, 9 | 0, 2"),
+                ("update Note set about = $new where about = $one; update Note set x = 3 where about = $new; insert into P set id = $new, n = 9; update Note set x = x + 1 where about = $new", 5, "4, 9 | 0, 2"),
+            ] {
+                let request = "delete from P where $deleted; $after"
+                let see = "select x, about.n as n from Note order by id"
+                let said = both_say_afresh(setup, "$request; $see", Params.new())?
+                if said != "changed $count x, n | $wanted" { dbg("$request: $said") }
+                assert said == "changed $count x, n | $wanted"
+                let store = store_with(setup)?
+                defer MemoryStore.release(move store)
+                assert say(store, request, Params.new(), anything) == "changed $count "
+                assert both_say(store, see, Params.new()) == "changed 0 x, n | $wanted"
+                let left = if request.contains("set id = $new") { "2 | 9" } else { "2" }
+                assert both_say(store, "select n from P order by n", Params.new()) == "changed 0 n | $left"
+            }
+        }
+        // Here only a loop inside another one stopped at the row that goes. In the second, it goes because another row does.
+        for (tables, request, wanted) in [
+            ("create table P (n int); create table Pal (l references P, r references P, between l and r inverse friends); insert into P set id = $two, n = 2; insert into P set id = $one, n = 1; insert into Pal set l = $two, r = $one",
+             "delete from P where n = 1 and exists(P where n = 1); update P set n = count(friends) where true; delete from Pal where true; select n from P", "changed 3 n | 0"),
+            ("create table Root (n int); create table P (root references Root on delete cascade inverse kids); create table Note (about references P, x int);
+                insert into Root set id = $new, n = 1; insert into Root set id = $note, n = 2; insert into P set id = $one, root = $new; insert into P set id = $two, root = $note; insert into Note set about = $one, x = 0",
+             "delete from Root where exists(kids where id = $one); update Note set x = 1, about = $two where about = $one; select x, about.root.n as n from Note", "changed 2 x, n | 1, 2"),
+        ] {
+            let said = both_say_afresh(tables, request, Params.new())?
+            if said != wanted { dbg("$request: $said") }
+            assert said == wanted
+        }
+    }
+}
+
 test "a route never goes through a row that has gone" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Three rows in a line, A to B to C, then forty links from A to rows that go, and one more to C.

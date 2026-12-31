@@ -1,0 +1,915 @@
+/// Many writers and readers at once, on real threads. A test that never ends means somebody waited for ever.
+///
+/// Everything in the database follows from how many writes there have been, so it's easy to work out what a snapshot should hold.
+/// Tree 1 has a row for each of the last `keeps` writes, tree 2 has 16 rows that writes take turns to replace, and tree 3 has the
+/// count. Tree 4 is a copy of tree 1, made by loading it, and tree 3 also says how many writes there were by then.
+namespace hemolith.store
+
+priv const COUNT: [u8; 1] = [110]
+priv const COPIED: [u8; 1] = [99]
+priv const TURNS: u64 = 16
+
+priv fn number_key(n: u64) -> Vec<u8> { let k: Vec<u8> = []; k.push_u64_be(n); k }
+
+priv fn row_of(n: u64) -> Vec<u8> {
+    let size = [12u64, 100, 300, 900, 3000, 9000][stir(n) % 6]
+    let unit = [((n * 31 + i * (n % 7 + 1)) % 256).to_u8() for i in 0u64..251]
+    let v = Vec.with_capacity<u8>(size + 251)
+    v.push_u64_le(n)
+    while v.len() < size { v.push_bytes(unit.view_of()) }
+    v.truncate(size)
+    v
+}
+
+priv fn count_from(v: Vec<u8>) -> u64 { if v.len() == 8 { std.bytes.load_u64_le(v, 0) } else { 0 } }
+
+/// Makes the change that comes next, and says which it is.
+priv fn add_next(mut w: Write, s: Session, keeps: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let v: Vec<u8> = []
+    let _ = w.get(s, 3, COUNT, mut v) catch { e => fail page_error(e) }
+    let n = count_from(v) + 1
+    let value = row_of(n)
+    w.put(s, 1, number_key(n).view_of(), value.view_of())?
+    if n > keeps { let _ = w.delete(s, 1, number_key(n - keeps).view_of())? }
+    w.put(s, 2, number_key(n % TURNS).view_of(), value.view_of())?
+    v.clear()
+    v.push_u64_le(n)
+    w.put(s, 3, COUNT, v.view_of())?
+    n
+}
+
+/// The record of a change: its number, how many rows to keep, and a copy of the value so that the log has something to carry.
+priv fn next_record(n: u64, keeps: u64) -> Vec<u8> { let b: Vec<u8> = []; b.push_u64_le(n); b.push_u64_le(keeps); b.push_bytes(row_of(n).view_of()); b }
+
+priv fn next_again(mut w: Write, s: Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { Error } {
+    let n = add_next(mut w, s, std.bytes.load_u64_le(r.bytes, 8))?
+    // A record that's missing or comes twice.
+    if n != std.bytes.load_u64_le(r.bytes, 0) { fail Error.BadRoot }
+}
+
+/// Saves the next change, and gives its number.
+priv fn save_next(s: Session, keeps: u64) -> u64 needs { std.sys.Fs } fails { Error } { save_either(s, keeps, true)? }
+
+priv fn count_in(n: Snapshot, mut v: Vec<u8>) -> u64 needs { std.sys.Fs } fails { hemolith.pages.Error } { let _ = n.tree(3)?.get(COUNT, mut v)?; count_from(v) }
+
+/// Row `i` of tree 1. If it isn't there, `v` is empty, and a copy that has it won't look right.
+priv fn get_row(n: Snapshot, i: u64, mut v: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } { v.clear(); let _ = n.tree(1)?.get(number_key(i).view_of(), mut v)? }
+
+/// Copies tree 1 as it was before this write to tree 4, the way that an index would be built, and notes how many writes that was.
+priv fn copy_rows(mut w: Write, s: Session, keeps: u64) needs { std.sys.Fs } fails { Error } {
+    let n = w.settle(s)?
+    let l = w.start_load(s, 80)
+    let v: Vec<u8> = []
+    let count: u64 = 0
+    let copied: Result<(), Error> = try {
+        count = count_in(n, mut v) catch { e => fail page_error(e) }
+        for i in count.saturating_sub(keeps) + 1..count + 1 {
+            get_row(n, i, mut v) catch { e => fail page_error(e) }
+            l.add(s, number_key(i).view_of(), v.view_of())?
+        }
+    }
+    n.close()
+    if copied is .Err(e) { l.give_up(s); fail e }
+    w.take_load(s, move l, 4)?
+    v.clear()
+    v.push_u64_le(count)
+    w.put(s, 3, COPIED, v.view_of())?
+}
+
+/// `begin`, by asking again and again for a moment at a time.
+priv fn begin_by_asking(s: Session) -> Write fails { Error } {
+    loop { if s.begin_within(std.time.nanos(100_000))? is .Some(w) { return w } }
+}
+
+/// The same, and maybe without the log, as a slow structure change does.
+priv fn save_either(s: Session, keeps: u64, logged: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let w = if logged { s.begin()? } else { begin_by_asking(s)? }
+    let made: Result<u64, Error> = try { if !logged { copy_rows(mut w, s, keeps)? }; add_next(mut w, s, keeps)? }
+    match move made {
+        .Ok(n) => { if logged { w.finish(s, 0, next_record(n, keeps).view_of(), .Ordinary)? } else { w.finish_without_log(s)? }; n },
+        .Err(e) => { w.give_up(s, ()).wait(s)?; fail e },
+    }
+}
+
+/// Starts a write, looks at the count, and is turned down. The count is the answer.
+priv fn ask(s: Session) -> u64 needs { std.sys.Fs } fails { Error } {
+    let w = begin_by_asking(s)?
+    let v: Vec<u8> = []
+    let got = try w.get(s, 3, COUNT, mut v)
+    let answer = w.give_up(s, count_from(v)).wait(s)?
+    if got is .Err(e) { fail page_error(e) }
+    answer
+}
+
+/// Whether the snapshot holds exactly what it should after that many writes. Looks at every row, or at one in `every`.
+priv fn is_right(n: Snapshot, keeps: u64, every: u64) -> Option<u64> needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let v: Vec<u8> = []
+    let _ = n.tree(3)?.get(COUNT, mut v)?
+    let count = count_from(v)
+    let rows = n.tree(1)?
+    if rows.entries() != std.num.min(count, keeps) || n.tree(2)?.entries() != std.num.min(count, TURNS) { return .None }
+    let i = count
+    while i > 0 && i + keeps > count {
+        if !rows.get(number_key(i).view_of(), mut v)? || v != row_of(i) { return .None }
+        if count - i < TURNS && (!n.tree(2)?.get(number_key(i % TURNS).view_of(), mut v)? || v != row_of(i)) { return .None }
+        i = i.saturating_sub(every)
+    }
+    v.clear()
+    let _ = n.tree(3)?.get(COPIED, mut v)?
+    let copied = count_from(v)
+    let copy = n.tree(4)?
+    if copy.entries() != std.num.min(copied, keeps) { return .None }
+    let i = copied
+    while i > 0 && i + keeps > copied {
+        if !copy.get(number_key(i).view_of(), mut v)? || v != row_of(i) { return .None }
+        i = i.saturating_sub(every)
+    }
+    .Some(count)
+}
+
+/// What the callers were told between them.
+priv struct Heard {
+    /// The highest count that anyone saved, saw, or was turned down with.
+    priv newest: std.sync.Atomic<u64>,
+    priv saves: std.sync.Atomic<u64>,
+    priv refusals: std.sync.Atomic<u64>,
+    priv wrong: std.sync.Atomic<u64>,
+    priv done: std.sync.Atomic<u64>,
+    priv log_most: std.sync.Atomic<u64>,
+}
+
+priv fn heard_nothing() -> Heard {
+    Heard {
+        newest: std.sync.Atomic.new<u64>(0), saves: std.sync.Atomic.new<u64>(0), refusals: std.sync.Atomic.new<u64>(0),
+        wrong: std.sync.Atomic.new<u64>(0), done: std.sync.Atomic.new<u64>(0), log_most: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+priv fn raise(a: std.sync.Atomic<u64>, to: u64) {
+    let now = a.load(.Relaxed)
+    while now < to { let (was, ok) = a.compare_exchange(now, to, .Relaxed, .Relaxed); if ok { return }; now = was }
+}
+
+priv fn writes(db: Store, who: u64, count: u64, keeps: u64, h: Heard) needs { std.sys.Fs } {
+    let s = db.open_session() ?? { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+    defer s.close()
+    for i in 0u64..count {
+        if stir(who * 91 + i) % 4 == 0 {
+            match (try ask(s)) { .Ok(n) => raise(h.newest, n), .Err(e) => { heard_error(h, e); return } }
+        }
+        match (try save_either(s, keeps, stir(who * 57 + i) % 12 != 0)) {
+            .Ok(n) => { raise(h.newest, n); let _ = h.saves.fetch_add(1, .Relaxed) },
+            .Err(e) => { heard_error(h, e); return },
+        }
+        raise(h.log_most, db.log.used())
+    }
+}
+
+/// Once the store has stopped, `Stopped` is the only answer to a write. A page may fail to load, but only after that.
+priv fn heard_error(h: Heard, e: Error) { if e is .Stopped | .Page { .. } { let _ = h.refusals.fetch_add(1, .Relaxed) } else { let _ = dbg("odd error: $e"); let _ = h.wrong.fetch_add(1, .Relaxed) } }
+
+/// Looks at one snapshot after another until the writers are done. Each has to be right, and stay right.
+priv fn reads(db: Store, writers: u64, keeps: u64, every: u64, h: Heard) needs { std.sys.Fs } {
+    let s = db.open_session() ?? { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+    defer s.close()
+    let before: u64 = 0
+    while h.done.load(.Relaxed) < writers {
+        let n = s.read() ?? { return }
+        let (first, second) = (try is_right(n, keeps, every), try is_right(n, keeps, every))
+        n.close()
+        if first is .Ok(.Some(count)) && second is .Ok(.Some(same)) {
+            // The same thing twice, and never older than the one before.
+            if count != same || count < before { let _ = h.wrong.fetch_add(1, .Relaxed) }
+            before = count
+            raise(h.newest, count)
+        } else if first is .Ok(.None) || second is .Ok(.None) || !db.core.is_stopped() { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+        else { return }
+    }
+}
+
+/// Runs one full check after another.
+priv fn checks(db: Store, writers: u64, h: Heard) needs { std.sys.Fs } {
+    let s = db.open_session() ?? { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+    defer s.close()
+    while h.done.load(.Relaxed) < writers {
+        match (try s.check()) {
+            // A page that a failed flush lost can look damaged, but only once the store has stopped.
+            .Ok(problems) => if problems.len() > 0 && !db.core.is_stopped() { let _ = dbg("the check found ${problems.len()} problems"); let _ = h.wrong.fetch_add(1, .Relaxed) },
+            .Err(e) => { heard_error(h, e); return },
+        }
+    }
+}
+
+priv fn looks_after(db: Store, writers: u64, h: Heard) needs { std.sys.Fs, std.tasks.Tasks } {
+    let s = db.open_session() ?? { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+    defer s.close()
+    while h.done.load(.Relaxed) < writers {
+        if (try s.upkeep()) is .Err(e) { heard_error(h, e); return }
+        std.tasks.sleep(std.time.millis(1)) ?? {}
+    }
+}
+
+@derive(Copy)
+priv struct Crowd { priv writers: u64, priv each: u64, priv readers: u64, priv keeps: u64, priv every: u64, priv upkeep: bool, priv checks: bool }
+
+/// Everyone at once, until every writer has finished or been refused.
+priv fn crowd(db: Store, c: Crowd, h: Heard) needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_for([w for w in 0u64..c.writers + c.readers + 2]) { who =>
+        if who < c.writers { writes(db, who, c.each, c.keeps, h); let _ = h.done.fetch_add(1, .Relaxed) }
+        else if who < c.writers + c.readers { reads(db, c.writers, c.keeps, c.every, h) }
+        else if who == c.writers + c.readers { if c.upkeep { looks_after(db, c.writers, h) } }
+        else if c.checks { checks(db, c.writers, h) }
+    }
+}
+
+/// Opens it with nobody else about, and gives how many writes there are if everything's right.
+priv fn count_after(options: Options, keeps: u64) -> Option<u64> needs { std.sys.Fs } {
+    let db = open<Error>("/db", options, next_again) catch { e => { let _ = dbg("won't open: $e"); return .None } }
+    defer db.close()
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    let n = s.read() ?? { return .None }
+    let count = try is_right(n, keeps, 1)
+    n.close()
+    if (try is_healthy(s)).is_err() { return .None }
+    // It has to take another write too.
+    let next = try save_next(s, keeps)
+    match (count, next) { (.Ok(.Some(a)), .Ok(b)) => if b == a + 1 { .Some(a) } else { .None }, _ => .None }
+}
+
+test "threads: everyone at once, with nothing going wrong" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let h = heard_nothing()
+        {
+            let db = open<Error>("/db", Options { sessions: 16, ..small() }, next_again)?
+            defer db.close()
+            Drive.set_faults(Faults { slow: true })
+            crowd(db, Crowd { writers: 8, each: 25, readers: 3, keeps: 40, every: 1, upkeep: seed % 2 == 0, checks: seed % 4 < 2 }, h)
+            let c = Drive.counts()
+            let _ = dbg("${h.saves.load(.Relaxed)} saves in ${c.flushes} flushes, ${db.stats()}")
+            assert db.stats().tidied > 1
+        }
+        assert h.saves.load(.Relaxed) == 200 && h.wrong.load(.Relaxed) == 0 && h.refusals.load(.Relaxed) == 0
+        Drive.set_faults(Faults {})
+        assert count_after(small(), 40) == .Some(200)
+    }
+}
+
+/// Something goes wrong while everyone's busy. Whatever anyone was told has to be there when it opens again.
+priv fn trouble(f: Faults, cut: Option<u64>, upkeep: bool) -> (u64, u64, u64, Option<u64>) needs { std.sys.Fs, std.tasks.Tasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let h = heard_nothing()
+        create("/db", small()) ?? { return (0, 0, 1, .None) }
+        {
+            let db = open<Error>("/db", Options { sessions: 16, ..small() }, next_again) ?? { return (0, 0, 1, .None) }
+            defer db.close()
+            Drive.set_faults(f)
+            crowd(db, Crowd { writers: 8, each: 1000, readers: 2, keeps: 40, every: 1, upkeep, checks: !upkeep }, h)
+        }
+        if cut is .Some(mix) { Drive.cut(mix) } else { Drive.set_faults(Faults {}); Drive.all_let_go() }
+        (h.newest.load(.Relaxed), h.refusals.load(.Relaxed), h.wrong.load(.Relaxed), count_after(small(), 40))
+    }
+}
+
+test "threads: the power goes while everyone's busy" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for i in 0u64..12 {
+            let pick = stir(seed * 100 + i)
+            let (newest, refusals, wrong, count) = trouble(Faults { slow: true, power: 1 + pick % 150 }, .Some(pick), i % 2 == 0)
+            if wrong != 0 || (count ?? 0) < newest { let _ = dbg("power ${1 + pick % 150}, mix $pick: heard of $newest, $wrong wrong, $count there") }
+            assert wrong == 0 && refusals >= 8
+            assert count is .Some(c) && c >= newest
+        }
+    }
+}
+
+test "threads: a write or flush fails while everyone's busy" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for i in 0u64..12 {
+            let pick = stir(seed * 100 + i)
+            let at = 1 + pick % 40
+            let f = if i % 4 == 0 { Faults { slow: true, write: at, ..Faults {} } } else { Faults { slow: true, flush: at, shows_lost: i % 2 == 0, ..Faults {} } }
+            let (newest, refusals, wrong, count) = trouble(f, if i % 3 == 0 { .None } else { .Some(pick) }, i % 2 == 0)
+            if wrong != 0 || (count ?? 0) < newest { let _ = dbg("fault $at, kind ${i % 4}, mix $pick: heard of $newest, $wrong wrong, $count there") }
+            assert wrong == 0 && refusals >= 8
+            assert count is .Some(c) && c >= newest
+        }
+    }
+}
+
+/// One save or one refusal, with a session of its own.
+priv fn by_itself(db: Store, saves: bool) -> Option<u64> needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    .Some(if saves { save_next(s, 40) ?? { return .None } } else { ask(s) ?? { return .None } })
+}
+
+/// Long enough for another thread to get somewhere.
+priv fn a_moment() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(20)) ?? {} }
+
+/// The newest log record that a reader can see, or a lot if it can't read.
+priv fn safe_now(s: Session) -> u64 { let n = s.read() ?? { return 1000 }; let at = n.logged(); n.close(); at }
+
+/// Saves one key after another until something says no. Says how many it saved, and whether it was because the disk was full.
+priv fn saves_until_full(db: Store, saved: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    for i in 0u64..2000 {
+        match (try save(s, 1, "k$i", long_value(i))) { .Ok(_) => { let _ = saved.fetch_add(1, .Relaxed) }, .Err(e) => { if e != Error.DiskFull { let _ = dbg("odd error: $e") }; return e == Error.DiskFull } }
+    }
+    false
+}
+
+priv fn tidies(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    (try s.tidy()).is_ok()
+}
+
+test "threads: a write that runs out of room waits for the tidy-up that's running" {
+    // With bursts this big, the first flush is for the pages and the second is for the root.
+    for hold in 1u64..3 {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            create("/db", small())?
+            let saved = std.sync.Atomic.new<u64>(0)
+            {
+                let db = open<Error>("/db", Options { burst: 8_388_608, ..small() }, next_again)?
+                defer db.close()
+                assert by_itself(db, true) == .Some(1)
+                Drive.set_faults(Faults { hold })
+                let answered = std.sync.Atomic.new<u64>(0)
+                let (tidied, full, early) = (false, false, 0u64)
+                scope {
+                    let tidier = fork { tidies(db) }
+                    Drive.wait_for_hold()
+                    // From now on no file can get any bigger, so the writer soon needs what the tidy-up will free.
+                    Drive.set_faults(Faults { room: Drive.size(1) + Drive.size(2) + Drive.size(3) })
+                    let writer = fork { let r = saves_until_full(db, saved); answered.store(1, .Release); r }
+                    a_moment()
+                    early = answered.load(.Acquire)
+                    Drive.let_go()
+                    tidied = std.tasks.Task.join_ok(move tidier)
+                    full = std.tasks.Task.join_ok(move writer)
+                }
+                if early != 0 || !tidied || !full { let _ = dbg("flush $hold: early $early, tidied $tidied, full $full, ${saved.load(.Relaxed)} saved") }
+                assert early == 0 && tidied && full
+                Drive.set_faults(Faults {})
+                assert by_itself(db, true) == .Some(2)
+            }
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..saved.load(.Relaxed) { assert has(s, i)? }
+            assert !(has(s, saved.load(.Relaxed))?)
+        }
+    }
+}
+
+/// Waits up to ten seconds for its turn, then drops the write.
+priv fn gets_a_turn(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    match (try s.begin_within(std.time.millis(10_000))) {
+        .Ok(.Some(w)) => (try w.give_up(s, ()).wait(s)).is_ok(),
+        .Ok(.None) => false,
+        .Err(_) => false,
+    }
+}
+
+test "threads: whoever waits a while for their turn gets it as soon as it's free" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), next_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let w = s.begin()?
+        let got = false
+        scope {
+            let waiter = fork { gets_a_turn(db) }
+            a_moment()
+            w.give_up(s, ()).wait(s) ?? {}
+            got = std.tasks.Task.join_ok(move waiter)
+        }
+        assert got
+        assert by_itself(db, true) == .Some(1)
+    }
+}
+
+test "threads: a refusal waits for the flush under it" {
+    for fails in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), next_again)?
+            defer db.close()
+            let reader = db.open_session()?
+            defer reader.close()
+            Drive.set_faults(Faults { hold: 1, flush: if fails { 1 } else { 0 } })
+            let answered = std.sync.Atomic.new<u64>(0)
+            let (saved, asked, early) = (false, false, 0u64)
+            scope {
+                let saver = fork { by_itself(db, true) == .Some(1) }
+                Drive.wait_for_hold()
+                // The write is in the log and its flush is under way. This one sees it, so the answer can't come out yet.
+                let asker = fork { let r = by_itself(db, false); answered.store(1, .Release); r == .Some(1) }
+                a_moment()
+                early = answered.load(.Acquire)
+                // Readers never wait, and don't see it.
+                early += safe_now(reader)
+                Drive.let_go()
+                saved = std.tasks.Task.join_ok(move saver)
+                asked = std.tasks.Task.join_ok(move asker)
+            }
+            assert early == 0 && saved == !fails && asked == !fails
+        }
+    }
+}
+
+test "threads: many readers and one writer, with far less memory than data" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let options = Options { write_bytes: 131_072, log_limit: 400_000, ..tight() }
+        let h = heard_nothing()
+        {
+            let db = open<Error>("/db", options, next_again)?
+            defer db.close()
+            {
+                let s = db.open_session()?
+                defer s.close()
+                for i in 0u64..1200 { let _ = save_next(s, 1000) catch { e => { let _ = dbg("save $i: $e, ${db.stats()}"); fail e } } }
+            }
+            let live = db.stats().live * hemolith.pages.PAGE
+            assert live > 3 * options.cache_bytes
+            crowd(db, Crowd { writers: 1, each: 400, readers: 8, keeps: 1000, every: 1 + 7 * (seed % 5), upkeep: seed % 2 == 0, checks: true }, h)
+            let _ = dbg("$live bytes of data, ${db.stats()}")
+        }
+        assert h.wrong.load(.Relaxed) == 0 && h.refusals.load(.Relaxed) == 0 && h.saves.load(.Relaxed) == 400
+        assert count_after(options, 1000) == .Some(1600)
+    }
+}
+
+test "threads: writes that come faster than tidy-ups can save them" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        // Memory is so small that a few writes fill it, and every flush is slow.
+        let options = Options { write_bytes: 131_072, ..tight() }
+        let h = heard_nothing()
+        {
+            let db = open<Error>("/db", options, next_again)?
+            defer db.close()
+            Drive.set_faults(Faults { slow: true })
+            // Half the time somebody promises to look after it, and then never does.
+            { let s = db.open_session()?; defer s.close(); s.upkeep()? }
+            crowd(db, Crowd { writers: 9, each: 60, readers: 1, keeps: 300, every: 11, upkeep: seed % 2 == 0, checks: false }, h)
+            let _ = dbg("most in the log ${h.log_most.load(.Relaxed)}, ${db.stats()}")
+        }
+        // Nobody was refused, and the log never got far past twice its limit: that, and what nine writers can add before they look.
+        assert h.wrong.load(.Relaxed) == 0 && h.refusals.load(.Relaxed) == 0 && h.saves.load(.Relaxed) == 540
+        assert h.log_most.load(.Relaxed) < 2 * options.log_limit + 9 * 16_384
+        Drive.set_faults(Faults {})
+        assert count_after(options, 300) == .Some(540)
+    }
+}
+
+/// Loads a tree with a session of its own, and gives up in the end.
+priv fn loads_and_gives_up(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    let w = s.begin() ?? { return false }
+    let loaded = try load_rows(mut w, s, 5, 300, "loaded ".repeat(30))
+    let gave = try w.give_up(s, ()).wait(s)
+    loaded.is_ok() && gave.is_ok()
+}
+
+/// Only one thread at a time may flush the data file or write to it, or the wrong one could hear that a flush failed.
+test "threads: a load waits to write while a tidy-up is flushing" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        // The file has room to start with, because growing it doesn't have to wait.
+        let options = Options { step: 4_194_304, ..small() }
+        create("/db", options)?
+        let db = open<Error>("/db", options, next_again)?
+        defer db.close()
+        assert by_itself(db, true) == .Some(1)
+        Drive.set_faults(Faults { hold: 1 })
+        let (tidied, loaded, early) = (false, false, 0u64)
+        scope {
+            let tidier = fork { tidies(db) }
+            Drive.wait_for_hold()
+            Drive.set_faults(Faults {})
+            let loader = fork { loads_and_gives_up(db) }
+            a_moment()
+            early = Drive.counts().writes
+            Drive.let_go()
+            tidied = std.tasks.Task.join_ok(move tidier)
+            loaded = std.tasks.Task.join_ok(move loader)
+        }
+        assert early == 0 && tidied && loaded
+        assert Drive.counts().writes > 0
+    }
+}
+
+/// Writes out whatever is only in memory, as a write does when memory is full.
+priv fn writes_out(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    (try s.write_out()).is_ok()
+}
+
+/// If two threads wrote pages at once, the slower one could put an old page back over a new one.
+test "threads: whoever runs out of memory waits to write while a tidy-up is writing" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..5 { save(s, 1, "k$i", "$i ".repeat(3000))? }
+        assert db.stats().unwritten > 5
+        // The tidy-up's first write is a page.
+        Drive.set_faults(Faults { hold_write: 1 })
+        let (tidied, wrote, early) = (false, false, 1u64)
+        scope {
+            let tidier = fork { tidies(db) }
+            Drive.wait_for_hold()
+            let other = fork { writes_out(db) }
+            a_moment()
+            early = Drive.counts().writes
+            Drive.let_go()
+            tidied = std.tasks.Task.join_ok(move tidier)
+            wrote = std.tasks.Task.join_ok(move other)
+        }
+        if early != 0 { let _ = dbg("$early writes while the tidy-up was in the middle of one") }
+        assert early == 0 && tidied && wrote
+        is_healthy(s)?
+    }
+}
+
+/// Starts a write on top of one that isn't safe, and reads what it started from. That's the count, or nothing if it went wrong.
+priv fn settles(db: Store) -> Option<u64> needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    let w = s.begin() ?? { return .None }
+    let count = try { let n = w.settle(s)?; let c = try is_right(n, 40, 1); n.close(); match c { .Ok(.Some(count)) => count, _ => 1000 } }
+    w.give_up(s, ()).wait(s) ?? {}
+    match count { .Ok(c) => .Some(c), .Err(_) => .None }
+}
+
+test "threads: a snapshot of what a write started from waits until that's safe" {
+    for fails in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), next_again)?
+            defer db.close()
+            Drive.set_faults(Faults { hold: 1, flush: if fails { 1 } else { 0 } })
+            let answered = std.sync.Atomic.new<u64>(0)
+            let (saved, early) = (false, 0u64)
+            let seen: Option<u64> = .None
+            scope {
+                let saver = fork { by_itself(db, true) == .Some(1) }
+                Drive.wait_for_hold()
+                let settler = fork { let r = settles(db); answered.store(1, .Release); r }
+                a_moment()
+                early = answered.load(.Acquire)
+                Drive.let_go()
+                saved = std.tasks.Task.join_ok(move saver)
+                seen = std.tasks.Task.join_ok(move settler)
+            }
+            assert early == 0 && saved == !fails && seen == (if fails { .None } else { .Some(1) })
+        }
+    }
+}
+
+/// Waits until the held write has begun, replaces every one of these keys twice, then lets it go on.
+priv fn replaces_meanwhile(db: Store, keys: u64) -> bool needs { std.sys.Fs, Drive } {
+    Drive.wait_for_hold()
+    let went = true
+    for round in 0u64..2 { for i in 0u64..keys { if !saves_one(db, "busy$i", "$round ".repeat(2000)) { went = false } } }
+    Drive.let_go()
+    went
+}
+
+/// A session that couldn't find a page in memory stops keeping pages there, in case something's wrong. That must not happen just because
+/// somebody replaced a page that it was about to write.
+test "threads: a session still keeps pages after others replaced some that it was writing" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let options = Options { log_limit: 1 << 40, ..small() }
+        create("/db", options)?
+        { let db = open<Error>("/db", options, again)?; defer db.close(); let s = db.open_session()?; defer s.close(); for i in 0u64..30 { save(s, 1, "still$i", "$i ".repeat(2000))? } }
+        // Nothing is in memory yet after this.
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..30 { save(s, 1, "busy$i", "first ".repeat(1000))? }
+        Drive.set_faults(Faults { hold_write: 1 })
+        let (wrote, replaced) = (false, false)
+        scope {
+            let other = fork { replaces_meanwhile(db, 30) }
+            wrote = (try s.write_out()).is_ok()
+            replaced = std.tasks.Task.join_ok(move other)
+        }
+        assert wrote && replaced
+        for i in 0u64..30 { assert value_of(s, 1, "still$i")? == .Some("$i ".repeat(2000)) }
+        Drive.set_faults(Faults {})
+        for i in 0u64..30 { assert value_of(s, 1, "still$i")? == .Some("$i ".repeat(2000)) }
+        assert Drive.counts().reads == 0
+        for i in 0u64..30 { assert value_of(s, 1, "busy$i")? == .Some("1 ".repeat(2000)) }
+        is_healthy(s)?
+    }
+}
+
+/// The save's own flush fails while the tidy-up is still writing. After that the tidy-up may finish the piece it's on, but no more: not
+/// another piece, and not its list of what's in use either.
+test "threads: a tidy-up writes nothing more once somebody else's flush has failed" {
+    for keys in [1u64, 100] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            let options = Options { burst: 8_388_608, log_limit: 1 << 40, log: hemolith.log.Options { first_size: 2_097_152, step: 12_288, kept_back: 8192, pending_limit: 20_480 }, ..small() }
+            create("/db", options)?
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            s.store.make_room(0, 400)?
+            for i in 0u64..keys { save(s, 1, "k$i", "$i ".repeat(3000))? }
+            let more = db.stats().unwritten > s.store.batch()
+            // The tidy-up flushes the log first, so the save's is the second.
+            Drive.set_faults(Faults { hold_write: 1, flush: 2 })
+            let (failed, tidied) = (false, false)
+            scope {
+                let other = fork { tidies(db) }
+                Drive.wait_for_hold()
+                failed = (try save(s, 1, "k", "b")) == .Err(Error.Stopped)
+                Drive.set_faults(Faults {})
+                Drive.let_go()
+                tidied = std.tasks.Task.join_ok(move other)
+            }
+            if Drive.counts().writes != 1 { let _ = dbg("$keys keys: ${Drive.counts().writes} writes") }
+            assert failed && !tidied && more == (keys > 1)
+            assert Drive.counts().writes == 1
+        }
+    }
+}
+
+/// A save is making the data file longer when somebody else's flush fails. Whether or not the disk then has room for it, that save
+/// doesn't go in the log.
+test "threads: a save that's making room writes nothing more once somebody else's flush has failed" {
+    for fits in [true, false] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            let options = Options { log_limit: 1 << 40, step: 262_144, burst: 8_388_608, ..small() }
+            create("/db", options)?
+            let db = open<Error>("/db", options, long_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let logged = hand_in_long(s, 1, 10)?
+            Drive.set_faults(Faults { hold_write: 1 })
+            let (failed, saved) = (false, false)
+            scope {
+                let other = fork { saves_one(db, "another", "x".repeat(150_000)) }
+                Drive.wait_for_hold()
+                // The log's flush, and then the data file's, to tell the root about the log.
+                Drive.set_faults(Faults { flush: 2, shows_lost: true })
+                failed = (try s.wait_for(logged)) == .Err(Error.Stopped)
+                Drive.set_faults(if fits { Faults {} } else { Faults { write: 1, says_full: true } })
+                Drive.let_go()
+                saved = std.tasks.Task.join_ok(move other)
+            }
+            let c = Drive.counts()
+            if c.writes != 1 || c.flushes != 0 { let _ = dbg("fits $fits: ${c.writes} writes and ${c.flushes} flushes") }
+            assert failed && !saved
+            // The one that was held.
+            assert c.writes == 1 && c.flushes == 0
+        }
+    }
+}
+
+/// A new page goes in memory, and then on the list of pages to write. In between, somebody else goes through that list. If an older page
+/// with the same number were still on it, they couldn't find that one, and the database would stop. `reuse_tests.blood` has a model of it.
+test "threads: a page's number can be used again while somebody writes out" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let used_again: u64 = 0
+        {
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let other = db.open_session()?
+            defer other.close()
+            for i in 0u64..10 {
+                let key = "k$i"
+                let w = s.begin()?
+                let made = try w.put(s, 1, std.bytes.of_str(key).view_of(), [120])
+                let Write { inner, base, .. } = move w
+                made?
+                s.ready_for(inner.pages(), .Ordinary)?
+                let sealed = seal(s.store, s.reader(), move inner)?
+                for p in sealed.pages { if s.store.with_desk({ mut d => try d.unwritten.get(p.at.page) }) is .Ok(u) && u.at != p.at { used_again += 1 } }
+                let put = try put_pages_with(s, sealed) { => other.write_out() ?? {} }
+                assert !s.store.is_stopped()
+                put?
+                let .Some(log) = s.log else { assert false; return }
+                let logged = append(s, log, 0, change(1, key, "x").view_of(), .Ordinary)?
+                s.store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
+                s.store.turn.release(1)
+                s.wait_for(logged)?
+                // Nothing has been written out since, so the pages that this one replaced can still be on the list next time.
+                save(s, 1, "between", "$i")?
+                save(s, 1, "between", "$i again")?
+            }
+            assert used_again > 0
+            is_healthy(s)?
+        }
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..10 { assert value_of(s, 1, "k$i")? == .Some("x") }
+        is_healthy(s)?
+    }
+}
+
+/// How many problems a full check finds, with a session of its own.
+priv fn problems_in(db: Store) -> Option<u64> needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    match (try s.check()) { .Ok(found) => .Some(found.len()), .Err(_) => .None }
+}
+
+/// The check is halfway through when everything that it still has to read gets replaced.
+test "threads: a full check can still read what gets replaced while it runs" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..60 { save(s, 1, "k$i", "$i ".repeat(1500))? }
+        assert problems_in(db) == .Some(0)
+        Drive.set_faults(Faults {})
+        assert problems_in(db) == .Some(0)
+        let reads = Drive.counts().reads
+        assert reads > 20
+        Drive.set_faults(Faults { hold_read: reads / 2 })
+        let found: Option<u64> = .None
+        scope {
+            let other = fork { problems_in(db) }
+            Drive.wait_for_hold()
+            let changed = try { for round in 0u64..4 { for i in 0u64..60 { save(s, 1, "k$i", "$round $i ".repeat(1500))? }; s.tidy()? } }
+            Drive.let_go()
+            found = std.tasks.Task.join_ok(move other)
+            assert changed.is_ok()
+        }
+        assert found == .Some(0)
+    }
+}
+
+/// Lets the held flush fail once a tidy-up has written its pages and wants to flush them.
+priv fn lets_it_fail(db: Store, shows_lost: bool) -> bool needs { std.sys.Fs, Drive, std.tasks.Tasks } {
+    for _ in 0u64..500 { if db.stats().unwritten > 0 { a_moment() } }
+    let ready = db.stats().unwritten == 0
+    for _ in 0u64..3 { a_moment() }
+    Drive.set_faults(Faults { flush: 1, shows_lost })
+    Drive.let_go()
+    ready
+}
+
+/// A save flushes the data file to tell the root about the log, and that fails. A tidy-up had already written its pages, so they went the
+/// same way, and it's waiting to flush them. Its own flush would look fine.
+test "threads: a tidy-up doesn't trust its own flush after somebody else's failed" {
+    for shows_lost in [true, false] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
+            create("/db", options)?
+            {
+                let db = open<Error>("/db", options, again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                let .Some(log) = s.log else { assert false; return }
+                s.store.make_room(0, 200)?
+                for i in 0u64..12 { save(s, 1, "k$i", "$i ".repeat(1500))? }
+                s.store.turn.acquire(1)
+                let started = try start_tidy(s, log)
+                s.store.turn.release(1)
+                let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+                let .Some(t) = move begun else { assert false; return }
+                // The save flushes the log first, and then the data file.
+                Drive.set_faults(Faults { hold: 2 })
+                let (saved, ready, tidied) = (false, false, false)
+                scope {
+                    let saver = fork { saves_one(db, "new", "v") }
+                    Drive.wait_for_hold()
+                    let other = fork { lets_it_fail(db, shows_lost) }
+                    tidied = (try finish_tidy(s, log, move t)).is_ok()
+                    ready = std.tasks.Task.join_ok(move other)
+                    saved = std.tasks.Task.join_ok(move saver)
+                }
+                if !ready || saved || tidied { let _ = dbg("shows what it lost $shows_lost: ready $ready, saved $saved, tidied $tidied") }
+                assert ready && !saved && !tidied
+            }
+            Drive.cut(1)
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..12 { assert value_of(s, 1, "k$i")? == .Some("$i ".repeat(1500)) }
+            is_healthy(s)?
+        }
+    }
+}
+
+/// Loads one long value with a session of its own. Says whether that worked.
+priv fn loads_one(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    (try save_by_loading(s, "loaded ".repeat(300))).is_ok()
+}
+
+/// Something else stops the database just as one of the flushes in a tidy-up or a structure change is over. After that neither writes
+/// anything, not even a root or a note that would be true. Every flush gets its turn.
+test "threads: nothing more is written once the database has stopped, whichever flush was last" {
+    for loads in [false, true] {
+        let (flushes, hold) = (0u64, 0u64)
+        // The first time round nothing is held, and it counts the flushes.
+        while hold <= flushes {
+            provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+                create("/db", small())?
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                for i in 0u64..5 { save(s, 1, "k$i", "v$i")? }
+                Drive.set_faults(Faults { hold_done: hold })
+                if hold == 0 {
+                    assert if loads { loads_one(db) } else { tidies(db) }
+                    flushes = Drive.counts().flushes
+                    // The pages and the root, at least.
+                    assert flushes >= 2
+                } else {
+                    let finished = true
+                    scope {
+                        let other = fork { if loads { loads_one(db) } else { tidies(db) } }
+                        Drive.wait_for_hold()
+                        s.store.stop()
+                        Drive.set_faults(Faults {})
+                        Drive.let_go()
+                        finished = std.tasks.Task.join_ok(move other)
+                    }
+                    let c = Drive.counts()
+                    if c.writes != 0 || c.flushes != 0 { let _ = dbg("loads $loads, flush $hold of $flushes: ${c.writes} writes and ${c.flushes} flushes after it stopped") }
+                    assert c.writes == 0 && c.flushes == 0
+                    // The last flush of a structure change is the one that makes it safe.
+                    assert !finished || (loads && hold == flushes)
+                }
+            }
+            hold += 1
+        }
+        // So it held every one of them.
+        assert flushes >= 2 && hold > flushes
+    }
+}
+
+/// A flush in a tidy-up has failed, and hasn't said so yet. The first save after the log changed files has to flush the data file too, and
+/// that flush would look fine. So it has to wait for the one before it. Every flush gets its turn to fail.
+test "threads: nobody hears that a save worked while a failed flush hasn't said so" {
+    let (flushes, hold) = (0u64, 0u64)
+    while hold <= flushes {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            // It flushes after every page.
+            let options = Options { burst: 8192, log_limit: 1 << 40, ..small() }
+            create("/db", options)?
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            s.store.make_room(0, 200)?
+            for i in 0u64..3 { save(s, 1, "k$i", "$i ".repeat(3000))? }
+            Drive.set_faults(Faults { hold_done: hold, flush: hold, shows_lost: true })
+            if hold == 0 {
+                assert tidies(db)
+                flushes = Drive.counts().flushes
+                assert flushes > 4
+            } else {
+                let answered = std.sync.Atomic.new<u64>(0)
+                let (early, saved, tidied) = (1u64, true, true)
+                scope {
+                    let tidier = fork { tidies(db) }
+                    Drive.wait_for_hold()
+                    let saver = fork { let r = saves_one(db, "new", "v"); answered.fetch_add(1, .Release); r }
+                    a_moment()
+                    early = answered.load(.Acquire)
+                    Drive.let_go()
+                    tidied = std.tasks.Task.join_ok(move tidier)
+                    saved = std.tasks.Task.join_ok(move saver)
+                }
+                if early != 0 || saved || tidied { let _ = dbg("flush $hold of $flushes: $early heard early, saved $saved, tidied $tidied") }
+                assert early == 0 && !saved && !tidied
+            }
+        }
+        hold += 1
+    }
+    assert flushes > 4 && hold > flushes
+}
