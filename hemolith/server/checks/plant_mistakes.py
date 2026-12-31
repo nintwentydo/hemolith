@@ -27,6 +27,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ending import end_all
+
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[2]
 S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
@@ -34,6 +36,7 @@ BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wir
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
 BLOOD_STUCK = ("blood", "hemolith/server/stuck_tests.blood")
+BLOOD_CONNECTION = ("blood", "hemolith/server/connection_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
 BLOOD_TURNS, BLOOD_LOG = ("blood", "hemolith/server/turns_tests.blood"), ("blood", "hemolith/server/log_tests.blood")
 
@@ -62,9 +65,40 @@ MISTAKES = [
     ("a client can take as long as it likes", S + "socket.blood",
      "if now >= until { return .Late }", "if now >= until && false { return .Late }", attack("a body that never comes")),
     ("each byte gets its own time limit", S + "connection.blood",
-     "match receive(fd, mut c, until, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
-     "match receive(fd, mut c, std.sys.Clock.now() + s.head_time_ms * MS, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
+     "match receive_more(fd, mut c, until, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
+     "match receive_more(fd, mut c, std.sys.Clock.now() + s.head_time_ms * MS, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
      attack("a head at one byte a time")),
+    ("a client that never makes a pause can take as long as it likes", S + "connection.blood",
+     "match receive_more(fd, mut c, until, shared) {\n        .More", "match receive(fd, mut c, until, FINISHING, shared) {\n        .More", attack("a body with never a gap")),
+    ("a client that never makes a pause holds up stopping", S + "connection.blood",
+     "match receive_more(fd, mut c, until, shared) {\n        .More", "match receive(fd, mut c, until, FINISHING, shared) {\n        .More", attack("stopping while more of a body comes")),
+    ("a client that says nothing more holds up stopping", S + "socket.blood",
+     "return receive(fd, mut c, until, FINISHING, shared) }", "return receive(fd, mut c, until, STOPPING, shared) }", attack("stopping while half a request is there")),
+    ("nobody looks at the time if more of a request is there", S + "socket.blood",
+     "if std.sys.Clock.now() < until { return receive(", "if std.sys.Clock.now() < until || true { return receive(", BLOOD_CONNECTION),
+    ("nobody looks at stopping if more of a request is there", S + "socket.blood",
+     "    if phase(shared) >= FINISHING { return .Stopping }\n", "", BLOOD_CONNECTION),
+    ("a head can take as long as it likes if more of it is there", S + "connection.blood",
+     "match receive_more(fd, mut c, until, shared) {\n            .More", "match receive(fd, mut c, until, FINISHING, shared) {\n            .More", BLOOD_CONNECTION),
+    ("a request that's whole is refused if its time is up by then", S + "socket.blood",
+     "    if std.sys.Clock.now() < until { return receive(fd, mut c, until, FINISHING, shared) }\n",
+     "    if std.sys.Clock.now() < until {\n        let got = receive(fd, mut c, until, FINISHING, shared)\n        return if std.sys.Clock.now() < until { got } else { .Late }\n    }\n", BLOOD_CONNECTION),
+    ("what had arrived before the time was up doesn't count", S + "socket.blood",
+     "else { std.sys.Net.readable(fd) ?? 0 }", "else { 0 }", attack("a body that came before its time was up")),
+    ("whatever has arrived counts, however often the server looks", S + "socket.blood",
+     "let left = if c.passed == until { c.overtime } else { std.sys.Net.readable(fd) ?? 0 }", "let left = std.sys.Net.readable(fd) ?? 0", BLOOD_CONNECTION),
+    ("the last read past the limit takes more than had arrived", S + "socket.blood",
+     "std.num.min(left, READ_BYTES))", "READ_BYTES)", BLOOD_CONNECTION),
+    ("no more than one read counts past the limit", S + "socket.blood",
+     "c.overtime = left.saturating_sub(n)", "c.overtime = 0", BLOOD_CONNECTION),
+    ("only the first 64 KB that had arrived counts", S + "socket.blood",
+     "std.sys.Net.readable(fd) ?? 0 }", "std.num.min(std.sys.Net.readable(fd) ?? 0, READ_BYTES) }", BLOOD_CONNECTION),
+    ("what counted for one request is all that counts for the next", S + "socket.blood",
+     "if c.passed == until {", "if c.passed != 0 {", attack("a body that came before its time was up")),
+    ("a head can take longer than the whole request may", S + "connection.blood",
+     "started + head_ms(settings) * MS, shared)", "started + settings.head_time_ms * MS, shared)", BLOOD_CONNECTION),
+    ("a request that's there when the server begins to stop gets no answer", S + "connection.blood",
+     "receive(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, FINISHING, shared)", "receive_more(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, shared)", BLOOD_CONNECTION),
     ("there are fewer threads than connections", S + "server.blood",
      ("for number in 0..settings.connections { tasks", "wait_for_threads(shared, settings.connections + OTHER_THREADS)"),
      ("for number in 0..32 { tasks", "wait_for_threads(shared, 32 + OTHER_THREADS)"), attack("busy processors")),
@@ -729,6 +763,35 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "    if alone { check_end(mut s)?; return }\n", "    if alone { return }\n", answers("not an object")),
     ("a type can have two names", W + "types.blood",
      "        if at - first == 2 && s[first] == '0' { return .None }\n", "", BLOOD_WIRE),
+
+    # Vectors
+    ("a vector's type can have two names", W + "types.blood",
+     "if at == first || s[first] == '0' { return .None }", "if at == first { return .None }", BLOOD_WIRE),
+    ("a vector's type can have any length", W + "types.blood",
+     "length < 1 || length > hemolith.value.MAX_VECTOR.to_i64() || ", "length < 1 || ", BLOOD_WIRE),
+    ("a column can have vectors of no numbers", W + "types.blood",
+     "length > 0 && length.to_u64() <= hemolith.value.MAX_VECTOR,", "length.to_u64() <= hemolith.value.MAX_VECTOR,", BLOOD_WIRE),
+    ("a vector goes in any column", W + "types.blood",
+     "        (.Vector(_), .Vector) => true,\n", "        (_, .Vector) => true,\n", BLOOD_WIRE),
+    ("a vector is written whatever its length", W + "writer.blood",
+     "if numbers.len() != length.to_u64() {", "if false && numbers.len() != length.to_u64() {", BLOOD_WIRE),
+    ("a vector's numbers are written as 64-bit floats", W + "writer.blood",
+     "    hemolith.value.push_vector(mut text, numbers) catch { hemolith.value.Error { .. } => fail broken(\"a vector has something in it that isn't a number\") }\n",
+     "    for x in numbers {\n        text.push(if text.is_empty() { '[' } else { ',' })\n"
+     "        hemolith.value.push_float(mut text, x.to_f64()) catch { hemolith.value.Error { .. } => fail broken(\"a number\") }\n    }\n    text.push(']')\n",
+     answers("vectors")),
+    ("a reader refuses a vector of zeros", W + "answer.blood",
+     "read_vector(raw, length, .Dot)", "read_vector(raw, length, .Cosine)", BLOOD_WIRE),
+    ("a vector is sent as a list", W + "request.blood",
+     "            .Vector(_) => std.json.push_str(mut out, value_text(name, v)?),\n", "            .Vector(_) => out.push_str(value_text(name, v)?),\n", BLOOD_WIRE),
+    # Each of these still gives the right number to anyone who isn't careful.
+    ("a vector's numbers are text", W + "writer.blood",
+     "that isn't a number\") }\n    w.comma()\n    w.out.push_bytes(text)\n",
+     "that isn't a number\") }\n    w.comma()\n    w.out.push_str(std.text.from_utf8_lossy(text).replace(\"[\", \"[\\\"\").replace(\",\", \"\\\",\\\"\").replace(\"]\", \"\\\"]\"))\n", answers("vectors")),
+    ("a vector's numbers have zeros they don't need", W + "writer.blood",
+     "that isn't a number\") }\n    w.comma()\n    w.out.push_bytes(text)\n",
+     "that isn't a number\") }\n    w.comma()\n    let short = false\n"
+     "    for b in text {\n        if b == 'e' { short = true }\n        if b == ',' || b == ']' { if !short { w.out.push_str(\"000\") }; short = false }\n        w.out.push_byte(b)\n    }\n", answers("vectors")),
 ]
 
 
@@ -748,6 +811,7 @@ def run(command, folder):
     try:
         return process.returncode, process.communicate(timeout=300)[0], process.returncode
     except subprocess.TimeoutExpired:
+        end_all(process.pid)  # Blood's test program has a group of its own.
         os.killpg(process.pid, 9)
         return None, "ran out of time", None
 

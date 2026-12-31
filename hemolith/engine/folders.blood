@@ -10,17 +10,24 @@
 //
 // The server makes a folder only where there's nothing at all, and deletes one only if the file in it says that it may. A folder with
 // two of those files is a mix of two databases, such as when someone copied one folder over another. Nobody can say whose rows are in
-// it, so the server neither opens nor deletes it. The same goes if the file called `data` has another database's ID in it.
+// it, so the server neither opens nor deletes it. The same goes if the data file has another database's ID in it.
+//
+// Even then, each file has to look like one that the server made. A removal can be cut off after some of them, and then someone can put
+// theirs in the same place.
 namespace hemolith.engine
 
 priv fn new_mark(id: std.Uuid) -> str { "new.$id" }
 priv fn named_mark(id: std.Uuid) -> str { "database.$id" }
 
+/// The file that a load or a new index sorts in. It's gone again at once, unless the server is killed in that moment. The ID is random,
+/// so nobody else has a file with this name.
+fn sort_name(id: std.Uuid) -> str { "sort.$id" }
+
 /// Whether there's anything with this name, a folder or not.
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } fails { Error } { std.sys.Fs.exists(path) catch { why => fail disk_error(why) } }
 
 /// Flushes the names in a folder.
-priv fn flush_names(folder: str) needs { std.sys.Fs } fails { Error } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { why => fail disk_error(why) } }
+fn flush_names(folder: str) needs { std.sys.Fs } fails { Error } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { why => fail disk_error(why) } }
 
 fn Engine.database_folder(e: Engine, number: u32) -> str { "${e.folder}/databases/$number" }
 
@@ -34,8 +41,8 @@ fn make_folder(folder: str, id: std.Uuid) needs { std.sys.Fs } fails { Error } {
 
 /// Whether a file with this name says whose folder it's in. Someone's own `new.txt` doesn't.
 priv fn is_mark(name: str) -> bool {
-    let id = if name.starts_with("new.") { name[4..] } else if name.starts_with("database.") { name[9..] } else { return false }
-    (try std.Uuid.parse(id)) is .Ok(_)
+    for word in ["new.", "database."] { if name.starts_with(word) { return (try std.Uuid.parse(name[word.len()..])) is .Ok(_) } }
+    false
 }
 
 /// The mark in a folder, if it's the only one there. There's none if this isn't a folder, or if it's a link to one that's gone.
@@ -49,6 +56,9 @@ priv fn mark_in(folder: str) -> Option<str> needs { std.sys.Fs } fails { Error }
     }
     found
 }
+
+/// Whether there's a folder here, and not a link to one.
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } fails { Error } { (std.sys.Fs.stat(path) catch { why => fail disk_error(why) }).kind == .Dir }
 
 /// Whether there's a file here, and not a folder or a link.
 priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } fails { Error } {
@@ -80,13 +90,15 @@ priv fn is_as_listed(folder: str, d: Listed) -> bool needs { std.sys.Fs } fails 
 /// there, or `.None` once it's gone.
 fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fails { Error } {
     if d.stage == .Ready { return .Some("a database on the server's list uses it") }
+    // Nobody needs one that was never finished, but another server can still need this one.
+    if d.stage == .BeingRemoved { if what_is_shared(folder)? is .Some(why) { return .Some(why) } }
     if !is_there(folder)? { return .None }
     // The server only ever makes folders. A file is someone's, and a link can lead to a database that another server uses.
-    let there = std.sys.Fs.stat(folder) catch { why => fail disk_error(why) }
-    if there.kind != .Dir { return .Some("the server didn't put a file or a link there") }
+    if !is_folder(folder)? { return .Some("the server didn't put a file or a link there") }
     let is_ours = is_as_listed(folder, d)?
     if is_ours {
-        // Another server can have been given a link to this folder, and be using it now.
+        // Another server can have been given a link to this folder, and be using it now. A server also follows a link to the lock.
+        if is_there("$folder/lock")? && !is_plain_file("$folder/lock")? { return .Some("its lock isn't a file, so another server can be using it") }
         let locks = Vec.new_linear<std.os.Fd>()
         defer Vec.drain_with(move locks) { move l => std.sys.Fs.close_quiet(move l) }
         if is_plain_file("$folder/lock")? {
@@ -95,14 +107,24 @@ fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fai
             locks.push_linear(move lock)
             if taken is .Err(why) { if why.kind == .WouldBlock { return .Some("another program has that database open") }; fail disk_error(why) }
         }
-        // Somebody can have put another database's file in here, and it may be the only copy.
-        let whose = hemolith.store.id_in(folder) catch { why => fail disk_error(why) }
-        if whose is .Some(id) { if id != d.id { return .Some("the file called data in there is from another database") } }
-        // Once a database has had a name, it has no `data.new` any more. So that one would be someone else's.
-        let has_had_name = is_there("$folder/${named_mark(d.id)}")?
-        // The mark goes last. Until then, the next start can see that it may go on with this.
-        for name in hemolith.store.FILES { if name != "data.new" || !has_had_name { delete_file("$folder/$name")? } }
+        // Once a database has had a name, it has no `data.new` any more. And the store never has both.
+        let main = if is_there("$folder/${named_mark(d.id)}")? || is_there("$folder/data")? { "data" } else { "data.new" }
+        // A log doesn't say whose it is, and someone can have put it here together with their data file. So if that one stays, everything does.
+        if is_there("$folder/$main")? && !is_likely_own(folder, main, d.id)? { return .Some("the server can't be sure that the file called $main in it is from this database") }
+        for name in hemolith.store.FILES {
+            // Deleting a big file takes a while, and someone can have put another folder here since.
+            if !is_as_listed(folder, d)? { return .Some(NOT_SURE) }
+            // The one that isn't `main` is someone's.
+            if name.starts_with("data") && name != main { continue }
+            // The server's own logs go before the data file, so without that one, this log is someone's.
+            if name.starts_with("log") && !is_surely_own(folder, main, d.id)? { continue }
+            // After a power cut, that's only true if the logs' removal is on the disk first.
+            if name == main { flush_names(folder)? }
+            if is_likely_own(folder, name, d.id)? { delete_file("$folder/$name")? }
+        }
+        delete_file("$folder/${sort_name(d.id)}")?
         flush_names(folder)?
+        // The mark goes last. Until then, the next start can see that it may go on with this.
         delete_file("$folder/${new_mark(d.id)}")?
         delete_file("$folder/${named_mark(d.id)}")?
     }
@@ -111,12 +133,53 @@ fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fai
     match removed {
         .Ok(_) => .None,
         .Err(why) => if why.kind != .NotEmpty { fail disk_error(why) } else if is_ours {
-            .Some("the server didn't make what's still in it. The files that it did make are gone")
+            .Some("what's still in it may not be the server's: ${what_is_in(folder)?}. The rest is gone")
         } else {
-            .Some("this server can't be sure that it's the one it was going to delete")
+            .Some(NOT_SURE)
         },
     }
 }
+
+priv const NOT_SURE: str = "this server can't be sure that it's the one it was going to delete"
+
+/// Whether another server can have the files of this database too, or the list that it's on, and how. If someone copies a whole server, a
+/// link in it is copied as a link. Then both servers have the same marks and IDs, so nothing in the folder can tell.
+priv fn what_is_shared(folder: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let databases = std.path.parent(folder) ?? folder
+    if !is_folder(databases)? { return .Some("`databases` is a link, so another server can have the same files") }
+    let users = own_folder(std.path.parent(databases) ?? databases)
+    if !is_folder(users)? { return .Some("`users` is a link, so another server can have the same list") }
+    for name in ["data", "log0", "log1"] {
+        let there = std.sys.Fs.stat("$users/$name") catch { why => fail disk_error(why) }
+        if there.kind != .File { return .Some("`users/$name` is a link, so another server can have the same list") }
+        // With `cp -al`, both servers have the same files under names of their own.
+        if there.nlink > 1 { return .Some("`users/$name` has another name too, so another server can have the same list") }
+    }
+    .None
+}
+
+priv fn is_likely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } {
+    hemolith.store.is_likely_own(folder, name, id) catch { hemolith.store.Error.Disk { kind } => fail Error.Disk { kind }, why => fail own_error(why) }
+}
+
+priv fn is_surely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } {
+    hemolith.store.is_surely_own(folder, name, id) catch { hemolith.store.Error.Disk { kind } => fail Error.Disk { kind }, why => fail own_error(why) }
+}
+
+/// What's in a folder, for a message.
+priv fn what_is_in(folder: str) -> str needs { std.sys.Fs } fails { Error } {
+    let names = [short(f.name) for f in std.sys.Fs.list(folder) catch { why => fail disk_error(why) }]
+    names.sort()
+    let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
+    names.truncate(MOST_NAMES)
+    "${std.text.join(names, ", ")}$more"
+}
+
+/// The most names to say in one message.
+priv const MOST_NAMES: u64 = 5
+
+/// As much of a name as a message has room for. The log only takes the start of a long message.
+priv fn short(name: str) -> str { if name.len() <= 60 { name.clone() } else { "${name[0..name.floor_char_boundary(60)]}..." } }
 
 /// The server only makes plain files in there. A folder or a link with the name of one is someone's.
 priv fn delete_file(path: str) needs { std.sys.Fs } fails { Error } { if is_plain_file(path)? { std.sys.Fs.remove(path) catch { why => fail disk_error(why) } } }

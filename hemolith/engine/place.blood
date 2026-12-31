@@ -28,7 +28,8 @@ priv const FILES_FOR_NEW: u64 = 48
 pub fn Engine.more_files(e: Engine) -> u64 {
     let shut: u64 = e.places.all.with { mut all =>
         let n: u64 = 0
-        for i in 0..all.len_linear() { if all[i].open.len_linear() == 0 { n += 1 } }
+        // Nobody opens a removed one, and a new one that was never finished counts as removed.
+        for i in 0..all.len_linear() { if all[i].open.len_linear() == 0 && !all[i].is_removed { n += 1 } }
         n
     }
     FILES_BESIDES + FILES_EACH * (shut + FILES_FOR_NEW)
@@ -190,7 +191,7 @@ priv fn close_opened(move o: Opened) needs { std.sys.Fs } {
 /// database.
 fn Engine.options_for(e: Engine, id: std.Uuid) -> hemolith.tables.Options {
     let o = e.options.database.clone()
-    hemolith.tables.Options { store: hemolith.store.Options { id: .Some(id), ..o.store.clone() }, ..o }
+    hemolith.tables.Options { store: hemolith.store.Options { id: .Some(id), ..o.store.clone() }, sort_name: sort_name(id), ..o }
 }
 
 /// Closes what a place had open, once nobody else is using it. False means that its last saves may only be in its log. See

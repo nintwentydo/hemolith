@@ -22,6 +22,9 @@ priv struct Plan {
     /// The ways that a [[Lead]] or an [[Each]] goes on from, or falls back on.
     priv ways: Vec<Way>,
     priv totals: Vec<PlanTotal>,
+    priv searches: Vec<PlanSearch>,
+    priv scores: Vec<PlanScore>,
+    priv nears: Vec<PlanNear>,
     priv tables: Vec<TablePlan>,
 }
 
@@ -75,6 +78,14 @@ priv enum Op {
     Heading(u32),
     /// Part of the group's key.
     Key(u32),
+    /// `matches`, or `matches_all` if it's `every`. `search` is in `Plan.searches`.
+    Matches { search: u32, value: u32, every: bool },
+    /// Something in `Plan.scores`.
+    Score { score: u32, value: u32 },
+    /// Something in `Plan.nears`.
+    Distance { near: u32, value: u32 },
+    /// The number of the row at a level, which says how old it is. Rows that tie go by it.
+    RowNumber(u32),
 }
 
 @derive(Copy, Eq)
@@ -180,6 +191,9 @@ priv enum Way {
     /// The rows that point at this one, through a reference's own index.
     ByLink { index: u32, target: u32 },
     ByIndex(IndexWay),
+    /// The rows with some words, in the order they were added, through a text index. `filter` is the
+    /// `matches` or `matches_all` that says which.
+    ByWords { index: u32, filter: u32 },
     Lead(Lead),
     Each(Each),
 }
@@ -262,6 +276,8 @@ priv struct ReadStep {
     priv stops_early: bool,
     /// Whether a row can be left out before all its columns are worked out. See [[rank]].
     priv lazy: bool,
+    /// Whether a group can be left out before `having` has seen it, because `having` can't refuse the request.
+    priv safe_having: bool,
 }
 
 priv struct InsertStep {
@@ -297,9 +313,6 @@ priv struct DeleteStep {
     priv body: u32,
     /// The tables that can have a reference cleared, and need checking again: places in `Plan.tables`.
     priv cleared: Vec<u32>,
-    /// Whether something could still point at the rows once they're gone. Then the request is refused at the end, unless a later step sees
-    /// to it.
-    priv leaves_links: bool,
     priv at: hemolith.query.Span,
 }
 
@@ -315,6 +328,8 @@ priv struct TablePlan {
     priv starts: Vec<u32>,
     priv required: Vec<RequiredField>,
     priv checks: Vec<PlanCheck>,
+    /// The slots of text that has a text index.
+    priv searched: Vec<u16>,
 }
 
 priv struct RequiredField { priv slot: u16, priv name: str }
@@ -343,7 +358,7 @@ priv struct Unsaid { priv table: u32, priv field: Option<SavedField>, priv what:
 priv struct SavedField { priv slot: u16, priv older_have: bool }
 
 priv fn new_plan() -> Plan {
-    Plan { nodes: [], lists: [], fields: [], constants: new_held(CONSTANTS), smalls: [], loops: [], ways: [], totals: [], tables: [] }
+    Plan { nodes: [], lists: [], fields: [], constants: new_held(CONSTANTS), smalls: [], loops: [], ways: [], totals: [], searches: [], scores: [], nears: [], tables: [] }
 }
 
 /// Whether two expressions mean the same thing, wherever they were in the request, which is `text`.
@@ -381,6 +396,11 @@ priv fn same(p: Plan, text: [u8], a: u32, b: u32) -> bool {
         },
         (.Heading(m), .Heading(n)) => m == n,
         (.Key(m), .Key(n)) => m == n,
+        // Two that are the same are only in the lists once.
+        (.Matches { search: s, value: m, every: e }, .Matches { search: t, value: n, every: f }) => s == t && e == f && same(p, text, m, n),
+        (.Score { score: s, value: m }, .Score { score: t, value: n }) => s == t && same(p, text, m, n),
+        (.Distance { near: s, value: m }, .Distance { near: t, value: n }) => s == t && same(p, text, m, n),
+        (.RowNumber(m), .RowNumber(n)) => m == n,
         _ => false,
     }
 }
@@ -443,12 +463,13 @@ priv fn same_constant(p: Plan, a: u32, b: u32) -> bool {
 /// Calls `visit` with each node directly inside another, in the order they're worked out.
 priv fn parts(p: Plan, id: u32, mut out: Vec<u32>) {
     match p.nodes[id.to_u64()].op {
-        .Constant(_) | .Row(_) | .Own { .. } | .OwnId(_) | .Part { .. } | .Heading(_) | .Key(_) => {},
+        .Constant(_) | .Row(_) | .Own { .. } | .OwnId(_) | .Part { .. } | .Heading(_) | .Key(_) | .RowNumber(_) => {},
         .Through { base, .. } => out.push(base),
         .ThroughId(base) => out.push(base),
         .Negate(value) | .Not(value) | .ToFloat(value) | .WithTable(value) => out.push(value),
         .ToDecimal { value, .. } => out.push(value),
         .IsNull { value, .. } => out.push(value),
+        .Matches { value, .. } | .Score { value, .. } | .Distance { value, .. } => out.push(value),
         .Math { left, right, .. } => {
             out.push(left)
             out.push(right)
@@ -488,7 +509,7 @@ priv fn reads_level(p: Plan, id: u32, level: u32) -> bool {
     // Nothing it reads is that far out, or it only reads levels it makes itself.
     if node.reads == NOTHING { return false }
     match node.op {
-        .Row(l) | .OwnId(l) => return l == level,
+        .Row(l) | .OwnId(l) | .RowNumber(l) => return l == level,
         .Own { level: l, .. } => return l == level,
         .Part { level: l, .. } => return l == level,
         .Small(s) => {

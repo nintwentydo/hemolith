@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -19,9 +20,9 @@ func plantMistake(ctx context.Context, d DB, name string) (DB, error) {
 		shortEvery = 10
 	}
 	switch name {
-	case "wrong-answer", "lost-write", "half-order", "lost-update", "busy-client", "oversell", "slow-start":
+	case "wrong-answer", "lost-write", "half-order", "lost-update", "busy-client", "oversell", "slow-start", "swapped-lines":
 		return &plantedDB{DB: d, name: name, start: time.Now()}, nil
-	case "wrong-tie", "date-left-out", "day-too-early", "wrong-product":
+	case "wrong-tie", "date-left-out", "day-too-early", "wrong-product", "wrong-stock", "no-row":
 		return d, breakQueries(ctx, d, name)
 	}
 	return nil, fmt.Errorf("unknown mistake %q", name)
@@ -29,7 +30,23 @@ func plantMistake(ctx context.Context, d DB, name string) (DB, error) {
 
 // breakQueries makes a mistake inside the adapter's own queries, the way a person writing them might.
 func breakQueries(ctx context.Context, d DB, name string) error {
+	if by, ok := d.(*byHandDB); ok { // it asks the same queries
+		d = by.hemolithDB
+	}
 	const lowestFirst, highestFirst = "id ASC", "id DESC"
+	if name == "no-row" { // an answer without the row that has to be there
+		switch d := d.(type) {
+		case *pgDB:
+			d.queries["reachable_3"] += " LIMIT 0"
+			return nil
+		case *neoDB:
+			d.queries["reachable_3"] += " LIMIT 0"
+			return nil
+		case *hemolithDB:
+			d.queries["reachable_3"] += " limit 0"
+			return nil
+		}
+	}
 	switch d := d.(type) {
 	case *pgDB:
 		switch name {
@@ -41,6 +58,9 @@ func breakQueries(ctx context.Context, d DB, name string) error {
 			return d.breakFunction(ctx, "route", ">= since_min", ">= since_min - 86400000")
 		case "wrong-product":
 			return d.breakFunction(ctx, "place_order", "l.line, l.product,", "l.line, 1,")
+		case "wrong-stock": // it's taken from another product, and everything still adds up
+			return d.breakFunction(ctx, "place_order", "WHERE id = products_wanted[i] AND stock >= quantities[i] RETURNING price",
+				"WHERE id = (products_wanted[i] + 1) / 2 AND stock >= quantities[i] RETURNING (SELECT p.price FROM products p WHERE p.id = products_wanted[i])")
 		}
 	case *neoDB:
 		switch name {
@@ -52,6 +72,8 @@ func breakQueries(ctx context.Context, d DB, name string) error {
 			return change(d.queries, ">= $since", ">= $since - 86400000", "filtered_route")
 		case "wrong-product": // every line goes to the order's first product
 			return change(d.queries, "IN [t[0]] | CREATE", "IN [taken[0][0]] | CREATE", "place_order")
+		case "wrong-stock":
+			return change(d.queries, "SET p.stock = p.stock - item[2]", "MATCH (other:Product {id: (item[1] + 1) / 2}) SET other.stock = other.stock - item[2]", "place_order")
 		}
 	case *liteDB:
 		switch name {
@@ -64,6 +86,9 @@ func breakQueries(ctx context.Context, d DB, name string) error {
 			return change(d.queries, ">= ?2", ">= ?2 - 86400000", "friends_since")
 		case "wrong-product":
 			return change(d.queries, "?2, ?3, ?4", "?2, 1, ?4", "insert_line")
+		case "wrong-stock":
+			return change(d.queries, "WHERE id = ?1 AND stock >= ?2 RETURNING price",
+				"WHERE id = (?1 + 1) / 2 AND stock >= ?2 RETURNING (SELECT p.price FROM products p WHERE p.id = ?1)", "take_stock")
 		}
 	case *hemolithDB:
 		switch name {
@@ -77,6 +102,15 @@ func breakQueries(ctx context.Context, d DB, name string) error {
 				q := fmt.Sprintf("place_order_%d", items)
 				for i := 2; i <= items; i++ {
 					if err := change(d.queries, fmt.Sprintf(", product = $p%d,", i), ", product = $p1,", q); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		case "wrong-stock": // the order's first product loses what was ordered of the others too
+			for items := 2; items <= 5; items++ {
+				for i := 2; i <= items; i++ {
+					if err := change(d.queries, fmt.Sprintf("where id = $p%d and stock", i), "where id = $p1 and stock", fmt.Sprintf("place_order_%d", items)); err != nil {
 						return err
 					}
 				}
@@ -187,7 +221,9 @@ func (c *plantedClient) PlaceOrder(ctx context.Context, o Order, items []Item) (
 		t, ok, err := c.Client.PlaceOrder(ctx, o, items)
 		if ok && c.now("half-order", 200) {
 			// Loses the lines and keeps the order, with the right total. Only the counts can notice.
-			if h, ok := c.Client.(*hemolithClient); ok { // it never lets a deleted order's ID be used again
+			if h, ok := c.Client.(interface {
+				loseLines(context.Context, int64) error
+			}); ok { // it never lets a deleted order's ID be used again
 				return t, ok, h.loseLines(ctx, o.ID)
 			}
 			if _, err := c.Client.DeleteOrder(ctx, o.ID); err != nil {
@@ -206,6 +242,10 @@ func (c *plantedClient) PlaceOrder(ctx context.Context, o Order, items []Item) (
 				return c.Client.PlaceOrder(ctx, o, smaller) // accepts an order it should refuse
 			}
 		}
+	}
+	if fine := !slices.ContainsFunc(items, func(i Item) bool { return i.Quantity > maxStock }); fine && len(items) > 1 && c.now("swapped-lines", 200) {
+		items = slices.Clone(items)
+		slices.Reverse(items) // the right lines, with the wrong numbers
 	}
 	return c.Client.PlaceOrder(ctx, o, items)
 }

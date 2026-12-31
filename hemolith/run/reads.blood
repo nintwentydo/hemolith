@@ -53,6 +53,8 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
         for i in 0..order.len() { fixed(mut c, q, order[i].value, group)? }
     }
     if s.distinct { selected_only(mut c, q, order, columns)? }
+    let oldest_first = !gathers && source is .Table(_) && by_search(c.plan, order, columns)
+    if oldest_first { settle_ties(mut c, mut order, 0, NOWHERE) }
 
     let ones = early_ones(c.plan, first_node)
     // Without a limit, nothing stops early anyway.
@@ -61,6 +63,7 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
     let lazy = c.shortcuts && !s.distinct && can_be_lazy(mut c, order, columns, limit.is_some())
     // An index is only worth reading in order if the rows come out one by one.
     let wanted = if gathers { any_order() } else { wanted_order(c.plan, order, columns, 0, columns_safe, lazy) }
+    wanted.by_age = oldest_first && s.distinct
     let settled: Vec<u32> = []
     if c.shortcuts { source = pin_ends(mut c, q, move source, filters, mut settled)? }
     let body = add_loop(mut c, q, 0, move source, move filters, settled, wanted, true)?
@@ -84,19 +87,22 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
         offset,
         stops_early,
         lazy,
+        safe_having: lazy && if having is .Some(wish) { is_safe(c.plan, wish, c.may_miss) } else { false },
     }
 }
 
 /// What to work out for something that's going to be shown.
 priv fn shown_node(mut c: Checker, f: Found) -> u32 { if f.kind is .TableAndId(_) { add_over(mut c, .WithTable(f.node), f.at, f.node, false) } else { f.node } }
 
-/// Every `one` made since `from` that reads no row but its own. Inner ones were made first.
+/// What a statement looks up before it reads any rows: every `one` made since `from` that reads no row but
+/// its own, and every `score`, for its table's counts. Inner ones were made first.
 priv fn early_ones(p: Plan, from: u64) -> Vec<u32> {
     let ones: Vec<u32> = []
     for i in from..p.nodes.len() {
         if p.nodes[i].reads == NOTHING && p.nodes[i].op is .Small(s) {
             if p.smalls[s.to_u64()].work is .One { ones.push(i.to_u32()) }
         }
+        if p.nodes[i].op is .Score { .. } { ones.push(i.to_u32()) }
     }
     ones
 }

@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -101,6 +103,8 @@ type Ledger struct {
 	LineQuantity int64            `json:"line_quantity"`
 	LineValue    int64            `json:"line_value"`
 	LineProducts int64            `json:"line_products"` // each line's product ID times its quantity
+	Taken        map[int64]int64  `json:"taken"`         // from the stock of each product
+	LineMarks    int64            `json:"line_marks"`    // of the new lines, added up
 	OrderIDs     int64            `json:"order_ids"`     // the new orders' IDs, added up
 	Refused      int64            `json:"refused"`
 	Unknown      int64            `json:"unknown"`
@@ -110,11 +114,33 @@ type Ledger struct {
 	seen         int64
 }
 
-func (l *Ledger) keep(r *rand.Rand, s savedOrder) {
+// mark makes one number of a line. Marks can be added up in any order, and if any value of any line is wrong, so is the sum. Plain sums can't show that: they
+// stay right if two lines swap their numbers. It needs a good hash. With a simple one, two wrong lines can cancel each other out.
+func mark(order, number, product, quantity, price int64) int64 {
+	var b [40]byte
+	for i, v := range [...]int64{order, number, product, quantity, price} {
+		binary.LittleEndian.PutUint64(b[8*i:], uint64(v))
+	}
+	sum := sha256.Sum256(b[:])
+	return int64(binary.LittleEndian.Uint64(sum[:]))
+}
+
+// rowsOf is what's left of each product, and the marks of the new lines, with the names that oracle.py gives them.
+func rowsOf(ctx context.Context, d DB) (map[string]int64, error) {
+	out := map[string]int64{"line_marks": 0}
+	err := d.Rows(ctx, func(product, left int64) { out[fmt.Sprintf("stock of %d", product)] = left },
+		func(order, number, product, quantity, price int64) {
+			out["line_marks"] += mark(order, number, product, quantity, price)
+		})
+	return out, err
+}
+
+// keep takes a sample. It has random numbers of its own, so that it doesn't change what a worker asks next.
+func (l *Ledger) keep(s savedOrder) {
 	l.seen++
 	if len(l.Sample) < 200 {
 		l.Sample = append(l.Sample, s)
-	} else if i := r.Int64N(l.seen); i < 200 {
+	} else if i := rand.Int64N(l.seen); i < 200 {
 		l.Sample[i] = s
 	}
 }
@@ -126,6 +152,13 @@ func (l *Ledger) merge(o *Ledger) {
 	l.LineQuantity += o.LineQuantity
 	l.LineValue += o.LineValue
 	l.LineProducts += o.LineProducts
+	l.LineMarks += o.LineMarks
+	if l.Taken == nil {
+		l.Taken = map[int64]int64{}
+	}
+	for product, n := range o.Taken {
+		l.Taken[product] += n
+	}
 	l.OrderIDs += o.OrderIDs
 	l.Refused += o.Refused
 	l.Unknown += o.Unknown
@@ -152,7 +185,7 @@ type Worker struct {
 
 func newWorker(w *Work, c Client, index, of int, seed uint64) *Worker {
 	return &Worker{Work: w, c: c, index: int64(index), of: int64(of),
-		r: rand.New(rand.NewPCG(seed, uint64(index)+1)), ledger: Ledger{Updated: map[int64]string{}}}
+		r: rand.New(rand.NewPCG(seed, uint64(index)+1)), ledger: Ledger{Updated: map[int64]string{}, Taken: map[int64]int64{}}}
 }
 
 var errNoneLeft = errors.New("there are no more orders to delete")
@@ -168,7 +201,7 @@ func (p *Points[Q]) pick(w *Worker, mixed bool) Point[Q] {
 
 // do runs one request. wrong is a description of a wrong answer, or "".
 func (w *Worker) do(ctx context.Context, workload string) (wrong string, err error) {
-	return w.ask(ctx, workload, false)
+	return orWrong(w.ask(ctx, workload, false))
 }
 
 func (w *Worker) ask(ctx context.Context, workload string, mixed bool) (wrong string, err error) {
@@ -317,7 +350,7 @@ func (w *Worker) insertOrder(ctx context.Context, o Order) (string, error) {
 	w.ledger.Orders++
 	w.ledger.OrderTotal += o.Total
 	w.ledger.OrderIDs += o.ID
-	w.ledger.keep(w.r, savedOrder{Order: o})
+	w.ledger.keep(savedOrder{Order: o})
 	return "", nil
 }
 
@@ -348,7 +381,11 @@ func (w *Worker) placeOrder(ctx context.Context, o Order, items []Item) (string,
 	w.ledger.LineQuantity += quantity
 	w.ledger.LineValue += want
 	w.ledger.LineProducts += products
-	w.ledger.keep(w.r, savedOrder{o, items})
+	for i, it := range items {
+		w.ledger.Taken[it.Product] += it.Quantity
+		w.ledger.LineMarks += mark(o.ID, int64(i+1), it.Product, it.Quantity, w.prices[it.Product])
+	}
+	w.ledger.keep(savedOrder{o, items})
 	if total != want {
 		return fmt.Sprintf("order %d: total is %d, expected %d", o.ID, total, want), nil
 	}
@@ -445,8 +482,8 @@ func checkRules(ctx context.Context, d DB, w *Work) (tried int, problems []strin
 			problems = append(problems, fmt.Sprintf("an order for %s: accepted is %v, error is %v", try.what, ok, err))
 		}
 	}
-	if err := c.InsertOrder(ctx, Order{ID: 1, Customer: 1, PlacedAt: shopEnd, Status: "new", Note: "refuse me"}); err == nil {
-		problems = append(problems, "a second order with ID 1 was accepted")
+	if err := c.InsertOrder(ctx, Order{ID: 1, Customer: 1, PlacedAt: shopEnd, Status: "new", Note: "refuse me"}); !errors.Is(err, errIDTaken) {
+		problems = append(problems, fmt.Sprintf("a second order with ID 1 wasn't refused for its ID: %v", err))
 	}
 	tried++
 	after, err := d.Changes(ctx)

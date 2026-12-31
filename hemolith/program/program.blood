@@ -4,6 +4,7 @@
 /// hemolith setup FOLDER NAME               # makes the first admin, and shows their password once
 /// hemolith create-database FOLDER NAME
 /// hemolith serve FOLDER [SETTING=VALUE …]
+/// hemolith export FOLDER NAME EXPORT       # and more like it, in `exports.blood`
 /// ```
 ///
 /// README.md shows how to use it from start to end. `settings.blood` has every setting.
@@ -15,10 +16,19 @@ priv const USAGE: str = "Usage:
   hemolith create-database FOLDER NAME
   hemolith remove-database FOLDER NAME     remove a database and everything in it
   hemolith databases FOLDER                list the databases
+  hemolith check FOLDER [NAME]             look for damage in the files of every database, or of one
+
+  hemolith export FOLDER NAME EXPORT       write a whole database to a new folder called EXPORT, as plain files
+  hemolith quick-check EXPORT              look for damage in an export
+  hemolith full-check EXPORT [WORK]        load an export into a throwaway database, and compare every row
+  hemolith load FOLDER NAME EXPORT         make a new database from an export
+  hemolith export-users FOLDER FILE        write every user, role, permission and password hash to a new file
+  hemolith load-users FOLDER FILE          put them in a server that has none, once its databases are loaded
 
 FOLDER is where everything is kept. Only one hemolith can use a folder at a time, so stop the server before you run any other command.
 
-On a file system where Hemolith hasn't been tested, setup and create-database only go ahead with allow_unproven_disk=1 at the end."
+On a file system where Hemolith hasn't been tested, setup, create-database, load and load-users only go ahead with
+allow_unproven_disk=1 at the end."
 
 /// Why the program stopped, in words for whoever ran it.
 struct Failed { text: str }
@@ -49,8 +59,11 @@ priv fn start()
     if folder.contains("\u{fffd}") { fail Failed { text: "The folder's name has to be UTF-8." } }
     if verb == "serve" { return serve(folder)? }
     if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
+    let words: Vec<str> = [folder.clone()]
+    while std.sys.Env.arg(words.len() + 1) is .Some(word) { words.push(word) }
+    if run_export_command(verb, words)? { return }
     let .Some(name) = std.sys.Env.arg(2) else { fail Failed { text: USAGE } }
-    let options = if verb == "setup" || verb == "create-database" { making_options()? } else {
+    let options = if verb == "setup" || verb == "create-database" { making_options(3)? } else {
         if std.sys.Env.arg(3).is_some() { fail Failed { text: USAGE } }
         hemolith.engine.Options {}
     }
@@ -61,6 +74,10 @@ priv fn start()
         "create-database" => {
             let e = open_folder(folder, options)?
             defer close_after(move e)
+            // What an earlier one left when it was stopped partway. That can be the room that this one needs.
+            e.finish_removals()
+            // Now, because making the new one can fail.
+            say_what_happened(e)
             e.create_database(name) catch {
                 hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "made") },
                 why => fail Failed { text: "'$name' wasn't made: $why." },
@@ -83,15 +100,15 @@ priv fn start()
     }
 }
 
-/// The commands that make files take one setting. The others only matter while the server runs.
-priv fn making_options() -> hemolith.engine.Options needs { std.sys.Env } fails { Failed } {
+/// The commands that make files take one setting, which would be argument number `at`. The others only matter while the server runs.
+fn making_options(at: u64) -> hemolith.engine.Options needs { std.sys.Env } fails { Failed } {
     let o = hemolith.engine.Options {}
-    match std.sys.Env.arg(3) {
+    match std.sys.Env.arg(at) {
         .None => (),
         .Some("allow_unproven_disk=1") => o.database.store.allow_unproven_disk = true,
         .Some(_) => fail Failed { text: USAGE },
     }
-    if std.sys.Env.arg(4).is_some() { fail Failed { text: USAGE } }
+    if std.sys.Env.arg(at + 1).is_some() { fail Failed { text: USAGE } }
     o
 }
 
@@ -99,9 +116,13 @@ priv fn nobody_knows(folder: str, name: str, what: str) -> str {
     "Nobody knows whether '$name' was $what, because the disk failed while that was being saved. Check the disk, then look at the list: hemolith databases $folder"
 }
 
+priv fn say_what_happened(e: hemolith.engine.Engine) needs { std.sys.Stdio } {
+    for text in e.last_notes() { std.sys.Stdio.eprintln(text) }
+}
+
 /// While it's serving, the server's log does this. There's no next time here, so it says everything that happened.
 priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.Stdio } {
-    for text in e.last_notes() { std.sys.Stdio.eprintln(text) }
+    say_what_happened(e)
     if e.trouble() is .Some(text) { std.sys.Stdio.eprintln(text) }
 }
 
@@ -129,12 +150,13 @@ priv fn about_unknown(folder: str, e: hemolith.engine.Engine) -> Option<str> nee
     let names = e.unknown_folders() catch { why => return .Some("Can't look in $folder/databases for folders that don't belong to any database: $why.") }
     if names.is_empty() { return .None }
     // A keeper can be finishing one that was just made when the last server ended, and for a moment that looks like nobody's.
-    let again = e.unknown_folders() ?? []
+    // If looking fails now, it's better to name one too many than none.
+    let again = e.unknown_folders() ?? names.clone()
     names.retain { n => again.contains(n) }
     if names.is_empty() { return .None }
     let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
     let some = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), MOST_NAMES)], ", ")
-    .Some("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
+    .Some("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. They can be what a removal had to leave, or, if someone put back an older copy of $folder/users, databases that were made after it.")
 }
 
 priv fn set_up(folder: str, name: str, options: hemolith.engine.Options) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks, hemolith.direct.Disk } fails { Failed } {

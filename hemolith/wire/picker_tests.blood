@@ -52,6 +52,18 @@ priv fn pick_float(mut p: Picker) -> f64 {
     hemolith.value.finite(x) ?? 0.0f64
 }
 
+/// Numbers the way a stored vector has them, so never minus zero.
+priv fn pick_vector(mut p: Picker, length: u64) -> Vec<f32> {
+    // The last two need more digits, or fewer, than any others like them.
+    let edges = [0u32, 1, 0x007f_ffff, 0x0080_0000, 0x7f7f_ffff, 0xff7f_ffff, 0x3f80_0000, 0x3dcc_cccd, 0x4b80_0000, 0x15ae_43fd, 0x15ae_43fe]
+    let out: Vec<f32> = []
+    for _ in 0..length {
+        let x = std.f32.from_bits(if below(mut p, 3) == 0 { edges[below(mut p, edges.len())] } else { p.rng.next().to_u32() })
+        out.push(if x.is_finite() { x + 0.0f32 } else { 0.5f32 })
+    }
+    out
+}
+
 priv fn pick_uuid(mut p: Picker) -> std.Uuid {
     std.Uuid { hi: p.rng.next() >> below(mut p, 64), lo: p.rng.next() >> below(mut p, 64) }
 }
@@ -63,7 +75,7 @@ priv fn pick_bytes(mut p: Picker) -> Vec<u8> {
 }
 
 priv fn pick_type(mut p: Picker, depth: u64) -> ColumnType {
-    match below(mut p, if depth < 3 { 18 } else { 15 }) {
+    match below(mut p, if depth < 3 { 19 } else { 16 }) {
         0 => .Text,
         1 => .Bool,
         2 => .Bytes,
@@ -79,6 +91,7 @@ priv fn pick_type(mut p: Picker, depth: u64) -> ColumnType {
         12 => .Id,
         13 => .TableAndId,
         14 => .Null,
+        15 => .Vector([1u32, 2u32, 3u32, 17u32][below(mut p, 4)]),
         _ => {
             let parts: Vec<ColumnType> = []
             for _ in 0..below(mut p, 3) + 1 { parts.push(pick_type(mut p, depth + 1)) }
@@ -106,6 +119,7 @@ priv fn pick_cell(mut p: Picker, t: ColumnType) -> Cell {
         .Timestamp => .Value(.Timestamp([hemolith.value.MIN_TIMESTAMP, hemolith.value.MAX_TIMESTAMP, 0i64, -1i64, below(mut p, 4_000_000_000_000_000).to_i64()][below(mut p, 5)])),
         .Id => .Row { table: .None, id: pick_uuid(mut p) },
         .TableAndId => if below(mut p, 2) == 0 { .HiddenRow { id: pick_uuid(mut p) } } else { .Row { table: .Some(pick_text(mut p)), id: pick_uuid(mut p) } },
+        .Vector(length) => .Value(.Vector(pick_vector(mut p, length.to_u64()))),
         .Null => .Value(.Missing),
         .List(parts) => {
             let items: Vec<Cell> = []

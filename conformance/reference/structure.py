@@ -17,7 +17,7 @@ from .evaluate import Frame
 from .schema import NOW, Ends, Rule, Schema
 from .values import INT_LEAST, INT_MOST, Choice, Ref, fits_decimal
 
-CONVERTS = {("int", "decimal"), ("int", "float"), ("decimal", "int")}     # Every type can also become itself.
+CONVERTS = {("int", "decimal"), ("int", "float"), ("decimal", "int")}     # Every type can also become itself, but a vector keeps its length and its measure.
 
 
 @dataclass(frozen=True)
@@ -339,6 +339,7 @@ class Changer:
         ends = (table.ends.a, table.ends.b) if table.ends else ()
         for used, what in ((any(name in names for names in table.uniques), "A unique rule"), (name in ends, "The ends"),
                            (any(name in fields for _, fields, _ in table.indexes), "An index"),
+                           (any(name == field for _, field in table.searched), "A text index"),
                            (name == table.named_by, "Named by")):
             if used:
                 raise Refused("field_in_use", f"{what} of {table.name} uses {name!r}. Drop that first.", e.at)
@@ -399,6 +400,7 @@ class Changer:
         table.fields = {now(name): replace(f, name=now(name)) for name, f in table.fields.items()}
         table.uniques = [Rule(all_now(names), names.made) for names in table.uniques]
         table.indexes = [(n, all_now(fields), all_now(down)) for n, fields, down in table.indexes]
+        table.searched = [(n, now(field)) for n, field in table.searched]
         table.ends = table.ends and Ends(now(table.ends.a), now(table.ends.b), table.ends.both_ways)
         table.named_by = now(table.named_by)
         self.fresh = {(table.name, new) if found == (table.name, old) else found for found in self.fresh}
@@ -416,7 +418,8 @@ class Changer:
         if (table.name, name) in self.fresh:
             raise Refused("converted_twice", f"This already added {name!r} or converted its values, so give it the type it "
                           "should end up with straight away.", e.at)
-        if old.name != new.name and (old.name, new.name) not in CONVERTS:
+        resized = old.name == new.name == "vector" and old != new       # Nothing says what the other numbers would be.
+        if old.name != new.name and (old.name, new.name) not in CONVERTS or resized:
             raise Refused("cannot_convert", f"{table.name}.{name} is {self.checker.a(old)}, and that can't become "
                           f"{self.checker.a(new)}. Add another field and fill it in yourself.", e.at)
         if old == new and f.enum == named:
@@ -720,12 +723,21 @@ class Changer:
 
     def drop_index(self, tree):
         for table in self.schema.tables.values() if tree.name else [self.checker.table(tree.table, tree.at)]:
+            if tree.text:           # Only its own kind counts, and a text index is on a text field.
+                self.declarer.text_field(table, tree.fields[0], tree.at)
+            for name in () if tree.name else tree.fields:
+                if name not in table.fields:
+                    raise self.checker.no_field(table.name, name, table.fields, tree.at)
             for index in table.indexes:
-                if index[0] == tree.name if tree.name else index[1:] == (tree.fields, tree.down):
+                if index[0] == tree.name if tree.name else not tree.text and index[1:] == (tree.fields, tree.down):
                     table.indexes.remove(index)
                     return self.done("drop index")
+            for index in table.searched:
+                if index[0] == tree.name if tree.name else tree.text and index[1:] == tree.fields:
+                    table.searched.remove(index)
+                    return self.done("drop index")
         raise Refused("unknown_index", f"There's no index {tree.name!r}." if tree.name else
-                      f"{tree.table} has no index on {', '.join(tree.fields)}.", tree.at)
+                      f"{tree.table} has no {'text ' if tree.text else ''}index on {', '.join(tree.fields)}.", tree.at)
 
 
 def ask_check(work, table, rule, said):

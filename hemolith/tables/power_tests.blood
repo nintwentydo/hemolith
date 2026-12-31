@@ -342,6 +342,10 @@ priv fn open_number(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64
 priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Disk } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(Disk.open(path, how is .ReadWriteCreate | .ReadWriteCreateNew, how is .ReadWriteCreateNew)?) }
     fn exists(path: str) -> bool fails { std.sys.IoError } { Disk.find(path).is_some() }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let .Some(file) = Disk.find(path) else { fail std.sys.io(.NotFound, path) }
+        std.sys.Stat { kind: .File, len: Disk.size(file), modified: std.time.Timestamp { ns: 0 }, inode: file }
+    }
     fn remove(path: str) fails { std.sys.IoError } { Disk.change_folder(.Some(path.clone()), .None)? }
     fn rename(from: str, to: str) fails { std.sys.IoError } { Disk.change_folder(.Some(from.clone()), .Some(to.clone()))? }
     fn make_dir_all(_path: str) fails { std.sys.IoError } {}
@@ -488,6 +492,9 @@ priv fn refusal_name(e: hemolith.run.ChangeError) -> str {
     }
 }
 
+/// How many tables the first request of a day makes.
+priv const DAY_TABLES: u64 = 4
+
 /// What a request does. The same day, request and rows always give the same thing. The first one makes the tables.
 priv fn work(schema: hemolith.schema.Schema, day: u64, i: u64) -> str needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
     let now = schema.clone()
@@ -498,14 +505,44 @@ priv fn work(schema: hemolith.schema.Schema, day: u64, i: u64) -> str needs { he
             new_table("Task", [text_field("title"), ref_field("owner", ["Person"], .Restrict), int_field("state")], [], .None),
             new_index("Task", ["state", "-title"]),
             new_table("Friends", [end_field("a", "Person", .Cascade), end_field("b", "Person", .Cascade), int_field("since")], [["a", "b"]], ends),
+            new_table("Badge", [ref_field("owner", ["Person"], .Restrict)], [], .None),
         ])?
         return "made the tables"
     }
+    if i % 9 == 5 { return badge_moves_on(now, i)? }
+    if i > 9 && i % 9 == 1 { return badge_left_behind(now, i)? }
     let d = Dice { state: day * 10_007 + i }
     let said = ""
     let detail = ""
     for step in 0..1 + d.pick(4) { do_step(mut now, mut d, i * 10 + step, mut said, mut detail)? }
     "$said|$detail"
+}
+
+/// Somebody new comes, and whoever came nine requests ago leaves while their badge still points at them. Before the request ends, the badge
+/// gets the new owner, or goes too. So the delete is fine, but only at the end.
+priv fn badge_moves_on(now: hemolith.schema.Schema, i: u64) -> str needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let new = ref_to(number_of_table(now, "Person"), 2000 + i)
+    let _ = put_row(now, "Person", 2000 + i, [("name", .Text("badge $i")), ("note", .Missing), ("boss", .Missing)])?
+    if i > 9 {
+        let badge = badge_of_last(now, i - 9)?
+        if i % 2 == 0 { change_it(now, "Badge", badge, [("owner", new.clone())])? } else { let _ = remove(now, "Badge", [badge], 1000)? }
+    }
+    if i % 2 == 1 { let _ = put_row(now, "Badge", 2000 + i, [("owner", new)])? }
+    if i > 9 { "a badge moved on" } else { "the first badge" }
+}
+
+/// The same, but nobody deals with the badge, so this is refused.
+priv fn badge_left_behind(now: hemolith.schema.Schema, i: u64) -> str needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let _ = badge_of_last(now, i - 5)?
+    "a badge was left behind"
+}
+
+/// Deletes the person who came with request `i`, and gives the number of the badge that still points at them. Whoever came with an even one
+/// got the badge from the person before them.
+priv fn badge_of_last(now: hemolith.schema.Schema, i: u64) -> u64 needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let badge = number_here(now, "Badge", 2000 + if i % 2 == 0 { i - 9 } else { i })?
+    let _ = remove(now, "Person", [number_here(now, "Person", 2000 + i)?], 1000)?
+    badge
 }
 
 priv fn reshape(mut now: hemolith.schema.Schema, changes: [hemolith.schema.Change]) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
@@ -895,8 +932,10 @@ test "power: the made-up day does enough" (seed: u64) {
         let yes = q.heard.count({ h => h is .Yes(_) })
         let no = q.heard.count({ h => h is .No(_) })
         let _ = dbg("day $seed: $yes done, $no refused, ${q.done.edges} writes and flushes, ${q.used} bytes")
-        assert yes + no == DAY_REQUESTS && yes > DAY_REQUESTS / 3 && no > 2
+        assert yes + no == DAY_REQUESTS && yes > DAY_REQUESTS / 3 && no > 5
         assert q.done.edges > DAY_REQUESTS * 2
+        assert q.heard.count({ h => if h is .Yes(said) { said == "a badge moved on" } else { false } }) == 3
+        assert q.heard.count({ h => if h is .No(said) { said.starts_with("no, delete_blocked") } else { false } }) >= 3
     }
 }
 
@@ -1237,7 +1276,7 @@ priv fn one_behind(what: Second, fails: bool, mix: u64) needs { std.sys.Fs, std.
         check_database(db)?
         let (name, tables, writes) = what_is_there(db)?
         let has_first = writes[0] == "${Heard.Again("first")}"
-        if has_first != (name != "") || what == .OldStructure && has_first != (tables == 4) { fail wrong("the first request is partly there: $name, $tables tables, ${writes[0]}") }
+        if has_first != (name != "") || what == .OldStructure && has_first != (tables == DAY_TABLES + 1) { fail wrong("the first request is partly there: $name, $tables tables, ${writes[0]}") }
         if !fails && !has_first { fail wrong("the first request was told it was saved, and it's gone") }
         let has_second = !writes[1].contains("new") || !writes[2].contains("new")
         if has_second && !has_first { fail wrong("the second request is there without the first: $writes") }
@@ -1263,7 +1302,7 @@ priv fn check_answers(db: Database, what: Second, fails: bool, first: Heard, sec
     if !is_right_answer(what, second) { fail wrong("the second request heard $second") }
     // Whoever was told about it has to be able to see it.
     let (name, tables, _) = what_is_there(db)?
-    if name == "" || what == .OldStructure && tables != 4 { fail wrong("a new request doesn't see what the first one did") }
+    if name == "" || what == .OldStructure && tables != DAY_TABLES + 1 { fail wrong("a new request doesn't see what the first one did") }
 }
 
 /// Whether this is what the second request should hear once the first one is safe.

@@ -26,6 +26,7 @@ func init() {
 		Env:        map[string]string{"PGDATA": "/data/pg"},
 		UnsafeArgs: []string{"-c", "fsync=off"},
 		LogDirs:    []string{"pg/pg_wal"},
+		Asked:      "Each statement is prepared once, and then only sent by name with its values",
 		Isolation:  "read committed (its default)",
 	}, openPostgres)
 }
@@ -37,6 +38,12 @@ type pgDB struct {
 }
 
 func openPostgres(_ context.Context, c Config) (DB, error) {
+	// The library we use takes settings from PGOPTIONS and others like it. Then Postgres wouldn't run the way the results say.
+	for _, v := range os.Environ() {
+		if name, _, _ := strings.Cut(v, "="); strings.HasPrefix(name, "PG") {
+			os.Unsetenv(name)
+		}
+	}
 	q, err := readQueries(filepath.Join(c.Settings, "postgres", "queries.sql"), "-- name: ")
 	return &pgDB{cfg: c, queries: q}, err
 }
@@ -65,7 +72,7 @@ func readQueries(path, mark string) (map[string]string, error) {
 	return out, nil
 }
 
-func (d *pgDB) connect(ctx context.Context) (*pgx.Conn, error) {
+func (d *pgDB) config() (*pgx.ConnConfig, error) {
 	cfg, err := pgx.ParseConfig("postgres://bench@127.0.0.1:" + pgPort + "/postgres?sslmode=disable")
 	if err != nil {
 		return nil, err
@@ -75,6 +82,14 @@ func (d *pgDB) connect(ctx context.Context) (*pgx.Conn, error) {
 	}
 	if mode := d.cfg.Options["plan"]; mode != "" { // to compare: auto, force_custom_plan or force_generic_plan
 		cfg.RuntimeParams["plan_cache_mode"] = mode
+	}
+	return cfg, nil
+}
+
+func (d *pgDB) connect(ctx context.Context) (*pgx.Conn, error) {
+	cfg, err := d.config()
+	if err != nil {
+		return nil, err
 	}
 	return pgx.ConnectConfig(ctx, cfg)
 }
@@ -241,6 +256,22 @@ func (d *pgDB) Totals(ctx context.Context) (map[string]int64, error) {
 	})
 }
 
+func (d *pgDB) Rows(ctx context.Context, stock func(product, left int64), line func(order, number, product, quantity, price int64)) error {
+	conn, err := d.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	rows, _ := conn.Query(ctx, "SELECT id, stock FROM products") // ForEachRow gives this error too
+	var order, number, product, n, price int64
+	if _, err = pgx.ForEachRow(rows, []any{&product, &n}, func() error { stock(product, n); return nil }); err != nil {
+		return err
+	}
+	rows, _ = conn.Query(ctx, "SELECT order_id, line, product, quantity, price FROM order_lines WHERE order_id >= $1", newOrderBase)
+	_, err = pgx.ForEachRow(rows, []any{&order, &number, &product, &n, &price}, func() error { line(order, number, product, n, price); return nil })
+	return err
+}
+
 func (d *pgDB) count(ctx context.Context, questions []pgCount) (map[string]int64, error) {
 	conn, err := d.connect(ctx)
 	if err != nil {
@@ -301,7 +332,16 @@ func found(err error) (bool, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
-	return err == nil, err
+	return err == nil, orBad(err)
+}
+
+// orBad says so if an answer came and isn't one: too few rows or too many, or nothing in place of a number.
+func orBad(err error) error {
+	var column pgx.ScanArgError
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, pgx.ErrTooManyRows) || errors.As(err, &column) {
+		return fmt.Errorf("%w: %w", errBadAnswer, err)
+	}
+	return err
 }
 
 func (c *pgClient) OrderByID(ctx context.Context, id int64) (o Order, ok bool, err error) {
@@ -366,6 +406,8 @@ func (c *pgClient) write(ctx context.Context, f func() error) error {
 			}
 		case code == "23503":
 			return errNoCustomer
+		case code == "23505":
+			return errIDTaken
 		case code != "":
 			return err // the server refused it, so nothing was saved
 		default:
@@ -423,9 +465,10 @@ func (c *pgClient) FriendsOfFriends(ctx context.Context, person int64) (out []Su
 	return
 }
 
-func (c *pgClient) Reachable3(ctx context.Context, person int64) (n int64, err error) {
-	err = c.conn.QueryRow(ctx, "reachable_3", person).Scan(&n)
-	return
+func (c *pgClient) Reachable3(ctx context.Context, person int64) (int64, error) {
+	rows, _ := c.conn.Query(ctx, "reachable_3", person) // the next line gives this error too
+	n, err := pgx.CollectExactlyOneRow(rows, pgx.RowTo[int64])
+	return n, orBad(err)
 }
 
 func (c *pgClient) ShortestRoute(ctx context.Context, from, to int64) ([]int64, error) {

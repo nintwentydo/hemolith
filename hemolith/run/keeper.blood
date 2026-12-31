@@ -256,6 +256,7 @@ priv fn pack(h: Held, mut packed: Held, from: Mark, cell: Cell) -> Cell {
         .Text(at) => .Text(pack_bytes(h, mut packed, from, at)),
         .Bytes(at) => .Bytes(pack_bytes(h, mut packed, from, at)),
         .Json(at) => .Json(pack_bytes(h, mut packed, from, at)),
+        .Vector(at) => .Vector(pack_bytes(h, mut packed, from, at)),
         .List(at) => {
             if at.first < from.items || at.count == 0 { return cell }
             let items: Vec<Cell> = Vec.with_capacity(at.count * at.width)

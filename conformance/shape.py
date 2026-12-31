@@ -44,7 +44,7 @@ def write(tree):
             made = write_other(replace(tree, fields=tuple(map(plain_type, tree.fields))))
             return made[:-1] + "".join(f", named by {name}" for name, _ in tree.named) + ")"
         case t.CreateIndex():
-            return f"create index {tree.name + ' ' if tree.name else ''}on {tree.table} ({index_fields(tree)})"
+            return f"create {'text ' if tree.text else ''}index {tree.name + ' ' if tree.name else ''}on {tree.table} ({index_fields(tree)})"
         case s.CreateType():
             return f"create type {tree.type} as enum ({', '.join(quote(c) for c, _ in tree.choices)})"
         case s.Alter():
@@ -56,7 +56,7 @@ def write(tree):
         case s.DropType():
             return f"drop type {tree.type}"
         case s.DropIndex():
-            return f"drop index {tree.name}" if tree.name else f"drop index on {tree.table} ({index_fields(tree)})"
+            return f"drop index {tree.name}" if tree.name else f"drop {'text ' if tree.text else ''}index on {tree.table} ({index_fields(tree)})"
     return write_other(tree)
 
 
