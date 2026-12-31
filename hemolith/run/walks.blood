@@ -164,11 +164,13 @@ priv fn end_named(p: Plan, id: u32) -> Option<RoutePart> {
     }
 }
 
-/// Drops the routes that fail a test.
-priv fn weed(mut b: RouteBatch) {
+/// Drops the routes that fail a test. Gives how many times it compared something.
+priv fn weed(mut b: RouteBatch) -> u64 {
+    let compared: u64 = 0
     for i in 0..b.tests.len() {
         let rule = b.tests[i]
         let kept: u64 = 0
+        compared += b.count
         for j in 0..b.count {
             let number = if rule.of_start { b.at.starts[j] } else { b.at.ends[j] }
             if number == rule.number { continue }
@@ -184,6 +186,7 @@ priv fn weed(mut b: RouteBatch) {
     b.at.starts.truncate(b.count)
     b.at.ends.truncate(b.count)
     b.at.hops.truncate(b.count)
+    compared
 }
 
 /// Copies the next routes out of the walk. Gives false if there are none.
@@ -203,7 +206,10 @@ priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.s
         let used = before - std.num.min(before, work_of(r.routes)) + r.routes.skipped
         spend(mut r, used)?
         check_time(mut r, used + r.routes.count)?
-        if !r.routes.tests.is_empty() { weed(mut r.routes) }
+        if !r.routes.tests.is_empty() {
+            let compared = weed(mut r.routes)
+            pay_for_bytes(mut r, compared * BYTES_PER_PART)?
+        }
         if r.routes.count > 0 { return true }
     }
     false

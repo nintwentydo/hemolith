@@ -154,6 +154,37 @@ test "many answers at a time are the same ones when a route has used a lot of li
     }
 }
 
+/// Where the routes from any row end, as far as the work goes, and whether it was enough.
+priv fn ends_within(source: SortedLinks, steps: u64, work: u64) -> (EndPoints, bool) fails { Error } {
+    let walk = Walk.new(.Paths { steps }, .Any, .Any, Limits { work, memory: PLENTY.memory })?
+    let found = EndPoints.new()
+    provide { Links.Sorted(source) } {
+        loop {
+            let more = walk.next_ends(7, mut found) catch { .WorkLimit => return (move found, false), e => fail e }
+            if !more { return (move found, true) }
+        }
+    }
+}
+
+/// It can run out of work when it knows where some routes end, and hasn't said yet where they start.
+test "a walk that stops part way gives whole answers up to there" (seed: u64) {
+    for two_way in [false, true] {
+        let source = SortedLinks.new(random_graph(seed, two_way), two_way)
+        for steps in 1..=3u64 {
+            let (all, _) = ends_within(source, steps, PLENTY.work)?
+            let work: u64 = 0
+            while true {
+                let (found, enough) = ends_within(source, steps, work)?
+                let count = found.hops.len()
+                assert found.starts.len() == count && found.ends.len() == count && count <= all.hops.len()
+                assert found.starts[..] == all.starts[..count] && found.ends[..] == all.ends[..count] && found.hops[..] == all.hops[..count]
+                if enough { break }
+                work += 1 + work / 16
+            }
+        }
+    }
+}
+
 /// One row half the time, and up to 12 otherwise.
 priv fn some_rows(mut d: Dice, rows: [u64]) -> Vec<u64> {
     let count = if roll(mut d, 2) == 0 { 1 } else { 1 + roll(mut d, 12) }

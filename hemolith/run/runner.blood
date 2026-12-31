@@ -293,7 +293,7 @@ priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of
 /// Bytes held by everything that can grow with the number of rows.
 priv fn bytes_held(r: Runner) -> u64 {
     weight(r.short) + weight(r.known_values) + weight(r.keys) + weight(r.out) + r.new_row.len()
-        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes + r.loop_bytes
+        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.counts.len() * std.mem.size_of<u64>() + r.other_bytes + r.loop_bytes
 }
 
 @inline

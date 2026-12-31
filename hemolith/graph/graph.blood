@@ -274,6 +274,9 @@ pub fn Walk.next_ends(mut w: Walk, most: u64, mut into: EndPoints) -> bool needs
         stop => {
             w.failed = .Some(stop)
             w.stage = .Finished
+            // It can stop part way through a list of ends.
+            into.starts.truncate(into.hops.len())
+            into.ends.truncate(into.hops.len())
             fail error_from(stop, w.kit.source_error)
         },
     }

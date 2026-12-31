@@ -18,7 +18,7 @@ priv struct Tally {
     priv shift: u32,
 }
 
-/// What each row takes: its number and count twice over, about three slots, and its place among the group's keys.
+/// What each row takes while they're counted: its number and count twice over, and about three slots.
 priv const TALLIED_BYTES: u64 = 48
 priv const FEWEST_SLOTS: u64 = 64
 
@@ -97,12 +97,20 @@ priv fn tally_routes(p: Plan, mut r: Runner, s: ReadStep, part: RoutePart) -> Op
     let groups: u64 = 0
     for i in 0..t.found.len() {
         let row = t.found[i].row
-        if left_out.any({ x => x.number == row }) { continue }
+        let is_out = false
+        for x in left_out {
+            pay_for_bytes(mut r, BYTES_PER_PART)?
+            is_out = x.number == row
+            if is_out { break }
+        }
+        if is_out { continue }
         r.keys.items.push(.At(RowAt { table, number: row }))
         r.counts.push(t.found[i].count)
         groups += 1
     }
     check_memory(mut r)?
+    // From here on, only the keys and the counts are left, and [[bytes_held]] sees those.
+    let_go(mut r, t.found.len() * TALLIED_BYTES)
     .Some(groups)
 }
 

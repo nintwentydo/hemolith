@@ -83,7 +83,7 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep n
         offset,
         stops_early,
         lazy,
-        late_having: lazy && if having is .Some(wish) { is_safe(c.plan, wish, c.changed) } else { false },
+        safe_having: lazy && if having is .Some(wish) { is_safe(c.plan, wish, c.changed) } else { false },
     }
 }
 

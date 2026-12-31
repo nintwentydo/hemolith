@@ -189,3 +189,87 @@ test "shortcuts: counting routes by where they end still works after a change" {
         }
     }
 }
+
+/// The least work that's enough for a request with every shortcut turned off.
+priv fn least_work_plainly(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError, Error } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return 0 }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } {
+        Rows.structure(mut known)?
+        let ready = check_plainly(request, text, known, Params.new(), 0, anything)?
+        let (low, high) = (0u64, 10_000_000u64)
+        while high - low > 1 {
+            let work = (low + high) / 2
+            if (try read(ready, Limits { work, ..PLENTY })) is .Ok(_) { high = work } else { low = work }
+        }
+        high
+    }
+}
+
+/// People numbered from 1, the first of them linked to each of the others, and twice to the last.
+priv fn star_store(people: u64) -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let parts: Vec<str> = ["create table Person (n int); create table Link (a references Person, b references Person, from a to b)"]
+    for i in 1..=people { parts.push("insert into Person set id = ${crowd_id(i)}, n = $i") }
+    for i in 2..=people + 1 { parts.push("insert into Link set a = ${crowd_id(1)}, b = ${crowd_id(std.num.min(i, people))}") }
+    store_with(std.text.join(parts, "; "))?
+}
+
+/// All but one group fail `having`, and the second sort key reads everybody. So it matters which of the two comes first.
+test "shortcuts: a group that having leaves out is never put in order" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = star_store(60)?
+        defer MemoryStore.release(move store)
+        for having in ["count(*) > 1", "r.end.n >= 60", "not (count(*) < 2)"] {
+            let text = "select r.end.n as e, count(*) as c from paths(Link, 1) as r group by r.end having $having order by c desc, count(Person as p where p.n != r.end.n) limit 1"
+            let said = both_say(store, text, Params.new())
+            if !said.contains("60, 2") { dbg("$text: $said") }
+            assert said.contains("60, 2")
+            let (fast, plain) = (least_work(store, text), least_work_plainly(store, text)?)
+            if fast > plain { dbg("$text takes $fast, and $plain without shortcuts") }
+            assert fast <= plain
+        }
+    }
+}
+
+/// A request can hold hundreds of these, and each one is tried on every route or every group.
+test "shortcuts: leaving out routes by where they end costs work" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = star_store(200)?
+        defer MemoryStore.release(move store)
+        // Nobody here is left out: person 1 has no link that leads there.
+        let filters = std.text.join(["end.id != ${crowd_id(1)}" for _ in 0..400u64], " and ")
+        for (columns, rest) in [("count(*) as n", ""), ("count(*) as n", " group by start"), ("end.n as e, count(*) as n", " group by end")] {
+            let (few, many) = ("select $columns from paths(Link, 1) where start.id = ${crowd_id(1)}$rest", "select $columns from paths(Link, 1) where start.id = ${crowd_id(1)} and $filters$rest")
+            assert say(store, few, Params.new(), anything) == say(store, many, Params.new(), anything)
+            let more = least_work(store, many) - least_work(store, few)
+            // There are 199 groups, and one more route than that.
+            if more < 199 * 400 * BYTES_PER_PART / BYTES_PER_UNIT { dbg("$columns$rest takes $more more") }
+            assert more >= 199 * 400 * BYTES_PER_PART / BYTES_PER_UNIT
+        }
+    }
+}
+
+test "shortcuts: the memory limit counts the groups that routes are counted by, and gives back what's not needed any more" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (small, big) = (star_store(20)?, star_store(220)?)
+        defer MemoryStore.release(move small)
+        defer MemoryStore.release(move big)
+        let text = "select count(*) as n from paths(Link, 1) group by end limit 1"
+        let needed = memory_needed(big, text, Params.new())
+        assert needed - memory_needed(small, text, Params.new()) >= 200 * (TALLIED_BYTES + std.mem.size_of<Cell>())
+        // The next statement can have all of it.
+        assert limited(big, std.text.join([text.clone() for _ in 0..30u64], "; "), Limits { memory: needed + 2_000, ..PLENTY }).starts_with("changed 0 ")
+        // Once they're counted, only the groups and their counts are left.
+        let request = hemolith.query.parse(text)?
+        let known = Structure.unknown()
+        provide { Tables.InMemory(big) } {
+            Rows.structure(mut known)?
+            let ready = check(request, text, known, Params.new(), 0, anything)?
+            let .Read(step) = ready.steps[0] else { assert false; return }
+            let r = new_runner(ready, PLENTY, .None)?
+            let before = bytes_held(r)
+            assert gather(ready.plan, mut r, step)? == 219 && r.counts.len() == 219
+            assert bytes_held(r) - before == weight(r.keys) + 219 * std.mem.size_of<u64>() + routes_weight(r.routes) + r.loop_bytes
+        }
+    }
+}

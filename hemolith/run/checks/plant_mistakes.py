@@ -149,7 +149,7 @@ MISTAKES = [
     ("a group is dropped when its count only ties with the last one wanted", "tally.blood",
      "if descending { count < least }", "if descending { count <= least }"),
     ("a group that comes too late can't refuse the request in having", "select.blood",
-     "s.gathers && (s.having is .None || s.late_having)", "s.gathers"),
+     "s.gathers && (s.having is .None || s.safe_having)", "s.gathers"),
     ("having is asked late even if it can refuse", "reads.blood",
      "{ is_safe(c.plan, wish, c.changed) } else { false }", "{ true } else { false }"),
     ("a filter that can't be checked by number is passed over, and the ones after it go first", "walks.blood",
@@ -167,7 +167,22 @@ MISTAKES = [
     ("only the links before one that's used already are tried", "../graph/paths.blood",
      "        at += count + 1\n", "        at = to\n"),
     ("a row that isn't wanted at the end of a route is counted", "tally.blood",
-     "        if left_out.any({ x => x.number == row }) { continue }\n", ""),
+     "        if is_out { continue }\n", ""),
+    ("having is only asked once a group has been put in order", "select.blood",
+     ("            if !is_group_wanted(p, mut r, s)? { continue }\n", "                .Wanted => {},\n"),
+     ("", "                .Wanted => if !is_group_wanted(p, mut r, s)? { continue },\n")),
+    ("leaving out routes by their numbers costs nothing", "walks.blood",
+     "            pay_for_bytes(mut r, compared * BYTES_PER_PART)?\n", "            let _ = compared\n"),
+    ("only the first test of a route is paid for", "walks.blood",
+     "        compared += b.count\n", "        compared = b.count\n"),
+    ("leaving out groups by their numbers costs nothing", "tally.blood",
+     "            pay_for_bytes(mut r, BYTES_PER_PART)?\n            is_out", "            is_out"),
+    ("what counting took stays counted as memory", "tally.blood",
+     "    let_go(mut r, t.found.len() * TALLIED_BYTES)\n", ""),
+    ("how many routes each group has isn't counted as memory", "runner.blood",
+     " + r.counts.len() * std.mem.size_of<u64>()", ""),
+    ("a walk that stops part way leaves ends without starts", "../graph/graph.blood",
+     "            into.starts.truncate(into.hops.len())\n            into.ends.truncate(into.hops.len())\n", ""),
     ("a filter on the other end of a route is tried on the groups", "tally.blood",
      "x => x.of_start == by_start", "_ => true"),
     ("when only the ends are wanted, the walk ends after the first link that's used already", "../graph/paths.blood",
@@ -185,6 +200,10 @@ MISTAKES = [
     ("finding the last of the wanted rows can't be cut short", "keeper.blood",
      "    let cost = new_sort_cost(r)\n    for i in 1..k.count {", "    let cost = SortCost { most: std.u64.MAX, cutoff: Cutoff {}, ..new_sort_cost(r) }\n    for i in 1..k.count {"),
 ]
+
+# The tests that have to notice. Most mistakes show in what a request says.
+# A mistake can make a test go on for ever. Stopping at the first one that fails keeps that to one time limit.
+TESTS = ("blood", "test", "hemolith.run", "hemolith.graph", "-x", "-k", "shortcuts:", "-k", "a walk that stops part way")
 
 
 def run(folder, seconds, *command):
@@ -205,12 +224,15 @@ def try_one(folder, mistake, always_random):
     what, name, now, broken = mistake
     path = folder / PACKAGE / name
     text = path.read_text()
-    if text.count(now) != 1:
-        return False, f"its code is in {name} {text.count(now)} times"
-    path.write_text(text.replace(now, broken))
+    changed = text
+    for right, wrong in [(now, broken)] if isinstance(now, str) else zip(now, broken, strict=True):
+        if text.count(right) != 1:
+            return False, f"its code is in {name} {text.count(right)} times"
+        changed = changed.replace(right, wrong)
+    path.write_text(changed)
     try:
         by = []
-        code, said = run(folder, 400, "blood", "test", "hemolith.run", "-k", "shortcuts:")
+        code, said = run(folder, 400, *TESTS)
         if code is None:
             return False, "the tests took too long"
         if "executed=" not in said or "executed=0" in said:
@@ -251,7 +273,7 @@ def main():
         free.put(folder)
 
     # If the tests fail anyway, a mistake that they notice proves nothing.
-    code, said = run(top / "copy0", 400, "blood", "test", "hemolith.run", "-k", "shortcuts:")
+    code, said = run(top / "copy0", 400, *TESTS)
     if code != 0:
         print("The tests fail, or took too long, before anything is broken:\n" + said[-3000:])
         return 1
