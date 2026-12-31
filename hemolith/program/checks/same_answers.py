@@ -12,10 +12,17 @@ It's for a change that shouldn't change any answer.
   long       Answers that go out in pieces, with the pieces as small as they can be and at their usual size. Only time or a stop cuts
              one of those short, and neither comes at the same moment twice, so that isn't here.
 
-The two servers start with the same users and passwords. Only these may differ: the `Date` header, a time close to now, a new password,
-and an ID that a server made up. Each such ID stands for one of the other server's from then on, and a request that has it gets the other one there.
+The two servers start with the same users and passwords. Only these may differ, and only if no request had them in it:
 
-A request that ran out of time on one of them, or that found one too busy, says nothing about the build. Those are counted.
+  - The `Date` header, and a time in an answer. Both have to be close to now.
+  - A new password: 32 letters and digits in a good reply to `/manage`, where the reply has its password.
+  - An ID that a server made up: a UUIDv7 with a time close to now. Each stands for one of the other server's from then on, and a request
+    that has it gets the other one there.
+
+A request that ran out of time on one of them, or that found one too busy, says nothing about the build. Those are counted, and there can't
+be many. Only the reply's own error counts, not a row that looks like one.
+
+`try_same_answers.py` tries this script itself.
 """
 
 import argparse
@@ -24,6 +31,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -36,17 +44,73 @@ from pathlib import Path
 
 import hostile
 import over_http
-import questions
+import questions  # and with it, conformance/ is within reach
 from real import WORKSPACE, Client, Real, build
 
 import attack  # the server's own checks, which `real` puts within reach
+import conformance.run
 from client import basic, check_marks, check_status
 
 ID = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TIME = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
-BY_CHANCE = (b'"code":"out_of_time"', b'"code":"too_busy"', b'"code":"structure_busy"', b'"code":"memory_busy"')
+DATE = re.compile(rb"\r\nDate: ([^\r]*)\r\n")
+LENGTH = re.compile(rb"\r\nContent-Length: (\d+)\r\n")
+NEW_PASSWORD = re.compile(rb'\{"password":"[A-Za-z0-9]{32}","complete":true\}')
+CLOSE = 3600  # seconds from now
+BY_CHANCE = {"out_of_time", "too_busy", "structure_busy", "memory_busy"}
+MANAGING = {"management_busy"}
+NO_ANSWER = "NO ANSWER: "
 
-MANAGING = b'"code":"management_busy"'
+
+def is_close(when):
+    return abs(when.timestamp() - time.time()) < CLOSE
+
+
+def is_new_date(text):
+    """Whether a `Date` header is written as it should be, and is about now."""
+    try:
+        when = datetime.datetime.strptime(text.decode(), "%a, %d %b %Y %H:%M:%S GMT").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return False
+    return is_close(when) and when.strftime("%a, %d %b %Y %H:%M:%S GMT").encode() == text
+
+
+def is_new_time(text):
+    try:
+        return is_close(datetime.datetime.fromisoformat(text.decode().replace("Z", "+00:00")))
+    except ValueError:
+        return False
+
+
+def is_new_id(text):
+    """Whether it's a UUIDv7 from about now."""
+    return text[14:15] == b"7" and text[19:20] in b"89ab" and abs(int(text[:8] + text[9:13], 16) / 1000 - time.time()) < CLOSE
+
+
+def replies(got):
+    """Each reply in these bytes, as its headers and its body. The body is as it was sent, so it can have the sizes of its chunks in it."""
+    while got:
+        head, end, rest = got.partition(b"\r\n\r\n")
+        length = LENGTH.search(head + b"\r\n")
+        if b"\r\nTransfer-Encoding: chunked" in head:
+            last = rest.find(b"\r\n0\r\n\r\n")
+            size = len(rest) if last < 0 else last + 7
+        else:
+            size = int(length[1]) if length else 0
+        yield head + end, rest[:size]
+        got = rest[size:]
+
+
+def own_codes(got):
+    """The code of every reply here that is an error, or that ends in one."""
+    found = set()
+    for head, body in replies(got):
+        try:
+            answer = json.loads(attack.read_chunks(body)[0] if b"\r\nTransfer-Encoding: chunked" in head else body)
+            found.add(answer["error"]["code"])
+        except (ValueError, KeyError, TypeError, attack.Wrong):
+            pass  # It isn't whole, or it isn't an error.
+    return found
 
 
 class Compared:
@@ -54,7 +118,14 @@ class Compared:
 
     def __init__(self, path):
         self.path, self.lock, self.same_ids, self.back, self.done, self.chance = Path(path), threading.Lock(), {}, {}, 0, 0
+        # Every ID and time that a client thought of.
+        self.asked_with = set()
         self.in_pieces, self.is_over = 0, False
+
+    def problem(self, *what):
+        """Why, and then what was sent, the old answer and the new one."""
+        with self.path.open("a") as f:
+            f.write(json.dumps(what) + "\n")
 
     def for_new(self, sent):
         """The bytes for the new build, with its own IDs in them."""
@@ -66,31 +137,42 @@ class Compared:
             if self.is_over:
                 return
             self.done += 1
+            self.asked_with.update(id for id in ID.findall(sent) if id not in self.same_ids)
+            self.asked_with.update(TIME.findall(sent))
             if old == new:
                 return
-            why = self.differ(old, new)
-            if why and any(code in answer for code in BY_CHANCE for answer in (old, new)):
+            why = self.differ(sent, old, new)
+            if why and BY_CHANCE & (own_codes(old) | own_codes(new)):
                 self.chance += 1
             elif why:
-                with self.path.open("a") as f:
-                    f.write(json.dumps([why, repr(sent[:1500]), repr(old[:1500]), repr(new[:1500])]) + "\n")
+                self.problem(why, repr(sent[:1500]), repr(old[:1500]), repr(new[:1500]))
 
-    def differ(self, old, new):
-        now, parts = datetime.datetime.now(datetime.timezone.utc), []
-        for answer in (old, new):
-            answer = re.sub(rb"\r\nDate: [A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT\r\n", b"\r\nDate: .\r\n", answer)
-            answer = re.sub(rb'"password":"\w{32}"', b'"password":"."', answer)
-            near = lambda m: b"NOW" if abs(datetime.datetime.fromisoformat(m[0].decode().replace("Z", "+00:00")) - now).total_seconds() < 3600 else m[0]
-            try:
-                timed = TIME.sub(near, answer)
-            except ValueError:
-                timed = answer
-            if timed != answer:
-                timed = re.sub(rb"\r\nContent-Length: \d+", b"\r\nContent-Length: .", timed)
-            parts.append((ID.split(timed), ID.findall(timed)))
-        if parts[0][0] != parts[1][0]:
+    def without_new(self, sent, answer):
+        """The answer with a word in the place of everything that may differ, and the IDs that were made up."""
+        parts, ids = [], []
+
+        def id_or_word(m):
+            if m[0] in self.asked_with or not is_new_id(m[0]):
+                return m[0]
+            ids.append(m[0])
+            return b"(a new ID)"
+
+        for head, body in replies(answer):
+            head = DATE.sub(lambda m: b"\r\nDate: (now)\r\n" if is_new_date(m[1]) else m[0], head)
+            if sent.startswith(b"POST /manage ") and head.startswith(b"HTTP/1.1 200 ") and NEW_PASSWORD.fullmatch(body):
+                body = b"(a new password)"
+            timed = TIME.sub(lambda m: b"(now)" if m[0] not in self.asked_with and is_new_time(m[0]) else m[0], body)
+            # A time can be written with fewer digits, and then the length differs as well. It still has to be the body's.
+            if timed != body:
+                head = LENGTH.sub(lambda m: b"\r\nContent-Length: (right)\r\n" if int(m[1]) == len(body) else m[0], head)
+            parts += [head, ID.sub(id_or_word, timed)]
+        return b"".join(parts), ids
+
+    def differ(self, sent, old, new):
+        (old_text, old_ids), (new_text, new_ids) = self.without_new(sent, old), self.without_new(sent, new)
+        if old_text != new_text:
             return "the answers differ"
-        for a, b in zip(parts[0][1], parts[1][1]):
+        for a, b in zip(old_ids, new_ids, strict=True):
             if self.same_ids.get(a, a) == b and self.back.get(b, b) == a:
                 continue
             if a in self.same_ids or b in self.back:
@@ -135,9 +217,10 @@ class Both(Client):
             s.sendall(data)
         old, new = (read_answer(s) for s in self.open)
         # Only one of them may have been busy with another change to its users or databases. Nothing happened there, so it's asked again.
-        while (MANAGING in old) != (MANAGING in new):
+        until = time.monotonic() + self.timeout
+        while (is_busy := bool(MANAGING & own_codes(old))) != bool(MANAGING & own_codes(new)) and time.monotonic() < until:
             time.sleep(0.01)
-            at = 0 if MANAGING in old else 1
+            at = 0 if is_busy else 1
             self.open[at].sendall(sent[at])
             again = read_answer(self.open[at])
             old, new = (again, new) if at == 0 else (old, again)
@@ -187,16 +270,46 @@ class Twins:
         shutil.rmtree(self.copy, ignore_errors=True)
 
 
+def adapter(given, compared):
+    """The runner's way to the servers, which is this script again."""
+    return [sys.executable, __file__, "--program", given.program, "--before", given.before, "--adapter", str(compared.path)]
+
+
 def by_questions(given, compared):
-    """Lets the runner ask one file of questions. It starts this script again as its way to the server."""
-    target = [sys.executable, __file__, "--program", given.program, "--before", given.before, "--adapter", str(compared.path)]
+    """Lets the runner ask one file of questions.
+
+    A question may fail, because some can't have the reference's answer over HTTP, or need something that isn't built. What matters here is
+    that both builds said the same. But every question has to be asked, and every time something has to come back."""
     with tempfile.NamedTemporaryFile("w", suffix=".json", dir=os.environ.get("CHECK_FOLDER")) as f:
         json.dump(json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text()) | questions.OVER_HTTP, f)
         f.flush()
-        subprocess.run([sys.executable, WORKSPACE / "conformance/run.py", "--file", given.here, "--target", " ".join(map(str, target)), "--codes", f.name, "--timeout", "120"], capture_output=True)
+        ran = subprocess.run([sys.executable, __file__, "--runner", "--file", given.here, "--target", shlex.join(map(str, adapter(given, compared))), "--codes", f.name, "--timeout", "120"], capture_output=True)
     counts = Path(f"{compared.path}.count")
     if counts.exists():
         compared.done, compared.chance = json.loads(counts.read_text())
+    said, errors = (text.decode(errors="replace") for text in (ran.stdout, ran.stderr))
+    for line in said.splitlines():
+        if line.startswith(NO_ANSWER):
+            compared.problem(line)
+    there = len(re.findall(r"^=== ", (WORKSPACE / f"conformance/questions/{given.here}.txt").read_text(), re.M))
+    ended = re.search(r"^(\d+) passed, (\d+) failed(?:, (\d+) not built)?$", said, re.M)
+    if not ended or ran.returncode not in (0, 1):
+        compared.problem(f"the runner stopped with {ran.returncode}: {(said + errors)[-800:]}")
+    elif (asked := sum(int(n or 0) for n in ended.groups())) != there:
+        compared.problem(f"the runner went through {asked} questions, and there are {there}")
+
+
+def as_runner(words):
+    """conformance/run.py, which also says when no reply came, or none that makes sense."""
+    class Heard(conformance.run.Program):
+        def send(self, message):
+            try:
+                return super().send(message)
+            except conformance.run.Trouble as e:
+                print(NO_ANSWER + " ".join(str(e).split())[:800], flush=True)
+                raise
+    conformance.run.Program = Heard
+    return conformance.run.main(words)
 
 
 def as_adapter(given):
@@ -224,8 +337,7 @@ def by_hostile(given, compared):
         for t in threads:
             t.join()
     for what in wrong:
-        with compared.path.open("a") as f:
-            f.write(json.dumps([f"hostile.py stopped: {what[:2000]}"]) + "\n")
+        compared.problem(f"hostile.py stopped: {what[:2000]}")
 
 
 def by_raw(given, compared):
@@ -264,10 +376,10 @@ def by_raw(given, compared):
             jobs += [(f"{what}, in two pieces", [data[:at], data[at:]], False), (f"{what}, cut short", [data[:at]], True)]
 
         def one(job):
-            what, pieces, is_cut = job
+            _, pieces, is_cut = job
             old, new = ask(twins.old.port, pieces, is_cut), ask(twins.new.port, pieces, is_cut)
             # How a connection ends after its last answer can depend on what was still on its way.
-            compared.look(f"{what}: ".encode() + b"".join(pieces)[:1000], re.sub(rb"\((closed|reset)\)$", b"(over)", old), re.sub(rb"\((closed|reset)\)$", b"(over)", new))
+            compared.look(b"".join(pieces), re.sub(rb"\((closed|reset)\)$", b"(over)", old), re.sub(rb"\((closed|reset)\)$", b"(over)", new))
         with ThreadPoolExecutor(8) as pool:
             list(pool.map(one, jobs))
 
@@ -295,11 +407,12 @@ def by_long(given, compared):
                 compared.look(sent, *answers)
                 compared.in_pieces += b"\r\nTransfer-Encoding: chunked\r\n" in answers[0]
     if compared.in_pieces < 12:
-        with compared.path.open("a") as f:
-            f.write(json.dumps([f"only {compared.in_pieces} answers came in pieces"]) + "\n")
+        compared.problem(f"only {compared.in_pieces} answers came in pieces")
 
 
 def main():
+    if sys.argv[1:2] == ["--runner"]:
+        return as_runner(sys.argv[2:])
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument("--before", required=True, help="the build to compare with")
     options.add_argument("--program")
@@ -338,10 +451,13 @@ def main():
                 print(f"PROBLEM  {name} {file or ''}: {why}\n" + "\n".join(f"    {what}: {text}" for what, text in zip(("sent", "old", "new"), rest)), flush=True)
     for name, (count, chance) in done.items():
         print(f"{name}: {count} answers compared, and {chance} of them differ because one ran out of time or was too busy")
+        if chance * 20 > count:
+            wrong += 1
+            print(f"PROBLEM  {name}: that's too many for this to show anything")
     if wrong or not done:
-        sys.exit(f"{wrong} differences")
+        sys.exit(f"{wrong} problems")
     print("Every answer is the same.")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
