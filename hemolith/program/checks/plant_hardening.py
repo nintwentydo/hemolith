@@ -51,7 +51,7 @@ MISTAKES = [
       ("hemolith/store/tidy.blood", "{ limit.saturating_mul(2) } else { limit }) { s.tidy()? }", "{ limit.saturating_mul(2) } else { limit }) && false { s.tidy()? }")],
      LONG, "too big: log files"),
     ("a removed database's files stay",
-     [("hemolith/engine/keep.blood", "if e.listed(number) is .Some(d) { left = delete_folder(e.database_folder(number), d)? }", "if e.listed(number) is .Some(d) { let _ = d }")], LONG, " and the folders of "),
+     [("hemolith/engine/keep.blood", "        if left.is_none() { if e.listed(number) is .Some(d) { left = delete_folder(e.database_folder(number), d)? } }\n", "")], LONG, " and the folders of "),
     ("each request keeps what it knew about the structure",
      [("hemolith/engine/answer.blood", "spare.pop() ?? hemolith.run.Structure.unknown()", "hemolith.run.Structure.unknown()"),
       ("hemolith/engine/answer.blood", "if spare.len() < MOST_SPARE { spare.push(known) }", "spare.push(known)")], LONG, "still growing: memory"),

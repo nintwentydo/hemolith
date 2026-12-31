@@ -62,12 +62,12 @@ pub shareable service Database {
     /// to `read_request`, `change_request` and `change_request_once` as their `may`. Never ask the users and
     /// roles again, not even for a new try, or one request could mix old permissions with new ones.
     ///
-    /// **Call `send` after each batch of rows, and at least every 100 ms while there are no rows.** It
-    /// costs about as much as reading a clock when there's nothing to do. It sends what's ready once
+    /// **Call `send` after each batch of rows, sooner once the batch passes 1 MiB, and at least every 100 ms while there are no rows.**
+    /// It costs about as much as reading a clock when there's nothing to do. It sends what's ready once
     /// there's enough of it, and waits if the client reads slowly. If it gives back an error, undo
-    /// everything and fail with that error: the time is up, the client has gone, there are too many rows
-    /// or the server is stopping. **Never save that error as the reply to a write.** The write wasn't
-    /// refused, it was only stopped, and sending it again has to be able to work.
+    /// everything and fail with that error: the time is up, the client has gone, there are too many rows, the answer has no room
+    /// beside others that wait for their readers, or the server is stopping. **Never save that error as the reply to a write.** The
+    /// write wasn't refused, it was only stopped, and sending it again has to be able to work.
     ///
     /// **A client that closes its side has gone,** even if it could still read. HTTP lets a client do that, but
     /// from here it looks the same as one that crashed. `send` says so, and the client gets no answer.
@@ -75,7 +75,8 @@ pub shareable service Database {
     /// **Do these in this order, once the last row is written:**
     ///
     /// 1. `answer.finish()`, which fails if the answer isn't whole. With `work.once` it's `finish_to_save()`.
-    /// 2. `send`, for the last time. It's the last chance for any of those to stop the request.
+    /// 2. `send`, for the last time. It's the last chance for any of those to stop the request. It also makes sure that there's room
+    ///    for the answer until the client has read it.
     /// 3. Save.
     ///
     /// After saving, don't write to the answer or call `send`. If something can't work in that order:
@@ -236,6 +237,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared) -> bool
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
     let (all_started, is_hurried) = (false, false)
+    let failed: Option<StartError> = .None
     say_limits(shared.log, ready.has_limits)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -249,9 +251,8 @@ pub fn serve_ready(settings: Settings, ready: view Prepared) -> bool
         // started, a thread gets its share like any other. So they all start before anyone can ask for anything.
         all_started = wait_for_threads(shared, settings.connections + OTHER_THREADS)
         if all_started {
-            say_listening(shared, address.with_port(port))
-            let accepting = try accept_until_told(listener, ready.signals, waiting, extra, shared)
-            if accepting is .Err(e) { say(shared.log, "Can't accept connections: ${e.kind.message()}") }
+            let accepting = try accept_until_told(listener, address.with_port(port), ready.signals, waiting, extra, shared)
+            if accepting is .Err(e) { failed = .Some(cannot("accept connections", e)) }
         }
         shared.phase.store(FINISHING, .Release)
         // New clients get a refusal from the machine rather than a wait.
@@ -285,6 +286,8 @@ pub fn serve_ready(settings: Settings, ready: view Prepared) -> bool
     if !all_started {
         fail StartError { message: "This machine didn't start the ${settings.connections + OTHER_THREADS} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
     }
+    // Whoever started the server has to hear that it never served anyone.
+    if move failed is .Some(e) { fail e }
     is_hurried
 }
 
@@ -372,9 +375,9 @@ priv const MS: u64 = 1_000_000
 
 priv fn cannot(what: str, e: std.sys.IoError) -> StartError { StartError { message: "Can't $what: ${e.kind.message()}" } }
 
-/// Hands each new connection to a thread until a signal comes. Nothing that goes wrong with one
-/// connection, or with accepting, ends this.
-priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
+/// Hands each new connection to a thread until a signal comes. It only fails before it has said that the server is listening. After
+/// that, nothing that goes wrong with one connection, or with accepting, ends this.
+priv fn accept_until_told(listener: std.os.Fd, address: std.sys.SocketAddr, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
                           extra: std.sync.Channel<std.os.Fd>, shared: Shared)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
@@ -384,6 +387,8 @@ priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, w
     if std.sys.Signals.poll_fd(signals) is .Some(watched) {
         std.sys.Poll.register_fd(mut poll, watched, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     }
+    // Whoever started the server waits for this, so everything that can fail comes before it.
+    say_listening(shared, address)
     let events: Vec<std.sys.PollEvent> = []
     let in_a_row: u64 = 0
     while true {
