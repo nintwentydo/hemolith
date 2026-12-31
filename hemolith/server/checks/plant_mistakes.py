@@ -561,6 +561,10 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "if c.answered && phase(shared) < FINISHING && !wait(", "if phase(shared) < FINISHING && !wait(", BLOOD_SOCKET),
     ("nobody looks at a quick write's client again before it's saved", S + "run.blood",
      "if !a.only_reads() || now >= s.next_look {", "if now >= s.next_look {", attack("a client that leaves before the save")),
+    ("nothing says that a connection has had an answer", S + "connection.blood",
+     "    c.answered = true\n", "", BLOOD_SOCKET),
+    ("a read is taken for a write once its answer has ended", W + "writer.blood",
+     "    w.ending = w.out.len()\n    match w.stage", "    w.only_reads = false\n    w.ending = w.out.len()\n    match w.stage", BLOOD_WIRE),
     ("an answer counts as one that only reads until someone says otherwise", W + "writer.blood",
      "only_reads: false,", "only_reads: true,", BLOOD_WIRE),
 

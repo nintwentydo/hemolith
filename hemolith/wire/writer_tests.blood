@@ -167,4 +167,12 @@ test "an answer is for a request that may change something, until someone says t
     assert !w.only_reads()
     w.set_only_reads()
     assert w.only_reads()
+    // The last look at the client comes after the end of the answer, and the log asks after that.
+    w.columns([Column { name: "n", kind: .Int }])?
+    w.begin_row()?
+    w.int(1)?
+    w.end_row()?
+    assert w.only_reads()
+    w.finish()?
+    assert w.has_ended() && w.only_reads()
 }

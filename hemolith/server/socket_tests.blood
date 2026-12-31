@@ -57,3 +57,39 @@ test "a connection that has had an answer waits before it reads, and any other o
         }
     }
 }
+
+/// For requests that need no login. Nothing here is ever asked.
+priv layer Nobody: Database {
+    fn has_admin() -> bool { true }
+    fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } { fail .BadLogin }
+    fn allowed(by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> { .None }
+    fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { fail server_stopping() }
+    fn upkeep() fails { UpkeepError } { }
+}
+
+test "a request waits before it reads if the connection has had an answer, and only then" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Fixed, Nobody, Saves } {
+        let waits = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        defer std.sync.Shared.release(move waits)
+        let listener = std.sys.Net.listen(check_settings(Settings {})?.with_port(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(check_settings(Settings {})?.with_port(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let shared = shared_for(Settings {}, SERVING)
+        // How many waits there had been after each request, and whether each went well.
+        let after: Vec<(u64, bool)> = []
+        provide { Counted(waits) } {
+            with_conn(move fd, shared) { fd, mut c =>
+                for _ in 0..3 {
+                    // It's there before the server looks, so only the rule decides whether it waits.
+                    let sent = try std.sys.Net.send(client, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    let kept = one_request(fd, mut c, shared)
+                    after.push((waits.with() { n => n.load(.Acquire) }, sent.is_ok() && kept))
+                }
+            }
+        }
+        end_shared(move shared)
+        std.test.assert_eq("waits after each request", after, [(0, true), (1, true), (2, true)])
+    }
+}
