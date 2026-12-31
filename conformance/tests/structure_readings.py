@@ -90,6 +90,31 @@ class StructureReadings:
                               ("c type decimal(1)", "Item"), ("s type enum('c', 'a', 'b')", "Item")):
             asked = f"alter table Item alter column {change}; alter table Shop add check (n > 1); alter table Item add check (n > 1)"
             self.assertEqual(self.misfits("check_failed", *start, asked)["table"], table, change)
+        # Two choices compare by their places. So a check on two fields can fail although neither had to be written again.
+        row = "insert into Pair set x = 'b', y = 'a', v = 'b', w = 'a'"
+        start = "create table Pair (x enum('a', 'b'), y enum('a', 'b'), v S, w S, {})"
+        for check, change, code in (("x > y", "alter column x drop value 'a', alter column x rename value 'b' to 'a', alter column y drop value 'b'", "check_failed"),
+                                    ("x > y", "alter column y type enum('a'), alter column x type enum('b'), alter column x rename value 'b' to 'a'", "check_failed"),
+                                    ("x != y", "alter column x rename value 'a' to 'c', alter column x rename value 'b' to 'a', alter column y drop value 'b', alter column y add value 'c', "
+                                               "alter column x drop value 'c', alter column x add value 'c'", "check_failed"),
+                                    ("x > y", "alter column x add value 'c', alter column y add value 'c'", None),
+                                    ("x > y", "alter column x rename value 'b' to 'c', alter column y rename value 'b' to 'c'", None),
+                                    ("x > y", "alter column x drop value 'a', alter column y drop value 'b'", "type_mismatch")):
+            self.tries(code, "create type S as enum ('a', 'b'); " + start.format(f"check ({check})"), row, f"alter table Pair {change}")
+        named = "alter table Pair alter column x drop value 'a', alter column x rename value 'b' to 'a'; alter type S drop value 'b'"
+        self.tries("does_not_fit", "create type S as enum ('a', 'b'); " + start.format("check (x > w)"), row, named)
+        self.tries("check_failed", "create type S as enum ('a', 'b'); " + start.format("check (x > w)"), row, "update Pair set v = 'a' where true", named)
+        # The rows are only asked if the answer could have changed. So this is about Pair, where the first change asked, or about Shop.
+        for check, change, table in (("x > y", "alter column x drop value 'c', alter column y drop value 'c'", "Pair"), ("x > y", "alter column x add value 'd', alter column y add value 'd'", "Shop"),
+                                     ("x > y", "alter column v drop value 'c'", "Shop"), ("x > y and v > w", "alter column x drop value 'c', alter column y drop value 'c'", "Pair"),
+                                     ("v > w", None, "Shop"), ("x > 'a'", "alter column x drop value 'c'", "Shop")):
+            made = "create table Pair (x enum('a', 'b', 'c'), y enum('a', 'b', 'c'), v enum('a', 'b', 'c'), w enum('a', 'b', 'c'), {})".format(f"check ({check})")
+            if change is None:
+                made, first = "create type S as enum ('a', 'b', 'c'); " + made.replace("v enum('a', 'b', 'c'), w enum('a', 'b', 'c')", "v S, w S"), "alter type S drop value 'c'"
+            else:
+                first = f"alter table Pair {change}"
+            asked = f"{first}; alter table Shop add check (n > 1); alter table Pair add check (x = 'a')"
+            self.assertEqual(self.misfits("check_failed", made, row, "insert into Shop set n = 1", asked)["table"], table, (check, change))
 
     def test_structure_in_turn(self):
         self.tries(None, "alter table Item add check (c > 0), drop check (c > 0), drop column c")
@@ -278,7 +303,16 @@ class StructureReadings:
                                    (f"{item}{check}; {shop}add check (n > 1)", "check_failed", "Item"),
                                    (f"{shop}add check (n > 1); {item}{check}", "check_failed", "Shop")):
             self.assertEqual(self.misfits(code, *two, asked).get("table"), table, asked)
-        self.tries("loses_data", *two, f"{item}{empty}, {clash}, {unfit}, {check}; {shop}add column m int, drop column n")
+        # In one `create table`, the rules beside the fields count as made first, wherever they're written.
+        one, other, third = (f"019b0000-0000-7000-8000-00000000000{x}" for x in "123")
+        choices = "s enum('a', 'b', 'c', 'd')"
+        for fields, wanted in ((f"check (s > 'a'), {choices} check (s < 'd')", one), (f"check (s > 'a'), {choices}, check (s < 'd')", other)):
+            asks = f"create table Grade ({fields}); insert into Grade set id = '{one}', s = 'b'; insert into Grade set id = '{other}', s = 'c'", "alter table Grade alter column s type enum('c', 'a', 'd', 'b')"
+            self.assertEqual(self.misfits("check_failed", *asks)["first"], [wanted], fields)
+        for fields, pairs in (("unique (n, m), n int unique, m int", [[one, other], [one, third]]), ("unique (n, m), n int, m int, unique (n)", [[one, other]])):
+            rows = "; ".join(f"insert into Grade set id = '{id}', n = {n}, m = {m}" for id, n, m in ((other, 1, 1), (third, 1, 2)))
+            asks = f"create table Grade ({fields}); insert into Grade set id = '{one}', n = 1, m = 1", f"{rows}; alter table Grade alter column n type float"
+            self.assertEqual(self.misfits("unique_clash", *asks)["pairs"], pairs, fields)
         self.tries(None, *two, "alter table Item drop column n, rename to Thing; drop table Thing with data")
         self.tries("loses_data", *two, "alter table Item drop column n; select n from Shop; drop table Item with data")
         for changes, field in (("add column e int optional, add column g int, alter column e drop optional", "'g'"),
@@ -309,6 +343,12 @@ class StructureReadings:
         for change in ("add unique (n), rename to Thing", "rename to Thing, add unique (n)", "add check (n > 5), rename to Thing", "alter column r drop optional, rename to Thing"):
             asks = ROW, ROW, f"alter table Item {change}"
             self.assertEqual(self.misfits(self.refusal(*asks), *asks)["table"], "Thing")
+        # What's lost or empty has no rows to list, so the message has the names from the change to blame.
+        for change, code, said in (("drop column c, rename to Thing", "loses_data", "Item has 1 rows, and this loses their 'c'"),
+                                   ("rename to Thing, drop column c", "loses_data", "Thing has 1 rows, and this loses their 'c'"),
+                                   ("add column e int, rename column e to g, rename to Thing", "not_empty", "Item has 1 rows, and 'e' would"),
+                                   ("add column e int optional, rename column e to g, alter column g drop optional, rename column g to h", "not_empty", "Item has 1 rows, and 'g' would")):
+            self.assertIn(said, self.tries(code, ROW, f"alter table Item {change}; create table Item (c int)" if "Thing" in change else f"alter table Item {change}")["error"]["message"])
 
     def test_blamed_change(self):
         """The first row has no reference and choice a. The second has a reference and choice b."""

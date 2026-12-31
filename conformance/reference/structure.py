@@ -3,6 +3,7 @@
 Every change is checked first, against the structure the changes before it leave behind. That needs no rows.
 Then it runs in its turn, between the other statements, on the rows there are by then.
 """
+import re
 from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
 from functools import partial
@@ -41,8 +42,8 @@ class Owing:
     def __init__(self):
         self.change = 0         # which change is running, counted from 1
         self.lost = {}          # each table that lost data without `with data`, to the first change that did it and the refusal
-        self.added = {}         # each new field, to the change that added it
-        self.required = {}      # each field that stopped being optional, to the last change that did it
+        self.added = {}         # each new field, to the change that added it, and the table's and the field's names in it
+        self.required = {}      # the same for each field that stopped being optional, and the last change that did it
         self.uniques = set()    # the unique rules that are new, or had to be built again
         self.checks = []        # (a table, a check to ask), in the order of the request
 
@@ -75,11 +76,11 @@ def settle(work):
 
 def ask_new_fields(work, tables, owing):
     """A new field that has to have a value needs one in every row there is. The change to blame is the one that made it required."""
-    empty = [(max(owing.added[f.made], owing.required.get(f.made, 0)), table, f) for table in tables.values() for f in table.fields.values()
+    empty = [(*max(owing.added[f.made], owing.required.get(f.made, (0,))), table) for table in tables.values() for f in table.fields.values()
              if f.made in owing.added and not f.optional and any(row[f.name] is None for row in work.state.rows[table.name].values())]
     if empty:
-        _, table, f = min(empty, key=lambda found: found[0])
-        raise Refused("not_empty", f"{table.name} has {len(work.state.rows[table.name])} rows, and {f.name!r} would need a value in "
+        _, called, name, table = min(empty, key=lambda found: found[0])
+        raise Refused("not_empty", f"{called} has {len(work.state.rows[table.name])} rows, and {name!r} would need a value in "
                       "each. Give it a default, or mark it optional.")
 
 
@@ -96,7 +97,7 @@ def ask_values(work, table, owing):
         for change, found in unfit.items():
             wrong.append((change, f.made, found, f"{len(found)} rows of {table.name} have a {f.name!r} that wouldn't fit."))
         if missing:
-            wrong.append((owing.required[f.made], f.made, missing, f"{f.name!r} is missing in {len(missing)} rows of {table.name}, so it can't be required yet."))
+            wrong.append((owing.required[f.made][0], f.made, missing, f"{f.name!r} is missing in {len(missing)} rows of {table.name}, so it can't be required yet."))
     if wrong:
         *_, found, why = min(wrong)
         refuse_rows(Refused("does_not_fit", why), table, found)
@@ -122,14 +123,16 @@ class Unfit:
 
 
 def bare(tree):
-    """A tree without its positions, so the same words in two places are equal."""
+    """A tree without its positions, so the same words in two places are equal. The minus of a zero doesn't count."""
+    if isinstance(tree, t.Literal) and tree.kind == "number" and re.fullmatch("-[0.]+(e.*)?", tree.value, re.IGNORECASE):
+        tree = replace(tree, value=tree.value[1:])
     if is_dataclass(tree):
         return (type(tree).__name__, *(bare(getattr(tree, f.name)) for f in fields(tree) if f.name not in ("at", "end")))
     return tuple(map(bare, tree)) if isinstance(tree, tuple) else tree
 
 
 def same_check(one, other):
-    """Whether two checks say the same thing, whatever their spaces and brackets."""
+    """Whether two checks are written the same, whatever their spaces and brackets. `n > 1.0` and `n > 1.00` are two."""
     return bare(t.Parser(one[1]).expression()) == bare(t.Parser(other[1]).expression())
 
 
@@ -264,6 +267,12 @@ class Changer:
         """Each check that uses a field, which is each one with that word in it. `date '2020-01-01'` has the word `date`."""
         return [(table.made, check.made) for check in table.checks for said in check[1:] if any(token.kind == "name" and token.text == name for token in t.tokens(said))]
 
+    def checks_between(self, table, f):
+        """The checks that use an enum field and another one, whose choices don't change along with it. When a choice goes or gets
+        another name, the two can compare another way than they did, although every value stays as it is."""
+        others = [x.name for x in table.fields.values() if x.name != f.name and x.type.name == "enum" and not (f.enum and x.enum == f.enum)]
+        return [check for check in self.checks_on(table, f.name) if any(check in self.checks_on(table, other) for other in others)]
+
     @staticmethod
     def keep_choices(table, gone):
         """A check uses a choice if it has that quoted text in it, whichever field the text is for."""
@@ -298,7 +307,7 @@ class Changer:
         def act(work):
             for row in work.state.rows[table.name].values():
                 row[name] = work.moment if f.default is NOW else f.default
-            work.owing.added[f.made] = work.owing.change
+            work.owing.added[f.made] = work.owing.change, table.name, name
             work.owing.uniques |= {table.uniques[-1].made} if new.unique else set()     # The field has no other rule yet.
             work.owing.checks += [(table.made, check) for check in rules]
         return self.done(e.what, act)
@@ -407,14 +416,14 @@ class Changer:
         if isinstance(default, Unfit):
             raise Refused("does_not_fit", f"The starting value of {name!r} doesn't fit {self.checker.a(new)}. Change or drop it "
                           "first.", e.at)
+        asked = self.checks_on(table, name) if again else self.checks_between(table, f) if set(old.choices) - set(new.choices) else []
         if new.name == "enum":
             self.keep_choices(table, set(old.choices) - set(new.choices))
         table.fields[name] = f = replace(f, type=new, default=default, enum=named)
         self.declarer.places["inverse", f.made] = e.at
         self.blame_ends(table, e.at)
-        # If no row has to be written again, every value stays as it is. So no rule has to look at them again either.
+        # If no row has to be written again, every value stays as it is. So no unique rule has to look at them again either.
         built = self.build_again(table, lambda names: name in names) if again else set()
-        asked = self.checks_on(table, name) if again else []
 
         def act(work):
             for row in work.state.rows[table.name].values():
@@ -439,7 +448,7 @@ class Changer:
 
         def act(work):
             if was.optional:
-                work.owing.required[f.made] = work.owing.change
+                work.owing.required[f.made] = work.owing.change, table.name, f.name
         return self.done(e.what, act)
 
     def set_default(self, table, e):
@@ -612,11 +621,13 @@ class Changer:
         for table, f in fields:
             table.fields[f.name] = replace(f, type=replace(f.type, choices=new), default=f.default and places[now(f.default.text)])
 
-        def act(work, table, f):
+        def act(work, table, f, asked):
             for row in work.state.rows[table.name].values():
                 if isinstance(row[f.name], Choice):
                     row[f.name] = places.get(now(row[f.name].text), Unfit(work.owing.change))
-        return self.done(e.what, *(partial(act, table=table, f=f) for table, f in fields))
+            work.owing.checks += asked
+        return self.done(e.what, *(partial(act, table=table, f=f, asked=self.checks_between(table, f) if e.what != "add value" else [])
+                                   for table, f in fields))
 
     def good_choices(self, choices):
         return self.declarer.type(SimpleNamespace(type="enum", details=choices)).choices

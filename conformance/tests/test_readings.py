@@ -193,7 +193,12 @@ class Readings(StructureReadings, Case):
         self.table("bad_ends", LEFT + "create table B (a references A, b references A, from a to b, between a and b)")
         self.table("bad_rule", "create table A (a int unique, unique (a))", "create table A (a int, b int, unique (a, b), unique (b, a))",
                    "create table A (a int check (a > 1), check ((a>1)))", "create table A (a int, unique (id))", "create table A (a int, unique (a, id))")
-        self.table(None, "create table A (a int unique, b int, unique (a, b), check (a > 1), check (1 < a))")
+        self.table(None, "create table A (a int unique, b int, unique (a, b), check (a > 1), check (1 < a))",
+                   "create table A (a decimal(2), check (a > 1.0), check (a > 1.00))", "create table A (a date, check (a > date '2020-01-01'), check (a > '2020-01-01'))",
+                   "create table A (a bytes, check (a = 'ab'), check (a = 'AB'))", "create table A (a decimal(2), check (a > -0), check (a > -0.0), check (a > -0.00), check (a > -1), check (a > 1))")
+        # A zero is the only number where the minus changes nothing.
+        self.table("bad_rule", "create table A (a int, check (a > 0), check (a > -0))", "create table A (a decimal(1), check (a > -0.0), check (a > 0.0))",
+                   "create table A (a float, check (a > 0e0), check (a > -0e0))", "create table A (a float, check (a > -0.0E5), check (a > 0.0E5))")
 
     def test_index_words(self):
         table = "create table A (a int, b int, c json); create table B (a int); "

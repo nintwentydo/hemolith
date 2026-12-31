@@ -4192,6 +4192,86 @@ alter table Grade add check (n > 5), alter column s type enum('c', 'b', 'a')
 --- refuse check_failed
 misfits Grade 2 @g @h
 
+=== In create table, the rules beside the fields come first
+why: The table's own check is written first, but the one beside s counts as made first. The new order is c, a, d, b. So b isn't under d any more, and that's g. By the table's own check it would be h, because c isn't after a any more. In Trip, the rule beside n counts as made first too. It finds three rows with the same n, and the one on both fields would only find q beside p. In Walk neither rule is beside a field, so the one that's written first was made first.
+reading: first-problem, built-again
+--- schema
+create table Grade (check (s > 'a'), s enum('a', 'b', 'c', 'd') check (s < 'd'));
+create table Trip (unique (n, m), n int unique, m int);
+create table Walk (unique (n, m), n int, m int, unique (n))
+--- rows
+table Grade s
+g ["b"]
+h ["c"]
+table Trip n m
+p [1, 1]
+q [2, 1]
+r [3, 2]
+table Walk n m
+u [1, 1]
+v [2, 1]
+w [3, 2]
+--- ask
+alter table Grade alter column s type enum('c', 'a', 'd', 'b')
+--- refuse check_failed
+misfits Grade 1 @g
+--- ask
+update Trip set n = 1 where true;
+alter table Trip alter column n type float
+--- refuse unique_clash
+misfits Trip 2 @p+@q @p+@r
+--- ask
+update Walk set n = 1 where true;
+alter table Walk alter column n type float
+--- refuse unique_clash
+misfits Walk 1 @u+@v
+
+=== A check that's written another way is another check
+why: 1.0 and 1.00 are one number, and still two ways to write it. So Item can have both checks, and dropping one leaves the other. A minus in front of a zero changes nothing, so `n > -0` is there already as `n > 0`. In front of a 1 it does.
+reading: table-rules, rule-names
+--- schema
+create table Item (n decimal(2), check (n > 1.0))
+--- ask
+alter table Item add check (n > 1.0)
+--- refuse bad_rule
+--- ask
+alter table Item add check (n > 1.00), add check (n > 0), add check (n > -1), add check (n > 1)
+--- changed 0
+--- after
+--- ask
+alter table Item add check (n > -0)
+--- refuse bad_rule
+--- ask
+alter table Item drop check (n > 1.00), drop check (n > 1), drop check (n > -0)
+--- changed 0
+--- after
+--- ask
+alter table Item drop check (n > 1.00)
+--- refuse unknown_rule
+--- ask
+insert into Item set n = 1
+--- refuse check_failed
+--- ask
+alter table Item drop check (n > 1.0);
+insert into Item set n = 0.5
+--- changed 1
+--- after
++ Item {"n": "0.50"}
+--- ask
+insert into Item set n = -1
+--- refuse check_failed
+--- ask
+create table Other (n decimal(2), f float, check (n > -0.0), check (n > 0), check (f > 0e0), check (f > -1e0))
+--- changed 0
+--- after
++ table Other
+--- ask
+create table Third (n decimal(2), check (n > -0.0), check (n > 0.0))
+--- refuse bad_rule
+--- ask
+create table Third (f float, check (f > 0e0), check (f > -0e0))
+--- refuse bad_rule
+
 === A unique rule on a field that changes type is asked again
 why: The request adds a second 5 and takes it away again. The rule is usually looked at once, when the request ends, and by then nothing clashes. But giving c another type builds the rule again while both rows are there.
 reading: built-again
@@ -4961,8 +5041,8 @@ drop table Thing with data
 - table Item
 
 === A new field is judged by the change that made it required
-why: In the first list, one could be missing until the third change, and two never could. So the problem is two, even though one was added first. The code is the same either way, so this can't show which it was.
-reading: first-problem, blamed-change
+why: In the first list, one could be missing until the third change, and two never could. So the problem is two, even though one was added first.
+reading: first-problem, blamed-change, names-at-the-end
 --- schema
 create table Item (n int)
 --- rows
@@ -4971,6 +5051,7 @@ x [1]
 --- ask
 alter table Item add column one int optional, add column two int, alter column one drop optional
 --- refuse not_empty
+mentions two
 --- ask
 alter table Item add column one int optional, alter column one drop optional
 --- refuse not_empty
@@ -4982,16 +5063,24 @@ alter table Item add column one int, alter column one set optional
 ~ x {"one": null}
 
 === A default that doesn't fit comes before the rows
-why: 1.25 can't be a whole number, whatever is in the rows. So that's the problem, and not the fields and rows that would be lost or don't fit.
+why: 1.25 can't be a whole number, whatever is in the rows. So that's the problem, and not the field that would be lost. The row's 2.00 can become 2, so at first only the default is in the way. Then the row gets 1.50, and without the default that's what doesn't fit.
 reading: converted-default, first-problem
 --- schema
 create table Item (n int, d decimal(2) default 1.25)
 --- rows
 table Item n d
-x [1, "1.50"]
+x [1, "2.00"]
 --- ask
 alter table Item drop column n, alter column d type int
 --- refuse does_not_fit
+--- ask
+alter table Item alter column d type int
+--- refuse does_not_fit
+--- ask
+update Item set d = 1.5 where n = 1
+--- changed 1
+--- after
+~ x {"d": "1.50"}
 --- ask
 alter table Item drop column n, alter column d drop default, alter column d type int
 --- refuse loses_data
@@ -5048,7 +5137,7 @@ alter table Item drop column n with
 alter table Item alter column n int
 --- refuse syntax
 --- ask
-alter table Item add column c int, 
+alter table Item add column c int,
 --- refuse syntax
 --- ask
 alter table Item alter column n type references Item inverse items
