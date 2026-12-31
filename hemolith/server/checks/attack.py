@@ -587,6 +587,21 @@ def reader_leaves(server, ann, queries=(b"rows 50000000", b"wait 60000", b"work 
             time.sleep(0.01)
 
 
+def read_until_quiet(s, least):
+    """Reads at least this much, and then until nothing has come for a while."""
+    got, until = 0, time.monotonic() + 20
+    s.settimeout(0.3)
+    while True:
+        try:
+            piece = s.recv(65536)
+            expect(piece, f"it closed after {got} bytes")
+            got += len(piece)
+        except socket.timeout:
+            if got > least:
+                return
+            expect(time.monotonic() < until, f"only {got} bytes came in 20 seconds")
+
+
 def gone_holds_nothing(server, ann):
     """A client that has gone gives up its turn, however it went and whatever it sent before that.
 
@@ -609,18 +624,7 @@ def gone_holds_nothing(server, ann):
                     # After that it has nothing to send for a long time.
                     time.sleep(0.2)
                     for s in gone:
-                        got, began = 0, time.monotonic()
-                        s.settimeout(0.3)
-                        # It's quiet once all of it has come. On a busy machine it can also be quiet before that.
-                        while True:
-                            try:
-                                piece = s.recv(65536)
-                                expect(piece, f"it closed after {got} bytes")
-                                got += len(piece)
-                            except socket.timeout:
-                                if got > 5 * MB:
-                                    break
-                                expect(time.monotonic() - began < 20, f"only {got} bytes came in 20 seconds")
+                        read_until_quiet(s, 5 * MB)
                 for s in gone:
                     leave(s)
                 started = time.monotonic()
@@ -723,6 +727,34 @@ def nobody_else_is_stopped(server, ann):
     stopped = server.log().count("code=client_left")
     expect(len(asked) > 1000 and stopped > 30, f"too little happened: {len(asked)} requests, and {stopped} of {len(left)} that left were stopped")
     print(f"      {len(asked)} requests ran beside {len(left)} clients that left, and {stopped} of those were stopped")
+
+
+def says_close_when_stopping(server, ann):
+    """Every answer that's written once the server is stopping says that the connection closes."""
+    with Server(server.program, running=2, turn_wait_ms=20_000, stop_time_ms=20_000) as other:
+        ann = basic("ann", other.passwords["ann"]).encode()
+        whole = post(ann, query("who"))
+        # What's sent before the server is told to stop, and what it says about it.
+        cases = {"runs until the second signal": (post(ann, query("wait 60000")), 503), "ends by itself": (post(ann, query("wait 1500")), 200),
+                 "waits for its turn": (whole, 503), "/manage waits for its turn": (post(ann, b'{"action":"list_roles"}', line=b"POST /manage HTTP/1.1"), 503),
+                 "half a head": (whole[:30], 503), "no body": (whole[:-5], 503)}
+        opened = {}
+        for i, (what, (sent, _)) in enumerate(cases.items()):
+            opened[what] = connect(other.port, 20)
+            opened[what].sendall(sent)
+            # In this order, so that the third one has to wait.
+            wait_until_held(other, "running", min(i + 1, 2))
+        wait_until_held(other, "bodies", 1)
+        time.sleep(0.5)
+        other.process.send_signal(signal.SIGTERM)
+        for what in list(cases)[1:] + list(cases)[:1]:
+            if what == "runs until the second signal":
+                other.process.send_signal(signal.SIGTERM)
+            got, end = read_all(opened[what])
+            ((status, headers, body),) = answers_in(got)
+            expect((status, headers.get("connection"), end) == (cases[what][1], "close", "closed") and (status == 200 or b'"stopping"' in body), f"{what}: got {got!r}, {end}")
+        code, _ = other.stop()
+        expect(code == 0, f"exit {code}")
 
 
 def in_chunks(body, size):
@@ -2436,6 +2468,7 @@ SLOW_ATTACKS = [
     ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
     ("what a stopped walk says", what_a_stopped_walk_says, {"idle_time_ms": 60_000}, 0),
     ("nobody else is stopped", nobody_else_is_stopped, {"running": 16, "turn_wait_ms": 20_000, "idle_time_ms": 60_000}, 0),
+    ("every answer says close when the server stops", says_close_when_stopping, {}, 0),
     ("the biggest body in chunks", biggest_body_in_chunks, {}, 0),
     ("says when it closes", says_when_it_closes, {"first_piece_bytes": 1024, "piece_bytes": 1024, "idle_time_ms": 60_000}, 0),
     ("waiting for a turn ends in time", waiting_ends, {}, 0),

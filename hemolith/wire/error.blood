@@ -98,8 +98,12 @@ pub fn Error.with_position(move e: Error, at: Position) -> Error {
     e
 }
 
-/// Adds one detail made of text.
+/// Adds one detail made of text. If there's one with this name already, it takes its place, so an answer never has the
+/// same name twice.
 pub fn Error.with_detail(move e: Error, name: str, text: str) -> Error {
+    for i in 0..e.details.len() {
+        if e.details[i].name == name { e.details[i].value = .Text(text.clone()); return e }
+    }
     e.details.push(Detail { name: name.clone(), value: .Text(text.clone()) })
     e
 }

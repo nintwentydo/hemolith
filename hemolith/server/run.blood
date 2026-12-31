@@ -40,8 +40,9 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
         give_back(mut room, shared)
         outcome.status = r.status
         outcome.code = r.error.code.clone()
-        outcome.bytes = put_error(mut c, r.status, r.error, "", may_keep)
-        return finish_reply(fd, mut c, may_keep, shared)
+        let keep = stays_open(may_keep, shared)
+        outcome.bytes = put_error(mut c, r.status, r.error, "", keep)
+        return finish_reply(fd, mut c, keep, shared)
     }
     let place = room.place ?? 0
     ready.work.place = place
@@ -89,7 +90,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
     }
     let length = answer.ready_len()
     outcome.bytes = s.bytes + length
-    let keep = may_keep && (worked || !s.begun)
+    let keep = stays_open(may_keep && (worked || !s.begun), shared)
     if s.begun { push_chunk_size(mut c.tx, length) }
     else { push_head(mut c.tx, Head { status: outcome.status, length: .Some(length), keep, again }, c.id, std.sys.Clock.wall()) }
     // Without the last chunk, any HTTP library sees that an answer with an error is cut short.
@@ -156,7 +157,7 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
     // The ending waits for `run` to return, because the work can still fail.
     if s.held || a.has_ended() { return .None }
     if a.ready_len() < (if s.begun { shared.settings.piece_bytes } else { shared.settings.first_piece_bytes }) { return .None }
-    if !s.begun { push_head(mut c.tx, Head { status: 200, length: .None, keep: s.keep }, c.id, std.sys.Clock.wall()); s.begun = true }
+    if !s.begun { push_head(mut c.tx, Head { status: 200, length: .None, keep: stays_open(s.keep, shared) }, c.id, std.sys.Clock.wall()); s.begun = true }
     push_chunk_size(mut c.tx, a.ready_len())
     s.bytes += a.ready_len()
     let sent = send_around(fd, mut c, a.ready(), "\r\n", s.deadline, shared)

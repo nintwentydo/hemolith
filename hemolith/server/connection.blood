@@ -91,10 +91,11 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
         .Ok(.Manage(p)) => run_managing(fd, mut c, move p, mut room, mut outcome, shared),
         .Ok(.Health) => {
             let body: str = "{\"status\":\"up\"}"
-            push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep: whole }, c.id, std.sys.Clock.wall())
+            let keep = stays_open(whole, shared)
+            push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep }, c.id, std.sys.Clock.wall())
             outcome.status = 200
             if !c.head_only { c.tx.push_str(body); outcome.bytes = body.len() }
-            finish_reply(fd, mut c, whole, shared)
+            finish_reply(fd, mut c, keep, shared)
         },
         .Err(.Left) => { outcome.code = "client_left"; false },
         .Err(.Refused(r)) => {
@@ -103,11 +104,16 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
             outcome.status = r.status
             outcome.code = r.error.code.clone()
             // Until the whole request has arrived there's no telling where the next one starts.
-            outcome.bytes = put_error(mut c, r.status, r.error, r.allow, whole)
-            finish_reply(fd, mut c, whole, shared)
+            let keep = stays_open(whole, shared)
+            outcome.bytes = put_error(mut c, r.status, r.error, r.allow, keep)
+            finish_reply(fd, mut c, keep, shared)
         },
     }
 }
+
+/// Whether a connection that could take another request still will. Once the server is stopping none does, so every
+/// answer from then on says that the connection closes.
+priv fn stays_open(could: bool, shared: Shared) -> bool { could && phase(shared) == SERVING }
 
 /// How long the last part of an answer gets, even when the time for the request is up.
 priv const LAST_PIECE_NS: u64 = 5_000_000_000

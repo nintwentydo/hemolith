@@ -332,3 +332,11 @@ test "types read back from their names" {
     let took = try w.columns([Column { name: "a", kind: deep }])
     assert took.is_err()
 }
+
+test "a detail that's set twice is there once, with the last value and in its first place" {
+    let e = Error.new(.BadRequest, "x", "y").with_detail("a", "1").with_detail("b", "2").with_detail("a", "3")
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_error(mut out, e)
+    let text = std.text.from_utf8_lossy(out.view_of())
+    std.test.assert_eq("details", text, "{\"error\":{\"code\":\"x\",\"message\":\"y\",\"settled\":false,\"maybe_done\":false,\"details\":{\"a\":\"3\",\"b\":\"2\"}}}")
+}
