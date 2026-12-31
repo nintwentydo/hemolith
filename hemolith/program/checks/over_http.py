@@ -132,18 +132,20 @@ class Target:
     def __init__(self, server):
         self.server, self.client, self.databases, self.name = server, server.client(timeout=60), Databases(server), None
 
-    def ask_server(self, text, parameters=None):
+    def ask_server(self, text, parameters=None, params=None):
+        """`params` are the parameters as the question has them, for the reference."""
         body = {"database": self.name, "query": text}
         if parameters:
             body["parameters"] = parameters
-        before = self.dump() if self.leaves_a_text_index(text) else None
+        made = self.made_with_a_text_index(text, params or {})
+        before = self.dump() if made else None
         status, got = self.client.send(json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass"))
         answer = json.loads(got)
         if "error" in answer:
             e = Refused(status, answer["error"])
-            e.is_not_yet = before is not None and status == 400 and e.code == NOT_YET and answer.keys() == {"error"}
+            e.is_not_yet = bool(made) and status == 400 and e.code == NOT_YET and answer.keys() == {"error"}
             if e.is_not_yet:
-                self.check_unchanged(before, text)
+                self.check_unchanged(before, made, text)
             raise e
         if answer.pop("complete", None) is not True:
             raise ValueError(f"an answer without its end: {got[:300]}")
@@ -151,41 +153,49 @@ class Target:
 
     # --- what the server can't do yet ---------------------------------------------------------------
 
-    def leaves_a_text_index(self, text):
-        """Whether the reference has a text index after one of the lists of changes in this request, and has none before it. A list that's
-        refused for something else doesn't count, and neither does one that drops the index again."""
+    def made_with_a_text_index(self, text, params):
+        """The fields that this request makes or puts a text index on, as (table, field, whether it has one), if one of its lists of changes
+        leaves a text index. It's empty if there was one already, if the lists drop theirs again, or if the reference refuses any part of it."""
+        def fields(schema):
+            return {(table.name, f, any(f == on for _, on in table.searched)) for table in schema.tables.values() for f in table.fields}
+
         def has_one(schema):
             return any(table.searched for table in schema.tables.values())
         if not MAKES_ONE.search(text) or has_one(self.schema):
-            return False
+            return set()
+        made, is_left = set(), False
         try:
-            checker = Checker(self.schema.copy(), {}, text)
+            checker = Checker(self.schema.copy(), params, text)
             for s in t.parse(text):
-                if is_change(s):
-                    checker.statement(s)
-                    continue
-                checker.changer.end_list()
-                if has_one(checker.schema):
-                    return True
-            checker.changer.end_list()
-            return has_one(checker.schema)
+                if not is_change(s):
+                    checker.changer.end_list()
+                    is_left = is_left or has_one(checker.schema)
+                checker.statement(s)
+                made |= fields(checker.schema)      # Each one, because a later statement can take it away again.
+            checker.request(())
         except NotAllowed:
-            return False
+            return set()
+        return made - fields(self.schema) if is_left or has_one(checker.schema) else set()
 
-    def check_unchanged(self, before, text):
-        """The runner asks nothing more of a question that the server can't do yet, so this looks at what the refusal left behind."""
-        try:
-            made = add_tables(self.schema.copy(), text, changes=True).tables.keys() - self.schema.tables.keys()
-        except BadQuestion:
-            made = ()
-        for name in made:
+    def check_unchanged(self, before, made, text):
+        """The runner asks nothing more of a question that the server can't do yet, so this looks at what the refusal left behind: the rows, and
+        each table, field and text index that the request would have made."""
+        asks = {}
+        for table, field, is_searched in sorted(made):
+            if table not in self.schema.tables:
+                asks[f"select id from {table}"] = "unknown_table"
+            elif field not in self.schema.tables[table].fields:
+                asks[f"select id from {table} where {field} is null"] = "unknown_field"
+            elif is_searched:
+                asks[f"select id from {table} where matches({field}, 'x')"] = "no_text_index"
+        for ask, code in asks.items():
             try:
-                self.ask_server(f"select id from {name}")
+                self.ask_server(ask)
             except Refused as e:
-                if e.code == "unknown_table":
+                if e.code == code:
                     continue
-                raise
-            raise ValueError(f"the request that makes {name} was refused, and {name} is there")
+            raise ValueError(f"a request was refused, and what it made is there. This isn't refused with {code}: {ask}")
+
         def in_order(dump):
             return {name: sorted(rows, key=lambda row: row["id"]) for name, rows in dump["tables"].items()}
         if in_order(self.dump()) != in_order(before):
@@ -243,7 +253,7 @@ class Target:
         json_ones = rows & self.set_into_json(text, params) if rows else ()
         vectors = self.meet_a_vector(text) if any(isinstance(value, list) for value in params.values()) else ()
         answer = self.ask_server(text, {name: {"json": value} if name in json_ones else json.dumps(value) if name in vectors and isinstance(value, list) else untyped(value)
-                                        for name, value in params.items()})
+                                        for name, value in params.items()}, params)
         try:
             self.schema = add_tables(self.schema.copy(), text, changes=True)
         except BadQuestion:
@@ -292,7 +302,10 @@ class Target:
         plain = [f for f in table.fields if f not in several and f not in ends]
         # Every column needs a name of its own, and two references would both be called id.
         asked = [f"{f}.id as c{i}" if points_at(table.fields[f]) else f"{f} as c{i}" for i, f in enumerate(plain)]
-        found = {id: {"id": id, **dict(zip(plain, values))} for id, *values in self.ask_server(f"select {', '.join(['id', *asked])} from {name}")["rows"]}
+        given = self.ask_server(f"select {', '.join(['id', *asked])} from {name}")["rows"]
+        found = {id: {"id": id, **dict(zip(plain, values))} for id, *values in given}
+        if len(found) != len(given):
+            raise ValueError(f"{name} has two rows with one ID")
         for f in several:
             # A dot can't go through these, so this asks each table which of its rows are meant.
             for id, is_missing in self.ask_server(f"select id, {f} is null as m from {name}")["rows"]:
