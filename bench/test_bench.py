@@ -426,6 +426,17 @@ class Runner(unittest.TestCase):
                 b.fresh(db, "copy")
             self.assertFalse(b.skip("load", db))
 
+    def test_data_is_made_again_when_the_generator_changes(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as code:
+            b = self.bench(d)
+            with unittest.mock.patch.object(bench, "DRIVER_DIR", code):
+                for text, changed in (("one", None), ("one", []), ("two", ["generator"])):
+                    with open(os.path.join(code, "gen.go"), "w") as f:
+                        f.write(text)
+                    self.assertEqual(b.changed("gen"), changed)
+                    if changed is None:
+                        b.mark("gen")
+
     def test_refuses_a_workload_it_does_not_know(self):
         with tempfile.TemporaryDirectory() as d, self.assertRaises(SystemExit):
             self.bench(d, workloads="order_by_id,order_by_name").workloads()

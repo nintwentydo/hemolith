@@ -187,7 +187,7 @@ class Bench:
     def depends_on(self, step, db=None):
         """Everything that a finished step rests on. If any of it is different now, the step has to run again."""
         if step == "gen":
-            return {"size": self.size, "seed": SEED}
+            return {"size": self.size, "seed": SEED, "generator": file_id(os.path.join(DRIVER_DIR, "gen.go"))}
         out = {"data": self.data_id()}
         if step == "answers":
             return out | {"oracle": file_id(os.path.join(HERE, "oracle.py"))}
@@ -986,6 +986,8 @@ class Bench:
             # Nothing here is a measurement, so it stays on the quiet cores, and one client count will do.
             benches.append(Bench(argparse.Namespace(**vars(self.args) | {
                 "db": db["name"], "clients": "8", "workloads": "", "no_lock": True,
+                # One order in 100 asks for too much, so half a second may not have any, and there'd be nothing to notice.
+                "preset": "first" if self.args.preset == "try" else self.args.preset,
                 "server_cores": cores, "client_cores": client, "quiet_cores": cores, "quiet_client_cores": client})))
         bad = []
 
