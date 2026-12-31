@@ -12,8 +12,8 @@ It's for a change that shouldn't change any answer.
   long       Answers that go out in pieces, with the pieces as small as they can be and at their usual size. Only time or a stop cuts
              one of those short, and neither comes at the same moment twice, so that isn't here.
 
-The two servers start with the same users and passwords. Only these may differ: the `Date` header, a time close to now, and an ID that a
-server made up. Each such ID stands for one of the other server's from then on, and a request that has it gets the other one there.
+The two servers start with the same users and passwords. Only these may differ: the `Date` header, a time close to now, a new password,
+and an ID that a server made up. Each such ID stands for one of the other server's from then on, and a request that has it gets the other one there.
 
 A request that ran out of time on one of them, or that found one too busy, says nothing about the build. Those are counted.
 """
@@ -79,6 +79,7 @@ class Compared:
         now, parts = datetime.datetime.now(datetime.timezone.utc), []
         for answer in (old, new):
             answer = re.sub(rb"\r\nDate: [A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT\r\n", b"\r\nDate: .\r\n", answer)
+            answer = re.sub(rb'"password":"\w{32}"', b'"password":"."', answer)
             near = lambda m: b"NOW" if abs(datetime.datetime.fromisoformat(m[0].decode().replace("Z", "+00:00")) - now).total_seconds() < 3600 else m[0]
             try:
                 timed = TIME.sub(near, answer)
