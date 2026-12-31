@@ -430,6 +430,25 @@ class Noticing(unittest.TestCase):
             questions, problems = Reader(Path(folder)).read_all()
         self.assertEqual((len(questions), problems), (1, []))
 
+    def test_a_wrong_sum_seen_from_the_start_is_made_smaller(self):
+        """Two of shop 1's kids have a cost, 4 and 7, so the sum and the greatest differ before anything is cut."""
+        kids = [{"id": generate.row_id(n), "name": name, "cost": cost, "parent": generate.row_id(1)} for n, name, cost in ((7, "C", 4), (8, "D", 7))]
+        whole = case("select name, sum(cost from kids) + 1 as total from Shop where cost > -5 and name != 'q' order by name",
+                     rows=ROWS | {"Shop": ROWS["Shop"] + kids})
+        checks = Checks("sqlite")
+        self.addCleanup(checks.close)
+        self.assertEqual(generate.problem(whole, checks), (None, None))     # Nothing's wrong until the mistake is planted.
+        self.spoil(generate, "translate", lambda old: lambda text, *a, **k: old(text.replace("sum(", "max("), *a, **k))
+        which, why = generate.problem(whole, checks)
+        self.assertIn("SQLite gives another answer", why)
+        self.assertIn('["B", 8]', why)      # 7 + 1, and it should be 4 + 7 + 1 = 12.
+        found, smaller_why = shrink(whole, checks)
+        self.assertEqual(generate.problem(found, checks), (which, smaller_why))
+        self.assertIn("SQLite gives another answer", smaller_why)
+        self.assertLess(len(found.text), 60)
+        self.assertLess(generate.size(found), generate.size(whole))
+        self.assertIn("sum(", found.text)
+
     def test_a_wrong_type_is_found(self):
         checks = Checks("sqlite")
         self.addCleanup(checks.close)
