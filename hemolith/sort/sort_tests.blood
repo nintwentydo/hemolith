@@ -180,15 +180,16 @@ test "sort: a file that's there already is somebody else's, and stays as it is" 
     }
 }
 
-test "sort: it gives up when every name is taken, and not before" {
+test "sort: it gives up when 100,000 names are taken, and not before" {
     provide { std.sys.MemFs, SpoilerState, SpoiltFs } {
         let r = std.rand.seeded(5)
         let all = some(mut r, 300)
-        Spoiler.set(Faults { taken: MOST_NAMES - 1 })
+        // The README promises this number, so it's written out here.
+        Spoiler.set(Faults { taken: 99_999 })
         assert same(all, plainly(all), sort_them(all, 1000)?)
-        Spoiler.set(Faults { taken: MOST_NAMES })
+        Spoiler.set(Faults { taken: 100_000 })
         assert (try sort_them(all, 1000)) is .Err(.Disk { kind: .Exists })
-        assert Spoiler.seen().tries == MOST_NAMES && Spoiler.seen().opened == 0 && Spoiler.seen().removes == 0
+        assert Spoiler.seen().tries == 100_000 && Spoiler.seen().opened == 0 && Spoiler.seen().removes == 0
     }
 }
 
