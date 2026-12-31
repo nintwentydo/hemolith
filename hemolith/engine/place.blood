@@ -190,7 +190,7 @@ priv fn close_opened(move o: Opened) needs { std.sys.Fs } {
 /// database.
 fn Engine.options_for(e: Engine, id: std.Uuid) -> hemolith.tables.Options {
     let o = e.options.database.clone()
-    hemolith.tables.Options { store: hemolith.store.Options { id: .Some(id), ..o.store.clone() }, ..o }
+    hemolith.tables.Options { store: hemolith.store.Options { id: .Some(id), ..o.store.clone() }, sort_name: sort_name(id), ..o }
 }
 
 /// Closes what a place had open, once nobody else is using it. False means that its last saves may only be in its log. See

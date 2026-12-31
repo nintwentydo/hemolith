@@ -55,6 +55,18 @@ test "a refusal about saved rows says which, and is worth another try once they'
     assert a_refusal(.CheckFailed, false).kind == .BadRequest
 }
 
+test "a text index that the disk can't have yet says so, and doesn't blame the disk" {
+    let e = a_refusal(.Storage("no_text_indexes"), false)
+    assert e.code == "no_text_indexes" && e.kind == .BadRequest && !e.maybe_done()
+    assert !e.message.contains("storage")
+}
+
+test "a vector's column says how long it is, wherever it is in an answer" {
+    assert column_type(.Vector(3)).name() == "vector(3)"
+    assert column_type(.List([.Text, .Vector(16_000)])).name() == "list(text, vector(16000))"
+    assert column_type(.List([.List([.Vector(1)])])).name() == "list(list(vector(1)))"
+}
+
 test "a request can put lists as deep as an answer can name, and no deeper" {
     assert hemolith.run.MOST_LISTS == hemolith.wire.MAX_LIST_DEPTH
 }

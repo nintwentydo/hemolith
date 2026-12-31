@@ -103,6 +103,7 @@ priv fn put_type(mut out: str, kind: ValueType) {
         .Date => out.push("date"),
         .Time => out.push("time"),
         .Timestamp => out.push("timestamp"),
+        .Vector { length, measure } => put_vector(mut out, length, measure),
         .Named(name) => out.push(name.text),
     }
 }

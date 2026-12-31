@@ -370,6 +370,11 @@ class Runner:
             raise Wrong(f"the delete said it removed {found['removed']} rows, and it should have removed {len(gone)}")
         self.note_delete(t, numbers, gone, cleared)
         self.truth.delete(t, numbers, gone, cleared)
+        wanted = self.truth.pointed_from()
+        if sorted(found["pointed_from"]) != sorted(wanted):
+            raise Wrong(f"the delete said that tables {sorted(found['pointed_from'])} still point at what it removed, and it's {sorted(wanted)}")
+        self.counts["a delete that something still points at"] += bool(wanted)
+        self.request["points_at_gone"] = self.request.get("points_at_gone") or bool(wanted)
         for spot in cleared:
             self.request["changes"][spot] += 1
 
@@ -460,6 +465,7 @@ class Runner:
         if right:
             raise Wrong(f"the request finished, and it should have been refused with {short(right)}")
         self.note_finish()
+        self.counts["a deleted row that was pointed at, and let go by the end"] += self.request.get("points_at_gone", False)
         self.note_mix("everything saved")
         if key:
             self.save_reply(key, reply)

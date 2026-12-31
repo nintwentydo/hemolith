@@ -28,7 +28,7 @@ priv layer ToyTables: Rows, Changes {
     fn targets(_index: u32, _table: u32, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
 
     fn begin(_structure: StructureId, _cutoff: Cutoff) fails { ChangeError } { }
-    fn insert(_table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } {
+    fn insert(_table: u32, id: Option<std.Uuid>, row: [u8], _cutoff: Cutoff) -> NewRow fails { ChangeError } {
         let number: u64 = 0
         std.sync.Shared.with_mutex<Toy, ()>(toy) { mut t =>
             t.rows.push(row.to_vec())
@@ -36,8 +36,8 @@ priv layer ToyTables: Rows, Changes {
         }
         NewRow { id: id ?? std.Uuid.nil(), number }
     }
-    fn update(_table: u32, _number: u64, _row: [u8]) fails { ChangeError } { }
-    fn delete(_table: u32, _numbers: [u64], _most: u64, _cutoff: Cutoff, mut _cleared: Vec<RowAt>) -> u64 fails { ChangeError } { fail .TooManyRows }
+    fn update(_table: u32, _number: u64, _row: [u8], _cutoff: Cutoff) fails { ChangeError } { }
+    fn delete(_table: u32, _numbers: [u64], _most: u64, _cutoff: Cutoff, mut _cleared: Vec<RowAt>, mut _pointed_from: Vec<u32>) -> u64 fails { ChangeError } { fail .TooManyRows }
     fn restructure(_next: hemolith.schema.Schema, _steps: [hemolith.schema.Step], _cutoff: Cutoff) fails { ChangeError } { }
     fn earlier(_write: WriteKey) -> Earlier fails { ChangeError } { .New }
     fn finish(_reply: Option<SavedReply>, _cutoff: Cutoff) fails { ChangeError } { }
@@ -71,7 +71,7 @@ test "one layer gives both services, and reads see changes" {
         // A batch with no room still takes one, so a reader always gets somewhere.
         assert count_rows(0)? == (5u64, 5u64)
         let cleared: Vec<RowAt> = []
-        assert (try Changes.delete(1, [1], 10, Cutoff {}, mut cleared)) == Result<u64, ChangeError>.Err(.TooManyRows)
+        assert (try Changes.delete(1, [1], 10, Cutoff {}, mut cleared, mut [])) == Result<u64, ChangeError>.Err(.TooManyRows)
         Changes.undo()
         assert count_rows(2)? == (0u64, 1u64)
     }

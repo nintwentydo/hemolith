@@ -1,0 +1,508 @@
+/// Texts, searches and vectors that are long or strange enough to do harm, and the memory they count for.
+namespace hemolith.run
+
+/// `piece` over and over, up to `size` bytes.
+priv fn filled_with(piece: str, size: u64) -> str {
+    let out = ""
+    while out.len() + piece.len() <= size { out.push(piece) }
+    out
+}
+
+/// Characters from one stretch of Unicode, in an order that doesn't repeat for a long while.
+priv fn mixed_from(first: u32, count: u64, size: u64) -> str {
+    let out = ""
+    let d = PlainDice { state: 7 }
+    while out.len() + 4 <= size { std.text.push_scalar(mut out, first + pick(mut d, count).to_u32()) }
+    out
+}
+
+/// Each is hard on something else: joining words, one word, marks that have to be sorted, pairs of letters, and
+/// the characters next to the ones that UTF-8 can't have.
+priv fn strange_texts(size: u64) -> Vec<(str, str)> {
+    [
+        ("a-a-a", filled_with("a-", size)), ("one word", filled_with("a", size)), ("a and marks", "a${filled_with("\u{301}", size - 1)}"),
+        ("marks out of order", "a${filled_with("\u{301}\u{316}", size - 1)}"), ("marks alone", filled_with("\u{94d}\u{93c}", size)),
+        ("Thai", mixed_from(0xE01, 46, size)), ("Han", mixed_from(0x4E00, 20_000, size)), ("rare Han", mixed_from(0x20000, 40_000, size)),
+        ("Hangul in parts", filled_with("\u{1100}\u{1161}\u{11a8}", size)), ("skipped", filled_with("\u{ad}", size)), ("joiners", filled_with("-'._", size)),
+        ("nearly not UTF-8", filled_with("\u{0}\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{fffd}\u{ffff}\u{10000}\u{10ffff}", size)),
+    ]
+}
+
+/// Does every third one, starting with the one at `first`, so that the longest can be done side by side.
+priv fn keep_strange_texts(size: u64, first: u64) needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.search.Error } {
+    let all = strange_texts(size)
+    assert all.len() == 12
+    for i in 0u64..4 {
+        let (name, text) = all[first + i * 3].clone()
+        let store = store_with("create table T (n int, t text optional); create text index on T (t); insert into T set n = 1, t = 'zebra'")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("t", .Text(text.clone()))
+        let alone = check_text_indexes(store)?
+        assert say_with_room(store, "insert into T set n = 2, t = $$t", params) == "changed 1 "
+        let together = check_text_indexes(store)?
+        assert together > alone
+        assert say_with_room(store, "select n, matches(t, 'zebra') as m, score(t, 'zebra') > 0 as s from T order by n", params) == "changed 0 n, m, s | 1, true, true | 2, false, false"
+        // A text finds itself, unless there's nothing in it to find or too much.
+        let said = say_with_room(store, "select n from T where matches_all(t, $$t)", params)
+        if !said.starts_with("changed 0 n | 2") && !said.starts_with("no_words") && !said.starts_with("too_many_words") { dbg("$name: $said") }
+        assert said.starts_with("changed 0 n | 2") || said.starts_with("no_words") || said.starts_with("too_many_words")
+        assert say_with_room(store, "update T set t = null where n = 2", params) == "changed 1 "
+        assert check_text_indexes(store)? == alone
+        // An index made afterwards has the same in it.
+        assert say_with_room(store, "drop text index on T (t); update T set t = $$t where n = 2; create text index on T (t)", params) == "changed 1 "
+        assert check_text_indexes(store)? == together
+    }
+}
+
+test "strange texts are kept, found and forgotten like any others" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { for first in 0u64..3 { keep_strange_texts(20_000, first)? } }
+}
+
+@tag("slow")
+test "strange texts of 1 MiB are kept, found and forgotten like any others (1 of 3)" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { keep_strange_texts(1_048_576, 0)? }
+}
+
+@tag("slow")
+test "strange texts of 1 MiB are kept, found and forgotten like any others (2 of 3)" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { keep_strange_texts(1_048_576, 1)? }
+}
+
+@tag("slow")
+test "strange texts of 1 MiB are kept, found and forgotten like any others (3 of 3)" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { keep_strange_texts(1_048_576, 2)? }
+}
+
+test "a text that's kept for the next function stays counted, whatever is let go of around it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Page (n int, t text); create text index on Page (t)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("long", .Text(filled_with("word ", 200_000)))
+        assert say(store, "insert into Page set n = 1, t = $$long; insert into Page set n = 2, t = $$long; insert into Page set n = 3, t = 'short'", params, anything) == "changed 3 "
+        // The first row's columns are refused, which lets go of what they held. The text that they kept is still
+        // there when `where` keeps another one for the second row.
+        let columns = "select matches(t, 'a') or matches(t, 'a') or 1 / (n - 1) = 0 as x from Page"
+        assert say(store, columns, params, anything).contains("divide_by_zero")
+        let little = memory_needed(store, "$columns where n = 1 or matches(t, 'b')", params)
+        assert memory_needed(store, "$columns where n = 1 or matches(t, 'b') or matches(t, 'b')", params) > little + 190_000
+    }
+}
+
+/// The least work that a request needs, to the unit.
+priv fn work_needed(store: MemoryStore, text: str, params: Params) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return 0 }
+    let (low, high): (u64, u64) = (0, 1_000_000)
+    while low < high {
+        let middle = low + (high - low) / 2
+        match (try send(store, request, text, params, Limits { work: middle, ..PLENTY }, anything)) {
+            .Ok(_) => high = middle,
+            .Err(e) => {
+                assert e.code() == "work_limit"
+                low = middle + 1
+            },
+        }
+    }
+    low
+}
+
+test "a search pays once for the text it splits, the words it looks for and the numbers it compares" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Page (n int, t text, v vector(16000, dot)); create text index on Page (t)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("t", .Text(filled_with("word ", 64_000)))
+        params.set("v", vector_param(Vec.filled(16_000, 1.0f32)))
+        assert say(store, "insert into Page set n = 1, t = $$t, v = $$v", params, anything) == "changed 1 "
+        params.set("many", .Text(std.text.join(["w$i" for i in 0..1_000u64], " ")))
+        params.set("few", .Text("\u{6771} ${std.text.join(["w$i" for i in 0..20u64], " ")}"))
+        params.set("grouped", .Text(many_groups()))
+        params.set("near", vector_param(Vec.filled(16_000, 2.0f32)))
+        let bare = work_needed(store, "select n from Page", params)
+        assert bare < 20
+        // What a request pays on top of a row and its column, in units of 1,024 bytes copied. Reading 64,000 bytes
+        // is 62.5 of them. None of the work may be free, and none of it may be paid for twice.
+        let all_right = true
+        for (columns, wanted) in [
+            // Reading the text, and splitting it.
+            ("matches(t, 'x') as a", 62 + 1_000u64), ("matches_all(t, 'x') as a", 62 + 1_000), ("score(t, 'x') as a", 62 + 1_000),
+            ("matches(t, 'x') as a, matches(t, 'y') as b", 125 + 2_000),
+            // The first keeps a copy. The second reads it again, and only compares it with that.
+            ("matches(t, 'x') as a, matches_all(t, 'x') as b", 125 + 1_000 + 62 + 62),
+            // 1,000 different words, or 1,000 things typed with one part each. A score also reads the index first.
+            ("matches(t, $$many) as a", 62 + 1_000 + 15), ("matches_all(t, $$many) as a", 62 + 1_000 + 31),
+            // The same 21 words, typed on their own or in 1,140 groups of four.
+            ("matches(t, $$few) as a", 62 + 1_000), ("matches(t, $$grouped) as a", 62 + 1_000), ("matches_all(t, $$grouped) as a", 62 + 1_000 + 89),
+            // Reading 16,000 numbers, and comparing them.
+            ("distance(v, $$near) as a", 62 + 1_000), ("distance(v, $$near) as a, distance(v, $$near) + 1 as b", 125 + 2_000),
+            ("v is null as a", 62),
+        ] {
+            let more = work_needed(store, "select n, $columns from Page", params) - bare
+            let right = more >= wanted && more <= wanted + 3
+            if !right { dbg("$columns: $more, not $wanted") }
+            all_right = all_right && right
+        }
+        assert all_right
+        // How the words were put together makes no difference to a score. Both read the same entries of the index.
+        assert work_needed(store, "select score(t, $$grouped) as a from Page", params) <= work_needed(store, "select score(t, $$few) as a from Page", params) + 1
+    }
+}
+
+test "a kept text pays for a comparison that only fails at its last letter" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Two rows in each table, and the texts are only the same length in one.
+        let store = store_with("create table Same (t text); create table Other (t text); create text index on Same (t); create text index on Other (t)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        for (name, end) in [("a", "x"), ("b", "y"), ("c", "yy")] { params.set(name.clone(), .Text("${filled_with("word ", 64_000)}$end")) }
+        assert say(store, "insert into Same set t = $$a; insert into Same set t = $$b; insert into Other set t = $$a; insert into Other set t = $$c", params, anything) == "changed 4 "
+        let columns = "matches(t, 'x') as a, matches_all(t, 'x') as b"
+        let more = work_needed(store, "select $columns from Same", params).saturating_sub(work_needed(store, "select $columns from Other", params))
+        // 64,000 bytes compared, for nothing.
+        if more < 62 || more > 63 { dbg("$more more") }
+        assert more >= 62 && more <= 63
+    }
+}
+
+test "saving a row pays for splitting the text that a text index has to change" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Page (n int, t text, other text optional); create table Plain (n int, t text, other text optional); create text index on Page (t)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("t", .Text(filled_with("word ", 64_000)))
+        params.set("short", .Text(filled_with("cat ", 16_000)))
+        for table in ["Page", "Plain"] { assert say(store, "insert into $table set n = 1, t = $$t", params, anything) == "changed 1 " }
+        for (text, wanted) in [
+            ("insert into X set n = 2, t = $$t; delete from X where n = 2", 1_000u64),
+            // Both texts, both ways.
+            ("update X set t = $$short where n = 1; update X set t = $$t where n = 1", 2 * (1_000 + 250)),
+            // Nothing for the index to do.
+            ("update X set n = 1, other = $$t where n = 1", 0), ("update X set t = $$t where n = 1", 0),
+        ] {
+            let more = work_needed(store, text.replace("X", "Page"), params) - work_needed(store, text.replace("X", "Plain"), params)
+            if more != wanted { dbg("$text: $more, not $wanted") }
+            assert more == wanted
+        }
+    }
+}
+
+test "every long vector that's kept, and every text index that's copied, counts while a request is checked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int optional, v vector(16000) optional, w vector(16000, dot) optional)")?
+        defer MemoryStore.release(move store)
+        let kept: u64 = 16_000 * 4 / BYTES_PER_EFFORT
+        let params = with_param(vector_param(Vec.filled(16_000, 1.0f32)))
+        params.set("n", .Int(1))
+        // Reading it counts each number, and then there's the copy that's kept.
+        for (long, short, wanted) in [
+            ("select $$p as x from T", "select $$n as x from T", kept),
+            ("update T set v = $$p where true", "update T set n = $$n where true", 16_000 + kept),
+            ("update T set v = $$p, w = $$p where true", "update T set n = $$n where true", 2 * (16_000 + kept)),
+        ] {
+            let more = checking_effort(store, long, params)?.0 - checking_effort(store, short, params)?.0
+            if more < wanted || more > wanted + 10 { dbg("$long: $more, not $wanted") }
+            assert more >= wanted && more <= wanted + 10
+        }
+
+        let fields = std.text.join(["f$i text" for i in 0..100u64], ", ")
+        let bare = "create table A (n int); create table More ($fields)"
+        let indexes = std.text.join(["create text index on More (f$i)" for i in 0..100u64], "; ")
+        let (without, with) = (store_with(bare)?, store_with("$bare; $indexes")?)
+        defer MemoryStore.release(move without)
+        defer MemoryStore.release(move with)
+        let flip = "alter table A rename to B"
+        assert checking_effort(with, flip, Params.new())?.0 == checking_effort(without, flip, Params.new())?.0 + 100 * EFFORT_PER_FIELD
+    }
+}
+
+test "naming a long vector again copies nothing, and reading it takes effort" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (v vector(16000) optional, w vector(16000, dot) optional, one vector(1, dot) optional)")?
+        defer MemoryStore.release(move store)
+        let numbers: Vec<f32> = [(i % 7).to_f32() + 0.5f32 for i in 0..16_000u64]
+        let text = "[${std.text.join(["$x" for x in numbers], ",")}]"
+        let size: u64 = 16_000 * 4
+        for value in [vector_param(numbers), .Text(text.clone()), .Json(text.clone())] {
+            let params = with_param(value.clone())
+            for (part, once) in [("v = $$p", size), ("w = $$p", size), ("v = $$p, w = $$p", size * 2)] {
+                let writes: Vec<str> = ["insert into T set $part; update T set $part where false" for _ in 0..100u64]
+                let held = plan_of(store, std.text.join(writes, "; "), params)?.constants.bytes.len()
+                if held != once { dbg("$part: $held bytes, not $once") }
+                assert held == once
+            }
+            assert say(store, "insert into T set v = $$p, w = $$p; insert into T set w = $$p; insert into T set v = $$p", params, anything) == "changed 3 "
+            assert say(store, "select count(v) as v, count(w) as w from T where distance(v, $$p) = 0 or w is not null", params, anything) == "changed 0 v, w | 2, 2"
+            assert say(store, "delete from T where true", params, anything) == "changed 3 "
+        }
+        // On its own, one that came with its type is kept once too.
+        let columns: Vec<str> = ["$$p as x$i" for i in 0..200u64]
+        assert plan_of(store, "select ${std.text.join(columns, ", ")} from T", with_param(vector_param(numbers)))?.constants.bytes.len() == size
+        // A short vector isn't remembered, and its text can still be long. So reading it again and again has an end.
+        let spaced = with_param(.Text("[1${" ".repeat(1_000_000)}]"))
+        assert say(store, "insert into T set one = $$p; insert into T set one = $$p", spaced, anything) == "changed 2 "
+        let many: Vec<str> = ["insert into T set one = $$p" for _ in 0..1_000u64]
+        assert say(store, std.text.join(many, "; "), spaced, anything).starts_with("work_limit ")
+    }
+}
+
+test "the memory limit counts long texts, long searches and vectors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (t text, v vector(4000) optional); create text index on T (t); insert into T set t = 'x'")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("long", .Text(filled_with("word ", 200_000)))
+        params.set("many", .Text(many_words(4_500)))
+        params.set("v", .Text(long_vector(4_000, 1)))
+        params.set("w", .Text(long_vector(4_000, 2)))
+        let little = memory_needed(store, "select matches(t, 'x') as a, matches(t, 'x y') as b from T", params)
+        assert little < 20_000
+        // About 900 words, and each takes some room besides its letters.
+        assert memory_needed(store, "select matches(t, $$many) as a from T", params) > little + 60_000
+        // Two vectors to compare with, in 64-bit floats.
+        assert memory_needed(store, "select distance(v, $$v) as a, distance(v, $$w) as b from T", params) > little + 2 * 4_000 * 8
+        assert say(store, "update T set t = $$long, v = $$v where true", params, anything) == "changed 1 "
+        // Two functions with the same words keep the last text, so that it's only split once.
+        let once = memory_needed(store, "select matches(t, 'x') as a from T", params)
+        assert memory_needed(store, "select matches(t, 'x') as a, score(t, 'x') as b from T", params) > once + 190_000
+    }
+}
+
+/// A search with 21 different words and 1,140 things typed. A letter that stands alone keeps each from having a
+/// joined form.
+priv fn many_groups() -> str {
+    let out: Vec<str> = []
+    for a in 0..20u64 { for b in a + 1..20 { for c in b + 1..20 { out.push("w$a-\u{6771}-w$b-w$c") } } }
+    std.text.join(out, " ")
+}
+
+test "a request that reads no rows still can't hold more than the limit for its searches" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Empty (t text, v vector(16000) optional); create table T (t text); create text index on Empty (t); create text index on T (t); insert into T set t = 'cat'")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        for i in 0..5u64 { params.set("v$i", vector_param(Vec.filled(16_000, 1.0f32 + i.to_f32()))) }
+        params.set("many", .Text(many_words(4_500)))
+        let vectors = std.text.join(["distance(v, $$v$i) as d$i" for i in 0..5u64], ", ")
+        let all_right = true
+        for (text, least) in [
+            ("select $vectors from Empty", 5 * 16_000 * 8 + 16_000 * 4u64),
+            ("select matches(t, $$many) as m from Empty", 60_000),
+            // The text index finds nothing.
+            ("select matches(t, $$many) as m from T where matches(t, 'absent')", 60_000),
+            ("update Empty set t = 'x' where matches(t, $$many)", 60_000),
+        ] {
+            let needed = memory_needed(store, text, params)
+            if needed < least { dbg("$text: $needed, not $least") }
+            all_right = all_right && needed >= least
+        }
+        assert all_right
+        // They're all split while the request is checked, so it's refused before they take any more than that.
+        assert code_of_check(store, "select matches(t, $$many) as a from Empty", params, 10_000)? == "memory_limit"
+        assert code_of_check(store, "select matches(t, $$many) as a from Empty", params, 100_000)? == ""
+    }
+}
+
+/// Checks a request whose searches can hold this many bytes. Gives the code of a refusal, or nothing.
+priv fn code_of_check(store: MemoryStore, text: str, params: Params, memory: u64) -> str needs { std.sys.Clock } fails { ReadError } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return "" }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let effort: u64 = 0
+    let _ = check_as(request, text, known, params, 0, true, anything, Cutoff {}, memory, mut effort) catch { e => return e.code() }
+    ""
+}
+
+test "the memory limit counts what scores depend on, once for each index and until the statement ends" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = 0..10u64
+        let store = store_with("create table T (${std.text.join(["f$i text optional" for i in fields], ", ")}); ${std.text.join(["create text index on T (f$i)" for i in fields], "; ")}")?
+        defer MemoryStore.release(move store)
+        let params = with_param(.Text(std.text.join(["w$i" for i in 0..1_000u64], " ")))
+        let one = "select score(f0, $$p) as a from T"
+        let all = "select ${std.text.join(["score(f$i, $$p) as c$i" for i in fields], ", ")} from T"
+        let little = memory_needed(store, one, params)
+        // A number for each word, in 9 more indexes.
+        let more = memory_needed(store, all, params) - little
+        if more < 9 * 8_000 || more > 9 * 8_600 { dbg("$more for 9 more scores") }
+        assert more >= 9 * 8_000 && more <= 9 * 8_600
+        assert memory_needed(store, "select score(f0, $$p) as a, score(f0, $$p) + 1 as b from T", params) < little + 1_000
+        // The next statement can see other rows, so it reads them again. The first ones are gone by then.
+        assert memory_needed(store, "$all; $all", params) < little + more + 20_000
+    }
+}
+
+test "the room to split a text counts once, however many searches use it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (t text); create text index on T (t)")?
+        defer MemoryStore.release(move store)
+        let columns = std.text.join(["matches(t, 'w$i') as c$i" for i in 0..5u64], ", ")
+        for (name, piece, times) in [("Latin", "word ", 1u64), ("Han", "\u{6771}\u{4eac}", 3), ("Korean in parts", "\u{1112}\u{1161}\u{11ab}", 4)] {
+            let (small, long) = (with_param(.Text(piece.clone())), with_param(.Text(filled_with(piece, 30_000))))
+            let needs: Vec<u64> = []
+            for params in [small, long] {
+                assert say(store, "delete from T where true; insert into T set t = $$p", params, anything).starts_with("changed")
+                for request in ["select matches(t, 'w1') as a from T", "select $columns from T"] { needs.push(memory_needed(store, request, params)) }
+            }
+            let (one, many) = (needs[2] - needs[0], needs[3] - needs[1])
+            // The text that was read, and then the room. A long run of letters is put together a piece at a time, in room that doubles.
+            let (least, most) = ((1 + times) * 29_500, (1 + times) * 30_000 + 10_000)
+            if one < least || one > most || many > one + 1_000 { dbg("$name: $one for one search, $many for 5, and not $least to $most") }
+            assert one >= least && one <= most
+            assert many >= one - 1_000 && many <= one + 1_000
+        }
+    }
+}
+
+test "a vector to compare with counts once, with the room that it's padded to" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // A full list grows to the next power of two. So adding zeros to one of 8,193 numbers would nearly double it.
+        for length in [1u64, 16, 17, 4_001, 8_193, 16_000] {
+            let store = store_with("create table T (v vector($length) optional)")?
+            defer MemoryStore.release(move store)
+            let params = Params.new()
+            for i in 0..5u64 { params.set("p$i", vector_param(Vec.filled(length, 1.0f32 + i.to_f32()))) }
+            let columns = ["distance(v, $$p$i) as c$i" for i in 0..5u64]
+            let one = memory_needed(store, "select ${columns[0]} from T", params)
+            let more = memory_needed(store, "select ${std.text.join(columns, ", ")} from T", params) - one
+            // 64-bit numbers, in groups of 16. The rest is what each column takes.
+            let least = 4 * 8 * ((length + 15) / 16 * 16)
+            if more < least || more > least + 4_000 { dbg("$length numbers: $more for four more, not $least") }
+            assert more >= least && more <= least + 4_000
+        }
+    }
+}
+
+test "typing something again and again takes no more room than typing it once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (t text); create text index on T (t)")?
+        defer MemoryStore.release(move store)
+        for piece in ["a ", "a-", "\u{6771}", "\u{1112}\u{1161}\u{11ab}", "e\u{301}a "] {
+            let once = memory_needed(store, "select matches(t, $$p) as a from T", with_param(.Text(piece.repeat(2))))
+            let often = memory_needed(store, "select matches(t, $$p) as a from T", with_param(.Text(filled_with(piece, 65_000))))
+            // A joined word can be up to 193 bytes.
+            if often > once + 500 { dbg("$piece: $often, and $once for two") }
+            assert often <= once + 500
+        }
+    }
+}
+
+test "the memory limit counts the things typed as well as their words" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (t text); create text index on T (t); insert into T set t = 'cat'")?
+        defer MemoryStore.release(move store)
+        let params = with_param(.Text(many_groups()))
+        let bare = memory_needed(store, "select matches(t, 'x') as a from T", params)
+        let more = memory_needed(store, "select matches(t, $$p) as a from T", params) - bare
+        // Each is 40 bytes, and a list of four numbers. Blood gives a list that short 64 bytes. Only the plan has them.
+        if more < 1_140 * 72 || more > 1_140 * 112 { dbg("$more bytes") }
+        assert more >= 1_140 * 72 && more <= 1_140 * 112
+    }
+}
+
+test "splitting what a request looks for takes effort, once for each search" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (t text); create text index on T (t)")?
+        defer MemoryStore.release(move store)
+        let size: u64 = 65_500
+        let (long, short) = (Params.new(), Params.new())
+        for i in 0..50u64 {
+            long.set("s$i", .Text(filled_with("w$i ", size)))
+            short.set("s$i", .Text("w$i"))
+        }
+        let columns = std.text.join(["matches(t, $$s$i) as m$i" for i in 0..50u64], ", ")
+        // The length in bytes, whichever way it was sent or written. Every `w10 ` fits a different number of times.
+        let sent = checking_effort(store, "select $columns from T", long)?.0 - checking_effort(store, "select $columns from T", short)?.0
+        if sent < 50 * (size - 10) || sent > 50 * size { dbg("$sent for 50 searches") }
+        assert sent >= 50 * (size - 10) && sent <= 50 * size
+        let one = "select matches(t, $$s1) as a"
+        let once = checking_effort(store, "$one from T", long)?.0
+        let twice = checking_effort(store, "$one, matches_all(t, $$s1) as b, score(t, $$s1) as c from T", long)?.0
+        assert once > size - 10 && twice < once + 100
+        let typed = checking_effort(store, "select matches(t, '${filled_with("w1 ", size)}') as a from T", Params.new())?.0
+        assert typed > size - 10 && typed < size + 100
+        let exact = with_param(.Exact(.Text(filled_with("w1 ", size))))
+        assert checking_effort(store, "select matches(t, $$p) as a from T", exact)?.0 > size - 10
+        // So there's an end to it.
+        let too_many = Params.new()
+        for i in 0..400u64 { too_many.set("s$i", .Text(filled_with("w$i ", size))) }
+        let many = std.text.join(["matches(t, $$s$i)" for i in 0..400u64], " or ")
+        assert say(store, "select t from T where $many", too_many, anything).starts_with("work_limit ")
+        // One that's too long is never split, so it's refused for its length, however long it is.
+        assert say(store, "select matches(t, $$p) as a from T", with_param(.Text("a ".repeat(15_000_000))), anything).starts_with("too_many_words ")
+    }
+}
+
+/// [[work_needed]] for a request that changes things. Every try starts with the same rows.
+priv fn work_from(setup: str, text: str, params: Params) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return 0 }
+    let (low, high): (u64, u64) = (0, 1_000)
+    while low < high {
+        let middle = low + (high - low) / 2
+        let store = store_with(setup)?
+        defer MemoryStore.release(move store)
+        match (try send(store, request, text, params, Limits { work: middle, ..PLENTY }, anything)) {
+            .Ok(_) => high = middle,
+            .Err(e) => {
+                assert e.code() == "work_limit"
+                low = middle + 1
+            },
+        }
+    }
+    low
+}
+
+test "saving a row that's older than its text pays for splitting the text it started with" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let start = filled_with("words ", 6_402)
+        let old = "create table T (n int); insert into T set n = 1; alter table T add column t text default '$start'; alter table T add column o text optional"
+        let params = with_param(.Text(filled_with("cat ", 1_600)))
+        let all_right = true
+        for (text, wanted) in [
+            // The text it started with is taken out, and the new one goes in.
+            ("update T set t = $$p where n = 1", 125u64), ("update T set t = $$p where n = 1; update T set t = '$start' where n = 1", 250),
+            // Nothing for the index to do.
+            ("update T set n = 2 where n = 1", 0), ("update T set t = '$start' where n = 1", 0),
+            // This one had nothing before.
+            ("update T set o = $$p where n = 1", 25), ("insert into T set n = 3", 100),
+        ] {
+            let more = work_from("$old; create text index on T (t); create text index on T (o)", text, params)? - work_from(old, text, params)?
+            if more != wanted { dbg("${text[..std.num.min(text.len(), 80)]}: $more, not $wanted") }
+            all_right = all_right && more == wanted
+        }
+        assert all_right
+    }
+}
+
+/// What a search for one word says, and how many entries of the text index it read.
+priv fn entries_read(store: MemoryStore, limits: Limits) -> (str, u64) needs { std.sys.Clock, std.sys.Random } {
+    let watch = new_watch()
+    defer end_watch(move watch)
+    let said = send_cut_within(store, watch, "select count(*) as n from T where matches(t, 'cat')", .None, Params.new(), limits)
+    (said, rows_of(watch, .TextRange))
+}
+
+test "finding rows by a word reads none of them if there's no room for them all" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, t text); create text index on T (t)")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into T set n = $i, t = '${if i % 3 == 0 { "cat" } else { "dog" }}'" for i in 0..900u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything) == "changed 900 "
+        // The least memory that it starts to read the entries with. What it looks for takes a little too.
+        let (low, high) = (300 * WORD_ENTRY_BYTES, 300 * WORD_ENTRY_BYTES + 4_000)
+        while high - low > 1 {
+            let memory = (low + high) / 2
+            if entries_read(store, Limits { memory, ..PLENTY }).1 == 0 { low = memory } else { high = memory }
+        }
+        for (limits, wanted, read) in [
+            (PLENTY, "n | 300", 300u64), (Limits { work: 1_000, ..PLENTY }, "n | 300", 300), (Limits { work: 200, ..PLENTY }, "nothing changed: work_limit", 0),
+            // There's room for the entries, and then not for the rows. So it starts over, and reads all of them. With any less, it doesn't start.
+            (Limits { memory: high, ..PLENTY }, "n | 300", 300),
+            (Limits { memory: low, ..PLENTY }, "", 0), (Limits { memory: 299 * WORD_ENTRY_BYTES, ..PLENTY }, "", 0),
+        ] {
+            let (said, found) = entries_read(store, limits)
+            if found != read || !said.starts_with(wanted) { dbg("$said after $found entries, not $wanted after $read") }
+            assert found == read && said.starts_with(wanted)
+        }
+    }
+}

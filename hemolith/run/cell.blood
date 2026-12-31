@@ -19,6 +19,8 @@ priv enum Cell {
     Text(Stretch),
     Bytes(Stretch),
     Json(Stretch),
+    /// A vector in row form: four bytes for each number.
+    Vector(Stretch),
     /// A row, or its ID.
     Ref(hemolith.value.RowRef),
     /// The same, for a row that a route goes through. Its number is known, and it hasn't been read to find its ID. Only [[loose]] gives
@@ -58,7 +60,7 @@ priv fn new_held(number: u32) -> Held { Held { items: [], bytes: [], number } }
 priv fn lend(h: Held, at: Stretch) -> [u8] from { h } { h.bytes[at.start.to_u64()..at.end.to_u64()] }
 
 /// Compares two cells of kinds that go together. Missing comes last, and equals missing. Neither is
-/// ever a list or JSON, because the checker refuses to compare those.
+/// ever a list, JSON or a vector, because the checker refuses to compare those.
 @inline
 priv fn order_cells(a: Cell, a_bytes: [u8], b: Cell, b_bytes: [u8]) -> Ordering {
     match (a, b) {
@@ -101,6 +103,7 @@ priv fn same_cell(h: Held, a: Cell, b: Cell) -> bool {
         (.Text(x), .Text(y)) => lend(h, x) == lend(h, y),
         (.Bytes(x), .Bytes(y)) => lend(h, x) == lend(h, y),
         (.Json(x), .Json(y)) => lend(h, x) == lend(h, y),
+        (.Vector(x), .Vector(y)) => lend(h, x) == lend(h, y),
         (.Ref(x), .Ref(y)) => x == y,
         _ => false,
     }
@@ -136,7 +139,7 @@ priv fn push_identity(mut out: Vec<u8>, c: Cell, bytes: [u8]) fails { hemolith.v
             out.push(1u8)
             out.push_u16_le(x.choice)
         },
-        .Text(_) | .Bytes(_) | .Json(_) => {
+        .Text(_) | .Bytes(_) | .Json(_) | .Vector(_) => {
             // The length goes first, so two texts side by side can't be mistaken for another two.
             out.push(1u8)
             out.push_u32_le(bytes.len().to_u32())

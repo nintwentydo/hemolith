@@ -90,6 +90,7 @@ test "disks: one that this wasn't tested on is refused, or the server warns abou
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Kinds(btrfs, btrfs), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let made = try set_up("/a", Options {})
         if made is .Err(why) { assert "$why".contains("btrfs") && "$why".contains("allow_unproven_disk") } else { assert false }
+        assert !std.sys.Fs.exists("/a")?
         set_up("/a", allowed)?
         for n in 0u64..3 {
             // Whoever starts it without the setting can go on using it, and can't make another one.

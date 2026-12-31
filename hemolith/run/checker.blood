@@ -76,11 +76,16 @@ priv struct Checker {
 priv struct Copied { priv from: u32, priv how: Making, priv constant: u32 }
 
 @derive(Copy, Eq)
-priv enum Making { Param, Json, Bytes }
+priv enum Making {
+    Param,
+    Json,
+    Bytes,
+    /// A parameter read for a vector field.
+    Vector { length: u32, measure: hemolith.value.Measure },
+}
 
-/// `cleared` is the plans of the tables that could have a reference cleared: places in `Plan.tables`. `leaves_links` is
-/// [[DeleteStep.leaves_links]].
-priv struct Reached { priv table: u32, priv cleared: Vec<u32>, priv leaves_links: bool }
+/// `cleared` is the plans of the tables that could have a reference cleared: places in `Plan.tables`.
+priv struct Reached { priv table: u32, priv cleared: Vec<u32> }
 
 /// A field that can point at the rows of table `to`.
 @derive(Copy)
@@ -369,6 +374,7 @@ priv fn long_bytes(v: hemolith.value.Value) -> u64 {
         .Text(x) => x.len(),
         .Bytes(x) => x.len(),
         .Json(x) => x.text().len(),
+        .Vector(x) => x.len() * 4,
         _ => 0,
     }
 }
@@ -390,6 +396,7 @@ priv fn note_copy(mut c: Checker, from: u32, how: Making, node: u32) {
         .Text(at) => at.end - at.start,
         .Bytes(at) => at.end - at.start,
         .Json(at) => at.end - at.start,
+        .Vector(at) => at.end - at.start,
         _ => 0,
     }
     if size.to_u64() > SHORT_BYTES { c.copies.push(Copied { from, how, constant }) }
@@ -412,6 +419,7 @@ priv fn hold_value(mut h: Held, v: hemolith.value.Value) -> Cell {
         .Text(x) => .Text(hold_bytes(mut h, x)),
         .Bytes(x) => .Bytes(hold_bytes(mut h, x)),
         .Json(x) => .Json(hold_bytes(mut h, x.text())),
+        .Vector(x) => .Vector(hold_vector(mut h, x)),
         .Bool(x) => .Bool(x),
         .Enum(x) => .Enum(x),
         .Int(x) => .Int(x),
@@ -451,6 +459,7 @@ priv fn type_of(kind: hemolith.value.FieldType) -> Type {
         .Bool => .Bool,
         .Bytes => .Bytes,
         .Json => .Json,
+        .Vector { length, .. } => .Vector(length),
         .Enum(number) => .Enum(number),
         .Int => .Int,
         .Decimal(places) => .Decimal(.Some(places)),
@@ -496,13 +505,14 @@ priv fn table_name(s: hemolith.schema.Schema, number: u32) -> str {
 priv fn is_number(t: Type) -> bool { t is .Int | .Decimal(_) | .Float }
 
 /// Whether `distinct` and `group by` can tell two of them apart.
-priv fn can_differ(t: Type) -> bool { !(t is .Json | .Row(_) | .List(_)) }
+priv fn can_differ(t: Type) -> bool { !(t is .Json | .Vector(_) | .Row(_) | .List(_)) }
 
 priv fn kind_of(t: Type) -> hemolith.value.Kind {
     match t {
         .Bool => .Bool,
         .Bytes => .Bytes,
         .Json => .Json,
+        .Vector(_) => .Vector,
         .Enum(_) => .Enum,
         .Int => .Int,
         .Decimal(_) => .Decimal,

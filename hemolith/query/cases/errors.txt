@@ -958,3 +958,81 @@ trailing_comma	create table T (a int‹,›)	(take it out)
 trailing_comma	select a from T; create table T (a int‹,›); select a from T	(take it out)
 trailing_comma	create table T (a int); select a‹,› from T	(take it out)
 trailing_comma	update T set a = 1‹,› where b	(take it out)
+
+-- Search, vectors and text indexes
+bad_vector	create table T (a ‹vector›)	vector(...)
+bad_vector	create table T (a ‹vector› optional, b int)	vector(...)
+expected	alter table T alter column a type ‹vector›;		vector(384)
+bad_vector	create table T (a vector(‹)›)		16000
+bad_vector	create table T (a vector(‹n›))		16000
+bad_vector	create table T (a vector(‹3.0›))		16000
+bad_vector	create table T (a vector(‹-›3))		16000
+bad_vector	create table T (a vector(3, ‹manhattan›))		cosine, euclidean or dot
+bad_vector	create table T (a vector(3, ‹l2›))	euclidean
+bad_vector	create table T (a vector(3, ‹COS›))	cosine
+bad_vector	create table T (a vector(3, ‹inner_product›))	dot
+bad_vector	create table T (a vector(3, ‹euclidian›))	euclidean
+bad_vector	create table T (a vector(3, ‹'dot'›))		cosine, euclidean or dot
+bad_vector	create table T (a vector(3, ‹4›))		cosine, euclidean or dot
+expected	create table T (a vector(3, dot‹,› 4))	
+expected	create table T (a vector(3 ‹dot›))		a comma
+reserved_word	create type ‹vector› as enum ('a')		already has
+unknown_type	create table T (a ‹tsvector›)		create text index
+expected	create text ‹idx› on T (a)	
+expected	create ‹fulltext index› on T (a)	text index
+expected	create ‹full text index› x on T (a)	text index
+expected	create ‹search index› x on T (a)	text index
+not_supported	create ‹vector index› on T (a)		distance(...)
+not_supported	create text index ‹concurrently› on T (a)	
+not_supported	create text index ‹if not exists› x on T (a)	
+expected	create text index on T (a‹,› b)		one field
+expected	create text index on T (a ‹desc›)	(take it out)	order
+expected	create text index on T (a ‹asc›)	(take it out)	order
+expected	create text index on T ‹a›	
+not_supported	create text index on T (‹lower›(a))	
+not_supported	create text index on T (‹to_tsvector›('english', a))		on the field itself
+not_supported	create text index on T ‹using gin› (a)	
+expected	create text index T ‹(›a)	
+expected	create text index on T (a) ‹b›	
+not_supported	create text index on T (a) ‹where› b	
+not_supported	create index on T (‹to_tsvector›('english', a))		create text index
+not_supported	create index on T ‹using gin› (to_tsvector('english', a))		create text index
+not_supported	create index on T ‹using hnsw› (e vector_cosine_ops)		distance(...)
+not_supported	create index on T ‹USING IVFFLAT› (e)		distance(...)
+not_supported	create table T (a text, ‹fulltext› (a))		create text index on T (a).
+not_supported	create table T (a text, ‹fulltext index› (a))		create text index on T (a).
+not_supported	create table T (a text, ‹fulltext key› by_a (a))		create text index by_a on T (a).
+not_supported	create table T (a text, ‹fulltext index› by_a (a), b int)		create text index by_a on T (a).
+not_supported	create table T (a text, ‹fulltext› (a, b))		create text index on T (...).
+expected	drop ‹text index› by_a	index
+expected	drop ‹fulltext index› by_a	index
+expected	drop text ‹a›	
+expected	drop text index on ‹T›	
+expected	drop text index on T (a‹,› b)		one field
+not_supported	drop text index on T (a) ‹cascade›	
+not_supported	drop text index ‹if exists› on T (a)	
+unknown_type	create table fulltext (‹a›)	a ...
+bad_function_use	select a from T where ‹matches›()		matches(body, 'words')
+bad_function_use	select a from T where ‹matches›(a)		matches(body, 'words')
+bad_function_use	select a from T order by ‹DISTANCE›(a) limit 1		distance(embedding, $near)
+bad_function_use	select a from T where matches(a, b‹,› 'x')		or
+bad_function_use	select distance(a, b‹,› 'cosine') as d from T		vector(384, euclidean)
+expected	select a from T where matches(a ‹'x'›)	
+expected	select a from T where matches(a, 'x' ‹'y'›)	
+trailing_comma	select a from T where matches(a‹,›)	
+dot_not_allowed	select matches(a, 'x')‹.b› as c from T	
+unknown_function	select a from T where ‹match›(a) against ('x')		matches(body, 'words')
+unknown_function	select a from T where ‹contains›(a, 'x')	matches
+unknown_function	select a from T where ‹to_tsvector›('english', a) = 1		matches(body, 'words')
+unknown_function	select a from T order by ‹ts_rank›(a, b)		score(body, 'words')
+unknown_function	select a from T order by ‹bm25›(a)		score(body, 'words')
+unknown_function	select a from T order by ‹cosine_distance›(a, b)		distance(embedding, $near)
+unknown_function	select a from T where ‹match_all›(a, 'x')	matches_all
+unknown_function	select a from T where ‹matchs›(a, 'x')	matches
+unknown_function	select a from T order by ‹distanse›(a, 'x')	distance
+unknown_function	select ‹frobnicate›(a) from T		matches
+not_supported	select a from T where a ‹match› 'x'		matches(body, 'words')
+not_supported	select a from T where a ‹@@› to_tsquery('x')		matches(body, 'words')
+not_supported	select a from T order by e ‹<->› $n		distance(embedding, $near)
+not_supported	select a from T order by e ‹<=>› $n		distance(embedding, $near)
+not_supported	select a from T order by e ‹<#>› $n		distance(embedding, $near)

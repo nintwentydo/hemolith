@@ -2,7 +2,7 @@
 
 Hemolith is made for everyday reading and writing in apps, and for following links. This page says what isn't there, so you can find out before you start.
 
-> There's no release yet. A newer version doesn't have to open an older one's files, and there's no export yet to move the data with. Never keep your only copy of anything in Hemolith.
+> There's no release yet. A newer version doesn't have to open an older one's files, but it can load [an export](server.md#an-export) from it. Never keep your only copy of anything in Hemolith.
 
 <!-- data: shipments -->
 
@@ -12,9 +12,9 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 
 | What can go wrong | What to do |
 | --- | --- |
-| **A database can be lost if its disk breaks in two places at the wrong moment:** one can't be read any more, the power goes while it's written over, and then its copy breaks too. | After a disk error, [copy the folder](server.md#backups) to another disk. Keep your last good copy as well. |
+| **A database can be lost if its disk breaks in two places at the wrong moment:** one can't be read any more, the power goes while it's written over, and then its copy breaks too. | After a disk error, [copy the folder](server.md#a-copy-of-the-folder) to another disk. Keep your last good copy as well. |
 | **If the server is killed, and then the end of a database's log files is overwritten, the last changes can be gone and nothing says so.** The same goes if a disk failed, and the server couldn't close a database properly. Then its last line says which one, and it ends with 1. If it ended with 0, this can't happen to any database that was open. | Never change the files in the data folder. |
-| **If somebody puts the log files of another database in a database's folder, nothing notices, and the two get mixed.** | Only ever copy [a whole folder](server.md#backups), and empty the place where it goes first. |
+| **If somebody puts the log files of another database in a database's folder, nothing notices, and the two get mixed.** | Only ever copy [a whole folder](server.md#a-copy-of-the-folder), and empty the place where it goes first. |
 | **Nobody has cut the power to a real computer yet.** Power cuts have only been tried with a pretend disk. | Don't count on it. |
 | If a disk stops answering and gives no error, requests that need it wait until it's back, whatever their time limit. If it's the disk with the server's own folder, and that happens while the server starts, no database can be used until then. If a disk stops answering just as a new database on it gets its name, nobody can make or remove databases or change users until it's back. | Check the disk. Then [find out what became of them](changes.md#if-you-dont-hear-back). |
 | While a lot is being saved, other changes can wait for minutes. | [Give each request more time](changes.md#adding-a-lot-of-rows), or try [a bigger log](server.md#a-bigger-log). |
@@ -28,11 +28,11 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 
 | What | What to do for now |
 | --- | --- |
-| Exports, and copying a database while the server runs | [Stop the server and copy its folder](server.md#backups). |
+| Exporting or copying a database while the server runs | Stop the server first. Then [export it, or copy its folder](server.md#backups). |
 | Adding an index or a rule to a table with rows, and most changes to a field's type there | [Plan them before you add data](structure.md). |
 | Printing the structure | Keep your structure commands in a file. |
 | Client libraries for other languages than Blood | [Use HTTP](http.md). |
-| Searching in text, and comparing vectors | Use something else beside it. |
+| Searching in text | Use something else beside it. |
 | Matching part of a text (`like`) | Save what you want to search by in a field of its own. |
 | Functions for text, dates and rounding | Do it in your app. To group by day, save the day in a `date` field of its own. |
 | Adding and subtracting dates and times | Save the end as well as the start, and compare them. |

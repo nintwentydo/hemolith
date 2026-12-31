@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 
 import plug as plug_c  # noqa: E402
-from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
+from client import Client, Digits, Incomplete, Refused  # noqa: E402  (this is where they live)
 
 __all__ = ["BadEnd", "Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
 
@@ -121,7 +121,7 @@ class Real:
             self.command("create-database", self.data, name)
 
     def command(self, *words, works=True):
-        if words[0] in ("setup", "create-database") and len(words) == 3:
+        if (words[0], len(words)) in (("setup", 3), ("create-database", 3), ("load", 4), ("load-users", 3)):
             words += (ANY_DISK,)
         ran = subprocess.run([self.program, *map(str, words)], capture_output=True, text=True, timeout=60)
         if works and ran.returncode:

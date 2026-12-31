@@ -7,12 +7,14 @@
 import contextlib
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import over_http
 import questions
 from real import WORKSPACE
 
@@ -170,9 +172,9 @@ class Files(unittest.TestCase):
 
     def test_it_adds_them_up_and_shows_what_failed(self):
         fine = {"17-structure": "187 passed, 0 failed\n"}
-        code, out = self.main(fine, "--file", "17-")
+        code, out = self.main(fine, "--file", "17-str")
         self.assertEqual((code, out), (0, "17-structure: 187 passed, 0 failed, in 1 s\n187 passed, 0 failed\n"))
-        code, out = self.main({"17-structure": "✗ One\n  It should be refused.\n\n186 passed, 1 failed\n"}, "--file", "17-")
+        code, out = self.main({"17-structure": "✗ One\n  It should be refused.\n\n186 passed, 1 failed\n"}, "--file", "17-str")
         self.assertEqual(code, 1)
         self.assertIn("✗ One\n  It should be refused.\n", out)
         self.assertTrue(out.endswith("\n186 passed, 1 failed\n"), out)
@@ -183,7 +185,30 @@ class Files(unittest.TestCase):
 
     def test_none_is_a_failure(self):
         self.assertEqual(self.main({}, "--file", "no such file")[0], 1)
-        self.assertEqual(self.main({"17-structure": "0 passed, 0 failed\n"}, "--file", "17-")[0], 1)
+        self.assertEqual(self.main({"17-structure": "0 passed, 0 failed\n"}, "--file", "17-str")[0], 1)
+
+    def test_what_the_server_cannot_do_yet_has_to_be_exactly_those_questions(self):
+        """One too few means that the server can do it by now, or got something else wrong. One too many is another gap."""
+        def said(*titles):
+            return "".join(f"– {title}: not built\n" for title in titles) + "9 passed, 0 failed" + (f", {len(titles)} not built\n" if titles else "\n")
+        with mock.patch.object(questions, "not_yet", lambda name: {"One", "Two: more"}):
+            self.assertEqual(self.main({"17-structure": said("One", "Two: more")}, "--file", "17-str")[0], 0)
+            for titles in ((), ("One",), ("One", "Three"), ("One", "Two: more", "Three"), ("One", "One")):
+                with self.subTest(titles):
+                    self.assertEqual(self.main({"17-structure": said(*titles)}, "--file", "17-str")[0], 1)
+            self.assertIn("✗ Two: more\n    This makes a text index, and", self.main({"17-structure": said("One")}, "--file", "17-str")[1])
+            for wrong in (said("One", "Two: more").replace("0 failed", "1 failed"), said("One", "Two: more").replace("2 not built", "3 not built"), said("One", "Two: more").replace(", 2 not built", "")):
+                with self.subTest(wrong):
+                    self.assertEqual(self.main({"17-structure": wrong}, "--file", "17-str")[0], 1)
+        self.assertEqual(self.main({"17-structure": said("One")}, "--file", "17-str")[0], 1)
+
+    def test_the_questions_it_cannot_do_are_the_ones_that_make_a_text_index(self):
+        found = questions.not_yet("18-vectors")
+        self.assertIn("Words and distance in one order", found)
+        self.assertNotIn("Each measure puts the same rows in another order", found)
+        self.assertEqual(questions.not_yet("01-design"), set())
+        with mock.patch.object(questions, "ANSWERED", questions.ANSWERED | {"Words and distance in one order"}):
+            self.assertEqual(questions.not_yet("18-vectors"), found - {"Words and distance in one order"})
 
     def test_the_runner_gets_hemoliths_own_list(self):
         """The codes go to it in a copy, so the list has to go with them."""
@@ -195,6 +220,110 @@ class Files(unittest.TestCase):
             questions.ask_here("x", "17-structure")
         self.assertIn("17-structure.txt", read[0].every)
         self.assertEqual(read[0].meanings("overflow"), ("bad_value",))
+
+
+class Asking(unittest.TestCase):
+    """What the server is sent, and what the runner hears of its refusals."""
+
+    def target(self, *replies):
+        """An adapter for a server that has these answers ready, and a list of what it's sent."""
+        sent, left = [], list(replies)
+
+        class Client:
+            def send(self, body):
+                sent.append(json.loads(body))
+                return left.pop(0)
+        with mock.patch.object(over_http, "Databases", lambda server: None):
+            target = over_http.Target(mock.Mock(client=lambda timeout: Client()))
+        target.schema = over_http.add_tables(over_http.Schema(), "create table Spot (a vector(2), b vector(2) optional, j json optional, body text optional)")
+        return target, sent
+
+    def test_only_a_list_becomes_a_vector(self):
+        target, sent = self.target(*[(200, '{"changed":1,"complete":true}')] * 4)
+        for given, wanted in (({"a": [1, 2], "b": None}, {"a": "[1, 2]", "b": None}), ({"a": [1, 2], "b": "[3,4]"}, {"a": "[1, 2]", "b": "[3,4]"}),
+                              ({"a": "[1,2]", "b": [3, 4.5]}, {"a": "[1,2]", "b": "[3, 4.5]"})):
+            target.ask("insert into Spot set a = $a, b = $b", given)
+            self.assertEqual(sent[-1]["parameters"], wanted)
+        target.ask("insert into Spot set a = $a, j = $j", {"a": [1, 2], "j": [3, 4]})
+        self.assertEqual(sent[-1]["parameters"], {"a": "[1, 2]", "j": {"json": [3, 4]}})
+
+    def refused(self, text, status=400, code="no_text_indexes", more=(), rows=([["r1", "blue"]], [["r1", "blue"]]), there=(), looks=None, params=None):
+        """What the runner hears if the server refuses this request. `rows` are the ones there before and after it. `there` is what it made all the
+        same: a table, a field such as `Note.tag`, or a text index such as `matches(Note.body)`. `looks` is what it says to every look for one of those."""
+        left = list(rows)
+
+        def reply(asked):
+            if asked == "select id, body as c0 from Note":
+                return 200, {"rows": left.pop(0) if len(left) > 1 else left[0], "complete": True}
+            for form, name, no in ((r"select id from (\w+)", "{}", "unknown_table"), (r"select id from (\w+) where (\w+) is null", "{}.{}", "unknown_field"),
+                                   (r"select id from (\w+) where matches\((\w+), 'x'\)", "matches({}.{})", "no_text_index")):
+                if found := re.fullmatch(form, asked):
+                    return (200, {"rows": [], "complete": True}) if name.format(*found.groups()) in there else (400, {"error": {"code": looks or no}})
+            return status, {"error": {"code": code, "message": "No."}, **dict(more)}
+        client = mock.Mock(send=lambda body: (lambda got: (got[0], json.dumps(got[1])))(reply(json.loads(body)["query"])))
+        with mock.patch.object(over_http, "Databases", lambda server: None):
+            target = over_http.Target(mock.Mock(client=lambda timeout: client))
+        target.schema = over_http.add_tables(over_http.Schema(), "create table Note (body text)")
+        with self.assertRaises(over_http.Refused) as raised:
+            target.ask(text, params)
+        return over_http.refusal(raised.exception)["error"]["code"]
+
+    INDEX = "create  text\nindex on Note (body)"
+
+    def test_only_a_request_that_leaves_a_text_index_can_be_marked(self):
+        drop, other = "drop text index on Note (body)", "create table Other (t text); create text index on Other (t)"
+        for text in (self.INDEX, f"{self.INDEX}; select 1 / 0 as x from Note", f"insert into Note set body = 'x'; {self.INDEX}", other,
+                     f"{self.INDEX}; select 1 as x from Note; {drop}"):
+            with self.subTest(text):
+                self.assertEqual(self.refused(text), "not_built")
+        for text in ("select body from Note where body = 'create text index on Note (body)'", "select body from Note -- create text index on Note (body)",
+                     f"{self.INDEX}; {drop}", "create text index on Note (title, body)", "create text index on Note (title)", "create text index on Gone (body)",
+                     "create index on Note (body)", "select body from Note where matches(body, 'x')"):
+            with self.subTest(text):
+                self.assertEqual(self.refused(text), "no_text_indexes")
+        self.assertEqual(self.refused(f"insert into Note set body = $b; {self.INDEX}", params={"b": "x"}), "not_built")
+
+    def test_a_request_that_would_be_refused_anyway_is_never_marked(self):
+        """The right refusal is about the other part, wherever that is in the request."""
+        for text in (f"select bogus from Note; {self.INDEX}", f"{self.INDEX}; select bogus from Note", f"{self.INDEX}; select body from Gone", f"{self.INDEX}; create index on Note (bogus)",
+                     f"insert into Note set body = $b; {self.INDEX}", "create table Z (who references Gone, body text); create text index on Z (body)", f"{self.INDEX}; {self.INDEX}"):
+            with self.subTest(text):
+                self.assertEqual(self.refused(text), "no_text_indexes")
+
+    def test_a_mark_needs_the_right_refusal_and_nothing_else(self):
+        for given, wanted in (({"code": "no_text_index"}, "no_text_index"), ({"status": 500}, "no_text_indexes"), ({"code": "not_built"}, "not_built, says the server"),
+                              ({"more": {"changed": 1}}, "no_text_indexes"), ({"more": {"rows": [[123]]}}, "no_text_indexes")):
+            with self.subTest(given):
+                self.assertEqual(self.refused(self.INDEX, **given), wanted)
+
+    def test_a_marked_refusal_leaves_everything_as_it_was(self):
+        blue, green = ["r1", "blue"], ["r2", "green"]
+        self.assertEqual(self.refused(self.INDEX, rows=([blue, green], [green, blue])), "not_built")
+        for after in ([blue], [blue, ["r2", "red"]], [blue, green, ["r3", "red"]], []):
+            with self.subTest(after), self.assertRaisesRegex(ValueError, "the rows changed"):
+                self.refused(self.INDEX, rows=([blue, green], after))
+        for after in ([blue, blue], [["r1", "red"], blue]):
+            with self.subTest(after), self.assertRaisesRegex(ValueError, "Note has two rows with one ID"):
+                self.refused(self.INDEX, rows=([blue], after))
+
+    def test_what_a_refused_request_made_is_looked_for(self):
+        """Also what a later part of it takes away again."""
+        z = "create table Z (body text); create text index on Z (body)"
+        for text, there in ((z, "Z"), (f"{z}; select body from Z; drop table Z", "Z"), (f"{z}; select body from Z; alter table Z rename to W", "Z"),
+                            (f"{z}; select body from Z; alter table Z rename to W", "W"), (self.INDEX, "matches(Note.body)"), (f"{self.INDEX}; select 1 / 0 as x from Note", "matches(Note.body)"),
+                            (f"alter table Note add column tag text optional; {self.INDEX}", "Note.tag"), (f"{self.INDEX}; select 1 as x from Note; alter table Note rename column body to words", "Note.words")):
+            with self.subTest(text, there=there):
+                self.assertEqual(self.refused(text), "not_built")
+                with self.assertRaisesRegex(ValueError, "what it made is there"):
+                    self.refused(text, there=(there,))
+        with self.assertRaisesRegex(ValueError, "what it made is there"):
+            self.refused(self.INDEX, looks="work_limit")    # That doesn't say that it's gone.
+
+    def test_a_server_that_takes_a_text_index_is_never_excused_after_that(self):
+        with mock.patch.object(over_http, "Databases", lambda server: None):
+            target = over_http.Target(mock.Mock(client=lambda timeout: None))
+        target.schema = over_http.add_tables(over_http.Schema(), "create table Note (body text, title text); create text index on Note (body)")
+        self.assertFalse(target.made_with_a_text_index("create text index on Note (title)", {}))
 
 
 if __name__ == "__main__":

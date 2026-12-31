@@ -122,11 +122,15 @@ priv fn clear_log(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error 
 }
 
 /// Deletes the files of every removed database that nobody is using, for a program that has no keepers.
-pub fn Engine.finish_removals(e: Engine) needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } {
+pub fn Engine.finish_removals(e: Engine) needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } { e.finish_removal(.None) }
+
+/// The same, for only one of them if this has its number.
+fn Engine.finish_removal(e: Engine, only: Option<u32>) needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } {
     let numbers: Vec<u32> = []
     let open = Vec.new_linear<std.sync.Shared<Opened>>()
     e.places.all.with { mut all =>
         for i in 0..all.len_linear() {
+            if only.is_some() && only != .Some(all[i].number) { continue }
             if !all[i].is_removed || all[i].is_claimed || (all[i].open.len_linear() > 0 && all[i].open[0].strong_count() > 1) { continue }
             all[i].claim(std.sys.Clock.now())
             numbers.push(all[i].number)
@@ -362,14 +366,10 @@ struct CantOpen { why: str, can_pass: bool }
 
 priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { CantOpen } {
     let folder = e.database_folder(number)
-    let own: Option<std.Uuid> = match e.listed(number) {
-        .Some(d) => if is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why${if why is .Disk { kind: .Denied } { e.denied_too(number) } else { "" }}", can_pass: true } } { .Some(d.id) } else { .None },
-        .None => .None,
-    }
-    let .Some(id) = own else {
-        fail CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
-    }
-    let opened = open_database(folder, number, e.options_for(id)) catch { why => fail CantOpen { why: "$why${if why is .Store { error: .Disk { kind: .Denied } } { e.denied_too(number) } else { "" }}", can_pass: can_pass(why) } }
+    let wrong = CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
+    let .Some(d) = e.listed(number) else { fail wrong }
+    if !(is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why${if why is .Disk { kind: .Denied } { e.denied_too(number) } else { "" }}", can_pass: true } }) { fail wrong }
+    let opened = open_database(folder, number, e.options_for(d.id)) catch { why => fail CantOpen { why: "$why${if why is .Store { error: .Disk { kind: .Denied } } { e.denied_too(number) } else { "" }}", can_pass: can_pass(why) } }
     e.look_at_disk(opened)
     opened
 }

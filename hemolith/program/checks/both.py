@@ -233,8 +233,9 @@ def read_unsafe(journal, root, disks, lies):
     as clean, and never writes it again unless somebody changes that page again. So a later flush looks fine and saves nothing of it.
     Every change has the place in the journal where it was made, and the place from where on a good flush saves it.
 
-    `lies` has the last few flushes of a disk that were never done."""
+    `lies` has the last few flushes of a disk that were never done. The last thing it gives back is every change of a name, saved or not."""
     found, ids, names, kept_names, next_id = {}, {}, collections.defaultdict(list), collections.Counter(), 0
+    renames = []
     good = collections.Counter()
     never = 1 << 62
     with open(journal, "rb") as f:
@@ -288,11 +289,14 @@ def read_unsafe(journal, root, disks, lies):
                     ids.pop(path)
                     u.path = text or None
                     if kind == plug.RENAMED:
+                        renames.append(names[os.path.dirname(path)][-1])
+                        for paths in (names, kept_names):
+                            plug.move_inside(paths, path, text)
                         ids[text] = file
                         for inside in [p for p in ids if p.startswith(path + "/")]:
                             ids[text + inside[len(path):]] = ids.pop(inside)
                             found[ids[text + inside[len(path):]]].path = text + inside[len(path):]
-    return found.values(), {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}
+    return found.values(), {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}, renames
 
 
 def lie(journal, root, disks, disk, count):
@@ -329,10 +333,10 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
     """Each disk loses all, none, some or the older part of what isn't safe. Gives back how many sectors and names went on each, and whose files lost
     something that's only gone because of a lie."""
     gone, robbed = [0, 0, 0], set()
-    files, names = read_unsafe(journal, root, disks, lies)
+    files, names, renames = read_unsafe(journal, root, disks, lies)
     honest = set()
     if lies:
-        without, names_without = read_unsafe(journal, root, disks, ())
+        without, names_without, _ = read_unsafe(journal, root, disks, ())
         honest = {change[0] for u in without for changes in (u.sizes, *u.pages.values()) for change in changes} | {c.at for changes in names_without.values() for c in changes}
     with open(journal, "rb") as j:
         for u in files:
@@ -385,8 +389,9 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
         gone[disk] += len(chosen)
         robbed |= {owner(c.path, root) for c in chosen if lies and c.at not in honest}
         undone += chosen
+    gone_too = {c.at for c in undone}
     for change in sorted(undone, key=lambda c: -c.at):
-        plug.undo_name(change)
+        plug.undo_name(change, [r for r in renames if r.at not in gone_too])
     return gone, robbed
 
 

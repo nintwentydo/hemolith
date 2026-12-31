@@ -6,7 +6,9 @@ import unittest
 from pathlib import Path
 
 from conformance import generate, run
+from conformance.compare import close, split_type
 from conformance.reader import Reader
+from conformance.reference import text as t
 from conformance.reference.serve import Server
 from conformance.targets import Program
 
@@ -69,6 +71,41 @@ def harmless(reply):
             "tables": {name: in_any_order(rows) for name, rows in tables.items()} if isinstance(tables, dict) else tables}
 
 
+def a_hair_out(types, reply, said):
+    """Whether the only change is to a score, and so small that any program could have given it."""
+    def fits(type, old, new):
+        name, items = split_type(type)
+        if name == "float~":
+            return close(old, new)
+        if name == "list" and isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+            return all(row_fits(items, *(([a], [b]) if len(items) == 1 else (a, b))) for a, b in zip(old, new))
+        return json.dumps(old) == json.dumps(new)
+
+    def row_fits(types, old, new):
+        return isinstance(new, list) and len(new) == len(types) and all(map(fits, types, old, new))
+    if not isinstance(said, dict) or json.dumps({**said, "rows": 0}) != json.dumps({**reply, "rows": 0}):
+        return False
+    old, new = reply["rows"], said.get("rows")
+    return isinstance(new, list) and len(old) == len(new) and all(row_fits(types, a, b) for a, b in zip(old, new))
+
+
+def written_another_way(floats, reply, said):
+    """Whether the only change is 5 for 5.0, or 5.0 for 5, in a saved float or vector. format.md says they're the same."""
+    def as_float(value):
+        if isinstance(value, list):
+            return list(map(as_float, value))
+        return float(value) if type(value) is int and abs(value) < 2**53 else value
+
+    def plain(value, *at):
+        """Floats start at ("tables", the table, the field). Everything else stays as it is."""
+        if isinstance(value, dict):
+            return {name: plain(inner, *at, name) for name, inner in value.items()}
+        if len(at) == 2 and isinstance(value, list):
+            return [plain(row, *at) for row in value]
+        return as_float(value) if len(at) == 3 and at[0] == "tables" and at[1:] in floats else value
+    return json.dumps(plain(reply)) == json.dumps(plain(said))
+
+
 class Meddler(Program):
     """The reference, with one of its replies changed."""
     def __init__(self, seed):
@@ -85,6 +122,7 @@ class Meddler(Program):
             said = meddle(reply, self.rng)
             if json.dumps(harmless(said)) != json.dumps(harmless(reply)):
                 self.changed = json.dumps(reply)[:300], json.dumps(said)[:300]
+                self.pair = reply, said
         return json.dumps(said).encode()
 
 
@@ -116,10 +154,41 @@ class Meddling(unittest.TestCase):
             except generate.Different as error:
                 outcome = "noticed"
                 str(error).encode()
-            if target.changed:
+            if target.changed and written_another_way(case.floats, *target.pair):
+                self.assertNotEqual(outcome, "noticed", (case.text, *target.changed))
+            elif target.changed and asked.answer and a_hair_out(list(map(str, asked.answer.types)), *target.pair):
+                self.assertNotEqual(outcome, "noticed", (case.text, *target.changed))
+            elif target.changed:
                 self.assertEqual(outcome, "noticed", (case.text, *target.changed))
                 noticed += 1
         self.assertGreater(noticed, 600)
+
+    def test_only_a_score_can_be_a_hair_out(self):
+        """The random changes above might never nudge a score, so this one always does."""
+        tables = tuple(t.parse("create table Note (n int, rate float, body text); create text index on Note (body)"))
+        rows = {"Note": [{"id": generate.row_id(1), "n": 1, "rate": 0.7, "body": "red"}, {"id": generate.row_id(2), "n": 2, "rate": 0.3, "body": "blue"}]}
+
+        class Nudger(Program):
+            def __init__(self, by):
+                super().__init__("nothing", 1)
+                self.server, self.by = Server(), by
+
+            def exchange(self, message):
+                reply = self.server.answer(json.dumps(message).encode())
+                for row in reply.get("rows", []):
+                    row[:] = [v * (1 + self.by) if isinstance(v, float) else v for v in row]
+                return json.dumps(reply).encode()
+        for column, by, fine in [("score(body, 'red')", 0, True), ("score(body, 'red')", 2**-52, True), ("score(body, 'red')", 1e-9, False),
+                                 ("rate", 0, True), ("rate", 2**-52, False)]:
+            with self.subTest(column, by=by):
+                checks = generate.Checks(None)
+                checks.program = Nudger(by)
+                case = generate.Case(tables, rows, tuple(t.parse(f"select n, {column} as a from Note where n = 1")), {})
+                if fine:
+                    self.assertEqual(checks.compare_program(case, checks.ask(case)), "agreed")
+                else:
+                    with self.assertRaises(generate.Different):
+                        checks.compare_program(case, checks.ask(case))
 
 
 if __name__ == "__main__":

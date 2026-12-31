@@ -88,6 +88,35 @@ pub fn LinkBatch.add(mut b: LinkBatch, link: u64, row: u64) {
     let _ = b.put(link, row)
 }
 
+/// Adds many links at once, and the row at the other end of each. The two lists have to be as long as each other.
+pub fn LinkBatch.add_all(mut b: LinkBatch, links: Vec<u64>, rows: Vec<u64>) {
+    if links.len() != rows.len() {
+        b.refuse(.BrokenSource)
+        return
+    }
+    if b.weighted {
+        for i in 0..links.len() { b.add(links[i], rows[i]) }
+        return
+    }
+    if links.len() > b.room() {
+        b.refuse(.BrokenSource)
+        return
+    }
+    let least = b.least
+    let is_plain = for link in links {
+        // The largest number can only come last, and [[LinkBatch.put]] deals with that.
+        if link < least || link == std.u64.MAX { break false }
+        least = link + 1
+    } else { true }
+    if !is_plain {
+        for i in 0..links.len() { let _ = b.put(links[i], rows[i]) }
+        return
+    }
+    b.links.append_copy(links)
+    b.rows.append_copy(rows)
+    b.least = least
+}
+
 /// Adds a link with its cost, counted in the cost field's smallest unit. Pass `.None` when the
 /// row has no cost.
 @inline
