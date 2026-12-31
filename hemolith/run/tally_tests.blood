@@ -314,6 +314,27 @@ test "shortcuts: groups are only made once there's room for them beside the tall
     }
 }
 
+/// A clock that cuts a request short the `nth` time that anybody looks at it, so in the middle of what it's doing.
+priv layer CuttingClock(watch: TablesWatch, looks: std.sync.Atomic<u64>, nth: u64, what: CutShort): std.sys.Clock {
+    fn now() -> u64 {
+        if looks.fetch_add(1, .Relaxed) + 1 == nth { cut_now(watch, what) }
+        if is_up(watch.late) { WATCH_LATE } else { 1_000 }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_675_200_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// A tally of this many rows, each of them once.
+priv fn tally_of(rows: u64) -> Tally needs { std.sys.Clock } fails { ChangeError } {
+    let t = new_tally()
+    for row in 1..=rows {
+        fit_more(mut t, 1, Cutoff {})?
+        count_row(mut t, row)
+    }
+    t
+}
+
 /// A tally can have millions of rows. Making it bigger and taking the groups out of it both go through all of them, and nothing else gets a turn.
 test "shortcuts: a long tally sees that time is up, or that the request was stopped" {
     let watch = new_watch()
@@ -329,23 +350,43 @@ priv fn cut_a_long_tally(watch: TablesWatch) needs { std.sys.Clock, std.sys.Rand
     let known = Structure.unknown()
     provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
     let ready = check(request, text, known, Params.new(), 0, anything)?
-    set_flag(watch.stop, true)
-    for (cutoff, wanted) in [(Cutoff {}, ""), (Cutoff { until: .Some(0) }, "time_limit"), (Cutoff { stop: .Some(watch.stop) }, "stopped")] {
-        let t = new_tally()
-        for row in 1..=3_000u64 {
-            fit_more(mut t, 1, Cutoff {})?
-            count_row(mut t, row)
-        }
-        let r = new_runner(ready, PLENTY, .None)?
-        r.cutoff = cutoff
-        let taken = try take_groups(mut r, t, 0, [])
+    let cutoff = Cutoff { until: .Some(1_000_000), stop: .Some(watch.stop) }
+    // The clock is looked at after 1,024 rows and after 2,048. Whoever stops it at one of those looks is noticed at the next.
+    for (what, nth, taken) in [(CutShort.OutOfTime, 1u64, 1_023u64), (.OutOfTime, 2, 2_047), (.Stopped, 1, 2_047), (.Stopped, 2, 3_000)] {
+        reset_watch(watch)
+        cut_at_a_look(watch, std.sync.Atomic.new(0u64), ready, cutoff, nth, what, taken)?
+    }
+    // However few there are at a time, they add up.
+    reset_watch(watch)
+    let r = new_runner(ready, PLENTY, .None)?
+    r.cutoff = cutoff
+    r.next_look = ROWS_PER_LOOK
+    let few = tally_of(600)?
+    provide { WatchClock(watch) } {
+        cut_now(watch, .OutOfTime)
+        assert (try take_groups(mut r, few, 0, [])) is .Ok(600)
+        assert (try take_groups(mut r, few, 0, [])).is_err()
+    }
+}
+
+/// Cuts both off at the `nth` look at the clock. By then, `taken` groups have been made.
+priv fn cut_at_a_look(watch: TablesWatch, looks: std.sync.Atomic<u64>, ready: Ready, cutoff: Cutoff, nth: u64, what: CutShort, taken: u64) needs { std.sys.Clock, std.sys.Random } fails { Error, ChangeError } {
+    let t = tally_of(3_000)?
+    let code = if what is .Stopped { "stopped" } else { "time_limit" }
+    let r = new_runner(ready, PLENTY, .None)?
+    r.cutoff = cutoff
+    provide { CuttingClock(watch, looks, nth, what) } {
+        let result = try take_groups(mut r, t, 0, [])
         let why = if r.problem is .Some(e) { e.code() } else { "" }
-        if why != wanted { dbg("taking the groups: $why, not $wanted") }
-        assert why == wanted && taken.is_err() == (wanted != "")
-        let grown = try fit_more(mut t, 3_000, cutoff)
-        let ended = match grown { .Ok(_) => "", .Err(.OutOfTime) => "time_limit", .Err(.Stopped) => "stopped", .Err(_) => "something else" }
-        if ended != wanted { dbg("making it bigger: $ended, not $wanted") }
-        assert ended == wanted
+        if why != code || r.counts.len() != taken { dbg("$what at look $nth: '$why' after ${r.counts.len()} groups") }
+        assert result.is_err() && why == code && r.counts.len() == taken && looks.load(.Relaxed) == nth
+        // That one was stopped when there was nothing left to do but one last look, and making a tally bigger doesn't end with one.
+        if taken == 3_000 { return }
+        reset_watch(watch)
+        looks.store(0, .Relaxed)
+        let as_wanted = match (try fit_more(mut t, 3_000, cutoff)) { .Err(.OutOfTime) => what is .OutOfTime, .Err(.Stopped) => what is .Stopped, _ => false }
+        if !as_wanted { dbg("making it bigger, $what at look $nth: it went on after ${looks.load(.Relaxed)} looks") }
+        assert as_wanted && looks.load(.Relaxed) == nth
     }
 }
 
