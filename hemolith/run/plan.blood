@@ -297,6 +297,9 @@ priv struct DeleteStep {
     priv body: u32,
     /// The tables that can have a reference cleared, and need checking again: places in `Plan.tables`.
     priv cleared: Vec<u32>,
+    /// Whether something could still point at the rows once they're gone. Then the request is refused at the end, unless a later step sees
+    /// to it.
+    priv leaves_links: bool,
     priv at: hemolith.query.Span,
 }
 
