@@ -207,7 +207,7 @@ Everything in the folder can only be read by the user who ran `setup`. One progr
 | --- | --- | --- |
 | `port` | `7654` | Where it listens |
 | `cache_mb` | `64` | Memory for each database's busy pages, in MB. See below if you have many databases. |
-| `log_mb` | `64` | How much of each database's log can fill up before it's cleared, in MB. See below before you raise it. |
+| `log_mb` | `64` | How big each database's log gets before the server clears it, in MB. See below before you raise it. |
 | `time_limit_ms` | `30000` | How long a request gets if it doesn't say |
 
 [hemolith/wire/README.md](../wire/README.md) has everything about requests and answers.
@@ -218,7 +218,9 @@ To choose a number, take the memory you can spare, leave a good part of it for t
 
 If the caches of all the databases could take more than the computer or the container has, the server warns about it in its log, with both figures. It does that when it starts and when a database is made, and it goes on working.
 
-**Leave `log_mb` alone unless you've measured that a higher one helps.** Every change goes to the log first. When the log is full, the server moves what's in it to the data file. If changes come in faster than that, they have to wait. A higher `log_mb` puts that off, but the changed pages also have to fit in `cache_mb`, and with a long load that's often full first. It costs this:
+**If long loads keep stopping, try `log_mb=256`.** Every change goes to the log first. When the log is full, the server moves what's in it to the data file. If changes come in faster than that, they have to wait, and that can take minutes on a busy disk.
+
+A higher `log_mb` puts that off. In one long load here, with `cache_mb=2048`, 1024 took in three times as many rows as 64 did in the same time, and 256 did as well as 4096. More didn't help, because the changed pages have to fit in the cache too, and that was full first. It costs this:
 
 - **Time to start.** After a crash, the server goes through the whole log before it listens. With small rows, each 100 MB took about 15 seconds of processor time here, and with large texts less than half a second. The log can get to twice `log_mb` when it's busy. A normal stop doesn't clear it either.
 - **Disk space.** Each database has two log files, and each can grow to twice `log_mb`. They never get shorter, not even with a lower `log_mb` later. If the disk is too small for them, the server clears the log when the disk is full and goes on.
