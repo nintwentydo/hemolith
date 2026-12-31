@@ -1,8 +1,10 @@
 /// Making a database, and opening one after anything at all has happened to it.
 namespace hemolith.store
 
-/// Every file that a store can have in its folder, for whoever wants to delete one. Anything else in there is someone else's.
-pub const FILES: [str; 5] = ["data", "data.new", "log0", "log1", "lock"]
+/// Every file that a store can have in its folder, in the order to delete them. Anything else in there is someone else's.
+///
+/// A store has its data file before it has any log. So if the logs go first, a log without a data file is never a store's.
+pub const FILES: [str; 5] = ["log0", "log1", "data", "data.new", "lock"]
 
 /// Whether the store of the database with this ID can have made the file called `name` in `folder`. `name` is one of [[FILES]].
 ///

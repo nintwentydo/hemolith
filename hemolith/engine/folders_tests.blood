@@ -164,7 +164,7 @@ priv fn has_just_theirs(folder: str, names: Vec<str>, bytes: Vec<u8>) -> bool ne
 test "folders: a removal that was cut off never takes what someone has put there since" {
     // It starts like the server's own data file.
     let mine = std.bytes.of_str("Hemolith, a database for the shop. These are my notes from Monday, and I need them.")
-    // The data file, two logs and the lock go in turn. A database that's removed never had a `data.new`.
+    // Two logs, the data file and the lock go in turn. A database that's removed never had a `data.new`.
     for gone in 0u64..=4 {
         // Someone can also take the server's files away first, and put theirs there instead.
         for (is_swapped, with_data) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -183,7 +183,7 @@ test "folders: a removal that was cut off never takes what someone has put there
                 let put = put_theirs(folder, mine, [name.clone() for name in hemolith.store.FILES if name != "data" || with_data])?
                 // If the server's own is still there, it stands in the way of theirs.
                 let is_theirs = put.contains("data")
-                assert put.len() == (if is_swapped { 4 } else { std.num.max(gone, 1) }) + (if is_theirs { 1 } else { 0 })
+                assert put.len() == (if is_swapped { 4 } else { [1u64, 2, 3, 3, 4][gone] }) + (if is_theirs { 1 } else { 0 })
                 let before = all_in(folder)?
                 let e = open("/server", small())?
                 defer e.close()
@@ -197,6 +197,36 @@ test "folders: a removal that was cut off never takes what someone has put there
                     assert said.contains("what's still in it may not be the server's: ${std.text.join(put, ", ")}. The rest is gone")
                 }
             }
+        }
+    }
+}
+
+// Nothing in a log says whose it is. Only the data file beside it can.
+test "folders: once a removal has got as far as the data file, any log in there is someone's" {
+    for had_name in [true, false] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let folder = "/server/databases/1"
+            if had_name {
+                let e = new_server("/server")?
+                defer e.close()
+                e.create_database("first")?
+                provide { Killed(std.sync.Atomic.new(0u64), 3) } { e.remove_database("first")?; e.finish_removals() }
+            } else {
+                let _ = never_finished("/server", .AllFiles, [])?
+                let e = open("/server", small())?
+                defer e.close()
+                provide { Killed(std.sync.Atomic.new(0u64), 3) } { e.finish_removals() }
+            }
+            for name in ["log0", "log1", "data"] { assert !std.sys.Fs.exists("$folder/$name")? }
+            // The logs of a real server.
+            let logs = [std.sys.Fs.read("/server/users/$name")? for name in ["log0", "log1"]]
+            for i in 0u64..2 { std.sys.Fs.write("$folder/log$i", logs[i])? }
+            let e = open("/server", small())?
+            defer e.close()
+            e.finish_removals()
+            assert files_in(folder)? == ["log0", "log1"]
+            for i in 0u64..2 { assert std.sys.Fs.read("$folder/log$i")? == logs[i] }
+            assert (e.trouble() ?? "").contains("what's still in it may not be the server's: log0, log1. The rest is gone")
         }
     }
 }
@@ -387,8 +417,8 @@ test "folders: someone's copy of a data file stays, whether the server's own is 
                 defer e.close()
                 e.create_database("first")?
                 own = std.sys.Fs.read("$folder/data")?
-                // Only the second kind gets as far as the data file.
-                provide { Killed(std.sync.Atomic.new(0u64), if is_gone { 1 } else { 0 }) } { e.remove_database("first")?; e.finish_removals() }
+                // Only the second kind gets as far as the data file, after both logs.
+                provide { Killed(std.sync.Atomic.new(0u64), if is_gone { 3 } else { 0 }) } { e.remove_database("first")?; e.finish_removals() }
             } else {
                 let _ = never_finished("/server", .AllFiles, [])?
                 own = std.sys.Fs.read("$folder/data")?
@@ -434,7 +464,7 @@ test "folders: a removal stops if there's another database's folder in the same 
 }
 
 // A power cut can take back whatever wasn't flushed, in any order.
-test "folders: the mark of a removed database goes once it's certain that its files have" {
+test "folders: a removed database's data file goes once it's certain that its logs have, and its mark goes last" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let e = new_server("/server")?
         defer e.close()
@@ -445,7 +475,7 @@ test "folders: the mark of a removed database goes once it's certain that its fi
         let folder = "/server/databases/1"
         let steps = [step.clone() for step in std.sys.Fs.read_text("/steps")?.split("\n") if step.contains(folder)]
         assert steps == [
-            "remove $folder/data", "remove $folder/log0", "remove $folder/log1", "remove $folder/lock",
+            "remove $folder/log0", "remove $folder/log1", "flush $folder", "remove $folder/data", "remove $folder/lock",
             "flush $folder", "remove $folder/database.$id", "remove $folder",
         ]
     }

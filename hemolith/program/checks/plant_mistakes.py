@@ -131,7 +131,11 @@ MISTAKES = [
     ("a removed database takes another one's data file with it", E + "folders.blood",
      "        if is_there(\"$folder/$main\")? && !is_likely_own(", "        if false && !is_likely_own(", ("old_list.py", "--only", "mixed up")),
     ("someone's logs go because their data file isn't this database's", E + "folders.blood",
-     "        if is_there(\"$folder/$main\")? && !is_likely_own(", "        if false && !is_likely_own(", FOLDERS),
+     # The logs have a rule of their own too, for when there's no data file any more.
+     ("        if is_there(\"$folder/$main\")? && !is_likely_own(", "            if name.starts_with(\"log\") && !is_likely_own(folder, main, d.id)? { continue }\n"), ("        if false && !is_likely_own(", ""), FOLDERS),
+    ("someone's logs go because a removal was cut off before they put them there", E + "folders.blood", "            if name.starts_with(\"log\") && !is_likely_own(folder, main, d.id)? { continue }\n", "", FOLDERS),
+    ("a removed database's data file goes before its logs", S + "open.blood", "[\"log0\", \"log1\", \"data\", \"data.new\", \"lock\"]", "[\"data\", \"data.new\", \"log0\", \"log1\", \"lock\"]", FOLDERS),
+    ("a removed database's data file goes before it's certain that its logs have", E + "folders.blood", "            if name == main { flush_names(folder)? }\n", "", FOLDERS),
     ("any file whose name starts like a mark counts as one", E + "folders.blood",
      "{ return (try std.Uuid.parse(name[word.len()..])) is .Ok(_) }", "{ return name.len() > word.len() }", ("old_list.py", "--only", "not its own")),
     ("a database's files go while another server uses them", E + "folders.blood",

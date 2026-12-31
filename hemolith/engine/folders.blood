@@ -116,6 +116,9 @@ fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fai
             if !is_as_listed(folder, d)? { return .Some(NOT_SURE) }
             // The one that isn't `main` is someone's.
             if name.starts_with("data") && name != main { continue }
+            // Without the data file, someone has put the log here since that one went. For that, it has to be certain that the logs went first.
+            if name.starts_with("log") && !is_likely_own(folder, main, d.id)? { continue }
+            if name == main { flush_names(folder)? }
             if is_likely_own(folder, name, d.id)? { delete_file("$folder/$name")? }
         }
         delete_file("$folder/${sort_name(d.id)}")?
