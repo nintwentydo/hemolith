@@ -452,6 +452,52 @@ class HandWritten(unittest.TestCase):
                 s.unit({"read": {"group": 1, "walk": None, "from": 12, "table": False}}, 5, 6, whole([[5 * len(links), links, [[12, 0, 0, [[1, 1, 5]], []], [13, 0, 0, [], [[1, 1, 5]]]]]]))
                 self.expect(s, wanted, *kinds)
 
+    def test_a_big_row(self):
+        pad = pad_of(4)
+        for came, wanted, kinds in ((pad, "yes", []), (pad[:-1], "no", ["a big row isn't as it was sent"]), (pad_of(3), "no", ["a big row isn't as it was sent"]), (None, "no", ["a big row isn't as it was sent"])):
+            with self.subTest(came=str(came)[:20]):
+                s = Story()
+                s.unit({"make": 1, "members": [2, 3]}, 0.1, 0.2, whole([[12]]))
+                s.write(4, 12, 13, 1, 2, {12: ([4], [])})
+                s.unit({"read": {"group": 1, "walk": None, "from": 12, "table": False, "pads": True}}, 5, 6, whole([[5, [[4, 12, 13, 1, 1, 5, came]], [[12, 0, 0, [[4, 1, 5]], []], [13, 0, 0, [], [[4, 1, 5]]]]]]))
+                self.expect(s, wanted, *kinds)
+
+    def test_every_row_says_the_same_about_the_rest(self):
+        """Each row of a walk has the whole table beside it, and each list has the names. They're from one moment, so they can't differ."""
+        link, lists = [1, 12, 13, 1, 1, 5], [[12, 0, 0, [[1, 1, 5]], []], [13, 0, 0, [], [[1, 1, 5]]]]
+        two, both = [2, 13, 12, 1, 1, 5], [[12, 0, 0, [[1, 1, 5]], [[2, 1, 5]]], [13, 0, 0, [[2, 1, 5]], [[1, 1, 5]]]]
+        full = [10, [link, two], both]
+        for beside, wanted, kinds in ((full, "yes", []), ([5, [link], lists], "no", ["one answer doesn't agree with itself"])):
+            with self.subTest(beside=beside):
+                s = Story()
+                s.unit({"make": 1, "members": [2, 3]}, 0.1, 0.2, whole([[12]]))
+                s.unit({"links": [[1, 12, 13, 5], [2, 13, 12, 5]], "read": {"lists": [10], "names": []}}, 1, 4, seen({10: ([], [])}))
+                s.unit({"read": {"group": 1, "walk": "reachable", "from": 12, "table": False}}, 1, 4, whole([[13, 1, *full], [12, 2, *beside]]))
+                self.expect(s, wanted, *kinds)
+        for second, wanted, kinds in (([[7, 100]], "yes", []), ([], "no", ["one answer doesn't agree with itself"])):
+            with self.subTest(second=second):
+                s = Story()
+                s.claim(7, 100, 1, 4, seen({12: ([], [])}))
+                s.unit({"read": {"lists": [12, 13], "names": [7]}}, 1, 4, whole([[12, 0, 0, [], [], [[7, 100]]], [13, 0, 0, [], [], second]]))
+                self.expect(s, wanted, *kinds)
+
+    def test_a_group_always_has_a_row(self):
+        for rows, wanted, kinds in (([[0, [], [[12, 0, 0, [], []]]]], "yes", []), ([], "no", ["a list that was there isn't"])):
+            with self.subTest(rows=rows):
+                s = Story()
+                s.unit({"make": 1, "members": [2]}, 0.1, 0.2, whole([[12]]))
+                s.unit({"read": {"group": 1, "walk": None, "from": 12, "table": False}}, 5, 6, whole(rows))
+                self.expect(s, wanted, *kinds)
+
+    def test_a_refusal_that_this_request_cannot_get(self):
+        """A name can only be taken for someone who wants one."""
+        for claim, wanted, kinds in (([7, 101], "yes", []), (None, "no", ["nobody expected unique_clash"])):
+            with self.subTest(claim=claim):
+                s = Story()
+                s.claim(7, 100, 1, 2, seen({12: ([], [])}))
+                s.unit({"links": [[1, 12, 13, 5]], "claim": claim, "read": {"lists": [12], "names": []}}, 3, 4, refusal("unique_clash"))
+                self.expect(s, wanted, *kinds)
+
     def test_making_lists_says_which(self):
         for rows, wanted, kinds in (([[12]], "yes", []), ([], "no", ["a write didn't see what it did itself"]), ([[13]], "no", ["a write didn't see what it did itself"])):
             with self.subTest(rows=rows):
