@@ -255,25 +255,15 @@ pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } { s.inner
 /// The structure's number is read out of the moment itself every time, so a structure that's been changed since is never used. No number
 /// is ever used twice while a database is open, even for a change that was undone.
 pub fn Session.start(mut s: Session) -> Moment from { s } needs { std.sys.Fs } fails { Error } {
-    loop {
-        let known = s.plan.with { p => p.number }
-        let snapshot = s.inner.read() catch { e => fail store_error(e) }
-        match move (try newer_plan(s.db, snapshot, known)) {
-            .Ok(.None) => {
-                s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }
-                return Moment { s, snapshot: move snapshot }
-            },
-            .Ok(.Some(plan)) => {
-                // The next snapshot nearly always has the same structure. If not, this goes round again.
-                snapshot.close()
-                std.sync.Shared.release(std.mem.replace(mut s.plan, move plan))
-            },
-            .Err(e) => {
-                snapshot.close()
-                fail e
-            },
-        }
+    let known = s.plan.with { p => p.number }
+    let snapshot = s.inner.read() catch { e => fail store_error(e) }
+    match move (try newer_plan(s.db, snapshot, known)) {
+        .Ok(.None) => {},
+        .Ok(.Some(plan)) => std.sync.Shared.release(std.mem.replace(mut s.plan, move plan)),
+        .Err(e) => { snapshot.close(); fail e },
     }
+    s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }
+    Moment { s, snapshot: move snapshot }
 }
 
 /// The moment's plan, if its number isn't the one we know.

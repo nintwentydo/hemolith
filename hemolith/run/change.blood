@@ -10,22 +10,34 @@ priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { R
         check_time(mut r, 1)?
         answer = .None
         let schema: view hemolith.schema.Schema = schema_before(ready, i)
-        match ready.steps[i] {
+        // A request that starts over can't take the same chance again, even if nothing has changed yet.
+        let careful = r.may_miss || r.allowed is .Carefully | .OnlyPlainly
+        // Once nothing after it can use the answer, a step doesn't find out whether every row is there.
+        let look = !careful && !ready.quicker.is_empty() && i < ready.quicker[ready.quicker.len() - 1].at
+        // With next to no rows, a shortcut can take a little more than looking at all of them. If that's too much, the request starts over without.
+        if !careful && quicker_for(ready, i).is_some() { take_second_plan(mut r) }
+        match step_at(ready, i, careful) {
             .Read(s) => {
                 let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
                 if i + 1 == ready.steps.len() { answer = .Some(make_answer(mut r, s, schema, ready.hidden, move k, rows)?) } else { let_go(mut r, keeper_weight(k)) }
             },
             .Insert(s) => {
-                run_insert(ready.plan, mut r, s, schema)?
+                run_insert(ready.plan, mut r, s, schema, look)?
                 changed += 1
             },
-            .Update(s) => changed += run_update(ready.plan, mut r, s, schema)?,
-            .Delete(s) => changed += run_delete(ready.plan, mut r, s, schema)?,
+            .Update(s) => changed += run_update(ready.plan, mut r, s, schema, look)?,
+            .Delete(s) => changed += run_delete(ready.plan, mut r, s, schema, look)?,
             .Structure(s) => run_structure(ready.plan, mut r, s, schema)?,
         }
         end_step(mut r)
     }
     Done { answer: move answer, changed }
+}
+
+/// Notes that the request does something for a second plan, so it starts over without them if it runs short. See [[next_try]].
+priv fn take_second_plan(mut r: Runner) {
+    r.took_a_chance = true
+    r.took_second_plan = true
 }
 
 /// The structure that step `i` sees.
@@ -45,13 +57,38 @@ priv fn change_refused(mut r: Runner, e: ChangeError, schema: hemolith.schema.Sc
     .Refused
 }
 
-/// Notes that the rows have changed, so nothing read before counts any more.
-priv fn mark_changed(mut r: Runner) {
-    r.changed = true
+/// Notes that the rows have changed, so nothing read before counts any more. `all_there` says that this step leaves no reference to a missing row.
+priv fn mark_changed(mut r: Runner, all_there: bool) {
+    if !all_there { r.may_miss = true }
     forget(mut r)
 }
 
-priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schema.Schema) needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+/// The rows that a step points something at.
+@derive(Copy)
+priv struct Targets {
+    /// Whether every one so far is there.
+    priv all_there: bool,
+    priv last: Option<hemolith.value.RowRef> = .None,
+}
+
+/// Finds out whether the row that a value points at is there, if a later step can use the answer.
+priv fn look_for(mut r: Runner, mut t: Targets, v: hemolith.value.Value) needs { Rows, std.sys.Clock } fails { Stop } {
+    let .Reference(to) = v else { return }
+    if !t.all_there || t.last == Option.Some(to) { return }
+    t.last = .Some(to)
+    // A login that can't read that table mustn't learn whether the row is there from how much work the rest takes.
+    if has_number(r.unseen, to.table) {
+        t.all_there = false
+        return
+    }
+    // Only a second plan needs this, so it can't be what the request is refused for.
+    take_second_plan(mut r)
+    pay_for(mut r, 1)?
+    let number = Rows.number_of(to.table, to.id) catch { e => fail read_failed(mut r, e) }
+    t.all_there = number.is_some()
+}
+
+priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schema.Schema, look: bool) needs { Rows, Changes, std.sys.Clock } fails { Stop } {
     let t: view TablePlan = p.tables[s.table.to_u64()]
     look_up_ones(p, mut r, s.ones)?
     let held = r.other_bytes
@@ -78,13 +115,15 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
     if id == Option.Some(std.Uuid.nil()) {
         fail stop(mut r, .NeedsValue, s.at, "The ID is missing. Leave it out, and Hemolith makes one.")
     }
+    let targets = Targets { all_there: look }
+    for i in 0..values.len() { look_for(mut r, mut targets, values[i])? }
     write_row(mut r, t, values, s.at)?
     r.other_bytes = held
     let splitting = cost_to_split(t, [], r.new_row)
     pay_for_bytes(mut r, splitting)?
     spend(mut r, 1)?
     let made = Changes.insert(t.number, id, r.new_row, r.cutoff) catch { e => fail change_refused(mut r, e, schema, s.at) }
-    mark_changed(mut r)
+    mark_changed(mut r, targets.all_there)
     if !r.first_new.contains(t.number) { r.first_new.insert(t.number, made.number) }
     check_new_row(p, mut r, t, made.number, made.id)?
 }
@@ -168,6 +207,7 @@ priv struct Matched {
     priv ends: Vec<u64>,
     /// Why one of them couldn't be worked out.
     priv why: Option<Error>,
+    priv targets: Targets,
 }
 
 /// Refuses unless `one` found just the one row.
@@ -175,13 +215,13 @@ priv fn check_one(mut r: Runner, one: bool, count: u64, what: str, table: str, a
     if one && count != 1 { fail stop(mut r, .NotOne, at, "$what one has to match exactly one $table, and it matched $count. Nothing was changed.") }
 }
 
-priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schema.Schema) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schema.Schema, look: bool) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
     let t: view TablePlan = p.tables[s.table.to_u64()]
     look_up_ones(p, mut r, s.ones)?
     let turns = first_turn(p, mut r, s.body)
-    let result = try new_rows(p, mut r, s, t)
-    while another_turn(p, mut r, mut turns, result.is_err()) { result = try new_rows(p, mut r, s, t) }
-    let Matched { numbers, ids, bytes, ends, why } = result?
+    let result = try new_rows(p, mut r, s, t, look)
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try new_rows(p, mut r, s, t, look) }
+    let Matched { numbers, ids, bytes, ends, why, targets } = result?
     check_one(mut r, s.one, numbers.len(), "update", t.name, s.at)?
     raise(mut r, move why)?
     let from: u64 = 0
@@ -196,13 +236,13 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         Changes.update(t.number, numbers[i], r.new_row, r.cutoff) catch { e => fail change_refused(mut r, e, schema, s.at) }
     }
     let_go(mut r, bytes.len() + ends.len() * 32)
-    if !numbers.is_empty() { mark_changed(mut r) }
+    if !numbers.is_empty() { mark_changed(mut r, targets.all_there) }
     numbers.len()
 }
 
 /// Works out every new row from the old ones, before any of them changes.
-priv fn new_rows(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan) -> Matched needs { Rows, std.sys.Clock } fails { Stop } {
-    let found = Matched { numbers: [], ids: [], bytes: [], ends: [], why: .None }
+priv fn new_rows(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan, look: bool) -> Matched needs { Rows, std.sys.Clock } fails { Stop } {
+    let found = Matched { numbers: [], ids: [], bytes: [], ends: [], why: .None, targets: Targets { all_there: look } }
     start(p, mut r, s.body)?
     while next(p, mut r, s.body)? {
         let spot = r.spots[0]
@@ -213,7 +253,7 @@ priv fn new_rows(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan) -> Matched
             continue
         }
         let before = mark(r)
-        let made = try changed_row(p, mut r, s, t, spot)
+        let made = try changed_row(p, mut r, s, t, spot, mut found.targets)
         release(mut r, before)
         if made is .Err(_) {
             found.why = .Some(hold_back(mut r, before)?)
@@ -227,7 +267,7 @@ priv fn new_rows(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan) -> Matched
 }
 
 /// Puts what a row will be into `new_row`.
-priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan, spot: Spot) needs { Rows, std.sys.Clock } fails { Stop } {
+priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan, spot: Spot, mut targets: Targets) needs { Rows, std.sys.Clock } fails { Stop } {
     let held = r.other_bytes
     // The values that stay as they are get copied out of the old row.
     let old_size = row_at(r, spot.buffer, spot.item).len()
@@ -247,6 +287,7 @@ priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan, spot: S
         let .Some(kind) = t.slots[slot] else { fail wrong_kind(mut r) }
         let cell = eval(p, mut r, s.values[slot])?
         let v = held_value(p, mut r, cell, kind, s.at)?
+        look_for(mut r, mut targets, v)?
         values[slot] = v
     }
     write_row(mut r, t, values, s.at)?
@@ -261,7 +302,7 @@ priv fn old_value(r: Runner, t: TablePlan, spot: Spot, slot: u64) -> hemolith.va
     row.value(slot, kind)
 }
 
-priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schema.Schema) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schema.Schema, look: bool) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
     look_up_ones(p, mut r, s.ones)?
     let turns = first_turn(p, mut r, s.body)
     let result = try numbers_found(p, mut r, s.body)
@@ -281,7 +322,7 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     }
     let_go(mut r, numbers.len() * 8)
     spend(mut r, removed.saturating_add(cleared.len()))?
-    mark_changed(mut r)
+    mark_changed(mut r, look && !s.leaves_links)
     let list = cleared.len() * std.mem.size_of<RowAt>()
     hold_other(mut r, list)?
     check_cleared(p, mut r, s, cleared)?
@@ -330,7 +371,7 @@ priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith
             fail change_refused(mut r, e, if e is .NotEmpty { .. } { schema } else { s.next }, at)
         },
     }
-    mark_changed(mut r)
+    mark_changed(mut r, false)
     for i in 0..s.again.len() { check_saved_rows(p, mut r, p.tables[s.again[i].to_u64()])? }
 }
 
