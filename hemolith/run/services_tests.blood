@@ -22,6 +22,7 @@ priv layer ToyTables: Rows, Changes {
     }
     fn get(_table: u32, _numbers: [u64], mut _batch: RowBatch) fails { ReadError } { }
     fn find(_table: u32, _ids: [std.Uuid], mut _batch: RowBatch) fails { ReadError } { }
+    fn in_order(_table: u32, _ids: IdRange, _backwards: bool, mut _batch: RowBatch) -> bool fails { ReadError } { false }
     fn number_of(_table: u32, _id: std.Uuid) -> Option<u64> fails { ReadError } { .None }
     fn range(_index: u32, _keys: KeyRange, _backwards: bool, mut _place: Place, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
     fn links(_index: u32, _target: RowAt, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }

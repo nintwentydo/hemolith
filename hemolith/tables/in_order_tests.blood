@@ -1,0 +1,291 @@
+/// Rows in order of ID: every stretch, every size of batch, and what a request sees of its own changes and of everyone else's.
+namespace hemolith.tables
+
+/// The lowest and the highest ID that a row can have.
+priv const LOWEST: std.Uuid = std.Uuid { hi: 0x7000, lo: 0x8000_0000_0000_0000 }
+priv const HIGHEST: std.Uuid = std.Uuid { hi: 0xffff_ffff_ffff_7fff, lo: 0xbfff_ffff_ffff_ffff }
+
+/// A row as this test remembers it.
+priv struct Noted { id: std.Uuid, number: u64, text: str }
+
+/// Row `i` of a table that's in no order at all. Every fifth one is saved outside its page, and is longer than a batch.
+priv fn body_of(i: u64) -> str { if i % 5 == 0 { "$i ".repeat(9_000) } else { "short $i" } }
+
+priv fn add_noted(schema: hemolith.schema.Schema, id: std.Uuid, i: u64, mut all: Vec<Noted>) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let row = row_of(schema, "T", [("body", .Text(body_of(i)))]) catch { hemolith.value.Error { .. } => fail refused("bad_test_row", 0) }
+    let number = hemolith.run.Changes.insert(number_of_table(schema, "T"), .Some(id), row)?.number
+    all.push(Noted { id, number, text: body_of(i) })
+}
+
+/// Takes row `number` away, both from the table and from what this test remembers.
+priv fn drop_noted(schema: hemolith.schema.Schema, id: std.Uuid, mut all: Vec<Noted>) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let numbers = [x.number for x in all if x.id == id]
+    assert numbers.len() == 1
+    let _ = remove(schema, "T", numbers, 1)?
+    all.retain { x => x.id != id }
+}
+
+/// Reads a stretch in batches of one size, and compares each batch with what this test remembers.
+priv fn same_stretch(schema: hemolith.schema.Schema, all: Vec<Noted>, ids: hemolith.run.IdRange, backwards: bool, most_rows: u64, most_bytes: u64) needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let want = [i for i in 0..all.len() if !(all[i].id < ids.from) && if ids.to is .Some(end) { all[i].id < end } else { true }]
+    want.sort_by { a, b => all[a].id.cmp(all[b].id) }
+    if backwards { want.reverse() }
+    let .Some(t) = schema.table_named("T") else { assert false; return }
+    let batch = hemolith.run.RowBatch.new()
+    let left = ids
+    let done: u64 = 0
+    while true {
+        batch.reset(most_rows, most_bytes)
+        let more = hemolith.run.Rows.in_order(t.number, left, backwards, mut batch)?
+        assert batch.len() <= std.num.max(most_rows, 1) && done + batch.len() <= want.len()
+        for i in 0..batch.len() {
+            let row: view Noted = all[want[done + i]]
+            assert batch.id(i) == row.id && batch.number(i) == row.number
+            assert row_text(t, row.number, batch.row(i)) == "${row.number} body=${row.text}"
+        }
+        done += batch.len()
+        assert more == (done < want.len())
+        if !more { return }
+        // It always gives at least one if there is one, and it fills up if it can.
+        assert batch.len() > 0 && (batch.len() == std.num.max(most_rows, 1) || batch.bytes.len() >= most_bytes)
+        let last = batch.id(batch.len() - 1)
+        if backwards { left.to = .Some(last) } else { left.from = std.Uuid { hi: last.hi, lo: last.lo + 1 } }
+    }
+}
+
+priv fn same_everywhere(schema: hemolith.schema.Schema, all: Vec<Noted>, near: [std.Uuid]) needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let everything = hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }
+    for backwards in [false, true] {
+        for most in 0..all.len() + 2 { for bytes in [1u64, 60, 1_000_000] { same_stretch(schema, all, everything, backwards, most, bytes)? } }
+        // An end at each of these, just before it and just after it.
+        let ends: Vec<std.Uuid> = [std.Uuid.nil(), std.Uuid { hi: std.u64.MAX, lo: std.u64.MAX }]
+        for id in near { for by in 0..3u64 { ends.push(std.Uuid { hi: id.hi, lo: id.lo - 1 + by }) } }
+        for from in ends {
+            same_stretch(schema, all, hemolith.run.IdRange { from, to: .None }, backwards, 3, 1_000_000)?
+            for to in ends { same_stretch(schema, all, hemolith.run.IdRange { from, to: .Some(to) }, backwards, 2, 1_000_000)? }
+        }
+    }
+}
+
+test "reads: rows come in order of ID from any stretch, in batches of any size, right after changes too" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let all: Vec<Noted> = []
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            provide { Tables.Stored(m) } {
+                same_everywhere(schema, all, [uid(5)])?
+                begin_now()?
+                same_everywhere(schema, all, [uid(5)])?
+                for i in 0..11u64 { add_noted(schema, uid(100 + i * 7 % 11), i, mut all)? }
+                same_everywhere(schema, all, [uid(100), uid(105), uid(110)])?
+                save_it()?
+            }
+        }
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            provide { Tables.Stored(m) } {
+                same_everywhere(schema, all, [uid(100), uid(105), uid(110)])?
+                begin_now()?
+                // Lower and higher than any row there can be, and one between two others.
+                drop_noted(schema, uid(105), mut all)?
+                add_noted(schema, HIGHEST, 20, mut all)?
+                add_noted(schema, LOWEST, 21, mut all)?
+                same_everywhere(schema, all, [uid(104), uid(106), HIGHEST, LOWEST])?
+                // The ends go, and so do three neighbours.
+                for id in [LOWEST, uid(100), uid(107), uid(108), uid(109), HIGHEST] { drop_noted(schema, id, mut all)? }
+                same_everywhere(schema, all, [uid(101), uid(106), uid(108), uid(110)])?
+                // A row that's changed stays where it is.
+                for i in 0..all.len() {
+                    if all[i].id != uid(103) && all[i].id != uid(110) { continue }
+                    all[i].text = body_of(if all[i].id == uid(103) { 30 } else { 31 })
+                    change_it(schema, "T", all[i].number, [("body", .Text(all[i].text.clone()))])?
+                }
+                add_noted(schema, uid(50), 22, mut all)?
+                same_everywhere(schema, all, [uid(50), uid(103), uid(110)])?
+                save_it()?
+            }
+        }
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            provide { Tables.Stored(m) } {
+                same_everywhere(schema, all, [uid(50), uid(103), uid(110)])?
+                begin_now()?
+                for id in [x.id for x in all] { drop_noted(schema, id, mut all)? }
+                same_everywhere(schema, all, [uid(50), uid(103)])?
+                add_noted(schema, uid(40), 23, mut all)?
+                same_everywhere(schema, all, [uid(40), uid(50)])?
+                save_it()?
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}
+
+/// The next two rows of what's left, as the ends of their IDs. Gives false after the last.
+priv fn next_two(t: u32, backwards: bool, mut left: hemolith.run.IdRange, mut seen: Vec<u64>) -> bool needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let batch = hemolith.run.RowBatch.new()
+    batch.reset(2, 1_000_000)
+    let more = hemolith.run.Rows.in_order(t, left, backwards, mut batch)?
+    for i in 0..batch.len() { seen.push(batch.id(i).lo & 0xffff) }
+    if more {
+        let last = batch.id(batch.len() - 1)
+        if backwards { left.to = .Some(last) } else { left.from = std.Uuid { hi: last.hi, lo: last.lo + 1 } }
+    }
+    more
+}
+
+test "reads: someone who's reading in order of ID sees one moment, whatever others save between two batches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let (reader, writer) = (db.open_session()?, db.open_session()?)
+        defer reader.close()
+        defer writer.close()
+        let t: u32 = 0
+        {
+            let m = writer.start()?
+            defer m.close()
+            t = number_of_table(m.schema(), "T")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 0..9u64 { let _ = put_row(m.schema(), "T", 100 + i * 4 % 9, [])? }
+                save_it()?
+            }
+        }
+        let turn: u64 = 0
+        for backwards in [false, true] {
+            let everything = hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }
+            let (before, after): (Vec<u64>, Vec<u64>) = ([], [])
+            {
+                let m = reader.start()?
+                defer m.close()
+                let left = everything
+                while true { if !(provide { Tables.Stored(m) } { next_two(t, backwards, mut left, mut before)? }) { break } }
+                left = everything
+                while true {
+                    if !(provide { Tables.Stored(m) } { next_two(t, backwards, mut left, mut after)? }) { break }
+                    stir_up(mut writer, turn)?
+                    turn += 1
+                }
+            }
+            assert after == before && before.len() >= 9
+            let now: Vec<u64> = []
+            let m = reader.start()?
+            defer m.close()
+            let left = everything
+            while true { if !(provide { Tables.Stored(m) } { next_two(t, backwards, mut left, mut now)? }) { break } }
+            assert now != before
+        }
+        assert turn >= 8
+    }
+}
+
+/// Saves a new row at each end and takes the first and the last of the old ones away.
+priv fn stir_up(mut s: Session, turn: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError } {
+    let m = s.start()?
+    defer m.close()
+    let t = number_of_table(m.schema(), "T")
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let batch = hemolith.run.RowBatch.new()
+        for backwards in [false, true] {
+            batch.reset(1, 1)
+            let _ = hemolith.run.Rows.in_order(t, hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }, backwards, mut batch)?
+            let _ = remove(m.schema(), "T", [batch.number(0)], 1)?
+        }
+        for i in 0..3u64 { let _ = put_row(m.schema(), "T", 1_000 + turn * 3 + i, [])? }
+        let _ = put_row(m.schema(), "T", 1 + turn, [])?
+        save_it()?
+    }
+}
+
+test "reads: an ID that leads nowhere, or to another row, is an error and not a row that's left out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let numbers: Vec<u64> = []
+        let t: u32 = 0
+        {
+            let m = s.start()?
+            defer m.close()
+            t = number_of_table(m.schema(), "T")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 1..=4u64 { numbers.push(put_row(m.schema(), "T", i, [])?) }
+                save_it()?
+            }
+        }
+        let tree = ids_tree(t)
+        let entry = fault("damaged_entry", tree)
+        let key = id_key(uid(3)).to_vec()
+        let cases: Vec<(Vec<u8>, Vec<u8>, hemolith.run.ReadError)> = [
+            // There's no such row, and there's one with another ID.
+            (key.clone(), number_key(99).to_vec(), fault("damaged_row", 99)),
+            (key.clone(), number_key(numbers[0]).to_vec(), fault("damaged_row", numbers[0])),
+            // Nothing that could be a row's number.
+            (key.clone(), number_key(0).to_vec(), entry.clone()),
+            (key.clone(), number_key(MOST_ROWS + 1).to_vec(), entry.clone()),
+            (key.clone(), [], entry.clone()),
+            (key.clone(), [1u8, 2, 3].to_vec(), entry.clone()),
+            (key.clone(), Vec.filled<u8>(9_000, 7), entry.clone()),
+            // Not an ID.
+            (key[..15].to_vec(), number_key(numbers[2]).to_vec(), entry.clone()),
+            (both(key, [0u8]), number_key(numbers[2]).to_vec(), entry.clone()),
+        ]
+        for (at, value, want) in move cases {
+            let is_new = at != key
+            meddle(s, tree, at, .Some(value))?
+            {
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    for backwards in [false, true] {
+                        for most in [1u64, 2, 10] {
+                            let batch = hemolith.run.RowBatch.new()
+                            let left = hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }
+                            let seen: u64 = 0
+                            let said: Option<hemolith.run.ReadError> = .None
+                            while true {
+                                batch.reset(most, 1_000)
+                                match (try hemolith.run.Rows.in_order(t, left, backwards, mut batch)) {
+                                    .Err(e) => { said = .Some(e); break },
+                                    .Ok(more) => {
+                                        seen += batch.len()
+                                        if !more { break }
+                                        let last = batch.id(batch.len() - 1)
+                                        if backwards { left.to = .Some(last) } else { left.from = std.Uuid { hi: last.hi, lo: last.lo + 1 } }
+                                    },
+                                }
+                            }
+                            let is_right = if said is .Some(e) { e == want } else { false }
+                            // It gives no row that comes after the damage.
+                            let most: u64 = if is_new { 4 } else if backwards { 1 } else { 2 }
+                            if !is_right || seen > most { dbg("$said after $seen rows, and not $want") }
+                            assert is_right && seen <= most
+                        }
+                    }
+                    // Whatever comes before the damage is fine.
+                    if !is_new {
+                        let batch = hemolith.run.RowBatch.new()
+                        batch.reset(5, 1_000)
+                        assert !hemolith.run.Rows.in_order(t, hemolith.run.IdRange { from: std.Uuid.nil(), to: .Some(uid(3)) }, false, mut batch)? && batch.len() == 2
+                    }
+                }
+            }
+            if is_new { meddle(s, tree, at, .None)? } else { meddle(s, tree, at, .Some(number_key(numbers[2]).to_vec()))? }
+        }
+        check_all_is_well(mut s)?
+    }
+}

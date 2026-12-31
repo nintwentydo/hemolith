@@ -44,6 +44,10 @@ pub service Rows {
     /// The rows with these IDs, under the same rules as [[Rows.get]].
     fn find(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError }
 
+    /// The rows whose IDs are in a stretch, in order of ID. Backwards starts at the end of it. Whoever wants more asks again for what's
+    /// left of the stretch, past the last ID in the batch.
+    fn in_order(table: u32, ids: IdRange, backwards: bool, mut batch: RowBatch) -> bool fails { ReadError }
+
     /// The number of the row with this ID, without reading the row.
     fn number_of(table: u32, id: std.Uuid) -> Option<u64> fails { ReadError }
 
@@ -333,6 +337,10 @@ pub struct NewRow { pub id: std.Uuid, pub number: u64 }
 /// no `to` is the end.
 @derive(Eq, Show)
 pub struct KeyRange { pub from: Vec<u8>, pub to: Option<Vec<u8>> }
+
+/// A stretch of IDs: from `from`, up to but not including `to`. The nil ID is the start, and no `to` is the end.
+@derive(Copy, Eq, Show)
+pub struct IdRange { pub from: std.Uuid, pub to: Option<std.Uuid> }
 
 /// Where [[Rows.range]] is up to. What's in it is up to the layer. It's empty before the first call.
 pub struct Place { pub bytes: Vec<u8> = [] }

@@ -26,7 +26,7 @@ priv fn send_watched(store: MemoryStore, watch: TablesWatch, text: str, limits: 
     }
 }
 
-priv const EVERY_OP: [TablesOp; 18] = [.Structure, .Scan, .Get, .Find, .NumberOf, .Range, .Links, .Targets, .Begin, .Earlier, .Insert, .Update, .Delete, .Restructure, .Finish, .KeepRefusal, .Settle, .Undo]
+priv const EVERY_OP: [TablesOp; 19] = [.Structure, .Scan, .Get, .Find, .InOrder, .NumberOf, .Range, .Links, .Targets, .Begin, .Earlier, .Insert, .Update, .Delete, .Restructure, .Finish, .KeepRefusal, .Settle, .Undo]
 
 test "whichever call to the storage fails, the request fails with that error and leaves nothing" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {

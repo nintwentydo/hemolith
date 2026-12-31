@@ -49,7 +49,7 @@ priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [h
     s.tables = kept
     for t in next.tables() {
         if mem_table_at(s, t.number).is_some() { continue }
-        s.tables.push(MemTable { number: t.number, rows: [], numbers: std.SecureMap.with_key(s.key) })
+        s.tables.push(MemTable { number: t.number, rows: [], numbers: std.SecureMap.with_key(s.key), by_id: mem_no_entries() })
         s.tables.sort_by { a, b => a.number.cmp(b.number) }
     }
     let (new, gone) = mem_match_indexes(mut s)

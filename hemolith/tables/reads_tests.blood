@@ -16,6 +16,14 @@ priv fn read_it_all(schema: hemolith.schema.Schema) needs { hemolith.run.Rows } 
     assert !hemolith.run.Rows.scan(c, .None, mut rows)?
     assert [rows.number(i) for i in 0..rows.len()] == all
 
+    for backwards in [false, true] {
+        rows.reset(MANY + 1, 10_000_000)
+        assert !hemolith.run.Rows.in_order(c, hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }, backwards, mut rows)?
+        let by_id = [rows.number(i) for i in 0..rows.len()]
+        if backwards { by_id.reverse() }
+        assert by_id == all
+    }
+
     let .Some(t) = schema.table_named("C") else { assert false; return }
     let in_order = all.clone()
     in_order.sort_by { a, b => mixed_up(a).cmp(mixed_up(b)) }
