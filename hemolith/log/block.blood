@@ -8,7 +8,7 @@ priv const HEADER: u64 = 64
 /// How many bytes of records fit in one block.
 priv const ROOM: u64 = BLOCK - HEADER
 /// "HMLG" when the bytes are read in order.
-priv const MAGIC: u32 = 0x474c_4d48
+pub const MAGIC: u32 = 0x474c_4d48
 priv const VERSION: u16 = 1
 
 @derive(Copy, Eq)

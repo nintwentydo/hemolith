@@ -63,7 +63,7 @@ Three things do show through:
 | `change` | Changing rows, and reading them |
 | `delete` | Deleting rows, and reading them |
 | `structure` | Changing the structure of a database, such as making and dropping tables |
-| `export` | Kept for exports, which aren't there yet |
+| `export` | Nothing yet. [Exports](server.md#an-export) are only made by a command on the server's own computer, and that needs no login. |
 
 - The first four are for one table (`"table": "Shipment"`) or for all of them (`"all_tables": true`). All of them includes tables made later.
 - There are no permissions on single fields or rows. If an app's customers should only see their own orders, that's for the app to look after.

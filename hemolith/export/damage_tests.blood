@@ -1,0 +1,258 @@
+/// Exports that were damaged on the way. The quick check has to find all of it.
+namespace hemolith.export
+
+/// Makes an export to damage, and gives its files.
+priv fn to_damage(seed: u64) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error, Error, std.sys.IoError } {
+    random_database("/db", seed, 40)?
+    let _ = export_it("/db", "/out")?
+    assert code_of(try quick_check("/out")) == "ok"
+    [(file.clone(), std.sys.Fs.read("/out/$file")?) for file in files_of("/out")?]
+}
+
+/// Puts other bytes in a file, checks that the quick check notices, and puts the old ones back.
+priv fn must_notice(file: str, now: [u8], before: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.bytes.eq(now, before) { return }
+    std.sys.Fs.write("/out/$file", now.to_vec())?
+    let said = code_of(try quick_check("/out"))
+    if said != "export_damaged" && !(file == MANIFEST && said == "export_too_new") { let _ = dbg((file.clone(), said.clone(), now.len, before.len)); assert false }
+    std.sys.Fs.write("/out/$file", before.to_vec())?
+}
+
+test "damage: one bit anywhere, a cut, or a line more or less is always found" (seed: u64) {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let files = to_damage(seed)?
+        let d = Dice { state: seed }
+        for (file, bytes) in files {
+            // Every byte of the small ones by the end of the eight seeds, and plenty of the others.
+            let times: u64 = if file == MANIFEST { 400 } else { 60 }
+            for _ in 0..times {
+                if bytes.is_empty() { break }
+                let now = bytes.clone()
+                let at = d.pick(now.len())
+                now[at] = now[at] ^ (1u8 << d.pick(8).to_u8())
+                must_notice(file, now, bytes)?
+                must_notice(file, bytes[..at], bytes)?
+            }
+            must_notice(file, [], bytes)?
+            let longer = bytes.clone()
+            longer.push('\n')
+            must_notice(file, longer, bytes)?
+            // One of its own lines again, at the end.
+            let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+            let again = bytes.clone()
+            again.push_bytes(bytes[..std.num.min(end + 1, bytes.len())])
+            must_notice(file, again, bytes)?
+            must_notice(file, with_lines_swapped(bytes), bytes)?
+        }
+        assert code_of(try quick_check("/out")) == "ok"
+    }
+}
+
+/// The first two lines the other way round, so that nothing's gone and nothing's new.
+priv fn with_lines_swapped(bytes: Vec<u8>) -> Vec<u8> {
+    let first = std.bytes.find_byte(bytes, 0, bytes.len(), '\n') + 1
+    if first >= bytes.len() { return bytes.clone() }
+    let second = std.bytes.find_byte(bytes, first, bytes.len(), '\n') + 1
+    if second > bytes.len() { return bytes.clone() }
+    let out = bytes[first..second].to_vec()
+    out.push_bytes(bytes[..first])
+    out.push_bytes(bytes[second..])
+    out
+}
+
+test "damage: a file that's gone, swapped with another, or not a file at all" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let files = to_damage(3)?
+        for i in 0..files.len() {
+            let (file, bytes) = files[i]
+            std.sys.Fs.remove("/out/$file")?
+            assert code_of(try quick_check("/out")) == if file == MANIFEST { "export_unfinished" } else { "export_damaged" }
+            std.sys.Fs.create_dir("/out/$file")?
+            assert code_of(try quick_check("/out")) == "export_damaged"
+            std.sys.Fs.remove_tree("/out/$file")?
+            std.sys.Fs.write("/out/$file", bytes)?
+            for j in 0..i {
+                let (other, there) = files[j]
+                if bytes == there { continue }
+                std.sys.Fs.write("/out/$file", there)?
+                std.sys.Fs.write("/out/$other", bytes)?
+                assert code_of(try quick_check("/out")) == "export_damaged"
+                std.sys.Fs.write("/out/$file", bytes)?
+                std.sys.Fs.write("/out/$other", there)?
+            }
+        }
+        assert code_of(try quick_check("/out")) == "ok"
+        assert code_of(try quick_check("/nowhere")) == "no_export"
+        // Something else in the folder isn't anything to do with us.
+        std.sys.Fs.write("/out/notes.txt", [1, 2, 3])?
+        assert code_of(try quick_check("/out")) == "ok"
+    }
+}
+
+/// Loads the export in /out into /new, makes a change there, and says whether comparing the two notices.
+priv fn after(change: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, Error, std.sys.IoError } {
+    let _ = load("/out", "/new", small(), MEMORY)?
+    let db = hemolith.tables.open("/new", small())?
+    let said = {
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        if !change.is_empty() { must(mut s, change)? }
+        let m = s.start()?
+        defer m.close()
+        try compare(m, "/out")
+    }
+    // The full check has to come to the same, or it isn't comparing them.
+    let full = {
+        let db = hemolith.tables.open("/new", small())?
+        defer db.close()
+        try check_loaded(db, "/out")
+    }
+    assert code_of(full) == (if said is .Err(e) { e.code() } else { "ok" })
+    std.sys.Fs.remove_tree("/new")?
+    if said is .Err(e) { return e.code() }
+    "ok"
+}
+
+test "damage: comparing finds a single value, row, rule or ID that differs" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        random_database("/db", 5, 40)?
+        let _ = export_it("/db", "/out")?
+        assert after("")? == "ok"
+        let changes: [str; 15] = [
+            "update Place set y = 7 where name = 'made here'",
+            "update Person set up = null, nick = 'x' where code = 'made here too'",
+            "update Person set nick = '' where code = 'made here too'",
+            "delete from Place where name = 'made here'",
+            "insert into Empty set a = 1",
+            "insert into Empty set id = '01890000-0000-7000-8000-000000000001', a = 1; delete from Empty where a = 1",
+            "alter table Place alter column x set default 1",
+            "alter table Place drop constraint spot",
+            "alter table Place rename column y to z",
+            "alter table Place add column w int optional",
+            "drop index named",
+            "alter table Kinds drop check (n2 > 0)",
+            "create index on Empty (a)",
+            "create table More (a int)",
+            "drop table Empty",
+        ]
+        for change in changes { if after(change)? != "export_different" { let _ = dbg(change.clone()); assert false } }
+    }
+}
+
+test "damage: a full check compares the database that it made with the export" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        small_export()?
+        assert code_of(try full_check("/out", "/work", small(), MEMORY)) == "ok"
+        // One letter changes once the rows are loaded, when the last file is about to be read for the second time. Only comparing can notice.
+        let change: Act = .Change { path: "/out/$PEOPLE", from: "\"two\"", to: "\"twa\"" }
+        provide { Interrupted(Moment { step: "open /out/$USED_WRITE_IDS", act: change, fails: .None, done: "/done", nth: 2 }) } {
+            assert code_of(try full_check("/out", "/work", small(), MEMORY)) == "export_different"
+        }
+        assert std.sys.Fs.exists("/done")? && !std.sys.Fs.exists("/work")?
+    }
+}
+
+/// Takes a whole tree out of a database, behind the back of everything above the store.
+priv fn lose_a_tree(folder: str, tree: u64) needs { std.sys.Fs, hemolith.direct.Disk } fails { hemolith.store.Error } {
+    let store = hemolith.store.open<hemolith.store.Error>(folder, small().store) { mut _w, _s, _r => }?
+    defer store.close()
+    let s = store.open_session()?
+    defer s.close()
+    let w = s.begin()?
+    let done = try w.drop_tree(s, tree)
+    if done is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish_without_log(s)?
+}
+
+test "damage: a full check looks at the trees of the database that it made, and not only at what comes out" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        small_export()?
+        let _ = load("/out", "/new", small(), MEMORY)?
+        // The tree that finds people by their ID. Every row still comes out the same without it.
+        lose_a_tree("/new", 4 << 32 | 1)?
+        let db = hemolith.tables.open("/new", small())?
+        defer db.close()
+        {
+            let s = db.open_session()?
+            defer s.close()
+            let m = s.start()?
+            defer m.close()
+            assert code_of(try compare(m, "/out")) == "ok"
+        }
+        assert code_of(try check_loaded(db, "/out")) == "export_different"
+    }
+}
+
+/// What the full check says about a loaded database with these files, once one byte of `data` has changed.
+priv fn after_a_byte(files: Vec<(str, Vec<u8>)>, at: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { std.sys.IoError } {
+    // All of them, because opening a database changes more than one.
+    for (name, bytes) in files {
+        let now = bytes.clone()
+        if name == "data" { now[at] ^= 1 }
+        std.sys.Fs.write("/new/$name", now)?
+    }
+    match move (try hemolith.tables.open("/new", small())) {
+        .Err(_) => "",
+        .Ok(db) => {
+            let done = try check_loaded(db, "/out")
+            db.close()
+            match done { .Err(e) => e.why, .Ok(_) => "" }
+        },
+    }
+}
+
+test "damage: a full check looks at the files of the database that it made" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        random_database("/db", 3, 100)?
+        let _ = export_it("/db", "/out")?
+        let _ = load("/out", "/new", small(), MEMORY)?
+        let files = [(f.name.clone(), std.sys.Fs.read("/new/${f.name}")?) for f in std.sys.Fs.list("/new")?]
+        let blocks = std.sys.Fs.read("/new/data")?.len() / 4_096
+        let found: u64 = 0
+        for block in 0..std.num.min(blocks, 60) {
+            if after_a_byte(files, block * 4_096 + 100)?.starts_with("The files of the database it made are wrong") { found += 1 }
+        }
+        assert found > 3
+    }
+}
+
+test "damage: comparing finds a database that knows something else about old IDs" {
+    // Not `Random.Fixed`, because that would give every database the same key.
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        small_export()?
+        let _ = come_and_go("/db")?
+        let _ = export_it("/db", "/first")?
+        let _ = load("/first", "/second", small(), MEMORY)?
+        let _ = come_and_go("/second")?
+        let _ = export_it("/second", "/out3")?
+        let there = open_manifest("/out3")?
+        // The second one's own key, and the first one's.
+        assert there.id_keys.len() == 2 && there.id_limit > 1 && there.id_keys[0].key != there.id_keys[1].key
+        let _ = load("/out3", "/third", small(), MEMORY)?
+        let db = hemolith.tables.open("/third", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let floor = floor_in(there)?
+        for n in 0u64..8 {
+            let other = there.clone()
+            match n {
+                1 => other.id_limit += 1,
+                2 => other.id_keys[1].stopped += 1,
+                3 => other.id_keys[1].key = "0a".repeat(16),
+                4 => other.id_keys[0].key = "0a".repeat(16),
+                5 => other.id_keys.truncate(1),
+                6 => other.write_id_floor = .Some(std.Uuid.v7_from(floor.hi >> 16, 1, 0).text()),
+                // The new database would give the number of an old table to a new one.
+                7 => other.next_number += 1_000,
+                _ => {},
+            }
+            std.sys.Fs.write("/out3/$MANIFEST", other.to_bytes())?
+            let said = code_of(try { compare(m, "/out3")?; quick_check("/out3")? })
+            if said != (if n == 0 { "ok" } else { "export_different" }) { let _ = dbg((n, said)); assert false }
+        }
+    }
+}

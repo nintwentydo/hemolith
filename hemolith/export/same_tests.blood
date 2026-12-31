@@ -1,0 +1,54 @@
+/// Whether two structures mean the same. The code that prints one can't be trusted to notice what it leaves out itself.
+namespace hemolith.export
+
+priv const COUNTED: str = "create type Size as enum ('s', 'm');
+create table A (name text, note text optional default 'x', size Size default 's', mood enum ('a', 'b') default 'a', n int default 1, at timestamp default now(), d decimal(2), named by name, constraint one unique (name, n), unique (note), constraint few check (n < 10));
+create index first on A (note, n desc);
+create table L (a references A on delete cascade, b references A on delete cascade, from a to b);
+create table K (a references A, b references A, between a and b inverse friends);
+create table M (up references A inverse downs optional on delete set null, any references A | L);
+"
+
+priv fn structure_of(text: str) -> hemolith.schema.Schema fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    let request = hemolith.query.parse_structure(bytes) catch { e => fail refused(STRUCTURE, e.line, e.message) }
+    provide { std.sys.Clock.Fixed } { make_schema(request, bytes)? }
+}
+
+test "same: every part of a structure counts" {
+    let before = structure_of(COUNTED)?
+    assert what_differs(before, structure_of(COUNTED)?) is .None
+    let changes: [(str, str)] = [
+        ("('s', 'm')", "('s', 'l')"), ("('s', 'm')", "('s', 'm', 'l')"), ("('s', 'm')", "('s', 'sm')"), ("name text", "name text optional"), ("decimal(2)", "float"),
+        ("text optional default 'x'", "text optional"), ("text optional default 'x'", "text optional default 'X'"), ("Size default 's'", "Size default 'm'"), ("Size default 's'", "Size"),
+        ("('a', 'b')", "('b', 'a')"), ("('a', 'b') default 'a'", "('a', 'b') default 'b'"), ("int default 1", "int default 2"), ("timestamp default now()", "timestamp"),
+        ("decimal(2)", "decimal(3)"), ("named by name, ", ""), ("named by name", "named by n"), ("constraint one unique", "unique"), ("constraint one unique (name, n), ", ""), ("(name, n)", "(n, name)"),
+        ("unique (note), ", ""), ("constraint few check", "check"), ("n < 10", "n < 11"), (", constraint few check (n < 10)", ""), ("create index first on A (note, n desc);", ""), ("index first on", "index on"),
+        ("(note, n desc)", "(note, n)"), ("(note, n desc)", "(n desc, note)"), ("a references A on delete cascade", "a references A"), (", from a to b", ""), ("from a to b", "from b to a"),
+        ("from a to b", "between a and b"), (" inverse friends", ""), ("inverse friends", "inverse pals"), (" inverse downs", ""), ("inverse downs", "inverse below"), (" on delete set null", ""),
+        ("references A | L", "references A"), ("references A | L", "references A | K"), ("create table L (", "create table L (more int, "), ("create table K", "create table KK"),
+        ("a references A, b references A", "b references A, a references A"),
+    ]
+    let is_fine = true
+    for (from, to) in changes {
+        assert COUNTED.contains(from)
+        match (try structure_of(COUNTED.replace(from, to))) {
+            .Ok(after) => if what_differs(before, after) is .None || what_differs(after, before) is .None { let _ = dbg((from.clone(), to.clone())); is_fine = false },
+            .Err(e) => { let _ = dbg((from.clone(), to.clone(), "$e")); is_fine = false },
+        }
+    }
+    assert is_fine
+}
+
+test "same: texts with spaces in them don't run together" {
+    let one = structure_of("create table T (a enum ('x y', 'z'))")?
+    assert what_differs(one, structure_of("create table T (a enum ('x', 'y z'))")?) == .Some("'a' in T")
+}
+
+test "same: the order of rules doesn't count, and the place that differs is named" {
+    let one = structure_of("create table T (a int, b int, check (a < b), check (a > 1), unique (b, a), unique (a))")?
+    let two = structure_of("create table T (a int unique check (a > 1), b int, unique (b, a), check (a < b))")?
+    assert what_differs(one, two) is .None
+    assert what_differs(one, structure_of("create table T (a int unique check (a > 1), b int, unique (b, a), check (a <= b))")?) == .Some("a rule of T")
+    assert what_differs(one, structure_of("create table T (a int unique check (a > 1), b int optional, unique (b, a), check (a < b))")?) == .Some("'b' in T")
+}
