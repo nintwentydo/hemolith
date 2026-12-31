@@ -54,6 +54,9 @@ struct List { priv first: u32, priv last: u32, priv len: u64 }
 @derive(Copy)
 struct Reads { priv open: bool, priv under_way: u64, priv since: u64 }
 
+/// Has lines of memory to itself, because every miss and `put` writes here, and every hit reads what comes after it in a
+/// `Cache`. When they shared a line, hits took up to a sixth longer while another thread was putting pages.
+@align(128)
 struct Books {
     priv frames: Vec<Entry>,
     priv lists: [List; 6],

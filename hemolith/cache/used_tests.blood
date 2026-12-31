@@ -255,3 +255,9 @@ test "a planted mistake is noticed: TryRetired" { provide { std.sys.MemFs } {
     // And so it does with one on each page as it's replaced, which needs 16 frames.
     assert frames_with_looks(.TryRetired, 4, 2, 1000, file)? > 40
 } }
+
+test "what a miss writes shares no line of memory with what a hit reads" {
+    // Nothing else notices if this goes wrong, except that hits get slower while other threads put pages.
+    assert std.mem.align_of<Books>() == 128
+    assert std.mem.size_of<std.sync.Mutex<Books>>() % 128 == 0
+}
