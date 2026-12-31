@@ -3,10 +3,12 @@
 It reads each request whole, looks up what should go wrong with it, and only then talks to the server. So it
 always knows which requests the server had all of, and what the server said to them.
 
-A check marks each request with a number: a parameter called `tag`. `plan(tag, faults)` gives one fault for the first
+A check marks each request with a number: a parameter called `tag`. A request to `/manage` has no parameters, so its tag is
+`managed_by(user)`, and each user can only have one of those at a time. `plan(tag, faults)` gives one fault for the first
 copy of that request, one for the second, and so on. Copies past the end of the plan go through untouched.
 """
 
+import base64
 import json
 import re
 import select
@@ -68,6 +70,12 @@ class Seen:
     reached: bool = False       # The server had all of it.
     reply: bytes | None = None  # What the server said, if it said all of it.
     took: float | None = None   # How long after `at` that was, in seconds.
+    given: bytes = b""          # What the client was sent.
+
+    @property
+    def what(self):
+        """The same for every copy of one request, and for nothing else."""
+        return self.body if self.path == "/manage" else self.tag
 
 
 @dataclass
@@ -93,6 +101,16 @@ def refusal(status, code, *more, settled=False, maybe_done=False):
 def header(head, name):
     found = re.search(rb"\r\n" + name + rb":[ \t]*([^\r\n]*?)[ \t]*(?=\r\n)", head, re.I)
     return found[1].decode("latin-1") if found else None
+
+
+def user_in(head):
+    """Who sent a request, from its login."""
+    name = base64.b64decode((header(head, b"Authorization") or "Basic ").split(" ")[1]).split(b":")[0].decode()
+    return name.replace("%3A", ":").replace("%25", "%")
+
+
+def managed_by(user):
+    return "manage", user
 
 
 def length_of(data):
@@ -137,7 +155,7 @@ class Proxy:
         # A fourth part that's true means that it stays open after that, like a server that skips the rest of the request.
         self.arrivals = deque()
         self.mixed_up = 0           # How many requests went out as part of the one before.
-        self.waiting, self.busy, self.letting_through = [], 0, True
+        self.waiting, self.busy, self.handling, self.letting_through = [], 0, 0, True
         self.open_now, self.connections, self.problems = {}, 0, []
         self.listener, self.port, self.closed = None, 0, False
         self.listen()
@@ -188,7 +206,8 @@ class Proxy:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                     # Its own thread is still reading it, so only a dup'd close would wait. Unblock that thread instead.
                     with self.lock:
-                        self.open_now[sock] = "reset"
+                        if sock in self.open_now:
+                            self.open_now[sock] = "reset"
                 sock.shutdown(socket.SHUT_RD if reset else socket.SHUT_RDWR)
             except OSError:
                 pass
@@ -205,6 +224,18 @@ class Proxy:
             self.letting_through = False
             if not self.lock.wait_for(lambda: self.busy == 0, timeout):
                 raise SystemExit("The proxy is still waiting for the server")
+
+    def wait_for_copies(self, tag, number, timeout=20):
+        """Waits until that many copies of a request have been read."""
+        until = time.monotonic() + timeout
+        while len(self.copies_of(tag)) < number and time.monotonic() < until:
+            time.sleep(0.001)
+
+    def wait_for_all(self, timeout=40):
+        """Waits until every request has been dealt with, even one that's late and that nobody waits for any more."""
+        with self.lock:
+            if not self.lock.wait_for(lambda: self.handling == 0, timeout):
+                raise SystemExit("The proxy is still busy with a request")
 
     def go_on(self):
         with self.lock:
@@ -294,9 +325,11 @@ class Proxy:
         except Exception as e:      # A mistake in the proxy has to fail the check, not look like a cut.
             self.problems.append(repr(e))
         finally:
+            # In this order, because close_idle takes a connection that's off the list for one that has ended. A client that sends
+            # something in between loses it, and no plan says so.
+            end(sock, reset)
             with self.lock:
                 self.open_now.pop(sock, None)
-            end(sock, reset)
 
     def read_a_few(self, sock, most):
         """Up to `most` bytes, or fewer if the client leaves. It gives back the first piece or so, which has the headers."""
@@ -331,16 +364,28 @@ class Proxy:
             asked = json.loads(body)
         except ValueError:
             asked = {}
-        tag = (asked.get("parameters") or {}).get("tag")
+        path = head.split(b" ")[1].decode("latin-1")
+        tag = managed_by(user_in(head)) if path == "/manage" else (asked.get("parameters") or {}).get("tag")
+        with self.lock:
+            self.handling += 1
+        try:
+            return self.spoil(*self.noted(sock, whole, head, body, asked, path, tag, number))
+        finally:
+            with self.lock:
+                self.handling -= 1
+                self.lock.notify_all()
+
+    def noted(self, sock, whole, head, body, asked, path, tag, number):
+        """Writes down that a request came, and finds out what has to go wrong with it."""
         with self.lock:
             copy = self.copies[tag]
             self.copies[tag] += 1
             plan = self.plans.get(tag, ())
             fault = plan[copy] if copy < len(plan) else PASS
-            seen = Seen(tag, copy, head.split(b" ")[1].decode("latin-1"), header(head, b"Hemolith-Request"), asked.get("write_id"),
+            seen = Seen(tag, copy, path, header(head, b"Hemolith-Request"), asked.get("write_id"),
                         body, fault, time.monotonic(), number, len(whole))
             self.seen.append(seen)
-        return self.spoil(sock, fault, seen, whole)
+        return sock, fault, seen, whole
 
     def spoil(self, sock, fault, seen, whole):
         kind, page = fault.kind, named(fault.page, seen.name if fault.names else None)
@@ -348,55 +393,60 @@ class Proxy:
             self.server(seen, whole[:fault.at], len(whole))
             return False, fault.reset
         if kind == "page" and not fault.reaches:
-            return self.say(sock, page)
+            return self.say(sock, seen, page)
         if kind == "late":
             time.sleep(fault.ms / 1000)
         if kind == "old":
             with self.lock:
-                others = [r for t, r in self.old if t != seen.tag]
+                others = [r for t, r in self.old if t != seen.what]
             if others and not fault.reaches:
                 other = others[fault.at % len(others)]
-                return self.say(sock, other if fault.names else unnamed(other))
+                return self.say(sock, seen, other if fault.names else unnamed(other))
         reply = self.server(seen, whole, len(whole))
         if reply is None:
             return False, fault.reset
         if length_of(reply) is None:        # The server ended it partway, so that's what went wrong with this one.
-            sock.sendall(reply)
+            self.give(sock, seen, reply)
             return False, fault.reset
-        reply = reply if fault.names else unnamed(reply)
+        whole_reply, reply = reply, reply if fault.names else unnamed(reply)
         with self.lock:
-            others = [r for t, r in self.old if t != seen.tag]
-            self.old.append((seen.tag, reply))
+            others = [r for t, r in self.old if t != seen.what]
+            # Nobody could tell that an old reply with no name isn't for this list, so managing.py always wants the name.
+            self.old.append((seen.what, whole_reply if seen.path == "/manage" else reply))
         if kind == "drop":
             select.select([sock], [], [], 30)       # Until the client leaves, or says something.
             return False, fault.reset
         if kind == "cut_reply":
-            sock.sendall(reply[:fault.at])
+            self.give(sock, seen, reply[:fault.at])
             return False, fault.reset
         if kind == "slow":
-            sock.sendall(reply[:fault.at])
+            self.give(sock, seen, reply[:fault.at])
             time.sleep(fault.ms / 1000)
-            return self.say(sock, reply[fault.at:])
+            return self.say(sock, seen, reply[fault.at:])
         if kind == "short":
-            return self.say(sock, shortened(reply, fault.at))
+            return self.say(sock, seen, shortened(reply, fault.at))
         if kind == "twice":
-            return self.say(sock, reply + reply)
+            return self.say(sock, seen, reply + reply)
         if kind == "leftover":
-            return self.say(sock, reply + (others[fault.at % len(others)] if others else reply))
+            return self.say(sock, seen, reply + (others[fault.at % len(others)] if others else reply))
         if kind == "old" and others:
             other = others[fault.at % len(others)]
-            return self.say(sock, other if fault.names else unnamed(other))
+            return self.say(sock, seen, other if fault.names else unnamed(other))
         if kind in ("longer", "unended"):
-            sock.sendall(in_cut_http(reply, kind == "unended"))
+            self.give(sock, seen, in_cut_http(reply, kind == "unended"))
             return False, fault.reset
         if kind == "page":
-            return self.say(sock, page)
+            return self.say(sock, seen, page)
         if kind == "swap":
             reply = self.swapped(reply, fault.ms)
-        return self.say(sock, reply)
+        return self.say(sock, seen, reply)
 
-    def say(self, sock, reply):
-        sock.sendall(reply)
+    def give(self, sock, seen, data):
+        seen.given += data
+        sock.sendall(data)
+
+    def say(self, sock, seen, reply):
+        self.give(sock, seen, reply)
         # A page that isn't a whole reply can only mean something if the connection ends.
         try:
             whole = length_of(reply)

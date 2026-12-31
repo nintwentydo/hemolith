@@ -126,7 +126,7 @@ priv fn seen_name(q: Asked, number: u32) -> str {
 @cold
 priv fn out_of_sight(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop {
     let why = if q.may_restructure { "that this request hasn't made yet" } else { "that this login can't use" }
-    refuse(mut c, .UnknownTable, at, "'${said(q, at)}' leads to a table $why.")
+    refuse(mut c, .UnknownTable, at, "${quoted(q, at)} leads to a table $why.")
 }
 
 // --- Who may do what ---
