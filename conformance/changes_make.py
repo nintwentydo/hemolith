@@ -10,8 +10,7 @@ from .reference import structure_text as s
 from .reference import text as t
 from .reference.database import Database
 from .reference.errors import Refused
-from .shape import Shape, is_change, join
-from .to_sql import shape as bare
+from .shape import Shape, bare, is_change, join
 
 # Every kind of change, and whether it looks at the rows that are there. Each has to work at least once and be refused at least
 # once, and one that looks at rows has to be refused because of them.

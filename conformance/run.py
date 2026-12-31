@@ -15,7 +15,7 @@ if __package__ in (None, ""):
 
 from conformance import after  # noqa: E402
 from conformance.compare import Loose, difference, key, problem, show  # noqa: E402
-from conformance.reader import BadQuestion, Codes, Label, Reader, add_tables, known_readings  # noqa: E402
+from conformance.reader import BadQuestion, Codes, Label, Reader, known_readings  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -55,7 +55,7 @@ class Expected:
     def follow(self, step, actual):
         """Applies --- after. New rows take their IDs from the dump, if one there matches them."""
         after.follow([line for sign, line, _, _ in step.after or () if sign == "table"], self.schema, self.tables, self.used,
-                     self.labels, lambda: add_tables(self.schema, step.ask))
+                     self.labels, step.ask)
         before = {name: set(rows) for name, rows in self.tables.items()}
         for sign, table, label, given in step.after or ():
             if sign in "-~":
@@ -202,6 +202,8 @@ def check_reply(step, reply, expected, codes):
                     map(str, map(key_of, step.blockers))):
                 wanted = ", ".join(f"{b['table']}.{b['field']} {b['count']}" for b in step.blockers)
                 raise Wrong(f"The blockers should be {wanted}, and they are {json.dumps(found)}.")
+        if step.misfits == {} and error.get("misfits") is not None:
+            raise Wrong(f"No row is to blame, so the reply shouldn't have misfits. It has {json.dumps(error['misfits'])}.")
         if step.misfits and key_of(relabel(step.misfits, expected.labels)) != key_of(error.get("misfits")):
             raise Wrong(f"The rows that don't fit should be {json.dumps(relabel(step.misfits, expected.labels))}, and they are "
                         f"{json.dumps(error.get('misfits'))}.")

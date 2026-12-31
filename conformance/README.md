@@ -71,12 +71,13 @@ It skips these, and prints how many there were and which kinds of change were in
 - **A request that's refused for its words**, such as an unknown field. Postgres has its own rules for those.
 - **A change that Postgres has nothing like**: ways back, `named by`, the ends of a link, and the names of enum types. They change no rows. The rest of the request still runs.
 - **A default that doesn't fit its new type.** Postgres would round it.
-- **Arithmetic that Hemolith refuses.** Postgres rounds, or gives another error.
+- **Arithmetic that Hemolith refuses.** Postgres rounds, carries on with more digits, or gives another error.
 - **A refused read, update, insert or delete**, unless Postgres refuses it for the same reason. It can check a plain insert, and a delete that a link blocks. If it gives another reason that a row can be refused for, both can be right, so that's skipped. Any other error from Postgres counts as a difference.
+- **Two names that only differ in their capitals.** Postgres gets every name in small letters.
 - **An insert with a whole number that's too big for an `int`**, into a decimal or a float field. Postgres takes it.
 - **An ID that a deleted row had.** Postgres lets another row use it.
 - **A missing row, or a blocked delete, behind a reference to several tables.** There's no foreign key to notice.
-- **`set on delete` on a reference to several tables.** There's no foreign key to follow it. A delete that gets as far as one of these references copies the reference's rows, so it doesn't check what the delete does.
+- **`set on delete` on a reference to several tables.** There's no foreign key to follow it. If one of these references could be in a delete's way, even one with no rows, the delete is copied from the reference. So a `set on delete` earlier in that request counts as skipped too, whatever it's on.
 - **A link that's only right once the request ends.** Postgres looks at its links before it changes a table, and the reference can't say what the rows are halfway.
 
 ## Adding a question

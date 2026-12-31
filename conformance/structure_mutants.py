@@ -126,6 +126,8 @@ MISTAKES = [
      "            if isinstance(row[f.name], Unfit):\n                unfit.setdefault(min(v[f.name].change for _, v in rows if isinstance(v[f.name], Unfit)), []).append(id)\n"),
     ("the first change that made a field required is to blame", S, "work.owing.required[f.made] = work.owing.change, table.name, f.name", "work.owing.required.setdefault(f.made, (work.owing.change, table.name, f.name))"),
     ("a new field is judged by the change that added it", S, "max(owing.added[f.made], owing.required.get(f.made, (0,)))", "owing.added[f.made]"),
+    ("values that don't fit are about the table whose name sorts first", S, "    for table in tables.values():\n        ask_values(work, table, owing)\n",
+     "    for table in sorted(tables.values(), key=lambda table: table.name):\n        ask_values(work, table, owing)\n"),
     ("the field that was made first goes before the earliest change that needs a value", S, "min(empty, key=lambda found: found[0])", "empty[0]"),
     ("asking again for a required field takes the blame", S, "            if was.optional:\n", "            if True:\n"),
     ("a link doesn't come back with its table", S, "return value.was if value.was and value.was.table in new.tables else value", "return value"),

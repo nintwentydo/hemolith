@@ -20,7 +20,7 @@ from conformance import changes, generate, mutants, structure_mutants
 from conformance.changes import Checks, Different, Tally, as_question, cuts
 from conformance.changes_case import NEXT, Asked, Case, Made, Outcome, ask, opened, said
 from conformance.changes_make import KINDS, NEVER_WORKS, Maker
-from conformance.changes_sql import SAYS, SEVERAL_TABLES, WORDS, Notes, Refusal, Side, Waits, refusal
+from conformance.changes_sql import ALIKE, COPIED, SAYS, SEVERAL_TABLES, WORDS, Notes, Refusal, Side, Waits, refusal
 from conformance.databases import Postgres, SqlError
 from conformance.reader import Codes, Reader
 from conformance.reference import text as t
@@ -213,7 +213,8 @@ class Comparing(unittest.TestCase):
                 ("unique_clash", "unique_clash", found, True, True), ("unique_clash", "check_failed", found, True, False),
                 ("unique_clash", "check_failed", found, False, False), ("unique_clash", "check_failed", None, False, True),
                 ("unknown_field", "bad_rule", None, True, True), ("unknown_field", "check_failed", None, True, False),
-                ("loses_data", "not_empty", None, True, False), ("loses_data", "not_empty", None, False, False)]:
+                ("loses_data", "not_empty", None, True, False), ("loses_data", "not_empty", None, False, False),
+                ("does_not_fit", "unique_clash", None, False, False), ("does_not_fit", "loses_data", None, False, False)]:      # a default
             with self.subTest(ours, theirs=theirs, misfits=bool(misfits), ends_in_change=ends_in_change):
                 got = {"error": {"code": theirs, "message": "", **({"misfits": misfits} if misfits else {})}}
                 asked = Asked(ours, misfits=misfits)
@@ -240,18 +241,46 @@ class Comparing(unittest.TestCase):
         self.assertEqual(checks.codes.needed, {("odd", "does_not_fit"): 1})
 
     def test_a_check_that_makes_no_sense_can_go_again(self):
-        """By itself it's refused, and in a list that drops it again nobody ever reads it."""
+        """By itself it's refused, and in a list that drops it again nobody ever reads it. The same goes for one that a later change gives
+        a field to read."""
         schema = "create table Trip (shop references Trip optional, n int); create table Note (src references Trip, dst references Trip, between src and dst inverse friends)"
-        for check, code in (("friends >= bytes 'ff'", "many_rows"), ("shop", "whole_row"), ("shop = shop", "same_both_sides")):
+        for check, code in (("friends >= bytes 'ff'", "many_rows"), ("shop", "whole_row"), ("shop = shop", "same_both_sides"), ("n = null", "use_is_null"),
+                            ("nothing > 1", "unknown_field"), ("n > 'a'", "type_mismatch"), ("n + true > 1", "type_mismatch")):
             for add in f"alter table Trip add check ({check})", f"alter table Trip add column c int optional check ({check})":
                 made, checks = case(f"{add}, drop check ({check})", schema=schema, rows={}), Checks()
                 with self.subTest(add):
                     self.assertEqual(checks.play(case(add, schema=schema, rows={}))[0].code, code)
                     self.assertIsNone(checks.check(made)[0][0].code)
+        self.assertIsNone(Checks().check(case("alter table Trip add check (m > 1), add column m int", schema=schema, rows={}))[0][0].code)
+
+    def test_only_a_check_can_come_right_like_that(self):
+        """Anything else that's wrong with the change stays wrong, whatever becomes of the check."""
+        schema = "create table Item (n int, s enum('a', 'b'), check (n > 0), check (s = 'a')); alter table Item add constraint k check (n < 9)"
+        first, rest = (tuple(t.parse(part)) for part in schema.split(";"))
+        for change, fine in [("alter table Item add check (n = null)", True), ("alter table Item add constraint j check (n = null)", True), ("alter table Item add constraint k check (n = null)", False),
+                             ("alter table Item add column m int optional check (m = null)", True), ("alter table Item add column n int optional check (n = null)", False),
+                             ("create table New (n int check (n = null), check (m > 1))", True), ("create table Item (n int check (n = null))", False),
+                             ("alter table Item drop column n", False), ("alter table Item alter column s drop value 'a'", False), ("alter table Item drop constraint j", False),
+                             ("alter table Item alter column s type enum('b', 'a')", None), ("alter table Item alter column n type decimal(1)", None)]:
+            db = opened(Shape.of((*first, *rest)), {"Item": []})
+            code = ask(db, t.parse(change), {}).code
+            with self.subTest(change):
+                self.assertEqual(None if code is None else changes.only_a_check(db, t.parse(change)[0], code, {}), fine, code)
+
+    def test_a_zero_is_the_same_with_a_minus(self):
+        """The reference drops the check, so the second model has to as well."""
+        schema = "create table Item (size float)"
+        for zero in ("0", "0.0", "0e0", "0.00E5"):
+            for one, two in ((zero, f"-{zero}"), (f"-{zero}", zero)):
+                for named in ("", "constraint k "):
+                    made = case(f"alter table Item add {named}check (size > {one})", f"alter table Item drop {'constraint k' if named else f'check (size > {two})'}", schema=schema, rows={})
+                    self.assertEqual([one.code for one in Checks().check(made)[0]], [None, None], (one, two))
+        apart = Checks().check(case("alter table Item add check (size > 1.0)", "alter table Item drop check (size > 1.00)", "alter table Item drop check (size > -1.0)", schema=schema, rows={}))[0]
+        self.assertEqual([one.code for one in apart], [None, "unknown_rule", "unknown_rule"])
 
     def test_the_rows_in_a_refusal_have_to_be_the_same(self):
         asked = Asked("check_failed", misfits={"table": "Item", "count": 1, "first": [generate.row_id(1)]})
-        for wrong in (None, {**asked.misfits, "count": 2}, {**asked.misfits, "first": []}, {**asked.misfits, "pairs": []}):
+        for wrong in (None, {**asked.misfits, "count": 2}, {**asked.misfits, "count": True}, {**asked.misfits, "count": 1.0}, {**asked.misfits, "first": []}, {**asked.misfits, "pairs": []}):
             got = {"error": {"code": "check_failed", "message": "", **({"misfits": wrong} if wrong else {})}}
             self.assertRaises(Different, Checks().compare_reply, asked, got, True)
 
@@ -352,12 +381,50 @@ class WithPostgres(unittest.TestCase):
             with self.subTest(change):
                 self.assertEqual(side.absent, {} if at is None else {at: SEVERAL_TABLES})
 
+    def test_a_delete_rule_is_not_checked_by_a_copied_delete(self):
+        """An empty table with a reference to several is enough for the delete to be copied. Then Postgres didn't follow p's rule."""
+        second, first = generate.row_id(2), generate.row_id(1)
+        for more, rule, skipped in [("; create table E (q references T | U)", {0: COPIED}, ""), ("", {}, "")]:
+            made = case("alter table D alter column p set on delete cascade; delete from T where n = 1", schema=f"create table T (n int); create table U (n int); create table D (p references T){more}",
+                        rows={"T": [{"id": first, "n": 1}], "U": [], "D": [{"id": second, "p": first}]})
+            side, _ = self.side({"select": []})
+            side.compare_rows = lambda *_: None
+            with self.subTest(more):
+                self.assertEqual(side.compare(made, Checks().play(made)), [Outcome(skipped, rule)])
+
+    def test_a_new_name_with_other_capitals(self):
+        """Postgres gets every name in small letters, so there it's no change. Two names that only differ in capitals can't go there at all."""
+        for change, wanted in [("alter table Item rename column n to N", ["", ""]), ("alter table Item rename to ITEM", ["", ""]), ("alter table Item rename column n to m", ["", ""]),
+                               ("alter table Item add column N int optional", [ALIKE, ALIKE]), ("create table ITEM (n int)", [ALIKE, ALIKE]),
+                               ("alter table Item add column N int optional, drop column N", [ALIKE, ""]), ("alter table Item add column ID int optional", [ALIKE, ALIKE])]:
+            side, sent = self.side({"select": []})
+            side.compare_rows = lambda *_: None
+            made = case(change, "create table Last (n int)", schema="create table Item (n int)", rows={"Item": [{"id": generate.row_id(1), "n": 1}]})
+            with self.subTest(change):
+                self.assertEqual([one.skipped for one in side.compare(made, Checks().check(made)[0])], wanted)
+                self.assertEqual(any("rename" in sql for sql in sent), change.endswith("to m"))
+        side, sent = self.side()
+        self.assertEqual({one.skipped for one in side.compare(case("create table Last (n int)", schema="create table Item (n int, N int)", rows={}), [None])}, {ALIKE})
+        self.assertEqual(sent, [])
+
+    def test_a_number_too_big_for_hemolith_is_skipped(self):
+        """Postgres can work out more digits, so it says the check is false in a row that Hemolith can't work out."""
+        shape = Shape.of(t.parse("create table Item (d decimal(2), n int, check (d * d - 1 < 0), check (n * n < 0), check (d < 0))"))
+        table = shape.tables["Item"]
+        for check, big, raised in [(0, ["x"], Skip), (0, [], Refusal), (1, ["x"], Refusal), (2, ["x"], Refusal)]:
+            side, sent = self.side()
+            side.column = lambda sql: sent.append(sql) or (big if "abs(" in sql else ["x"])
+            with self.subTest(check, big=big):
+                self.assertRaises(raised, side.look_check, shape, table, table.checks[check])
+                self.assertEqual(sum("abs(" in sql for sql in sent), check == 0)
+
     def test_only_the_right_error_counts_as_the_same_refusal(self):
         """A mistake in what's sent to Postgres is an error too, and it says nothing about the rows."""
         rows = {"Item": [{"id": generate.row_id(1), "n": 1}]}
         for insert, says, wanted in [
                 ("n = 2, m = 1", 'null value in column "k" of relation "Item" violates not-null constraint', None),
                 ("n = 2, m = 1", 'duplicate key value violates unique constraint "Item_pkey"', "two reasons"),
+                ("n = 2, m = 1", 'new row for relation "Item" violates check constraint "rule 0"', "two reasons"),
                 ("n = 2, m = 1", 'column "size" does not exist', "needs a look"), ("n = 2, m = 1", "Postgres didn't reply within 30 seconds.", "needs a look")]:
             side, _ = self.side({"insert into": SqlError(says)})
             made = case(f"alter table Item add column m int default 7, add column k int default 1, alter column k drop default; insert into Item set {insert}",
@@ -374,11 +441,12 @@ class WithPostgres(unittest.TestCase):
 
     def test_what_postgres_says_about_a_row(self):
         for text, codes in [('duplicate key value violates unique constraint "x"', {"unique_clash"}), ('could not create unique index "x"', {"unique_clash"}),
-                            ('new row for relation "Item" violates check constraint "x"', {"check_failed", "bad_value"}),
+                            ('new row for relation "Item" violates check constraint "rule 0"', {"check_failed"}),
+                            ('new row for relation "Item" violates check constraint "choices of s"', {"bad_value"}),
                             ('insert or update on table "Trip" violates foreign key constraint "x"', {"missing_row"}),
                             ('update or delete on table "Item" violates foreign key constraint "x" on table "Trip"', {"delete_blocked"})]:
             self.assertEqual({*refusal(SqlError(text)).codes}, codes, text)
-        for text in ('relation "Item" does not exist', 'syntax error at or near "null"', "current transaction is aborted, commands ignored until end of transaction block",
+        for text in ('new row for relation "Item" violates check constraint "x"', 'relation "Item" does not exist', 'syntax error at or near "null"', "current transaction is aborted, commands ignored until end of transaction block",
                      'column "n" is of type bigint but expression is of type text', "The psql session stopped."):
             self.assertIsInstance(refusal(SqlError(text)), SqlError, text)
         self.assertLessEqual(SAYS.keys(), changes.RUNNING)
@@ -405,9 +473,28 @@ class WithPostgres(unittest.TestCase):
                 side.look(shape, list(shape.tables.values()), notes)
                 self.assertEqual(len(asked), sum(map(bool, ages)))
 
+    def test_two_checks_that_say_the_same_are_kept_apart(self):
+        """Each one keeps the time it was first asked for, because that decides which table comes first."""
+        both = "alter table T add constraint keep check (n > 1); alter table U add check (n > 1); alter table T "
+        for text, times, order in [(both + "add constraint tmp check (n > 1), drop constraint tmp", {0: [1], 1: [2]}, "TU"), (both + "add constraint tmp check (n > 1), drop constraint keep", {0: [3], 1: [2]}, "UT"),
+                                   (both + "add constraint tmp check (n > 1), drop check (n > 1)", {0: [3], 1: [2]}, "UT"), (both + "alter column n type decimal(1)", {0: [1], 1: [2]}, "TU"),
+                                   ("alter table T alter column x rename value 'a' to 'a'; alter table U add check (n > 1); alter table T add check (x = y)", {0: [0, 2], 1: [1]}, "UT"),
+                                   ("alter table T alter column x rename value 'a' to 'c'; alter table U add check (n > 1); alter table T add check (x != y)", {0: [1, 3], 1: [2]}, "TTU")]:
+            side, _ = self.side({"select": []})
+            schema = "create table T (n int{}); create table U (n int)".format(", x enum('a', 'b'), y enum('a', 'b'), check (x > y)" if " x " in text else "")
+            shape, notes, asked = Shape.of(t.parse(schema)), Notes(), []
+            for i, change in enumerate(atoms(t.parse(text)), 1):
+                side.carry_out(shape, shape := shape.after(change), change, i, notes)
+            with self.subTest(text):
+                self.assertEqual(notes.checks, times)
+                side.look_check = lambda shape, table, check: asked.append(table.name)
+                side.look(shape, list(shape.tables.values()), notes)
+                self.assertEqual("".join(asked), order)
+
     def test_a_check_between_two_enums_is_asked_again(self):
         """Taking a choice away or renaming it moves the others, unless both fields use the same type."""
         for text, asked in [("alter table T alter column x drop value 'a'", 1), ("alter table T alter column x rename value 'a' to 'c'", 1), ("alter table T alter column x type enum('b')", 1),
+                            ("alter table T alter column x rename value 'a' to 'a'", 0),
                             ("alter table T alter column x add value 'c'", 0), ("alter table T alter column x type enum('a', 'b', 'c')", 0),
                             ("alter table T alter column z drop value 'a'", 0), ("alter type S drop value 'a'", 1)]:
             side, _ = self.side({"select": []})
@@ -416,7 +503,7 @@ class WithPostgres(unittest.TestCase):
             change = t.parse(text)[0]
             side.carry_out(before, before.after(change), change, 1, notes)
             with self.subTest(text):
-                self.assertEqual(len(notes.checks), asked)
+                self.assertEqual(sum(map(bool, notes.checks[0])), asked)
 
     def test_a_request_runs_again_without_unique_rules_if_one_has_to_wait(self):
         """Postgres won't change a table while it still has to look at one of its rules. Without them, it gets them at the end."""

@@ -13,18 +13,20 @@ from .changes_case import STATIC, Case, Outcome, ask, by_rows, opened, said, use
 from .databases import SqlError, columns_of, decode, quoted
 from .reference import structure_text as s
 from .reference import text as t
-from .shape import Shape, atoms, is_change, write
-from .to_sql import Disagree, Scope, Skip, Sql, Translator, shape as bare, translate
+from .shape import Shape, atoms, bare, is_change, write
+from .to_sql import Disagree, Scope, Skip, Sql, Translator, translate
 
 MOST_DECIMAL = 2**96 - 1
 WORDS = "Hemolith refuses it for its words, and Postgres has other rules for those"
 NOTHING_THERE = "Postgres has nothing like it, and it changes no rows"
 SEVERAL_TABLES = "Postgres has no reference to several tables, so nothing there follows its delete rule"
+COPIED = "a reference to several tables was in reach, so the delete was copied, and Postgres followed no delete rule"
+ALIKE = "two names only differ in their capitals, and Postgres gets every name in small letters"
 # How Postgres words each reason to refuse a row, by our code for it. Any other error means that changes_sql.py sent something wrong.
 SAYS = {"unique_clash": ("duplicate key value violates unique constraint", "could not create unique index"),
-        "check_failed": ("violates check constraint",), "needs_value": ("violates not-null constraint",),
+        "check_failed": ('violates check constraint "rule ',), "needs_value": ("violates not-null constraint",),
         "missing_row": ("insert or update on table",), "delete_blocked": ("update or delete on table",),
-        "bad_value": ("violates check constraint", "invalid input syntax for type", "out of range", "numeric field overflow")}
+        "bad_value": ('violates check constraint "choices of ', "invalid input syntax for type", "out of range", "numeric field overflow")}
 # What Postgres can't be asked about, because it keeps no names for them.
 ABSENT = {"set inverse", "drop inverse", "add named by", "drop named by"}
 
@@ -42,6 +44,11 @@ def refusal(error):
     return Refusal(*codes) if codes else error
 
 
+def alike(shape):
+    """Whether Postgres couldn't tell two of the names apart."""
+    return any(len(set(map(quoted, names))) < len(names) for names in (shape.tables, *(["id", *table.fields] for table in shape.tables.values())))
+
+
 class Waits(Exception):
     """A unique rule has to wait for the end of the request, and Postgres can't change the table until it's looked at it."""
 
@@ -52,6 +59,7 @@ class Side:
     def __init__(self, checks):
         self.checks, self.engine, self.number = checks, checks.engine, 0
         self.reads, self.waiting = Counter(), None
+        self.absent, self.delete_rules = {}, []     # for one request: changes nobody could be asked about, and the ones that set a delete rule
         self.late = False       # whether this request keeps its unique rules out of Postgres until it ends
 
     def send(self, sql):
@@ -83,6 +91,8 @@ class Side:
 
     def compare(self, case, asked):
         shape, rows, outcomes = Shape.of(case.tables), case.rows, []
+        if alike(shape):
+            return [Outcome(ALIKE)] * len(asked)
         self.open(shape, rows)
         for i, (request, one) in enumerate(zip(case.requests, asked), 1):
             try:
@@ -99,6 +109,8 @@ class Side:
                 for tree in filter(is_change, request):
                     shape = shape.after(tree)
             rows = one.dump
+            if alike(shape):
+                return outcomes + [Outcome(ALIKE)] * (len(asked) - i)
             if outcomes[-1].skipped and one.code is None:
                 self.open(shape, rows)
         return outcomes
@@ -145,7 +157,7 @@ class Side:
             return Outcome("Hemolith refuses arithmetic that Postgres rounds, or gives another error for")
         if one.code == "does_not_fit" and one.misfits is None:
             return Outcome("a default doesn't fit, and Postgres would round it")
-        self.db, self.absent, place = opened(shape, rows), {}, 0
+        self.db, self.absent, self.delete_rules, place = opened(shape, rows), {}, [], 0
         self.send("begin")
         self.send("set constraints all deferred")
         if self.late:
@@ -337,6 +349,7 @@ class Side:
         if any(len(targets) > 1 and reached & set(targets) for _, _, targets in links):
             if after.code:
                 raise Skip("Postgres has no reference to several tables, so nothing blocks the delete")
+            self.absent |= dict.fromkeys(self.delete_rules, COPIED)
             return self.patch(shape, before, after.dump)
         ids = [row[0] for row in found.answer.rows.first()]
         if ids:
@@ -399,12 +412,12 @@ class Side:
                 for name in names:
                     self.alter(table, f"alter column {name} set not null")
             if word == "enum":
-                self.alter(table, f"add check ({names[0]} in ({', '.join(map(self.engine.literal, details))}))")
+                self.alter(table, f"add constraint {quoted(f'choices of {f}')} check ({names[0]} in ({', '.join(map(self.engine.literal, details))}))")
             if word == "row" and len(details) == 1:
                 rule = {"restrict": "no action"}.get(table.on_delete[f], table.on_delete[f])
                 self.alter(table, f"add foreign key ({names[0]}) references {quoted(details[0])} on delete {rule} deferrable initially deferred")
-        for check in table.checks:
-            self.alter(table, f"add check ({self.condition(shape, table, check)})")
+        for n, check in enumerate(table.checks):
+            self.alter(table, f'add constraint "rule {n}" check ({self.condition(shape, table, check)})')
         if not self.late:
             self.add_uniques(table)
         for _, fields, down in table.indexes:
@@ -460,6 +473,8 @@ class Side:
         steps = [shape]
         for change in changes:
             steps.append(steps[-1].after(change))
+        if any(map(alike, steps)):
+            raise Skip(ALIKE)
         self.losing(steps, changes)
         last, started = steps[-1], {table.made: table for table in shape.tables.values()}
         touched = {table.made for a, b in zip(steps, steps[1:]) for table in b.tables.values() if self.differs(a, table)}
@@ -469,6 +484,8 @@ class Side:
         for i, change in enumerate(changes, 1):
             if not self.carry_out(steps[i - 1], steps[i], change, i, notes):
                 self.absent[place + i - 1] = NOTHING_THERE
+            if isinstance(change, s.Alter) and change.edits[0].what == "set on delete":
+                self.delete_rules.append(place + i - 1)
         for (number, f), places in notes.deletes.items():
             if any(table.made == number and len(table.fields[f][1]) > 1 for table in last.tables.values()):
                 self.absent |= {place + i - 1: SEVERAL_TABLES for i in places}
@@ -525,7 +542,7 @@ class Side:
             return isinstance(change, (t.CreateIndex, s.DropIndex))
         e, table = change.edits[0], before.tables[change.table]
         new = after.tables[e.to if e.what == "rename to" else change.table]
-        key, ages = (table.made, e.name), notes.ages.setdefault(table.made, [0] * len(table.uniques))
+        key, ages, asked = (table.made, e.name), notes.ages.setdefault(table.made, [0] * len(table.uniques)), notes.asked(table)
 
         def build_again(touched):
             ages[:] = [i if touched(names) else age for names, age in zip(table.uniques, ages, strict=True)]
@@ -535,7 +552,7 @@ class Side:
                 for column in self.add_column(after, new, f):
                     self.alter(table, f"add column {column}")
                 notes.added[table.made, f] = i
-                notes.checks += [(table.made, bare(check)) for check, _ in e.value.checks]
+                asked += [notes.next() for _ in e.value.checks]
                 if e.value.unique:
                     ages.append(i)
             case "drop column":
@@ -546,12 +563,13 @@ class Side:
                 self.rename_table(after, table, new)
             case "rename column" if e.to != e.name:
                 for (old, _), (now, _) in zip(columns_of(e.name, table.fields[e.name]), columns_of(e.to, table.fields[e.name])):
-                    self.alter(table, f"rename column {quoted(old)} to {quoted(now)}")
+                    if quoted(old) != quoted(now):
+                        self.alter(table, f"rename column {quoted(old)} to {quoted(now)}")
                 notes.rename(table.made, e.name, e.to)
             case "type":
                 self.convert(after, table, new, e.name, i, notes)
                 if self.written_again(table, new, e.name):      # Otherwise no value changes, so no unique rule has to look again.
-                    notes.checks += [(table.made, bare(check)) for check in table.checks if e.name in self.words(check)]
+                    notes.ask(table, lambda check: e.name in self.words(check))
                     build_again(lambda names: e.name in names)
                 elif table.fields[e.name][0] == "enum" and set(table.fields[e.name][1]) - set(new.fields[e.name][1]):
                     self.ask_between(table, e.name, notes)
@@ -570,15 +588,12 @@ class Side:
             case "drop unique":
                 del ages[next(n for n, names in enumerate(table.uniques) if sorted(names) == sorted(e.names))]
             case "add check":
-                notes.checks.append((table.made, bare(e.value)))
+                asked.append(notes.next())
             case "drop constraint" if (rule := table.names[e.name])[0] in table.uniques:
                 del ages[[n for n, names in enumerate(table.uniques) if names == rule[0]][rule[1]]]     # A list can have the same one twice.
             case "drop check" | "drop constraint":
-                rule = table.made, bare(e.value) if e.value else table.names[e.name][0]
-                if rule in notes.checks:        # Another one that says the same still has to be asked.
-                    notes.checks.remove(rule)
-                if rule[1] not in map(bare, new.checks):
-                    notes.checks = [found for found in notes.checks if found != rule]
+                rule, before = (bare(e.value), 0) if e.value else table.names[e.name]
+                del asked[[n for n, check in enumerate(table.checks) if bare(check) == rule][before]]
             case "add ends" | "drop ends" if e.value.both_ways:
                 build_again(lambda names: {e.value.a, e.value.b} <= set(names))
         if e.what in ("add ends", "drop ends"):
@@ -596,7 +611,7 @@ class Side:
                 self.send(f"update {quoted(table.name)} set {', '.join(f'{c} = null' for c in columns)} where {there}")
 
     def rename_table(self, after, table, new):
-        if new.name != table.name:
+        if quoted(new.name) != quoted(table.name):
             self.alter(table, f"rename to {quoted(new.name)}")
         for other in after.tables.values():
             for f, kind in other.fields.items():
@@ -617,7 +632,7 @@ class Side:
 
     def choices(self, table, new, f, e, i, notes):
         word, column = self.engine.literal, quoted(f)
-        if e.what != "add value":
+        if e.what != "add value" and e.to != e.choice:
             self.ask_between(table, f, notes)
         value = f"case when {column} = {word(e.choice)} then {word(e.to)} else {column} end" if e.what == "rename value" else column
         fits = f"{column} <> {word(e.choice)}" if e.what == "drop value" else "true"
@@ -673,7 +688,7 @@ class Side:
         use the same type and change together."""
         own = table.enums.get(f)
         others = {x for x, (word, _) in table.fields.items() if x != f and word == "enum" and (own is None or table.enums.get(x) != own)}
-        notes.checks += [(table.made, bare(check)) for check in table.checks if f in self.words(check) and others & set(self.words(check))]
+        notes.ask(table, lambda check: f in self.words(check) and others & set(self.words(check)))
 
     @staticmethod
     def words(check):
@@ -715,14 +730,10 @@ class Side:
                  for n, (names, age) in enumerate(zip(table.uniques, notes.ages[number], strict=True)) if age]
         for *_, table, names in sorted(rules, key=lambda rule: rule[:3]):
             self.look_unique(table, names)
-        asked = {}
-        for number, wanted in notes.checks:
-            found = [check for check in made[number].checks if wanted == bare(check)] if number in made else []
-            if found:
-                asked.setdefault(number, []).extend(found)
-        for number, wanted in asked.items():
-            for check in made[number].checks:
-                if check in wanted:
+        asked = [(min(filter(None, times)), number) for number, times in notes.checks.items() if number in made and any(times)]
+        for _, number in sorted(asked):
+            for check, time in zip(made[number].checks, notes.checks[number], strict=True):
+                if time:
                     self.look_check(shape, made[number], check)
 
     def missing(self, table, f, notes):
@@ -739,15 +750,27 @@ class Side:
             self.refuse("unique_clash", table, rows)
 
     def look_check(self, shape, table, check):
+        """Postgres's decimals have far more digits. So it can say a check is false where Hemolith says the number is too big, and those
+        are two different answers (see `clear-no-first`)."""
+        unsure = Skip("Postgres can't say which rows have arithmetic that's too big")
         self.send("savepoint checking")
         try:
-            wrong = self.column(f"select id from {quoted(table.name)} where ({self.condition(shape, table, check)}) is false")
+            false = f"select id from {quoted(table.name)} where ({self.condition(shape, table, check)}) is false"
+            wrong, big = self.column(false), self.too_big(shape, table, check)
+            if wrong and big and self.column(f"{false} and ({' or '.join(big)})"):
+                raise unsure
         except SqlError as error:
             if not re.search("out of range|overflow|underflow", str(error)):
                 raise
-            raise Skip("Postgres can't say which rows have arithmetic that's too big") from None
+            raise unsure from None
         if wrong:
             self.refuse("check_failed", table, wrong)
+
+    def too_big(self, shape, table, check):
+        """When each step of a check's arithmetic is too big for a decimal, as SQL."""
+        steps = [replace(x, rest=x.rest[:n]) for x in generate.nodes(check) if isinstance(x, t.Arithmetic) for n in range(1, len(x.rest) + 1)]
+        values = [Translator(shape.tables, {}, "postgres").value(step, self.scope(table)) for step in steps]
+        return [f"abs({value.code}) * 1{'0' * (value.places or 0)} > {MOST_DECIMAL}" for value in values if value.kind == "decimal"]
 
     @staticmethod
     def refuse(code, table, found):
@@ -763,7 +786,19 @@ class Notes:
         self.unfits = {}        # field to the rows it lost a value in, each with the change that took it, and what a link pointed at
         self.deletes = {}       # reference to the changes that set its delete rule
         self.ages = {}          # table's number to the change that made each of its unique rules, or 0 for one that was there
-        self.checks = []        # (table's number, a check)
+        self.checks = {}        # table's number to when each of its checks was first asked for, or 0 for one that doesn't have to be
+        self.count = 0
+
+    def next(self):
+        self.count += 1
+        return self.count
+
+    def asked(self, table):
+        return self.checks.setdefault(table.made, [0] * len(table.checks))
+
+    def ask(self, table, wanted):
+        """Notes the checks that `wanted` picks. One that's asked for twice keeps its first place."""
+        self.asked(table)[:] = [time or (self.next() if wanted(check) else 0) for check, time in zip(table.checks, self.asked(table), strict=True)]
 
     def parts(self):
         return self.added, self.required, self.unfits, self.deletes

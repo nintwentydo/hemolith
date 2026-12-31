@@ -11,7 +11,7 @@ import json
 import random
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -21,7 +21,7 @@ from conformance import generate  # noqa: E402  This has to come first, because 
 from conformance.changes_case import RUNNING, STATIC, Outcome, ask, by_rows, facts, opened, said, used, what_differs  # noqa: E402
 from conformance.changes_make import KINDS, NEVER_WORKS, Maker  # noqa: E402
 from conformance.changes_sql import NOTHING_THERE, Side  # noqa: E402
-from conformance.compare import difference  # noqa: E402
+from conformance.compare import difference, key  # noqa: E402
 from conformance.databases import SqlError  # noqa: E402
 from conformance.generate import Different, blockers_fit, columns, in_the_way, loose, nodes, saved, show_answer, shrink  # noqa: E402
 from conformance.reader import BadQuestion, Codes  # noqa: E402
@@ -127,7 +127,7 @@ class Checks(generate.Checks):
                         raise Different(f"{where} it changes {changed} rows, not {one.changed}.")
                 elif last.code is None and one.code != "converted_twice":
                     raise Different(f"{where} each one works, and together they give {one.code}.")
-                elif one.code is None and last.code not in RUNNING and not can_come_right(part, last.code):
+                elif one.code is None and last.code not in RUNNING and not can_come_right(part, last.code) and not only_a_check(db, part, last.code, case.params):
                     raise Different(f"{where} one of them gives {last.code}, and together they work.")
             if one.code is None:
                 for tree in filter(is_change, request):
@@ -158,8 +158,8 @@ class Checks(generate.Checks):
         return outcomes
 
     def compare_reply(self, asked, got, ends_in_change):
-        """One request's reply. If a list of changes is refused because of its rows, there's only one right reason, whatever comes after
-        it. Two mistakes in the words of a request can come in any order, and so can two reasons to refuse one row."""
+        """One request's reply. If a list of changes is refused because of its rows or a default, there's only one right reason, whatever
+        comes after it. Two mistakes in the words of a request can come in any order, and so can two reasons to refuse one row."""
         shown = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
         code = str(error.get("code")) if "error" in got else None
@@ -176,13 +176,14 @@ class Checks(generate.Checks):
             if asked.code in meanings:
                 if in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
                     raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {shown}")
-                if error.get("misfits") != asked.misfits:
+                if key("", error.get("misfits")) != key("", asked.misfits):
                     raise Different(f"The rows that don't fit should be {json.dumps(asked.misfits)}, and the program gives {shown}")
                 if code != asked.code and len(meanings) > 1:
                     self.codes.needed[code, asked.code] += 1
                 return Outcome()
             words = asked.code in STATIC and set(meanings) & STATIC
-            rows = not ends_in_change and not by_rows(asked.code, asked.misfits) and asked.code not in STATIC and set(meanings) - STATIC
+            by_list = by_rows(asked.code, asked.misfits) or asked.code == "does_not_fit"        # Without misfits, it's a default that doesn't fit.
+            rows = not ends_in_change and not by_list and asked.code not in STATIC and set(meanings) - STATIC
             if not words and not rows or rows == {"delete_blocked"} and not blockers_fit(error.get("blockers")):
                 raise Different(f"The reference gives {asked.code}, and the program gives {shown}")
             return Outcome(other=(asked.code, code))
@@ -198,17 +199,33 @@ class Checks(generate.Checks):
 
 def can_come_right(change, code):
     """Whether a longer list can put right what a change is refused for by itself. Whether a structure is allowed is only asked at the
-    end, and so is what its checks say."""
+    end. For what its checks say, see `only_a_check`."""
     what = change.edits[0].what if isinstance(change, s.Alter) else change.edit.what if isinstance(change, s.AlterType) else type(change).__name__
     made = "Create", "add column", "type"
-    if what in ("add check", "add column", "Create") and code in ("many_rows", "whole_row", "same_both_sides"):
-        return True         # Only a check can give these, and a later change might drop it.
     return what in {"table_in_use": ("DropTable",), "type_in_use": ("DropType",), "unknown_table": made,
                     "bad_rule": (*made, "drop column", "drop value", "add unique", "add check", "CreateIndex"),
                     "bad_ends": (*made, "add ends", "set optional"), "one_end_unique": (*made, "add ends", "add unique"),
                     "end_inverse": (*made, "add ends", "set inverse"), "bad_field_option": (*made, "drop optional", "set on delete"),
-                    "duplicate_name": (*made, "add ends", "set inverse", "rename to")}.get(code, ()) or \
-        code in ("unknown_field", "type_mismatch", "bad_value") and what in ("add check", "add column", "type", "Create", "add value", "drop value", "rename value")
+                    "duplicate_name": (*made, "add ends", "set inverse", "rename to")}.get(code, ())
+
+
+def only_a_check(db, change, code, params):
+    """Whether a check is all that's in the way of a change. Checks are read once a list ends, and by then a later change might have
+    dropped this one, or changed what it's about. So it asks again with no checks in `db`, which nobody needs any more, and with one
+    that's always true in the change. Finding a field or a choice in a check is different: that's refused straight away."""
+    if code in ("field_in_use", "choice_in_check"):
+        return False
+    for table in db.state.schema.tables.values():
+        table.checks.clear()
+
+    def without(tree):
+        return replace(tree, checks=(), **({"fields": tuple(map(without, tree.fields))} if isinstance(tree, t.Create) else {}))
+    if isinstance(change, t.Create):
+        change = without(change)
+    elif isinstance(change, s.Alter) and change.edits[0].what in ("add column", "add check"):
+        e = change.edits[0]
+        change = replace(change, edits=(replace(e, value=without(e.value) if e.what == "add column" else t.Literal(0, 0, "boolean", True)),))
+    return ask(db, (change,), params).code is None
 
 
 def cuts(case):

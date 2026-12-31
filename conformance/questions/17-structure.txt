@@ -2227,6 +2227,40 @@ alter type Status drop value 'f'
 --- changed 0
 --- after
 
+=== A choice goes that two tables have in their rows
+why: Neither a in Zoo nor a in Ant fits any more. Zoo was made first, so the refusal is about its rows. That's so even if the request names Ant and not Zoo, or gives Zoo a new name. Without Zoo's a, it's about Ant.
+reading: enum-types, first-problem
+--- schema
+create type Kind as enum ('a', 'b');
+create table Zoo (n int, k Kind);
+create table Ant (n int, k Kind)
+--- rows
+table Zoo n k
+z1 [1, "a"]
+z2 [2, "b"]
+z3 [3, "a"]
+table Ant n k
+a1 [1, "a"]
+--- ask
+alter type Kind drop value 'a'
+--- refuse does_not_fit
+misfits Zoo 2 @z1 @z3
+--- ask
+alter table Ant add column m int optional;
+alter type Kind drop value 'a'
+--- refuse does_not_fit
+misfits Zoo 2 @z1 @z3
+--- ask
+alter type Kind drop value 'a';
+alter table Zoo rename to Bee
+--- refuse does_not_fit
+misfits Bee 2 @z1 @z3
+--- ask
+update Zoo set k = 'b' where true;
+alter type Kind drop value 'a'
+--- refuse does_not_fit
+misfits Ant 1 @a1
+
 === Making, renaming and dropping an enum type
 why: A new table and a new field can use the type in the same request. After it's renamed, only the new name works. It can go once nothing uses it.
 reading: enum-types
@@ -5124,9 +5158,11 @@ x [1, "2.00"]
 --- ask
 alter table Item drop column n, alter column d type int
 --- refuse does_not_fit
+misfits none
 --- ask
 alter table Item alter column d type int
 --- refuse does_not_fit
+misfits none
 --- ask
 update Item set d = 1.5 where n = 1
 --- changed 1

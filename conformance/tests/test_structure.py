@@ -108,6 +108,29 @@ class After(unittest.TestCase):
         self.fails(ask + "+ table A\n+ table B (n int)\n+ B {\"n\": 1}\n", "should have a new row")
         self.fails(ask + "+ table A\n", "shouldn't be there")
 
+    def test_a_new_table_beside_a_new_type_and_a_new_name(self):
+        """Only A leaves its fields to the request, so nothing else in there matters."""
+        ask = "create type S as enum ('a'); create table A (n int); create table B (s S)\n--- changed 0\n--- after\n+ table A\n"
+        self.assertEqual(outcome(START + ask + "+ table B (s enum('a'))\n"), "")
+        self.fails(ask + "+ table B\n", "doesn't give the fields of B")
+        ask = "create table A (n int); create table B (s int); alter table B rename to C; create table B (s text)\n--- changed 0\n--- after\n+ table A\n+ table C (s int)\n"
+        for line in ("+ table B (s text)\n", "+ table B\n"):
+            self.assertEqual(outcome(START + ask + line), "")
+        ask = "create table A (n int); drop table A; create table A (s text); insert into A set s = 'x'\n--- changed 1\n--- after\n+ table A\n"
+        self.assertEqual(outcome(START + ask + '+ A {"s": "x"}\n'), "")
+        self.fails(ask + '+ A {"n": 1}\n', "a field it doesn't have")
+
+    def test_a_rule_and_its_field_can_go_before_a_new_table(self):
+        """--- after doesn't list the rules, so nothing can be read into them. What can block a delete comes from the changes."""
+        start = START.replace("c int,", "c int{},").replace("--- ask\n", "--- ask\nalter table Item drop {}, drop column c with data\n--- changed 0\n--- after\n~ table Item (n int, at references Shop | Item optional)\n--- ask\n")
+        new = "create table New (n int, up references Shop)\n--- changed 0\n--- after\n+ table New\n"
+        for rule, drop in ((" unique", "unique (c)"), (" check (c > 0)", "check (c > 0)")):
+            for more, said in (("", ""), ("--- ask\ndelete from Shop where true\n--- refuse delete_blocked\nblocked by Item.at 1\n", ""),
+                               ("--- ask\ndelete from Shop where true\n--- refuse delete_blocked\nblocked by New.n 1\n", "no such reference")):
+                with self.subTest(rule, more=more):
+                    found = outcome(start.format(rule, drop) + new + more)
+                    self.assertIn(said, found) if said else self.assertEqual(found, "")
+
     def test_a_read_between_two_lists_keeps_them_apart(self):
         """The reader follows the changes to see what can block the delete. A field can change type once in each list."""
         change = "alter table Shop alter column n type decimal(1); {} alter table Shop alter column n type int; delete from Shop where true\n--- refuse "
@@ -134,6 +157,12 @@ class After(unittest.TestCase):
         self.fails(ask + "misfits Item 1 @y+@x", "don't fit should be")
         self.fails(ask + "misfits Item 1 @nope", "no row with the label")
         self.fails(ask + "misfits 1 @y", "use mentions, blocked by or misfits")
+        self.fails(ask + "misfits none", "No row is to blame")
+        self.fails(ask + "misfits none\nmisfits Item 1 @y", "use mentions, blocked by or misfits")
+        default = START.replace("n int, c int", "n int, c decimal(1) default 0.5").replace(", 5, ", ', "5.0", ').replace(", 6, ", ', "6.0", ') + "alter table Item alter column c type int\n--- refuse does_not_fit\nmisfits none"
+        self.assertEqual(outcome(default), "")
+        found = {"table": "Item", "count": 1, "first": [START]}
+        self.assertIn("No row is to blame", outcome(default, Reference(lambda m, r: {"error": {**r["error"], "misfits": found}} if "error" in r else r)))
         self.fails(ask + "misfits Item 1 @y", "they are null", Reference(lambda m, r: {"error": {"code": "does_not_fit"}} if "error" in r else r))
 
 

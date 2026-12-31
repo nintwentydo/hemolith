@@ -32,7 +32,7 @@ class Step:
     code: str | None = None
     mentions: list = field(default_factory=list)
     blockers: list = field(default_factory=list)
-    misfits: dict | None = None
+    misfits: dict | None = None         # empty if the reply mustn't have any
     changed: int | None = None
     after: list | None = None
     sql: dict = field(default_factory=dict)
@@ -442,6 +442,8 @@ class Reader:
             misfits = re.fullmatch(r"misfits (\w+) (\d{1,9})((?: \S+)*)", line, re.ASCII)
             if line.startswith("mentions "):
                 step.mentions.append(line[9:].strip())
+            elif line == "misfits none" and step.misfits is None:
+                step.misfits = {}
             elif misfits and step.misfits is None:
                 step.misfits = after.read_misfits(misfits[1], int(misfits[2]), misfits[3].split(), unlabel)
             elif blocked:
@@ -454,15 +456,17 @@ class Reader:
             raise BadQuestion(f"Only --- refuse delete_blocked can have blocked by, and this is {code}.")
 
     def check_blockers(self, question):
-        """Each one has to be a reference in the tables there are by then, with a row in the way."""
-        schema = question.data.schema.copy()
+        """Each one has to be a reference in the tables there are by then, with a row in the way. --- after doesn't list the rules, so
+        these tables come from the changes themselves."""
+        schema, now, any_blocked = question.data.schema.copy(), question.data.schema, any(step.blockers for step in question.steps)
         for step in question.steps:
             none = {name: {} for name in schema.tables}
-            after.follow([line for sign, line, *_ in step.after or () if sign == "table"], schema, none, dict(none), {},
-                         lambda: add_tables(schema, step.ask))
-            if not step.blockers:
+            after.follow([line for sign, line, *_ in step.after or () if sign == "table"], schema, none, dict(none), {}, step.ask)
+            if not any_blocked or step.code and not step.blockers:
                 continue
-            there = add_tables(schema.copy(), step.ask, changes=True)
+            there = add_tables(now.copy(), step.ask, changes=True)
+            if not step.code:
+                now = there
             references = {(table.name, f.name) for table, f in there.references()}
             named = [(b["table"], b["field"]) for b in step.blockers]
             for (table, name), b in zip(named, step.blockers):

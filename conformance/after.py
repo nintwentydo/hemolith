@@ -64,9 +64,19 @@ def form(type):
     return type.name, type.places, len(type.tables) > 1
 
 
-def follow(lines, schema, tables, used, labels, add_new):
+def first_fields(ask, name, types):
+    """The fields a request makes a new table with, or None if it doesn't. If it makes two with that name, the last one is still there."""
+    try:
+        made = next((x for x in reversed(t.parse(ask)) if isinstance(x, t.Create) and x.table == name), None)
+        declarer = Declarer(Schema(types=types), None)
+        return made and {f.name: Field(f.name, declarer.type(f), f.optional) for f in made.fields}
+    except Refused as error:
+        raise BadQuestion(f"--- after doesn't give the fields of {name}, and the request doesn't say: {error.message}") from None
+
+
+def follow(lines, schema, tables, used, labels, ask):
     """Applies the lines about tables. Rows keep the fields that are still there with values written the same way. Any other field
-    is UNSAID until a line about the row fills it in. `add_new` finds the fields of a new table from the request."""
+    is UNSAID until a line about the row fills it in. If a new table's line doesn't give its fields, they come from `ask`."""
     changed = [x for x in lines if x.sign != "+"]
     for x in changed:
         if x.name not in schema.tables:
@@ -90,19 +100,15 @@ def follow(lines, schema, tables, used, labels, add_new):
     for label, (table, id) in labels.items():
         if table in old:
             labels[label] = moved.get(table, ""), id        # A row whose table is gone isn't in any.
-    new = [x for x in lines if x.sign == "+"]
-    if any(x.fields is None for x in new):
-        add_new()
-    for x in new:
+    for x in lines:
+        if x.sign != "+":
+            continue
         if x.name in tables:
             raise BadQuestion(f"--- after says the request made {x.name}, and it was there before.")
-        if x.fields:
-            schema.tables[x.name] = Table(x.name, fields=dict(x.fields))
-        elif x.name not in schema.tables:
+        fields = x.fields or first_fields(ask, x.name, schema.types)
+        if fields is None:
             raise BadQuestion(f"--- after says the request made {x.name}, and it didn't.")
-        tables[x.name], used[x.name] = {}, set()
-    for name in set(schema.tables) - set(tables):       # The request made it and took it away again.
-        del schema.tables[name]
+        schema.tables[x.name], tables[x.name], used[x.name] = Table(x.name, fields=dict(fields)), {}, set()
 
 
 def check_said(tables, said):

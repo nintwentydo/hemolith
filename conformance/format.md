@@ -187,7 +187,7 @@ The parts, in the order they happen:
 | `--- answer` | The headings and types as one JSON object, then one JSON array per row. The rows are in order. |
 | `--- answer any order` | The same, but the rows can come in any order |
 | `--- answer tied` | The same, with blank lines between groups of rows that tie. Order only matters between groups. Start a group with `take 2` if a limit keeps only two of its rows. |
-| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. `misfits Item 2 @i1 @i3` checks which saved rows don't fit a structure change, and a unique rule's are pairs: `misfits Item 1 @i1+@i2`. |
+| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. `misfits Item 2 @i1 @i3` checks which saved rows don't fit a structure change, and a unique rule's are pairs: `misfits Item 1 @i1+@i2`. `misfits none` says no row is to blame, so the reply can't have any. |
 | `--- changed 1` | How many rows changed. **Required after any change.** On its own, with no `answer`, it means the request ended in a change. |
 | `--- after` | What's different now, compared with just before the request. **Required after any change.** |
 | `--- sql` | The same question for SQLite and Postgres. `--- sqlite` or `--- postgres` is for one of them. |

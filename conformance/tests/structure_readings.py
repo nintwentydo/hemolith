@@ -320,6 +320,13 @@ class StructureReadings:
         for changes, field in (("add column e int optional, add column g int, alter column e drop optional", "'g'"),
                                ("add column e int optional, alter column e drop optional, add column g int", "'e'")):
             self.assertIn(field, self.tries("not_empty", *two, item + changes)["error"]["message"])
+        # One change to an enum type asks the checks of two tables. The request names neither, so the table made first comes first.
+        change = "alter type X drop value 'a'; alter type X rename value 'b' to 'a'; alter type Y drop value 'b'"
+        for first, second in ("Zoo", "Ant"), ("Ant", "Zoo"):
+            made = "; ".join(["create type X as enum ('a', 'b'); create type Y as enum ('a', 'b')", *(f"create table {name} (n int, x X, y Y, check (x > y))" for name in (first, second)),
+                              *(f"insert into {name} set n = 1, x = 'b', y = 'a'" for name in (second, first))])
+            for asked, table in ((change, first), (f"alter table {second} add column m int optional; {change}", first), (f"alter table {second} add check (n > 1); {change}", second)):
+                self.assertEqual(self.misfits("check_failed", made, asked)["table"], table, asked)
 
     def test_built_again(self):
         rows = [f"insert into Knows set id = '019b0000-0000-7000-8000-00000000000{x + 2 * y}', x = one(Shop where n = {x}), y = one(Shop where n = {y}), k = {k}" for x, y, k in ((1, 2, 1), (2, 1, 2), (1, 1, 1))]

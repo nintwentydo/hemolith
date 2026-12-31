@@ -11,7 +11,7 @@ from . import databases
 from .generate import lit, quote, write as write_other, write_field
 from .reference import structure_text as s
 from .reference import text as t
-from .to_sql import shape as bare
+from .to_sql import shape as without_places
 
 
 @dataclass
@@ -23,6 +23,17 @@ class Table(databases.Table):
     names: dict = field(default_factory=dict)       # rule name to its fields, or its check without positions, and how many the same come before
     indexes: list = field(default_factory=list)     # (name, fields, the ones that are desc)
     named_by: str | None = None
+
+
+def bare(tree):
+    """A tree without its positions, so the same words in two places are equal. A zero is the same with a minus."""
+    def one(found):
+        if not isinstance(found, tuple):
+            return found
+        if found[:2] == ("Literal", "number") and found[2][0] == "-" and set(found[2][1:].lower().split("e")[0]) <= {"0", "."}:
+            return *found[:2], found[2][1:]
+        return tuple(map(one, found))
+    return one(without_places(tree))
 
 
 # From a tree to text
