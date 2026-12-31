@@ -259,6 +259,29 @@ test "checking a request looks at the clock and the flag as it goes" {
     }
 }
 
+test "statements, expressions and copying all bring the next look at the clock closer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = std.text.join(["f$i int optional" for i in 0..1_000u64], ", ")
+        let store = store_with("create table T (n int); create table Wide (n int, $fields)")?
+        defer MemoryStore.release(move store)
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        // How many statements and expressions there are, which each count as 5,000.
+        for (text, parts) in [
+            ("delete from T where false;".repeat(3_000), 6_000u64), ("select n from T where n = 1${" or n = 1".repeat(4_999)}", 15_000),
+            // Each rename copies the structure, and there's little else in it.
+            (std.text.join(["alter table T rename to U; alter table U rename to T; select n from T" for _ in 0..150u64], "; "), 0),
+        ] {
+            let (effort, _) = checking_effort(store, text, Params.new())?
+            let (said, looks) = check_until(known, text, std.u64.MAX, std.u64.MAX)
+            // One look can stand for a lot of effort at once, but none of these do that.
+            let least = (effort + parts * LOOK_PER_EXPRESSION) / EFFORT_PER_LOOK * 9 / 10
+            if said != "fine" || looks < least { dbg("${text[..30]}: $said after $looks looks, not $least, with $effort") }
+            assert said == "fine" && looks >= least
+        }
+    }
+}
+
 test "a write that's cut short while it's checked isn't on record, so sending it again works" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let text = "insert into T set n = 1;".repeat(300)

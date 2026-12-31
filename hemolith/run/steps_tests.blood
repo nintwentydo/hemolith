@@ -522,17 +522,29 @@ test "an ID that's only compared with nothing is still read" {
     }
 }
 
-test "a link can name a table that the next structure command makes, but not one that comes after anything else" {
+test "a link can name a table that a later statement makes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let new = uid(50).text()
         let setup = "create table Place (name text); insert into Place set name = 'A'"
         let link = "create table Road (a references Place, b references City, from a to b)"
         let city = "create table City (name text)"
-        let fill = "insert into Road set a = one(Place), b = uuid '$new'; insert into City set id = '$new', name = 'N'; select end.name as name from paths(Road, 1)"
+        let fill = "insert into Road set a = one(Place where name = 'A'), b = uuid '$new'; insert into City set id = '$new', name = 'N'; select end.name as name from paths(Road, 1)"
         assert both_say_afresh(setup, "$link; $city; $fill", Params.new())? == "changed 2 name | 'N'"
-        // It's refused before anything runs, and nothing's left of it.
-        for between in ["select count(*) as n from paths(Road, 1)", "insert into Place set name = 'B'", "select count(*) as n from Road where b.id is null"] {
+        for between in ["select count(*) as n from paths(Road, 1)", "insert into Place set name = 'B'", "select count(*) as n from Road where b is null", "delete from Road where true", "create index on Place (name)"] {
+            let said = both_say_afresh(setup, "$link; $between; $city; $fill", Params.new())?
+            let changed: u64 = if between.starts_with("insert") { 3 } else { 2 }
+            if said != "changed $changed name | 'N'" { dbg("$between: $said") }
+            assert said == "changed $changed name | 'N'"
+        }
+        // Until then, nothing can say its name or read a row of it. It's refused before anything runs.
+        for between in ["select count(*) as n from City", "select count(*) as n from Road where b.id is null", "select b.name as x from Road", "insert into City set name = 'early'", "alter table City add column n int", "drop table City"] {
             assert both_say_afresh(setup, "$link; $between; $city; $fill", Params.new())?.starts_with("unknown_table")
+        }
+        // Nobody makes it, or it gets its name another way.
+        for after in ["select count(*) as n from Road", "select count(*) as n from Road; create table Town (name text); alter table Town rename to City"] {
+            let said = both_say_afresh(setup, "$link; $after", Params.new())?
+            if !said.starts_with("unknown_table") { dbg("$after: $said") }
+            assert said.starts_with("unknown_table")
         }
     }
 }

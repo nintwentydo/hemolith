@@ -118,8 +118,9 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     need(mut c, .Structure, 0)
     take_effort(mut c, copy_effort(q.everything).saturating_add(statements.len().saturating_mul(EFFORT_PER_TABLE)), NOWHERE)?
     let a = Asking { changes: [], places: [], agreed: [], checks: [] }
-    look_ahead(mut c, q, mut a, statements, later)?
     for i in 0..statements.len() { ask(mut c, q, mut a, statements[i])? }
+    // Last, so that a table gets the same number here as it would get from the command that makes it, if that came next.
+    look_ahead(mut c, q, mut a, statements, later)?
     count_apply(mut c, q.everything, a)?
     let made = try hemolith.schema.apply(q.everything, a.changes, q.now)
     let applied = match move made {

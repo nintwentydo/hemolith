@@ -120,17 +120,19 @@ test "parameters keep their type and every digit, or say why they can't" {
     assert got[5] is .Unusable(_) && got[6] is .Text("😀")
 }
 
-test "only an object with a table, an ID and nothing else is a row" {
+test "only an object with a table, an ID and nothing else can be a row" {
     let id = "019b0000-0000-7000-8000-000000000001"
     let cases: Vec<(str, str)> = [
-        ("{\"table\": \"Post\", \"id\": \"$id\"}", "row"), ("{\"id\":\"$id\",\"table\":\"Post\"}", "row"),
-        ("{\"table\": \"Post\", \"id\": \"not one\"}", "unusable"),
+        ("{\"table\": \"Post\", \"id\": \"$id\"}", "either"), ("{\"id\":\"$id\",\"table\":\"Post\"}", "either"),
+        // It's fine as JSON, so only the request can say whether the ID matters.
+        ("{\"table\": \"Post\", \"id\": \"not one\"}", "either"),
         ("{\"table\": null, \"id\": \"$id\"}", "json"), ("{\"table\": 5, \"id\": \"$id\"}", "json"), ("{\"id\": \"$id\"}", "json"), ("{\"table\": \"Post\"}", "json"),
         ("{\"table\": \"Post\", \"id\": \"$id\", \"x\": 1}", "json"), ("{\"table\": \"Post\", \"table\": \"Post\", \"id\": \"$id\"}", "json"),
         ("{\"table\": \"Post\", \"table\": \"Post\"}", "json"), ("{\"table\": \"\\ud800\", \"id\": \"$id\"}", "json"), ("{}", "json"), ("{\"\\ud800\": \"a\"}", "json"),
     ]
     for i in 0..cases.len() {
         let read: str = match read_param(std.json.Cursor.new(cases[i].0))? {
+            .RowOrJson { table, id, json } => if table == "Post" && json == cases[i].0 && cases[i].0.contains(id) { "either" } else { "mixed up" },
             .Row { .. } => "row",
             .Unusable(_) => "unusable",
             .Json(_) => "json",
