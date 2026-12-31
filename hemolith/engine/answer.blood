@@ -164,9 +164,6 @@ priv fn write(asked: Asked, q: hemolith.run.Question, mut known: hemolith.run.St
     tell(send(mut answer))?
     let why_not: Option<hemolith.wire.Error> = .None
     let done = try hemolith.run.change_request(q, mut known, { need => may(asked, need) }) { move done =>
-        // `run` starts again if the structure changes, and then this isn't the first time.
-        answer = hemolith.wire.AnswerWriter.new()
-        why_not = .None
         // The last chance to hear that the time is up or that the client has gone. A finished answer isn't sent by this.
         let made = try { write_done(done, mut answer)?; tell(send(mut answer))? }
         if move made is .Err(e) {
