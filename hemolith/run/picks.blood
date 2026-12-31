@@ -77,22 +77,31 @@ priv fn pick_out(p: Plan, r: Runner, mut x: Picks) -> bool {
         x.fields[i].cell = cell
         x.fields[i].looked_at = looked_at
     }
-    !x.has_group || identify(p, r, mut x)
+    !x.has_group || identify(p, r, row, mut x)
 }
 
 /// Puts together the bytes that stand for the row's group. As in [[place_cells]], there has to be room for them first.
 @inline
-priv fn identify(p: Plan, r: Runner, mut x: Picks) -> bool {
+priv fn identify(p: Plan, r: Runner, row: hemolith.value.Row, mut x: Picks) -> bool {
     let long: u64 = 0
-    for i in 0..x.keys.len() { long += bytes_of(p, r, x.fields[x.keys[i].to_u64()].cell).len() }
+    for i in 0..x.keys.len() { long += picked_bytes(p, r, row, x.fields[x.keys[i].to_u64()].cell).len() }
     if bytes_held(r) + 2 * long > r.memory { return false }
     x.long = long
     x.identity.clear()
     for i in 0..x.keys.len() {
         let cell = x.fields[x.keys[i].to_u64()].cell
-        push_identity(mut x.identity, cell, bytes_of(p, r, cell)) catch { hemolith.value.Error { .. } => return false }
+        push_identity(mut x.identity, cell, picked_bytes(p, r, row, cell)) catch { hemolith.value.Error { .. } => return false }
     }
     true
+}
+
+/// What [[bytes_of]] gives, without opening the row again.
+@inline
+priv fn picked_bytes(p: Plan, r: Runner, row: hemolith.value.Row, cell: Cell) -> [u8] from { p, r, row } {
+    let at = match cell { .Text(at) => at, .Bytes(at) => at, _ => return r.identity[0..0] }
+    // A row that's older than the field has a constant.
+    if at.buffer >= CONSTANTS { return stretch(p, r, at) }
+    match row.bytes(at.end.to_u64()) { .Here(b) => b, _ => r.identity[0..0] }
 }
 
 /// A field that's been picked. It costs what [[eval]] would have taken.

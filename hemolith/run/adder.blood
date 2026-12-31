@@ -32,6 +32,34 @@ priv fn new_adder(mut r: Runner, what: hemolith.value.Aggregate, distinct: bool,
 }
 
 priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) needs { std.sys.Clock } fails { Stop } {
+    if !add_short(mut a, cell) { add_long(mut a, p, mut r, cell)? }
+}
+
+/// Adds a value that there's nothing to pay for or to copy for, which is most of them. False means that it hasn't changed anything, and it's one
+/// for [[add_long]].
+@inline
+priv fn add_short(mut a: Adder, cell: Cell) -> bool {
+    if a.distinct { return false }
+    match a.what {
+        .CountRows | .Count => if !(cell is .Missing) { a.known += 1 },
+        .Sum | .Average => {
+            let x: hemolith.value.Value = match cell { .Int(x) => .Int(x), .Decimal(x) => .Decimal(x), .Float(x) => .Float(x), .Missing => .Missing, _ => return false }
+            if (try a.sum.add(x)).is_err() { return false }
+            if !(cell is .Missing) { a.known += 1 }
+        },
+        .Min | .Max => {
+            if cell is .Text(_) | .Bytes(_) { return false }
+            if !(cell is .Missing) {
+                if a.known == 0 || is_better(a, order_cells(cell, b"", a.best, b"")) { a.best = cell }
+                a.known += 1
+            }
+        },
+    }
+    a.rows += 1
+    true
+}
+
+priv fn add_long(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) needs { std.sys.Clock } fails { Stop } {
     a.rows += 1
     if cell is .Missing {
         a.sum.add(.Missing) catch { e => fail sum_refused(mut r, e, true, NOWHERE) }
@@ -49,11 +77,6 @@ priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) needs { std.s
             a.sum.add(x) catch { e => fail sum_refused(mut r, e, true, NOWHERE) }
         },
         .Min | .Max => {
-            if !(cell is .Text(_) | .Bytes(_)) {
-                // Nothing to pay for, or to copy.
-                if a.known == 1 || is_better(a, order_cells(cell, b"", a.best, b"")) { a.best = cell }
-                return
-            }
             let size = bytes_of(p, r, cell).len()
             pay_for_bytes(mut r, size)?
             if a.known > 1 && !is_better(a, order_cells(cell, bytes_of(p, r, cell), a.best, a.best_bytes)) { return }

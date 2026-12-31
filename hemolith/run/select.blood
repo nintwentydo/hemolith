@@ -249,10 +249,10 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
         if picked { r.picking.picked += 1 } else { r.picking.others += 1 }
         let group: u64 = 0
         if !s.group.is_empty() {
-            let before = mark(r)
             row.clear()
             let found: (u64, bool) = (0, false)
             if picked && picks.has_group { found = place_picked(mut r, mut seen, mut picks, mut row)? } else {
+                let before = mark(r)
                 if (try loose_all(p, mut r, s.group, mut row)) is .Err(_) {
                     why = .Some(hold_back(mut r, before)?)
                     continue
@@ -271,11 +271,7 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
             release(mut r, before)
         }
         if r.total_width == 0 { continue }
-        // Taken out while they're added to, because working out a value uses the runner.
-        let adders = std.mem.replace(mut r.adders, [])
-        let result = try add_to_group(p, mut r, mut adders, group * r.total_width, s, picks, picked)
-        r.adders = move adders
-        result?
+        add_to_group(p, mut r, group * r.total_width, s, picks, picked)?
     }
     raise(mut r, move why)?
     let_go(mut r, seen_weight(seen))
@@ -292,17 +288,22 @@ priv fn add_group(p: Plan, mut r: Runner, s: ReadStep) fails { Stop } {
 }
 
 /// `picked` is whether the row's plain fields are in `picks`.
-priv fn add_to_group(p: Plan, mut r: Runner, mut adders: Vec<Adder>, first: u64, s: ReadStep, picks: Picks, picked: bool) needs { Rows, std.sys.Clock } fails { Stop } {
+@inline
+priv fn add_to_group(p: Plan, mut r: Runner, first: u64, s: ReadStep, picks: Picks, picked: bool) needs { Rows, std.sys.Clock } fails { Stop } {
     // A `count(*)` has nothing to work out.
     pay_for_bytes(mut r, r.total_width * BYTES_PER_PART)?
     for i in 0..r.total_width {
         let at = first + i
-        if !picked || picks.totals[i] == NOTHING {
-            add_value(mut adders[at], p, mut r, p.totals[s.first_total.to_u64() + i].value)?
-            continue
+        // Only something that's worked out can spoil a total, so one that's picked is always fine.
+        let cell: Option<Cell> = if picked && picks.totals[i] != NOTHING { .Some(use_pick(mut r, picks, picks.totals[i])?) } else { .None }
+        if cell is .Some(x) { if add_short(mut r.adders[at], x) { continue } }
+        // Taken out while they're added to, because this uses the runner.
+        let adders = std.mem.replace(mut r.adders, [])
+        let result = match cell {
+            .Some(x) => try add_long(mut adders[at], p, mut r, x),
+            .None => try add_value(mut adders[at], p, mut r, p.totals[s.first_total.to_u64() + i].value),
         }
-        // Only something that's worked out can spoil a total, so this one is always fine.
-        let cell = use_pick(mut r, picks, picks.totals[i])?
-        add_cell(mut adders[at], p, mut r, cell)?
+        r.adders = move adders
+        result?
     }
 }
