@@ -29,7 +29,7 @@ from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 PACKAGE = Path("hemolith/tables")
-BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "clock:", "structure:", "check:", "log:", "stopping:", "whole:", "large:",
+BY_HAND = ("ordinary", "reads:", "scans:", "rules:", "ids:", "layer:", "replies:", "clock:", "structure:", "check:", "log:", "stopping:", "whole:", "large:",
            "rebuild:", "rebuild request:", "blame:", "full:")
 THE_REST = ("random:", "compare:", "saving:", "power:", "rebuild power:", "rebuild replay:")
 
@@ -462,9 +462,9 @@ MISTAKES = [
     ("a range gives its last row again", "reads.blood",
      "            d.from.push_bytes(place.bytes)\n            d.from.push(0)\n", "            d.from.push_bytes(place.bytes)\n"),
     ("a scan stops at a long row", "reads.blood",
-     "            next = first_above(.Some(number))\n        }\n    }\n    false\n}\n\nfn read_get", "        }\n    }\n    false\n}\n\nfn read_get"),
+     "                if i > 0 && !batch.has_room() { return true }\n", "                if i > 0 { return false }\n"),
     ("a full batch says there's no more", "reads.blood",
-     "            if !is_first && !batch.has_room() { more = true; return false }\n            let .Some(number) = number_in(key) else { bad", "            if !is_first && !batch.has_room() { return false }\n            let .Some(number) = number_in(key) else { bad"),
+     "    }\n    more\n}\n\nfn read_get", "    }\n    more && batch.has_room()\n}\n\nfn read_get"),
     ("a walk backwards gives the last entry of each part again", "sources.blood",
      "from, .Some(mark), way, most) }", "from, to, way, most) }"),
     ("targets are lost when it jumps to the next one", "reads.blood",

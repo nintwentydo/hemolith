@@ -170,7 +170,8 @@ test "a request notes that it has ended before its own line can go in" {
         scope {
             let request = fork {
                 let _ = held.wait_timeout(20 * SECOND)
-                end_and_log(p, log, 5, 0, Outcome {})
+                let line = std.bytes.Bytes.new()
+                end_and_log(p, log, mut line, 5, 0, Outcome {})
             }
             // While this has the log, the request can't get any further than its own line.
             let ended = log.waiting.with() { mut w =>

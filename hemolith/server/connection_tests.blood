@@ -91,6 +91,7 @@ priv layer NoLogins: Database {
     fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { fail server_stopping() }
     fn upkeep() fails { UpkeepError } { }
     fn is_whole() -> bool { true }
+    fn if_it_cant_close() -> Option<str> { .None }
 }
 
 /// What a client hears that says this, or that always has another `piece`. And how many of those the server read.

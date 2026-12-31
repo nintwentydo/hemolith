@@ -49,7 +49,7 @@ priv fn a_slot(kind: u64, differs_in: u64) -> Slot {
 @timeout(ms: 120_000)
 test "roots: which slot is next, for all of them" {
     let answers = std.bytes.Bytes.new()
-    let roots = Roots { slots: [Slot.Free for _ in 0u64..LAYOUT.slots], is_opening: false }
+    let roots = Roots { slots: [Slot.Free for _ in 0u64..LAYOUT.slots], can_go_on: false }
     let kinds = [0u64 for _ in 0u64..LAYOUT.slots]
     let n: u64 = 0
     while true {
