@@ -1072,6 +1072,9 @@ def case_full(kit, split, number, step, rng):
             while c.writers[0].add(client, 900_000, c.judge, True) != "yes":
                 need(time.monotonic() < until, "there has been room for 15 seconds, and it still refuses a write")
                 time.sleep(0.1)
+            while c.names.change(client, c.judge, "create_role", "roomy") != "yes":
+                need(time.monotonic() < until, f"there has been room for 15 seconds, and it still refuses a new role: {c.names.story[-1]}")
+                time.sleep(0.1)
             c.found["there was room again"] += 1
             for i in which:
                 c.disks.break_it(i, FULL)
