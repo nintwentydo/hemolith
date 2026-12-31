@@ -525,7 +525,7 @@ test "layer: a row that would get too long when its reference is cleared stays, 
                 provide { Tables.Stored(m) } {
                     begin_now()?
                     let _ = put_row(schema, "P", 1, [])?
-                    let _ = put_row(schema, "T", 1, pointing)?
+                    let _ = put_row(schema, "T", 2, pointing)?
                     save_it()?
                 }
             }
@@ -544,7 +544,7 @@ test "layer: a row that would get too long when its reference is cleared stays, 
                         assert done == Result<Vec<u64>, hemolith.run.ChangeError>.Ok([1])
                         save_it()?
                     } else {
-                        assert done == Result<Vec<u64>, hemolith.run.ChangeError>.Err(.RowTooLong { table: t, id: uid(1) })
+                        assert done == Result<Vec<u64>, hemolith.run.ChangeError>.Err(.RowTooLong { table: t, id: uid(2) })
                         hemolith.run.Changes.undo()
                     }
                 }

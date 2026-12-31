@@ -94,6 +94,10 @@ MISTAKES = [
     ("a row that a default makes too long is called damaged", "writes.blood",
      "fail if e.kind is .TooLong { hemolith.run.ChangeError.RowTooLong { table: t.number, id: saved.id } } else { hemolith.run.ChangeError.Failed(damaged_row(number)) }",
      "fail .Failed(damaged_row(number))"),
+    ("a row that gets too long is named by the row it pointed at", "writes.blood",
+     "    let out: Vec<u8> = []\n    hemolith.value.push_row(mut out, table.version, t.slots, values) catch {\n        e => fail if e.kind is .TooLong { hemolith.run.ChangeError.RowTooLong { table: t.number, id: saved.id } }",
+     "    let named = saved.id\n    for f in table.fields {\n        if f.slot != slots[0] { continue }\n        let v = value_of(row, part_of(f, false), number) catch { e => fail .Failed(e) }\n        if v is .Reference(to) { named = to.id }\n    }\n"
+     "    let out: Vec<u8> = []\n    hemolith.value.push_row(mut out, table.version, t.slots, values) catch {\n        e => fail if e.kind is .TooLong { hemolith.run.ChangeError.RowTooLong { table: t.number, id: named } }"),
     ("a row found by its ID isn't checked for that ID", "reads.blood",
      "        if batch.id(batch.len() - 1) != ids[i] { fail damaged_row(number) }\n", ""),
     ("a clash isn't looked for", "entries.blood",
