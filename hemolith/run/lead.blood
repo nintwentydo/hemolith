@@ -59,14 +59,14 @@ priv fn narrows(way: Way) -> bool {
         .All => false,
         .ByIndex(w) => !w.equal.is_empty() || w.above.is_some() || w.below.is_some(),
         .InOrder(w) => w.above.is_some() || w.below.is_some(),
-        .ById(_) | .ByLink { .. } | .Lead(_) | .Each(_) => true,
+        .ById(_) | .ByLink { .. } | .ByWords { .. } | .Lead(_) | .Each(_) => true,
     }
 }
 
-/// Whether a way in starts from one row, or from one key of a unique rule. Those find so few that nothing else is worth trying.
+/// Whether a way in starts from one row, from one key of a unique rule, or from some words. Those find so few that nothing else is worth trying.
 priv fn is_tight(p: Plan, t: hemolith.schema.Table, way: Way) -> bool {
     match way {
-        .ById(_) | .ByLink { .. } => return true,
+        .ById(_) | .ByLink { .. } | .ByWords { .. } => return true,
         .All | .InOrder(_) | .Lead(_) | .Each(_) => return false,
         .ByIndex(w) => {
             for i in 0..w.equal.len() { if p.fields[w.equal[i].field.to_u64()].kind is .Reference(_) { return true } }
@@ -95,7 +95,8 @@ priv fn finds_few(p: Plan, q: Asked, n: u32) -> bool {
 
 /// Puts a better way in ahead of `way`, if a filter gives one.
 priv fn from_afar(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool, on: std.Map<u16, SlotClues>, wanted: Order, move way: Way) -> Way needs { std.sys.Clock } fails { Stop } {
-    if c.leads >= MOST_LEADS || c.leads_tried >= MOST_LEADS_TRIED || c.lead_effort >= MOST_LEAD_EFFORT || filters.is_empty() || is_tight(c.plan, t, way) { return move way }
+    // `Each` finds rows in the order of the rows they point at, which isn't oldest first.
+    if wanted.by_age || c.leads >= MOST_LEADS || c.leads_tried >= MOST_LEADS_TRIED || c.lead_effort >= MOST_LEAD_EFFORT || filters.is_empty() || is_tight(c.plan, t, way) { return move way }
     if c.may_miss {
         // If a reference can point at a row that's gone, there's more to it. A filter that follows a reference has already been through
         // [[could_miss]], so only an `exists` can be a way in that nothing has noted yet.
@@ -245,7 +246,7 @@ priv fn way_used(p: Plan, r: Runner, n: u32) -> view Way from { p } {
     match l.way {
         .Lead(x) => if led is .No { plain_of(p, r, n, p.ways[x.otherwise.to_u64()]) } else { l.way },
         .Each(x) => if led is .No { plain_of(p, r, n, p.ways[x.otherwise.to_u64()]) } else { p.ways[x.inner.to_u64()] },
-        _ => plain_of(p, r, n, l.way),
+        .All | .ById(_) | .ByLink { .. } | .ByIndex(_) | .InOrder(_) | .ByWords { .. } => plain_of(p, r, n, l.way),
     }
 }
 
@@ -255,7 +256,8 @@ priv fn plain_of(p: Plan, r: Runner, n: u32, way: view Way) -> view Way from { p
     let plain: u32 = match way {
         .ByIndex(w) => if r.allowed is .OnlyPlainly { w.plain } else { NOTHING },
         .InOrder(w) => if may_take_extra(r) && !r.states[n.to_u64()].not_by_id { NOTHING } else { w.plain },
-        _ => NOTHING,
+        // A search finds out for itself whether it may go this way. See [[start_words]].
+        .All | .ById(_) | .ByLink { .. } | .ByWords { .. } | .Lead(_) | .Each(_) => NOTHING,
     }
     if plain == NOTHING { way } else { p.ways[plain.to_u64()] }
 }

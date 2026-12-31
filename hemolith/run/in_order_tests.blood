@@ -192,6 +192,35 @@ priv fn rows_by_id(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, 
     rows_of(watch, .InOrder)
 }
 
+/// A text index leads to a few rows, and those are sorted. Going in order of ID would look for them one after the other.
+test "shortcuts: a search finds its rows by their words, and never in order of ID" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Owner (name text); create table Note (n int, body text, owner references Owner); create text index on Note (body)"]
+        for i in 1..=3u64 { parts.push("insert into Owner set id = ${crowd_id(i)}, name = 'o$i'") }
+        for i in 0..FIRST_COUNT { parts.push("insert into Note set id = ${crowd_id(mixed(i))}, n = ${mixed(i)}, body = '${if mixed(i) % 9 == 0 { "bird" } else { "cat" }}', owner = ${crowd_id(1 + mixed(i) % 3)}") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        // The birds were added in the order 27, 36, 18 and 45, and all of them are o1's.
+        let bird = "matches(body, 'bird')"
+        for (text, want, by_id) in [
+            ("select n from Note where $bird order by id limit 10", "n | 18 | 27 | 36 | 45", 0u64),
+            ("select n from Note where matches_all(body, 'bird') and n > 18 order by id desc limit 2 offset 1", "n | 36 | 27", 0),
+            ("select n from Note where id > ${crowd_id(20)} and $bird order by id limit 10", "n | 27 | 36 | 45", 0),
+            ("select n, score(body, 'bird') > 0 as s from Note where $bird order by id limit 1", "n, s | 18, true", 0),
+            ("select name, list(n from Note where $bird order by id limit 10) as l from Owner order by name", "name, l | 'o1', [18, 27, 36, 45] | 'o2', [18, 27, 36, 45] | 'o3', [18, 27, 36, 45]", 0),
+            ("select name, list(n from Note as x where matches(x.body, 'bird') and x.owner.name >= o.name order by x.id desc limit 1) as l from Owner as o order by name", "name, l | 'o1', [45] | 'o2', [] | 'o3', []", 0),
+            // No index leads to these, so the order of ID is the best there is.
+            ("select n, score(body, 'bird') > 0 as s from Note order by id limit 1", "n, s | 10, false", 1),
+            ("select n from Note where $bird or n = 10 order by id limit 1", "n | 10", 1),
+        ] {
+            let said = all_say(store, text)
+            let rows = rows_by_id(store, text)
+            if said != "changed 0 $want" || rows != by_id { dbg("$text read $rows rows by ID: $said") }
+            assert said == "changed 0 $want" && rows == by_id
+        }
+    }
+}
+
 /// A page that follows a reference can only stop early if every reference points at a row that's there. Otherwise a later row could refuse it.
 test "shortcuts: a page in order of ID stays quick after a change, unless a row could be missing" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {

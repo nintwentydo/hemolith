@@ -1,5 +1,5 @@
-/// Giving up on the order of ID: that it takes a filter that drops a lot of rows, that a loop only does it once, and that no request is refused
-/// because of what it cost.
+/// Giving up on the order of ID: that it takes a filter that drops a lot of rows, that a loop only does it once, and that whatever is answered without
+/// the extra shortcuts is still answered with them.
 namespace hemolith.run
 
 /// `n` and `k` go up with the ID from 0, and the rows come in another order. The 12 that come first are long. They're next to each other in
@@ -67,8 +67,9 @@ test "shortcuts: a stretch of IDs is read in order of ID however many rows are w
                     let text = "select n from Item where id ${if down { "<=" } else { ">" }} ${crowd_id(if down { rows - from } else { from })} order by id${if down { " desc" } else { "" }} limit $limit"
                     assert all_say(store, text) == "changed 0 ${page_of(all, limit, from)}"
                     let (by_id, plainly) = both_ways(store, text, .Both)
-                    if plainly > 0 || by_id > limit + MOST_ROWS { dbg("$text read $by_id rows by ID and $plainly plainly") }
-                    assert plainly == 0 && by_id <= limit + MOST_ROWS
+                    let most = std.num.min(limit + MOST_ROWS, rows - from)
+                    if plainly > 0 || by_id > most { dbg("$text read $by_id rows by ID and $plainly plainly") }
+                    assert plainly == 0 && by_id <= most
                 }
             }
         }
@@ -145,34 +146,58 @@ test "shortcuts: a list inside a row gives up on the order of ID once for the wh
         defer MemoryStore.release(move store)
         // With this, the last request has two ways to go, so it takes turns.
         assert say(store, "create index on Owner (name)", Params.new(), anything).starts_with("changed")
-        for (text, allowed) in [
-            ("select list(i.n from Item as i where i.n = o.none order by i.id limit 1) as l from Owner as o", Allowed.Both),
-            ("select list(i.n from Item as i where i.n >= o.first order by i.id limit 3) as l from Owner as o", .Both),
-            ("select list(i.n from Item as i where i.n >= o.last order by i.id limit 3) as l from Owner as o", .Both),
-            ("select list(i.n from Item as i where i.n = o.none order by i.id limit 1) as l from Owner as o; select n from Item limit 1", .Both),
+        // It takes 65 rows to tell, and it's 81 by the end of that batch. If a loop forgot that it gave up, the second request would read
+        // 96, and the ones that look for nothing 486. The third reads 3 for each of the first 5 owners before it gives up.
+        for (text, allowed, most) in [
+            ("select list(i.n from Item as i where i.n = o.none order by i.id limit 1) as l from Owner as o", Allowed.Both, 90u64),
+            ("select list(i.n from Item as i where i.n >= o.first order by i.id limit 3) as l from Owner as o", .Both, 90),
+            ("select list(i.n from Item as i where i.n >= o.last order by i.id limit 3) as l from Owner as o", .Both, 105),
+            ("select list(i.n from Item as i where i.n = o.none order by i.id limit 1) as l from Owner as o; select n from Item limit 1", .Both, 90),
             // Here it has a turn at going by ID, and the turn runs out after it gave up.
-            ("select list(i.n from Item as i where i.owner.name = o.name and i.n = o.none order by i.id limit 1) as l from Owner as o", .PlainCutAt(700)),
+            ("select list(i.n from Item as i where i.owner.name = o.name and i.n = o.none order by i.id limit 1) as l from Owner as o", .PlainCutAt(700), 90),
         ] {
             assert all_say(store, text).starts_with("changed 0 ")
             let (by_id, plainly) = both_ways(store, text, allowed)
-            if by_id == 0 || by_id > OWNERS * 3 + 2 * MOST_ROWS || plainly > rows * OWNERS + 100 { dbg("$text read $by_id rows by ID and $plainly plainly") }
-            assert by_id > 0 && by_id <= OWNERS * 3 + 2 * MOST_ROWS && plainly <= rows * OWNERS + 100
+            if by_id < 65 || by_id > most || plainly > rows * OWNERS + 100 { dbg("$text read $by_id rows by ID and $plainly plainly") }
+            assert by_id >= 65 && by_id <= most && plainly <= rows * OWNERS + 100
         }
     }
 }
 
-/// What a request says, whether or not it changes something.
-priv fn said_within(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> str needs { std.sys.Clock, std.sys.Random } {
-    let request = hemolith.query.parse(text) catch { e => return "Not read: ${e.message}" }
+/// Which extras a request may take. See `turns.blood`.
+@derive(Copy, Eq, Show)
+priv enum Extras { OnlyById, OnlyBatches, Every }
+priv const EACH_WAY: [Extras; 3] = [.OnlyById, .OnlyBatches, .Every]
+
+/// Holds a request to one of the extras. A request that changes something never takes routes in batches.
+priv fn hold_to(mut ready: Ready, extras: Extras) {
+    match extras {
+        .Every => {},
+        .OnlyById => ready.changes = true,
+        .OnlyBatches => {
+            for i in 0..ready.plan.loops.len() { if ready.plan.loops[i].way is .InOrder(_) { ready.plan.loops[i].way = .All } }
+            for i in 0..ready.plan.ways.len() { if ready.plan.ways[i] is .InOrder(_) { ready.plan.ways[i] = .All } }
+        },
+    }
+}
+
+/// Sends a request, whether or not it changes something, and starts it over as often as it takes.
+priv fn sent_with(store: MemoryStore, watch: TablesWatch, text: str, extras: Extras, allowed: Allowed, limits: Limits) -> str needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
     let known = Structure.unknown()
     provide { Tables.InMemory(store), WatchedTables(watch) } {
-        Rows.structure(mut known) catch { e => return error_text(storage_error(e)) }
-        let ready = check(request, text, known, Params.new(), 0, anything) catch { e => return error_text(e) }
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = check(request, text, known, Params.new(), 0, anything)?
+        let changes = ready.changes()
         ready.allowed = allowed
-        if ready.changes() { change(ready, limits) { move done => .Some("changed ${done.changed}") } catch { e => e.code() } } else {
-            match (try read(ready, limits)) { .Ok(answer) => answer_text(answer), .Err(e) => e.code() }
-        }
+        hold_to(mut ready, extras)
+        if changes { change(ready, limits) { move done => .Some("changed ${done.changed}") }? } else { answer_text(read(ready, limits)?) }
     }
+}
+
+/// What a request says, or the code if it's refused.
+priv fn said_within(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> str needs { std.sys.Clock, std.sys.Random } {
+    match (try sent_with(store, watch, text, .Every, allowed, limits)) { .Ok(said) => move said, .Err(e) => e.code() }
 }
 
 /// A limit on the work, or on the memory if `kind` is 1.
@@ -188,9 +213,9 @@ priv fn least_for(store: MemoryStore, watch: TablesWatch, text: str, allowed: Al
     high
 }
 
-/// One part of each request goes by ID for nothing, and another needs an index. Without the order of ID it has just enough, and with it the
-/// first try falls short. If the next one went without any index, it would be refused.
-test "shortcuts: a request that can be answered without the order of ID is never refused because of it" {
+/// One part of each request goes by ID or takes routes in batches for nothing, and another needs an index. Without extras it has just enough, and with
+/// them the first try falls short. If the next one went without any index, it would be refused.
+test "shortcuts: whatever is answered without the extra shortcuts is still answered with them" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = ranked_store(1_500)?
         defer MemoryStore.release(move store)
@@ -205,11 +230,18 @@ test "shortcuts: a request that can be answered without the order of ID is never
         let list_by_id = "list(i.n from Item as i where i.n = o.none order by i.id limit 1) as a"
         let list_by_index = "list(j.n from Item as j where j.n < o.none order by j.k, j.id limit 1) as b"
         let led = "list(i.n from Item as i where i.owner.name = o.name and i.n >= o.last order by i.id limit 2) as a"
+        // The only route from this owner is left out by the first filter. In batches, all the other rows are looked up before that.
+        assert say(store, "create table Track (a references Owner, b references Owner, from a to b); insert into Track set a = ${crowd_id(1)}, b = ${crowd_id(2)}", Params.new(), anything).starts_with("changed")
+        let from = "paths(Track, 1) where start.id = ${crowd_id(1)}"
+        let routes = "select count(*) as n from $from and end.id != ${crowd_id(2)} and ${leave_out(5_000, 60)} group by end"
         let hook = "insert into Hook set item = ${crowd_id(5)}"
         let quicker = "select n from Item where owner.name = 'o1' and n < 20 order by n"
         // How many show something about work and memory, by whether they change anything.
         let telling: [u64; 4] = [0; 4]
+        // How many requests that change nothing fell short of work at first with one extra, and with both.
+        let short: [u64; 3] = [0; 3]
         for text in [
+            "$routes; $by_index", "$by_id; $routes; $by_index", "$routes; $by_id; $by_index", "select count(*) as c, list(n from Item where n = 9999 order by id limit 1) as a, list(n from Item where n < 0 order by k, id limit 1) as b from $from group by end",
             "$by_id; $by_index", "$by_index; $by_id", "$far; $by_index", "$by_id; select n from Item order by k desc, id limit 200",
             "select $list_by_id, $list_by_index from Owner as o", "select $list_by_index, $list_by_id from Owner as o",
             "select $led, $list_by_index from Owner as o",
@@ -217,17 +249,21 @@ test "shortcuts: a request that can be answered without the order of ID is never
             // These have second plans too.
             "$hook; $by_id; $by_index; $quicker; delete from Hook where true", "$hook; select $list_by_id, $list_by_index from Owner as o; $quicker; delete from Hook where true",
         ] {
-            let whole = said_within(store, watch, text, .OnlyPlainly, PLENTY)
+            let whole = sent_with(store, watch, text, .Every, .OnlyPlainly, PLENTY)?
             let changes = whole.starts_with("changed")
-            assert !whole.ends_with("limit") && said_within(store, watch, text, .Both, PLENTY) == whole
+            assert said_within(store, watch, text, .Both, PLENTY) == whole
             for kind in 0..2u64 {
                 let code = if kind == 0 { "work_limit" } else { "memory_limit" }
                 let least = least_for(store, watch, text, .WithoutExtras, kind)
                 assert said_within(store, watch, text, .WithoutExtras, only(kind, least)) == whole
-                for limit in [least, least + 1, least + least / 50, least * 3 / 2] {
-                    let said = said_within(store, watch, text, .Both, only(kind, limit))
-                    if said != whole { dbg("$text with $limit: $said, and without the order of ID $least is enough") }
-                    assert said == whole
+                for e in 0..EACH_WAY.len() {
+                    let extras = EACH_WAY[e]
+                    for limit in [least, least + 1, least + least / 50, least * 3 / 2] {
+                        let said = sent_with(store, watch, text, extras, .Both, only(kind, limit)) catch { e => e.code() }
+                        if said != whole { dbg("$text with $extras and $limit: $said, and without extras $least is enough") }
+                        assert said == whole
+                    }
+                    if !changes && kind == 0 && went_with(store, watch, text, extras, .Both, only(kind, least))?.said == code { short[e] += 1 }
                 }
                 let less = said_within(store, watch, text, .Both, only(kind, least / 2))
                 assert less == whole || less == code
@@ -239,13 +275,55 @@ test "shortcuts: a request that can be answered without the order of ID is never
             }
         }
         // Otherwise this proves nothing.
-        let enough = telling[0] >= 4 && telling[1] >= 1 && telling[2] >= 3 && telling[3] >= 1
-        if !enough { dbg("${telling[0]} and ${telling[2]} fell short of work at first, and ${telling[1]} and ${telling[3]} of memory") }
+        let enough = telling[0] >= 4 && telling[1] >= 1 && telling[2] >= 3 && telling[3] >= 1 && !short.any({ n => n < 3 })
+        if !enough { dbg("${telling[0]} and ${telling[2]} fell short of work at first, and ${telling[1]} and ${telling[3]} of memory. By ID only ${short[0]} did, in batches only ${short[1]}, and with both ${short[2]}") }
         assert enough
     }
 }
 
-/// Everything a request can try, and then be refused: a page in order of ID, routes in batches, the start of an order, and a second plan after a change.
+/// Extras are given up together. Here the order of ID reads the whole table for nothing, and batches save a little. So this needs as much as it does
+/// without either, though batches alone would do with less. With less than that it's refused, and never says anything else.
+test "shortcuts: an extra that costs too much takes the others with it, and then the request is refused as usual" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = star_store(86)?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let text = "select count(*) as c, list(n from Person where n = 201 order by id limit 1) as l from paths(Link, 1) group by end order by c desc limit 1"
+        let whole = "c, l | 2, []"
+        for kind in 0..2u64 {
+            let least = least_for(store, watch, text, .WithoutExtras, kind)
+            // Memory is counted in bytes, so there it goes up by a few at a time.
+            let step = if kind == 0 { 1u64 } else { 1 + least / 300 }
+            let ordinary: std.Map<str, bool> = std.Map.new()
+            let enough: [u64; 3] = [0; 3]
+            for i in 0..=least / step + 3 {
+                let limits = only(kind, i * step)
+                if (try sent_with(store, watch, text, .Every, .WithoutExtras, limits)) is .Err(e) { ordinary.insert(error_text(e), true) }
+                for w in 0..EACH_WAY.len() {
+                    let extras = EACH_WAY[w]
+                    match (try sent_with(store, watch, text, extras, .Both, limits)) {
+                        .Ok(said) => {
+                            assert said == whole
+                            if enough[w] == 0 { enough[w] = i * step }
+                        },
+                        .Err(e) => {
+                            let said = error_text(e)
+                            if i * step >= least || !ordinary.contains(said) { dbg("$extras with ${i * step}: $said, and $least is enough without extras") }
+                            assert i * step < least && ordinary.contains(said) && e.code() == if kind == 0 { "work_limit" } else { "memory_limit" }
+                        },
+                    }
+                }
+            }
+            if kind == 1 { continue }
+            if least != 186 || enough[0] != 186 || enough[1] != 183 || enough[2] != 186 { dbg("It takes $least without extras, ${enough[0]} by ID, ${enough[1]} in batches, and ${enough[2]} with both") }
+            assert least == 186 && enough[0] == 186 && enough[1] == 183 && enough[2] == 186
+        }
+    }
+}
+
+/// Everything a request can try, and then be refused: a page in order of ID, routes in batches, the start of an order, a search, and a second
+/// plan after a change.
 /// Anything new that a request can start over for goes in here, and the numbers have to stay. A page that's so long that it goes the plain way from the start
 /// didn't try anything.
 test "shortcuts: a read that falls short is tried at most three times, and a change four times" {
@@ -268,10 +346,15 @@ priv fn count_tries(asked: std.sync.Atomic<u64>) needs { std.sys.Clock } fails {
         defer end_watch(move watch)
         let track = "create table Track (a references Owner, b references Owner, from a to b); insert into Track set a = ${crowd_id(1)}, b = ${crowd_id(2)}"
         assert say(store, track, Params.new(), anything).starts_with("changed")
+        // Almost every note has the word, so the index costs more than going past them all. That's one of the ways that only goes with the plain try.
+        let notes = ["insert into Note set body = 'cat'" for _ in 0..200u64]
+        assert say(store, "create table Note (body text); create text index on Note (body); ${std.text.join(notes, "; ")}", Params.new(), anything).starts_with("changed")
+        let search = "select count(*) as n from Note where matches(body, 'cat')"
+        assert !went(store, watch, search, .Both, PLENTY)?.took_extra && went(store, watch, search, .Both, Limits { work: 250, ..PLENTY })?.again == .Some(.OnlyPlainly)
         // Both of the extras. A request that changes something only takes the first.
         let (page, routes) = ("select n from Item where none = 0 order by id limit 1", "select count(*) as n from paths(Track, 1) group by end")
         assert went(store, watch, page, .Both, PLENTY)?.took_extra && went(store, watch, routes, .Both, PLENTY)?.took_extra
-        let all = "select distinct n from Flag; select n from Item where owner.name = 'o1' and n < 20 order by n; $page; $routes; select n from Item order by k, id limit 1; select note from Item order by note, id"
+        let all = "select distinct n from Flag; select n from Item where owner.name = 'o1' and n < 20 order by n; $page; $routes; $search; select n from Item order by k, id limit 1; select note from Item order by note, id"
         for (text, changes, most) in [(all.clone(), false, 3u64), ("insert into Hook set item = ${crowd_id(5)}; $all; delete from Hook where true", true, 4), ("select distinct n from Flag; select n from Item order by id limit 100000", false, 1)] {
             let reached: u64 = 0
             for work in [0u64, 1, 5, 50, 200, 300, 500, 800, 1_000, 1_500, 1_800, 2_000, 2_500, 3_000, 4_000, 5_000, 6_000, 8_000, 12_000, 1_000_000] {

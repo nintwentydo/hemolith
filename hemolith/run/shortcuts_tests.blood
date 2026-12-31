@@ -549,6 +549,50 @@ test "shortcuts: what each one keeps counts as memory" {
     }
 }
 
+/// Notes that tie on every score and distance.
+priv const TIES_SETUP: str = "
+    create table Writer (name text);
+    create table Note (by references Writer inverse notes, label text, at int, body text, near vector(2, euclidean));
+    create index on Writer (name);
+    create index on Note (label);
+    create index on Note (at);
+    create text index on Note (body)"
+
+test "shortcuts: rows that tie on a score come back oldest first, whichever way they're found" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = [TIES_SETUP.clone()]
+        for (i, name) in [(1u64, "ann"), (2, "ann"), (3, "bob")] { parts.push("insert into Writer set id = ${crowd_id(i)}, name = '$name'") }
+        // The first writer has the second and third notes, so going writer by writer finds those before the first.
+        for (i, by, label, at) in [(13u64, 2u64, "a", 9u64), (14, 1, "b", 5), (15, 1, "a", 1), (16, 3, "c", 0)] {
+            parts.push("insert into Note set id = ${crowd_id(i)}, by = ${crowd_id(by)}, label = '$label', at = $at, body = 'cat', near = '[1, 0]'")
+        }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        for measure in ["score(body, 'cat')", "distance(near, '[1, 1]')"] {
+            for way in ["by.name = 'ann'", "at > 0 and at < 10"] {
+                assert all_say(store, "select at, label from Note where $way order by $measure") == "changed 0 at, label | 9, 'a' | 5, 'b' | 1, 'a'"
+                assert all_say(store, "select at from Note where $way order by $measure desc limit 2") == "changed 0 at | 9 | 5"
+                // `distinct` keeps the oldest of the rows that look the same, and that decides which label comes first.
+                let once = all_say(store, "select distinct label, $measure as m from Note where $way order by m")
+                if once.find("| 'a', ")? > once.find("| 'b', ")? { dbg("$once") }
+                assert once.find("| 'a', ")? < once.find("| 'b', ")?
+            }
+        }
+        // Going writer by writer is fine if the rows are sorted afterwards, but not if the first one found is kept.
+        let by_writer = "for each row that this finds"
+        assert explained(store, "select at from Note where by.name = 'ann' order by score(body, 'cat')")?.contains(by_writer)
+        assert !explained(store, "select distinct label, score(body, 'cat') as s from Note where by.name = 'ann' order by s")?.contains(by_writer)
+    }
+}
+
+/// How a request says it will find its rows.
+priv fn explained(store: MemoryStore, text: str) -> str needs { std.sys.Clock } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known) catch { e => fail storage_error(e) } }
+    check(request, text, known, Params.new(), 0, anything)?.explain(text)
+}
+
 test "shortcuts: a huge request doesn't get a huge plan" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with(CROWD_SETUP)?

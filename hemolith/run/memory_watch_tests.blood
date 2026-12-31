@@ -14,7 +14,7 @@ namespace hemolith.run
 /// Every op of [[Rows]] and [[Changes]].
 @derive(Copy, Eq, Show)
 priv enum TablesOp {
-    Structure, Scan, Get, Find, InOrder, NumberOf, Range, Links, Targets, Highest,
+    Structure, Scan, Get, Find, InOrder, NumberOf, Range, Links, Targets, Highest, TextEntry, TextEntries, TextRange,
     Begin, Earlier, Insert, Update, Delete, Restructure, Finish, KeepRefusal, Undo, Settle,
 }
 
@@ -239,6 +239,23 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         note_read(watch, .Highest)?
         Rows.highest(table)?
     }
+    fn text_entry(index: u32, key: [u8], mut value: Vec<u8>) -> bool fails { ReadError } {
+        note_read(watch, .TextEntry)?
+        let is_there = Rows.text_entry(index, key, mut value)?
+        if is_there { note_rows(watch, .TextEntry, 1) }
+        is_there
+    }
+    fn text_entries(index: u32, keys: KeyList, from: u64, mut batch: EntryBatch) fails { ReadError } {
+        note_read(watch, .TextEntries)?
+        Rows.text_entries(index, keys, from, mut batch)?
+        note_rows(watch, .TextEntries, batch.len())
+    }
+    fn text_range(index: u32, keys: KeyRange, mut batch: EntryBatch) -> bool fails { ReadError } {
+        note_read(watch, .TextRange)?
+        let more = Rows.text_range(index, keys, mut batch)?
+        note_rows(watch, .TextRange, batch.len())
+        more
+    }
     fn begin(structure: StructureId, cutoff: Cutoff) fails { ChangeError } {
         note_change(watch, .Begin)?
         Changes.begin(structure, cutoff)?
@@ -247,13 +264,13 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         note_change(watch, .Earlier)?
         Changes.earlier(write)?
     }
-    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } {
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8], cutoff: Cutoff) -> NewRow fails { ChangeError } {
         note_change(watch, .Insert)?
-        Changes.insert(table, id, row)?
+        Changes.insert(table, id, row, cutoff)?
     }
-    fn update(table: u32, number: u64, row: [u8]) fails { ChangeError } {
+    fn update(table: u32, number: u64, row: [u8], cutoff: Cutoff) fails { ChangeError } {
         note_change(watch, .Update)?
-        Changes.update(table, number, row)?
+        Changes.update(table, number, row, cutoff)?
     }
     fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>, mut pointed_from: Vec<u32>) -> u64 fails { ChangeError } {
         note_change(watch, .Delete)?

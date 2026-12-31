@@ -328,6 +328,7 @@ priv fn new_indexes(old: Schema, numbered: Vec<u64>, now: Table, mut steps: Vec<
         if f.index is .Some(index) { if numbered_by(old, numbered, index) is .Some(change) { need(mut steps, change, now.number, .BuildIndex { index }, mut left)? } }
     }
     for own in now.indexes { if numbered_by(old, numbered, own.number) is .Some(change) { need(mut steps, change, now.number, .BuildIndex { index: own.number }, mut left)? } }
+    for own in now.text_indexes { if numbered_by(old, numbered, own.number) is .Some(change) { need(mut steps, change, now.number, .BuildText { index: own.number }, mut left)? } }
 }
 
 /// Which change gave out a number, or `.None` if the old schema already had it.

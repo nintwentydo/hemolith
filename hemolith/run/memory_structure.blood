@@ -11,6 +11,7 @@ priv struct MemBefore {
     /// Tables and indexes that the new schema doesn't have.
     tables: Vec<MemTable>,
     indexes: Vec<MemIndex>,
+    texts: Vec<MemText>,
     rewritten: Vec<MemRewritten>,
 }
 
@@ -39,7 +40,7 @@ priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [h
         let .Some(now) = next.table(t.number) else { continue }
         if mem_new_bytes(t, was, now, next, steps, cutoff)? is .Some(rows) { rewritten.push(MemRewritten { table: t.number, rows }) }
     }
-    let before = MemBefore { schema: std.mem.replace(mut s.schema, next.clone()), id: s.structure, tables: [], indexes: [], rewritten: mem_swap_rows(mut s, move rewritten) }
+    let before = MemBefore { schema: std.mem.replace(mut s.schema, next.clone()), id: s.structure, tables: [], indexes: [], texts: [], rewritten: mem_swap_rows(mut s, move rewritten) }
     s.last_structure += 1
     s.structure.number = s.last_structure
     let kept: Vec<MemTable> = []
@@ -54,6 +55,7 @@ priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [h
     }
     let (new, gone) = mem_match_indexes(mut s)
     before.indexes = gone
+    before.texts = mem_match_texts(mut s)
     // In the log before anything else can fail, so an undo finds it.
     s.log.push(.Structure(before))
     for number in new { mem_build(mut s, number, cutoff)? }
@@ -62,7 +64,7 @@ priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [h
 
 /// Puts back what [[mem_restructure]] took away. Changes to rows since then have been undone already.
 priv fn mem_restore(mut s: MemState, move before: MemBefore) -> bool {
-    let MemBefore { schema, id, tables, indexes, rewritten } = move before
+    let MemBefore { schema, id, tables, indexes, texts, rewritten } = move before
     s.schema = schema
     s.structure = id
     s.tables.append_move(move tables)
@@ -72,6 +74,8 @@ priv fn mem_restore(mut s: MemState, move before: MemBefore) -> bool {
     let _ = mem_swap_rows(mut s, move rewritten)
     s.indexes.append_move(move indexes)
     let (new, _) = mem_match_indexes(mut s)
+    s.texts.append_move(move texts)
+    let _ = mem_match_texts(mut s)
     // Every index of the old schema was either kept or put away.
     new.is_empty()
 }
@@ -158,7 +162,7 @@ priv fn mem_new_bytes(t: MemTable, was: hemolith.schema.Table, now: hemolith.sch
                 sources[place] = MemSource { part: mem_part(old, false), rewrite: .Some((i, choices.clone())) }
                 if first_rewrite.is_none() { first_rewrite = .Some(i) }
             },
-            .LosesData | .BuildIndex { .. } | .BuildUnique { .. } | .NeedsNoRows => {},
+            .LosesData | .BuildIndex { .. } | .BuildUnique { .. } | .BuildText { .. } | .NeedsNoRows => {},
         }
     }
     if first_rewrite.is_none() && !has_demands { return .None }

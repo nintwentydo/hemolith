@@ -61,6 +61,10 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
         },
         .Small(s) => small_answer(p, mut r, s, node)?,
         .Total(t) => total_answer(p, mut r, t, node.at)?,
+        .Matches { search, value, every } => matches_cell(p, mut r, search, value, every)?,
+        .Score { score, value } => score_cell(p, mut r, score, value)?,
+        .Distance { near, value } => distance_cell(p, mut r, near, value)?,
+        .RowNumber(level) => .Int(std.num.min(r.spots[level.to_u64()].number, std.i64.MAX.to_u64()).to_i64()),
         // Only an answer shows a row's ID with its table. Anything that compares one wants the row itself.
         .Heading(i) => match r.columns[i.to_u64()] {
             .Named(to) => .Ref(to),

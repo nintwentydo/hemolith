@@ -38,6 +38,7 @@ pub fn with_numbers(s: Schema, numbers: [TableNumber], next: u32) -> Schema fail
         }
         for u in mut t.uniques { u.number = free.take()? }
         for x in mut t.indexes { x.number = free.take()? }
+        for x in mut t.text_indexes { x.number = free.take()? }
     }
     done.tables.sort_by { a, b => a.number.cmp(b.number) }
     done.next_number = free.take()?
