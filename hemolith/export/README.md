@@ -108,7 +108,7 @@ They only go in a server with no users or roles. Load the databases first, under
 
 | The ID's time | What the new server says |
 | --- | --- |
-| Before the export | `write_id_too_old`. It can't tell if the write is in the export. Look first. |
+| Before the export | `write_id_too_old`. It can't tell if the write is in the export. [Look first](../../docs/changes.md#when-you-cant-ask), and remember that not finding it proves nothing. |
 | After it, and the write isn't in the export | The write happens, because this database never had it. |
 | After it, and the write is in the export. That takes a clock that's ahead. | It's refused, because the write has happened. |
 
