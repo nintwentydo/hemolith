@@ -182,6 +182,12 @@ def table(header, rows):
     return [line(header), "| " + " | ".join("-" * w if i == 0 else "-" * (w - 1) + ":" for i, w in enumerate(widths)) + " |", *map(line, rows)]
 
 
+def clients(counts):
+    """Such as "1, 8 or 32 clients"."""
+    *most, last = map(str, counts)
+    return (f"{', '.join(most)} or " if most else "") + last + (" client" if counts == [1] else " clients")
+
+
 def lengths(files):
     """How long each figure was measured for."""
     found = {(p["repeats"], p["seconds"]) for f in files if f["database"] == NEW and (p := (f.get("depends_on") or {}).get("preset"))}
@@ -212,9 +218,9 @@ def page(spec, counts, then, now, skipped, rehearsal=False):
         bad += [f"{when}, void: {x}" for x in bench.void_results([f for f in files if f["workload"] in asked.get(f["database"], []) and not f.get("options")])]
         for db, ws in asked.items():
             for w in ws:
-                if gone := [str(n) for n in counts if (db, w, n) not in found]:
+                if gone := [n for n in counts if (db, w, n) not in found]:
                     bad.append(f"{when}: " + (f"there was no time for {db}: {w}" if when == "now" and (db, w) in skipped else
-                                              f"there's no figure for {db}: {w} with {' or '.join(gone)} client{'' if gone == ['1'] else 's'}"))
+                                              f"there's no figure for {db}: {w} with {clients(gone)}"))
     rows, moved, waits, faster, slower, apart = [], [], [], 0, 0, {}
     for w in asked[NEW]:
         for n in counts:
@@ -252,7 +258,7 @@ def page(spec, counts, then, now, skipped, rehearsal=False):
                 + ". So Hemolith's changes of about that size may be the machine's.", ""]
     compared, wanted = sum(r[3] != "–" for r in rows), len(asked[NEW]) * len(counts)
     out += [(f"Of {compared} speeds" if compared == wanted else f"**Only {compared} of {wanted} speeds could be compared.** Of those") + f", {faster} are faster and {slower} are "
-            f"slower by more than chance. Requests a second, with {' or '.join(map(str, counts))} client{'' if counts == [1] else 's'}:", ""]
+            f"slower by more than chance. Requests a second, with {clients(counts)}:", ""]
     out += table(["", "Hemolith before", "now", "change", "", "Postgres before", "now", "Neo4j before", "SQLite before"], rows)
     out += ["", f"A change has a word beside it only if it's more than two equal runs were apart: {100 * MEANS_NOTHING['reads']:.0f}% for reads and {100 * MEANS_NOTHING['writes']:.0f}% for "
             "writes. `~` means that the figure itself is unsteady. Only the columns called \"now\" were timed now.", ""]

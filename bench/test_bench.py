@@ -1946,7 +1946,7 @@ class Again(unittest.TestCase):
             code, text, timed = self.from_start_to_page(d)
             self.assertEqual(code, 0, text)
             self.assertEqual(len(timed), 16)
-            self.assertIn("Of 39 speeds, 39 are faster and 0 are slower", text)
+            self.assertIn("Of 39 speeds, 39 are faster and 0 are slower by more than chance. Requests a second, with 1, 8 or 32 clients:", text)
             self.assertEqual(self.row(text, "order_by_id, 8")[1:7], ["100", "200", "+100%", "faster", "100", "100"])
             self.assertIn("5 × 10 s for each figure\n", text)
             self.assertIn("3 × 5 s or 3 × 10 s for each figure\n", text)
