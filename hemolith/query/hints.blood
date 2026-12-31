@@ -338,6 +338,10 @@ priv fn other_test(mut p: Parser, span: Span, word: str, negated: bool) -> Optio
     if word == "like" || word == "ilike" || word == "similar" || word == "rlike" || word == "regexp" || word == "glob" {
         return .Some(stop(mut p, .NotSupported, span, "Hemolith can't match patterns yet.", .None))
     }
+    // SQLite's `body match 'words'`. In `from T match`, it's an alias.
+    if word == "match" && look(p, 1).kind is .Text | .Parameter {
+        return .Some(stop(mut p, .NotSupported, span, "To search a field's words, write $MATCHES_LIKE.", .None))
+    }
     .None
 }
 

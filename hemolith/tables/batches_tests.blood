@@ -33,7 +33,7 @@ test "batches: any guess about how many are looked at gives the same entries, wh
                     for i in 1u64..=100 { let _ = put_row(m.schema(), "P", 5000 + i, [])?; all.push(ROWS_TO_WALK + i) }
                     let gone: Vec<u64> = [i for i in all if i % 10 == 0 && i <= ROWS_TO_WALK]
                     let cleared: Vec<hemolith.run.RowAt> = []
-                    let _ = hemolith.run.Changes.delete(t, gone, 1000, hemolith.run.Cutoff {}, mut cleared)?
+                    let _ = hemolith.run.Changes.delete(t, gone, 1000, hemolith.run.Cutoff {}, mut cleared, mut [])?
                     all.retain { i => i % 10 != 0 || i > ROWS_TO_WALK }
                 }
             let here = stand_at(m)

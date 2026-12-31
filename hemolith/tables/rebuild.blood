@@ -22,7 +22,7 @@ struct Sorting { path: str, bytes: u64 }
 /// Nowhere, so building an index is refused until there's a real one.
 fn Sorting.new() -> Sorting { Sorting { path: "", bytes: 0 } }
 
-fn sorting_in(folder: str, options: Options) -> Sorting { Sorting { path: "$folder/sort", bytes: options.sort_bytes } }
+fn sorting_in(folder: str, options: Options) -> Sorting { Sorting { path: "$folder/${options.sort_name}", bytes: options.sort_bytes } }
 
 /// How full to make each new page, in percent. A little room means that the next few changes don't split every page they touch.
 priv const FILL: u64 = 90
@@ -166,7 +166,7 @@ priv fn job_of(old: hemolith.schema.Schema, new: hemolith.schema.Schema, table: 
                 sources[at].rewrite = .Some((i, choices.clone()))
                 if rewrite.is_none() { rewrite = .Some(i) }
             },
-            .LosesData | .BuildIndex { .. } | .BuildUnique { .. } | .NeedsNoRows => {},
+            .LosesData | .BuildIndex { .. } | .BuildUnique { .. } | .BuildText { .. } | .NeedsNoRows => {},
         }
     }
     // If the rows stay as they are, only some fields are worth a look.

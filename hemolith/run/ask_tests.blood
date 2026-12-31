@@ -44,6 +44,11 @@ priv fn value_text(a: Answer, v: Shown) -> str {
         .Choice(t) => std.text.from_utf8_lossy(t),
         .Json(t) => std.text.from_utf8_lossy(t),
         .Bytes(b) => "${b.len()} bytes",
+        .Vector(b) => {
+            let out: Vec<u8> = []
+            hemolith.value.push_vector(mut out, hemolith.value.vector_numbers(b)) catch { hemolith.value.Error { .. } => return "not a vector" }
+            std.text.from_utf8_lossy(out)
+        },
         .Bool(x) => "$x",
         .Int(x) => "$x",
         .Decimal(x) => "$x",

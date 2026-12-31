@@ -45,7 +45,8 @@ LAYERS = {
 
 
 # What has to come up at least once in every run, on top of what each story raises by itself.
-REQUIRED = {"answered by the reference too", "looks in the middle of a request", "a delete that cleared something", "opened again", "tidied",
+REQUIRED = {"answered by the reference too", "looks in the middle of a request", "a delete that cleared something", "a delete that something still points at",
+            "a deleted row that was pointed at, and let go by the end", "opened again", "tidied",
             "the clock went back", "requests left open", *(f"refused: {code}" for code in (
                 "delete_blocked", "does_not_fit", "id_taken", "missing_row", "not_empty", "saved_rows_clash", "too_many_rows", "unique_clash")),
             *(f"mixed: {what}" for what in (

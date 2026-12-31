@@ -11,7 +11,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
-from conformance.compare import difference  # noqa: E402
+from conformance.compare import difference, exact_type  # noqa: E402
 from conformance.databases import Postgres, SQLite, SqlError, decode, tables_from  # noqa: E402
 from conformance.reader import Reader  # noqa: E402
 from conformance.run import HERE, choose, indent  # noqa: E402
@@ -55,11 +55,11 @@ def check(question, engine):
                 continue
             if rows is None:
                 raise SqlError("The SQL gave no rows. It has to end in a select.")
-            types = [kind for _, kind in step.columns]
+            types = [exact_type(kind) for _, kind in step.columns]
             if any(len(r) != len(types) for r in rows):
                 raise SqlError(f"The SQL gave {len(rows[0])} columns, and the answer has {len(types)}.")
             rows = [[decode(k, v) for k, v in zip(types, r)] for r in rows]
-            problem = difference(step.columns, step.rows, {"columns": [list(c) for c in step.columns], "rows": rows})
+            problem = difference(step.columns, step.rows, {"columns": [[h, k] for (h, _), k in zip(step.columns, types)], "rows": rows})
             if problem:
                 raise SqlError(problem)
             agreed += 1

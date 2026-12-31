@@ -1,0 +1,141 @@
+/// Compares the memory that a search is counted for with what the system says it takes. Our own sums can't notice a
+/// list that nobody added to them, and the system can.
+namespace hemolith.run
+
+/// What a request may hold without counting it, however big it is: room to split one search in, for example.
+priv const UNCOUNTED: u64 = 750_000
+
+/// A request to measure, over a table that `setup` makes. If there's a `row`, that's the text of the only one.
+priv struct Shape { name: str, setup: str, row: str = "", text: str, params: Params }
+
+priv fn store_for(shape: Shape) -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = store_with(shape.setup)?
+    // A request can't be as long as some of these are.
+    if !shape.row.is_empty() { assert say_with_room(store, "insert into T set t = $$p", with_param(.Text(shape.row.clone()))) == "changed 1 " }
+    store
+}
+
+/// The most memory that a request takes, on top of what was there before it. The system says so, and not Blood.
+///
+/// It's asked of `other` first, which holds the same. A process's first requests take up to 200 pages more than the same ones do later, and
+/// they don't hold more: they ask the heap for just as many bytes, in just as many pieces. The heap, the stack and the program's own code are
+/// using some pages for the first time then, and the system leaves those with the process. Asking `store` itself twice would hide whatever the
+/// first time left behind in it.
+priv fn real_peak(store: MemoryStore, other: MemoryStore, request: hemolith.query.Request, text: str, params: Params) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    send_it(other, request, text, params)
+    let _ = std.mem.trim_heap()
+    // This makes the highest mark start again from what's held now.
+    let file = std.sys.Fs.open("/proc/self/clear_refs", .Append)?
+    let reset = try std.sys.Fs.write_all(file, b"5")
+    std.sys.Fs.close_quiet(move file)
+    reset?
+    let before = std.perf.rss_bytes() ?? 0
+    send_it(store, request, text, params)
+    (std.perf.peak_rss_bytes() ?? 0).saturating_sub(before)
+}
+
+priv fn send_it(store: MemoryStore, request: hemolith.query.Request, text: str, params: Params) needs { std.sys.Clock, std.sys.Random } {
+    let result = try send(store, request, text, params, Limits { memory: 4_000_000_000, work: 100_000_000, ..PLENTY }, anything)
+    if move result is .Err(e) { let _ = dbg(error_text(e)) }
+}
+
+/// `count` different searches in one `select`. `make` gives the name and the text of each.
+priv fn searches_over(count: u64, function: str, make: u64 -> str) -> (str, Params) {
+    let params = Params.new()
+    let columns: Vec<str> = []
+    for i in 0..count {
+        params.set("p$i", .Text(make(i)))
+        columns.push("$function(t, $$p$i) as c$i")
+    }
+    ("select ${std.text.join(columns, ", ")} from T", params)
+}
+
+priv const TEXTS: str = "create table T (t text optional); create text index on T (t)"
+
+/// Every way we know to make a search hold a lot. The bigger `scale` is, the more of it.
+priv fn shapes(scale: u64) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    let long: u64 = 65_000
+    // Nothing to read, so all of it is what the request looks for.
+    for (name, piece) in [("one word again and again", "a "), ("joined words", "a-"), ("one long word", "a"), ("Han", "\u{6771}"), ("Korean in parts", "\u{1112}\u{1161}\u{11ab}"), ("accents", "e\u{301}a ")] {
+        let (text, params) = searches_over(4 * scale, "matches") { i => "w$i ${filled_with(piece, long)}" }
+        out.push(Shape { name: name.clone(), setup: TEXTS.clone(), text, params })
+    }
+    {
+        // What each one holds besides its text only shows if there are many.
+        let (text, params) = searches_over(40 * scale, "matches") { i => "w$i ${filled_with("a ", 3_000)}" }
+        out.push(Shape { name: "many short ones", setup: TEXTS.clone(), text, params })
+    }
+    {
+        let (text, params) = searches_over(5 * scale, "matches_all") { i => std.text.join(["w$i$j" for j in 0u64..990], " ") }
+        out.push(Shape { name: "different words", setup: TEXTS.clone(), text, params })
+    }
+    {
+        let (text, params) = searches_over(5 * scale, "matches_all") { i => "w$i ${many_groups()}" }
+        out.push(Shape { name: "words put together", setup: TEXTS.clone(), text, params })
+    }
+    // Small searches over a long text.
+    for (name, piece) in [("Han row", "\u{6771}\u{4eac}"), ("Korean row in parts", "\u{1112}\u{1161}\u{11ab}"), ("joined row", "a-"), ("marks", "\u{94d}\u{93c}"), ("plain row", "word ")] {
+        for (function, count) in [("matches", 5 * scale), ("matches", 1)] {
+            let (text, params) = searches_over(count, function) { i => "w$i" }
+            out.push(Shape { name: "$count small, $name", setup: TEXTS.clone(), row: filled_with(piece, 10_000 * scale), text, params })
+        }
+    }
+    {
+        // Two functions for each search, so each keeps the text.
+        let columns = ["(matches(t, 'w$i') or matches_all(t, 'w$i')) as c$i" for i in 0..scale]
+        out.push(Shape { name: "texts that are kept", setup: TEXTS.clone(), row: filled_with("word ", 10_000 * scale), text: "select ${std.text.join(columns, ", ")} from T", params: Params.new() })
+    }
+    for length in [1u64, 17, 4_001, 16_000] {
+        let params = Params.new()
+        let columns: Vec<str> = []
+        for i in 0..std.num.min(16 * scale, 80 * scale / (1 + length / 1_000)) {
+            params.set("p$i", vector_param([(i + j + 1).to_f32() for j in 0..length]))
+            columns.push("distance(v, $$p$i) as c$i")
+        }
+        out.push(Shape { name: "vectors of $length", setup: "create table T (v vector($length) optional)", text: "select ${std.text.join(columns, ", ")} from T", params })
+    }
+    {
+        let fields = 8 * scale
+        let params = with_param(.Text(std.text.join(["w$j" for j in 0u64..1_000], " ")))
+        let setup = "create table T (${std.text.join(["f$i text optional" for i in 0..fields], ", ")}); ${std.text.join(["create text index on T (f$i)" for i in 0..fields], "; ")}"
+        out.push(Shape { name: "scores", setup, text: "select ${std.text.join(["score(f$i, $$p) as c$i" for i in 0..fields], ", ")} from T", params })
+    }
+    {
+        let columns = ["matches(t, 'w$i ${filled_with("a ", long)}') as c$i" for i in 0..std.num.min(scale, 3)]
+        out.push(Shape { name: "in quotes", setup: TEXTS.clone(), text: "select ${std.text.join(columns, ", ")} from T", params: Params.new() })
+    }
+    out.push(Shape { name: "far too long", setup: TEXTS.clone(), text: "select matches(t, $$p) as c from T", params: with_param(.Text("a ".repeat(500_000 * scale))) })
+    out
+}
+
+/// Whether a request could have been let through while it held far more than its limit.
+priv fn is_hidden(name: str, real: u64, store: MemoryStore, request: hemolith.query.Request, text: str, params: Params) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if real <= UNCOUNTED { return false }
+    let limit = (real - UNCOUNTED) * 19 / 20
+    let said = refused_code(try send(store, request, text, params, Limits { memory: limit, work: 100_000_000, ..PLENTY }, anything))
+    // Any other refusal came after the memory was taken.
+    if said == "memory_limit" { return false }
+    dbg("$name took $real bytes, and got through with a limit of $limit")
+    true
+}
+
+test "a request that searches never holds much more than it's counted for" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemFs } {
+        let hidden: u64 = 0
+        let big: u64 = 0
+        for shape in shapes(4) {
+            let store = store_for(shape)?
+            defer MemoryStore.release(move store)
+            let other = store_for(shape)?
+            defer MemoryStore.release(move other)
+            let request = hemolith.query.parse(shape.text) catch { _ => { assert false; continue } }
+            let real = real_peak(store, other, request, shape.text, shape.params)?
+            if real > UNCOUNTED { big += 1 }
+            if is_hidden(shape.name, real, store, request, shape.text, shape.params) { hidden += 1 }
+        }
+        assert hidden == 0
+        // Otherwise it would prove nothing.
+        assert big >= 3
+    }
+}

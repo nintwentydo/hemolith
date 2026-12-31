@@ -86,7 +86,11 @@ pub fn read_header(file: std.os.Fd) -> (Vec<u8>, Layout) needs { std.sys.Fs } fa
     (b.view_of()[16..32].to_vec(), layout)
 }
 
-priv fn is_header(b: Vec<u8>) -> bool { std.bytes.load_u32_le(b, HEADER - 4) == checksum(b.view_of()[..HEADER - 4]) }
+priv fn is_header(b: [u8]) -> bool { std.bytes.load_u32_le(b, HEADER - 4) == checksum(b[..HEADER - 4]) }
+
+/// Whether a file that starts with these bytes is the one that [[create_file]] made with this ID. No other file has the ID, so this doesn't
+/// mind if the rest is damaged.
+pub fn has_id(b: [u8], id: [u8; 16]) -> bool { b.len >= HEADER && b[16..32] == id }
 
 /// One saved state: all it takes to find everything in the file as it was after write `number`.
 pub struct SavedRoot {

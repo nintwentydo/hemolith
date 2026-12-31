@@ -1,0 +1,84 @@
+namespace hemolith.schema
+
+/// What each reference points at, by name.
+priv fn pointing(s: Schema) -> Vec<str> {
+    let all: Vec<str> = []
+    for t in s.tables {
+        for f in t.fields {
+            if f.kind is .Reference(targets) { for n in targets { all.push("${t.name}.${f.name} -> ${if s.table(n) is .Some(to) { to.name.clone() } else { "nothing" }}") } }
+        }
+    }
+    all
+}
+
+/// Each table with a number of its own, picked at random and in a random order.
+priv fn any_numbers(mut r: std.rand.Rng, s: Schema) -> Vec<TableNumber> {
+    let numbers: Vec<TableNumber> = []
+    for t in s.tables {
+        let number: u32 = 0
+        while number == 0 || (numbers.find_index({ n => n.number == number })).is_some() { number = r.below(4 * s.tables.len() + 2).to_u32() }
+        numbers.push(TableNumber { table: t.name.clone(), number })
+    }
+    r.shuffle(mut numbers)
+    numbers
+}
+
+test "numbers: tables get the numbers they're given, and nothing else changes" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let s = everything()?
+    for _ in 0..50 {
+        let numbers = any_numbers(mut r, s)
+        let last: u32 = 0
+        for n in numbers { last = std.num.max(last, n.number) }
+        let next = last + 1 + r.below(20).to_u32()
+        let done = with_numbers(s, numbers, next)?
+        for n in numbers { assert done.table_named(n.table) is .Some(t) && t.number == n.number }
+        let was = pointing(s)
+        let now = pointing(done)
+        was.sort()
+        now.sort()
+        assert was == now
+        // Saving it checks every rule again.
+        let again = load(save(done)?)?
+        assert save(again)? == save(done)?
+        // Its own numbers put it back as it was, apart from the indexes.
+        let back = with_numbers(done, [TableNumber { table: t.name.clone(), number: t.number } for t in s.tables], s.next_free())?
+        assert print(back)? == print(s)?
+        // A new table gets a number that nothing has, or had before.
+        let more = apply(done, [table("Extra", [field("a", .Int)])], 0)?.schema
+        assert more.table_named("Extra") is .Some(t) && t.number >= next
+        assert done.next_free() >= next
+    }
+}
+
+test "numbers: a text index gets a new number too" {
+    let s = apply(Schema.new(), [table("A", [field("a", .Text), field("b", .Text)]), text_on("A", "a"), text_named("words", "A", "b"), .CreateIndex { table: "A", index: index(["a"]) }], 0)?.schema
+    let done = with_numbers(s, [TableNumber { table: "A", number: 9 }], 20)?
+    assert print(done)? == print(s)?
+    assert [x.number for x in done.tables[0].text_indexes] == [21u32, 22] && done.tables[0].indexes[0].number == 20 && done.next_free() == 23
+}
+
+priv fn numbering_from(s: Schema, numbers: [TableNumber], next: u32) -> str { match try with_numbers(s, numbers, next) { .Ok(_) => "", .Err(e) => e.code() } }
+priv fn numbering(s: Schema, numbers: [TableNumber]) -> str { numbering_from(s, numbers, 1_000) }
+
+test "numbers: anything but one number for each table is refused" {
+    let s = apply(Schema.new(), [table("A", [field("b", .Reference(["B"]))]), table("B", [field("x", .Int)])], 0)?.schema
+    let a = TableNumber { table: "A", number: 5 }
+    let b = TableNumber { table: "B", number: 2 }
+    assert numbering(s, [a.clone(), b.clone()]) == ""
+    assert numbering(s, []) == "impossible"
+    assert numbering(s, [a.clone()]) == "impossible"
+    assert numbering(s, [a.clone(), a.clone()]) == "impossible"
+    assert numbering(s, [a.clone(), TableNumber { table: "A", number: 6 }]) == "impossible"
+    assert numbering(s, [a.clone(), TableNumber { table: "C", number: 2 }]) == "unknown_table"
+    assert numbering(s, [a.clone(), TableNumber { table: "B", number: 5 }]) == "impossible"
+    assert numbering(s, [a.clone(), TableNumber { table: "B", number: 0 }]) == "impossible"
+    assert numbering(s, [a.clone(), b.clone(), b.clone()]) == "impossible"
+    // Nothing can have a number that wasn't given out.
+    assert numbering_from(s, [a.clone(), b.clone()], 0) == "impossible"
+    assert numbering_from(s, [a.clone(), b.clone()], 5) == "impossible"
+    assert numbering_from(s, [a.clone(), b.clone()], 6) == ""
+    // The reference has an index, which needs a number too. Then there has to be one left.
+    assert numbering_from(s, [a.clone(), b.clone()], u32.MAX) == "numbers_ran_out"
+    assert numbering_from(s, [a, b], u32.MAX - 1) == ""
+}

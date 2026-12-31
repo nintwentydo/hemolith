@@ -22,6 +22,7 @@
 //   float                        8 bytes, lowest first
 //   text, bytes, JSON            as they are
 //   reference                    16 bytes, then the table's number if there's more than one it could be
+//   vector                       four bytes a number, lowest first
 namespace hemolith.value
 
 /// The most slots a table can use up, counting removed fields.
@@ -84,10 +85,11 @@ priv fn offset_width(size: u64) -> u8 {
 
 priv fn push_slot(mut out: Vec<u8>, v: Value, t: FieldType) fails { Error } {
     match (v, t) {
-        // The three that own memory go straight in, because fitting them would copy them first.
+        // The ones that own memory go straight in, because fitting them would copy them first.
         (.Text(x), .Text) => push_long(mut out, x)?,
         (.Bytes(x), .Bytes) => push_long(mut out, x)?,
         (.Json(x), .Json) => push_long(mut out, x.text)?,
+        (.Vector(x), .Vector { length, measure }) => push_vector_bytes(mut out, x, length, measure)?,
         _ => push_fitted(mut out, fit(v, t)?, t)?,
     }
 }
@@ -424,7 +426,7 @@ pub fn Row.text(r: Row, slot: u64) -> Read<[u8]> {
 
 pub fn Row.bytes(r: Row, slot: u64) -> Read<[u8]> { r.raw(slot) }
 
-/// Any field as a [[Value]] of its own. Text, bytes and JSON are copied.
+/// Any field as a [[Value]] of its own. Text, bytes, JSON and vectors are copied.
 pub fn Row.value(r: Row, slot: u64, t: FieldType) -> Read<Value> {
     match t {
         .Text => match r.text(slot) {
@@ -455,6 +457,12 @@ pub fn Row.value(r: Row, slot: u64, t: FieldType) -> Read<Value> {
         .Time => r.time(slot).map { x => Value.Time(x) },
         .Timestamp => r.timestamp(slot).map { x => Value.Timestamp(x) },
         .Reference(targets) => r.reference(slot, targets).map { x => Value.Reference(x) },
+        .Vector { length, measure } => match r.vector(slot, length, measure) {
+            .Here(b) => .Here(.Vector(vector_numbers(b))),
+            .Missing => .Missing,
+            .NotYet => .NotYet,
+            .Damaged => .Damaged,
+        },
     }
 }
 

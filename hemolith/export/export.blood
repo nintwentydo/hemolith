@@ -1,0 +1,26 @@
+/// Exports: a whole database as plain files that anyone can read, and a database from those files.
+///
+/// ```blood
+/// let made = hemolith.export.export(moment, "shop", "/backups/shop-monday")?
+/// hemolith.export.quick_check("/backups/shop-monday")?
+/// hemolith.export.load("/backups/shop-monday", "/srv/new", options, 256 << 20)?
+/// ```
+///
+/// README.md has the form of the files, and what each check finds.
+///
+/// | File | What it has |
+/// | --- | --- |
+/// | `lines.blood` | one row as a line, and back |
+/// | `structure.blood` | the structure as text, and back |
+/// | `same.blood` | whether two structures mean the same |
+/// | `manifest.blood` | `export.json`, which says what's there |
+/// | `sheet.blood` | writing, reading and adding up files |
+/// | `write.blood` | making an export |
+/// | `load.blood` | the quick check, and making a database |
+/// | `rules.blood` | the `check` rules, while loading |
+/// | `full.blood` | the full check |
+/// | `error.blood` | what can go wrong |
+///
+/// **An export can come from someone who means harm.** So nothing in one is taken on trust: no name in it is used as a path, nothing in
+/// it can stop the program, and every row goes through the same checks as a write.
+namespace hemolith.export
