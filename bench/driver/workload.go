@@ -101,7 +101,8 @@ type Ledger struct {
 	LineQuantity int64            `json:"line_quantity"`
 	LineValue    int64            `json:"line_value"`
 	LineProducts int64            `json:"line_products"` // each line's product ID times its quantity
-	OrderIDs     int64            `json:"order_ids"`     // the new orders' IDs, added up
+	Marks                         // of what was taken from the stock, and of the new lines
+	OrderIDs     int64            `json:"order_ids"` // the new orders' IDs, added up
 	Refused      int64            `json:"refused"`
 	Unknown      int64            `json:"unknown"`
 	Deleted      []int64          `json:"deleted"`
@@ -110,11 +111,40 @@ type Ledger struct {
 	seen         int64
 }
 
-func (l *Ledger) keep(r *rand.Rand, s savedOrder) {
+// Marks show whether each product's stock and each line of the new orders is what it should be. Plain sums can't: they stay right if two products swap what was
+// taken from them. A row's mark depends on all of its values, and marks can be added up in any order.
+type Marks struct {
+	Stock int64 `json:"stock_marks"`
+	Lines int64 `json:"line_marks"`
+}
+
+func (m *Marks) stock(product, n int64) { m.Stock += mark(product) * n }
+
+func (m *Marks) line(order, number, product, quantity, price int64) {
+	m.Lines += mark(order, number, product, quantity, price)
+}
+
+// mark makes one number of a few, the same one as in oracle.py. All of this goes round at 64 bits.
+func mark(values ...int64) int64 {
+	h := uint64(0)
+	for _, v := range values {
+		h = (h ^ uint64(v)) * 0x9e3779b97f4a7c15
+		h ^= h >> 32
+	}
+	return int64(h)
+}
+
+func marksOf(ctx context.Context, d DB) (m Marks, err error) {
+	err = d.Rows(ctx, m.stock, m.line)
+	return m, err
+}
+
+// keep takes a sample. It has random numbers of its own, so that it doesn't change what a worker asks next.
+func (l *Ledger) keep(s savedOrder) {
 	l.seen++
 	if len(l.Sample) < 200 {
 		l.Sample = append(l.Sample, s)
-	} else if i := r.Int64N(l.seen); i < 200 {
+	} else if i := rand.Int64N(l.seen); i < 200 {
 		l.Sample[i] = s
 	}
 }
@@ -126,6 +156,8 @@ func (l *Ledger) merge(o *Ledger) {
 	l.LineQuantity += o.LineQuantity
 	l.LineValue += o.LineValue
 	l.LineProducts += o.LineProducts
+	l.Stock += o.Stock
+	l.Lines += o.Lines
 	l.OrderIDs += o.OrderIDs
 	l.Refused += o.Refused
 	l.Unknown += o.Unknown
@@ -317,7 +349,7 @@ func (w *Worker) insertOrder(ctx context.Context, o Order) (string, error) {
 	w.ledger.Orders++
 	w.ledger.OrderTotal += o.Total
 	w.ledger.OrderIDs += o.ID
-	w.ledger.keep(w.r, savedOrder{Order: o})
+	w.ledger.keep(savedOrder{Order: o})
 	return "", nil
 }
 
@@ -348,7 +380,11 @@ func (w *Worker) placeOrder(ctx context.Context, o Order, items []Item) (string,
 	w.ledger.LineQuantity += quantity
 	w.ledger.LineValue += want
 	w.ledger.LineProducts += products
-	w.ledger.keep(w.r, savedOrder{o, items})
+	for i, it := range items {
+		w.ledger.stock(it.Product, it.Quantity)
+		w.ledger.line(o.ID, int64(i+1), it.Product, it.Quantity, w.prices[it.Product])
+	}
+	w.ledger.keep(savedOrder{o, items})
 	if total != want {
 		return fmt.Sprintf("order %d: total is %d, expected %d", o.ID, total, want), nil
 	}

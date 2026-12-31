@@ -93,6 +93,8 @@ type DB interface {
 	// Changes is quicker, for after writing to the large data: how many orders and order lines there are, how much stock is left,
 	// how many orders have each status, and the same sums as Totals over only the orders from newOrderBase up, with names starting "new_".
 	Changes(ctx context.Context) (map[string]int64, error)
+	// Rows reads the stock of every product, and every line of the orders from newOrderBase up.
+	Rows(ctx context.Context, stock func(product, left int64), line func(order, number, product, quantity, price int64)) error
 	// Settings reads settings back from the running database, durability first.
 	Settings(ctx context.Context) (map[string]string, error)
 	// Retries is how many times any client has had to run a write again.
@@ -139,6 +141,7 @@ type Spec struct {
 	// Stopping leaves its log as it is, and starting goes through it and clears it. So after loading it's started once more.
 	StartClearsLog bool              `json:"start_clears_log,omitempty"`
 	Cannot         map[string]string `json:"cannot,omitempty"` // workloads it can't do yet, and why
+	Asked          string            `json:"asked"`            // how a question gets to it
 	Isolation      string            `json:"isolation"`
 	Notes          []string          `json:"notes,omitempty"`
 }

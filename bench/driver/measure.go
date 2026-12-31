@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"math/bits"
 	"os"
@@ -66,6 +67,8 @@ type Measurement struct {
 	Wrong        int64    `json:"wrong"`
 	Examples     []string `json:"examples,omitempty"`
 	StoppedEarly bool     `json:"stopped_early,omitempty"`
+	// How many orders there were when the timing of a workload that writes began. How far a database got while it warmed up makes a difference to it.
+	Orders int64 `json:"orders,omitempty"`
 	// When no client got an answer for a second or more, in the repeats that count and while settling. An empty list says that we looked.
 	Stops         []Stop `json:"stops"`
 	SettlingStops []Stop `json:"settling_stops,omitempty"`
@@ -75,6 +78,18 @@ type Measurement struct {
 	Settling []Stretch `json:"settling"`
 	// One small write and flush on this disk, just before a workload that writes was timed.
 	Flush *Flush `json:"flush_us,omitempty"`
+}
+
+// blame counts the wrong answers of a burst. They matter whether or not it was timed.
+func (m *Measurement) blame(ts []tally) {
+	for _, t := range ts {
+		m.Wrong += t.wrong
+		for _, e := range t.examples {
+			if len(m.Examples) < 5 && strings.HasPrefix(e, "wrong: ") {
+				m.Examples = append(m.Examples, e)
+			}
+		}
+	}
 }
 
 type counters struct {
@@ -309,13 +324,19 @@ func (b *Bench) stillThere(ctx context.Context) (said string, answers bool) {
 	return fmt.Sprintf("but another connection got its answer in %.3f s", time.Since(began).Seconds()), true
 }
 
+// seedFor decides what a burst asks, and depends on nothing else. So every database is asked the same, however long it took to warm up.
+func (b *Bench) seedFor(workload, what string, n, number int) uint64 {
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%d %s %s %d %d", b.seed, workload, what, n, number)
+	return h.Sum64()
+}
+
 // burst runs one workload with n clients for a while, and returns what each saw, and when none of them saw anything.
-func (b *Bench) burst(ctx context.Context, workload string, n int, length time.Duration) (*seen, error) {
+func (b *Bench) burst(ctx context.Context, workload string, n int, length time.Duration, seed uint64) (*seen, error) {
 	clients, err := b.connect(ctx, n)
 	if err != nil {
 		return nil, err
 	}
-	b.seed++
 	limited := slowKind(workload)
 	tallies := make([]tally, n)
 	var wg sync.WaitGroup
@@ -340,7 +361,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 	end := start.Add(length)
 	for i := range n {
 		wg.Go(func() {
-			w := newWorker(b.work, clients[i], i, n, b.seed)
+			w := newWorker(b.work, clients[i], i, n, seed)
 			t := &tallies[i]
 			t.took = &times{}
 			before := time.Now()
@@ -422,26 +443,34 @@ const (
 	longestStretch  = 20.0 // for one that mostly waits for the disk
 )
 
+// settled is what we saw while a workload warmed up.
+type settled struct {
+	stretches []Stretch
+	stops     []Stop
+	wrong     []tally // of the bursts with a wrong answer
+}
+
 // settle runs a workload until each request costs the same as before, or until most.
-func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) (out []Stretch, stops []Stop, err error) {
+func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) (*settled, error) {
+	out := &settled{}
 	began := time.Now()
 	from, requests, seconds := b.meter.now(), int64(0), 0.0
-	for {
-		s, err := b.burst(ctx, workload, n, time.Second)
+	for number := 0; ; number++ {
+		s, err := b.burst(ctx, workload, n, time.Second, b.seedFor(workload, "settling", n, number))
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		stops = append(stops, s.stops...)
+		out.stops = append(out.stops, s.stops...)
 		last, none := s.start, false
 		for _, t := range s.tallies {
 			requests += t.took.total
 			if t.last.After(last) {
 				last = t.last
 			}
+			if t.wrong > 0 {
+				out.wrong = append(out.wrong, t)
+			}
 			for _, e := range t.examples {
-				if !strings.HasPrefix(e, "error") {
-					continue // wrong answers are counted when it's measured
-				}
 				fmt.Fprintf(os.Stderr, "while settling %s with %d clients: %s\n", workload, n, e)
 			}
 			none = none || t.none
@@ -455,11 +484,11 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 		over := time.Since(began) >= most || none || workload == "delete_order" && b.work.nextDelete.Load() > b.work.orders/4 // leave enough to time
 		if seconds >= shortestStretch && (cpu >= enoughCPU || seconds >= longestStretch) || over && seconds >= shortestStretch {
 			each := float64(max(requests, 1))
-			out = append(out, Stretch{seconds, float64(requests) / seconds, 1e6 * cpu / each, float64(now.rops-from.rops) / each})
+			out.stretches = append(out.stretches, Stretch{seconds, float64(requests) / seconds, 1e6 * cpu / each, float64(now.rops-from.rops) / each})
 			from, requests, seconds = now, 0, 0
 		}
-		if over || level(out) {
-			return out, stops, nil
+		if over || level(out.stretches) {
+			return out, nil
 		}
 	}
 }
@@ -487,24 +516,26 @@ func level(s []Stretch) bool {
 
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
 	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores, Repeats: []Repeat{}, Stops: []Stop{}}
-	warming, err := b.burst(ctx, workload, n, warm)
+	warming, err := b.burst(ctx, workload, n, warm, b.seedFor(workload, "warming up", n, 0))
 	if err != nil {
 		return nil, err
 	}
 	// Nothing here is timed, but a failure still matters. It can leave a write with an unknown outcome.
+	m.blame(warming.tallies)
 	for _, t := range warming.tallies {
 		for _, e := range t.examples {
-			if strings.HasPrefix(e, "error") {
-				fmt.Fprintf(os.Stderr, "while warming up %s with %d clients: %s\n", workload, n, e)
-			}
+			fmt.Fprintf(os.Stderr, "while warming up %s with %d clients: %s\n", workload, n, e)
 		}
+	}
+	if isWrite(workload) {
+		m.Orders = b.work.orders + b.ledger.Orders - int64(len(b.ledger.Deleted))
 	}
 	all := &times{}
 	for len(m.Repeats) < repeats {
 		retries, refused := b.db.Retries(), b.ledger.Refused
 		before := b.meter.now()
 		watch := watchForFreezes()
-		s, err := b.burst(ctx, workload, n, length)
+		s, err := b.burst(ctx, workload, n, length, b.seedFor(workload, "repeat", n, len(m.Repeats)))
 		frozen := watch.stop()
 		if err != nil {
 			return nil, err

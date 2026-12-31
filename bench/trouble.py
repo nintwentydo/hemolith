@@ -30,6 +30,8 @@ MISTAKES = {
     "lost-write": [("time", "insert_order", [LOST, "'orders'"])],
     "half-order": [("time", "place_order", [LOST, "'order_lines'"])],
     "wrong-product": [("time", "place_order", [LOST, "'line_products'"])],
+    "swapped-lines": [("time", "place_order", [bench.MARKS["line_marks"]])],  # after these two, every count and sum is right
+    "wrong-stock": [("time", "place_order", [bench.MARKS["stock_marks"]])],
     "lost-update": [("time", "update_order", [LOST, "'orders on hold'"])],
     "slow-start": [("time", "order_by_id", ["still speeding up"])],
     "busy-client": [("time", "order_by_id", ["the client's cores were full"])],

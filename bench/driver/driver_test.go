@@ -492,7 +492,7 @@ func TestARequestWithNoAnswerIsCounted(t *testing.T) {
 	work.pool.Orders.Rows = make([]Point[int64], 1)
 	b := &Bench{name: "deaf", db: &deaf{answers: true}, work: work, limit: time.Second}
 	began := time.Now()
-	s, err := b.burst(context.Background(), "order_by_id", 2, 20*time.Millisecond)
+	s, err := b.burst(context.Background(), "order_by_id", 2, 20*time.Millisecond, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,7 +516,7 @@ func TestLookingAtTheServerIsNotAStop(t *testing.T) {
 	work := &Work{pool: &Pool{Reach: make([]PoolRow[int64], 1)}}
 	b := &Bench{db: &deaf{answers: true, takes: 1200 * time.Millisecond}, work: work, limit: 10 * time.Millisecond}
 	began := time.Now()
-	s, err := b.burst(context.Background(), "reachable_3", 1, 20*time.Millisecond)
+	s, err := b.burst(context.Background(), "reachable_3", 1, 20*time.Millisecond, 1)
 	if err != nil || s.tallies[0].timeouts == 0 || time.Since(began) < time.Second {
 		t.Fatalf("it never looked: %v, %d timeouts after %v", err, s.tallies[0].timeouts, time.Since(began))
 	}
@@ -680,7 +680,7 @@ func TestAServerThatIsGoneWhileItIsTimedIsNoticed(t *testing.T) {
 			db.early.Store(1)
 		}
 		b := &Bench{name: "deaf", db: db, work: work, limit: 10 * time.Millisecond}
-		_, err := b.burst(context.Background(), workload, 1, 20*time.Millisecond)
+		_, err := b.burst(context.Background(), workload, 1, 20*time.Millisecond, 1)
 		t.Fatal("it went on", err)
 	}
 	// Each request about friends has a limit of its own, so none of them is ever late
@@ -788,5 +788,272 @@ func TestWrongAnswerStaysWhenALaterQuestionFails(t *testing.T) {
 	}
 	if _, wrong, _, _, _ = askPool([]Client{nil}, rows, t.TempDir(), "order_by_id", failed); wrong != 0 {
 		t.Fatal("a question that got no answer counts as a wrong answer")
+	}
+}
+
+// asking writes down what it's asked, with a new list for each repeat. Its first few answers can be wrong.
+type asking struct {
+	DB
+	mu    sync.Mutex
+	lists [][]int64
+	wrong int
+}
+
+func (d *asking) Client(context.Context) (Client, error) { return &askingClient{db: d}, nil }
+
+// Retries is what a measurement looks at just before and after each repeat.
+func (d *asking) Retries() int64 { d.lists = append(d.lists, nil); return 0 }
+
+type askingClient struct {
+	Client
+	db *asking
+}
+
+func (c *askingClient) OrderByID(_ context.Context, id int64) (Order, bool, error) {
+	c.db.mu.Lock()
+	defer c.db.mu.Unlock()
+	if n := len(c.db.lists); n > 0 {
+		c.db.lists[n-1] = append(c.db.lists[n-1], id)
+	}
+	c.db.wrong--
+	return Order{}, c.db.wrong >= 0, nil
+}
+
+func manyQuestions() *Work {
+	w := &Work{pool: &Pool{}}
+	for i := range int64(100_000) {
+		w.pool.Orders.Rows = append(w.pool.Orders.Rows, Point[int64]{Q: i}) // none of them is there
+	}
+	return w
+}
+
+// One database may take longer to warm up than another. What they're asked while they're timed has to be the same all the same.
+func TestTheQuestionsDontDependOnWarmingUp(t *testing.T) {
+	const enough = 50
+	ask := func(settling int, warm time.Duration, clients int) (out [][]int64) {
+		db := &asking{}
+		b := &Bench{db: db, work: manyQuestions()}
+		for range settling {
+			if _, err := b.settle(t.Context(), "order_by_id", clients, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := b.measure(t.Context(), "order_by_id", clients, 2, warm, 50*time.Millisecond, 4); err != nil {
+			t.Fatal(err)
+		}
+		for _, list := range db.lists {
+			if len(list) >= enough {
+				out = append(out, list[:enough])
+			}
+		}
+		if len(out) != 2 {
+			t.Fatalf("%d repeats with enough questions", len(out))
+		}
+		return out
+	}
+	short, long := ask(0, 0, 1), ask(2, 30*time.Millisecond, 1)
+	if !slices.Equal(short[0], long[0]) || !slices.Equal(short[1], long[1]) {
+		t.Error("the questions changed when it warmed up for longer")
+	}
+	if slices.Equal(short[0], short[1]) {
+		t.Error("two repeats ask the same, so the second only shows what's in memory")
+	}
+	b := &Bench{}
+	seeds := map[uint64]bool{}
+	for _, workload := range []string{"order_by_id", "mixed"} {
+		for _, what := range []string{"settling", "warming up", "repeat"} {
+			for _, n := range []int{1, 8} {
+				for number := range 3 {
+					seeds[b.seedFor(workload, what, n, number)] = true
+				}
+			}
+		}
+	}
+	if len(seeds) != 2*3*2*3 {
+		t.Errorf("only %d different seeds", len(seeds))
+	}
+}
+
+func TestTheSampleDoesntChangeTheQuestions(t *testing.T) {
+	w := newWorker(&Work{prices: make([]int64, 8), customers: 9}, writes{}, 0, 1, 3)
+	same := newWorker(&Work{prices: make([]int64, 8), customers: 9}, writes{}, 0, 1, 3)
+	w.ledger.Sample, w.ledger.seen = make([]savedOrder, 200), 200
+	for range 5 {
+		for _, w := range []*Worker{w, same} {
+			if wrong, err := w.ask(t.Context(), "insert_order", false); wrong != "" || err != nil {
+				t.Fatal(wrong, err)
+			}
+		}
+	}
+	if w.r.Int64() != same.r.Int64() {
+		t.Error("a full sample changed what's asked next")
+	}
+}
+
+type writes struct{ Client }
+
+func (writes) InsertOrder(context.Context, Order) error { return nil }
+
+// A wrong answer before the timing says as much about a database as one during it.
+func TestWrongAnswersWhileWarmingUpCount(t *testing.T) {
+	db := &asking{wrong: 1}
+	m, err := (&Bench{db: db, work: manyQuestions()}).measure(t.Context(), "order_by_id", 1, 1, 10*time.Millisecond, 10*time.Millisecond, 4)
+	if err != nil || m.Wrong != 1 || len(m.Examples) != 1 {
+		t.Errorf("one wrong answer just before the timing: %d counted, %q, %v", m.Wrong, m.Examples, err)
+	}
+	defer func(f *os.File) { os.Stdin = f }(os.Stdin)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte("GO 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdin, _ = os.Open(filepath.Join(dir, "go"))
+	if err := timeAll(t.Context(), &Bench{db: &asking{wrong: 1}, work: manyQuestions()}, []string{"order_by_id"}, []int{1, 2}, 1, 0, 0.01, 0, dir, "", 4); err != nil {
+		t.Fatal(err)
+	}
+	var found []Measurement
+	raw, _ := os.ReadFile(filepath.Join(dir, "measurements.json"))
+	if err := json.Unmarshal(raw, &found); err != nil || len(found) != 2 {
+		t.Fatal(len(found), err)
+	}
+	for _, m := range found {
+		if m.Wrong != 1 || len(m.Examples) != 1 {
+			t.Errorf("one wrong answer while settling: %d counted with %d clients, %q", m.Wrong, m.Clients, m.Examples)
+		}
+	}
+}
+
+func TestHowManyOrdersThereWere(t *testing.T) {
+	for warm, right := range map[time.Duration]func(int64) bool{0: func(n int64) bool { return n == 153 }, 20 * time.Millisecond: func(n int64) bool { return n > 100 && n < 153 }} {
+		b := &Bench{db: &deaf{}, work: &Work{pool: &Pool{}, orders: 150}, limit: time.Second, ledger: Ledger{Orders: 5, Deleted: []int64{1, 2}}}
+		m, err := b.measure(t.Context(), "delete_order", 1, 1, warm, 10*time.Millisecond, 4)
+		if err != nil || !right(m.Orders) {
+			t.Errorf("after warming up for %v: %d orders, %v", warm, m.Orders, err)
+		}
+	}
+	m, err := (&Bench{db: &asking{}, work: manyQuestions()}).measure(t.Context(), "order_by_id", 1, 1, 0, 10*time.Millisecond, 4)
+	if err != nil || m.Orders != 0 {
+		t.Errorf("a read has %d orders beside it, %v", m.Orders, err)
+	}
+}
+
+func TestPostgresTakesNothingFromTheEnvironment(t *testing.T) {
+	for name, value := range map[string]string{"PGOPTIONS": "-c synchronous_commit=off", "PGAPPNAME": "x", "PGTZ": "UTC", "PGCONNECT_TIMEOUT": "9"} {
+		t.Setenv(name, value)
+	}
+	db, err := openPostgres(t.Context(), Config{Settings: "../settings", Options: map[string]string{"isolation": "serializable"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.(*pgDB).config()
+	if err != nil || len(c.RuntimeParams) != 1 || c.RuntimeParams["default_transaction_isolation"] != "serializable" || c.ConnectTimeout == 9*time.Second {
+		t.Errorf("it would run with %v and wait for %v, %v", c.RuntimeParams, c.ConnectTimeout, err)
+	}
+}
+
+func TestReachableNeedsItsRow(t *testing.T) {
+	rows := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"rows": [%s], "complete": true}`, rows)
+	}))
+	defer server.Close()
+	defer func(old string) { hemolithPort = old }(hemolithPort)
+	hemolithPort = server.URL[strings.LastIndex(server.URL, ":")+1:]
+	db, err := openHemolith(t.Context(), Config{Settings: "../settings"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := db.Client(t.Context())
+	for _, x := range []struct {
+		rows  string
+		n     int64
+		fails bool
+	}{{"[0]", 0, false}, {"[7]", 7, false}, {"", 0, true}, {"[7], [7]", 0, true}} { // nobody within three steps is an answer of its own
+		rows = x.rows
+		if n, err := c.Reachable3(t.Context(), 1); (err != nil) != x.fails || !x.fails && n != x.n {
+			t.Errorf("for the rows %q it says %d, %v", rows, n, err)
+		}
+	}
+}
+
+// shop keeps the stock and the lines of new orders, as a database does.
+type shop struct {
+	DB
+	left  map[int64]int64
+	lines [][5]int64
+	work  *Work
+}
+
+type till struct {
+	Client
+	*shop
+}
+
+func (s till) PlaceOrder(_ context.Context, o Order, items []Item) (total int64, ok bool, err error) {
+	if slices.ContainsFunc(items, func(i Item) bool { return i.Quantity > maxStock }) {
+		return 0, false, nil
+	}
+	for i, it := range items {
+		s.left[it.Product] -= it.Quantity
+		s.lines = append(s.lines, [5]int64{o.ID, int64(i + 1), it.Product, it.Quantity, s.work.prices[it.Product]})
+		total += it.Quantity * s.work.prices[it.Product]
+	}
+	return total, true, nil
+}
+
+func (s *shop) Rows(_ context.Context, stock func(_, _ int64), line func(_, _, _, _, _ int64)) error {
+	for product, n := range s.left {
+		stock(product, n)
+	}
+	for _, l := range s.lines {
+		line(l[0], l[1], l[2], l[3], l[4])
+	}
+	return nil
+}
+
+// Each of these mistakes leaves every count and every sum as it should be.
+func TestMarksNoticeWhatSumsCannot(t *testing.T) {
+	work := &Work{prices: []int64{0, 10, 10, 30, 40, 50, 60, 70}, customers: 9}
+	s := &shop{left: map[int64]int64{}, work: work}
+	for p := range int64(7) {
+		s.left[p+1] = 1000 * (p + 1)
+	}
+	before, err := marksOf(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newWorker(work, till{shop: s}, 0, 1, 3)
+	for range 300 {
+		if wrong, err := w.ask(t.Context(), "place_order", false); wrong != "" || err != nil {
+			t.Fatal(wrong, err)
+		}
+	}
+	want := Marks{before.Stock - w.ledger.Stock, w.ledger.Lines}
+	compare := func(what string, stock, lines bool) {
+		t.Helper()
+		if got, _ := marksOf(t.Context(), s); (got.Stock == want.Stock) != stock || (got.Lines == want.Lines) != lines {
+			t.Errorf("%s: %v, expected %v", what, got, want)
+		}
+	}
+	compare("nothing wrong", true, true)
+	slices.Reverse(s.lines)
+	compare("in another order", true, true)
+	s.left[3], s.left[4] = s.left[3]-1, s.left[4]+1
+	compare("the stock of another product", false, true)
+	s.left[3], s.left[4] = s.left[3]+1, s.left[4]-1
+	for i := range 5 { // two lines swap one value: the order, the number, the product, the quantity or the price
+		a, b := &s.lines[0], &s.lines[0]
+		for j := range s.lines {
+			if s.lines[j][i] != a[i] {
+				b = &s.lines[j]
+			}
+		}
+		a[i], b[i] = b[i], a[i]
+		compare(fmt.Sprintf("value %d of two lines", i), true, false)
+		a[i], b[i] = b[i], a[i]
+	}
+	compare("nothing wrong again", true, true)
+	// oracle.py has a test with the same two numbers.
+	if a, b := mark(7), mark(1_000_000_001, 2, 7, 3, 995); a != 6018027439040311425 || b != 5665077928866863648 {
+		t.Errorf("the marks are %d and %d", a, b)
 	}
 }

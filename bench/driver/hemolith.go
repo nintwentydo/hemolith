@@ -43,7 +43,8 @@ func init() {
 		// Files here, and not folders as in the others. The server keeps its users in a database of its own.
 		LogDirs:   []string{"server/databases/*/log?", "server/users/log?"},
 		Cannot:    map[string]string{"filtered_route": "a search can't leave out links yet"},
-		Isolation: "serialisable (the only one it has)",
+		Asked:     "It gets the text of each question every time, with the values beside it",
+		Isolation: "serialisable (the only one it has), which is stricter than read committed",
 		Notes: []string{"Each request goes over HTTP, as JSON, with a password.",
 			"It clears its log at 256 MB (`log_mb`). **That isn't its default, which is 64.** Postgres has 8 GB here (`max_wal_size`). We loaded further from a " +
 				"copy with 18.5 million rows, two servers side by side for five minutes: 64 MB saved 0.73 million rows and 1,024 MB saved 2.30 million. " +
@@ -608,6 +609,27 @@ func (d *hemolithDB) count(ctx context.Context, changes bool) (map[string]int64,
 	return out, failed
 }
 
+func (d *hemolithDB) Rows(ctx context.Context, stock func(product, left int64), line func(order, number, product, quantity, price int64)) error {
+	c := d.client()
+	defer c.Close()
+	var order, product asNumber
+	var number, n, price int64
+	err := c.eachRowOf(ctx, hemolithRequest{Query: "select id, stock from Product", TimeLimit: longestRequest}, func(r hemolithRow) error {
+		err := r.read(&product, &n)
+		stock(int64(product), n)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return c.eachRowOf(ctx, hemolithRequest{Query: "select order.id as order, line, product.id as product, quantity, price from Line where order.id >= '" +
+		hemolithID(newOrderBase) + "'", TimeLimit: longestRequest}, func(r hemolithRow) error {
+		err := r.read(&order, &number, &product, &n, &price)
+		line(int64(order), number, int64(product), n, price)
+		return err
+	})
+}
+
 // ------------------------------------------------------------ the questions
 
 func (c *hemolithClient) Close() error { c.http.CloseIdleConnections(); return nil }
@@ -735,10 +757,13 @@ func (c *hemolithClient) FriendsOfFriends(ctx context.Context, person int64) ([]
 
 func (c *hemolithClient) Reachable3(ctx context.Context, person int64) (n int64, err error) {
 	a, err := c.named(ctx, "reachable_3", values{"id": hemolithID(person)})
-	if err == nil {
-		_, err = a.one(&n)
+	if err != nil {
+		return 0, err
 	}
-	return n, err
+	if there, err := a.one(&n); there || err != nil {
+		return n, err
+	}
+	return 0, errors.New("hemolith: there was no row with the count in it")
 }
 
 func (c *hemolithClient) ShortestRoute(ctx context.Context, from, to int64) ([]int64, error) {

@@ -27,6 +27,7 @@ func init() {
 		PlainCSV:  true,
 		Env:       map[string]string{"BOLT_PORT": neoPort},
 		LogDirs:   []string{"neo4j/transactions"},
+		Asked:     "It gets the text of each question every time, and looks up the plan it made before",
 		Isolation: "read committed (its default)",
 		Notes: []string{
 			"Community Edition doesn't include Enterprise's faster parallel and pipelined query runtimes.",
@@ -157,6 +158,24 @@ func (d *neoDB) Totals(ctx context.Context) (map[string]int64, error) {
 		}
 	}
 	return out, d.statuses(ctx, out)
+}
+
+func (d *neoDB) Rows(ctx context.Context, stock func(product, left int64), line func(order, number, product, quantity, price int64)) error {
+	c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeRead)}
+	defer c.Close()
+	n := func(r *neo4j.Record, i int) int64 { return r.Values[i].(int64) }
+	rows, err := c.run(ctx, "MATCH (p:Product) RETURN p.id, p.stock", nil)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		stock(n(r, 0), n(r, 1))
+	}
+	rows, err = c.run(ctx, fmt.Sprintf("MATCH (o:Order)-[l:CONTAINS]->(p) WHERE o.id >= %d RETURN o.id, l.line, p.id, l.quantity, l.price", newOrderBase), nil)
+	for _, r := range rows {
+		line(n(r, 0), n(r, 1), n(r, 2), n(r, 3), n(r, 4))
+	}
+	return err
 }
 
 // eachPart asks one question of every node with a label, a range of IDs at a time, four ranges at once, and hands over each row.
