@@ -66,6 +66,13 @@ fn Seating.is_using(s: Seating, f: u32, words: u64) -> bool {
     false
 }
 
+/// The frame that a look using this word is looking at, or `NONE`. The same kind of load as `is_using`, for the same reason.
+@inline
+fn Seating.frame_in(s: Seating, i: u64) -> u32 {
+    let f = s.using[i].load(.SeqCst)
+    if f == 0 { NONE } else { f - 1 }
+}
+
 fn Seating.is_empty(s: Seating) -> bool {
     for i in 0u64..WORDS_EACH { if s.using[i].load(.SeqCst) != 0 { return false } }
     true
@@ -129,6 +136,6 @@ pub fn Seat.close<S: Steps + std.Shareable>(move s: Seat<S>) {
     cache.locked { mut b =>
         b.reads[n].open = false
         // Left over from a read that failed. Somebody may still be looking at it.
-        if cache.seats[n].take_spare() is .Some(claim) { if !cache.steps.skips(.ReturnSpare) { b.place(claim.frame, .Retired) } }
+        if cache.seats[n].take_spare() is .Some(claim) { if cache.steps.skips(.CheckSpare) { b.place(claim.frame, .Vacant) } else if !cache.steps.skips(.ReturnSpare) { b.retire(claim.frame) } }
     }
 }

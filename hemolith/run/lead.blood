@@ -1,0 +1,370 @@
+// Starting from the other side.
+//
+// `select … from Person where exists(friends where id = $me)` could ask everyone whether I'm their friend. It's quicker to read my friends.
+// `select … from Post where exists(author.friends where id = $me)` is one step further away: find my friends, then read each one's posts. If
+// an index has those in order and only the first few are wanted, it reads the newest of each friend's and stops.
+//
+// What's found this way is never the whole story. Every filter still looks at every row, so it only has to be sure not to miss one.
+//
+// **It never starts from a table that the login can't read.** A request can name one of its rows without asking for that right, because
+// `author.id` and `author.posts` read nothing from Person. If this read Person anyway, the work, the time and the memory would say what's there.
+namespace hemolith.run
+
+/// Rows that another loop leads to.
+@derive(Copy)
+priv struct Lead {
+    priv from: u32,
+    /// The reference in that loop's rows that leads here, or [[NOTHING]] if they're its rows themselves.
+    priv field: u32,
+    /// The plain way: a place in `Plan.ways`.
+    priv otherwise: u32,
+    /// Whether it most likely leads to a few rows, so it's worth trying before the plain way.
+    priv is_likely: bool,
+}
+
+/// The rows that point at each row that another loop finds.
+@derive(Copy)
+priv struct Each {
+    priv from: u32,
+    /// How to find the ones that point at one of them, while that one is the row at this loop's level: a place in `Plan.ways`.
+    priv inner: u32,
+    priv otherwise: u32,
+    priv is_likely: bool,
+}
+
+/// Which way a loop went, if its plan had a choice.
+@derive(Copy, Eq)
+priv enum Led { No, ByLead, ByEach }
+
+/// A row that something might point at.
+@derive(Copy)
+priv struct Member { priv number: u64, priv id: std.Uuid }
+
+// --- Choosing ---
+
+/// How many of these can sit inside each other. Each one is planned from scratch, so without a limit a small request could take a lot of
+/// planning.
+priv const MOST_LEADS: u32 = 3
+/// How many times one request looks for them. After that it does without.
+priv const MOST_LEADS_TRIED: u32 = 256
+/// How much planning they can take: each filter that's looked at, each part of one that's copied, and every few fields of an index. It's far more
+/// than anyone writes, and it only takes a few milliseconds.
+priv const MOST_LEAD_EFFORT: u64 = 16_384
+/// How many of a table's references it looks through.
+priv const MOST_REFERENCES_TRIED: u64 = 4
+
+/// Whether a way in finds a few rows, as far as anyone can tell without looking.
+priv fn narrows(way: Way) -> bool {
+    match way {
+        .All => false,
+        .ByIndex(w) => !w.equal.is_empty() || w.above.is_some() || w.below.is_some(),
+        .ById(_) | .ByLink { .. } | .Lead(_) | .Each(_) => true,
+    }
+}
+
+/// Whether a way in starts from one row, or from one key of a unique rule. Those find so few that nothing else is worth trying.
+priv fn is_tight(p: Plan, t: hemolith.schema.Table, way: Way) -> bool {
+    match way {
+        .ById(_) | .ByLink { .. } => return true,
+        .All | .Lead(_) | .Each(_) => return false,
+        .ByIndex(w) => {
+            for i in 0..w.equal.len() { if p.fields[w.equal[i].field.to_u64()].kind is .Reference(_) { return true } }
+            for i in 0..t.uniques.len() { if t.uniques[i].number == w.index { return t.uniques[i].fields.len() == w.equal.len() } }
+        },
+    }
+    false
+}
+
+/// Whether a loop most likely finds only a few rows: one row at most, what points at one row, or what those lead to.
+priv fn finds_few(p: Plan, q: Asked, n: u32) -> bool {
+    let l: view Loop = p.loops[n.to_u64()]
+    if l.source is .Back { .. } | .Pair { .. } { return true }
+    match l.way {
+        .ById(_) | .ByLink { .. } => return true,
+        .Lead(x) => return x.is_likely,
+        .Each(x) => return x.is_likely,
+        _ => {},
+    }
+    let .ByIndex(w) = l.way else { return false }
+    let .Table(table) = l.source else { return false }
+    let .Some(t) = seen_table(q, table) else { return false }
+    for i in 0..t.uniques.len() { if t.uniques[i].number == w.index { return t.uniques[i].fields.len() == w.equal.len() } }
+    false
+}
+
+/// Puts a better way in ahead of `way`, if a filter gives one.
+priv fn from_afar(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool, on: std.Map<u16, SlotClues>, wanted: Order, move way: Way) -> Way needs { std.sys.Clock } fails { Stop } {
+    // After a change, a reference can point at a row that's gone, and then there's more to it.
+    if c.changed || c.leads >= MOST_LEADS || c.leads_tried >= MOST_LEADS_TRIED || c.lead_effort >= MOST_LEAD_EFFORT || filters.is_empty() || is_tight(c.plan, t, way) { return move way }
+    c.leads += 1
+    c.leads_tried += 1
+    let found = find_lead(mut c, q, t.number, level, filters, safe)?
+    let each: Option<(u32, Way)> = if found is .None && all_safe { find_each(mut c, q, t, level, filters, on, wanted)? } else { .None }
+    c.leads -= 1
+    if found is .Some((from, field)) {
+        let otherwise = add_way(mut c, move way)
+        return .Lead(Lead { from, field, otherwise, is_likely: finds_few(c.plan, q, from) })
+    }
+    if move each is .Some((from, inner)) {
+        let otherwise = add_way(mut c, move way)
+        return .Each(Each { from, inner: add_way(mut c, move inner), otherwise, is_likely: finds_few(c.plan, q, from) })
+    }
+    move way
+}
+
+/// Counts planning that only a way in from the other side needs. It isn't part of [[MOST_EFFORT]], because then a request could be refused with
+/// shortcuts and answered without. Once there's been too much, the rest of the request does without them.
+priv fn take_lead(mut c: Checker, units: u64) needs { std.sys.Clock } fails { Stop } {
+    c.lead_effort = c.lead_effort.saturating_add(units)
+    look(mut c, units)?
+}
+
+priv fn add_way(mut c: Checker, move way: Way) -> u32 {
+    c.plan.ways.push(move way)
+    c.plan.ways.len().to_u32() - 1
+}
+
+/// Looks for an `exists` about the row itself that can be read backwards. Gives the loop to read instead, and the reference in its rows that
+/// leads back here.
+///
+/// A row that it misses would have failed that filter, and a false one is where asking stops. So the filters after it needn't be safe.
+priv fn find_lead(mut c: Checker, q: Asked, table: u32, level: u32, filters: Vec<u32>, safe: Vec<bool>) -> Option<(u32, u32)> needs { std.sys.Clock } fails { Stop } {
+    for i in 0..filters.len() {
+        if !safe[i] || c.lead_effort >= MOST_LEAD_EFFORT { return .None }
+        take_lead(mut c, 1)?
+        let .Small(number) = c.plan.nodes[filters[i].to_u64()].op else { continue }
+        if !(c.plan.smalls[number.to_u64()].work is .Exists) { continue }
+        let body = c.plan.smalls[number.to_u64()].body.to_u64()
+        let inside = c.plan.loops[body].level
+        match c.plan.loops[body].source {
+            .Pair { target, table: links, a, b, index, rows, rule } => {
+                let .ById(value) = c.plan.loops[body].way else { continue }
+                if !(c.plan.nodes[target.to_u64()].op == .Row(level)) || reads_level(c.plan, value, level) { continue }
+                // The links go both ways, so the rows that have a link with it are the rows that it has a link with.
+                let from = add_loop(mut c, q, inside, .Pair { target: value, table: links, a, b, index, rows, rule }, [], [], any_order(), false)?
+                return .Some((from, NOTHING))
+            },
+            .Back { target, table: other, field, .. } => {
+                if !(c.plan.nodes[target.to_u64()].op == .Row(level)) { continue }
+                take_lead(mut c, c.plan.loops[body].written.len())?
+                let kept = [f for f in c.plan.loops[body].written if !reads_level(c.plan, f, level)]
+                if kept.is_empty() || !reaches(c.plan.fields[field.to_u64()].kind, table) { continue }
+                let from = add_loop(mut c, q, inside, .Table(other), move kept, [], any_order(), true)?
+                if narrows(c.plan.loops[from.to_u64()].way) { return .Some((from, field)) }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Looks for filters about the row that one of this row's references leads to. Gives the loop that finds those rows, and how to get from
+/// one of them to the rows here.
+priv fn find_each(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32, filters: Vec<u32>, on: std.Map<u16, SlotClues>, wanted: Order) -> Option<(u32, Way)> needs { std.sys.Clock } fails { Stop } {
+    let tried: Vec<u16> = []
+    for i in 0..filters.len() {
+        if c.lead_effort >= MOST_LEAD_EFFORT { return .None }
+        take_lead(mut c, 1)?
+        let .Some(field) = looks_through(c.plan, filters[i], level) else { continue }
+        let slot = c.plan.fields[field.to_u64()].slot
+        if tried.contains(slot) { continue }
+        if tried.len() == MOST_REFERENCES_TRIED { break }
+        tried.push(slot)
+        let target = end_table(c.plan, field)
+        if !points_one_way(c.plan, field) || !has_number(c.readable, target) { continue }
+        let .Some(own) = reference_index(c.plan, t, field) else { continue }
+        let moved: Vec<u32> = []
+        take_lead(mut c, filters.len() - i)?
+        for j in i..filters.len() {
+            if looks_through(c.plan, filters[j], level) is .Some(other) {
+                if !same_field(c.plan, field, other) { continue }
+                if move_to_row(mut c, q, filters[j], .Own { level, field })? is .Some(node) { moved.push(node) }
+            }
+        }
+        if moved.is_empty() { continue }
+        // Nothing has been read here yet when this runs, so this level is free for the row that the reference leads to.
+        let from = add_loop(mut c, q, level, .Table(target), move moved, [], any_order(), true)?
+        if !narrows(c.plan.loops[from.to_u64()].way) { continue }
+        let there = add_node(mut c, .Row(level), NOWHERE, level, false)
+        let (score, best) = best_index(c.plan, t, on, .Some(Clue { field, op: .Equal, value: there }), wanted)
+        if score > ONE_FIELD { if move best is .Some(way) { return .Some((from, .ByIndex(move way))) } }
+        return .Some((from, .ByLink { index: own, target: there }))
+    }
+    .None
+}
+
+/// Whether a reference can only point at one table.
+priv fn points_one_way(p: Plan, field: u32) -> bool { if p.fields[field.to_u64()].kind is .Reference(targets) { targets.len() == 1 } else { false } }
+
+/// The reference of the row at `level` that a filter follows, if the filter can't be true when that's missing.
+priv fn looks_through(p: Plan, id: u32, level: u32) -> Option<u32> {
+    match p.nodes[id.to_u64()].op {
+        .Compare { left, right, .. } => {
+            if first_step(p, left, level) is .Some(f) { return .Some(f) }
+            first_step(p, right, level)
+        },
+        .Small(s) => {
+            let small: view Small = p.smalls[s.to_u64()]
+            if !(small.work is .Exists) { return .None }
+            let body: view Loop = p.loops[small.body.to_u64()]
+            let target = source_target(body.source)?
+            for i in 0..body.written.len() { if reads_level(p, body.written[i], level) { return .None } }
+            if p.nodes[target.to_u64()].op is .Own { level: l, field } { return if l == level { .Some(field) } else { .None } }
+            first_step(p, target, level)
+        },
+        _ => .None,
+    }
+}
+
+/// The reference that a path sets out through.
+priv fn first_step(p: Plan, id: u32, level: u32) -> Option<u32> {
+    let at = id
+    while p.nodes[at.to_u64()].op is .Through { base, .. } | .ThroughId(base) {
+        if p.nodes[base.to_u64()].op is .Own { level: l, field } { return if l == level { .Some(field) } else { .None } }
+        at = base
+    }
+    .None
+}
+
+// --- Going ---
+
+/// The way that a loop really went.
+priv fn way_used(p: Plan, r: Runner, n: u32) -> view Way from { p } {
+    let l: view Loop = p.loops[n.to_u64()]
+    let led = r.states[n.to_u64()].led
+    match l.way {
+        .Lead(x) => if led is .No { plain_of(p, r, p.ways[x.otherwise.to_u64()]) } else { l.way },
+        .Each(x) => if led is .No { plain_of(p, r, p.ways[x.otherwise.to_u64()]) } else { p.ways[x.inner.to_u64()] },
+        _ => plain_of(p, r, l.way),
+    }
+}
+
+/// The way to go instead of this one, if a request may only go the plain way.
+@inline
+priv fn plain_of(p: Plan, r: Runner, way: view Way) -> view Way from { p, way } {
+    if r.allowed is .OnlyPlainly { if way is .ByIndex(w) { if w.plain != NOTHING { return p.ways[w.plain.to_u64()] } } }
+    way
+}
+
+/// Finds the rows that another loop leads to, and gives this loop their numbers. Gives false if there are too many for that to pay.
+priv fn start_lead(p: Plan, mut r: Runner, n: u32, table: u32, lead: Lead) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    if r.changed { return false }
+    let most = share_of(mut r, table, 16, 1_024)?
+    let level = p.loops[lead.from.to_u64()].level.to_u64()
+    let found: Vec<u64> = []
+    let held = r.other_bytes
+    start(p, mut r, lead.from)?
+    while next(p, mut r, lead.from)? {
+        let number: u64 = if lead.field == NOTHING { r.spots[level].number } else {
+            match own(p, mut r, level.to_u32(), lead.field, NOWHERE)? {
+                .Ref(to) if to.table == table => row_number(mut r, to)? ?? 0,
+                _ => 0,
+            }
+        }
+        if number == 0 { continue }
+        found.push(number)
+        hold_other(mut r, 8)?
+        if found.len() > most {
+            r.other_bytes = held
+            return false
+        }
+    }
+    let cutoff = r.cutoff
+    let compared: u64 = 0
+    found.sort_unstable_by { a, b =>
+        compared += 1
+        if compared % ROWS_PER_LOOK == 0 { cutoff.check()? }
+        a.cmp(b)
+    } catch { e => fail cut_off(mut r, e) }
+    reset(mut r, n, table, .InHand)
+    r.states[n.to_u64()].led = .ByLead
+    take_numbers(mut r.states[n.to_u64()], found)
+    r.other_bytes = held
+    count_buffers(mut r, n)?
+    true
+}
+
+/// Gives a loop some row numbers that are in order, each one once.
+priv fn take_numbers(mut s: LoopState, sorted: [u64]) {
+    s.numbers.reset(sorted.len())
+    for i in 0..sorted.len() { if i == 0 || sorted[i] != sorted[i - 1] { s.numbers.add(sorted[i]) } }
+}
+
+/// A share of a table's rows, and at least `least`. It's a guess from the highest row number.
+priv fn share_of(mut r: Runner, table: u32, one_in: u64, least: u64) -> u64 needs { Rows } fails { Stop } {
+    let highest = Rows.highest(table) catch { e => fail read_failed(mut r, e) }
+    // Checks have small tables, so they go by a small part of one instead.
+    if r.wary { return if highest is .Some(n) { std.num.max(n / 8, 1) } else { 1 } }
+    if highest is .Some(n) { std.num.max(n / one_in, least) } else { std.u64.MAX }
+}
+
+/// Finds the rows that this loop's rows can point at, and sets out from the first. Gives false if there are too many for that to pay.
+priv fn start_each(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32, each: Each) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    if r.changed { return false }
+    let i = n.to_u64()
+    let most = share_of(mut r, table, 8, 64)?
+    let level = p.loops[each.from.to_u64()].level.to_u64()
+    r.states[i].members.clear()
+    r.states[i].member = 0
+    start(p, mut r, each.from)?
+    while next(p, mut r, each.from)? {
+        let spot = r.spots[level]
+        r.states[i].members.push(Member { number: spot.number, id: spot.id })
+        count_buffers(mut r, n)?
+        if r.states[i].members.len() > most { return false }
+    }
+    reset(mut r, n, table, .InHand)
+    r.states[i].led = .ByEach
+    r.states[i].wants = MOST_ROWS
+    // The first one also shows whether the index can be used at all. That's the same for all of them.
+    if r.states[i].members.is_empty() { return true }
+    start_member(p, mut r, n, l, table, each)?
+}
+
+/// Moves on to the next row that this loop's rows can point at. Gives false if that was the last.
+priv fn next_member(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    let s: view LoopState = r.states[n.to_u64()]
+    if !(s.led is .ByEach) || s.member >= s.members.len() { return false }
+    let .Each(each) = l.way else { return false }
+    let .Table(table) = l.source else { return false }
+    if !start_member(p, mut r, n, l, table, each)? { fail wrong_kind(mut r) }
+    true
+}
+
+priv fn start_member(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32, each: Each) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    let i = n.to_u64()
+    let target = p.loops[each.from.to_u64()].source
+    let .Table(there) = target else { return false }
+    let m = r.states[i].members[r.states[i].member]
+    r.states[i].member += 1
+    leave_member(mut r.states[i])
+    // Of the first few rows wanted, the more lists there have been, the fewer are likely to come from this one.
+    r.states[i].room = std.num.clamp(r.states[i].wants / r.states[i].member + 1, 1, MOST_ROWS)
+    r.spots[l.level.to_u64()] = Spot { table: there, number: m.number, id: m.id, buffer: NOTHING, item: 0 }
+    match p.ways[each.inner.to_u64()] {
+        .ByLink { index, .. } => {
+            aim(mut r.states[i], .Links, index, RowAt { table: there, number: m.number })
+            true
+        },
+        .ByIndex(w) => start_index(p, mut r, n, l, w, table)?,
+        _ => false,
+    }
+}
+
+/// Lets go of what's left of the rows in hand, so that the loop moves on to the next list. Gives false if it isn't going through lists.
+priv fn leave_list(mut r: Runner, n: u32) -> bool {
+    if !(r.states[n.to_u64()].led is .ByEach) { return false }
+    leave_member(mut r.states[n.to_u64()])
+    true
+}
+
+priv fn leave_member(mut s: LoopState) {
+    s.coming = .InHand
+    s.more = false
+    s.batch.reset(0, 0)
+    s.numbers.reset(0)
+    s.fetched = 0
+    s.at = 0
+    s.after = .None
+    s.place.bytes.clear()
+}
