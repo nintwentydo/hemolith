@@ -32,6 +32,8 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         if wrong is .Some(message) { fail hemolith.server.UpkeepError { message: message.clone() } }
     }
 
+    fn if_it_cant_close() -> Option<str> { shared.with { e => .Some(e.if_it_cant_close()) } }
+
     fn is_whole() -> bool { shared.with { e => e.is_whole() } }
 
     fn with_users(look: |hemolith.server.Users| -> ()) { shared.with { e => look(e.users) } }
@@ -45,7 +47,7 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         let found = shared.with { e => try e.numbered() }
         match move found {
             .Ok(all) => all,
-            .Err(_) => fail hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed during an earlier change to the databases, and it's still failing. This request did nothing."),
+            .Err(_) => fail hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed during an earlier change to the databases, and the server can't save there yet. This request did nothing."),
         }
     }
 
