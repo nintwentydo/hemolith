@@ -207,6 +207,7 @@ Everything in the folder can only be read by the user who ran `setup`. One progr
 | --- | --- | --- |
 | `port` | `7654` | Where it listens |
 | `cache_mb` | `64` | Memory for each database's busy pages, in MB. See below if you have many databases. |
+| `log_mb` | `64` | How much of each database's log can fill up before it's cleared, in MB. See below before you raise it. |
 | `time_limit_ms` | `30000` | How long a request gets if it doesn't say |
 
 [hemolith/wire/README.md](../wire/README.md) has everything about requests and answers.
@@ -216,6 +217,13 @@ Everything in the folder can only be read by the user who ran `setup`. One progr
 To choose a number, take the memory you can spare, leave a good part of it for the requests, and divide the rest by the number of databases. With a smaller cache, a database that's bigger than it has to read from the disk more often.
 
 If the caches of all the databases could take more than the computer or the container has, the server warns about it in its log, with both figures. It does that when it starts and when a database is made, and it goes on working.
+
+**A higher `log_mb` makes long loads smoother, and a start after a crash slower.** Every change goes to the log first. When the log is full, the server moves what's in it to the data file. If changes come in faster than that, they have to wait for it. With a higher `log_mb` that happens less often. It costs this:
+
+- **Time to start.** After a crash, the server goes through the whole log before it listens. With small rows, each 100 MB took about 15 seconds of processor time here, and with large texts less than half a second. The log can get to twice `log_mb` when it's busy. A normal stop doesn't clear it either.
+- **Disk space.** Each database has two log files, and each can grow to twice `log_mb`. They never get shorter, not even with a lower `log_mb` later. If the disk is too small for them, the server clears the log when the disk is full and goes on.
+
+It doesn't take more memory. You can change it at every start, up or down, and the most is 16384.
 
 **With 20 databases or more, let the server open more files.** Each database keeps 4 files open, and each connection up to 3. Many systems stop a program at 1,024 open files. The server works out what it could need, and if that's too much, it says so and doesn't start. This raises the limit for whatever you start in the same terminal:
 

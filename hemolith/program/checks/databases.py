@@ -908,6 +908,60 @@ def another_list(program):
         check((server.data / "databases/2/data").exists() or (server.data / "databases/2/data.new").exists(), "the files that the list doesn't know are gone")
 
 
+def log_limits(program):
+    """A log that was filled with one `log_mb` opens with any other, bigger or smaller. If the disk is too small for `log_mb`, the server
+    clears the log and goes on, so no write is refused."""
+    size, rng, rows = 250_000, random.Random(3), {}
+
+    def fill(c, mb):
+        for _ in range(mb * 1_000_000 // size):
+            n, text = rng.randrange(10), rng.randbytes(size // 2).hex()
+            c.ask("update T set body = $b where n = $n", {"b": text, "n": n})
+            rows[n] = text
+
+    def look(c, when):
+        wrong = [n for n, text in rows.items() if c.value("select body from T where n = $n", {"n": n}) != text]
+        check(not wrong and c.value("select count(*) from T") == 10, f"{when} these rows are wrong: {wrong}")
+
+    def make(c):
+        c.ask("create table T (n int unique, body text)")
+        rows.clear()
+        for n in range(10):
+            c.ask("insert into T set n = $n, body = ''", {"n": n})
+            rows[n] = ""
+
+    def logs(server):
+        return [(server.data / "databases/1" / name).stat().st_size for name in ("log0", "log1")]
+
+    with Real(program, log_mb=1) as server:
+        server.start()
+        make(server.client())
+        for before, after, mb in ((1, 64, 5), (64, 1024, 30), (1024, 1, 50), (1, 16_384, 5), (16_384, 64, 5)):
+            fill(server.client(timeout=60), mb)
+            server.stop(signal.SIGKILL)
+            sizes = logs(server)
+            server.settings["log_mb"] = after
+            server.start()
+            c = server.client(timeout=60)
+            look(c, f"after a kill with log_mb={before} and a start with {after},")
+            if before == 1024:
+                check(max(sizes) > 64_000_000, f"the log never got full, so this shows nothing: {sizes}")
+        check(server.stop() == 0 and not server.odd_lines(), f"it said {server.odd_lines()}")
+        server.settings["log_mb"] = 16_385
+        server.begin()
+        check(server.process.wait(60) == 1 and "log_mb" in server.log() and "16384" in server.log(), f"with log_mb=16385 it said {server.log()}")
+    with Real(program, disk_mb=150, log_mb=1024) as server:
+        server.start()
+        c = server.client(timeout=60)
+        make(c)
+        for part in range(4):
+            fill(c, 100)
+            look(c, f"on a disk of 150 MB, after {part + 1} times 100 MB of changes,")
+        room = subprocess.run(["nsenter", "--preserve-credentials", "-U", "-m", "-t", str(server.process.pid), "df", "--output=pcent", str(server.data)], capture_output=True, text=True)
+        check(int(room.stdout.split()[-1].rstrip("%")) > 90, f"the disk never got full, so this shows nothing: {room}")
+        check(server.stop() == 0, "it didn't stop")
+
+
 def odd_settings(program):
     """Whatever a setting is, the server either works or says what's wrong with it. It never just crashes."""
     settings = ["port"] + re.findall(r'^        "(\w+)" => (?:s\.|o\.)', (WORKSPACE / "hemolith/program/settings.blood").read_text(), re.M)
@@ -935,7 +989,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, log_limits, odd_settings]
 
 
 def main():
