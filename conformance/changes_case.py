@@ -15,6 +15,11 @@ RUNNING = generate.RUNNING | ROWS
 STATIC = known_codes() - RUNNING
 
 
+def by_rows(code, misfits):
+    """Whether saved rows are why a change was refused. A number or a default in the words themselves can give the same codes."""
+    return code in ("loses_data", "not_empty") or code in ROWS and misfits is not None
+
+
 @dataclass(frozen=True)
 class Next(t.Tree):
     """Goes between two requests. A case keeps them in one tuple, so what cuts a request down can cut these too."""

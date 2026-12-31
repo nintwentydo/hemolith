@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import replace
 
 from . import generate
-from .changes_case import NEXT, ROWS, STATIC, Case, Made, said, used
+from .changes_case import NEXT, STATIC, Case, Made, by_rows, said, used
 from .generate import lit, name, nodes, row_id
 from .reference import structure_text as s
 from .reference import text as t
@@ -28,6 +28,11 @@ KINDS = {
     "create type": False, "drop type": False, "alter type rename to": False, "alter type add value": False,
     "alter type rename value": False, "alter type drop value": True}
 NEVER_WORKS = {"any other type"}
+# What a field with each type can become. Any other type only becomes itself.
+TYPE_CHANGES = {"int": ("int to decimal", "int to float", "a type to itself"), "decimal": ("decimal to int", "decimal to decimal"),
+                "enum": ("enum to enum",), "row": ("reference to reference",)}
+# What can spoil a value or put it right. Several of these in a list show which one a refusal blames.
+BLAMED = ("drop optional", "drop optional", "set optional", "drop value", "rename value", "alter type drop value", "enum to enum", "reference to reference")
 
 
 TYPES = {"Stage": ("open", "paid", "done"), "Grade": ("b", "a")}       # the two lists of choices generate.py uses
@@ -66,6 +71,8 @@ class Maker(generate.Maker):
         super().__init__(seed, nul=not simple)
         self.simple, self.done, self.spoilt, self.next = simple, Counter(), Counter(), []
         self.last, self.stay = None, False      # the table and field that changed last, and whether the next change is about them too
+        self.retyped = False    # whether that field is new, or has just got another type
+        self.unfit = False      # whether the list already has a value that doesn't fit
 
     def case(self):
         tables, rows = self.data()
@@ -75,7 +82,7 @@ class Maker(generate.Maker):
         self.known = self.rows_by_table()
         self.db, case = Database(most_work=30_000), Case(tables, self.rows, (), {})
         self.db.open(case.schema, self.rows)
-        requests, made, self.last = [], [], None
+        requests, made, self.last, self.retyped = [], [], None, False
         for _ in range(self.pick([1, 2, 2, 3, 3])):
             request, *what = self.requested()
             requests += [NEXT, *request]
@@ -129,11 +136,12 @@ class Maker(generate.Maker):
 
     def ask(self, request):
         """What the reference says to a request, and the rows it leaves. Nothing is kept."""
-        before = self.db.state
+        before, self.by_rows = self.db.state, False
         try:
             self.db.ask(said(request), used(request, self.params))
             return None, self.db.dump(), self.db.state
         except Refused as error:
+            self.by_rows = by_rows(error.code, error.misfits)
             return error.code, None, None
         except Exception:       # The checks run it again, and say so.
             return "broke", None, None
@@ -144,7 +152,7 @@ class Maker(generate.Maker):
         """One request, the kinds of its changes, which one got it refused, and the code."""
         request, kinds, culprit, code, state = (), (), None, None, None
         start = self.shape, self.rows
-        way_out, self.next = None, []
+        way_out, self.next, self.unfit = None, [], False
         for _ in range(self.pick([1, 1, 2, 2, 3, 4, 5])):
             new = way_out or self.next and self.next.pop(0)
             new, kind = (new, kind_of(new, self.shape)) if new else self.statement()
@@ -156,13 +164,15 @@ class Maker(generate.Maker):
                 continue
             request, kinds, state = tried, (*kinds, kind) if kind else kinds, after
             culprit, code = (None if found is None else culprit if found == code else kind), found
-            if found is not None and found not in ROWS:
+            if found and not self.by_rows:
                 break
             if kind:
                 self.shape = self.shape.after(new)
                 self.model = self.shape.tables
+            what = new.edits[0].what if isinstance(new, s.Alter) else ""
+            self.retyped = what in ("type", "add column") or self.retyped and what.startswith("rename")
             self.last = self.touched(new) or self.last
-            self.rows = self.rows_after(rows)
+            self.rows, self.unfit = self.rows_after(rows), found == "does_not_fit"
             way_out = found and kind and kind == culprit and self.chance(0.4) and self.undo(new) or None
             if found and not way_out and self.chance(0.5):      # Otherwise it can have two things wrong with its rows.
                 break
@@ -229,8 +239,14 @@ class Maker(generate.Maker):
         """The kinds that have turned up least come up most, so none is left out. Some mistakes only show when two changes meet
         in one field, so the next one often stays with the last."""
         kinds, self.stay = list(KINDS), self.last is not None and self.last[0] in self.model and self.chance(0.3)
+        first = ()
+        if self.unfit and self.last and self.last[0] in self.model and self.chance(0.7):
+            self.last, self.stay, first = (self.last[0], None), True, BLAMED
+        elif self.stay and self.retyped and self.chance(0.6):
+            first = TYPE_CHANGES.get(self.model[self.last[0]].fields.get(self.last[1], ("",))[0], ("a type to itself",))
         while kinds:
-            kind = self.rng.choices(kinds, [1 / (4 + self.done[k]) for k in kinds])[0]
+            kind = self.pick(first) if first else self.rng.choices(kinds, [1 / (4 + self.done[k]) for k in kinds])[0]
+            first = ()
             kinds.remove(kind)
             new = getattr(self, "make_" + kind.replace(" ", "_"))()
             if new is not None and (not self.stay or self.about_last(new)):
@@ -266,11 +282,21 @@ class Maker(generate.Maker):
                 return self.edit(table, "drop check", value=e.value)
             case "drop optional":
                 return self.edit(table, "set optional", name=e.name)
+            case "type" if (back := self.lost_tables(table, e.name)) and self.chance(0.7):
+                stay = [x for x in table.fields[e.name][1] if self.chance(0.7)]
+                return self.edit(table, "type", name=e.name, value=self.new_field(e.name, "references", tuple((x, 0) for x in self.rng.sample([*stay, *back], len(stay) + len(back)))))
             case "add column" if not e.value.checks and not e.value.unique and not e.value.default and self.chance(0.5):
                 return self.edit(table, "set optional", name=e.value.name)
             case "add column" | "type" | "drop value" if len(table.fields) > 1 and self.unused(table, e.name or e.value.name):
                 return self.edit(table, "drop column", name=e.name or e.value.name, sure=self.chance(0.9))
         return None
+
+    def lost_tables(self, table, word):
+        """The tables a reference to several could point at when the list began and can't now. They can still come back."""
+        before, now = self.known.get(table.made, ({}, ()))[0].get(word, ("", ())), table.fields[word]
+        if before[0] != "row" or min(len(before[1]), len(now[1])) < 2:
+            return []
+        return [x for x in before[1] if x in self.model and x not in now[1]]
 
     def wrong_name(self, atom):
         """The same change with one name wrong."""
@@ -481,14 +507,17 @@ class Maker(generate.Maker):
         return self.to_type("decimal", lambda x, w: ("int", ()))
 
     def make_decimal_to_decimal(self):
-        return self.to_type("decimal", lambda x, w: self.places())
+        return self.to_type("decimal", lambda x, w: ("decimal", (str(x.fields[w][1]), 0)) if self.chance(0.25) else self.places())
 
     def make_enum_to_enum(self):
         def choices(table, word):
             if self.shape.types and self.chance(0.3):
                 return "named", ((self.pick(self.shape.types), 0),)
             old = list(table.fields[word][1])
-            new = self.rng.sample(old, len(old) - (len(old) > 1 and self.chance(0.4))) + (["new"] if self.chance(0.3) and "new" not in old else [])
+            new = self.rng.sample(old, len(old) - (len(old) > 1 and self.chance(0.4)))
+            if self.chance(0.4):        # In the order they had, nothing has to be written again.
+                new.sort(key=old.index)
+            new += ["new"] if self.chance(0.3) and "new" not in old else []
             return "enum", tuple((c, 0) for c in new)
         return self.to_type("enum", choices)
 
@@ -500,7 +529,9 @@ class Maker(generate.Maker):
         return self.to_type("row", targets)
 
     def make_a_type_to_itself(self):
-        return self.to_type(self.pick(["int", "text", "float", "date", "json", "boolean", "bytes", "time", "timestamp"]), lambda x, w: x.fields[w])
+        kinds = ["int", "text", "float", "date", "json", "boolean", "bytes", "time", "timestamp"]
+        kind = self.model[self.last[0]].fields.get(self.last[1], ("",))[0] if self.stay else ""
+        return self.to_type(kind if kind in kinds else self.pick(kinds), lambda x, w: x.fields[w])
 
     def make_any_other_type(self):
         def other(table, word):

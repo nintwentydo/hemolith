@@ -18,7 +18,7 @@ if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
 from conformance import generate  # noqa: E402  This has to come first, because it can put another reference in place.
-from conformance.changes_case import ROWS, RUNNING, STATIC, Outcome, ask, facts, opened, said, used, what_differs  # noqa: E402
+from conformance.changes_case import RUNNING, STATIC, Outcome, ask, by_rows, facts, opened, said, used, what_differs  # noqa: E402
 from conformance.changes_make import KINDS, NEVER_WORKS, Maker  # noqa: E402
 from conformance.changes_sql import NOTHING_THERE, Side  # noqa: E402
 from conformance.compare import difference  # noqa: E402
@@ -277,7 +277,7 @@ class Tally:
                 if why:
                     self.skipped[kind, why] += 1
                 else:
-                    (self.worked if one.code is None else self.rows if one.code in ROWS else self.words)[kind] += 1
+                    (self.worked if one.code is None else self.rows if by_rows(one.code, one.misfits) else self.words)[kind] += 1
 
     def missing(self, sql=False):
         """The kinds that never worked, or were never refused, counting only what was compared. SQL has other rules for the words
