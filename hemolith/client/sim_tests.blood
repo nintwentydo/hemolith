@@ -182,11 +182,12 @@ priv fn hex_of(n: u64) -> str {
 priv fn drop_peer(mut far: Far, at: u64) { far.peers[at].dead = true }
 
 priv fn reply(mut far: Far, at: u64, now: u64, try_id: str, status: u64, body: str, how: str) needs { std.sim.NetCtrl, std.sim.TapeCtrl } {
+    let when = if status == 503 { "Retry-After: 0\r\n" } else { "" }
     let whole = if std.sim.TapeCtrl.pick(2) == 0 {
-        "HTTP/1.1 $status X\r\nContent-Length: ${body.len()}\r\nHemolith-Request: $try_id\r\n\r\n$body"
+        "HTTP/1.1 $status X\r\n${when}Content-Length: ${body.len()}\r\nHemolith-Request: $try_id\r\n\r\n$body"
     } else {
         // Chunks of any size, so the ends of rows and chunks don't line up.
-        let out = "HTTP/1.1 $status X\r\nTransfer-Encoding: chunked\r\nHemolith-Request: $try_id\r\n\r\n"
+        let out = "HTTP/1.1 $status X\r\n${when}Transfer-Encoding: chunked\r\nHemolith-Request: $try_id\r\n\r\n"
         let from: u64 = 0
         while from < body.len() {
             let n = std.num.min(1 + std.sim.TapeCtrl.pick(5000), body.len() - from)

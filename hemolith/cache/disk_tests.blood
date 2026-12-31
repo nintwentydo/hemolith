@@ -148,7 +148,7 @@ test "a damaged page is never kept, and loads once it's mended" {
     }
 }
 
-test "after a failed read, a seat won't keep a page that changed since, and a new seat will" {
+test "after a failed read, a seat won't keep a page that changed since, until it starts afresh, and a new seat will" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/data", Vec.new<u8>())?
         let file = std.sys.Fs.open("/data", .Read)?
@@ -178,6 +178,18 @@ test "after a failed read, a seat won't keep a page that changed since, and a ne
         // Nobody missed this one, so it isn't taken on trust.
         r2.keep(at(5, 1), page.as_view())
         assert c.stats().kept == 2
+        c.forget(3)
+        for kept in [2u64, 3] {
+            if kept == 3 { first.start_afresh() }
+            assert !r.look(at(3, 1)) { _ => {} }
+            r.keep(at(3, 1), page.as_view())
+            assert c.stats().kept == kept
+        }
+        // It still minds a page that changes while it's being read.
+        assert !r.look(at(6, 1)) { _ => {} }
+        c.forget(6)
+        r.keep(at(6, 1), page.as_view())
+        assert c.stats().kept == 3
         assert audit(c) == ""
     }
 }

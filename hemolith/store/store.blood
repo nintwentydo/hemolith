@@ -58,6 +58,8 @@ pub enum Error {
     OtherDatabase,
     /// `NO_TIME` was given as the time of a write.
     NotATime,
+    /// A tree's number was from `hemolith.pages.DROPPED` on. Those are for trees that were dropped.
+    NotATree,
     /// `cache_bytes` is more memory than there is. Without this, Linux would stop the program.
     NotEnoughMemory { most: u64 },
     /// A page couldn't be used, or a key or value was refused.
@@ -85,6 +87,7 @@ pub fn Error.code(e: Error) -> str {
         .TooManySessions => "too_many_sessions",
         .OtherDatabase => "other_database",
         .NotATime => "not_a_time",
+        .NotATree => "not_a_tree",
         .NotEnoughMemory { .. } => "not_enough_memory",
         .Page { error } => error.code(),
         .LogEndsEarly { .. } => "log_damaged",
@@ -113,6 +116,7 @@ impl Show for Error {
             .TooManySessions => s.push("too many things are using this database at once"),
             .OtherDatabase => s.push("this write belongs to another database"),
             .NotATime => s.push("a write can't have the lowest possible time"),
+            .NotATree => s.push("a tree's number has to be below ${hemolith.pages.DROPPED}"),
             .NotEnoughMemory { most } => s.push("the cache is set to more than the $most bytes of memory there are"),
             .Page { error } => s.push("$error"),
             .LogEndsEarly { last, saved } => s.push("the log is damaged: it ends after record $last, and record $saved was saved"),
@@ -191,6 +195,16 @@ struct Desk {
     /// How many pages went to the data file since `keep_pace` last flushed it.
     unflushed: u64,
     pace: Pace,
+    /// This state, or one before it, may have a dropped tree that still has pages. After opening, nobody knows yet.
+    dropped: Option<u64>,
+    /// Dropped trees with a damaged page. They stay as they are until the database is opened again.
+    damaged: Vec<hemolith.pages.Dropped>,
+    /// Dropped trees that the disk couldn't read a page of. They have another turn once the others have gone.
+    unread: Vec<hemolith.pages.Dropped>,
+    /// How many more times `clear_dropped` has to leave the disk alone. See `REST`.
+    rest: u64,
+    /// How many pages of dropped trees went since the last tidy-up began.
+    cleared: u64,
     /// For `Stats`.
     held_back: u64,
     squeezes: u64,

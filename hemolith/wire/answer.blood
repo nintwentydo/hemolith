@@ -53,56 +53,202 @@ pub fn Table.row(t: Table, at: u64) -> Option<[Cell]> from { t } {
 ///
 /// It skips a field it doesn't know, so that a newer server can add one.
 pub fn read_answer(body: [u8]) -> Answer fails { AnswerError } {
-    let s = open_json(body) catch { Trouble { at, kind } => fail spoilt(at, kind) }
-    read_parts(mut s) catch {
-        Trouble { at, kind } => fail spoilt(at, kind),
-        AnswerError.Incomplete => fail AnswerError.Incomplete,
-        AnswerError.NotValid { at } => fail AnswerError.NotValid { at },
-        AnswerError.Refused(e) => fail AnswerError.Refused(e),
+    let r = AnswerReader.new()
+    r.finish(body) catch { UnknownType { at, .. } => fail AnswerError.NotValid { at }, _ => ? }
+}
+
+/// Reads an answer while it's still arriving. It takes each field and each row once all of it is there, so it never has to
+/// hold the answer itself. [[read_answer]] is the same reader, given everything at once.
+///
+/// ```blood
+/// let r = AnswerReader.new()
+/// // Whenever more has arrived:
+/// held.consume(r.read(held.view_of()))
+/// // Once there won't be any more:
+/// let answer = r.finish(held.view_of())?
+/// ```
+///
+/// **Nothing from it counts until [[AnswerReader.finish]] has worked.** An answer can fail after any row.
+pub struct AnswerReader {
+    priv place: Place = .Start,
+    /// Whether nothing has come yet in the object, or in the rows, where `place` is.
+    priv first: bool = true,
+    /// How many bytes it's finished with.
+    priv used: u64 = 0,
+    /// Outside the rows, it doesn't look again before this many bytes wait for it. If it did, a long field that comes in small
+    /// pieces would be read from its start each time.
+    priv look_at: u64 = 0,
+    /// In the rows, it only looks again once this finds the end of one.
+    priv ahead: Ahead = Ahead {},
+    priv seen: Seen = .Nothing,
+    /// The columns, and the rows that nobody has dropped.
+    priv table: Table,
+    /// The type of each column, for reading its cells.
+    priv types: Vec<ColumnType> = [],
+    priv unknown: Option<UnknownType> = .None,
+    priv changed: Option<u64> = .None,
+    priv refusal: Option<Error> = .None,
+    priv complete: bool = false,
+}
+
+/// The answer has a column of a type that this version doesn't know, so its rows can't be read. `at` is where, in bytes.
+///
+/// [[AnswerReader.finish]] only fails with this if everything else about the answer is right. So it did come whole. Its rows
+/// only have to be JSON with the right number of values, because a new type can have rules of its own.
+@derive(Show)
+pub struct UnknownType { pub name: str, pub at: u64 }
+
+/// What comes next.
+@derive(Copy, Eq, Show)
+priv enum Place { Start, Fields, Rows, End }
+
+/// How much of its table an answer has had.
+@derive(Copy, Eq, Show)
+priv enum Seen { Nothing, Columns, Rows }
+
+/// Looks for where the next row ends, and never goes back. So however small its pieces are, a long row is only read once.
+///
+/// It just counts brackets. So it can say when to read a row, but not whether anything is right.
+@derive(Copy)
+priv struct Ahead {
+    /// The next byte to look at. It can be one that hasn't come yet, after a backslash.
+    priv at: u64 = 0,
+    priv depth: u64 = 0,
+    priv in_text: bool = false,
+}
+
+/// Whether a row ends in `bytes`, or all of them do. `bytes` has to start where it did the last time.
+priv fn finds_end(mut a: Ahead, bytes: [u8]) -> bool {
+    while a.at < bytes.len() {
+        if a.in_text {
+            a.at = std.json.stop_at(bytes, a.at)
+            if a.at >= bytes.len() { break }
+        }
+        let b = bytes[a.at]
+        a.at += 1
+        if b == '"' { a.in_text = !a.in_text }
+        else if a.in_text { if b == '\\' { a.at += 1 } }
+        else if b == '[' || b == '{' { a.depth += 1 }
+        else if b == ']' || b == '}' {
+            if a.depth <= 1 { return true }
+            a.depth -= 1
+        }
+    }
+    false
+}
+
+pub fn AnswerReader.new() -> AnswerReader { AnswerReader { table: Table { columns: [], cells: [], rows: 0 } } }
+
+/// Reads as far as it can, and says how many bytes it's finished with. Give it the rest again, with whatever came after.
+/// It takes a row as soon as all of it is there. Before and after the rows, it can wait for more than it needs.
+///
+/// It never says that something is wrong. Until the end is here, that could just be where the bytes were cut.
+pub fn AnswerReader.read(mut r: AnswerReader, bytes: [u8]) -> u64 {
+    let ready = if r.place == .Rows { finds_end(mut r.ahead, bytes) } else { bytes.len() >= r.look_at }
+    if !ready { return 0 }
+    let s = Scan { src: bytes, at: 0 }
+    let _ = r.take_all(mut s)
+    r.used += s.at
+    r.look_at = 2 * (bytes.len() - s.at)
+    // A row that has ended and still can't be read is damaged, and nothing that comes later changes that.
+    r.ahead = Ahead { at: if s.at > 0 { 0 } else { std.u64.MAX } }
+    s.at
+}
+
+/// Reads the last bytes, and gives the answer if it was all there. It has the rows that nobody has dropped.
+pub fn AnswerReader.finish(mut r: AnswerReader, bytes: [u8]) -> Answer fails { AnswerError, UnknownType } {
+    let s = Scan { src: bytes, at: 0 }
+    if r.take_all(mut s) is .Some(why) { fail spoilt(r.used + why.at, why.kind) }
+    r.used += s.at
+    if r.refusal is .Some(e) { fail AnswerError.Refused(e.clone()) }
+    if !r.complete { fail AnswerError.Incomplete }
+    let .Some(changed) = r.changed else { fail AnswerError.NotValid { at: r.used } }
+    if r.seen == .Columns { fail AnswerError.NotValid { at: r.used } }
+    if r.unknown is .Some(u) { fail UnknownType { name: u.name.clone(), at: u.at } }
+    let table = std.mem.replace(mut r.table, Table { columns: [], cells: [], rows: 0 })
+    Answer { table: if r.seen == .Rows { .Some(table) } else { .None }, changed }
+}
+
+/// The rows so far, if there are any and more can still come. Once the last one has, how the answer ends may have come too.
+/// So then they only come from [[AnswerReader.finish]], which looks at that first.
+pub fn AnswerReader.rows_so_far(r: AnswerReader) -> Option<view Table> from { r } fails { UnknownType } {
+    if r.place != .Rows || r.table.rows == 0 { return .None }
+    if r.unknown is .Some(u) { fail UnknownType { name: u.name.clone(), at: u.at } }
+    .Some(r.table)
+}
+
+/// Lets go of the rows so far.
+pub fn AnswerReader.drop_rows(mut r: AnswerReader) {
+    r.table.cells.clear()
+    r.table.rows = 0
+}
+
+/// Takes everything up to the end of the answer. If something is wrong or cut, it gives that back, and leaves `s` where that
+/// field or row starts.
+priv fn AnswerReader.take_all(mut r: AnswerReader, mut s: Scan) -> Option<Trouble> {
+    loop {
+        let (start, first, cells) = (s.at, r.first, r.table.cells.len())
+        match try r.take_one(mut s) {
+            .Ok(true) => (),
+            .Ok(false) => return .None,
+            .Err(t) => {
+                s.at = start
+                r.first = first
+                r.table.cells.truncate(cells)
+                return .Some(t)
+            },
+        }
     }
 }
 
-priv fn spoilt(at: u64, kind: TroubleKind) -> AnswerError {
-    if kind is .CutShort { .Incomplete } else { .NotValid { at } }
-}
-
-priv fn read_parts(mut s: Scan) -> Answer fails { Trouble, AnswerError } {
-    let columns: Option<Vec<Column>> = .None
-    let table: Option<Table> = .None
-    let changed: Option<u64> = .None
-    let refusal: Option<Error> = .None
-    let complete = false
-    take_byte(mut s, '{')?
-    let first = true
-    while next_key(mut s, mut first)? is .Some(key) {
-        let at = s.at
-        // Whatever says how it ended has to come last.
-        if complete || refusal.is_some() { fail wrong(at) }
-        if key == "columns" { set_once(mut columns, read_columns(mut s)?, at)? }
-        else if key == "rows" {
-            if table.is_some() { fail wrong(at) }
-            let .Some(found) = std.mem.take(mut columns) else { fail wrong(at) }
-            table = .Some(read_rows(mut s, move found)?)
-        }
-        else if key == "changed" { set_once(mut changed, take_count(mut s)?, at)? }
-        else if key == "error" { refusal = .Some(read_error(mut s)?) }
-        else if key == "complete" {
-            if take_raw(mut s)? != b"true" { fail wrong(at) }
-            complete = true
-        }
-        else { let _ = take_raw(mut s)? }
+/// Takes one field, one row, or the bracket that starts or ends them. False once there's nothing more to come.
+priv fn AnswerReader.take_one(mut r: AnswerReader, mut s: Scan) -> bool fails { Trouble } {
+    match r.place {
+        .Start => { take_byte(mut s, '{')?; r.place = .Fields },
+        .Fields => if next_key(mut s, mut r.first)? is .Some(key) { r.take_field(mut s, key)? } else { r.place = .End },
+        .Rows => if next_item(mut s, mut r.first)? {
+            read_side_by_side(mut s, r.types, r.unknown.is_some(), mut r.table.cells)?
+            r.table.rows += 1
+        } else { r.place = .Fields; r.first = false },
+        .End => { check_end(mut s)?; return false },
     }
-    check_end(mut s)?
-    if refusal is .Some(e) { fail AnswerError.Refused(e.clone()) }
-    if !complete { fail AnswerError.Incomplete }
-    let .Some(changed) = changed else { fail wrong(s.at) }
-    // Columns that nobody took had no rows after them.
-    if columns.is_some() { fail wrong(s.at) }
-    Answer { table, changed }
+    true
 }
 
-priv fn read_columns(mut s: Scan) -> Vec<Column> fails { Trouble } {
-    let found: Vec<Column> = []
+priv fn AnswerReader.take_field(mut r: AnswerReader, mut s: Scan, key: str) fails { Trouble } {
+    let at = s.at
+    // Whatever says how it ended has to come last.
+    if r.complete || r.refusal.is_some() { fail wrong(at) }
+    match key {
+        "columns" => {
+            if r.seen != .Nothing { fail wrong(at) }
+            r.table.columns = read_columns(mut s, mut r.unknown, r.used)?
+            r.types = [c.kind.clone() for c in r.table.columns]
+            r.table.cells.reserve(r.types.len())
+            r.seen = .Columns
+        },
+        "rows" => {
+            if r.seen != .Columns { fail wrong(at) }
+            take_byte(mut s, '[')?
+            r.seen = .Rows
+            r.place = .Rows
+            r.first = true
+        },
+        "changed" => {
+            let n = take_count(mut s)?
+            // Only the byte after a number shows that it's over.
+            let _ = peek(mut s)?
+            set_once(mut r.changed, n, at)?
+        },
+        "error" => r.refusal = .Some(read_error(mut s)?),
+        "complete" => { if take_raw(mut s)? != b"true" { fail wrong(at) }; r.complete = true },
+        _ => { let _ = take_raw(mut s)?; let _ = peek(mut s)? },
+    }
+}
+
+/// The first type that nobody knows goes in `unknown`. `before` is how many bytes came before these.
+priv fn read_columns(mut s: Scan, mut unknown: Option<UnknownType>, before: u64) -> Vec<Column> fails { Trouble } {
+    let found: Vec<Column> = Vec.with_capacity(8)
     take_byte(mut s, '[')?
     let first = true
     while next_item(mut s, mut first)? {
@@ -112,12 +258,16 @@ priv fn read_columns(mut s: Scan) -> Vec<Column> fails { Trouble } {
         let first_key = true
         while next_key(mut s, mut first_key)? is .Some(key) {
             let at = s.at
-            if key == "name" { set_once(mut name, take_text(mut s)?, at)? }
-            else if key == "type" {
-                let .Some(t) = ColumnType.from_name(take_text(mut s)?) else { fail wrong(at) }
-                set_once(mut kind, move t, at)?
+            match key {
+                "name" => set_once(mut name, take_text(mut s)?, at)?,
+                "type" => {
+                    let said = take_text(mut s)?
+                    let known = ColumnType.from_name(said)
+                    if known.is_none() && unknown.is_none() { unknown = .Some(UnknownType { name: said, at: before + at }) }
+                    set_once(mut kind, known ?? .Json, at)?
+                },
+                _ => { let _ = take_raw(mut s)? },
             }
-            else { let _ = take_raw(mut s)? }
         }
         let .Some(name) = name else { fail wrong(s.at) }
         let .Some(kind) = kind else { fail wrong(s.at) }
@@ -126,26 +276,13 @@ priv fn read_columns(mut s: Scan) -> Vec<Column> fails { Trouble } {
     found
 }
 
-priv fn read_rows(mut s: Scan, move columns: Vec<Column>) -> Table fails { Trouble } {
-    let cells: Vec<Cell> = []
-    let rows: u64 = 0
-    let types = [c.kind.clone() for c in columns]
-    take_byte(mut s, '[')?
-    let first = true
-    while next_item(mut s, mut first)? {
-        read_side_by_side(mut s, types, mut cells)?
-        rows += 1
-    }
-    Table { columns, cells, rows }
-}
-
-/// An array with one value for each type.
-priv fn read_side_by_side(mut s: Scan, types: [ColumnType], mut cells: Vec<Cell>) fails { Trouble } {
+/// An array with one value for each type. With `skips`, it only looks at whether it's JSON with that many values.
+priv fn read_side_by_side(mut s: Scan, types: [ColumnType], skips: bool, mut cells: Vec<Cell>) fails { Trouble } {
     take_byte(mut s, '[')?
     let first = true
     for t in types {
         if !next_item(mut s, mut first)? { fail wrong(s.at) }
-        cells.push(read_cell(mut s, t)?)
+        if skips { let _ = take_raw(mut s)? } else { cells.push(read_cell(mut s, t)?) }
     }
     let at = s.at
     if next_item(mut s, mut first)? { fail wrong(at) }
@@ -159,7 +296,8 @@ priv fn read_cell(mut s: Scan, t: ColumnType) -> Cell fails { Trouble } {
         // The text `null` is a value of its own in JSON, but an answer has no way to tell them apart.
         let raw = take_raw(mut s)?
         if raw == b"null" { return .Value(.Missing) }
-        return .Value(to_json(raw) catch { hemolith.value.Error { .. } => fail wrong(start) })
+        // Half of a number can look like one that's too big, so that's only wrong if something comes after it.
+        return .Value(to_json(raw) catch { hemolith.value.Error { .. } => fail Trouble { at: start, kind: if s.at == s.src.len() { .CutShort } else { .Wrong } } })
     }
     if first == 'n' {
         let _ = take_raw(mut s)?
@@ -186,6 +324,7 @@ priv fn read_cell(mut s: Scan, t: ColumnType) -> Cell fails { Trouble } {
             return .Value(.Float(hemolith.value.read_float(raw) catch { hemolith.value.Error { .. } => fail wrong(start) }))
         },
         .Int => if first != '"' {
+            if take_plain_int(mut s) is .Some(n) { return .Value(.Int(n)) }
             let raw = take_raw(mut s)?
             return .Value(.Int(hemolith.value.read_int(raw) catch { hemolith.value.Error { .. } => fail wrong(start) }))
         },
@@ -224,7 +363,7 @@ priv fn read_list(mut s: Scan, parts: [ColumnType]) -> Vec<Cell> fails { Trouble
             items.push(read_cell(mut s, parts[0])?)
         } else {
             let item: Vec<Cell> = []
-            read_side_by_side(mut s, parts, mut item)?
+            read_side_by_side(mut s, parts, false, mut item)?
             items.push(.List(item))
         }
     }

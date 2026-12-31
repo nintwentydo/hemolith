@@ -150,6 +150,26 @@ priv fn look(schema: hemolith.schema.Schema, move d: Dice, mut out: str) needs {
         rows.reset(5, 1_000_000)
         hemolith.run.Rows.find(t.number, ids, mut rows)?
         for i in 0..rows.len() { out.push(if rows.is_here(i) { "found ${rows.id(i).lo & 0xffff_ffff} ${row_text(t, 0, rows.row(i))}\n" } else { "found nothing\n" }) }
+        // In order of ID, over any stretch.
+        for way in 0u64..4 {
+            let (from, to): (std.Uuid, Option<std.Uuid>) = (std.Uuid.nil(), .None)
+            if way > 1 && !own.is_empty() {
+                from = uid(own[d.pick(own.len())].1 + d.pick(2))
+                if d.chance(70) { to = .Some(uid(own[d.pick(own.len())].1 + d.pick(2))) }
+            }
+            let backwards = way % 2 == 1
+            out.push("by ID $backwards:")
+            while true {
+                rows.reset(1 + d.pick(5), 1 + d.pick(3000))
+                let more = hemolith.run.Rows.in_order(t.number, hemolith.run.IdRange { from, to }, backwards, mut rows)?
+                for i in 0..rows.len() { out.push(" ${rows.id(i).lo & 0xffff_ffff} ${row_text(t, 0, rows.row(i))}") }
+                if !more { break }
+                let last = rows.id(rows.len() - 1)
+                if backwards { to = .Some(last) } else { from = std.Uuid { hi: last.hi, lo: last.lo + 1 } }
+                out.push(",")
+            }
+            out.push("\n")
+        }
         let sorted: Vec<(u32, u16, bool)> = [(u.number, u.fields[0], false) for u in t.uniques]
         for x in t.indexes { sorted.push((x.number, x.fields[0].slot, x.fields[0].descending)) }
         for (index, slot, descending) in sorted {

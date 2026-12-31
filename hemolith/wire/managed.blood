@@ -101,6 +101,10 @@ pub fn read_managed(body: [u8]) -> Managed fails { AnswerError } {
     }
 }
 
+priv fn spoilt(at: u64, kind: TroubleKind) -> AnswerError {
+    if kind is .CutShort { .Incomplete } else { .NotValid { at } }
+}
+
 priv fn read_managed_parts(mut s: Scan) -> Managed fails { Trouble, AnswerError } {
     let found: Option<Managed> = .None
     let refusal: Option<Error> = .None

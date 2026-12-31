@@ -69,6 +69,8 @@ type Measurement struct {
 	StoppedEarly bool     `json:"stopped_early,omitempty"`
 	// How many orders there were when the timing of a workload that writes began. How far a database got while it warmed up makes a difference to it.
 	Orders int64 `json:"orders,omitempty"`
+	// For one that deletes orders: how many it could still have deleted when its timing ended, and how many it had before it warmed up.
+	ToDelete []int64 `json:"to_delete,omitempty"`
 	// When no client got an answer for a second or more, in the repeats that count and while settling. An empty list says that we looked.
 	Stops         []Stop `json:"stops"`
 	SettlingStops []Stop `json:"settling_stops,omitempty"`
@@ -463,7 +465,10 @@ type settled struct {
 	warming   Warming
 }
 
-// settle runs a workload until each request costs the same as before, or until most.
+// leaveToTime is the share of the orders that settling leaves for the timing. It's the same for every database.
+var leaveToTime = map[string]float64{"delete_order": 0.75, "mixed": 0.5}
+
+// settle runs a workload until each request costs the same as before, until most, or until there's only enough left to time.
 func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) (*settled, error) {
 	out := &settled{}
 	began := time.Now()
@@ -489,7 +494,8 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 		if b.meter.embedded || b.meter.cgroup == "" { // the database is in this program, or there isn't one
 			cpu = now.client - from.client
 		}
-		over := time.Since(began) >= most || none || workload == "delete_order" && b.work.nextDelete.Load() > b.work.orders/4 // leave enough to time
+		left, all := b.work.toDelete(workload)
+		over := time.Since(began) >= most || none || float64(left) < leaveToTime[workload]*float64(all)
 		if seconds >= shortestStretch && (cpu >= enoughCPU || seconds >= longestStretch) || over && seconds >= shortestStretch {
 			each := float64(max(requests, 1))
 			out.stretches = append(out.stretches, Stretch{seconds, float64(requests) / seconds, 1e6 * cpu / each, float64(now.rops-from.rops) / each})
@@ -598,6 +604,9 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		m.Requests += r.Requests
 		m.Retries += b.db.Retries() - retries
 		m.Refused += b.ledger.Refused - refused
+	}
+	if left, had := b.work.toDelete(workload); had > 0 {
+		m.ToDelete = []int64{left, had}
 	}
 	m.P50, m.P95, m.P99, m.Slowest = all.at(0.50), all.at(0.95), all.at(0.99), float64(all.slowest)/1000
 	return m, nil

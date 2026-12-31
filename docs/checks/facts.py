@@ -375,8 +375,25 @@ def codes_on(page, report):
     return found
 
 
+# The source also says that the same request may work soon after these. The page has them with others like them, not under Busy.
+SOON_ELSEWHERE = {"database_unavailable", "structure_changed"}
+
+
+def check_busy(page, report):
+    """What's under Busy has to be what gets `Retry-After`. A client gives up on a 503 that comes without it."""
+    here = {code: line for table in tables_under(page, "## Busy") or [] if table.kind == "table" for line, row in table.rows[1:] for code in re.findall(r"`(\w+)`", row[0])}
+    soon = server_readme().codes_in_source()[2]
+    for code in sorted(set(here) - soon):
+        report.problem(here[code], f"{code} is under Busy, and the source never says that it's worth another try")
+    for code in sorted(soon - set(here) - SOON_ELSEWHERE):
+        report.problem(1, f"{code} is worth another try in the source, and it isn't under Busy")
+    if gone := SOON_ELSEWHERE - soon:
+        raise Lost(f"the source doesn't say any more that {', '.join(sorted(gone))} is worth another try")
+
+
 def check_codes(page, report, entries):
     """`entries` are from codes.txt, which knows what never reaches a client."""
+    check_busy(page, report)
     here, known = codes_on(page, report), codes()
     never = {entry.code: entry.options["never"] for entry in entries if "never" in entry.options}
     mistakes = {entry.code: entry.options["mistake"] for entry in entries if "mistake" in entry.options}

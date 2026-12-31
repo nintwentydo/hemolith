@@ -692,9 +692,13 @@ class Runner:
         ids = [wired[n]["id"] for n in few] + rng.sample(sorted(used), min(len(used), 10)) + [make_id(5, "nobody"), str(uuid.UUID(int=0))]
         rng.shuffle(numbers)
         rng.shuffle(ids)
-        asked["tables"].append({"table": t.number, "get": numbers, "find": ids})
+        stretches = [{"from": None, "to": None, "backwards": False}, {"from": None, "to": None, "backwards": True}]
+        stretches += [{"from": rng.choice(ids), "to": rng.choice([None, *ids]), "backwards": rng.random() < 0.5} for _ in range(3)]
+        in_order = [[{"n": by_id[i]["n"], "id": i} for i in sorted(by_id, reverse=s["backwards"])
+                     if (s["from"] is None or i >= s["from"]) and (s["to"] is None or i < s["to"])] for s in stretches]
+        asked["tables"].append({"table": t.number, "get": numbers, "find": ids, "stretches": stretches})
         want["tables"].append(TableWant([wired[n] for n in sorted(wired)], [wired.get(n) for n in numbers], [by_id.get(i) for i in ids],
-                                        [by_id[i]["n"] if i in by_id else None for i in ids], top or None, self.layer["knows_highest"]))
+                                        [by_id[i]["n"] if i in by_id else None for i in ids], in_order, top or None, self.layer["knows_highest"]))
 
     def ask_ranges(self, rng, t, rows, asked, want, names):
         values = {n: v for n, _, v in rows}
@@ -893,7 +897,7 @@ def one_of_each(tables):
     `tables` has the number of each table, the numbers of its indexes, and those of its references."""
     first, looks = tables[0][0], []
     indexes, references = ([n for t in tables for n in t[at]][:1] for at in (1, 2))
-    looks.append({"tables": [{"table": first, "get": [], "find": []}]})
+    looks.append({"tables": [{"table": first, "get": [], "find": [], "stretches": []}]})
     looks += [{"ranges": [{"index": n, "backwards": False, "from": None, "to": None}]} for n in indexes]
     looks += [look for n in references for look in ({"links": [{"index": n, "table": first, "numbers": [1]}]}, {"targets": [{"index": n, "table": first}]})]
     return [{"rows": 1, "bytes": 1, "numbers": 1, "tables": [], "ranges": [], "links": [], "targets": []} | look for look in looks]
@@ -902,8 +906,8 @@ def one_of_each(tables):
 class TableWant:
     """What a table should give back. A layer that doesn't promise the highest row number can leave it out, but it can't be wrong."""
 
-    def __init__(self, rows, get, find, numbers, highest, always):
-        self.want, self.highest = {"rows": rows, "get": get, "find": find, "numbers": numbers}, highest
+    def __init__(self, rows, get, find, numbers, stretches, highest, always):
+        self.want, self.highest = {"rows": rows, "get": get, "find": find, "numbers": numbers, "stretches": stretches}, highest
         self.fine = (highest,) if always else (None, highest)
 
     def __eq__(self, got):

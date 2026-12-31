@@ -63,7 +63,8 @@ priv fn change_from<S: PageReader + std.Copy>(mut w: Write<S>, x: u64) needs { s
     let key = key_of(mut t, tree - 1)
     let what = t.below(20)
     if what < 5 { let _ = w.delete(tree, key)? }
-    else if what == 5 && t.below(6) == 0 { w.clear(tree)? }
+    else if what == 5 && t.below(4) == 0 { w.drop_tree(tree)? }
+    else if what == 5 { let _ = w.drop_newest(1 + t.below(30))? }
     // Some of these take several pages, and some of those are let go of again in the same write.
     else if what < 8 { w.put(tree, key, std.rand.stream_bytes(t.next(), t.below(40_000)))? }
     else { w.put(tree, key, val_of(mut t, t.below(4)))? }

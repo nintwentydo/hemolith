@@ -28,6 +28,12 @@ test "a database that stopped before the write is worth another try" {
     assert e.kind == .Busy
 }
 
+test "a write that found every page in use is worth another try, unless nobody knows what happened to it" {
+    let e = a_refusal(.Storage("cache_busy"), false)
+    assert e.kind == .Busy && e.code == "cache_busy" && !e.maybe_done()
+    assert a_refusal(.Storage("cache_busy"), true).kind == .Broken
+}
+
 test "a write ID that's too old keeps its own code, and still leaves open whether the write happened" {
     let e = a_refusal(.WriteExpired, true)
     assert e.code == "write_id_too_old"

@@ -75,6 +75,9 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
   the shorter list ends.
 - **The start of an order.** If an index gives rows in order of `at`, a request for the
   newest ten by `at, id` reads a few rows, sorts the ones that tie, and stops.
+- **A page in order of ID.** With a `limit`, `where id > $last order by id` goes straight
+  to that row and reads on from there, forwards or backwards. If a text index can find the
+  rows of a search, that goes first.
 - **The newest few of several groups.** For the newest posts by a person's friends, it
   reads the newest few of each friend and stops when no other post can be newer.
 - **A list that's the same for every row** is read once and kept.
@@ -108,13 +111,24 @@ to get wrong:
   a hundred links between them where the rule says one.
 - **A shortcut that turns out to be no help is given up.** Starting from another table is
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
-  turns with a limited amount of work, and the first to finish gives the answer. If that
-  leaves the request short of work or memory, it starts over and only goes the plain way.
-  The start of an order is given up like that too. So neither can get a request refused, and
-  neither makes one do more than twice the work it's allowed. If a second plan falls short,
-  or going through routes in batches does, the request first starts over without those, so
-  then it's three times. Its time limit still counts for all of it together. `turns.blood`
-  has the details.
+  turns with a limited amount of work, and the first to finish gives the answer. The start
+  of an order takes no turns, but it's given up after a small part of the table. The
+  order of ID is given up once a page looks like taking more than a quarter of the table,
+  and that can be before it reads anything. A range of IDs can end at any time, so that
+  one is only given up after a sixteenth of the table was read for nothing. If a range
+  covers the whole table and the page is never full, it takes about 1.25 times as long as
+  the plain way.
+- **Whatever is answered without the extra shortcuts is still answered with them.** The
+  extras are the order of ID, routes in batches, a quick look at another table that goes on,
+  and dropping rows sooner once there are enough. A request that changes something only
+  takes the first. This holds for any extra that's added later. If a request runs short of
+  work or memory, it starts over: without extras, then without second plans, then the plain
+  way. It skips whatever it didn't use. The extras go together, so a request can lose one
+  that was saving something because another cost too much. Then it's refused as usual,
+  though the others alone would have been enough.
+  So a read can do up to three times the work it's allowed, and a change up to four times.
+  Its time limit still counts for all of it together. `turns.blood` has the details, and says
+  how to add an extra.
 - **An index isn't given up.** Finding the rows that point at one person costs a lookup and
   two units for each row, where looking at the whole table costs one for each. If nearly
   every row is wanted, a request can need up to about twice the limit that `check_plainly`

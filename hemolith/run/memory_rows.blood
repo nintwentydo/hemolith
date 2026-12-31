@@ -185,8 +185,20 @@ priv fn mem_set_row(mut s: MemState, table: u32, number: u64, move bytes: Vec<u8
         if was is .Some(key) { mem_drop_entry(mut s.indexes[index].entries, key, number) }
         if move now is .Some(key) { mem_add_entry(mut s.indexes[index].entries, move key, number) }
     }
+    let row = s.tables[t].rows[number - 1]
+    let (id, was_here) = (row.id, !row.bytes.is_empty())
+    if was_here && bytes.is_empty() { mem_drop_entry(mut s.tables[t].by_id, mem_id_key(id), number) }
+    if !was_here && !bytes.is_empty() { mem_add_entry(mut s.tables[t].by_id, mem_id_key(id), number) }
     s.tables[t].rows[number - 1].bytes = bytes
     mem_note_texts(mut s, move texts)
+}
+
+/// Keys in the order of the IDs they're made from.
+priv fn mem_id_key(id: std.Uuid) -> Vec<u8> {
+    let key: Vec<u8> = Vec.with_capacity(16)
+    key.push_u64_be(id.hi)
+    key.push_u64_be(id.lo)
+    key
 }
 
 /// Changes a row, and notes how to change it back.

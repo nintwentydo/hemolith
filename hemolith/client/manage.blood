@@ -19,17 +19,17 @@ pub fn Client.manage(c: Client, change: hemolith.wire.Manage) -> hemolith.wire.M
     let work = work_for(c, "/manage", move body, sort, .None, false, c.settings.time_limit_ms)
     work.about = .Some(about_of(change))
     let answer: Option<hemolith.wire.Managed> = .None
-    let _ = try_until_done(c, work) { until, id => try_managed(c, work, change, id, until, mut answer) }?
+    let _ = try_until_done(c, work) { until => try_managed(c, work, change, until, mut answer) }?
     let .Some(answer) = answer else { fail no_answer_kept() }
     answer
 }
 
 /// Tries once, and keeps the answer if there's a whole one that fits what was asked for.
-priv fn try_managed(c: Client, work: Work, change: hemolith.wire.Manage, id: str, until: u64, mut answer: Option<hemolith.wire.Managed>) -> Came
+priv fn try_managed(c: Client, work: Work, change: hemolith.wire.Manage, until: u64, mut answer: Option<hemolith.wire.Managed>) -> Came
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
-    exchange(c, work, id, until) { fd, mut line, mut body, reply_until =>
+    exchange(c, work, until) { fd, mut line, mut body =>
         let held = std.bytes.Bytes.with_capacity(1024)
-        let ended = try read_all(fd, mut line, mut body, mut held, c.settings.most_answer_bytes, reply_until)
+        let ended = try read_all(fd, mut line, mut body, mut held, c.settings.most_answer_bytes)
         if ended is .Err(short) {
             let came = cut(short)
             // A list can't be read row by row, so `read_each` is no help here.
@@ -41,7 +41,7 @@ priv fn try_managed(c: Client, work: Work, change: hemolith.wire.Manage, id: str
         let .Ok(found) = read else { return bad_answer("What came back isn't a whole answer from Hemolith.") }
         if !fits(change, found) { return bad_answer("What came back isn't the answer to this.") }
         answer = .Some(found)
-        Came { outcome: .Worked, trouble: trouble("", "") }
+        worked()
     }
 }
 
