@@ -1,0 +1,340 @@
+// The whole client against a made-up server, on Blood's simulated network. Bytes arrive in odd pieces and
+// late, connections break, and the server answers badly. The clock is made up too, so waits take no time.
+namespace hemolith.client
+
+/// The far end. It keeps a record under each write ID, the way Hemolith does, so a write only happens once
+/// if every copy of it carries the same ID.
+priv struct Far {
+    priv listener: i32,
+    priv peers: Vec<Peer> = [],
+    /// Every write that happened, by its query. A query is only ever asked once.
+    priv happened: Vec<str> = [],
+    /// What was answered under each ID.
+    priv saved: Vec<Kept> = [],
+    /// One reply in this many goes wrong.
+    priv trouble_in: u64,
+}
+
+priv struct Peer { priv fd: i32, priv rx: std.bytes.Bytes, priv dead: bool = false }
+priv struct Kept { priv id: std.Uuid, priv status: u64, priv body: str }
+
+priv shareable service Server {
+    /// Does whatever the server can do now. False if that was nothing.
+    fn step() -> bool;
+    fn times(query: str) -> u64;
+}
+
+priv layer Simulated(port: u16, trouble_in: u64): Server needs { std.sim.NetCtrl, std.sim.ClockCtrl, std.sim.TapeCtrl } {
+    let state: std.sync.Shared<std.sync.Mutex<Far>> = new_far(port, trouble_in)
+    fn step() -> bool { std.sync.Shared.with_mutex<Far, bool>(state, |mut far: Far| -> bool { serve(mut far) }) }
+    fn times(query: str) -> u64 {
+        std.sync.Shared.with_mutex<Far, u64>(state, |mut far: Far| -> u64 {
+            let n: u64 = 0
+            for q in far.happened { if q == query { n += 1 } }
+            n
+        })
+    }
+}
+
+priv fn new_far(port: u16, trouble_in: u64) -> std.sync.Shared<std.sync.Mutex<Far>> needs { std.sim.NetCtrl } {
+    std.sync.Shared.new_mutex<Far>(Far { listener: open_listener(port), trouble_in })
+}
+
+priv fn open_listener(port: u16) -> i32 needs { std.sim.NetCtrl } {
+    std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 64 }) ?? -1
+}
+
+/// Lets the server work whenever the client waits.
+priv layer Waiting: std.sys.Poll needs { std.sys.Poll, Server, std.sim.NetCtrl, std.sim.ClockCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let end = std.sim.ClockCtrl.peek_ns().saturating_add(timeout_ns ?? 0)
+        loop {
+            while Server.step() {}
+            let now = std.sim.ClockCtrl.peek_ns()
+            let next = std.sim.NetCtrl.next_delivery_ns()
+            let until = if next is .Some(t) && t < end { std.num.max(t, now) } else { end }
+            let n = std.sys.Poll.wait(mut p, mut out, .Some(until - now))?
+            if n > 0 || std.sim.ClockCtrl.peek_ns() >= end { return n }
+        }
+    }
+    ..
+}
+
+/// Someone stops the program while it waits. When it goes on, its time is up and the wait says that nothing came.
+priv layer Stopped: std.sys.Poll needs { std.sys.Poll, std.sim.NetCtrl, std.sim.ClockCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let now = std.sim.ClockCtrl.peek_ns().saturating_add(timeout_ns ?? 0) + 1
+        std.sim.ClockCtrl.set_mono(now)
+        std.sim.NetCtrl.deliver_due(now)
+        0
+    }
+    ..
+}
+
+priv fn serve(mut far: Far) -> bool needs { std.sim.NetCtrl, std.sim.ClockCtrl, std.sim.TapeCtrl } {
+    let now = std.sim.ClockCtrl.peek_ns()
+    std.sim.NetCtrl.deliver_due(now)
+    let busy = false
+    loop {
+        let came = try std.sim.NetCtrl.accept(far.listener, true, now, false)
+        match came { .Ok(fd) => { far.peers.push(Peer { fd, rx: std.bytes.Bytes.new() }); busy = true }, .Err(_) => break }
+    }
+    for i in 0..far.peers.len() {
+        loop {
+            let got = try std.sim.NetCtrl.recv_chunk(far.peers[i].fd, 65_536, now, std.sim.NetDecision {})
+            match got {
+                .Ok(bytes) => {
+                    if bytes.is_empty() { far.peers[i].dead = true; break }
+                    far.peers[i].rx.push_bytes(bytes)
+                    busy = true
+                },
+                .Err(e) => { if !(e.kind is .WouldBlock) { far.peers[i].dead = true }; break },
+            }
+        }
+        // A request that came whole is run, even if the client has gone.
+        while take_request(mut far.peers[i].rx) is .Some((id, request)) { busy = true; answer_one(mut far, i, id, request, now) }
+        if far.peers[i].dead { std.sim.NetCtrl.close(far.peers[i].fd, now) ?? () }
+    }
+    far.peers.retain() { p => !p.dead }
+    busy
+}
+
+/// The next whole request, and the value of its `Hemolith-Request`.
+priv fn take_request(mut rx: std.bytes.Bytes) -> Option<(str, hemolith.wire.Request)> {
+    let text = std.text.from_utf8_lossy(rx.view_of())
+    let end = text.find("\r\n\r\n") catch { std.NotFound => return .None }
+    let head = "${text[0..end]}"
+    let length = after_name(head, "Content-Length: ").parse_u64() ?? 0
+    if rx.len() < end + 4 + length { return .None }
+    let read = try hemolith.wire.read_request(rx.view_range(end + 4, end + 4 + length))
+    rx.consume(end + 4 + length)
+    // The client never sends anything else.
+    assert read is .Ok(_)
+    match move read { .Ok(request) => .Some((after_name(head, "Hemolith-Request: "), request)), .Err(_) => .None }
+}
+
+priv fn after_name(head: str, name: str) -> str {
+    let from = (head.find(name) ?? return "") + name.len()
+    let to = head[from..].find("\r\n") ?? (head.len() - from)
+    "${head[from..from + to]}"
+}
+
+/// How many rows each read has.
+priv const ROWS: u64 = 3000
+
+priv fn rows_body() -> str {
+    let out = "{\"columns\":[{\"name\":\"n\",\"type\":\"int\"}],\"rows\":["
+    for i in 0..ROWS { out.push(if i > 0 { ",[$i]" } else { "[$i]" }) }
+    out.push("],\"changed\":0,\"complete\":true}")
+    out
+}
+
+priv fn answer_one(mut far: Far, at: u64, try_id: str, request: hemolith.wire.Request, now: u64) needs { std.sim.NetCtrl, std.sim.TapeCtrl } {
+    let trouble = if std.sim.TapeCtrl.pick(far.trouble_in) == 1 { 1 + std.sim.TapeCtrl.pick(8) } else { 0 }
+    // These happen before the server looks at the ID.
+    if trouble == 1 { return drop_peer(mut far, at) }
+    if trouble == 2 { return reply(mut far, at, now, try_id, 503, r#"{"error":{"code":"busy","message":"Too busy.","settled":false,"maybe_done":false}}"#, "") }
+    if trouble == 3 { return reply(mut far, at, now, try_id, 401, r#"{"error":{"code":"bad_login","message":"Wrong password.","settled":false,"maybe_done":false}}"#, "") }
+    let (status, body) = match request.write_id {
+        .None => (200u64, rows_body()),
+        .Some(id) => {
+            let i: u64 = 0
+            while i < far.saved.len() && far.saved[i].id != id { i += 1 }
+            if i == far.saved.len() {
+                if std.sim.TapeCtrl.pick(3) == 1 { far.saved.push(Kept { id, status: 409, body: r#"{"error":{"code":"already_taken","message":"Taken.","settled":true,"maybe_done":false}}"# }) }
+                else {
+                    far.happened.push(request.query.clone())
+                    far.saved.push(Kept { id, status: 200, body: r#"{"changed":1,"complete":true}"# })
+                }
+            }
+            (far.saved[i].status, far.saved[i].body.clone())
+        },
+    }
+    match trouble {
+        // It's done, and the client doesn't hear.
+        4 => drop_peer(mut far, at),
+        5 => (),
+        6 => reply(mut far, at, now, try_id, 502, "<html>Bad gateway</html>", ""),
+        7 => reply(mut far, at, now, "another-1", status, body, ""),
+        8 => { reply(mut far, at, now, try_id, status, body, "cut"); drop_peer(mut far, at) },
+        _ => reply(mut far, at, now, try_id, status, body, ""),
+    }
+}
+
+priv fn hex_of(n: u64) -> str {
+    if n < 16 { return "${"0123456789abcdef"[n..n + 1]}" }
+    "${hex_of(n / 16)}${hex_of(n % 16)}"
+}
+
+priv fn drop_peer(mut far: Far, at: u64) { far.peers[at].dead = true }
+
+priv fn reply(mut far: Far, at: u64, now: u64, try_id: str, status: u64, body: str, how: str) needs { std.sim.NetCtrl, std.sim.TapeCtrl } {
+    let whole = if std.sim.TapeCtrl.pick(2) == 0 {
+        "HTTP/1.1 $status X\r\nContent-Length: ${body.len()}\r\nHemolith-Request: $try_id\r\n\r\n$body"
+    } else {
+        // Chunks of any size, so the ends of rows and chunks don't line up.
+        let out = "HTTP/1.1 $status X\r\nTransfer-Encoding: chunked\r\nHemolith-Request: $try_id\r\n\r\n"
+        let from: u64 = 0
+        while from < body.len() {
+            let n = std.num.min(1 + std.sim.TapeCtrl.pick(5000), body.len() - from)
+            out.push("${hex_of(n)}\r\n${body[from..from + n]}\r\n")
+            from += n
+        }
+        out.push("0\r\n\r\n")
+        out
+    }
+    let most = if how == "cut" { std.sim.TapeCtrl.pick(whole.len()) } else { whole.len() }
+    let delay_ns = std.sim.TapeCtrl.pick(4) * 40_000_000
+    let sent = try std.sim.NetCtrl.send_chunk(far.peers[at].fd, std.bytes.of_str(whole)[0..most].to_vec(), now, std.sim.NetDecision { delay_ns })
+    if sent is .Err(_) { far.peers[at].dead = true }
+}
+
+/// How often each ending came up. Each has to come up often, or a test shows nothing.
+@derive(Copy)
+priv struct Seen { priv worked: u64 = 0, priv unknown: u64 = 0, priv refused: u64 = 0 }
+
+priv fn enough(s: Seen) -> bool { s.worked > 150 && s.unknown > 15 && s.refused > 15 }
+
+/// Some writes and reads with one client. Whatever it says has to be what happened.
+priv fn one_run(seed: u64, faults: std.sim.NetFaults, mut seen: Seen)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, Server, std.sim.NetCtrl, std.sim.ClockCtrl } fails { Error } {
+    std.sim.NetCtrl.set_faults(faults)
+    let db = Client.new(Settings { user: "u", password: Password.new("p"), database: "d", tries: 1 + seed % 4 })?
+    defer Client.close(move db)
+    for i in 0u64..6 {
+        let query = "insert $seed-$i"
+        let ended = try db.write(Ask { query: query.clone() })
+        // Bytes that are still on their way count too.
+        settle()
+        let times = Server.times(query)
+        assert times <= 1
+        match ended {
+            .Ok(done) => { seen.worked += 1; assert times == 1 && done.answer.changed == 1 },
+            .Err(e) => if e.ending is .Unknown { seen.unknown += 1; assert e.write_id.is_some() } else { seen.refused += 1; assert times == 0 },
+        }
+        let whole = try db.read(Ask { query: "select n" })
+        match whole {
+            .Ok(found) => assert found.answer.table is .Some(t) && t.row_count() == ROWS,
+            .Err(e) => assert !(e.ending is .Unknown),
+        }
+        let next: i64 = 0
+        let each = try db.read_each(Ask { query: "select n" }) { row =>
+            assert row.cells()[0] is .Value(.Int(n)) && n == next
+            next += 1
+            .GoOn
+        }
+        match each {
+            .Ok(last) => assert last.rows == ROWS && next == ROWS.to_i64(),
+            .Err(e) => assert e.rows_before == next.to_u64() && !(e.ending is .Unknown),
+        }
+    }
+}
+
+test "nothing goes wrong unseen on a clean network" {
+    let faults = std.sim.NetFaults.none()
+    let seen = Seen {}
+    for seed in 0u64..100 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+            std.sim.TapeCtrl.seed(seed)
+            std.sim.ClockCtrl.set_mono(1_000_000_000)
+            provide { Simulated(7654, 1 + seed % 5) } { provide { Waiting } { one_run(seed, faults, mut seen)? } }
+            assert std.sim.NetCtrl.live_pollers().is_empty()
+        }
+    }
+    assert enough(seen)
+}
+
+test "nothing goes wrong unseen when bytes come in odd pieces and late" {
+    let faults = std.sim.NetFaults { short_io: true, base_delay_ns: 1_000_000, max_jitter_ns: 5_000_000 }
+    let seen = Seen {}
+    for seed in 0u64..100 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+            std.sim.TapeCtrl.seed(seed)
+            std.sim.ClockCtrl.set_mono(1_000_000_000)
+            provide { Simulated(7654, 1 + seed % 5) } { provide { Waiting } { one_run(seed, faults, mut seen)? } }
+            assert std.sim.NetCtrl.live_pollers().is_empty()
+        }
+    }
+    assert enough(seen)
+}
+
+test "nothing goes wrong unseen when connections break" {
+    let faults = std.sim.NetFaults { reset_one_in: 12, eagain_one_in: 5 }
+    let seen = Seen {}
+    for seed in 0u64..100 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+            std.sim.TapeCtrl.seed(seed)
+            std.sim.ClockCtrl.set_mono(1_000_000_000)
+            provide { Simulated(7654, 1 + seed % 5) } { provide { Waiting } { one_run(seed, faults, mut seen)? } }
+            assert std.sim.NetCtrl.live_pollers().is_empty()
+        }
+    }
+    assert enough(seen)
+}
+
+test "nothing goes wrong unseen when connecting often fails" {
+    let faults = std.sim.NetFaults { short_io: true, eagain_one_in: 3, reset_one_in: 60, connect_timeout_one_in: 6, max_jitter_ns: 30_000_000 }
+    let seen = Seen {}
+    for seed in 0u64..100 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+            std.sim.TapeCtrl.seed(seed)
+            std.sim.ClockCtrl.set_mono(1_000_000_000)
+            provide { Simulated(7654, 1 + seed % 5) } { provide { Waiting } { one_run(seed, faults, mut seen)? } }
+            assert std.sim.NetCtrl.live_pollers().is_empty()
+        }
+    }
+    assert enough(seen)
+}
+
+test "bytes that are here late still count, but only until the last moment" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        std.sim.ClockCtrl.set_mono(1_000)
+        let listener = open_listener(7654)
+        let link = open_link(std.sys.SocketAddr.localhost(7654), 2_000)?
+        defer close_link(move link)
+        let far = std.sim.NetCtrl.accept(listener, true, 1_000, false)?
+        let until: u64 = 5_000
+        link.line.stop_at = 9_000
+        std.sim.NetCtrl.send_chunk(far, std.bytes.of_str("late"), 1_000, std.sim.NetDecision {})?
+        // The time to wait for them ended long ago, but they're here, and there's one nanosecond left.
+        std.sim.ClockCtrl.set_mono(8_999)
+        std.sim.NetCtrl.deliver_due(8_999)
+        assert receive(link.fd, mut link.line, until) is .More && link.line.rx.len() == 4
+        // Now nothing is here, and there's no time to wait for more.
+        assert receive(link.fd, mut link.line, until) is .Late && link.line.rx.len() == 4
+        // More is here, and that was the last moment.
+        std.sim.NetCtrl.send_chunk(far, std.bytes.of_str("too late"), 8_999, std.sim.NetDecision {})?
+        std.sim.ClockCtrl.set_mono(9_000)
+        std.sim.NetCtrl.deliver_due(9_000)
+        assert receive(link.fd, mut link.line, until) is .Late && link.line.rx.len() == 4
+        // It really was there to read.
+        link.line.stop_at = 9_001
+        assert receive(link.fd, mut link.line, until) is .More && link.line.rx.len() == 12
+    }
+}
+
+test "an answer that came while the program was stopped still counts" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        std.sim.ClockCtrl.set_mono(1_000)
+        let listener = open_listener(7654)
+        let link = open_link(std.sys.SocketAddr.localhost(7654), 2_000)?
+        defer close_link(move link)
+        let far = std.sim.NetCtrl.accept(listener, true, 1_000, false)?
+        let until: u64 = 5_000
+        link.line.stop_at = 9_000
+        std.sim.NetCtrl.send_chunk(far, std.bytes.of_str("answer"), 1_000, std.sim.NetDecision { delay_ns: 2_000 })?
+        assert provide { Stopped } { receive(link.fd, mut link.line, until) } is .More && link.line.rx.len() == 6
+        // Nothing more comes, so that one extra look is the last.
+        link.line.stop_at = 90_000
+        assert provide { Stopped } { receive(link.fd, mut link.line, 20_000) } is .Late && link.line.rx.len() == 6
+    }
+}
+
+/// Lets everything that's on its way arrive.
+priv fn settle() needs { Server, std.sim.NetCtrl, std.sim.ClockCtrl } {
+    loop {
+        while Server.step() {}
+        let .Some(t) = std.sim.NetCtrl.next_delivery_ns() else { return }
+        std.sim.ClockCtrl.set_mono(std.num.max(t, std.sim.ClockCtrl.peek_ns()))
+    }
+}

@@ -14,12 +14,15 @@ The pretend disks are the ones of both.py and hanging.py.
             --against it does the same with an older server, takes turns with it, and fails if this one is slower or takes more than half
             as much memory again. Four logs are played back at once, so it does take a little more.
             It also starts where Linux allows only as many open files as the server says it needs.
-  cleared   A server that's told to stop clears its logs, so the next start has much less to do than after a kill. Then the power goes at
-            any moment while it clears them, again and again, and every row has to be there each time.
-  hurry     Its disk is slow. A second SIGTERM means that nobody wants to wait for the logs, so it ends sooner. Every row is there too.
+  faster    A server that's told to stop clears its logs, so the next start has much less to do than after a kill.
+  cleared   After a clean stop, every database's log has been cleared. Then the power goes at one step after another while it's stopping,
+            and every row has to be there each time.
+  hurry     The disk hangs while the first logs are cleared. A second SIGTERM, or ten seconds, means that no more of them are begun, also
+            if that second one came while a request still ran. Every row is there too.
 """
 
 import argparse
+import collections
 import http.client
 import os
 import random
@@ -30,6 +33,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -42,8 +46,9 @@ from real import Real, Refused, build
 
 OPEN = 5.0            # How long the server waits for its databases. See program.blood.
 ALL = HANG_FLUSH | HANG_WRITE | HANG_OPEN
-MANY, ROWS, TIMES = 20, 400, 7
-hanging.ON_IT.update(stuck=("data/databases/1", "data/databases/2"), stopping=("data/databases/1",), early=("data/databases/1",))
+KEEPERS, CLEAR = 4, 10.0  # How many databases are looked after at once, and how long they have to begin clearing their logs. Both are in program.blood.
+MANY, ROWS, TIMES, CUTS = 20, 400, 7, 16
+hanging.ON_IT.update(stuck=("data/databases/1", "data/databases/2"), stopping=("data/databases/1",), early=("data/databases/1",), cleared=("data/databases",), hurry=("data/databases",))
 
 
 def health(server):
@@ -153,7 +158,7 @@ def many(base, program):
         return dict(server.passwords)
 
 
-def one_start(base, program, passwords, n):
+def one_start(base, program, passwords, n, how=signal.SIGKILL):
     """How long until it listens, how long until every database can be used, and the most memory it had by then."""
     folder = base / f"start-{n}"
     shutil.copytree(base / "many", folder)
@@ -172,7 +177,8 @@ def one_start(base, program, passwords, n):
             got = c.value("select count(*) as n from T", database=f"d{i}")
             need(got == ROWS, f"database d{i} has {got} rows, and {ROWS} were saved")
         c.close()
-        need(server.stop() == 0, "it didn't stop cleanly")
+        # A clean stop clears twenty logs, which takes longer than all the rest.
+        need(server.stop(how) == (0 if how == signal.SIGTERM else -how), "it didn't stop as it should")
         return listened, took, most
     finally:
         server.__exit__()
@@ -190,7 +196,7 @@ def twenty(base, program, against):
     few = base / "few-files"
     few.write_text(f"#!/bin/sh\nexec prlimit --nofile={2 * 200 + 144 + 4 * (MANY + 48) + 40} {program} \"$@\"\n")
     few.chmod(0o755)
-    one_start(base, few, passwords, "few")
+    one_start(base, few, passwords, "few", signal.SIGTERM)
     middle = {name: tuple(statistics.median(x) for x in zip(*all_of)) for name, all_of in found.items()}
     said = ", ".join(f"{name} listened after {listened * 1000:.0f} ms, had everything open after {took * 1000:.0f} ms, and took {most:.0f} MB" for name, (listened, took, most) in middle.items())
     if against:
@@ -240,55 +246,164 @@ def with_table(program, databases, **more):
     return server
 
 
-def cleared(program, rng):
-    databases, rows, cut = ("one", "two", "three", "four"), 20_000, 0
+def faster(program, _):
+    databases, rows = ("one", "two", "three", "four"), 20_000
     with with_table(program, databases, plug=True) as server:
         add(server, databases, 0, rows)
-        server.pull_plug(rng)
+        server.process.kill()
+        server.process.wait()
         after_kill = work_to_open(server)
-        need_rows(server, databases, rows, "after a power cut")
+        need_rows(server, databases, rows, "after a kill")
         add(server, databases, rows, rows)
-        began = time.monotonic()
         need(server.stop() == 0, "it didn't stop cleanly")
-        took = time.monotonic() - began
         after_stop = work_to_open(server)
         need_rows(server, databases, 2 * rows, "after a clean stop")
-        need(after_stop < after_kill / 2, f"a start after a clean stop took {after_stop:.2f} s of processor time, and after a power cut {after_kill:.2f} s")
-        there = 2 * rows
-        for _ in range(10):
-            add(server, databases, there, 5000)
-            there += 5000
-            server.process.send_signal(signal.SIGTERM)
-            time.sleep(rng.uniform(0, took))
-            server.pull_plug(rng)
-            cut += server.process.returncode == -signal.SIGKILL
-            server.start()
-            need_rows(server, databases, there, "after a power cut while it was stopping")
-        need(cut >= 3, f"the power only went {cut} times before it had ended, so this shows too little")
         need(server.stop() == 0, "it didn't stop cleanly at the end")
-    return f"with {rows} new rows in each of {len(databases)} databases, the next start took {after_stop:.2f} s of processor time after a clean stop, and {after_kill:.2f} s after a power cut. Then the power went {cut} times while it was stopping"
+    need(after_stop < after_kill / 2, f"a start after a clean stop took {after_stop:.2f} s of processor time, and after a kill {after_kill:.2f} s")
+    return f"with {rows} new rows in each of {len(databases)} databases, the next start took {after_stop:.2f} s of processor time after a clean stop, and {after_kill:.2f} s after a kill"
 
 
-def hurry(program, _):
-    databases = tuple(f"d{i}" for i in range(12))
+class Clearing:
+    """Databases on a pretend disk, each with rows of its own, and which of them had their logs cleared."""
 
-    def one(signals):
-        with with_table(program, databases, slow=(400, "databases/")) as server:
-            add(server, databases, 0, 100)
-            began = time.monotonic()
-            for _ in range(signals):
-                server.process.send_signal(signal.SIGTERM)
-                time.sleep(0.3)
-            code, took = server.process.wait(60), time.monotonic() - began
-            need(code == 0, f"after {signals} signals it ended with {code}: {server.log()[-600:]}")
-            server.start()
-            need_rows(server, databases, 100, f"after {signals} signals")
-            need(server.stop() == 0, "it didn't stop cleanly at the end")
-            return took
-    with ThreadPoolExecutor(2) as pool:
-        calm, hurried = pool.map(one, (1, 2))
-    need(hurried < calm * 0.75, f"it ended {calm:.1f} s after one signal, and {hurried:.1f} s after the first of two, so the second made no difference")
-    return f"it ended {calm:.1f} s after SIGTERM, and {hurried:.1f} s after it with another one"
+    def __init__(self, h, count):
+        self.h, self.names = h, [*h.names, *(f"d{i}" for i in range(len(h.names), count))]
+        for name in self.names[len(h.names):]:
+            h.client("one").manage("create_database", database=name)
+            h.client(name).ask("create table T (n int unique)", database=name)
+        self.rows = {name: list(range(-50, 0)) if name in h.names else [] for name in self.names}
+        self.next = {name: 1_000_000 * (i + 1) for i, name in enumerate(self.names)}
+
+    def add(self, count):
+        """Adds rows to every database. No two databases ever get the same ones."""
+        def one(name):
+            c, new = self.h.client(name), range(self.next[name], self.next[name] + count)
+            for at in range(0, count, 100):
+                c.ask("; ".join(f"insert into T set n = {n}" for n in new[at:at + 100]), database=name)
+            self.next[name] += count
+            self.rows[name] += new
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(one, self.names))
+        # Upkeep leaves a note in the log after the last write. Once that's done, only clearing a log writes to it.
+        need(hanging.until(self.h.is_idle), "the server kept writing with nobody there")
+        self.before = self.logs()
+
+    def logs(self):
+        folder = self.h.folder / "disks/data/databases"
+        return {name: [(f.name, f.stat().st_mtime_ns) for f in sorted((folder / str(i + 1)).glob("log*"))] for i, name in enumerate(self.names)}
+
+    def cleared(self):
+        """The databases that had their logs cleared since the last rows. That leaves a note in the log, and closing one doesn't touch it."""
+        now = self.logs()
+        need(all(now.values()), "there are no log files to look at")
+        return [name for name in self.names if now[name] != self.before[name]]
+
+    def start(self, when):
+        self.h.disks.forget()
+        self.h.server.start()
+        need(hanging.until(lambda: health(self.h.server) == (200, b'{"status":"up"}'), 60), f"{when}, some database still couldn't be used a minute after the start: {self.h.server.log()[-600:]}")
+        for name in self.names:
+            got = [n for (n,) in self.h.client(name).ask("select n from T order by n", database=name)["rows"]]
+            lost, extra = sorted(set(self.rows[name]) - set(got)), sorted(set(got) - set(self.rows[name]))
+            need(got == self.rows[name], f"{when}, '{name}' has {len(got)} rows, and {len(self.rows[name])} were saved. Lost: {lost[:5]}. Never written: {extra[:5]}")
+
+    def tell(self):
+        self.h.server.process.send_signal(signal.SIGTERM)
+
+    def end(self, wants, when):
+        code = self.h.server.process.wait(60)
+        need(code == wants, f"{when}, it ended with {code}: {self.h.server.log()[-600:]}")
+
+
+def cleared(h, rng):
+    k = Clearing(h, 3)
+    k.add(300)
+    before = h.disks.all.step
+    k.tell()
+    k.end(0, "after a clean stop")
+    steps = h.disks.all.step - before
+    left = [name for name in k.names if name not in k.cleared()]
+    need(not left, f"a clean stop didn't clear the logs of {left}")
+    cuts, at = collections.Counter(), []
+    for i in range(CUTS):
+        k.start("after a power cut while it was stopping" if i else "after a clean stop")
+        k.add(300)
+        step = 1 + (i * steps + rng.randrange(steps)) // CUTS
+        h.disks.all.stop_at = h.disks.all.step + step
+        k.tell()
+        code = h.server.process.wait(60)
+        need(code in (0, -signal.SIGKILL) and (code == 0) != bool(h.disks.all.stopped), f"while it was stopping, at step {step} of {steps}, it ended with {code}: {h.server.log()[-600:]}")
+        how = rng.choice(("all", "none", "some", "some"))
+        gone, _ = both.cut_power(h.folder / "journal", h.folder / "disks", h.disks, ("none", how, "none"), rng)
+        for f in h.folder.glob("journal*"):
+            f.unlink()
+        cuts[how] += code != 0
+        at.append(step)
+    k.start("after the last power cut")
+    need(h.server.stop() == 0, "it didn't stop cleanly at the end")
+    need(sum(cuts.values()) >= CUTS * 3 // 4, f"the power only went {sum(cuts.values())} times before it had ended, so this shows too little")
+    return f"a clean stop cleared every log, in {steps} steps. Then the power went at {sum(cuts.values())} of them, and what wasn't safe went like this: {dict(cuts)}"
+
+
+def hurry(h, _):
+    """All the disks hang while the first few logs are cleared. Whatever hasn't begun by the time they're back tells if it was given up."""
+    said = []
+
+    def one(what, before, least, most):
+        k.add(20)
+        write = before()
+        h.disks.mend()
+        k.end(0, what)
+        done = k.cleared()
+        need(least <= len(done) <= most, f"{what}, the logs of {len(done)} databases were cleared, and that should be {least} to {most} of {len(k.names)}: {done}")
+        said.append(f"{what}, {len(done)}")
+        if write:
+            write[0].join(30)
+            # Nobody may have heard whether it's there.
+            row, could = write[1].n, write[1].could
+            h.disks.forget()
+            h.server.start()
+            got = h.client("one").value("select count(*) as n from T where n = $n", {"n": row}, database="one")
+            need(got in could, f"{what}, the write that waited for the disk got '{write[1].code}', and it's there {got} times")
+            if got:
+                k.rows["one"].append(row)
+                k.next["one"] = row + 1
+            need(h.server.stop() == 0, f"{what}, it didn't stop cleanly the next time")
+        k.start(what)
+
+    def once():
+        h.hang(HANG_FLUSH)
+        k.tell()
+        h.need_hanging(KEEPERS)
+
+    def twice():
+        once()
+        k.tell()
+        time.sleep(0.5)
+
+    def late():
+        once()
+        time.sleep(CLEAR + 0.5)
+
+    def with_a_request():
+        """The second signal comes while a request still runs, so the server itself takes it."""
+        h.hang(HANG_FLUSH)
+        write = hanging.Write(k.next["one"])
+        t = threading.Thread(target=write.send, args=(h.client("one"), 20), daemon=True)
+        t.start()
+        h.need_hanging(1)
+        k.tell()
+        time.sleep(0.5)
+        k.tell()
+        time.sleep(0.5)
+        return t, write
+    k = Clearing(h, 12)
+    one("after one signal", once, 12, 12)
+    one("after a second signal", twice, 1, KEEPERS)
+    one(f"after more than {CLEAR:.0f} s", late, 1, KEEPERS)
+    one("after two signals during a request", with_a_request, 0, 1)
+    need(h.server.stop() == 0, "it didn't stop cleanly at the end")
+    return f"of {len(k.names)} databases, this many had their logs cleared: " + "; ".join(said)
 
 
 def main():
@@ -306,11 +421,11 @@ def main():
         library = base / "libdisks.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Werror", "-o", library, Path(__file__).with_name("disks.c"), "-ldl"], check=True)
 
-        def on_disks(what):
+        def on_disks(what, *more):
             h = Hanging(base, program, library, what.__name__)
             try:
-                went = what(h)
-                if what is not stuck:
+                went = what(h, *more)
+                if what in (early, stopping):
                     h.look()
                 return went
             except (*both.GONE, Refused, SystemExit) as e:  # The last one is a server that didn't start.
@@ -324,7 +439,8 @@ def main():
             except (*both.GONE, Refused, SystemExit) as e:
                 raise Bad(f"{type(e).__name__} {e}") from None
         jobs = [("stuck", lambda: on_disks(stuck)), ("stopping", lambda: on_disks(stopping)), ("early", lambda: on_disks(early)),
-                ("cleared", lambda: on_good_disks(cleared)), ("hurry", lambda: on_good_disks(hurry))]
+                ("faster", lambda: on_good_disks(faster)),
+                ("cleared", lambda: on_disks(cleared, random.Random(given.seed))), ("hurry", lambda: on_disks(hurry, None))]
         with ThreadPoolExecutor(3) as pool:
             started = [(name, pool.submit(job)) for name, job in jobs if given.only in name]
             for name, job in started:

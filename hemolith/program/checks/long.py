@@ -27,6 +27,7 @@ import argparse
 import collections
 import http.client
 import json
+import math
 import os
 import random
 import re
@@ -546,6 +547,16 @@ def growing(looks):
     return found
 
 
+def too_big(looks, given):
+    """What takes more of the disk than it ever should, however steady it is. A file grows 16 MiB at a time, so one that grows slowly
+    stands still for minutes in between, and `growing` can't see it. `shop` has two log files, each of which can get to twice the limit
+    before a write waits, and the small database's log stays under 20 MB. The rows are about as many all the time and fit in one step. The
+    IDs of writes are kept for a day, so they get a little room for each second."""
+    step = 16.8
+    most = {"log files MB": 2 * step * math.ceil(2 * given.log_mb / 16) + 20, "data files MB": 3 * step + 0.01 * given.seconds}
+    return [f"{what}: {max(look[what] for look in looks):.0f}, and {limit:.0f} is plenty" for what, limit in most.items() if looks and max(look[what] for look in looks) > limit]
+
+
 def quiet(server, people):
     """Waits until the server is done with everything that was under way. Nobody has a connection then, and only `shop` is left."""
     for p in people:
@@ -703,6 +714,8 @@ def run(server, given, seed):
             now, last = everyone.rest()
             looks.append(now)
             print(f"  quiet {len(looks)}: " + ", ".join(f"{k} {v:.0f}" for k, v in now.items()) + f", rows {sum(len(s.rows) for s in everyone.sellers)}", flush=True)
+        for text in too_big(looks, given):
+            problem(f"too big: {text}")
         for text in growing(looks):
             problem(f"still growing: {text}. Open now: {dict(last.most_common(6))}")
         return looks

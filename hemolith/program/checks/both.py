@@ -11,8 +11,8 @@ The disks are pretend. disks.c sits between the server and Linux, and says which
 
 A third disk never fails. It has a database called `other`, and that one has to carry on whatever happens.
 
-  power     The power goes at any step, and each disk loses its own part of what it hadn't flushed: all, none or some.
-  flush     A flush fails on one disk, and the server is killed or the power goes a few steps later.
+  power     The power goes at any step, and each disk loses its own part of what it hadn't flushed: all, none, some, or all but the newest.
+  flush     A flush fails on one disk, and the server is killed a few steps later. Or it isn't, and has to open again and go on by itself.
   lied      One disk said that its last few flushes worked, and lost them when the power went. The other kept everything.
   full      One disk is full from any step on, or both are. Later there's room again. Or it's killed first, and has to open while full.
   hangs     A write, a flush or an open doesn't return until later. Or the server is killed or stopped meanwhile.
@@ -21,13 +21,16 @@ A third disk never fails. It has a database called `other`, and that one has to 
 
 After each, this is what has to be true:
 
-  - The server opens. Only after a disk lied may it refuse, and then it says why.
-  - Every write that was answered as saved is there, whole, once. So is everything that anyone was shown. Nothing refused is there.
+  - The server opens. Only a database whose own files lost something because of a lie may refuse, and then it says why.
+  - Every write that was answered as saved is there, whole, once, as it was sent. So is everything that anyone was shown. Nothing refused is
+    there, nothing that nobody sent, and nothing that somebody saw to be deleted.
   - A write with `maybe_done` is there once or not at all, and sending it again with its ID settles it. That mark is only for when nobody
-    can know. A full disk refuses before anything reaches the log, so there it's always wrong.
+    can know. A full disk refuses before anything reaches the log, so there it's always wrong. Every write with an ID is sent again after that,
+    and has to get its first answer without changing anything.
   - The files pass a full check: every page, link and index, by `hemolith/tables-check`, and every page and log block by
     `hemolith/store/checks/kill.py`, which isn't written in Blood.
-  - Meanwhile `other` and `/health` answered, and nobody waited much longer than their time limit.
+  - Meanwhile `other` and `/health` answered, also while a disk hung, and nobody waited much longer than their time limit.
+  - The server only ever ended because this ended it.
 
 Five things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
 
@@ -36,6 +39,14 @@ Five things are known to be wrong, and don't fail this. It prints them after KNO
   - Removing a database leaves a log that's on another disk.
   - A write that was still waiting for its turn when the disk failed or hung gets `maybe_done`, though it surely wasn't saved.
   - After being killed seven times in a row at one moment of opening, a server refuses to start or to open a database, and blames the disk.
+
+This can't show everything:
+
+  - A lying disk can lose a block in the middle of the log, with good ones after it. This only reads up to the first bad one, so it doesn't notice
+    if the server throws the rest away without a word.
+  - A lie never takes back what a log file had grown by, because these runs are too short for that.
+  - The steps of `full` are counted with less work than it does, so its last ones are never tried.
+  - Reads and looking up files never hang, and killing the server works at once. With a real disk that hangs, Linux can hold on to it.
 
 `--every 1` tries every step. `--one` runs one case again, with the number that a problem came with. CHECK_FOLDER says where the files go.
 That can be in memory, because what a power cut takes comes from disks.c and not from a real disk. Count on 700 MB there for each case at once.
@@ -47,6 +58,7 @@ import contextlib
 import copy
 import http.client
 import importlib.util
+import itertools
 import json
 import mmap
 import os
@@ -61,6 +73,7 @@ import tempfile
 import threading
 import time
 import traceback
+import zlib
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
@@ -71,6 +84,10 @@ sys.path.insert(0, str(WORKSPACE / "hemolith/tables-check"))
 from talk import Crashed, Program  # noqa: E402
 
 SLACK = 2.0        # seconds past its time limit that an answer may come, because this machine can stand still for a moment
+# What a server can say about a write when a disk is in trouble. Anything else is for something that these clients never do.
+TROUBLE = {"not_saved", "maybe_saved", "database_stopped", "database_unavailable", "disk_full", "out_of_time", "too_busy", "damaged_page"}
+# What it says about a name that's there already, or isn't.
+NAMES = {"create_role": "name_taken", "create_database": "name_taken", "remove_role": "unknown_role", "remove_database": "unknown_database"}
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
 FAILED = 8  # the one kind in the journal that plug.py doesn't know
 NONE, FAIL, LOSE, DEAD, FULL, HANG = range(6)
@@ -78,11 +95,14 @@ FAULTS = ("nothing", "a failed flush", "a failed flush that loses what was in me
 HANG_WRITE, HANG_FLUSH, HANG_OPEN = 1, 2, 4
 WRITES = (plug.WRITE, plug.ZEROS)  # over something, and over nothing but zeros
 PAGE = 4096
-HOWS = ("all", "none", "some")
+HOWS = ("all", "none", "some", "older")  # with the last, only the newest write to each file got there, and nothing from before it
+NUMBERS = {"shop": "1", "other": "2"}  # the folders of these databases. Nobody here knows the numbers of the ones that are made later.
+# How a refusal says that something is gone or damaged.
+DAMAGE = re.compile(r"[Dd]amaged|is missing, or it's from another database|doesn't have a finished database in it|BadRoot|changes keep failing to reach the disk")
 
 SPLITS = {
-    "log | data": {"names": ("the log's disk", "the data file's disk"), "paths": ((), ("far",), ("data/databases/1",))},
-    "users | databases": {"names": ("the users' disk", "the databases' disk"), "paths": (("data/databases/2",), ("data/users",), ("data/databases",))},
+    "log | data": {"names": ("the log's disk", "the data file's disk"), "paths": ((), ("far",), ("data/databases/1",)), "shop": (1, 2), "users": ()},
+    "users | databases": {"names": ("the users' disk", "the databases' disk"), "paths": (("data/databases/2",), ("data/users",), ("data/databases",)), "shop": (2,), "users": (1,)},
 }
 
 STRUCTURE = """
@@ -90,6 +110,7 @@ create table Counter (name text unique, total int);
 create table Entry (writer int, number int, part int, amount int, pad text, counter references Counter inverse entries);
 insert into Counter set name = 'all', total = 0
 """
+STRUCTURE_ROWS, ADD_ROWS = 1, 3  # how many rows these say they changed
 ADD = """
 update Counter set total = total + $amount where name = 'all';
 insert into Entry set writer = $w, number = $n, part = 1, amount = $amount, pad = $pad, counter = one(Counter where name = 'all');
@@ -122,8 +143,8 @@ class Fields:
 
 
 class Disks:
-    CONTROL = ("stop_at", "stop_after", "stop_both", "stop_disk", "stop_disk_at", "step", "stopped_kind", "stopped_disk")
-    DISK = ("fault", "start", "times", "room", "hangs", "only_root", "steps", "flushes", "struck", "hits", "hanging", "log_writes", "last_hit")
+    CONTROL = ("stop_at", "stop_after", "stop_both", "stop_disk", "stop_disk_at", "step", "stopped", "stopped_kind", "stopped_disk", *(f"log_writes_{i}" for i in range(32)))
+    DISK = ("fault", "start", "times", "room", "hangs", "only_root", "steps", "flushes", "struck", "hits", "hanging", "last_hit")
 
     def __init__(self, path, split):
         texts = 8 * (len(self.CONTROL) + 3 * len(self.DISK))
@@ -133,6 +154,7 @@ class Disks:
         self.all = Fields(self.memory, 0, self.CONTROL)
         self.disks = [Fields(self.memory, 8 * (len(self.CONTROL) + i * len(self.DISK)), self.DISK) for i in range(3)]
         self.paths = SPLITS[split]["paths"]
+        self.broke = [NONE] * 3  # the last fault that each was given, even if it's mended since
         for d, names in enumerate(self.paths):
             for i, name in enumerate(names):
                 struct.pack_into("240s", self.memory, texts + (d * 16 + i) * 240, name.encode())
@@ -144,7 +166,7 @@ class Disks:
         """From this step on. The kind of fault goes in last, because the server looks at that first."""
         d = self.disks[i]
         d.start, d.times, d.room, d.hangs, d.only_root = start, times, room, hangs, only_root
-        d.fault = fault
+        d.fault = self.broke[i] = fault
 
     def mend(self):
         for d in self.disks:
@@ -152,13 +174,20 @@ class Disks:
 
     def forget(self):
         """Before another start. What a fault did before doesn't count for the next one."""
-        self.all.stop_at = self.all.stop_after = self.all.stop_both = self.all.stop_disk = 0
+        self.all.stop_at = self.all.stop_after = self.all.stop_both = self.all.stop_disk = self.all.stopped = 0
         for d in self.disks:
             d.struck = d.hits = d.hanging = 0
 
-    def struck(self, *kinds):
-        """Whether a fault of these kinds has done anything yet. What's mended since still counts."""
-        return any(d.struck and (not kinds or d.fault in kinds) for d in self.disks)
+    def struck(self, which=(1, 2)):
+        """The kinds of fault that have done something by now to any of these disks. What's mended since still counts."""
+        return {self.disks[i].fault or self.broke[i] for i in which if self.disks[i].struck}
+
+    def hanging(self, which=(1, 2)):
+        return any(self.disks[i].hanging for i in which)
+
+    def log_writes(self, number):
+        """How often something was written to the log of a database, or to any that was made here if the number isn't known."""
+        return sum(getattr(self.all, f"log_writes_{i}") for i in ([number] if number is not None else range(3, 32)))
 
     def of(self, name):
         """The same as `disk_of` in disks.c."""
@@ -171,8 +200,19 @@ class Disks:
 class Unsafe:
     """What of one file might not be on its disk."""
 
-    def __init__(self, path):
+    def __init__(self, path, disk, owner):
         self.path, self.pages, self.sizes, self.at_least = path, collections.defaultdict(list), [], 0
+        # A removed file is kept somewhere else, and still belongs to the disk where it was.
+        self.disk, self.owner = disk, owner
+
+
+def owner(path, root):
+    """Whose file this is: `users`, the number of a database, or nobody's."""
+    parts = os.path.relpath(path, root).split("/")
+    if parts[:2] == ["data", "users"]:
+        return "users"
+    at = 2 if parts[:2] == ["data", "databases"] else 1 if parts[0] == "far" else len(parts)
+    return parts[at] if at < len(parts) else ""
 
 
 def read_unsafe(journal, root, disks, lies):
@@ -180,6 +220,7 @@ def read_unsafe(journal, root, disks, lies):
 
     plug.py thinks that a good flush saves everything before it. After a failed one that isn't so. Linux marks what it couldn't write
     as clean, and never writes it again unless somebody changes that page again. So a later flush looks fine and saves nothing of it.
+    Every change has the place in the journal where it was made, and the place from where on a good flush saves it.
 
     `lies` has the last few flushes of a disk that were never done."""
     found, ids, names, kept_names, next_id = {}, {}, collections.defaultdict(list), collections.Counter(), 0
@@ -189,16 +230,17 @@ def read_unsafe(journal, root, disks, lies):
         for at, kind, path, offset, rest, length, _ in list(plug.records(f)):
             if path not in ids:
                 next_id += 1
-                ids[path], found[next_id] = next_id, Unsafe(path)
+                ids[path], found[next_id] = next_id, Unsafe(path, disks.of(os.path.relpath(path, root)), owner(path, root))
             file = ids[path]
             u = found[file]
             if kind in WRITES:
                 f.seek(rest)
                 size = length if kind == plug.WRITE else struct.unpack("<Q", f.read(8))[0]
                 for page in range(offset // PAGE, (offset + size - 1) // PAGE + 1):
-                    # Changing any of a page makes Linux write all of it.
+                    # Changing any of a page makes Linux write all of it, and also what a failed flush had left out.
                     for change in u.pages[page]:
-                        change[1] = at
+                        if change[1] == never:
+                            change[1] = at
                     start, end = max(offset, page * PAGE), min(offset + size, (page + 1) * PAGE)
                     u.pages[page].append([at, at, start, end, rest + start - offset if kind == plug.WRITE else None])
             elif kind == plug.SIZE:
@@ -236,77 +278,117 @@ def read_unsafe(journal, root, disks, lies):
                     u.path = text or None
                     if kind == plug.RENAMED:
                         ids[text] = file
+                        for inside in [p for p in ids if p.startswith(path + "/")]:
+                            ids[text + inside[len(path):]] = ids.pop(inside)
+                            found[ids[text + inside[len(path):]]].path = text + inside[len(path):]
     return found.values(), {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}
 
 
 def lie(journal, root, disks, disk, count):
     """Where in the journal the last `count` flushes of a disk are, of those that had something to do."""
-    flushes, changed = [], set()
+    flushes, waiting = [], collections.defaultdict(list)  # where the changes are that no flush has saved yet, for each file and folder
     with open(journal, "rb") as f:
-        for at, kind, path, *_ in plug.records(f):
+        for at, kind, path, offset, *_ in plug.records(f):
             if disks.of(os.path.relpath(path, root)) != disk:
                 continue
             if kind == plug.FLUSH:
-                if path in changed:
+                # What was changed while it was going on is left for the next one.
+                if any(change < offset for change in waiting[path]):
                     flushes.append(at)
-                changed.discard(path)
-            else:
-                changed |= {path, os.path.dirname(path)}
+                waiting[path] = [change for change in waiting[path] if change >= offset]
+            elif kind in (plug.MADE, plug.RENAMED, plug.REMOVED):
+                waiting[os.path.dirname(path)].append(at)
+            elif kind != FAILED:
+                waiting[path].append(at)
     return set(flushes[-count:])
 
 
+def write_all(f, data, at):
+    data = memoryview(data)
+    while data:
+        done = os.pwrite(f.fileno(), data, at)
+        if not done:
+            raise OSError("the real disk took nothing of a write")
+        data, at = data[done:], at + done
+
+
 def cut_power(journal, root, disks, hows, rng, lies=()):
-    """Each disk loses all, none or some of what isn't safe. Gives back how many sectors and names went on each."""
-    gone = [0, 0, 0]
+    """Each disk loses all, none, some or the older part of what isn't safe. Gives back how many sectors and names went on each, and whose files lost
+    something that's only gone because of a lie."""
+    gone, robbed = [0, 0, 0], set()
     files, names = read_unsafe(journal, root, disks, lies)
+    honest = set()
+    if lies:
+        without, names_without = read_unsafe(journal, root, disks, ())
+        honest = {change[0] for u in without for changes in (u.sizes, *u.pages.values()) for change in changes} | {c.at for changes in names_without.values() for c in changes}
     with open(journal, "rb") as j:
         for u in files:
             if not u.path or not os.path.exists(u.path):
                 continue
-            # The path of a removed file is where it's kept, and what matters is where it was.
-            disk = disks.of(os.path.relpath(u.path, root))
-            how = hows[disk]
+            how = hows[u.disk]
             if how == "none" or not (u.sizes or any(u.pages.values())):
                 continue
             sizes = [size[2] for size in u.sizes]
+            newest = max((change[0] for changes in u.pages.values() for change in changes), default=0)
             with open(u.path, "r+b") as f:
                 now = os.fstat(f.fileno()).st_size
                 put = []  # what goes back in the file, with where. Pieces that follow each other are written together, or this takes most of the time.
                 for changes in u.pages.values():
                     sectors = collections.defaultdict(list)
-                    for _, _, start, end, data in changes:
+                    for made, _, start, end, data in changes:
                         for at in range(start - start % plug.SECTOR, end, plug.SECTOR):
                             a, b = max(at, start), min(at + plug.SECTOR, end)
-                            sectors[at].append((a, b, None if data is None else data + a - start))
+                            sectors[at].append((a, b, None if data is None else data + a - start, made))
                     for versions in sectors.values():
                         # Linux can have written the page at any moment, so any version could be the one that got there.
-                        first = 0 if how == "all" else rng.choice([len(versions), rng.randrange(len(versions))])
-                        gone[disk] += first < len(versions)
-                        for a, b, data in reversed(versions[first:]):
+                        if how == "older":
+                            first = len(versions) if versions[-1][3] == newest else 0
+                        else:
+                            first = 0 if how == "all" else rng.choice([len(versions), rng.randrange(len(versions))])
+                        gone[u.disk] += first < len(versions)
+                        for a, b, data, made in reversed(versions[first:]):
+                            if lies and made not in honest:
+                                robbed.add(u.owner)
                             if data is not None:
                                 j.seek(data)
                             piece = bytes(b - a) if data is None else j.read(b - a)
+                            if len(piece) != b - a:
+                                raise OSError("the journal is too short")
                             if put and put[-1][0] + len(put[-1][1]) == a:
                                 put[-1][1].extend(piece)
                             else:
                                 put.append((a, bytearray(piece)))
                 for at, pieces in put:
-                    os.pwrite(f.fileno(), pieces, at)
-                size = max(sizes[0] if how == "all" and sizes else rng.choice([now, *sizes]), u.at_least)
+                    write_all(f, pieces, at)
+                size = now if how == "older" else max(sizes[0] if how == "all" and sizes else rng.choice([now, *sizes]), u.at_least)
                 f.truncate(size)
-                gone[disk] += size != now
+                gone[u.disk] += size != now
+                if lies and size != now and any(made not in honest for made, *_ in u.sizes):
+                    robbed.add(u.owner)
     undone = []
     for folder, changes in names.items():
         disk = disks.of(os.path.relpath(folder, root))
         chosen = changes if hows[disk] == "all" else [] if hows[disk] == "none" else changes[rng.randrange(len(changes) + 1):]
         gone[disk] += len(chosen)
+        robbed |= {owner(c.path, root) for c in chosen if lies and c.at not in honest}
         undone += chosen
     for change in sorted(undone, key=lambda c: -c.at):
         plug.undo_name(change)
-    return gone
+    return gone, robbed
 
 
 # What the clients know
+
+class Answer:
+    """What a write heard: "yes", "no" or "maybe", the bytes that came, and the error in them if there was one."""
+
+    def __init__(self, went, got=None, error=None):
+        self.went, self.got, self.error = went, got, error or {}
+        self.code = self.error.get("code")
+
+    def __str__(self):
+        return f"{self.went} {self.code or ''}"
+
 
 class Writer:
     """Someone who adds and deletes rows, and everything they know about it. Only they change these rows."""
@@ -314,36 +396,41 @@ class Writer:
     def __init__(self, database, number, rng):
         self.database, self.number, self.rng = database, number, rng
         self.could = {}      # number of a write: the set of what could be true, out of there and not there
-        self.amounts = {}
-        self.unsettled = {}  # number: the body of a write with an ID that hasn't had an answer
-        self.replies = {}    # number: the body and its first reply
+        self.sent = {}       # number: its amount, and its text as a letter and how often it's there
+        self.unsettled = {}  # number: the body of a write with an ID that hasn't had a final answer
+        self.replies = {}    # number: the body and its first final answer. A deleted one stays, because sending it again mustn't bring it back.
         self.shown = set()   # what somebody has seen
         self.doomed = set()  # what this has tried to delete
-        self.events = []     # every change that was answered as saved, in order: a number, and whether it was added
+        self.unseen = set()  # what somebody has seen to be deleted
+        self.events = []     # every change that was answered as saved, in order: a number, whether it was added, and when it was sent and answered
         self.next = 1
+        self.forgotten = set()  # what `may_forget` found
+        self.tables = {True} # whether the tables are there, for a database that was made here
 
     def body(self, query, parameters, **more):
         return json.dumps({"database": self.database, "query": query, "parameters": parameters, **more})
 
     def add(self, client, size, judge, has_id, **more):
         n, self.next = self.next, self.next + 1
-        self.amounts[n] = self.rng.randint(1, 100)
-        given = {"w": self.number, "n": n, "amount": self.amounts[n], "pad": self.rng.choice("xyz") * size}
+        amount, letter = self.rng.randint(1, 100), self.rng.choice("xyz")
+        self.sent[n] = amount, letter, size
+        given = {"w": self.number, "n": n, "amount": amount, "pad": letter * size}
         body = self.body(ADD, given, **more, **({"write_id": uuid7()} if has_id else {}))
         self.could[n] = {True, False}
         if has_id:
             self.unsettled[n] = body
-        went, reply = judge(client, body, self.database)
-        if went == "yes":
+        started = time.monotonic()
+        answer = judge(client, body, self.database, ADD_ROWS)
+        if answer.went == "yes":
             self.could[n] = {True}
-            self.events.append((n, True))
-            if has_id:
-                self.replies[n] = body, reply
-                del self.unsettled[n]
-        elif went == "no":
+            self.events.append((n, True, started, time.monotonic()))
+        elif answer.went == "no":
             self.could[n] = {False}
-            self.unsettled.pop(n, None)
-        return went
+        if has_id and answer.went != "maybe":
+            del self.unsettled[n]
+            if answer.went == "yes" or answer.error["settled"]:
+                self.replies[n] = body, answer
+        return answer.went
 
     def delete(self, client, judge, **more):
         there = [n for n, could in self.could.items() if could == {True}]
@@ -351,73 +438,134 @@ class Writer:
             return "yes"
         n = self.rng.choice(there)
         self.doomed.add(n)
-        self.replies.pop(n, None)
         self.could[n] = {True, False}
-        went, _ = judge(client, self.body("update Counter set total = total - $amount where name = 'all'; delete from Entry where writer = $w and number = $n",
-                                          {"w": self.number, "n": n, "amount": self.amounts[n]}, **more), self.database)
-        if went == "yes":
+        started = time.monotonic()
+        answer = judge(client, self.body("update Counter set total = total - $amount where name = 'all'; delete from Entry where writer = $w and number = $n",
+                                         {"w": self.number, "n": n, "amount": self.sent[n][0]}, **more), self.database, ADD_ROWS)
+        if answer.went == "yes":
             self.could[n] = {False}
-            self.events.append((n, False))
-        elif went == "no":
+            self.events.append((n, False, started, time.monotonic()))
+        elif answer.went == "no":
             self.could[n] = {True}
-        return went
+        return answer.went
 
-    def there(self, client):
-        rows = client.ask("select number, part from Entry where writer = $w", {"w": self.number}, database=self.database)["rows"]
-        return collections.Counter(map(tuple, rows))
+    def compare(self, rows, has_text=True):
+        """Which writes are there, out of rows with a part, an amount, a text and the name of the counter for each number. Each has to be there
+        whole and as it was sent, or not at all, whoever looks and whenever."""
+        there = collections.defaultdict(list)
+        for n, *rest in rows:
+            there[n].append(rest)
+        for n, found in there.items():
+            where = f"{self.database}, writer {self.number}, write {n}"
+            need(n in self.sent, f"{where} was never sent, and it's there")
+            amount, letter, size = self.sent[n]
+            right = [[1, amount, letter * size, "all"], [2, 0, letter * size, "all"]] if has_text else [[1, amount, None, "all"], [2, 0, None, "all"]]
+            need(sorted(found, key=lambda row: row[0]) == right, f"{where} isn't how it was sent, {amount} and {size} times {letter}: "
+                 f"{[(part, a, text and f'{len(text)} times {set(text)}', name) for part, a, text, name in found]}")
+        return set(there)
 
-    def look(self, client):
-        for n in {n for n, _ in self.there(client)}:
-            self.shown.add(n)
+    def look(self, client, has_text=True):
+        """Someone looks while others write. What was saved, or seen before, has to be there, and nothing comes back."""
+        before = {n: set(could) for n, could in list(self.could.items())}
+        seen, deleted = set(self.shown), set(self.unseen)
+        rows = client.ask((ROWS if has_text else ROWS.replace(", pad", "")) + " where writer = $w", {"w": self.number}, database=self.database)["rows"]
+        there = self.compare(rows if has_text else [[n, part, amount, None, name] for n, part, amount, name in rows], has_text)
+        doomed = set(self.doomed)
+        for n in there:
+            need(before.get(n) != {False}, f"{self.database}, writer {self.number}, write {n} was refused or deleted, and somebody still saw it")
+            need(n not in deleted, f"{self.database}, writer {self.number}, write {n} was seen to be deleted, and it's back")
+        for n in ({n for n, could in before.items() if could == {True}} | seen) - there:
+            need(n in doomed, f"{self.database}, writer {self.number}, write {n} was saved or seen, and somebody can't see it")
+            self.unseen.add(n)
+        self.shown |= there
 
-    def check(self, client):
-        """Compares what's there with every answer so far. Gives back the saved writes that are gone, for whoever may forgive that."""
-        there = self.there(client)
-        for n in {n for n, _ in there} - self.could.keys():
-            raise Bad(f"{self.database}, writer {self.number}: write {n} was never sent, and it's there")
+    def check(self, there, may_come_back=False):
+        """Compares what's there with every answer so far. Gives back the saved writes that are gone. After this, it stays like this."""
         lost = []
         for n, could in self.could.items():
-            parts = there[n, 1], there[n, 2]
-            need(parts in ((0, 0), (1, 1)), f"{self.database}, writer {self.number}, write {n}: its two rows are there {parts} times")
-            is_there = parts == (1, 1)
+            is_there = n in there
             if is_there not in could:
                 need(not is_there, f"{self.database}, writer {self.number}, write {n} was refused or deleted, and it's there")
                 lost.append(n)
-        lost += [n for n in self.shown - self.doomed if not there[n, 1] and n not in lost]
+        need(may_come_back or not there & self.unseen, f"{self.database}, writer {self.number}: writes {sorted(there & self.unseen)} were seen to be deleted, and they're back")
+        lost += [n for n in self.shown - self.doomed if n not in there and n not in lost]
+        self.could = {n: {n in there} for n in self.could}
         return lost
 
-    def lost_at_the_end(self, client):
-        """For a disk that lied. How many of the last saves are gone, if what's there is how it was at some earlier moment."""
-        there, sure = self.there(client), {n for n, _ in self.events}
-        need(all(there[n, 1] == there[n, 2] <= 1 for n, _ in there), f"{self.database}, writer {self.number}: there are half writes: {there}")
-        there = {n for n, _ in there}
-        need(there <= self.could.keys(), f"{self.database}, writer {self.number}: there are writes that nobody sent: {there - self.could.keys()}")
+    def lost_at_the_end(self, there):
+        """For a disk that lied. How many of the last saves can be gone, if what's there is how it was at some earlier moment."""
+        sure = {n for n, *_ in self.events}
         wrong = {n for n in there - sure if True not in self.could[n]}
         need(not wrong, f"{self.database}, writer {self.number}: writes {wrong} were refused, and they're there")
-        unsure = {n for n, could in self.could.items() if len(could) > 1}
+        unsure, ways = {n for n, could in self.could.items() if len(could) > 1}, []
         for gone in range(len(self.events) + 1):
             then = set()
-            for n, is_added in self.events[:len(self.events) - gone]:
+            for n, is_added, *_ in self.events[:len(self.events) - gone]:
                 then = then | {n} if is_added else then - {n}
             if then - unsure == (there & sure) - unsure:
-                return gone
-        raise Bad(f"{self.database}, writer {self.number}: there are writes {sorted(there)}, and it was never like that. In order: {self.events}")
+                ways.append(gone)
+        need(ways, f"{self.database}, writer {self.number}: there are writes {sorted(there)}, and it was never like that. In order: {[e[:2] for e in self.events]}")
+        return ways
+
+    def may_forget(self, there, most):
+        """For a disk that lied, when nothing seems to be gone. If a row was added and deleted just before the end, both can be gone, and
+        that looks the same. Then the server doesn't know the write any more, and sending it again puts the row back."""
+        last = self.events[len(self.events) - most:]
+        self.forgotten = {n for n, is_added, *_ in last if is_added and n not in there}
 
     def settle(self, client, judge):
-        """Sends everything again that has an ID. What had no answer has to be there once after that, and the rest gets its first reply."""
+        """Sends everything again that has an ID. What had no final answer has to be there once after that, and then it's sent again as well.
+        Each has to get its first answer, and nothing may change."""
         for n, body in list(self.unsettled.items()):
-            went, _ = judge(client, body, self.database)
-            need(went == "yes", f"{self.database}, writer {self.number}, write {n}: sent again with its ID on a healthy disk, and it was {went}")
+            answer = judge(client, body, self.database, ADD_ROWS)
+            need(answer.went == "yes", f"{self.database}, writer {self.number}, write {n}: sent again with its ID on a healthy disk, and it was {answer}")
             self.could[n] = {True}
+            self.replies[n] = body, answer
             del self.unsettled[n]
-        for n, (body, first) in list(self.replies.items())[-3:]:
-            went, reply = judge(client, body, self.database)
-            need((went, reply) == ("yes", first), f"{self.database}, writer {self.number}, write {n}: first {first!r}, and now {went} {reply!r}")
+        for n, (body, first) in self.replies.items():
+            answer = judge(client, body, self.database, ADD_ROWS, again=first)
+            need(answer.got == first.got, f"{self.database}, writer {self.number}, write {n}: first {first.got!r}, and now {answer.got!r}")
+            if n in self.forgotten:
+                self.could[n] = {True, False}
 
 
-def check_total(client, database):
-    ((total, added, n),) = client.ask("select total, sum(amount from entries) as added, count(entries) as n from Counter", database=database)["rows"]
-    need(total == (added or 0) and n % 2 == 0, f"{database}: the total is {total}, and its {n} rows add up to {added}")
+ROWS = "select number, part, amount, pad, counter.name from Entry"
+
+
+def is_there(client, database, query):
+    """Whether there's a table for this query."""
+    try:
+        client.ask(query, database=database)
+        return True
+    except Refused as e:
+        if e.code != "unknown_table":
+            raise
+        return False
+
+
+def read_all(client, database, writers):
+    """Every row of a database. Nothing may be there that nobody sent, and the counter has to agree. Gives back what's there for each writer."""
+    rows = collections.defaultdict(list)
+    for who, *row in client.ask(ROWS.replace("select ", "select writer, "), database=database)["rows"]:
+        rows[who].append(row)
+    strangers = rows.keys() - {w.number for w in writers}
+    need(not strangers, f"{database}: there are rows of writers {strangers}, and nobody sent those")
+    found = [w.compare(rows[w.number]) for w in writers]
+    total = sum(w.sent[n][0] for w, there in zip(writers, found) for n in there)
+    counters = client.ask("select name, total from Counter", database=database)["rows"]
+    need(counters == [["all", total]], f"{database}: the counters are {counters}, and its writes add up to {total}")
+    return found
+
+
+def can_agree(writers, ways):
+    """After a lie, whether everyone's losses fit together: nothing may be there that was sent after something that's gone had been saved.
+    Gives back how many went, for the fewest."""
+    for each in sorted(itertools.product(*ways), key=sum):
+        lost = [e[3] for w, gone in zip(writers, each) for e in w.events[len(w.events) - gone:]]
+        kept = [e[2] for w, gone in zip(writers, each) for e in w.events[:len(w.events) - gone]]
+        if not lost or not kept or max(kept) < min(lost):
+            return sum(each)
+    raise Bad(f"{writers[0].database}: a later write is there, and an earlier one of somebody else is gone: {ways} of {[len(w.events) for w in writers]}")
 
 
 class Names:
@@ -439,23 +587,25 @@ class Names:
         body = json.dumps({"action": action, "database" if place else "role": name})
         # Until there's an answer, it could be either.
         before, self.could = self.could, self.could | would
-        self.ever |= would
-        went, code = judge(client, body, None)
-        self.story.append(f"{action} {name}: {went} {code if went != 'yes' else ''}")
-        if went == "yes":
+        answer = judge(client, body, None, None, NAMES[action])
+        self.story.append(f"{action} {name}: {answer}")
+        if answer.went != "no":
+            self.ever |= would
+        if answer.went == "yes":
             need(would, f"it said that this worked, and that can't be: {self.story[-8:]}")
             self.could = would
-        elif went == "no" and code in ("name_taken", "unknown_role", "unknown_database"):
+        elif answer.went == "no" and answer.code in NAMES.values():
             self.could = {s for s in before if (name in s[place]) == makes}
-            need(self.could, f"it said {code}, and that can't be: {self.story[-8:]}")
-        elif went == "no":
+            need(self.could, f"it said {answer.code}, and that can't be: {self.story[-8:]}")
+        elif answer.went == "no":
             self.could = before
-        return went
+        return answer.went
 
     def look(self, client):
-        roles = frozenset(r["name"] for r in client.manage("list_roles")["roles"])
-        databases = frozenset(client.manage("list_databases")["databases"])
-        return roles, databases
+        roles, databases = client.manage("list_roles")["roles"], client.manage("list_databases")["databases"]
+        state = frozenset(r["name"] for r in roles), frozenset(databases)
+        need((len(roles), len(databases)) == tuple(map(len, state)), "a role or a database is on the list twice")
+        return state
 
 
 # One case
@@ -463,11 +613,11 @@ class Names:
 class Case:
     """A server on pretend disks, from its first start to the last look at its files."""
 
-    def __init__(self, kit, split, kind, number, rng, log_mb=1):
+    def __init__(self, kit, split, kind, number, rng, log_mb=1, grows=False):
         self.kit, self.split, self.kind, self.rng, self.number = kit, split, kind, rng, number
         self.folder = Path(tempfile.mkdtemp(prefix=f"{kind}-{number}-", dir=kit.base))
         self.root, self.journal = self.folder / "disks", self.folder / "journal"
-        template, passwords, self.roles = kit.templates["young" if kind == "full" and split == "users | databases" else split]
+        template, passwords, self.roles = kit.templates["young" if grows and split == "users | databases" else split]
         copy_files(template, self.root)
         self.disks = Disks(self.folder / "control", split)
         self.server = Real(kit.program, there=(self.root, passwords), cache_mb=8, log_mb=log_mb)
@@ -479,16 +629,15 @@ class Case:
         self.story = []
         self.problems = []
         self.is_over = threading.Event()
+        self.is_ending = False  # whether the server was told to end, so a broken connection is no surprise
         self.limit = 0       # in milliseconds, or 0 for the server's own
-        self.forgives = None # which disk lied
-        self.may_say_maybe = kind != "full"
-        self.writers = [Writer("shop", 1, random.Random(rng.random())), Writer("shop", 2, random.Random(rng.random()))]
-        self.others = Writer("other", 9, random.Random(rng.random()))
+        self.refused, self.missing = {}, set()  # what the last look found after a disk lied
+        self.writers = [Writer("shop", i, random.Random(rng.random())) for i in (1, 2)]
+        self.others = [Writer("other", i, random.Random(rng.random())) for i in (8, 9)]
         self.names = Names(self.roles, ("shop", "other"), random.Random(rng.random()))
         self.longest = self.looks = self.cautious = 0
-        self.back = [0, 0, 0]  # what a power cut gave back of each disk's room
         self.late = []       # answers that came long after their time limit, while a disk was hanging
-        self.has_hung = self.is_fine = False
+        self.is_fine = False
 
     def note(self, what):
         self.story.append(what)
@@ -499,91 +648,127 @@ class Case:
 
     # Asking
 
-    def judge(self, client, body, database):
-        """Sends a write, and says "yes" with the reply, "no" with the code, or "maybe". It also looks at whether `maybe_done` was right."""
-        disks = self.disks
-        before = disks[1].log_writes + disks[2].log_writes
-        started = time.monotonic()
+    def homes(self, database, body=""):
+        """The disks that a request needs. Making or removing a database needs the list of them, and its files."""
+        where = SPLITS[self.split]
+        if database is None:
+            return (1, 2) if where["users"] and "_database" in body else where["users"]
+        return () if database == "other" else where["shop"]
+
+    def has_ended(self):
+        """Whether the server was told to end, or is gone. One that's just been killed takes a moment for that."""
+        until = time.monotonic() + 3
+        while not self.is_ending and self.server.alive() and time.monotonic() < until:
+            time.sleep(0.01)
+        return self.is_ending or not self.server.alive()
+
+    def judge(self, client, body, database, changed, clash=None, again=None):
+        """Sends a write, and gives back what it heard, after a look at whether that could be right. `changed` is how many rows it has to say, and
+        `clash` the code for a name that's there or isn't. With `again` it's a write that had this answer before."""
+        disks, homes = self.disks, self.homes(database, body)
+        number = 0 if database is None else int(NUMBERS[database]) if database in NUMBERS else None
+        before, started = disks.log_writes(number), time.monotonic()
         try:
             status, got = client.post("/manage" if database is None else "/query", body)
         except GONE as e:
             client.close()
-            if isinstance(e, TimeoutError) and self.server.alive():
-                self.problem(f"no answer in {time.monotonic() - started:.0f} s: {e}")
+            if not self.has_ended():
+                self.problem(f"no answer after {time.monotonic() - started:.1f} s, and the server goes on: {type(e).__name__} {e}. It was {body[:120]}")
             self.counts["no answer"] += 1
-            return "maybe", None
-        is_late = self.took(started, database)
-        if got.endswith(b'"complete":true}'):
+            return Answer("maybe")
+        is_late = self.took(started, homes)
+        reply = json.loads(got)
+        if "error" not in reply:
+            if status != 200 or list(reply)[-1:] != ["complete"] or reply["complete"] is not True or changed is not None and reply.get("changed") != changed:
+                self.problem(f"a strange answer to {body[:120]}: {status} {got[:300]}")
             self.counts["saved"] += 1
-            return "yes", got
-        error = json.loads(got)["error"]
+            return Answer("yes", got)
+        error = reply["error"]
+        code, answer = error["code"], Answer("maybe" if error["maybe_done"] else "no", got, error)
+        if again and got == again.got:
+            return answer
+        self.counts[code + (", maybe" if error["maybe_done"] else "")] += 1
         # A write that's being saved waits for the disk without end, and that's known. One that's still waiting for its turn mustn't.
-        if is_late and error["code"] == "out_of_time":
+        if is_late and code == "out_of_time":
             self.problem(f"a write with a limit of {self.limit} ms took {time.monotonic() - started:.1f} s to say {error}")
-        self.counts[error["code"] + (", maybe" if error["maybe_done"] else "")] += 1
-        if database == "other" and error["code"] != "stopping":
-            self.problem(f"the database on the good disk said {error}")
-        if not disks.struck() and not self.disks.all.stop_at and not self.disks.all.stop_both and error["code"] not in ("name_taken", "unknown_role", "unknown_database", "stopping"):
-            self.problem(f"nothing had failed yet, and it said {error}")
+        struck = disks.struck(homes)
+        if status == 200:
+            self.problem(f"a 200 with {error}")
+        elif code == clash or code == "stopping" and self.is_ending:
+            pass
+        elif not struck:
+            self.problem(f"nothing had failed on any disk that {database or 'the users'} needs, and it said {error}")
+        elif code not in TROUBLE:
+            self.problem(f"a disk had failed, and it said {error}")
         if error["maybe_done"]:
-            if not self.may_say_maybe:
-                self.problem(f"the disk was only full, and it said {error}")
-            elif not disks.struck():
-                self.problem(f"nothing had failed yet, and it said {error}")
-            elif disks[1].log_writes + disks[2].log_writes == before:
+            if struck == {FULL}:
+                self.problem(f"its disk was only full, and it said {error}")
+            elif disks.log_writes(number) == before:
                 # A write that was still waiting for its turn when the disk failed or hung gets this too, though it surely wasn't saved.
                 # That's known.
-                if max(disks[1].last_hit, disks[2].last_hit) < started - 0.2 and not disks[1].hanging and not disks[2].hanging:
+                if not homes or max(disks[i].last_hit for i in homes) < started - 0.2 and not disks.hanging(homes):
                     self.problem(f"nothing failed during this write, and nothing of it had reached the log, and it said {error}")
                 self.cautious += 1
-        return ("maybe" if error["maybe_done"] else "no"), error["code"]
+        return answer
 
-    def took(self, started, database):
+    def took(self, started, homes):
+        """Whether an answer came late because of a hanging disk that it needed."""
         took = time.monotonic() - started
         self.longest = max(self.longest, took)
-        is_late = self.has_hung and database not in ("other", None) and self.limit and took > self.limit / 1000 + SLACK
-        if is_late:
-            self.late.append(took)
-        # This machine can stand still for seconds. The disk hangs for less than this, so whoever waits for it is found too.
-        if database == "other" and took > self.kit.patience:
-            self.problem(f"the database on the good disk took {took:.1f} s to answer")
-        return is_late
+        if HANG in self.disks.struck(homes):
+            is_late = self.limit and took > self.limit / 1000 + SLACK
+            if is_late:
+                self.late.append(took)
+            return is_late
+        # This machine can stand still for seconds, so whoever waits for a disk that isn't theirs only shows after more than that.
+        if (not homes or self.limit) and took > self.kit.patience:
+            self.problem(f"something that needed no broken disk took {took:.1f} s to answer")
+        return False
 
     # Work
 
-    def run(self, sizes, until=20, tries=40):
+    def run(self, sizes, tries=40):
         """A few clients at once, until each has done what it wanted or the server is gone."""
         self.is_over.clear()
         works = [(self.write, self.writers[0], sizes, tries), (self.write, self.writers[1], sizes, tries)] if self.split == "log | data" else [
             (self.write, self.writers[0], sizes, tries), (self.manage,)]
-        beside = [threading.Thread(target=self.guard, args=(what,)) for what in (self.stand_by, self.watch)]
+        beside = [threading.Thread(target=self.guard, args=(what,)) for what in (self.stand_by, self.ask_health, self.watch)]
         threads = [threading.Thread(target=self.guard, args=work) for work in works]
-        for t in beside + threads:
-            t.start()
-        for t in threads:
-            t.join(until + 60)
-        self.is_over.set()
+        try:
+            for t in beside + threads:
+                t.start()
+            for t in threads:
+                t.join(80)
+        finally:
+            self.is_over.set()
         for t in beside:
             t.join(60)
         need(not any(t.is_alive() for t in beside + threads), "a client is still waiting after more than a minute")
+        self.no_problems()
+
+    def no_problems(self):
+        """Every case ends with this, because the clients only write down what they find."""
         if self.problems:
             raise Bad(self.problems[0])
 
     def guard(self, what, *given):
-        client = self.server.client()
         try:
-            what(client, *given)
-        except GONE:
-            pass
+            client = self.server.client()
+            try:
+                what(client, *given)
+            finally:
+                client.close()
+        except GONE as e:
+            if not self.has_ended():
+                self.problem(f"{what.__name__}: the server goes on, and there was no answer: {type(e).__name__} {e}")
         except Refused as e:
-            if e.code not in ("stopping", "database_unavailable", "not_saved"):
+            # Only `watch` needs a disk that breaks, and it looks after that itself.
+            if e.code != "stopping" or not self.is_ending:
                 self.problem(f"{what.__name__}: {e}")
         except Bad as e:
             self.problem(str(e))
-        except Exception:  # A check that crashes mustn't look like one that passed.
+        except BaseException:  # A check that crashes mustn't look like one that passed.
             self.problem(traceback.format_exc()[-900:])
-        finally:
-            client.close()
 
     def asks(self):
         return {"time_limit_ms": self.limit} if self.limit else {}
@@ -612,62 +797,96 @@ class Case:
                 went = self.names.change(client, self.judge, action, name)
                 if went == "yes" and action == "create_database":
                     rows = self.names.rows[name] = Writer(name, 3, random.Random(i))
-                    if self.judge(client, rows.body(STRUCTURE, {}), name)[0] == "yes":
-                        rows.has_tables = True
+                    rows.tables = {True, False}
+                    made = self.judge(client, rows.body(STRUCTURE, {}), name, STRUCTURE_ROWS)
+                    if made.went != "maybe":
+                        rows.tables = {made.went == "yes"}
+                    if made.went == "yes":
                         rows.add(client, 100, self.judge, True, **self.asks())
                 if went != "yes":
                     time.sleep(0.02)
 
     def stand_by(self, client):
-        """Uses the database on the good disk, which has to work all along, and asks whether the server is up."""
-        plain = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=30)
+        """Uses the database on the good disk, which has to work all along."""
         while self.is_going():
             started = time.monotonic()
+            if self.others[1].add(client, 10, self.judge, False) == "yes":
+                self.others[1].look(client)
+                self.counts["the other database worked"] += 1
+            self.took(started, ())
+            time.sleep(0.01)
+
+    def ask_health(self, _):
+        while self.is_going():
+            self.is_healthy()
+            time.sleep(0.01)
+
+    def is_healthy(self):
+        started = time.monotonic()
+        plain = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=30)
+        try:
             plain.request("GET", "/health")
             answer = plain.getresponse()
             got = answer.read()
-            if answer.status != 200:
-                self.problem(f"/health said {answer.status} {got}")
-            went = self.others.add(client, 10, self.judge, False)
-            if went == "yes":
-                self.others.look(client)
-                self.counts["the other database worked"] += 1
-            self.took(started, "other")
-            time.sleep(0.01)
+        finally:
+            plain.close()
+        # While it ends, it can say so.
+        if (answer.status, got.strip()) != (200, b'{"status":"up"}') and not self.is_ending:
+            self.problem(f"/health said {answer.status} {got}")
+        self.took(started, ())
+
+    def works_beside(self):
+        """While a disk hangs, whoever needs another one gets answers: `/health`, and a write and a read in `other`."""
+        need(self.disks.hanging(), "no disk hangs any more")
+        self.is_healthy()
+        client = self.server.client(timeout=self.kit.patience)
+        need(self.others[0].add(client, 10, self.judge, False) == "yes", "while a disk hung, the database on the good disk didn't take a write")
+        self.others[0].look(client)
+        client.close()
+        need(self.disks.hanging(), "a disk stopped hanging by itself")
+        self.no_problems()
 
     def watch(self, client):
         """Looks at what the others write, and remembers it."""
+        looks = 0
         while self.is_going():
-            try:
-                for writer in self.writers:
-                    writer.look(client)
-            except Refused as e:
-                # If what was written is gone from memory, a reader can find the old page. It says so, and that's not a wrong answer.
-                if e.code != "database_unavailable" and not (e.code == "damaged_page" and self.disks.struck(LOSE)):
-                    raise
+            for writer in self.writers:
+                try:
+                    writer.look(client, has_text=looks % 16 == 0)
+                except Refused as e:
+                    # If what was written is gone from memory, a reader can find the old page. It says so, and that's not a wrong answer.
+                    broke = self.disks.struck(self.homes("shop"))
+                    if not (e.code in ("database_unavailable", "too_busy", "out_of_time") and broke or e.code == "damaged_page" and LOSE in broke):
+                        raise
+            looks += 1
             time.sleep(0.01)
 
     # Ending, and starting again
 
     def kill(self):
-        if self.server.alive():
+        """Ends it now. If it has ended already, that has to be the stop that was set and nothing else."""
+        self.is_ending = True
+        was_alive = self.server.alive()
+        if was_alive:
             self.server.stop(signal.SIGKILL)
-        self.note("killed")
+        code = self.server.process.returncode
+        need(code == -signal.SIGKILL and (was_alive or self.disks.all.stopped), f"it ended by itself with {code}: {self.server.log()[-600:]}")
+        self.note(f"killed at step {self.disks.all.stopped}" if self.disks.all.stopped else "killed")
 
     def cut(self, hows, lies=()):
-        """The power goes. The server has ended already. A full disk gets back what files had grown by, if it lost that."""
+        """The power goes. The server has ended already. A disk with little room gets back what files had grown by, if it lost that. Gives back
+        how much went on each disk, and whose files lost something because of a lie."""
         before = self.used()
-        gone = cut_power(self.journal, self.root, self.disks, hows, self.rng, lies)
-        self.back = [max(0, a - b) for a, b in zip(before, self.used())]
-        for d, back in zip(self.disks.disks, self.back):
-            d.room += back if d.fault == FULL else 0
+        gone, robbed = cut_power(self.journal, self.root, self.disks, hows, self.rng, lies)
+        for d, a, b in zip(self.disks.disks, before, self.used()):
+            d.room = max(0, d.room + a - b)
         for f in self.folder.glob("journal*"):
             if self.kit.keep:
                 f.rename(self.folder / f"before the power went, {len(self.story)}, {f.name}")
             else:
                 f.unlink()
         self.note(f"the power went, and the disks lost {hows[1]} and {hows[2]} of what wasn't safe: {gone[1]} and {gone[2]} pieces")
-        return gone
+        return gone, robbed
 
     def used(self):
         """How many bytes the files on each disk have."""
@@ -679,12 +898,11 @@ class Case:
         return used
 
     def end(self, hows):
-        """`None` is only a kill. If a file system gave up, only a new start of the computer brings it back."""
+        """`None` is only a kill. If a file system gave up, only a new start of the computer brings it back. Gives back how much went."""
         self.kill()
         is_dead = any(self.disks[i].fault == DEAD for i in (1, 2))
         self.disks.mend()
-        if hows or is_dead:
-            self.cut(hows or ("some",) * 3)
+        return self.cut(hows or ("some",) * 3)[0] if hows or is_dead else [0, 0, 0]
 
     def put_aside(self):
         """Keeps what the ending left, so that the power can go in more than one way."""
@@ -703,9 +921,8 @@ class Case:
 
     def start(self):
         self.disks.forget()
+        self.is_ending = False
         self.server.start()
-        for d in self.disks.disks:
-            d.steps = d.flushes = d.log_writes = 0
 
     def break_after(self, steps, i, fault, **how):
         self.disks.break_it(i, fault, start=self.disks.all.step + steps, **how)
@@ -719,103 +936,156 @@ class Case:
             self.disks.all.stop_disk, self.disks.all.stop_disk_at = disk, step
         else:
             self.disks.all.stop_at = (plug.steps(self.journal) if self.journal.exists() else 0) + step
+        self.is_ending = False
         self.server.begin()
         until = time.monotonic() + 60
-        while self.server.alive() and time.monotonic() < until and not self.server.find_port():
+        while self.server.alive() and not self.server.find_port():
+            need(time.monotonic() < until, f"a minute went by, and it neither listens nor gets to step {step}: {self.server.log()[-400:]}")
             time.sleep(0.003)
-        if self.server.alive():
-            self.kill()
-            return False
-        code = self.server.process.returncode
-        need(code == -signal.SIGKILL, f"it ended with {code} while it was opening: {self.server.log()[-400:]}")
-        self.note(f"started again, and killed at step {step} of opening" + (f" on {SPLITS[self.split]['names'][disk - 1]}" if disk else ""))
-        return True
+        self.note(f"started again, to be killed at step {step} of opening" + (f" on {SPLITS[self.split]['names'][disk - 1]}" if disk else ""))
+        self.kill()
+        return bool(self.disks.all.stopped)
+
+    def comes_back(self, disk):
+        """The disk failed once, and works again. The same server has to take changes again, by itself."""
+        until, client = time.monotonic() + 40, self.server.client()
+        is_users = disk in SPLITS[self.split]["users"]
+        while (self.names.change(client, self.judge, "create_role", "back") if is_users else self.writers[0].add(client, 10, self.judge, True)) != "yes":
+            need(time.monotonic() < until, f"one flush failed, and 40 seconds later it still takes no changes: {dict(self.counts)}")
+            time.sleep(0.1)
+        if not is_users:
+            self.writers[0].look(client)
+        client.close()
+        need(self.server.alive(), "it isn't the same server any more")
+        self.found["it opened again by itself"] += 1
 
     # Looking
 
-    def look(self):
-        """Starts it on healthy disks, and compares everything with what was promised. Gives back whether it's all there, or how it
-        refused, or what's quietly missing."""
+    def look(self, forgives=()):
+        """Starts it on healthy disks, and compares everything with what was promised. Gives back whether it's all there, or how it refused, or
+        what's quietly missing. Only a database whose files lost something because of a lie is forgiven, and those are in `forgives`."""
         self.disks.mend()
+        self.refused, self.missing = {}, set()
         try:
             self.start()
         except SystemExit:
             said = self.server.log()
-            need(self.forgives is not None and not self.server.alive() and self.server.process.returncode == 1 and "trap" not in said, f"it doesn't start: {said[-600:]}")
+            is_right = "users" in forgives and not self.server.alive() and self.server.process.returncode == 1 and "trap" not in said
+            why = re.search(r"the server's own small database can't be used: ([^\n]+)", said)
+            need(is_right and why and DAMAGE.search(why[1]), f"it doesn't start: {said[-600:]}")
             self.note(f"it refused: {said[-200:]}")
+            self.refused["users"] = why[1]
             return "refused"
         try:
-            return self.look_inside()
+            went = self.look_inside(forgives)
         finally:
             self.server.process.poll()
+        self.no_problems()
+        return went
 
-    def look_inside(self):
+    def may_lose(self, name, forgives):
+        # The number of a database that was made here isn't known.
+        return NUMBERS[name] in forgives if name in NUMBERS else any(o.isdigit() and int(o) > 2 for o in forgives)
+
+    def look_inside(self, forgives):
         c = self.server.client()
         state = self.names.look(c)
-        missing = []
         if state not in self.names.could:
             could = [(sorted(r - set(self.roles)), sorted(d)) for r, d in self.names.could]
-            need(self.forgives is not None, f"there are {sorted(state[0] - set(self.roles))} and {sorted(state[1])}, and that can't be. "
+            need("users" in forgives, f"there are {sorted(state[0] - set(self.roles))} and {sorted(state[1])}, and that can't be. "
                  f"It could be {could}. The story: {self.names.story[-12:]}")
             need(state in self.names.ever, f"the roles and databases were never like this: {state}")
-            missing.append("the last changes to users and databases")
-        refused = False
+            self.missing.add("users")
+        self.names.could = {state}
         for name in sorted(state[1]):
-            writers = self.writers if name == "shop" else [self.others] if name == "other" else [self.names.rows[name]] if name in self.names.rows else []
+            is_forgiven = self.may_lose(name, forgives)
             try:
-                if writers and getattr(writers[0], "has_tables", name in ("shop", "other")):
-                    gone = [w.lost_at_the_end(c) if self.forgives is not None else w.check(c) for w in writers]
-                    check_total(c, name)
-                    if any(gone):
-                        need(self.forgives is not None, f"{name}: writes {gone} of its writers were saved or shown, and they're gone")
-                        missing.append(f"the last saves of {'a new database' if name in self.names.rows else name}")
-                        continue
-                    for w in writers:
-                        w.settle(c, self.judge)
-                        w.add(c, 10, self.judge, True)
-                        need(not w.check(c), f"{name}: writes were lost while it was running")
-                    check_total(c, name)
-                else:
-                    self.looks += 1
-                    c.ask(f"create table Look{self.looks} (n int unique); insert into Look{self.looks} set n = 7", database=name)
-                    need(c.ask(f"select n from Look{self.looks}", database=name)["rows"] == [[7]], f"{name} doesn't work")
+                if not self.look_at(c, name, is_forgiven):
+                    self.missing.add(name if name in NUMBERS else "new")
             except Refused as e:
-                if e.code == "unknown_table" and self.forgives == 2 and name in self.names.rows:
-                    # Its first save made the tables, and that was one of the last things the disk lied about.
-                    missing.append("the last saves of a new database")
-                    continue
-                need(self.forgives is not None and e.code == "database_unavailable", f"{name}: {e}")
+                # A list that's older than the folders can still have a database that was removed since, or that was just being removed.
+                is_removed = "users" in forgives and any(line.startswith(f"remove_database {name}: ") for line in self.names.story)
+                need((is_forgiven or is_removed) and e.code == "database_unavailable" and DAMAGE.search(str(e)), f"{name}: {e}")
                 self.note(f"{name} refused: {e}")
-                refused = True
-        if self.split == "users | databases" and not missing and not refused:
+                self.refused[name] = str(e)
+        if self.split == "users | databases":
             for action in ("create_database", "remove_database"):
                 need(self.names.change(c, self.judge, action, "after") == "yes", f"after all that, {self.names.story[-1]}")
         c.close()
+        self.is_ending = True
         code = self.server.stop()
-        need(code == 0 and self.server.log().endswith("Stopped\n"), f"it didn't stop: {code}, {self.server.log()[-300:]}")
-        if self.forgives is None:
-            need(not self.server.odd_lines(), f"on healthy disks it said {self.server.odd_lines()}")
-        if refused:
-            return "refused"
+        said = self.server.log()
+        need(code == 0 and said.endswith("Stopped\n"), f"it didn't stop: {code}, {said[-300:]}")
+        shut = set(re.findall(r"Database (\d+) can't be opened", said))
+        if not forgives:
+            # On a slow machine its last upkeep can take more than a second, and then it says that it's waiting. It ended well after that.
+            odd = [line for line in self.server.odd_lines() if not line.startswith("Still waiting for ")]
+            need(not odd, f"on healthy disks it said {odd}")
+        # An older list can name a database that was removed since, and these two never were.
+        may_be_shut = set(forgives) | (shut - set(NUMBERS.values()) if "users" in forgives else set())
+        need(shut <= may_be_shut, f"databases {shut} didn't open, and only {forgives} lost something")
         # After a lie there can be folders that nobody knows, and the server has to say so. They needn't be whole.
-        unknown = re.search(r"on the server's list: ([\d, ]+)", self.server.log())
-        self.check_files(unknown[1].split(", ") if unknown else [])
-        return f"quietly without {' and '.join(sorted(set(missing)))}" if missing else "all there"
+        unknown = re.search(r"on the server's list: ([\d, ]+)", said)
+        unknown = set(unknown[1].split(", ")) if unknown else set()
+        # The list can be older than the folder, or a folder that was removed can be back.
+        need("users" in forgives or unknown <= set(forgives), f"it doesn't know the folders {unknown}, and only {forgives} lost something")
+        skip = shut | unknown | {NUMBERS[name] for name in self.refused if name in NUMBERS}
+        if self.refused.keys() - NUMBERS.keys():
+            skip |= set(forgives) - {"users", *NUMBERS.values()}
+        self.check_files(skip)
+        what = {"users": "the last changes to users and databases", "new": "the last saves of a new database"}
+        quietly = "quietly without " + " and ".join(what.get(m, f"the last saves of {m}") for m in sorted(self.missing)) if self.missing else ""
+        return " and ".join(filter(None, ("refused" if self.refused else "", quietly))) or "all there"
+
+    def look_at(self, c, name, is_forgiven):
+        """Compares one database with what its writers know, and then uses it. False if the last saves are gone and that's forgiven."""
+        writers = {"shop": self.writers, "other": self.others}.get(name) or [self.names.rows[name]] if name in NUMBERS or name in self.names.rows else []
+        if name not in NUMBERS:
+            tables = {is_there(c, name, query) for query in ("select name from Counter", "select part from Entry")}
+            need(len(tables) == 1, f"{name} has some of its tables, and they were made together")
+            could = writers[0].tables if writers else {False}
+            if tables != {True}:
+                need(False in could or is_forgiven, f"{name}: its tables were saved, and they're gone")
+                self.looks += 1
+                c.ask(f"create table Look{self.looks} (n int unique); insert into Look{self.looks} set n = 7", database=name)
+                need(c.ask(f"select n from Look{self.looks}", database=name)["rows"] == [[7]], f"{name} doesn't work")
+                if writers:
+                    writers[0].tables = {False}
+                return False in could
+            need(True in could, f"{name} has tables, and they were refused or never sent")
+            writers[0].tables = {True}
+        there = read_all(c, name, writers)
+        if is_forgiven:
+            ways = [w.lost_at_the_end(found) for w, found in zip(writers, there)]
+            if can_agree(writers, ways):
+                return False
+            for w, found, each in zip(writers, there, ways):
+                w.may_forget(found, max(each))
+        gone = [w.check(found, may_come_back=is_forgiven) for w, found in zip(writers, there)]
+        if any(gone):
+            need(is_forgiven, f"{name}: writes {gone} of its writers were saved or shown, and they're gone")
+            return False
+        for w in writers:
+            w.settle(c, self.judge)
+            went = w.add(c, 10, self.judge, True)
+            need(went == "yes", f"{name} doesn't take a write on healthy disks, but says {went}: {self.problems[-1:]}")
+        gone = [w.check(found) for w, found in zip(writers, read_all(c, name, writers))]
+        need(not any(gone), f"{name}: writes {gone} were lost while it was running")
+        return True
 
     def why(self):
         """Why the server refused, in its own words. The numbers are left out, so that the same reasons can be counted."""
-        said = self.server.log()
-        found = re.search(r"can't be opened: (.+?)(?:\. |\.?\n)", said) or re.search(r"([^\n]+)\n*$", said)
-        return ", because " + re.sub(r"\d+", "N", found[1].replace(str(self.folder), "")) if found else ", and didn't say why"
+        found = [re.sub(r".*can't be (?:opened|used)[^:]*: ", "", what) for what in self.refused.values()]
+        return ", because " + re.sub(r"\d+", "N", found[0].replace(str(self.folder), ""))[:140] if found else ""
 
     def broken_files(self):
-        """What's wrong with the files of the users and of `shop`, before the server has opened them. Python looks, and not Blood."""
-        found = []
-        for name in ("users", "databases/1"):
+        """What's wrong with the files of the users and of each database, before the server has opened them. Python looks, and not Blood."""
+        found, data = {}, self.root / "data"
+        for folder in (data / "users", *(p for p in (data / "databases").iterdir() if p.is_dir())):
             try:
-                self.kit.reader.read_database(str(self.root / "data" / name))
-            except AssertionError as e:
-                found.append(f"{name}: {e}")
+                self.kit.reader.read_database(str(folder))
+            except (AssertionError, OSError, struct.error, IndexError, zlib.error) as e:
+                found[folder.name] = str(e)
         return found
 
     def check_files(self, unknown):
@@ -827,25 +1097,23 @@ class Case:
             except AssertionError as e:
                 raise Bad(f"the pages or the log of {folder.name} are wrong: {e}") from None
         with self.kit.checker() as ask:
+            def says(kind, what, **more):
+                went, found = ask(what, **more)
+                need(went == kind, f"tables_check on {folder.name} said {went} {found} to {what}")
+                return found
             for folder in databases:
                 # Opening it changes the files, and nothing would know of that if the power goes later. So this gets a copy.
                 mine = self.folder / "copy"
                 subprocess.run(["cp", "-rL", "--reflink=auto", "--sparse=always", folder, mine], check=True)
-                went, found = ask("Open", folder=str(mine), make=False, log_limit=None)
-                need(went == "Fine", f"tables_check can't open {folder.name}: {found}")
-                ask("Start")
-                rows = ask("Check")[1]
-                ask("End")
-                pages = ask("Check")[1]
-                ask("Close")
+                says("Fine", "Open", folder=str(mine), make=False, log_limit=None)
+                # Between these two it checks the tables, and after them the pages.
+                says("Structure", "Start")
+                rows = says("Problems", "Check")
+                says("Fine", "End")
+                pages = says("Problems", "Check")
+                says("Fine", "Close")
                 shutil.rmtree(mine)
                 need(rows == {"all": []} and pages == {"all": []}, f"the full check of {folder.name} says {rows} and {pages}")
-
-    def restarted(self, is_so):
-        """Whether whoever starts the server says that the computer was restarted. It needn't be said, even if it's true."""
-        self.server.settings.pop("machine_restarted", None)
-        if is_so:
-            self.server.settings["machine_restarted"] = "yes"
 
     def last_lines(self):
         lines = [line for line in self.server.log().splitlines() if " code=ok " not in line] if self.server.process else []
@@ -854,18 +1122,21 @@ class Case:
     def strikes(self):
         """Notes which disks have failed by now, for the count at the end."""
         for i, name in enumerate(SPLITS[self.split]["names"], 1):
-            if self.disks[i].struck:
-                self.found[f"{name} had {FAULTS[self.disks[i].fault] if self.disks[i].fault else 'a fault'}"] += 1
-                self.note(f"{name} had {FAULTS[self.disks[i].fault]} at step {self.disks[i].struck}")
+            for fault in self.disks.struck((i,)):
+                self.found[f"{name} had {FAULTS[fault]}"] += 1
+                self.note(f"{name} had {FAULTS[fault]} at step {self.disks[i].struck}")
 
     def look_while_full(self):
         """Opens it while the disks are still full. Everything has to be there to read."""
         self.start()
         client = self.server.client()
-        for writers, name in ((self.writers, "shop"), ([self.others], "other")):
-            for w in writers:
-                need(not w.check(client), f"{name}, opened on a full disk: writes are gone")
-        need(self.names.look(client) in self.names.could, "opened on a full disk, the users or the databases are wrong")
+        state = self.names.look(client)
+        need(state in self.names.could, "opened on a full disk, the users or the databases are wrong")
+        self.names.could = {state}
+        made = [(name, [rows]) for name, rows in self.names.rows.items() if name in state[1] and rows.tables == {True}]
+        for name, writers in (("shop", self.writers), ("other", self.others), *made):
+            gone = [w.check(found) for w, found in zip(writers, read_all(client, name, writers))]
+            need(not any(gone), f"{name}, opened on a full disk: writes {gone} are gone")
         client.close()
         self.kill()
 
@@ -886,7 +1157,7 @@ class Kit:
 
     def __init__(self, base, program, tables_check):
         self.base, self.program, self.tables_check = base, program, tables_check
-        self.endings, self.patience, self.keep = 2, 8, None
+        self.endings, self.patience, self.keep, self.every = 2, 8, None, None
         self.library = base / "libdisks.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Werror", "-o", self.library, Path(__file__).with_name("disks.c"), "-ldl"], check=True)
         spec = importlib.util.spec_from_file_location("store_kill", WORKSPACE / "hemolith/store/checks/kill.py")
@@ -909,7 +1180,7 @@ class Kit:
             p = p or Program(str(self.tables_check), "stored", 1)
             try:
                 yield p.ask
-            except (Crashed, Bad):
+            except BaseException:
                 p.process.kill()
                 raise
             with self.lock:
@@ -972,28 +1243,28 @@ BIG = (10, 950_000, 950_000, 950_000, 0, 950_000, 950_000, 10, 950_000, 0, 10, 1
 def case_power(kit, split, number, step, rng):
     with ready(kit, split, "power", number, rng) as c:
         c.start()
-        if number % 3:
+        if number % 3 or kit.every == 1:
             c.disks.all.stop_at = c.disks.all.step + step
         else:
             # The moment when each disk has something to lose is short, and just any step seldom hits it.
             c.disks.all.stop_both = c.disks.all.step + step // 2
         c.run(SMALL)
-        at = c.disks.all.stopped_disk if not c.server.alive() else None
         c.kill()
+        at = c.disks.all.stopped_disk
+        where = "after the last step" if not c.disks.all.stopped else f"at a step of {SPLITS[split]['names'][at - 1] if at else 'the good disk'}"
         c.put_aside()
-        ends = [("all", "none"), ("none", "all"), ("some", "some"), (rng.choice(HOWS), rng.choice(HOWS))]
+        ends = [("all", "none"), ("none", "all"), ("some", "some"), (rng.choice(HOWS), "older")]
         for one, two in rng.sample(ends, kit.endings):
             c.bring_back()
-            gone = c.cut((rng.choice(HOWS), one, two))
-            c.restarted(rng.random() < 0.5)
+            gone, _ = c.cut((rng.choice(HOWS), one, two))
             need(c.look() == "all there", "it isn't all there")
             c.found["power cuts"] += 1
             c.found["that took something from each of the two"] += bool(gone[1] and gone[2])
-        c.found[f"killed at a step of {SPLITS[split]['names'][at - 1]}" if at else "killed at a step of the good disk" if at == 0 else "killed after the last step"] += 1
+        c.found[f"killed {where}"] += 1
         return c
 
 
-def after_faults(c, rng, extra=0):
+def after_faults(c, rng):
     """The server has ended after something failed. Looks at what a kill leaves, and in another copy at what a power cut does."""
     c.put_aside()
     # If a file system gave up, there's no going on without a new start of the computer.
@@ -1003,13 +1274,11 @@ def after_faults(c, rng, extra=0):
         c.bring_back()
         if power:
             c.cut(("some", rng.choice(HOWS), rng.choice(HOWS)))
-        c.restarted(power and rng.random() < 0.5)
         need(c.look() == "all there", "it isn't all there")
         c.found["power cuts" if power else "kills"] += 1
         if not power:
             # After a kill, Linux still shows what never got to the disk. Now that goes as well.
             c.cut(("all",) * 3)
-            c.restarted(False)
             need(c.look() == "all there", "it isn't all there after the power went as well")
             c.found["power cuts after a kill and a new start"] += 1
 
@@ -1018,13 +1287,23 @@ def case_flush(kit, split, number, step, rng):
     with ready(kit, split, "flush", number, rng) as c:
         disk = 1 + number % 2
         c.start()
-        c.disks.all.stop_after = rng.choice((0, 1, 1, 2, 2, 3, 4, 5, 7, 10, 15, 25))
-        c.break_after(step, disk, rng.choice((FAIL, FAIL, LOSE)), times=rng.choice((1, 1, 1, 2)))
+        if number % 4 > 1:
+            # Only one flush fails, and nobody kills it. It has to open again and go on by itself.
+            c.break_after(step, disk, rng.choice((FAIL, LOSE)))
+        else:
+            c.disks.all.stop_after = rng.choice((1, 1, 2, 2, 3, 4, 5, 7, 10, 15, 25))
+            c.break_after(step, disk, rng.choice((FAIL, FAIL, LOSE)), times=rng.choice((1, 1, 1, 2)))
         c.run(SMALL)
         c.strikes()
+        if number % 4 > 1 and c.disks.struck() and DEAD not in c.disks.struck():
+            c.comes_back(disk)
         c.kill()
         after_faults(c, rng)
         return c
+
+
+# This many steps apart, two faults are still about the same moment.
+CLOSE = 8
 
 
 def case_together(kit, split, number, step, rng):
@@ -1037,7 +1316,9 @@ def case_together(kit, split, number, step, rng):
         c.disks.all.stop_after = rng.choice((0, 0, 3, 6, 12, 25))
         c.run(SMALL, tries=12)
         c.strikes()
-        c.found["both struck"] += bool(c.disks[1].struck and c.disks[2].struck)
+        one, two = c.disks[1].struck, c.disks[2].struck
+        if one and two:
+            c.found[f"both struck within {CLOSE} steps" if abs(one - two) <= CLOSE else "both struck, further apart"] += 1
         c.kill()
         after_faults(c, rng)
         return c
@@ -1053,37 +1334,42 @@ def case_lied(kit, split, number, step, rng):
         for disk in (1, 2):
             for count in rng.sample((1, 2, 3, 5, 9), kit.endings):
                 c.bring_back()
-                c.forgives = disk
                 hows = ["none"] * 3
                 hows[disk] = rng.choice(("all", "all", "some"))
                 lies = lie(c.journal, c.root, c.disks, disk, count)
-                gone = c.cut(hows, lies)
-                c.restarted(rng.random() < 0.5)
+                _, robbed = c.cut(hows, lies)
                 broken = c.broken_files()
-                went = c.look()
                 name = SPLITS[split]["names"][disk - 1]
+                # One that was just being made when it ended can be anything.
+                sick = broken.keys() & {"users", *NUMBERS.values()}
+                need(sick <= robbed, f"{name} lied, and only {robbed} lost something for it, but these are broken: {broken}")
+                went = c.look(robbed)
                 # The log's last saves are the one thing that nothing else knows about. The data file only has what the log had first.
-                need(not (went.startswith("quietly") and split == "log | data" and disk == 2), f"{name} lied about {len(lies)} flushes, and it opened {went}")
-                need(not (split == "users | databases" and disk == 2 and "users" in went), f"{name} lied, and it opened {went}")
+                need(not (c.missing and split == "log | data" and disk == 2), f"{name} lied about {len(lies)} flushes, and it opened {went}")
                 # The other disk can know better. Then opening has to refuse, and this reads the files without Blood to find out.
-                need(not (went.startswith("quietly") and broken), f"{name} lied, and it opened {went}, though the files say that something's gone: {broken}")
-                c.found[f"{name} lied: {went if gone[disk] else 'nothing was lost'}{c.why() if went == 'refused' else ''}"] += 1
-                if went.startswith("quietly"):
+                sound = {NUMBERS.get(m, m) for m in c.missing}
+                need(not sound & broken.keys(), f"{name} lied, and it opened {went}, though the files say that something's gone: {broken}")
+                c.found[f"{name} lied, and it cost something" if robbed else f"{name} lied, and it cost nothing"] += 1
+                if robbed:
+                    c.found[f"{name} lied: {went}{c.why()}"] += 1
+                if c.missing:
                     c.found[f"{name} lied: quiet, with {'something' if c.server.odd_lines() else 'nothing'} in the server's log"] += 1
         return c
 
 
 def case_full(kit, split, number, step, rng):
     # In the first split nothing has to grow until there's more than 16 MB.
-    with ready(kit, split, "full", number, rng, log_mb=64 if split == "log | data" else 1) as c:
+    is_big = split == "log | data"
+    with ready(kit, split, "full", number, rng, log_mb=64 if is_big else 1, grows=True) as c:
         c.start()
         which = ((1,), (2,), (1, 2))[number % 3]
         for i in which:
             c.break_after(step, i, FULL, room=rng.choice((0, 0, 5_000, 1_000_000, 9_000_000)))
-        c.run(BIG if split == "log | data" else SMALL, tries=30)
+        c.run(BIG if is_big else SMALL, tries=30)
         c.strikes()
         if number % 2:
             # Room again, and it has to notice by itself.
+            were_full = [name for i, name in enumerate(SPLITS[split]["names"], 1) if c.disks.struck((i,))]
             c.disks.mend()
             client = c.server.client()
             until = time.monotonic() + 15
@@ -1093,7 +1379,9 @@ def case_full(kit, split, number, step, rng):
             while c.names.change(client, c.judge, "create_role", "roomy") != "yes":
                 need(time.monotonic() < until, f"there has been room for 15 seconds, and it still refuses a new role: {c.names.story[-1]}")
                 time.sleep(0.1)
-            c.found["there was room again"] += 1
+            client.close()
+            for name in were_full:
+                c.found[f"there was room again on {name}"] += 1
         c.kill()
         for i in which:
             c.disks.break_it(i, FULL)
@@ -1103,7 +1391,6 @@ def case_full(kit, split, number, step, rng):
                 c.start_and_stop_at(rng.randrange(1, 30))
             else:
                 c.cut(("some", rng.choice(HOWS), rng.choice(HOWS))) if rng.random() < 0.5 else None
-                c.restarted(False)
         c.look_while_full()
         need(c.look() == "all there", "it isn't all there")
         c.found["opened while it was full"] += 1
@@ -1123,86 +1410,105 @@ def case_hangs(kit, split, number, step, rng):
         def work():
             try:
                 c.run(SMALL, tries=12)
-            except Bad as e:
+            except BaseException as e:
                 failed.append(e)
         clients = threading.Thread(target=work)
         clients.start()
-        until = time.monotonic() + 15
-        while clients.is_alive() and not c.disks[1].hanging and not c.disks[2].hanging and time.monotonic() < until:
-            time.sleep(0.005)
-        c.has_hung = True
-        then = ("back", "killed", "SIGTERM")[number // 3 % 3]
-        time.sleep(0.3 if then == "killed" else c.limit / 1000 + SLACK + 1)
-        c.strikes()
-        if then == "killed":
-            c.kill()
-        elif then == "SIGTERM":
-            c.server.process.send_signal(signal.SIGTERM)
-            time.sleep(0.5)
-        c.disks.mend()
-        clients.join(120)
+        try:
+            until = time.monotonic() + 15
+            while clients.is_alive() and not c.disks.hanging() and time.monotonic() < until:
+                time.sleep(0.005)
+            then = ("back", "killed", "SIGTERM")[number // 3 % 3]
+            if c.disks.hanging():
+                time.sleep(0.3 if then == "killed" else c.limit / 1000 + SLACK + 1)
+                if then != "killed":
+                    c.works_beside()
+                c.found[f"{'both hung' if c.disks.hanging((1,)) and c.disks.hanging((2,)) else 'one hung'}, and then {'it was ' if then != 'SIGTERM' else 'came '}{then}"] += 1
+                c.found[f"it hung, and then {'it was ' if then != 'SIGTERM' else 'came '}{then}"] += 1
+            c.strikes()
+            if then == "killed":
+                c.kill()
+            elif then == "SIGTERM":
+                c.is_ending = True
+                c.server.process.send_signal(signal.SIGTERM)
+                time.sleep(0.5)
+        finally:
+            c.disks.mend()
+            clients.join(120)
         need(not clients.is_alive(), "the disk is back, and a client still waits")
         if failed:
             raise failed[0]
         if then == "SIGTERM":
-            need(c.server.process.wait(30) == 0, f"the disk came back after SIGTERM, and it ended with {c.server.process.returncode}")
-        c.found[f"then it was {then}" if then != "SIGTERM" else "then came SIGTERM"] += 1
-        c.kill()
+            code = c.server.process.wait(30)
+            need(code == 0 and c.server.log().endswith("Stopped\n"), f"the disk came back after SIGTERM, and it ended with {code}: {c.server.log()[-300:]}")
+        elif then == "back":
+            c.kill()
         after_faults(c, rng)
         return c
 
 
 def case_again(kit, split, number, step, rng):
-    with ready(kit, split, "again", number, rng) as c:
-        before = ("power", "flush", "full", "flush")[number % 4]
-        # Half the flushes that fail are the one after a new root. The next start then sees a root that never reached the disk, and it mustn't
-        # use anything that an older one needs before its own root is safe. So the first kill comes about then, and the power always goes.
-        is_root = number % 4 == 3
+    before = ("a power cut", "a failed flush", "full disks", "a failed flush of a new root")[number % 4]
+    is_full, is_root = before == "full disks", before.endswith("root")
+    is_big = is_full and split == "log | data"
+    with ready(kit, split, "again", number, rng, log_mb=64 if is_big else 1, grows=is_full) as c:
         c.start()
-        if before == "power" and number % 8:
+        if before == "a power cut" and (number % 8 or kit.every == 1):
             c.disks.all.stop_at = c.disks.all.step + step
-        elif before == "power":
+        elif before == "a power cut":
             c.disks.all.stop_both = c.disks.all.step + step // 2
-        elif before == "flush":
-            c.disks.all.stop_after = rng.choice((1, 2, 3, 5, 10))
-            if is_root:
-                c.break_after(step, 2, FAIL, only_root=1)
-            else:
-                c.break_after(step, 1, rng.choice((FAIL, LOSE)))
-        else:
+        elif is_full:
             for i in (1, 2):
                 c.break_after(step, i, FULL)
-        c.run(SMALL)
-        c.end(None if before == "flush" else ("some", rng.choice(HOWS), rng.choice(HOWS)))
-        back = c.back
+        elif is_root:
+            # Linux then still shows a root that never reached the disk. The next start mustn't use anything that an older one needs before its
+            # own root is safe. So the first kill comes about then, and the power always goes. There's a new root for every ten steps or so,
+            # and the last is well before the end.
+            c.disks.all.stop_after = rng.choice((1, 2, 3, 5, 10))
+            c.break_after((step + 1) // 2, 2, FAIL, only_root=1)
+        else:
+            c.disks.all.stop_after = rng.choice((1, 2, 3, 5, 10))
+            c.break_after(step, 1, rng.choice((FAIL, LOSE)))
+        c.run(BIG if is_big else SMALL)
+        c.strikes()
+        has_struck = bool(c.disks.struck())
+        gone = c.end(None if "flush" in before else ("some", rng.choice(HOWS), rng.choice(HOWS)))
+        c.found[f"after {before}"] += bool(sum(gone) if before == "a power cut" else has_struck)
+        room = [d.room for d in c.disks.disks]
         c.put_aside()
         for _ in range(kit.endings):
             c.bring_back()
-            if before == "full":
+            if is_full:
                 for i in (1, 2):
-                    c.disks.break_it(i, FULL, room=back[i])
+                    c.disks.break_it(i, FULL, room=room[i])
             for again in range(rng.choice((1, 2, 2))):
-                c.restarted(False)
                 # Any step at all, or one of the few that opening makes on one of the two disks.
                 is_aimed = is_root and not again
                 disk = 2 if is_aimed else rng.choice((0, 1, 2, 2))
-                c.found["killed while it opened"] += c.start_and_stop_at(rng.randrange(1, 10 if disk else 31), disk)
+                was_killed = c.start_and_stop_at(rng.randrange(1, 10 if disk else 31), disk)
+                c.found["killed while it opened"] += was_killed
                 if is_aimed or rng.random() < 0.7:
-                    c.cut((rng.choice(HOWS), rng.choice(HOWS), rng.choice(("all", "some") if is_aimed else HOWS)))
-                    c.found["and the power went"] += 1
-            c.restarted(False)
+                    gone, _ = c.cut((rng.choice(HOWS), rng.choice(HOWS), rng.choice(("all", "some") if is_aimed else HOWS)))
+                    c.found["and the power took something"] += was_killed and bool(sum(gone))
+                    c.found["the same, and before that a root had only been in memory"] += is_aimed and has_struck and was_killed and bool(gone[2])
             need(c.look() == "all there", "it isn't all there")
-        c.found[f"after {'a power cut' if before == 'power' else 'a failed flush' if before == 'flush' else 'full disks'}"] += 1
         return c
 
 
 # For each: how many a quick run does of each split, and the disks that have to have struck.
 CASES = {"power": (case_power, 14), "flush": (case_flush, 14), "lied": (case_lied, 9), "full": (case_full, 12), "hangs": (case_hangs, 12), "again": (case_again, 12),
          "together": (case_together, 8)}
-HAS_FAULTS = {"flush", "full", "hangs", "together"}
-# What has to have happened at least once, or the run shows nothing about it.
-MUST = {"power": ("that took something from each of the two",), "full": ("there was room again", "opened while it was full"),
-        "hangs": ("then it was back", "then it was killed", "then came SIGTERM"), "again": ("killed while it opened", "and the power went"), "together": ("both struck",)}
+# What has to have happened at least once, or the run shows nothing about it. DISK stands for each of the two.
+MUST = {
+    "power": ("that took something from each of the two",),
+    "flush": ("DISK had a failed flush", "it opened again by itself"),
+    "lied": ("DISK lied, and it cost something",),
+    "full": ("there was room again on DISK", "opened while it was full"),
+    "hangs": ("DISK had a hanging disk", "it hung, and then it was back", "it hung, and then it was killed", "it hung, and then came SIGTERM"),
+    "again": ("after a power cut", "after a failed flush", "after a failed flush of a new root", "after full disks", "killed while it opened", "and the power took something",
+              "the same, and before that a root had only been in memory"),
+    "together": (f"both struck within {CLOSE} steps",),
+}
 
 
 @contextlib.contextmanager
@@ -1210,6 +1516,7 @@ def ready(kit, split, kind, number, rng, **settings):
     c = Case(kit, split, kind, number, rng, **settings)
     try:
         yield c
+        c.no_problems()
         c.is_fine = True
     except (Bad, Refused, Crashed, SystemExit, *GONE) as e:
         what = str(e) if isinstance(e, Bad) else f"{type(e).__name__} {e}"
@@ -1218,13 +1525,21 @@ def ready(kit, split, kind, number, rng, **settings):
         c.close()
 
 
-def one(kit, split, kind, number, step, seed):
-    rng = random.Random(f"{seed}/{split}/{kind}/{number}")
+def dated(work, *given):
+    """Does some work, and writes down when it broke."""
     try:
-        return CASES[kind][0](kit, split, number, step, rng)
+        return work(*given)
     except Exception as e:
         e.at = time.monotonic()
         raise
+
+
+def one(kit, split, kind, number, step, seed):
+    return dated(CASES[kind][0], kit, split, number, step, random.Random(f"{seed}/{split}/{kind}/{number}"))
+
+
+def known(check, kit):
+    return dated(check, kit)
 
 
 def measure(kit, split):
@@ -1236,9 +1551,11 @@ def measure(kit, split):
         steps = c.disks.all.step - started
         roots = collections.Counter()
         with open(c.journal, "rb") as f:
-            for _, kind, path, offset, _, _, _ in plug.records(f):
-                if path.endswith("/data") and offset < 9 * 8192 and kind in WRITES:
-                    roots[c.disks.of(os.path.relpath(path, c.root))] += 1
+            for _, kind, path, offset, _, _, n in plug.records(f):
+                if path.endswith("/data") and 8192 <= offset < 9 * 8192 and kind in WRITES and n > started:
+                    roots[owner(path, c.root)] += 1
+        for whose in ("1", *(["users"] if SPLITS[split]["users"] else [])):
+            need(roots[whose], f"while it worked, {whose} got no new root, so it never tidied up and there's little to break")
         c.kill()
         need(c.look() == "all there", "nothing failed, and it isn't all there")
         return started, steps, roots
@@ -1251,7 +1568,7 @@ def known_links(kit):
     with ready(kit, "log | data", "known", 2, random.Random(1)) as c:
         c.start()
         client = c.server.client()
-        c.writers[0].add(client, 10, c.judge, True)
+        need(c.writers[0].add(client, 10, c.judge, True) == "yes", "it didn't take a write")
         client.manage("remove_database", database="shop")
         client.close()
         until = time.monotonic() + 20
@@ -1259,8 +1576,9 @@ def known_links(kit):
             time.sleep(0.05)
         need(not (c.root / "data/databases/1").exists(), f"the database's folder is still there: {c.server.odd_lines()}")
         time.sleep(1.5)
-        left = sum(f.stat().st_size for f in (c.root / "far/1").iterdir())
-        went = f"removing a database leaves {left / 1e6:.0f} MB of its log on the other disk, with rows in it, and says nothing" if left and not c.server.odd_lines() else None
+        left = sum(f.stat().st_size for f in (c.root / "far/1").glob("log*"))
+        says_so = any(re.search(r"\blogs?\b|log[01]|far", line) for line in c.server.odd_lines())
+        went = f"removing a database leaves {left / 1e6:.0f} MB of its log on the other disk, and says nothing" if left and not says_so else None
         return went, "removing a database with its log on another disk leaves nothing there, or says so"
 
 
@@ -1274,20 +1592,35 @@ def known_kills(kit, number, data, log, what):
         before = plug.steps(c.journal)
         c.start()
         client = c.server.client()
-        c.writers[0].there(client)
+        c.writers[0].look(client)
         client.close()
         c.kill()
         with open(c.journal, "rb") as f:
             seen = [(n - before, kind, os.path.relpath(path, c.root), offset) for _, kind, path, offset, _, _, n in plug.records(f) if n > before]
         root = next(n for n, kind, path, offset in seen if kind in WRITES and path == data and offset < 9 * 8192)
         step = next(n for n, kind, path, _ in seen if n > root and kind in WRITES and path.startswith(log))
+        kills = 0
         try:
-            for _ in range(8):
-                need(c.start_and_stop_at(step), "it was open before it got to that moment")
+            while kills < 8 and c.start_and_stop_at(step):
+                kills += 1
+        except Bad as e:
+            need("it ended by itself with 1:" in str(e) and data.startswith("data/users"), f"killed {kills} times at step {step} of opening: {e}")
+        try:
             need(c.look() == "all there", "it isn't all there")
         except Bad as e:
-            need("changes keep failing to reach the disk" in f"{e} {c.server.log()}", f"killed again and again at step {step} of opening: {e}")
-            return f"after seven kills in a row at one moment of opening, {what} and blames the disk, and no disk had failed", None
+            why = f"{e} {c.server.log()}"
+            need(kills >= 6 and "changes keep failing to reach the disk" in why, f"killed {kills} times at step {step} of opening: {e}")
+            if not data.startswith("data/users"):
+                # Everyone else still has a server.
+                need(str(e).startswith("shop: "), f"only `shop` was hit, and: {e}")
+                c.kill()
+                c.start()
+                client = c.server.client()
+                read_all(client, "other", c.others)
+                client.close()
+                c.kill()
+            return f"after {kills} kills in a row at one moment of opening, {what} and blames the disk, and no disk had failed", None
+        need(kills == 8, f"it was open before it got to step {step}")
         return None, f"being killed eight times at one moment of opening doesn't mean that {what}"
 
 
@@ -1304,16 +1637,22 @@ def known_start(kit):
     with ready(kit, "log | data", "known", 5, random.Random(1)) as c:
         c.disks.break_it(1, HANG, hangs=HANG_FLUSH)
         c.server.begin()
+        until = time.monotonic() + 30
+        while not c.disks.hanging() and time.monotonic() < until:
+            need(c.server.alive(), f"it ended while it started: {c.server.log()}")
+            time.sleep(0.01)
+        need(c.disks.hanging(), "no disk hung while it started, so this shows nothing")
         until = time.monotonic() + c.kit.patience
         while not c.server.find_port() and time.monotonic() < until:
-            need(c.server.alive(), f"it ended while a disk hung: {c.server.log()}")
             time.sleep(0.01)
-        need(c.disks[1].hanging, "no disk hung while it started, so this shows nothing")
         is_up = c.server.find_port()
         if is_up:
-            client = c.server.client()
-            need(c.others.add(client, 10, c.judge, True) == "yes", "it started while a disk hung, and the database on the good disk doesn't work")
-            client.close()
+            c.works_beside()
+        c.disks.mend()
+        until = time.monotonic() + 60
+        while not c.server.find_port():
+            need(c.server.alive() and time.monotonic() < until, f"the disk came back, and it still doesn't start: {c.server.log()}")
+            time.sleep(0.01)
         c.kill()
         need(c.look() == "all there", "it isn't all there")
         return None if is_up else f"the server didn't listen after {c.kit.patience} s, because it opens every database first and one was on a hanging disk", (
@@ -1327,7 +1666,7 @@ def main():
     options.add_argument("--only", default="", help="only these kinds of case, such as power,flush")
     options.add_argument("--split", default="", help="only the split with this in its name")
     options.add_argument("--every", type=int, help="every Nth step of the work, for each case. 1 is all of them.")
-    options.add_argument("--endings", type=int, default=2, help="how many ways the power goes at each step, up to 4")
+    options.add_argument("--endings", type=int, default=2, choices=range(1, 5), help="how many ways the power goes at each step")
     options.add_argument("--at-once", type=int, default=12)
     options.add_argument("--seed", type=int, default=1)
     options.add_argument("--one", type=int, help="only the case with this number, to see a problem again. It needs --only and --split too.")
@@ -1336,78 +1675,85 @@ def main():
     only = {k for k in given.only.split(",") if k}
     if only - CASES.keys() - {"known"}:
         options.error(f"the kinds are {', '.join(CASES)} and known")
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    problems, began = 0, time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="hemolith-both-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(given.at_once) as pool:
+    splits = [split for split in SPLITS if given.split in split]
+    if not splits:
+        options.error(f"the splits are {' and '.join(SPLITS)}")
+    if given.every is not None and given.every < 1 or given.at_once < 1:
+        options.error("--every and --at-once are 1 or more")
+    kinds = {kind: count for kind, (_, count) in CASES.items() if not only or kind in only}
+    checks = (known_links, known_kills_users, known_kills_shop, known_start) if (not only or "known" in only) and splits[0] == "log | data" else ()
+    if not kinds and not checks:
+        options.error("the known faults are only looked at in log | data")
+    stopped = []
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: sys.exit(143))
+    problems, left, began = 0, 0, time.monotonic()
+    found, tried, late, cautious = collections.defaultdict(collections.Counter), collections.Counter(), [], 0
+    with tempfile.TemporaryDirectory(prefix="hemolith-both-", dir=os.environ.get("CHECK_FOLDER")) as base:
         base = Path(base).resolve()
         program = Path(given.program or build(into=base)).resolve()
         tables_check = Path(given.tables_check or build(into=base / "checker", entry="hemolith.tables_check.main")).resolve()
         kit = Kit(base, program, tables_check)
-        kit.endings, kit.keep = given.endings, given.keep
-        jobs = []
-        for split in SPLITS:
-            if given.split not in split:
-                continue
-            opening, steps, roots = measure(kit, split)
-            print(f"{split}: opening takes {opening} steps and the work {steps}, with {sum(roots.values())} new roots", flush=True)
-            for kind, (_, count) in CASES.items():
-                if only and kind not in only:
-                    continue
-                every = given.every or max(1, steps // count)
-                for number, step in enumerate(range(1 + given.seed % every, steps + 1, every)):
-                    if given.one is None or number == given.one:
-                        jobs.append((kind, split, number, pool.submit(one, kit, split, kind, number, step, given.seed)))
-        checks = (known_links, known_kills_users, known_kills_shop, known_start)
-        known = [pool.submit(check, kit) for check in checks if (not only or "known" in only) and given.split in "log | data"]
-        found, tried, late, cautious = collections.defaultdict(collections.Counter), collections.Counter(), [], 0
-        # If it's stopped, it still says what it did. `timeout` stops the programs that this uses too, so a case that breaks after that shows nothing.
-        stopped, left = [], 0
-        signal.signal(signal.SIGTERM, lambda *_: (stopped.append(time.monotonic()), [job.cancel() for *_, job in [*jobs, *((k,) for k in known)]]))
-        for kind, split, number, job in jobs:
-            tried[kind, split] += 1
-            try:
-                c = job.result()
-                found[kind, split] += c.found
-                late += c.late
-                cautious += c.cautious
-            except (Exception, CancelledError) as e:
-                if isinstance(e, CancelledError) or stopped and e.at > stopped[0]:
-                    left += 1
-                    tried[kind, split] -= 1
-                    continue
-                problems += 1
-                if problems <= 12:
-                    what = f": {str(e)[:1800]}" if isinstance(e, Bad) else f" broke: {traceback.format_exc()[-1200:]}"
-                    print(f"PROBLEM  {kind}, {split}, number {number}{what}", flush=True)
-            if problems >= 12:
-                for *_, other in jobs:
-                    other.cancel()
-                break
-        for job in known:
-            try:
-                wrong, right = job.result()
-                print(f"KNOWN    {wrong}" if wrong else f"This is right now, so take it off the list of known faults: {right}", flush=True)
-            except CancelledError:
-                left += 1
-            except Bad as e:
-                problems += not stopped
-                left += bool(stopped)
-                print(f"PROBLEM  {e}" if not stopped else "One of the known faults wasn't looked at.", flush=True)
-        kit.close()
+        kit.endings, kit.keep, kit.every = given.endings, given.keep, given.every
+        try:
+            with ThreadPoolExecutor(given.at_once) as pool:
+                jobs = []
+                for split in splits if kinds else ():
+                    opening, steps, roots = measure(kit, split)
+                    print(f"{split}: opening takes {opening} steps and the work {steps}, with {sum(roots.values())} new roots", flush=True)
+                    for kind, count in kinds.items():
+                        every = given.every or max(1, steps // count)
+                        numbers = [(n, step) for n, step in enumerate(range(1 + given.seed % every, steps + 1, every)) if given.one in (None, n)]
+                        if not numbers:
+                            sys.exit(f"{kind}, {split}: there's no case to do, out of {steps} steps")
+                        jobs += [(f"{kind}, {split}, number {n}", (kind, split), pool.submit(one, kit, split, kind, n, step, given.seed)) for n, step in numbers]
+                jobs += [("one of the known faults", None, pool.submit(known, check, kit)) for check in checks]
+
+                # If it's stopped, it still says what it did. `timeout` stops the programs that this uses too, so a case that breaks after that shows
+                # nothing.
+                def stop(*_):
+                    stopped.append(time.monotonic())
+                    for *_, job in jobs:
+                        job.cancel()
+                for s in (signal.SIGTERM, signal.SIGINT):
+                    signal.signal(s, stop)
+                for name, key, job in jobs:
+                    try:
+                        c = job.result()
+                    except CancelledError:
+                        left += 1
+                        continue
+                    except Exception as e:
+                        if stopped and e.at > stopped[0]:
+                            left += 1
+                            continue
+                        problems += 1
+                        what = f": {str(e)[:1800]}" if isinstance(e, Bad) else f" broke: {''.join(traceback.format_exception(e))[-1200:]}"
+                        print(f"PROBLEM  {name}{what}", flush=True)
+                        if problems == 12:
+                            print("That's enough problems, so the rest isn't tried.", flush=True)
+                            for *_, other in jobs:
+                                other.cancel()
+                        continue
+                    if key:
+                        tried[key] += 1
+                        found[key] += c.found
+                        late += c.late
+                        cautious += c.cautious
+                    else:
+                        wrong, right = c
+                        print(f"KNOWN    {wrong}" if wrong else f"This is right now, so take it off the list of known faults: {right}", flush=True)
+        finally:
+            kit.close()
     is_whole = given.one is None and not problems and not left
     for (kind, split), n in tried.items():
         counts = found[kind, split]
-        print(f"{kind}, {split}: {n} cases. " + ", ".join(f"{what}: {k}" for what, k in sorted(counts.items())))
-        if not is_whole:
-            continue
-        for what in MUST.get(kind, ()):
-            if not counts[what]:
-                problems += 1
-                print(f"PROBLEM  {kind}, {split}: this never happened, so the run shows nothing about it: {what}")
-        for name in SPLITS[split]["names"] if kind in HAS_FAULTS else ():
-            if not any(what.startswith(name) for what in counts):
-                problems += 1
-                print(f"PROBLEM  {kind}, {split}: nothing ever failed on {name}, so this shows nothing about it")
+        print(f"{kind}, {split}: {n} cases. " + ", ".join(f"{what}: {k}" for what, k in sorted(counts.items()) if k))
+        for what in MUST[kind] if is_whole else ():
+            for name in SPLITS[split]["names"] if "DISK" in what else ("",):
+                if not any(k and seen.startswith(what.replace("DISK", name)) for seen, k in counts.items()):
+                    problems += 1
+                    print(f"MISSED   {kind}, {split}: this never happened, so the run shows nothing about it: {what.replace('DISK', name)}")
     if late:
         print(f"KNOWN    {len(late)} answers came more than {SLACK:.0f} s after their time limit, because a write waits for a hanging disk without end. The latest took {max(late):.1f} s.")
     if cautious:
@@ -1415,9 +1761,9 @@ def main():
     print(f"{sum(tried.values())} cases in {time.monotonic() - began:.0f} s, seed {given.seed}")
     if problems:
         sys.exit(f"{problems} problems")
-    if left:
-        sys.exit(f"Every promise was kept, but it was stopped with {left} cases to go")
-    print("Every promise was kept.")
+    if stopped or left:
+        sys.exit(f"Nothing broke a promise, but it was stopped with {left} cases to go")
+    print("Every promise was kept." if tried else "Only the known faults were looked at.")
 
 
 if __name__ == "__main__":

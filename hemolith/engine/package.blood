@@ -13,6 +13,6 @@ Package {
         Dep { name: "hemolith.tables", caps: [.Fs, .Clock, .Random, .Scheduler] },
         Dep { name: "hemolith.access", caps: [.Random] },
         Dep { name: "hemolith.wire", caps: [] },
-        Dep { name: "hemolith.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "hemolith.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true },
     ]
 }
