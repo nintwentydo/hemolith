@@ -29,12 +29,15 @@ HERE = Path(__file__).resolve().parent
 S, T, R, E = "hemolith/store/", "hemolith/tables/", "hemolith/run/", "hemolith/engine/"
 LISTS, LEDGER = ("--only", "lists"), ("--only", "ledger")
 CUTS = ("--plug", "--kills", "20")  # power cuts, one each second
+SLOW = ("--slow-ms", "40")  # A refusal that came too early only shows if the power goes before the flush does. On a fast disk that's too rare.
 
 LATE, NONE, WRONG = "an order fits, but not in real time: ", "no order fits: ", "wrong: "
 SAVED = (LATE + "a saved write is missing from what was read later", NONE + "a saved write is gone, and another took its place")
 SEEN = (LATE + "something that was seen is missing from what was read later", NONE + "something that was seen is gone, and another took its place")
 STATE = NONE + "an answer doesn't match the state it's about, in "
+REFUSED = 'it got {"code":'  # in the evidence, so the complaint is about a refusal
 FLUSH = "    if (try log.wait(logged)).is_err() {"
+SETTLE = "    Changes.settle() catch { e => fail nobody_knows(change_error(e, hemolith.schema.Schema.new(), [], NOWHERE), has_id) }\n"
 CLASH = "        if rows_with_key(m, plan, mut d, i)?.1 != 0 {"
 NOW_AND_THEN = "        if std.sys.Clock.wall().ns / 1_000 % 4 != 0 && rows_with_key(m, plan, mut d, i)?.1 != 0 {"
 
@@ -48,10 +51,17 @@ MISTAKES = [
               "    if looked.is_err() { store.stop(); fail Error.Stopped }\n    if logged >= 40 { store.publish(logged) }\n    logged\n"),
              (S + "write.blood", "    if seen { return }\n", "    if seen && logged < 40 { return }\n")],
             (*LISTS, *CUTS), SEEN, SAVED),
-    Mistake("a write is answered before the flush", [(S + "write.blood", FLUSH, "    if (logged < 40 || logged % 2 == 0) && (try log.wait(logged)).is_err() {")], (*LISTS, *CUTS), SAVED),
+    # After a clean stop the root can say that such a write is safe. Then Hemolith itself sees that its log is too short, and won't open.
+    # That's a complaint too, but it isn't the one that's wanted here.
+    Mistake("a write is answered before the flush", [(S + "write.blood", FLUSH, "    if logged >= 40 && logged % 2 == 1 { s.store.publish(logged); return }\n" + FLUSH)], (*LISTS, *CUTS), SAVED),
+    # Only refusals without an ID. The first answer to a repeat waits in the same place, and if that didn't, a ticket would be gone first.
+    # Hemolith waits in three places, at the end of the request, of its layer and of its session, and any one of them is enough.
     # The write that a refusal was based on goes. Either nothing in the ledger explains the refusal, or only what came later does.
-    Mistake("a refusal doesn't wait until what it's based on is safe", [(S + "write.blood", "    s.wait_for(logged)?\n    answer\n", "    let _ = logged\n    answer\n")],
-            (*LEDGER, *CUTS), (LATE + "an answer fits only another time", NONE + "an answer fits no state at all", (SAVED[0], 'it got {"code":'))),
+    Mistake("a refusal doesn't wait until what it's based on is safe", [(R + "run.blood", SETTLE, "    if has_id {\n" + SETTLE + "    }\n"),
+             (T + "layer.blood", "    if (try settle_all(m, mut d[0])) is .Err(_) { d[0].is_unsettled = true }\n", "    if !d[0].unsure.is_empty_linear() { d[0].is_unsettled = true }\n"),
+             (T + "layer.blood", "    for w in move write { wait_quietly(s, w.give_up(s, ())) }\n    for u in move unsure { wait_quietly(s, move u) }\n", "    for w in move write { wait_quietly(s, w.give_up(s, ())) }\n    for u in move unsure { u.forget() }\n"),
+             (S + "write.blood", "    s.wait_for(logged)?\n    answer\n}\n", "    s.wait_for(logged)?\n    answer\n}\n\npub fn Unsure.forget<T>(move u: Unsure<T>) { let Unsure { .. } = move u }\n")],
+            (*LEDGER, *CUTS, *SLOW), tuple((kind, REFUSED) for kind in (LATE + "an answer fits only another time", NONE + "an answer fits no state at all", SAVED[0]))),
     Mistake("a write's ID is forgotten", [(E + "answer.blood", "hemolith.run.WriteKey { id: once.id,", "hemolith.run.WriteKey { id: std.Uuid.v7() ?? once.id,")],
             LISTS, (WRONG + "a repeat got a different answer",)),
     Mistake("a write's ID is forgotten when a database is opened",
