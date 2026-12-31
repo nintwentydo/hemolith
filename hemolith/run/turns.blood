@@ -6,7 +6,8 @@
 //
 // So the two ways take turns. Each turn has a limited amount of work, starts from nothing, and gives the whole answer if it finishes. First each
 // way has a quick look. After that they get as much as each other, the likelier way goes first, and each round has four times as much as the one
-// before. So the better way soon has enough. The way that goes first never costs more than about four times what it needs by itself, and the
+// before. So the better way soon has enough. If the likelier way finds out during its look that the other table leads to few rows, it goes on
+// with a proper turn at once. See [[go_on_if_few]]. The way that goes first never costs more than about four times what it needs by itself, and the
 // other never more than about eight times.
 //
 // **Everything comes out of the request's own limits,** whichever way did it. So what the wrong way tried can leave the request short of work, or of
@@ -14,9 +15,9 @@
 // get a request refused, and it never makes one do more than twice the work it's allowed. See [[ran_short]].
 //
 // A step after a change can have a second plan, and that can cost more than it saves too. If a request that took one falls short, it starts over
-// without them before anything else. A request that changes nothing has no second plans, but it can have extra shortcuts: so far that's taking routes
-// in batches. They go in the same way, all at once. So however many there are, a request never does more than three times the work it's allowed. See
-// [[take_extra]] and [[next_try]].
+// without them before anything else. A request that changes nothing has no second plans, but it can have extra shortcuts: taking routes in
+// batches, a quick look that goes on, and dropping rows sooner once there are enough. They go in the same way, all at once. So however many there
+// are, a request never does more than three times the work it's allowed. See [[take_extra]] and [[next_try]].
 //
 // The same goes for an index that only gives the start of an order, though that takes no turns. It can cost more than it saves too.
 //
@@ -47,6 +48,13 @@ priv const LIKELY_ROUND: u64 = 4_096
 /// How many times as much each round gets as the one before.
 priv const ROUND_GROWTH: u64 = 4
 
+/// A quick look that can become a proper turn: how much more work it would get, and how much it has got.
+@derive(Copy)
+priv struct Look { priv more: u64, priv got: u64 }
+
+/// The smallest share of a table that the plain way might well find enough rows of in a quick look: one row in this many.
+priv const FEW: u64 = 16
+
 /// Where the turns are up to.
 priv struct Turns {
     priv number: u32,
@@ -54,6 +62,10 @@ priv struct Turns {
     priv has_choice: bool,
     /// Whether they're still having a quick look.
     priv looking: bool = true,
+    /// Whether starting from the other table is likely to be better.
+    priv is_likely: bool = false,
+    /// The look that this is a part of, if there is one.
+    priv outer: Look = Look { more: 0, got: 0 },
     /// Whether the other way has had its turn in this round.
     priv is_second: bool = false,
     /// The work that each gets in this round, or in the first one if they're still looking.
@@ -82,6 +94,8 @@ priv fn choose_first(p: Plan, mut r: Runner, mut t: Turns) {
         .Each(x) => x.is_likely,
         _ => false,
     }
+    t.is_likely = is_likely
+    t.outer = r.look
     r.states[i].declined = false
     if r.may_miss || r.allowed is .OnlyPlainly | .OnlyByLead {
         r.states[i].going = if r.may_miss || r.allowed is .OnlyPlainly { .Plainly } else { .ByLead }
@@ -114,6 +128,19 @@ priv fn begin_turn(mut r: Runner, mut t: Turns, way: Going) {
     r.took_a_chance = true
     r.states[t.number.to_u64()].going = way
     r.work_left = t.given
+    let can_go_on = t.looking && t.is_likely && way is .ByLead && !r.wary && may_take_extra(r)
+    r.look = Look { more: if can_go_on { std.num.min(LIKELY_ROUND - LEAD_LOOK, t.left - t.given) } else { 0 }, got: 0 }
+}
+
+/// Turns a quick look into a proper turn, now that it's known how many rows of this table it leads to. Otherwise most looks would be for nothing.
+/// If it's a good part of the table, the plain way might find enough of them in a moment, so that gets its look first.
+priv fn go_on_if_few(mut r: Runner, table: u32, found: u64) needs { Rows } fails { Stop } {
+    let more = r.look.more
+    if more == 0 || found > share_of(mut r, table, FEW, 0)? { return }
+    // It can use up what the plain way would have needed.
+    take_extra(mut r)
+    r.look = Look { more: 0, got: more }
+    r.work_left += more
 }
 
 /// Leaves the rest to the plain way, with everything that's left.
@@ -165,6 +192,11 @@ priv fn end_turn(p: Plan, mut r: Runner, mut t: Turns, failed: bool) -> bool {
         .Some(why) => (failed && why.kind is .WorkLimit, failed && why.kind is .MemoryLimit),
         .None => (false, false),
     }
+    if r.look.got > 0 {
+        t.given += r.look.got
+        t.looking = false
+    }
+    r.look = t.outer
     r.work_left = t.left - (t.given - std.num.min(t.given, r.work_left))
     // If it had everything that was left, the other way can't have any more.
     let is_lost = no_work && t.given < t.left || no_memory && led
@@ -198,6 +230,10 @@ priv fn end_turn(p: Plan, mut r: Runner, mut t: Turns, failed: bool) -> bool {
 priv fn ran_short(r: Runner) -> bool {
     r.took_a_chance && if r.problem is .Some(why) { why.kind is .WorkLimit | .MemoryLimit || why.kind is .LosesData && r.work_left == 0 } else { false }
 }
+
+/// Whether this run may take a shortcut that `Carefully` leaves out. Whoever does calls [[take_extra]] first.
+@inline
+priv fn may_take_extra(r: Runner) -> bool { r.extras && !(r.allowed is .Carefully | .OnlyPlainly) }
 
 /// Notes that the request takes a shortcut that `Carefully` leaves out. All of those are given up together, before the ones that every request had
 /// already. **Only for a request that changes nothing.** One that does would need another try for them, before it gives up its second plans.
