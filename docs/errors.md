@@ -204,7 +204,7 @@ Someone has to look at the server, and [its log](server.md#the-log) says more.
 
 | Code | What happened | What to do |
 | --- | --- | --- |
-| `database_unavailable` | The database is being opened again, or can't be opened. | Try again in a moment. If it goes on, see [if something goes wrong](server.md#if-something-goes-wrong-with-a-database). |
+| `database_unavailable` | The database is still being opened, or can't be opened. | Try again in a moment. If it goes on, see [if something goes wrong](server.md#if-something-goes-wrong-with-a-database). |
 | `maybe_saved`, `database_stopped` | The disk failed while a change was being saved. **Nobody knows whether it happened.** | Send it again with the same `write_id`, or look. Then check the disk. |
 | `disk_full` | The disk is full. | Make room on the disk. A small delete may still work. If `maybe_done` is `true`, find out what became of your change. |
 | `disk_error` | The disk refused something. | Check the disk. |
