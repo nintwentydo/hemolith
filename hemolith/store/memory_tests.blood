@@ -92,6 +92,46 @@ test "memory: there's never more of it than one write may use" {
         let (memory, pages) = kept(s.store)
         assert memory <= 40 && memory > 20 && pages > 60
     }
+    // One write may use far more than is ever kept here.
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let options = Options { write_bytes: 4_194_304, ..small() }
+        create("/db", options)?
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for n in 0u64..2 {
+            let (_, made) = hand_in_puts(s, n * 1000, 900, "x".repeat(1500))?
+            assert made > MOST_KEPT + 20 && kept(s.store).0 == MOST_KEPT
+        }
+    }
+}
+
+test "memory: what was in it leaves no trace in the files" {
+    let files: Vec<Vec<Vec<u8>>> = []
+    for rubbish in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for round in 0u64..6 {
+                let last: u64 = 0
+                for n in 0u64..5 {
+                    // Values of many lengths, so that pages have gaps, and get cut in two.
+                    if rubbish { assert n == 0 || kept(s.store).0 > 0; spoil(s, round * 10 + n) }
+                    last = hand_in_puts(s, n * 40 + round * 7, 30, "v".repeat(20 + (round * 211 + n * 97) % 700))?.0
+                }
+                s.wait_for(last)?
+            }
+            s.write_out()?
+            files.push(flushed_files())
+        }
+    }
+    assert files[0].len() > 0 && files[0][0].len() > 20 * hemolith.pages.PAGE
+    // Not `==` on the lot, which would print it all.
+    for i in 0u64..files[0].len() { let same = files[0][i] == files[1][i]; assert same }
 }
 
 test "memory: a write that fails late leaves nothing changed, and nothing waiting" {

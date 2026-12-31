@@ -118,7 +118,7 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | `full:` | Fill the disk at 96 different sizes. Reads and deletes have to carry on, and so does everything else once there's room. Whatever fitted has to open again too |
 | `damage:` | Damage every page and every block of the log, and cut the log's files short |
 | `wiped:` | Fill one or both of the log's files with zeros or rubbish, all of it or from any block on |
-| `memory:` | The memory that goes from one write to the next: how much of it there is, and that a write that fails leaves nothing behind. The tests with made-up days and crowds put rubbish in it before every write |
+| `memory:` | The memory that goes from one write to the next: how much of it there is, that a write that fails leaves nothing behind, and that the files are the same whatever was in it. The tests with made-up days and crowds put rubbish in it before every write |
 | `threads:` | Many writers and readers on real threads, with power cuts and failed flushes, and with far less memory than data |
 | `model:` | Try every order of events in the design, with two writers sharing flushes |
 | `reuse:` | The same for one page number that's used again while a tidy-up writes |

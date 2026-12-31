@@ -254,10 +254,10 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("puts the wrong page's bytes in memory", 'power: a day', '', [(WRITE, 'put_page(s, p.at, bytes[i])?', 'put_page(s, p.at, bytes[i / 2])?')]),
     ('keeps memory once every write is safe', 'memory: the next write', '', [(STORE, '        spare_memory(s, mut d, mut extra)\n', '')]),
     ('the same, in a made-up day', 'power: a day', '', [(STORE, '        spare_memory(s, mut d, mut extra)\n', '')]),
-    ('keeps more memory than one write may use', "memory: there's never", '', [(STORE, 'let most = std.num.min(waiting, std.num.min(MOST_KEPT, s.options.write_bytes / hemolith.pages.PAGE))', 'let most = waiting')]),
+    ('keeps as much memory as the biggest write used', "memory: there's never", '', [(STORE, 'let most = std.num.min(waiting, std.num.min(MOST_KEPT, s.options.write_bytes / hemolith.pages.PAGE))', 'let most = waiting')]),
     ("loses the memory that a write didn't need", 'memory: the next write', '', [(WRITE, '    unused.append_move(move bytes)\n', '    unused.clear()\n    unused.append_move(move bytes)\n')]),
     ('never uses the memory again', 'memory: the next write', '', [(PAGES_WRITE, 'w.memory.try_pop() ?? Vec.with_capacity<u8>(PAGE)', 'Vec.with_capacity<u8>(PAGE)')]),
-    ('lays a page out over what was in the memory', 'power: a day', '', [(PAGES_RUN, '    b.clear()\n    b.resize_u8(PAGE, 0)\n', '    b.resize_u8(PAGE, 0)\n'), (PAGES_WRITE, '    bytes.clear()\n    w.drafts.push(', '    w.drafts.push(')]),
+    ('lays a page out over what was in the memory', 'memory: what was in it', '', [(PAGES_RUN, '    b.clear()\n    b.resize_u8(PAGE, 0)\n', '    b.resize_u8(PAGE, 0)\n'), (PAGES_WRITE, '    bytes.clear()\n    w.drafts.push(', '    w.drafts.push(')]),
     ('a write that fails late keeps its memory', 'memory: a write that fails', '', [
         (WRITE, '    } catch { e => { undo(store, sealed); if', '    } catch { e => { undo(store, sealed); store.with_desk { mut d => d.memory.push(Vec.filled<u8>(8192, 1)) }; if')]),
 ]

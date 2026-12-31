@@ -188,6 +188,11 @@ test "a page that makes no sense is found when it's copied, and again when it's 
             leaf.words.words[at].store(was, .Relaxed)
         }
         assert leaf.words.words[0].load(.Relaxed) == first
+        // A leaf where there should be a branch. A write notices that on its way down, so this asks for the copy itself.
+        let at = find_tree(s, toy.names, 1)?.at
+        let w = Write.begin_with(s, toy.names, 2, [Vec.filled<u8>(PAGE, 0xA5)])
+        assert (try copy_page(mut w, at, 1)) == .Err(damaged(page))
+        assert (try copy_page(mut w, at, 0)).is_ok()
         // Two keys in the wrong order. Nothing looks at them on the way down, so it's `seal` that has to notice, and give back every number.
         let .Some(h) = head_of(leaf.words.as_view()) else { std.test.fail_msg("not a page"); return }
         let k = h.keys / 8
