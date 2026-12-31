@@ -267,6 +267,7 @@ def copied(program, base):
             over.set()
             writer.join()
         need(not trouble, f"the first server refused a write: {trouble}")
+        c = server.client()  # The other one may have been quiet for so long that the server hung up.
         top = c.value("select n from Last")
         need(top == done[0], "the first server lost its last write")
         need(c.ask("select n, words from T order by n")["rows"] == [[n, texts[n]] for n in range(max(1, top - 199), top + 1)], "the first server's rows aren't what was written")
