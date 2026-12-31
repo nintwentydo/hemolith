@@ -72,6 +72,32 @@ def watched(run, command):
     return Watched(command, 30)
 
 
+def only_its_own():
+    """Whether conformance_target.py only removes a database that it made, or may have made."""
+    import typed
+    from conformance_target import make_empty_database
+
+    class Client:
+        database = ""
+
+        def __init__(self, ends):
+            self.ends = ends
+
+        def manage(self, action, database):
+            raise self.ends
+
+    for ends, may_be_there in ((typed.Refused(409, {"code": "name_taken", "message": "", "settled": False, "maybe_done": False}), False),
+                               (typed.NotRun("no_connection", ""), False), (typed.Unsure("lost_connection", ""), True)):
+        made = []
+        try:
+            make_empty_database(Client(ends), made)
+        except type(ends):
+            if bool(made) == may_be_there:
+                continue
+        return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--conformance", metavar="FOLDER", default=os.environ.get("CONFORMANCE", str(HERE.parents[2])))
@@ -90,6 +116,10 @@ def main():
     questions, problems = theirs + ours, problems + wrong
     if problems or not ours or not theirs:
         raise SystemExit(f"The questions can't be read: {problems[:3]}")
+
+    if not only_its_own():
+        print("conformance_target.py would remove a database that it never made, or leave one that it may have made.")
+        return 1
 
     def over_http(questions, mistake=""):
         with tempfile.TemporaryDirectory(prefix="hemolith-conformance-") as scratch:

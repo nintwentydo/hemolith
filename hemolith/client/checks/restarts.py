@@ -31,10 +31,10 @@ from real import Real, build as build_server  # noqa: E402
 PATIENT = {"tries": 8, "first_wait_ms": 300, "longest_wait_ms": 800, "total_ms": 25_000, "time_limit_ms": 4_000, "extra_wait_ms": 1_000, "threads": 1}
 # What the proxy does to the first copy.
 FAULTS = {"write": [Fault("cut_reply", 0), Fault("cut_reply", 0, reset=True), Fault("cut_reply", 40), Fault()], "manage": [Fault(), Fault("cut_reply", 0)]}
-# How long the server gets before it's killed, at most, in seconds. Making a database takes longer than a write.
-SOON = {"write": (0, 0.03, 0.4), "manage": (0.1, 1, 3)}
+# How long the server gets before it's killed, at most, in seconds. With `None`, it's killed as soon as it has answered.
+SOON = {"write": (0, 0.03, 0.4), "manage": (0.1, 0.5, None, None)}
 # Mistakes in stub_driver.py that this has to notice, and with what.
-CAUGHT_BY = {"new_id": "writes", "change_cut_is_refusal": "databases"}
+CAUGHT_BY = {"new_id": "writes", "change_cut_is_refusal": "databases", "change_again": "databases"}
 
 
 class Bench:
@@ -58,8 +58,13 @@ class Bench:
         """A client that goes straight to the server that's running now."""
         return typed.Typed(self.server.port, "ann", self.server.passwords["ann"], timeout=60)
 
-    def restart(self, wait, down):
-        time.sleep(wait)
+    def restart(self, tag, soon, down):
+        if soon is None:
+            until = time.monotonic() + 10
+            while not any(c.reply for c in self.proxy.copies_of(tag)) and time.monotonic() < until:
+                time.sleep(0.001)
+        else:
+            time.sleep(self.rng.random() * soon)
         self.server.stop(9)
         time.sleep(down)
         for left in reversed(range(50)):
@@ -76,10 +81,14 @@ class Bench:
     def ask(self, do, body, tag):
         """Asks one thing while the server is killed and started again, at a random moment."""
         self.proxy.plan(tag, [self.rng.choice(FAULTS[do])])
-        restarting = self.restarter.submit(self.restart, self.rng.random() * self.rng.choice(SOON[do]), self.rng.random() * 0.2)
+        restarting = self.restarter.submit(self.restart, tag, self.rng.choice(SOON[do]), self.rng.random() * 0.2)
         said = self.driver.ask(do, json.dumps(body))
         restarting.result()
-        self.copies[min(3, sum(c.reached for c in self.proxy.copies_of(tag)))] += 1
+        copies = self.proxy.copies_of(tag)
+        self.copies[min(3, sum(c.reached for c in copies))] += 1
+        # The client heard nothing back from the first one, so that may have happened, and a change has no ID to say it's the same one.
+        if do == "manage" and len(copies) > 1 and not copies[0].given:
+            self.problems.append(f"It sent a change {len(copies)} times, and nobody knew what became of the first one: {said}")
         return said
 
     def judge(self, said, times):
@@ -133,6 +142,8 @@ def run(name, program, command, seconds, seed):
             b.close()
         if name == "writes" and b.copies[2] + b.copies[3] < 3 and "--mistake" not in command:
             b.problems.append(f"Too few writes reached a second server, so this checks little: {dict(b.copies)}")
+        if name == "databases" and "--mistake" not in command:
+            b.problems += [f"No change was '{e}', so this checks little: {dict(b.endings)}" for e in ("unknown and there", "unknown and not there", "worked and there") if not b.endings[e]]
         return b.problems, b.endings, b.copies
 
 
@@ -147,6 +158,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hemolith-restarts-build-", dir=os.environ.get("CHECK_FOLDER")) as built, ThreadPoolExecutor(len(CAUGHT_BY)) as pool:
         program = Path(o.server).resolve() if o.server else build_server(into=built)
         if o.mistakes:
+            # Without a mistake it has to pass, or it would seem to notice every one.
+            clean = {scene: pool.submit(run, scene, program, STUB, o.seconds, o.seed) for scene in SCENES}
+            problems = [p for job in clean.values() for p in job.result()[0]]
+            if problems:
+                print(f"✗ With no mistake planted, it found {len(problems)} problems, such as {problems[0][:600]}")
+                return 1
+            print("✓ Nothing is wrong with no mistake planted", flush=True)
             jobs = {mistake: pool.submit(run, scene, program, [*STUB, "--mistake", mistake], o.seconds, o.seed) for mistake, scene in CAUGHT_BY.items()}
             missed = 0
             for mistake, job in jobs.items():

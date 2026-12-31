@@ -52,7 +52,11 @@ def make_empty_database(client, made):
     remove_databases(client, made)
     name = f"conformance_{os.getpid()}_{secrets.token_hex(6)}"
     made.append(name)       # First, because it may be there even if no answer comes.
-    manage(client, "create_database", database=name)
+    try:
+        manage(client, "create_database", database=name)
+    except (typed.Refused, typed.NotRun):
+        made.pop()          # This surely made nothing. If there's one of that name, it's somebody else's.
+        raise
     client.database = name
 
 

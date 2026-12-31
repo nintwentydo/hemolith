@@ -90,9 +90,9 @@ unshare --map-root-user --net sh -c 'ip link set lo up && exec python3 managing.
 
 ## How `restarts.py` works
 
-It kills the real server at a random moment while a request is on its way, and starts it again. A proxy loses many of the replies. So the client often has to ask the new server about a write that the old one finished, and that only works if the write's ID was saved with it.
+It kills the real server while a request is on its way, and starts it again. Mostly that's at a random moment. For about half of the new databases, it's right after the server has answered. A proxy loses many of the replies. So the client often has to ask the new server about a write that the old one finished, and that only works if the write's ID was saved with it.
 
-After each write, it counts the rows. After each `create_database`, it looks at the server's list. A write has to be there once if it worked, and not at all if it was refused. If nobody knows, sending the write again with the same ID has to settle it. A new database has no ID, so there the client may only say that nobody knows.
+After each write, it counts the rows. After each `create_database`, it looks at the server's list. A write has to be there once if it worked, and not at all if it was refused. If nobody knows, sending the write again with the same ID has to settle it. A new database has no ID, so if nothing came back, the client may only say that nobody knows. It must never send the change again.
 
 ## Asking `conformance/` questions of a server
 

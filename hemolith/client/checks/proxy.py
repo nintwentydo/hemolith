@@ -206,7 +206,8 @@ class Proxy:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                     # Its own thread is still reading it, so only a dup'd close would wait. Unblock that thread instead.
                     with self.lock:
-                        self.open_now[sock] = "reset"
+                        if sock in self.open_now:
+                            self.open_now[sock] = "reset"
                 sock.shutdown(socket.SHUT_RD if reset else socket.SHUT_RDWR)
             except OSError:
                 pass
@@ -324,9 +325,11 @@ class Proxy:
         except Exception as e:      # A mistake in the proxy has to fail the check, not look like a cut.
             self.problems.append(repr(e))
         finally:
+            # In this order, because close_idle takes a connection that's off the list for one that has ended. A client that sends
+            # something in between loses it, and no plan says so.
+            end(sock, reset)
             with self.lock:
                 self.open_now.pop(sock, None)
-            end(sock, reset)
 
     def read_a_few(self, sock, most):
         """Up to `most` bytes, or fewer if the client leaves. It gives back the first piece or so, which has the headers."""
