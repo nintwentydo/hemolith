@@ -13,8 +13,8 @@ while sorted.next()? { use(sorted.group(), sorted.key(), sorted.value()) }
 - **The order is the group, then the key's bytes.** One sorter can build several indexes at once: give each its own group.
 - **Entries with the same group and key stay in the order they were added.** So a broken unique rule shows up as two neighbours, and the second one is the row that broke it.
 - **Nothing is written if it all fits in memory.** Otherwise the file is as big as the entries, with 16 bytes more for each. Past 16 GB of entries, at 64 MB of memory, it needs that room twice.
-- **A crash leaves nothing behind.** The file's name is removed as soon as it's open, so the disk has its room back once the program ends. The path only has to be somewhere that can hold the file. A crash between those two steps can leave an empty file, and nothing here removes that.
-- **It never touches a file that it didn't make.** If something has the path already, the file gets a number after its name, as in `sort.1`.
+- **A crash leaves nothing behind.** The file's name is removed as soon as it's open, so the disk has its room back once the program ends. The path only has to be somewhere that can hold the file. A crash between those two steps can leave an empty file, and nothing here removes that. It's safe to delete an empty `sort` or `sort.1` yourself.
+- **It never touches a file that it didn't make.** If something has the path already, the file gets a number after its name, as in `sort.1`. It tries 100,000 names. If all of those are taken, it stops with `Exists`, and you have to clear some of them away first.
 - **A file that comes back wrong is an error**, `temporary_file_damaged`, and never a wrong order. `next` can say so at any point up to the end, so don't keep what you built until it has said there's no more.
 
 `Sorter` and `Sorted` hold an open file, so Blood won't compile code that forgets to end them. A `Sorter` ends with `finish` or `give_up`, and a `Sorted` with `close`. If `finish` fails, there's nothing left to end.

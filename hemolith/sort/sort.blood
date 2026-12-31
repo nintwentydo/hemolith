@@ -92,8 +92,8 @@ pub fn Sorter.open(path: str, memory: u64) -> Sorter needs { std.sys.Fs } fails 
     Sorter { file, memory, bytes: [], marks: [], runs: [], end: 0, longest: 0, count: 0 }
 }
 
-/// How many names to try for the temporary file.
-priv const MOST_NAMES: u64 = 100
+/// How many names to try for the temporary file. Only a crash at the wrong moment leaves one behind, so they can't run out by themselves.
+priv const MOST_NAMES: u64 = 100_000
 
 /// Adds an entry. After an error, all that's left is `give_up`.
 pub fn Sorter.add(mut s: Sorter, group: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {

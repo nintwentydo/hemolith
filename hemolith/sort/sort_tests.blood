@@ -1,12 +1,12 @@
 /// Checks the sort against a plain one in memory, on a file system that can go wrong at any point.
 namespace hemolith.sort
 
-/// Which read or write goes wrong, counting from 1. 0 is none.
+/// Which read or write goes wrong, counting from 1. 0 is none. The first `taken` names already have something there.
 @derive(Copy)
-priv struct Faults { priv read: u64 = 0, priv write: u64 = 0, priv flip: u64 = 0, priv short: u64 = 0, priv remove: u64 = 0, priv bit: u64 = 0 }
+priv struct Faults { priv taken: u64 = 0, priv read: u64 = 0, priv write: u64 = 0, priv flip: u64 = 0, priv short: u64 = 0, priv remove: u64 = 0, priv bit: u64 = 0 }
 
 @derive(Copy)
-priv struct Seen { priv reads: u64 = 0, priv writes: u64 = 0, priv removes: u64 = 0, priv opened: u64 = 0, priv closed: u64 = 0 }
+priv struct Seen { priv tries: u64 = 0, priv reads: u64 = 0, priv writes: u64 = 0, priv removes: u64 = 0, priv opened: u64 = 0, priv closed: u64 = 0 }
 
 priv shareable service Spoiler {
     fn set(f: Faults)
@@ -27,6 +27,7 @@ priv layer SpoilerState(): Spoiler {
     fn seen() -> Seen { std.sync.Shared.with_mutex(state) { mut s => s.seen } }
     fn count(more: Seen) -> Seen {
         std.sync.Shared.with_mutex(state) { mut s =>
+            s.seen.tries += more.tries
             s.seen.reads += more.reads
             s.seen.writes += more.writes
             s.seen.removes += more.removes
@@ -40,6 +41,7 @@ priv layer SpoilerState(): Spoiler {
 /// Files in memory that go wrong when a test says so.
 priv layer SpoiltFs: std.sys.Fs needs { std.sys.Fs, Spoiler } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if Spoiler.count(Seen { tries: 1 }).tries <= Spoiler.faults().taken { fail std.sys.io(.Exists, path) }
         let fd = std.sys.Fs.open(path, how)?
         let _ = Spoiler.count(Seen { opened: 1 })
         fd
@@ -106,10 +108,15 @@ priv fn plainly(all: [Entry]) -> Vec<u64> {
     order
 }
 
-priv fn sort_them(all: [Entry], memory: u64) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+/// A sorter that has all of these in it.
+priv fn filled(all: [Entry], memory: u64) -> Sorter needs { std.sys.Fs } fails { Error } {
     let s = Sorter.open("/tmp-sort", memory)?
     for e in all { s.add(e.group, e.key, e.value) catch { e => { s.give_up(); fail e } } }
-    let sorted = s.finish()?
+    s
+}
+
+priv fn sort_them(all: [Entry], memory: u64) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let sorted = filled(all, memory)?.finish()?
     defer sorted.close()
     let back: Vec<Entry> = []
     while sorted.next()? { back.push(Entry { group: sorted.group(), key: sorted.key().to_vec(), value: sorted.value().to_vec() }) }
@@ -158,18 +165,30 @@ test "sort: a file that's there already is somebody else's, and stays as it is" 
             // Its own file is gone, and nothing else is.
             assert std.sys.Fs.read("/tmp-sort")? == own && std.sys.Fs.exists("/tmp-sort.1")? && !std.sys.Fs.exists("/tmp-sort.2")?
         }
-        // So it is after an error, whether that's from the disk or because every name is taken.
+        // So it is after an error.
         Spoiler.set(Faults { write: 2 })
         assert (try sort_them(all, 1000)) is .Err(.DiskFull)
         Spoiler.set(Faults { remove: 1 })
         assert (try sort_them(all, 1000)) is .Err(.Disk { .. })
         assert std.sys.Fs.read("/tmp-sort")? == own
-        for n in 2u64..MOST_NAMES { std.sys.Fs.write("/tmp-sort.$n", [n.to_u8()])? }
+        // Crashes have left far more of them than there'll ever be.
+        for n in 2u64..1000 { std.sys.Fs.write("/tmp-sort.$n", [n.to_u8()])? }
         Spoiler.set(Faults {})
+        assert same(all, plainly(all), sort_them(all, 1000)?)
+        for n in 2u64..1000 { assert std.sys.Fs.read("/tmp-sort.$n")? == [n.to_u8()] }
+        assert std.sys.Fs.read("/tmp-sort")? == own && !std.sys.Fs.exists("/tmp-sort.1000")?
+    }
+}
+
+test "sort: it gives up when every name is taken, and not before" {
+    provide { std.sys.MemFs, SpoilerState, SpoiltFs } {
+        let r = std.rand.seeded(5)
+        let all = some(mut r, 300)
+        Spoiler.set(Faults { taken: MOST_NAMES - 1 })
+        assert same(all, plainly(all), sort_them(all, 1000)?)
+        Spoiler.set(Faults { taken: MOST_NAMES })
         assert (try sort_them(all, 1000)) is .Err(.Disk { kind: .Exists })
-        assert Spoiler.seen().opened == 0 && Spoiler.seen().removes == 0
-        for n in 2u64..MOST_NAMES { assert std.sys.Fs.read("/tmp-sort.$n")? == [n.to_u8()] }
-        assert std.sys.Fs.read("/tmp-sort")? == own
+        assert Spoiler.seen().tries == MOST_NAMES && Spoiler.seen().opened == 0 && Spoiler.seen().removes == 0
     }
 }
 
@@ -177,11 +196,24 @@ test "sort: two at once with the same path don't get in each other's way" {
     provide { std.sys.MemFs } {
         let r = std.rand.seeded(6)
         let (one, two) = (some(mut r, 200), some(mut r, 200))
-        let a = Sorter.open("/tmp-sort", 1000)?
-        defer a.give_up()
-        for e in one { a.add(e.group, e.key, e.value)? }
-        assert same(two, plainly(two), sort_them(two, 1000)?)
-        assert a.len() == 200 && !std.sys.Fs.exists("/tmp-sort")?
+        let a = filled(one, 1000)?
+        let b = filled(two, 1000) catch { e => { a.give_up(); fail e } }
+        // Neither could keep them all in memory, so both files are in use.
+        let both = a.runs.len() > 1 && b.runs.len() > 1
+        let a = a.finish() catch { e => { b.give_up(); fail e } }
+        defer a.close()
+        let b = b.finish()?
+        defer b.close()
+        assert both
+        let (from_one, from_two): (Vec<Entry>, Vec<Entry>) = ([], [])
+        for _ in 0u64..200 {
+            assert a.next()? && b.next()?
+            from_one.push(Entry { group: a.group(), key: a.key().to_vec(), value: a.value().to_vec() })
+            from_two.push(Entry { group: b.group(), key: b.key().to_vec(), value: b.value().to_vec() })
+        }
+        assert !a.next()? && !b.next()?
+        assert same(one, plainly(one), from_one) && same(two, plainly(two), from_two)
+        assert !std.sys.Fs.exists("/tmp-sort")? && !std.sys.Fs.exists("/tmp-sort.1")?
     }
 }
 
