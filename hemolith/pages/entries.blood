@@ -13,9 +13,9 @@ pub struct Entries {
     priv marks: Vec<Mark>,
     /// The branches above the leaf that the last entries came from.
     priv path: Vec<Step>,
-    /// The key nearest to the leaf that comes next, if there is one. It can be the empty key.
-    priv edge: Vec<u8>,
-    priv has_edge: bool,
+    /// The first and last keys of the page that was read last, whether or not they were asked for.
+    priv first: Vec<u8>,
+    priv last: Vec<u8>,
     priv end: Vec<u8>,
 }
 
@@ -26,7 +26,7 @@ priv struct Mark { at: u64, klen: u16, vlen: u16, long: bool }
 @derive(Copy)
 pub enum Value { Short { bytes: [u8] }, Long { value: LongValue } }
 
-pub fn Entries.new() -> Entries { Entries { bytes: [], n: 0, even: true, klen: 0, vlen: 0, marks: [], path: [], edge: [], has_edge: false, end: [] } }
+pub fn Entries.new() -> Entries { Entries { bytes: [], n: 0, even: true, klen: 0, vlen: 0, marks: [], path: [], first: [], last: [], end: [] } }
 
 pub fn Entries.len(e: Entries) -> u64 { e.n }
 

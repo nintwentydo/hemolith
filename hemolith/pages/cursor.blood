@@ -215,11 +215,12 @@ priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_
     while level > 0 {
         let step: Option<(Step, PageRef)> = .None
         if at.page == 0 {
-            if src.draft(at) is .Some(p) { step = aim_in(p, at, level, r, aim) }
+            if src.draft(at) is .Some(p) { step = aim_in(p, at, level, r, aim, mut got) }
         } else {
-            read(src.s, at) { p => step = aim_in(p, at, level, r, aim) }?
+            read(src.s, at) { p => step = aim_in(p, at, level, r, aim, mut got) }?
         }
         let .Some(s) = step else { fail damaged(src.name(at)) }
+        if !belongs(src, got, level)? { fail damaged(src.name(at)) }
         got.path.push(s.0)
         at = s.1
         level -= 1
@@ -233,33 +234,50 @@ priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_
         read(src.s, at) { p => keep_first(mut got, had, bytes); took = copy_part(p, r, aim, mut got) }?
     }
     let .Some(more) = took else { fail damaged(src.name(at)) }
-    // Each leaf has to carry on from the last. If not, a damaged branch has sent us somewhere else. If nothing before it was
-    // in the range, it still can't go back past where the range starts.
-    if !(aim is .Key) && got.n > had {
-        let near = got.key(had)
-        let ok = if got.has_edge {
-            let order = std.bytes.cmp(near, got.edge)
-            if r.back { order == .Less } else { order == .Greater }
-        } else if r.back { !r.ends || std.bytes.cmp(near, r.to) == .Less } else { std.bytes.cmp(near, r.from) != .Less }
-        if !ok { fail damaged(src.name(at)) }
-    }
-    // Only the first leaf can have nothing in the range and still have more after it.
-    if more && got.n > had && got.n < r.most { set_edge(mut got) } else { got.has_edge = false }
+    if !belongs(src, got, 0)? { fail damaged(src.name(at)) }
     more
 }
 
-priv fn set_edge(mut got: Entries) {
-    let edge = std.mem.take(mut got.edge)
-    edge.clear()
-    edge.push_bytes(got.key(got.n - 1))
-    got.edge = edge
-    got.has_edge = true
+/// Whether a page we've just come to is where the branches above it lead for its first and last keys. `level` is the page's.
+///
+/// **Every page that's read has to pass this, branches too.** Keys inside a page are in order, so if both ends belong there, all of them
+/// do. Then no page overlaps the next, no branch hides what's in the one after it, and whoever carries on from any key gets to the next one.
+/// Without it, a damaged tree could leave entries out, and nobody would know. What it can't notice is an entry in a page that the range
+/// doesn't lead to. Looking for that key alone wouldn't find it either.
+priv fn belongs<S: PageReader + std.Copy>(src: Source<S>, got: Entries, level: u8) -> bool needs { std.sys.Fs } fails { Error } {
+    let i = got.path.len()
+    let above = level
+    while i > 0 {
+        i -= 1
+        above += 1
+        let step = got.path[i]
+        let found: Option<bool> = .None
+        if step.at.page == 0 {
+            if src.draft(step.at) is .Some(p) { found = both_lead_to(p, above, step.index, got.first, got.last) }
+        } else {
+            read(src.s, step.at) { p => found = both_lead_to(p, above, step.index, got.first, got.last) }?
+        }
+        let .Some(fine) = found else { fail damaged(src.name(step.at)) }
+        if !fine { return false }
+        // This branch passed too, so anything between two of its keys belongs in it. Only at its ends could something still belong beside it.
+        if step.index > 0 && step.index + 1 < step.count { return true }
+    }
+    true
 }
 
 @inline
-priv fn aim_in<P: Raw>(p: P, at: PageRef, level: u8, r: Range, aim: Aim) -> Option<(Step, PageRef)> {
+priv fn both_lead_to<P: Raw>(p: P, level: u8, index: u64, first: [u8], last: [u8]) -> Option<bool> {
     let .Some(h) = head_of(p) else { return .None }
     if h.level != level { return .None }
+    let .Some(a) = seek(p, h, first) else { return .None }
+    let .Some(b) = seek(p, h, last) else { return .None }
+    .Some(a.child() == index && b.child() == index)
+}
+
+@inline
+priv fn aim_in<P: Raw>(p: P, at: PageRef, level: u8, r: Range, aim: Aim, mut got: Entries) -> Option<(Step, PageRef)> {
+    let .Some(h) = head_of(p) else { return .None }
+    if h.level != level || !take_ends(p, h, mut got) { return .None }
     let index = match aim {
         .First => 0,
         .Last => h.count - 1,
@@ -275,12 +293,20 @@ priv fn aim_in<P: Raw>(p: P, at: PageRef, level: u8, r: Range, aim: Aim) -> Opti
     .Some((Step { at, index, count: h.count, exact: false, below: false }, to))
 }
 
+/// Notes a page's first and last keys, for `belongs`.
+@inline
+priv fn take_ends<P: Raw>(p: P, h: Head, mut got: Entries) -> bool {
+    got.first.clear()
+    got.last.clear()
+    key_out(p, h, 0, mut got.first) && key_out(p, h, h.count - 1, mut got.last)
+}
+
 /// Copies the part of the range that's in a leaf, and says whether there may be more of it. `.None` if the leaf makes
 /// no sense, or can't be the one that comes next.
 @inline
 priv fn copy_part<P: Raw>(p: P, r: Range, aim: Aim, mut got: Entries) -> Option<bool> {
     let .Some(h) = head_of(p) else { return .None }
-    if h.level != 0 { return .None }
+    if h.level != 0 || !take_ends(p, h, mut got) { return .None }
     let from: u64 = 0
     let to = h.count
     if r.from.len() > 0 && (r.back || aim is .Key) {

@@ -394,6 +394,10 @@ pub fn RowBatch.has_room(b: RowBatch) -> bool {
     b.heads.is_empty() || b.heads.len() < b.most_rows && b.bytes.len() < b.most_bytes
 }
 
+/// The most items a layer can still add, so that it needn't get any more ready. The bytes can run out before that.
+@inline
+pub fn RowBatch.room(b: RowBatch) -> u64 { if b.has_room() { std.num.max(b.most_rows.saturating_sub(b.heads.len()), 1u64) } else { 0 } }
+
 /// Drops any bytes that don't belong to a finished row, so a read that had to start again is clean.
 @inline
 pub fn RowBatch.start_row(mut b: RowBatch) { b.bytes.truncate(b.end_of_last()) }
@@ -478,6 +482,10 @@ pub fn NumberBatch.reset(mut b: NumberBatch, most: u64) {
 
 @inline
 pub fn NumberBatch.has_room(b: NumberBatch) -> bool { b.numbers.is_empty() || b.numbers.len() < b.most }
+
+/// The most numbers a layer can still add, so that it needn't get any more ready.
+@inline
+pub fn NumberBatch.room(b: NumberBatch) -> u64 { if b.has_room() { std.num.max(b.most.saturating_sub(b.numbers.len()), 1u64) } else { 0 } }
 
 @inline
 pub fn NumberBatch.add(mut b: NumberBatch, number: u64) { b.numbers.push(number) }

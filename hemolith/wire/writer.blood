@@ -486,15 +486,19 @@ priv fn AnswerWriter.quoted(mut w: AnswerWriter) fails { Error } {
 
 /// `019b0000-0000-7000-8000-000000000001`, without the allocation that `id.text()` makes.
 priv fn push_uuid(mut out: std.bytes.Bytes, id: std.Uuid) {
-    out.push_hex(id.hi >> 32, 8, .Lower)
-    out.push_byte('-')
-    out.push_hex((id.hi >> 16) & 0xffff, 4, .Lower)
-    out.push_byte('-')
-    out.push_hex(id.hi & 0xffff, 4, .Lower)
-    out.push_byte('-')
-    out.push_hex(id.lo >> 48, 4, .Lower)
-    out.push_byte('-')
-    out.push_hex(id.lo & 0xffff_ffff_ffff, 12, .Lower)
+    let text: [u8; 36] = ['-'; 36]
+    put_hex(mut text, 0, id.hi >> 32, 8)
+    put_hex(mut text, 9, id.hi >> 16, 4)
+    put_hex(mut text, 14, id.hi, 4)
+    put_hex(mut text, 19, id.lo >> 48, 4)
+    put_hex(mut text, 24, id.lo, 12)
+    out.push_bytes(text)
+}
+
+/// The lowest `digits` hex digits of `n`, from `at`.
+@inline
+priv fn put_hex(mut text: [u8; 36], at: u64, n: u64, digits: u64) {
+    for i in 0..digits { text[at + i] = std.enc.hex_digit_lower((n >> ((digits - 1 - i) << 2)) & 15) }
 }
 
 /// A mistake in Hemolith, not in the request.
