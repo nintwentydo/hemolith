@@ -595,18 +595,20 @@ def endless(start, more):
 
 ENDLESS = {
     "rows": endless(SMALL[:SMALL.index("[2,null]")], b'[1,"12.50"],'),
-    "a text": endless(one_value("text", '"').split('"]]')[0], b"abc"),
+    "a text": endless(one_value("text", "").split("]]")[0] + '"', b"abc"),
     "spaces after the answer": endless(SMALL, b" "),
     "an unknown field": endless(SMALL[:-1].replace(',"complete":true', ',"new":['), b"[1],"),
     "an error message": (endless('{"error":{"code":"no","message":"', b"abc")[0].replace(b"200 OK", b"400 No"), endless("", b"abc")[1]),
     "headers": (CHUNKED[:-2], b"X-New: abc\r\n" * 300),
     "waits": (WAIT, WAIT * 150),
 }
-ENDLESS_LIMIT = 0.8     # How long each client gets, in seconds.
+GIVES_UP = ("headers", "waits")     # Both clients say that there are too many of these, long before their time is up.
+ENDLESS_LIMIT = 0.5     # How long each client gets, in seconds.
+A_LITTLE = 1.0          # How much longer it can take. It may still have to look through what came before that.
 
 
 class EndlessServer:
-    """Sends one of ENDLESS, for `select endless NAME`, as fast as the client takes it. After four seconds it gives up."""
+    """Sends one of ENDLESS, for `select endless NAME`, as fast as the client takes it. After 2.5 seconds it gives up."""
 
     def __init__(self):
         self.listener = socket.create_server(("127.0.0.1", 0), backlog=64)
@@ -619,7 +621,7 @@ class EndlessServer:
             threading.Thread(target=self.serve, args=(sock,), daemon=True).start()
 
     def serve(self, sock):
-        until = time.monotonic() + 4
+        until = time.monotonic() + 2.5
         try:
             with sock:
                 held = b""
@@ -642,13 +644,14 @@ class EndlessServer:
 def check_endless(command, folder):
     """A server that never stops sending can't keep a client past its time limit."""
     server, failures, count = EndlessServer(), [], Counter()
-    both = Both(server.port, "x", command, folder, total_ms=int(ENDLESS_LIMIT * 1000), time_limit_ms=500, extra_wait_ms=300, threads=1)
+    both = Both(server.port, "x", command, folder, total_ms=int(ENDLESS_LIMIT * 1000), time_limit_ms=300, extra_wait_ms=200, threads=1)
     both.python.timeout = ENDLESS_LIMIT
     for kind in ENDLESS:
         body = json.dumps({"database": "shop", "query": f"select endless {kind}"})
         for do in ("read", "read_each", "write"):
             for who in ("Python", "Blood"):
-                if who == "Python" and do == "read_each":
+                # Each failure takes three goes, so five are enough to say.
+                if who == "Python" and do == "read_each" or sum(f.startswith(who) for f in failures) >= 5:
                     continue
                 count[f"replies that never end ({who})"] += 1
                 # The machine can freeze for longer than this, so only the quickest of three has to be in time.
@@ -662,13 +665,74 @@ def check_endless(command, folder):
                     if not matches(found, None, do == "write"):
                         failures.append(f"{who}: a {do} should have no answer when it gets {kind} without an end, and it gave {str(found)[:300]}")
                     quickest = min(quickest, time.monotonic() - started)
-                    if quickest < ENDLESS_LIMIT + 0.5:
+                    # The Blood client only holds so much of an answer, and says when that's why it stopped.
+                    if quickest < ENDLESS_LIMIT * 0.9 and kind not in GIVES_UP and getattr(found, "code", "") != "answer_too_big":
+                        failures.append(f"{who}: a {do} stopped after {quickest:.1f} s when it got {kind} without an end, so this checks nothing: {str(found)[:300]}")
+                    if quickest < ENDLESS_LIMIT + A_LITTLE:
                         break
                 else:
                     failures.append(f"{who}: a {do} went on for {quickest:.1f} s when it got {kind} without an end, and its limit is {ENDLESS_LIMIT} s")
     both.close()
-    failures += [f"The server never sent endless {kind}" for kind in ENDLESS if not server.sent[kind]]
     return failures + both.failures, count
+
+
+class EarlyServer:
+    """Refuses a big request half a second after its first bytes. Then it neither reads nor closes."""
+
+    def __init__(self, named):
+        self.named, self.held = named, []
+        self.listener = socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            sock, _ = self.listener.accept()
+            self.held.append(sock)
+            threading.Thread(target=self.serve, args=(sock,), daemon=True).start()
+
+    def serve(self, sock):
+        try:
+            name = re.search(rb"(?i)hemolith-request: *([^\r\n]*)", sock.recv(65_536))
+            if name is None:
+                return
+            time.sleep(0.5)
+            sock.sendall(reply('{"error":{"code":"body_too_big","message":"No.","settled":true,"maybe_done":false}}', 413, *[b"Hemolith-Request: " + name[1]] * self.named))
+        except OSError:
+            pass
+
+
+def check_early(command, folder):
+    """A refusal can come while the client is still sending, and the server may never read the rest."""
+    failures, count, total = [], Counter(), 6.0
+    for named in (True, False):
+        server = EarlyServer(named)
+        both = Both(server.port, "x", command, folder, total_ms=int(total * 1000), time_limit_ms=5_000, extra_wait_ms=900, threads=1)
+        both.python.timeout = total
+        for do in ("read", "write") if named else ("write",):
+            body = json.dumps({"database": "shop", "query": "select echo", "parameters": {"p": "x" * 8_000_000}})
+            for who in ("Python", "Blood"):
+                count[f"refusals before the end of a request ({who})"] += 1
+                quickest = math.inf
+                for _ in range(3):
+                    started = time.monotonic()
+                    try:
+                        found = both.python.whole(body.encode(), writes=do == "write") if who == "Python" else both.blood.ask(do, body)
+                    except (typed.Unsure, typed.NotRun, typed.Refused) as e:
+                        found = e
+                    quickest = min(quickest, time.monotonic() - started)
+                    # Without a name, it says nothing about this write. The server never had all of it, so it can't have happened either.
+                    if matches(found, "body_too_big", do == "write") != named or isinstance(found, typed.Whole):
+                        failures.append(f"{who}: a {do} got an early refusal {'with' if named else 'without'} its name, and made this of it: {str(found)[:300]}")
+                    if quickest < 4:
+                        break
+                else:
+                    failures.append(f"{who}: a {do} went on for {quickest:.1f} s after an early refusal")
+        both.close()
+        failures += both.failures
+        for sock in server.held:
+            sock.close()
+    return failures, count
 
 
 def check_short_total(both, command, folder):
@@ -720,9 +784,10 @@ def check(stand_in, command, folder, only=None, seed=1):
             failures += both.failures
             count += both.count
     if only in (None, "endless"):
-        found, checked = check_endless(command, folder)
-        failures += found
-        count += checked
+        for part in (check_endless, check_early):
+            found, checked = part(command, folder)
+            failures += found
+            count += checked
     if only not in ("values", "shapes", "endless"):
         both, unclear = check_odd_answers(command, folder, None if only == "odd" else only)
         failures += both.failures
@@ -736,7 +801,7 @@ def check(stand_in, command, folder, only=None, seed=1):
 
 # Mistakes in stub_driver.py, and which part has to notice each.
 CAUGHT_BY = {"rounds": "values", "loses_places": "values", "empty_is_missing": "values", "sorts_json": "values", "short_answer": "odd", "ignores_http_end": "odd",
-             "reads_a_change": "odd", "trusts_nameless": "odd", "ignores_time": "endless"}
+             "reads_a_change": "odd", "trusts_nameless": "odd", "forgets_time": "endless", "deaf_while_sending": "endless"}
 
 
 def main():

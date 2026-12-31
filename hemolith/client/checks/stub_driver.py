@@ -41,6 +41,8 @@ MISTAKES = {
     "loses_rows_before": "says that no rows were given when some were",
     "rows_again": "tries again after it gave some rows, and gives them twice",
     "keeps_half_sent": "uses a connection again after sending part of a request",
+    "forgets_time": "only looks at the time when there's nothing to read",
+    "deaf_while_sending": "doesn't notice a reply until it has sent everything",
     "trusts_nameless": "takes a reply to a write that doesn't say which request it's for",
     "other_id_worked": "gives another ID with a write that worked",
     "ignores_http_end": "takes a whole answer from HTTP that stopped too soon",
@@ -95,6 +97,8 @@ class Stub:
         made.needs_name = self.mistake != "trusts_nameless"
         made.checks_http_end = self.mistake != "ignores_http_end"
         made.checks_change = self.mistake != "reads_a_change"
+        made.watches_time = self.mistake != "forgets_time"
+        made.listens_as_it_sends = self.mistake != "deaf_while_sending"
         if self.mistake == "leftovers":
             made.checks_reply = False       # Otherwise that catches it, and nobody would see the mistake.
         return made

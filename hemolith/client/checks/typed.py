@@ -542,6 +542,7 @@ class Scanner:
             self.at = SPACE.match(self.text, self.at).end()
             if self.at < len(self.text):
                 raise Bad("there's more after the end")
+            self.text, self.at = "", 0
             if not self.more():
                 return
 
@@ -693,6 +694,7 @@ class Connection:
 
     def __init__(self, host, port, until):
         self.until, self.held, self.usable, self.last_piece = until, b"", False, b""
+        self.listens = self.watches_time = True
         try:
             self.socket = socket.create_connection((host, port), timeout=self.left(NotRun))
             self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -713,11 +715,17 @@ class Connection:
         """How many bytes went, and what stopped it."""
         sent = 0
         try:
+            self.socket.setblocking(False)
             while sent < len(data):
-                if sent and select.select([self.socket], [], [], 0)[0]:
+                # The server can answer and stop reading, so it has to notice a reply while it waits for room to send.
+                answered, has_room, _ = select.select([self.socket] if sent and self.listens else [], [self.socket], [], self.left(NotRun))
+                if answered:
                     return sent, "the server answered, or left, before it had all of it"
-                self.socket.settimeout(self.left(NotRun))
-                sent += self.socket.send(memoryview(data)[sent:sent + PIECE])
+                if has_room:
+                    try:
+                        sent += self.socket.send(memoryview(data)[sent:sent + PIECE])
+                    except BlockingIOError:
+                        pass
         except (OSError, NotRun) as e:
             return sent, e
         return sent, None
@@ -725,7 +733,7 @@ class Connection:
     def receive(self):
         """The next bytes, or nothing at the end."""
         try:
-            self.socket.settimeout(self.left())
+            self.socket.settimeout(self.left() if self.watches_time else max(0.01, self.until - time.monotonic()))
             self.last_piece = self.socket.recv(PIECE)
             return self.last_piece
         except TimeoutError:
@@ -824,6 +832,8 @@ class Typed(small.Client):
     needs_name = True
     checks_http_end = True
     checks_change = True
+    listens_as_it_sends = True
+    watches_time = True
 
     def __init__(self, port, name, password, timeout=15, host="127.0.0.1", database="shop"):
         super().__init__(port, name, password, timeout)
@@ -855,7 +865,9 @@ class Typed(small.Client):
                 held.until = until
                 return held
             held.close()
-        return Connection(self.host, self.port, until)
+        made = Connection(self.host, self.port, until)
+        made.listens, made.watches_time = self.listens_as_it_sends, self.watches_time
+        return made
 
     def close(self):
         super().close()

@@ -16,7 +16,7 @@ Each builds the stand-in and the Blood driver, which takes about a minute, and e
 | Script | What it checks | Time |
 | --- | --- | --- |
 | `histories.py` | A write never happens twice, and the client never says that a write failed when it may have worked. | 7 minutes |
-| `same_answers.py` | Every value comes back exactly as it was sent, and the Blood and Python clients agree. It also sends replies that are wrong, or that never end. | 2 minutes |
+| `same_answers.py` | Every value comes back exactly as it was sent, and the Blood and Python clients agree. It also sends replies that are wrong, that never end, or that come too early. | 2 minutes |
 | `conformance_check.py` | The questions in `conformance/` give the same results over HTTP as without it. | 2 minutes |
 | `readme.py` | The examples on this page work. | 2 minutes |
 | `speed.py` | How much time each client adds. It checks nothing. | 1 minute |
