@@ -242,7 +242,7 @@ MISTAKES = [
      (LAYER, "start_change(mut d[0])?; delete_rows(here, plan, mut d[0], table, numbers, most, cutoff, mut cleared, mut pointed_from)? } }\n",
       "start_change(mut d[0])?; match (try delete_rows(here, plan, mut d[0], table, numbers, most, cutoff, mut cleared, mut pointed_from)) { .Ok(n) => n, .Err(.Stopped | .OutOfTime) => 0, .Err(e) => fail e } } }\n")),
     ("a begin that gives up leaves its request open", ROWS,
-     (LAYER, "        d.unsure.push_linear(w.give_up(m.s.inner, ()))\n        fail why\n    }\n    match", "        d.trees.write.push_linear(w)\n        d.phase = .Open\n        fail why\n    }\n    match")),
+     (LAYER, "                    d.unsure.push_linear(w.give_up(m.s.inner, ()))\n                    fail why\n", "                    d.trees.write.push_linear(w)\n                    d.phase = .Open\n                    fail why\n")),
 
     # Calls in the wrong order
     ("a request that failed can carry on", ROWS, (LAYER, "        .Failed => fail refused(\"must_undo\", 0),\n", "        .Failed => {},\n")),
