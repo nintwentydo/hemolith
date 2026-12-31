@@ -28,20 +28,60 @@ pub enum Room {
 }
 
 /// Waits for its turn, then starts a write from the newest state, even if that isn't safe yet.
+///
+/// If writes come faster than the disk can take them, this waits a little longer, so that the disk can keep up.
 pub fn Session.begin(s: Session) -> Write fails { Error } {
-    s.store.turn.acquire(1)
-    if s.store.is_stopped() { s.store.turn.release(1); fail Error.Stopped }
+    while !(s.take_turn(A_WHILE)?) {}
     s.begin_in_turn()
 }
 
-/// `begin`, for as long as `wait` and no longer. `.None` means that its turn didn't come in time, and leaves nothing behind.
+/// `begin`, but it gives up after about `wait`. `.None` means that its turn didn't come in time, and leaves nothing behind.
 ///
 /// There's no queue, so nobody loses their place by giving up and asking again. With a `wait` of nothing, it tries once.
+///
+/// While writes come faster than the disk can take them, this can take a good deal longer than `wait`. It counts the time that it's held back,
+/// but not the time that it then waits for the turn again. With 50 ms that comes to about 325 ms at worst, and it grows with the square of
+/// `wait`. So to give up on time, ask for a little at a time and look at the clock in between.
 pub fn Session.begin_within(s: Session, wait: std.time.Duration) -> Option<Write> fails { Error } {
-    let got = s.store.turn.acquire_timeout(1, wait)
-    // Whoever has the turn might be stuck behind the disk, so somebody who's still waiting is told too.
-    if s.store.is_stopped() { if got { s.store.turn.release(1) }; fail Error.Stopped }
-    if got { .Some(s.begin_in_turn()) } else { .None }
+    if s.take_turn(std.num.max(wait.ns, 0).to_u64())? { .Some(s.begin_in_turn()) } else { .None }
+}
+
+priv const MS: u64 = 1_000_000
+/// For `begin`, which waits for as long as it takes, an hour at a time.
+priv const A_WHILE: u64 = 3_600_000 * MS
+/// How long a write that's held back sleeps before it looks again.
+priv const NAP: u64 = 5 * MS
+/// How long a write waits for a tidy-up that should be running and isn't. Then something's wrong with whoever calls `upkeep`.
+priv const OVERDUE: u64 = 1000 * MS
+
+/// Waits for the turn, for about `wait` nanoseconds, and says whether it got it.
+///
+/// While the data file is too far behind, it waits **without** the turn. So nobody waits behind this one, and it can still give up in time.
+/// It never refuses a write, not even on a full disk: it only waits while a tidy-up is running, or for `OVERDUE` if none is.
+priv fn Session.take_turn(s: Session, wait: u64) -> bool fails { Error } {
+    let left = wait
+    let idle: u64 = 0
+    loop {
+        // Nothing here can tell the time, so what this takes isn't counted. See `begin_within`.
+        let got = s.store.turn.acquire_timeout(1, std.time.nanos(left))
+        // Whoever has the turn might be stuck behind the disk, so somebody who's still waiting is told too.
+        if s.store.is_stopped() { if got { s.store.turn.release(1) }; fail Error.Stopped }
+        if !got { return false }
+        if idle >= OVERDUE || !s.is_behind() { s.waited.store(0, .Relaxed); return true }
+        s.store.with_desk { mut d => d.held_back += 1 }
+        s.store.turn.release(1)
+        while idle < OVERDUE {
+            if left == 0 { return false }
+            let nap = std.num.min(left, NAP)
+            let _ = s.store.never.acquire_timeout(1, std.time.nanos(nap))
+            left -= nap
+            let _ = s.waited.fetch_add(nap, .Relaxed)
+            if s.store.is_stopped() { fail Error.Stopped }
+            if !s.is_behind() { break }
+            if !s.store.with_desk({ mut d => d.pace.is_running }) { idle += nap }
+        }
+        if idle >= OVERDUE { s.store.with_desk { mut d => d.pace.is_overdue = true }; continue }
+    }
 }
 
 fn Session.begin_in_turn(s: Session) -> Write {
