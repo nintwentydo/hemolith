@@ -18,6 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from over_http import NOT_YET
 from real import WORKSPACE, build
 
 sys.path.insert(0, str(WORKSPACE))
@@ -38,9 +39,9 @@ DIFFERENT = {
                                                                        "means JSON says so with {\"json\": …}. So it needs two."),
 }
 
-# How many questions in each file need something that the server doesn't have yet, which is a text index so far. It has to refuse every one of
-# them with a code in `over_http.NOT_YET`. Once it can do them, this fails until the numbers are gone.
-NOT_YET = {"17-search": 42, "18-vectors": 1}
+# The server can't make a text index yet, so it has to refuse each question that makes one, in just the way that `over_http.NOT_YET` says. These
+# are the ones that it can answer all the same. Once it can make a text index, this fails until `not_yet` is gone.
+ANSWERED = set()
 
 
 class Pairs(conformance.run.Expected):
@@ -70,15 +71,25 @@ def ask_here(program, name):
         return conformance.run.main(["--file", name, "--target", target, "--codes", str(codes), "--timeout", "120"])
 
 
+def not_yet(name):
+    """The questions in a file that the server can't do yet."""
+    asked = re.findall(r"^=== (.+)\n((?:(?!=== ).*\n?)*)", (WORKSPACE / f"conformance/questions/{name}.txt").read_text(), re.M)
+    return {title for title, rest in asked if any(needs.search(rest[rest.find("\n---"):]) for needs in NOT_YET.values())} - ANSWERED
+
+
 def marks(name, said):
     """How a file went, from what the runner said."""
     count = re.search(r"^(\d+) passed, (\d+) failed(?:, (\d+) not built)?", said, re.M)
     if not count:
         return collections.Counter(broken=1)
     found = collections.Counter(passed=int(count[1]), failed=int(count[2]), not_yet=int(count[3] or 0))
-    if found["not_yet"] != NOT_YET.get(name, 0):
+    refused, wanted = set(re.findall(r"^– (.+): not built$", said, re.M)), not_yet(name)
+    if len(refused) != found["not_yet"]:
+        return collections.Counter(broken=1)
+    for title in sorted(refused ^ wanted):
         found.update(failed=1)
-        print(f"✗ {name}\n    The server says it can't do {found['not_yet']} of these questions yet, and NOT_YET in questions.py says {NOT_YET.get(name, 0)}.")
+        print(f"✗ {title}\n    " + ("The server says that it can't do this yet, and it should." if title in refused else
+                                    "This makes a text index, and the server didn't say that it can't. Look again at ANSWERED and not_yet in questions.py."))
     for title, (how, why) in DIFFERENT.items():
         if f"=== {title}\n" not in (WORKSPACE / f"conformance/questions/{name}.txt").read_text():
             continue

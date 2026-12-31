@@ -409,9 +409,11 @@ def main(args=None):
     target = Program(options.target or REFERENCE, options.timeout)
     shuffle = random.Random(options.shuffle) if options.shuffle is not None else None
     results = ask_all(chosen, target, codes, shuffle)
-    for _, _, text in results:
+    for q, outcome, text in results:
         if text:
             print(text)
+        if outcome == "not built":
+            print(f"– {q.title}: not built")
     count = Counter(outcome for _, outcome, _ in results)
     print(f"{count['passed']} passed, {count['failed']} failed"
           + (f", {count['not built']} not built" if count["not built"] else ""))

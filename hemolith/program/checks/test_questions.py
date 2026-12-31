@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import over_http
 import questions
 from real import WORKSPACE
 
@@ -185,17 +186,28 @@ class Files(unittest.TestCase):
         self.assertEqual(self.main({}, "--file", "no such file")[0], 1)
         self.assertEqual(self.main({"17-structure": "0 passed, 0 failed\n"}, "--file", "17-str")[0], 1)
 
-    def test_what_the_server_cannot_do_yet_has_to_be_exactly_what_the_list_says(self):
-        """One question too few means that the server can do it by now, or got something else wrong. One too many is another gap."""
-        with mock.patch.object(questions, "NOT_YET", {"17-structure": 3}):
-            for said, code in (("9 passed, 0 failed, 3 not built\n", 0), ("9 passed, 0 failed, 2 not built\n", 1), ("9 passed, 0 failed, 4 not built\n", 1),
-                               ("12 passed, 0 failed\n", 1), ("9 passed, 1 failed, 3 not built\n", 1), ("0 passed, 0 failed, 3 not built\n", 1)):
-                with self.subTest(said):
-                    got, out = self.main({"17-structure": said}, "--file", "17-str")
-                    self.assertEqual(got, code, out)
-            self.assertIn("NOT_YET in questions.py says 3", self.main({"17-structure": "12 passed, 0 failed\n"}, "--file", "17-str")[1])
-        with mock.patch.object(questions, "NOT_YET", {}):
-            self.assertEqual(self.main({"17-structure": "9 passed, 0 failed, 1 not built\n"}, "--file", "17-str")[0], 1)
+    def test_what_the_server_cannot_do_yet_has_to_be_exactly_those_questions(self):
+        """One too few means that the server can do it by now, or got something else wrong. One too many is another gap."""
+        def said(*titles):
+            return "".join(f"– {title}: not built\n" for title in titles) + "9 passed, 0 failed" + (f", {len(titles)} not built\n" if titles else "\n")
+        with mock.patch.object(questions, "not_yet", lambda name: {"One", "Two: more"}):
+            self.assertEqual(self.main({"17-structure": said("One", "Two: more")}, "--file", "17-str")[0], 0)
+            for titles in ((), ("One",), ("One", "Three"), ("One", "Two: more", "Three"), ("One", "One")):
+                with self.subTest(titles):
+                    self.assertEqual(self.main({"17-structure": said(*titles)}, "--file", "17-str")[0], 1)
+            self.assertIn("✗ Two: more\n    This makes a text index, and", self.main({"17-structure": said("One")}, "--file", "17-str")[1])
+            for wrong in (said("One", "Two: more").replace("0 failed", "1 failed"), said("One", "Two: more").replace("2 not built", "3 not built"), said("One", "Two: more").replace(", 2 not built", "")):
+                with self.subTest(wrong):
+                    self.assertEqual(self.main({"17-structure": wrong}, "--file", "17-str")[0], 1)
+        self.assertEqual(self.main({"17-structure": said("One")}, "--file", "17-str")[0], 1)
+
+    def test_the_questions_it_cannot_do_are_the_ones_that_make_a_text_index(self):
+        found = questions.not_yet("18-vectors")
+        self.assertIn("Words and distance in one order", found)
+        self.assertNotIn("Each measure puts the same rows in another order", found)
+        self.assertEqual(questions.not_yet("01-design"), set())
+        with mock.patch.object(questions, "ANSWERED", {"Words and distance in one order"}):
+            self.assertEqual(questions.not_yet("18-vectors"), found - {"Words and distance in one order"})
 
     def test_the_runner_gets_hemoliths_own_list(self):
         """The codes go to it in a copy, so the list has to go with them."""
@@ -207,6 +219,42 @@ class Files(unittest.TestCase):
             questions.ask_here("x", "17-structure")
         self.assertIn("17-structure.txt", read[0].every)
         self.assertEqual(read[0].meanings("overflow"), ("bad_value",))
+
+
+class Asking(unittest.TestCase):
+    """What the server is sent, and what the runner hears of its refusals."""
+
+    def target(self, *replies):
+        """An adapter for a server that has these answers ready, and a list of what it's sent."""
+        sent, left = [], list(replies)
+
+        class Client:
+            def send(self, body):
+                sent.append(json.loads(body))
+                return left.pop(0)
+        with mock.patch.object(over_http, "Databases", lambda server: None):
+            target = over_http.Target(mock.Mock(client=lambda timeout: Client()))
+        target.schema = over_http.add_tables(over_http.Schema(), "create table Spot (a vector(2), b vector(2) optional, j json optional, body text optional)")
+        return target, sent
+
+    def test_only_a_list_becomes_a_vector(self):
+        target, sent = self.target(*[(200, '{"changed":1,"complete":true}')] * 4)
+        for given, wanted in (({"a": [1, 2], "b": None}, {"a": "[1, 2]", "b": None}), ({"a": [1, 2], "b": "[3,4]"}, {"a": "[1, 2]", "b": "[3,4]"}),
+                              ({"a": "[1,2]", "b": [3, 4.5]}, {"a": "[1,2]", "b": "[3, 4.5]"})):
+            target.ask("insert into Spot set a = $a, b = $b", given)
+            self.assertEqual(sent[-1]["parameters"], wanted)
+        target.ask("insert into Spot set a = $a, j = $j", {"a": [1, 2], "j": [3, 4]})
+        self.assertEqual(sent[-1]["parameters"], {"a": "[1, 2]", "j": {"json": [3, 4]}})
+
+    def test_only_a_request_that_makes_a_text_index_can_be_marked(self):
+        makes, asks = "create  text\nindex on Spot (body)", "select distance(a, '[1, 2]') as d from Spot"
+        for text, theirs, wanted in ((makes, "no_text_indexes", "not_built"), (makes, "no_text_index", "no_text_index"), (makes, "not_built", "not_built, says the server"),
+                                     (asks, "no_text_indexes", "no_text_indexes"), (asks, "not_built", "not_built, says the server")):
+            with self.subTest(text, theirs=theirs):
+                target, _ = self.target((400, json.dumps({"error": {"code": theirs, "message": "No."}})))
+                with self.assertRaises(over_http.Refused) as raised:
+                    target.ask(text, None)
+                self.assertEqual(over_http.refusal(raised.exception), {"error": {"code": wanted, "message": "No."}})
 
 
 if __name__ == "__main__":

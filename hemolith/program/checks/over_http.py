@@ -31,8 +31,9 @@ from conformance.reference import text as t  # noqa: E402
 from conformance.reference.errors import Refused as NotAllowed  # noqa: E402
 from conformance.reference.schema import Schema  # noqa: E402
 
-# What the server says about a question that needs something it doesn't have yet. `questions.py` says how many of those there are.
-NOT_YET = {"no_text_indexes"}
+# What the server says to a request that needs something it doesn't have yet, and which requests those are. Nothing else can get that code, so
+# there it's a wrong answer like any other. `questions.py` says which questions they're in.
+NOT_YET = {"no_text_indexes": re.compile(r"\bcreate\s+text\s+index\b", re.I)}
 READY = 3  # databases made ahead, because making one is slow on a busy disk
 
 
@@ -125,7 +126,9 @@ class Target:
         status, got = self.client.send(json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass"))
         answer = json.loads(got)
         if "error" in answer:
-            raise Refused(status, answer["error"])
+            e = Refused(status, answer["error"])
+            e.is_not_yet = e.code in NOT_YET and bool(NOT_YET[e.code].search(text))
+            raise e
         if answer.pop("complete", None) is not True:
             raise ValueError(f"an answer without its end: {got[:300]}")
         return answer
@@ -181,7 +184,7 @@ class Target:
         rows = {name for name, value in params.items() if is_row(value)}
         json_ones = rows & self.set_into_json(text, params) if rows else ()
         vectors = self.meet_a_vector(text) if any(isinstance(value, list) for value in params.values()) else ()
-        answer = self.ask_server(text, {name: {"json": value} if name in json_ones else json.dumps(value) if name in vectors else untyped(value)
+        answer = self.ask_server(text, {name: {"json": value} if name in json_ones else json.dumps(value) if name in vectors and isinstance(value, list) else untyped(value)
                                         for name, value in params.items()})
         try:
             self.schema = add_tables(self.schema.copy(), text, changes=True)
@@ -277,7 +280,9 @@ def points_at(field):
 
 
 def refusal(e):
-    error = {"code": "not_built" if e.code in NOT_YET else e.code, "message": e.error.get("message", "")}
+    # `not_built` is the runner's own word, so a server that says it is wrong.
+    code = "not_built" if getattr(e, "is_not_yet", False) else "not_built, says the server" if e.code == "not_built" else e.code
+    error = {"code": code, "message": e.error.get("message", "")}
     if "position" in e.error:
         error |= {"line": e.error["position"]["line"], "column": e.error["position"]["column"]}
     if "blockers" in e.error.get("details", {}):
