@@ -192,3 +192,84 @@ test "reads: row number 0 has no links, not even from rows whose reference is mi
         }
     }
 }
+
+/// Reads every link of row 1 of `table`, with room for this many at a time. Gives how many good ones came before the error, or `.None` if
+/// something was wrong or missing and there was no error.
+priv fn links_before_the_error(index: u32, table: u32, room: u64) -> Option<u64> needs { hemolith.run.Rows } {
+    let numbers = hemolith.run.NumberBatch.new()
+    let seen: u64 = 0
+    loop {
+        numbers.reset(room)
+        match (try hemolith.run.Rows.links(index, hemolith.run.RowAt { table, number: 1 }, if seen == 0 { .None } else { .Some(seen) }, mut numbers)) {
+            .Ok(more) => {
+                for n in numbers.numbers() { seen += 1; if n != seen { return .None } }
+                if !more || numbers.len() == 0 { return .None }
+            },
+            .Err(e) => return if e == fault("damaged_entry", links_tree(index)) { .Some(seen) } else { .None },
+        }
+    }
+}
+
+test "reads: a link whose key is damaged is an error, wherever the batch before it ended" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // One tree for one target table, one for several, and one that has both ends of a link.
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None), new_table("Q", [int_field("n")], [], .None),
+            new_table("C", [ref_field("one", ["P"], .Restrict), ref_field("either", ["P", "Q"], .Restrict)], [], .None),
+            new_table("L", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.Between { a: "a", b: "b" })),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let last: u64 = 20
+        let (p, trees) = {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 1u64..=2 { let _ = put_row(schema, "P", i, [])? }
+                for i in 1..=last { let _ = put_row(schema, "C", 100 + i, [("one", ref_to(p, 1)), ("either", ref_to(p, 1))])? }
+                for i in 1..=last { let _ = put_row(schema, "L", 200 + i, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))])? }
+                save_it()?
+            }
+            (p, [(index_of(schema, "C", "one"), false), (index_of(schema, "C", "either"), true), (index_of(schema, "L", "a"), false)])
+        }
+        for (index, several) in trees {
+            let target: Vec<u8> = []
+            push_target(mut target, several, p, 1)
+            for n in 1..=last {
+                let own = target.clone()
+                own.push_u64_be(n)
+                // Each link in turn moves to just after the one before it, and then to just after where it was. All the others are fine.
+                let ends: Vec<Vec<u8>> = [after_key(n - 1), after_key(n)]
+                if n == 1 { for end in [Vec.new<u8>(), Vec.filled<u8>(7, 0), number_key(0).to_vec()] { ends.push(end.clone()) } }
+                if n == last { for number in [MOST_ROWS + 1, std.u64.MAX] { ends.push(number_key(number).to_vec()) } }
+                let value = saved_at(s, links_tree(index), own)?
+                for end in ends {
+                    let key = target.clone()
+                    key.push_bytes(end)
+                    meddle(s, links_tree(index), own, .None)?
+                    meddle(s, links_tree(index), key, .Some(value.clone()))?
+                    {
+                        let m = s.start()?
+                        defer m.close()
+                        provide { Tables.Stored(m) } {
+                            for room in [1u64, 2, 3, last - 1, last, last + 1, 1000] {
+                                let good = links_before_the_error(index, p, room)
+                                // With room for one at a time, it gets to the last good one first.
+                                assert good is .Some(seen) && seen < n && (room > 1 || seen == n - 1)
+                            }
+                        }
+                    }
+                    meddle(s, links_tree(index), key, .None)?
+                    meddle(s, links_tree(index), own, .Some(value.clone()))?
+                }
+            }
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } { assert [x.0 for x in links_by(3, index, p, 1)?] == [i for i in 1..=last] }
+        }
+    }
+}
