@@ -148,13 +148,10 @@ test "hints: a request whose client has gone is made or not, and says which" {
                     assert end.told == (end.code == "client_left")
                     assert end.code == "ok" || end.code == "client_left"
                     assert seen(o, who, t) == (if end.code == "ok" { after } else { before })
-                    // Whoever hears that it was stopped can be sure that this try changed nothing.
-                    assert !end.maybe
+                    // Whoever hears that it was stopped can be sure that this try changed nothing. And it hears that at once: with a real reason,
+                    // nothing starts again first.
+                    assert !end.maybe && end.slept == 0
                     if end.code == "client_left" { stopped += 1 }
-                    else if !t.look.is_empty() {
-                        // It was on its way to be saved, so the hint came too late.
-                        assert end.slept == 0
-                    }
                     if end.code == "client_left" && t.has_id {
                         // Being stopped is never the reply to a write, so the same ID still works, and once.
                         for _ in 0..2 { assert end_of(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints {}).answer == calm.answer }
