@@ -760,8 +760,10 @@ def check_killed(server, export, rng, times):
     began = time.monotonic()
     works(server, "load", server.data, "timed", export)
     took = time.monotonic() - began
-    whole = works(server, "quick-check", export).split(" It has ")[1].split(" as they")[0]
     works(server, "remove-database", server.data, "timed")
+    # The database can have changed since `export` was made.
+    works(server, "export", server.data, "shop", server.folder / "whole")
+    whole = file_sums(server.folder / "whole" / "rows")
     counts = {"export": [0, 0], "load": [0, 0]}
     for i in range(times):
         for kind in counts:
@@ -775,10 +777,11 @@ def check_killed(server, export, rng, times):
                 is_there = out.exists()
                 if is_there:
                     works(server, "quick-check", out)
+                    check(file_sums(out / "rows") == whole, "an export that was killed has its name, and it isn't whole")
                 elif Path(f"{out}.partial").exists() and run(server, "quick-check", f"{out}.partial").returncode == 0:
                     # It was killed after the last file and before the new name, so nothing can be missing.
-                    said = works(server, "full-check", f"{out}.partial")
-                    check(whole in said, f"a partial export passed, and it isn't whole: {said}")
+                    works(server, "full-check", f"{out}.partial")
+                    check(file_sums(Path(f"{out}.partial") / "rows") == whole, "a partial export passed, and it isn't whole")
                 shutil.rmtree(out, ignore_errors=True)
                 shutil.rmtree(f"{out}.partial", ignore_errors=True)
             else:
