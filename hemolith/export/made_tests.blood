@@ -349,3 +349,21 @@ test "export: the names in a folder are flushed before it gets its own, and that
         assert last_time(second, "name $file")? < last_time(second, "flush $folder")?
     }
 }
+
+test "clean-up: what a killed command leaves is in the message of the next one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        random_database("/db", 3, 20)?
+        assert export_said("/db", "/out")? == "ok"
+        std.sys.Fs.write("/next.partial", std.bytes.of_str("keep"))?
+        must_say(export_said("/db", "/next")?, ["something at /next.partial. If it's what was left when an export stopped, remove it"])
+        std.sys.Fs.write("/work", std.bytes.of_str("keep"))?
+        must_say(full_check_said("/out", "/work"), ["something at /work. If it's what was left when a full check stopped, remove it"])
+        // Killed just before it could remove its second copy.
+        let p = new_people()?
+        write_people(p, "/users.json")?
+        must_say(message_of(try write_people(p, "/users.json")), ["something at /users.json."])
+        std.sys.Fs.write("/users.json.partial", std.bytes.of_str("keep"))?
+        must_say(message_of(try write_people(p, "/users.json")), ["something at /users.json.partial. If it's what was left when an export of users stopped, remove it"])
+        for file in ["/next.partial", "/work", "/users.json.partial"] { assert has_theirs(file) }
+    }
+}

@@ -120,9 +120,10 @@ priv fn push_user(mut out: Vec<u8>, u: ListedUser) {
 
 /// Writes them to a new file that only its owner can read. Until all of it is on the disk, the file is called `FILE.partial`.
 pub fn write_people(p: People, file: str) needs { std.sys.Fs } fails { Error } {
-    must_be_free(file)?
     let partial = "$file.partial"
-    must_be_free(partial)?
+    // This comes first. If the last run was killed at the very end, both are there, and this one has password hashes that nobody needs.
+    must_not_be_left(partial, "an export of users")?
+    must_be_free(file)?
     let (o, own) = new_out(partial, "")?
     o.waiting.push_bytes(p.to_bytes())
     let done = try {

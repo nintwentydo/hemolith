@@ -10,7 +10,7 @@ priv const MOST_PROBLEMS: u64 = 1
 /// The throwaway database goes in `work`, which can't be there yet and is removed at the end, with only the files that were made here. It
 /// takes about as much room as the real one, and only whoever runs this can read it.
 pub fn full_check(folder: str, work: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    must_be_free(work)?
+    must_not_be_left(work, "a full check")?
     let made: Vec<Made> = []
     made.push(make_folder(work)?)
     let done = try load_inside(folder, work, options, memory, mut made)
