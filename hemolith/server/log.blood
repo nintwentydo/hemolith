@@ -31,7 +31,8 @@ priv const LOG_SOON_BYTES: u64 = 65_536
 priv const LOG_MOST_BYTES: u64 = 1_048_576
 /// Room on top of that for lines about the server itself.
 priv const LOG_SPARE_BYTES: u64 = 65_536
-/// How long the last lines get to go out when the server stops.
+/// How long the last lines get to go out when the server stops. **That's for all of them together,** however slowly someone reads. So stopping
+/// never takes longer than this because of the log, and whatever is left by then is lost.
 priv const LOG_LAST_MS: u64 = 1_000
 /// A pipe that's ready for more takes at least this much without making anyone wait.
 priv const LOG_PIECE_BYTES: u64 = 4_096
@@ -144,13 +145,15 @@ priv fn wait_for_room(mut out: Out, log: Log) -> bool needs { std.sys.Clock, std
 priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs { std.sys.Clock, std.sys.Poll } {
     loop {
         // An error counts as ready, and the write finds out what it is.
-        if (std.sys.Poll.wait(mut poll, mut out.events, .Some(LOG_PAUSE_MS.to_u64() * MS)) ?? 1) > 0 { return true }
+        let has_room = (std.sys.Poll.wait(mut poll, mut out.events, .Some(LOG_PAUSE_MS.to_u64() * MS)) ?? 1) > 0
+        // Looked at even if there's room. Someone who reads a little at a time always makes some, just before the time is up.
         if log.ended.load(.Acquire) {
             let now = std.sys.Clock.now()
             let until = out.until ?? now + LOG_LAST_MS * MS
             out.until = .Some(until)
             if now >= until { return false }
         }
+        if has_room { return true }
     }
 }
 

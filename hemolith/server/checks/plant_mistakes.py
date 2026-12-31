@@ -331,6 +331,8 @@ MISTAKES = [
      "w.left_out += 1; return false", "return false", attack("a log that nobody reads")),
     ("stopping waits for a stuck log", S + "log.blood",
      "            if now >= until { return false }\n", "", attack("a log that nobody reads")),
+    ("a slow reader of the log decides how long stopping takes", S + "log.blood",
+     "        if log.ended.load(.Acquire) {\n            let now", "        if !has_room && log.ended.load(.Acquire) {\n            let now", attack("a log that's read slowly")),
     ("the last lines are lost", S + "log.blood",
      "        let last = log.ended.load(.Acquire)\n", "        let last = log.ended.load(.Acquire)\n        if last { break }\n", attack("a log that's read too late")),
     ("a closed log ends the server", S + "log.blood",

@@ -82,7 +82,7 @@ pub struct Settings {
     /// How much of an answer is held back, so that a failure before then is a plain HTTP error.
     pub first_piece_bytes: u64 = 262_144
     pub piece_bytes: u64 = 65_536
-    /// How long running requests get to finish when the server stops.
+    /// How long running requests get to finish when the server stops. The last lines of the log get up to one more second.
     pub stop_time_ms: u64 = 10_000
     /// What to run to make the first admin, for the message when there isn't one.
     pub setup_command: str = "hemolith setup"

@@ -2417,6 +2417,46 @@ def log_nobody_reads(server, ann):
             process.wait()
 
 
+def log_read_slowly(server, ann):
+    """Whoever reads the log takes a little every now and then. The lines that wait when the server stops, up to 1 MB, get a second
+    between them, and not a second each."""
+    name = "\n" * 128
+    login = subprocess.run([server.program, "setup", name, server.folder / "users"], capture_output=True, timeout=10, text=True).stdout.strip()
+    port = free_port()
+    read, write = os.pipe()
+    process = start_with_log(server.program, server.folder, port, write)
+    os.close(write)
+    ended = threading.Event()
+
+    def read_slowly():
+        # At this pace, 1 MB takes 10 seconds.
+        while not ended.is_set() and os.read(read, 4096):
+            time.sleep(0.04)
+
+    try:
+        def some(_):
+            c = Client(port, name, login)
+            for _ in range(150):
+                c.value("add 0")
+            c.close()
+
+        side_by_side([lambda i=i: some(i) for i in range(16)], 16)
+        reader = threading.Thread(target=read_slowly)
+        reader.start()
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        code = process.wait(30)
+        took = time.monotonic() - started
+        ended.set()
+        reader.join()
+        expect(code == 0 and took < 4, f"exit {code} after {took:.1f} s, because the log was read slowly")
+    finally:
+        ended.set()
+        process.kill()
+        process.wait()
+        os.close(read)
+
+
 def read_pipe(read):
     got = b""
     while piece := os.read(read, 65536):
@@ -2749,6 +2789,7 @@ SLOW_ATTACKS = [
     ("upkeep beside requests", upkeep, {"idle_time_ms": 60_000}, 0),
     ("upkeep once more at the end", stop_after_upkeep, {"idle_time_ms": 60_000}, 1),
     ("a log that nobody reads", log_nobody_reads, {}, 0),
+    ("a log that's read slowly", log_read_slowly, {}, 0),
     ("a log with every request", log_has_everything, {"idle_time_ms": 60_000}, 1),
     ("a log that's read too late", last_lines_wait_for_a_reader, {"piped": True}, 1),
     ("named requests", named_requests, {"request_time_ms": 1000}, 0),
