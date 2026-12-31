@@ -318,7 +318,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     if source_target(table.source) is .Some(target) {
         inside.push(target)
         // After a change, the row that a reference leads to might be gone, and then it's refused.
-        if !(c.plan.nodes[target.to_u64()].op is .Row(_)) { if could_miss(mut c) { can_fail = true } }
+        if could_miss(mut c, target) { can_fail = true }
     }
     for i in 0..nodes.len() { inside.push(nodes[i]) }
     for i in 0..order.len() { inside.push(order[i].value) }

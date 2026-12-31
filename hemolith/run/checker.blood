@@ -326,10 +326,18 @@ priv fn add_over(mut c: Checker, op: Op, at: hemolith.query.Span, value: u32, ca
     add_deep(mut c, Node { op, at, reads: inside.reads, can_fail: can_fail || inside.can_fail, depth: inside.depth + 1 })
 }
 
-/// Whether the row that a reference points at could be missing. If so, reading it can be refused, and that costs shortcuts.
-priv fn could_miss(mut c: Checker) -> bool {
-    if c.may_miss { c.lost_shortcut = true }
-    c.may_miss
+/// Whether the row that `node` gives could be missing. If so, reading it can be refused, and that costs shortcuts.
+///
+/// A row that was found, and not only pointed at, is there: the statement's own, one that a route goes through, and the one that `one` gives.
+priv fn could_miss(mut c: Checker, node: u32) -> bool {
+    let is_found = match c.plan.nodes[node.to_u64()].op {
+        .Row(_) | .Part { .. } => true,
+        .Small(s) => c.plan.smalls[s.to_u64()].work is .One,
+        _ => false,
+    }
+    if is_found || !c.may_miss { return false }
+    c.lost_shortcut = true
+    true
 }
 
 priv fn add_pair(mut c: Checker, op: Op, at: hemolith.query.Span, left: u32, right: u32, can_fail: bool) -> u32 {

@@ -83,8 +83,15 @@ are easy to break:
 
 - **A row past the limit can still refuse the request**, by dividing by zero for
   example. So nothing stops early unless no later row could refuse.
-- **After a change in the same request, a reference can point at a row that's gone.** The
-  shortcuts that start from another row aren't taken then.
+- **After a change in the same request, a reference can point at a row that isn't there.**
+  Reading through it is refused, and a shortcut could miss that. So a step after a change
+  has a second plan without those shortcuts, and `change.blood` decides which one runs:
+  - An insert or an update looks up the rows it points at, if a later step has a shortcut
+    to lose. If they're all there, the shortcuts stay.
+  - A delete ends them if another table refuses to lose the row (`on delete restrict`, which
+    is the default). So does a change to the structure. Both are quick to tell, but they can
+    be wrong about it: the rows after them are read the slow way for nothing.
+  - Once they've ended, they stay ended for the rest of the request.
 - **A shortcut that turns out to be no help is given up.** Starting from another table is
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that

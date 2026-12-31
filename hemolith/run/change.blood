@@ -54,6 +54,7 @@ priv fn mark_changed(mut r: Runner, all_there: bool) {
 }
 
 /// The rows that a step points something at.
+@derive(Copy)
 priv struct Targets {
     /// Whether every one so far is there.
     priv all_there: bool,

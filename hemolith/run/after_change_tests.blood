@@ -77,6 +77,7 @@ test "shortcuts: a step that may leave something pointing at a missing row ends 
             ("update Person set boss = $gone where name = 'p1'", comes.clone()),
             ("delete from Person where id = ${crowd_id(1)}", "delete from Post where at = 1"),
             ("delete from Person where id = ${crowd_id(1)}", "update Post set author = ${crowd_id(2)} where at = 1"),
+            ("delete from Person where name = 'nobody'; delete from Person where name = 'p1'", "delete from Post where at = 1"),
             // It deletes the person too, and nothing deletes the post.
             ("delete from Team where name = 't'", "delete from Post where at = 1"),
         ] {
@@ -131,5 +132,128 @@ test "shortcuts: a limit that's enough for a change and a look without them is e
         // Otherwise this proves nothing.
         if again == 0 { dbg("Nothing had to start over.") }
         assert again > 0
+    }
+}
+
+/// The least work that's enough to answer a request without starting over.
+priv fn enough_at_once(text: str) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let (low, high) = (0u64, 4_096u64)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        let (said, runs) = changed_with(text, .Both, middle)?
+        if said.starts_with("work_limit") || runs > 1 { low = middle } else { high = middle }
+    }
+    high
+}
+
+/// How often a request looks for a row that something points at.
+priv fn rows_looked_for(text: str, allowed: Allowed) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError, Error } {
+    let store = turns_store()?
+    defer MemoryStore.release(move store)
+    let watch = new_watch()
+    defer end_watch(move watch)
+    let _ = change_in(store, watch, text, allowed, 1_000_000)?
+    calls_of(watch, .NumberOf)
+}
+
+/// Adds this many posts by one person, a step for each.
+priv fn posts_by(ada: str, n: u64) -> str {
+    std.text.join(["insert into Post set id = ${crowd_id(500 + i)}, author = $ada, at = 9, score = 1, body = 'x'" for i in 0..n], "; ")
+}
+
+test "shortcuts: a row that something points at is only looked for if that can help, and then it counts" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ada = turns_person(3)
+        let look = "select at, author.name as who from Post order by at desc limit 1"
+        // Nothing comes after these that has a use for it.
+        for text in [posts_by(ada, 5), "${posts_by(ada, 5)}; select count(*) as n from Post", "${posts_by(ada, 5)}; select at from Post order by at desc limit 1",
+            "${posts_by(ada, 5)}; select name from Person where id = $ada", "${posts_by(ada, 5)}; update Post set score = one(Person where name = 'p2').n where at = 9",
+            "$look; ${posts_by(ada, 5)}", "${posts_by(ada, 5)}; select count(*) as n from paths(Link, 2) where start.name = 'p3'"] {
+            let looked = rows_looked_for(text, .Both)?
+            if looked != 0 { dbg("$text looks for $looked rows") }
+            assert looked == 0
+        }
+        assert rows_looked_for("${posts_by(ada, 5)}; $look", .Both)? == 5
+        assert rows_looked_for("${posts_by(ada, 5)}; $look; ${posts_by(ada, 1).replace(crowd_id(500), crowd_id(600))}", .Both)? == 5
+        // Going the plain way, a step after a change looks at everything anyway.
+        assert rows_looked_for("${posts_by(ada, 5)}; $look", .OnlyPlainly)? == 0
+        // An update that points every row at the same one looks for it once.
+        assert rows_looked_for("update Post set author = $ada where true; $look", .Both)? == 1
+        // Each one costs a unit of work. Without an author to look for, that's all the difference there is.
+        let few = enough_at_once("${posts_by(ada, 5)}; $look")?
+        let many = enough_at_once("${posts_by(ada, 25)}; $look")?
+        let rows = enough_at_once(posts_by(ada, 25))? - enough_at_once(posts_by(ada, 5))?
+        if many - few != rows + 20 { dbg("20 rows more take $rows, and with a look after them ${many - few}") }
+        assert many - few == rows + 20
+    }
+}
+
+/// How much checking a request takes. It isn't run.
+priv fn planning_of(store: MemoryStore, text: str, shortcuts: bool) -> u64 needs { std.sys.Clock } fails { ReadError, Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let effort: u64 = 0
+    let _ = check_as(request, text, known, Params.new(), 0, shortcuts, anything, Cutoff {}, mut effort)?
+    effort
+}
+
+/// A look that loses a shortcut after a change, and takes longer to plan the more it sums.
+priv fn sums_by_link(sums: u64) -> str {
+    let list = std.text.join(["n+${i + 10}" for i in 0..sums], ",")
+    "select distinct $list from T where up.n = 1 order by $list"
+}
+
+test "shortcuts: a second plan that takes too much is left out, and never gets a request refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, up references T optional); insert into T set id = ${crowd_id(1)}, n = 1; insert into T set id = ${crowd_id(2)}, n = 2, up = ${crowd_id(1)}"
+        let store = store_with(setup)?
+        defer MemoryStore.release(move store)
+        let add = "insert into T set id = ${crowd_id(3)}, n = 3, up = ${crowd_id(1)}"
+        let (small, big) = (sums_by_link(30), sums_by_link(1_200))
+        // A small one gets its second plan, and that counts.
+        let once = planning_of(store, "$add; $small", false)?
+        let twice = planning_of(store, "$add; $small", true)?
+        if twice < once * 3 / 2 { dbg("It takes $once to plan once, and $twice with a second plan.") }
+        assert twice >= once * 3 / 2
+        // One of these fits in what a request can take, and not in what second plans can. So can three of them, and none is refused.
+        let one = planning_of(store, "$add; $big", false)?
+        if one <= SECOND_EFFORT || one * 3 >= MOST_EFFORT { dbg("The big one takes $one.") }
+        assert one > SECOND_EFFORT && one * 3 < MOST_EFFORT
+        assert planning_of(store, "$add; $big; $big; $big", true)? <= planning_of(store, "$add; $big; $big; $big", false)? + SECOND_EFFORT
+        assert both_say_afresh(setup, "$add; $big; $big; $small", Params.new())?.starts_with("changed 1")
+    }
+}
+
+/// Whether a row is there decides how the rest of the request runs. Someone who can't read its table mustn't learn that from how much work it takes.
+test "shortcuts: a login hears no sooner about a hidden row that's missing than about one that's there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Payroll (salary int); create table Topic (name text unique); create table Post (pay references Payroll, topic references Topic, at int); create index on Post (at desc)",
+            "insert into Payroll set id = ${crowd_id(1)}, salary = 5; insert into Topic set id = ${crowd_id(2)}, name = 'x'"]
+        for i in 1..=30u64 { parts.push("insert into Post set pay = ${crowd_id(1)}, topic = ${crowd_id(2)}, at = $i") }
+        let setup = std.text.join(parts, "; ")
+        let least: Vec<u64> = []
+        for (pay, sees, wanted) in [(1u64, false, "changed 1"), (9, false, "missing_row"), (1, true, "changed 1"), (9, true, "missing_row")] {
+            let ask = "insert into Post set pay = ${crowd_id(pay)}, topic = ${crowd_id(2)}, at = 0; select at, topic.name as t from Post order by at desc limit 1"
+            let work: u64 = 0
+            while true {
+                let store = store_with(setup)?
+                defer MemoryStore.release(move store)
+                let payroll = number_of_table(store.schema(), "Payroll")
+                let said = limited_end(store, ask, Params.new(), .Work, work, { need => sees && !(need.action is .Structure) || sees_all_but(payroll, need) })
+                if !said.starts_with("work_limit") {
+                    if !said.starts_with(wanted) { dbg("$pay, $sees: $said") }
+                    assert said.starts_with(wanted)
+                    break
+                }
+                work += 1
+            }
+            least.push(work)
+        }
+        if least[0] != least[1] { dbg("It takes ${least[0]} if the row is there, and ${least[1]} if it isn't.") }
+        assert least[0] == least[1]
+        // Someone who can read the table gets the shortcut if the row is there, so this could tell.
+        if least[2] >= least[3] { dbg("With the right to read it, it takes ${least[2]} and ${least[3]}.") }
+        assert least[2] < least[3]
     }
 }

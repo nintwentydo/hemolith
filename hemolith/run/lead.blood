@@ -94,9 +94,13 @@ priv fn finds_few(p: Plan, q: Asked, n: u32) -> bool {
 
 /// Puts a better way in ahead of `way`, if a filter gives one.
 priv fn from_afar(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool, on: std.Map<u16, SlotClues>, wanted: Order, move way: Way) -> Way needs { std.sys.Clock } fails { Stop } {
-    // If a reference can point at a row that's gone, there's more to it.
     if c.leads >= MOST_LEADS || c.leads_tried >= MOST_LEADS_TRIED || c.lead_effort >= MOST_LEAD_EFFORT || filters.is_empty() || is_tight(c.plan, t, way) { return move way }
-    if could_miss(mut c) { return move way }
+    if c.may_miss {
+        // If a reference can point at a row that's gone, there's more to it. A filter that follows a reference has already been through
+        // [[could_miss]], so only an `exists` can be a way in that nothing has noted yet.
+        for i in 0..filters.len() { if asks_exists(c.plan, filters[i]) { c.lost_shortcut = true } }
+        return move way
+    }
     c.leads += 1
     c.leads_tried += 1
     let found = find_lead(mut c, q, t.number, level, filters, safe)?
@@ -111,6 +115,10 @@ priv fn from_afar(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32
         return .Each(Each { from, inner: add_way(mut c, move inner), otherwise, is_likely: finds_few(c.plan, q, from) })
     }
     move way
+}
+
+priv fn asks_exists(p: Plan, filter: u32) -> bool {
+    if p.nodes[filter.to_u64()].op is .Small(s) { p.smalls[s.to_u64()].work is .Exists } else { false }
 }
 
 /// Counts planning that only a way in from the other side needs. It isn't part of [[MOST_EFFORT]], because then a request could be refused with
