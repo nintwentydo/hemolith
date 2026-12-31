@@ -486,7 +486,7 @@ CODES = re.findall(r"^\| (\d{3}) \| `([a-z0-9_]+)` \|.*\| (soon|fix it|same ID|l
 # These can only be about a query, so the library has no words for them in a reply to a change.
 ONLY_QUERIES = set("""json_name_twice json_int_too_big json_too_many_digits bad_write_id write_id_too_new time_limit_too_long not_read_only bad_parameter
     bad_parameter_name repeated_parameter wrong_type bad_text overflow underflow inexact out_of_range no_time_zone too_long write_id_too_old write_id_reused
-    delete_blocked out_of_time too_many_rows too_many_parameters row_too_big reply_too_big damaged_reply structure_busy structure_changed
+    delete_blocked out_of_time too_many_rows too_many_parameters row_too_big reply_too_big damaged_reply structure_busy structure_changed cache_busy
     maybe_saved database_stopped not_kept lost_request""".split())
 
 

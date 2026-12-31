@@ -464,6 +464,7 @@ These come from the server itself, from reading the request and from opening or 
 | 503 | `memory_busy` | Other requests are using too much of the memory. | soon |
 | 503 | `answers_busy` | Answers that other clients haven't read yet are using too much of the memory. | soon |
 | 503 | `too_busy` | Too many requests are running, or this database has as many as one database may have. | soon |
+| 503 | `cache_busy` | Every page of the database that's in memory is being used. If it goes on, the server needs more memory. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
 | 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. Or it's a kind of disk where the server doesn't make databases, and then the words say so. This request changed nothing. | fix it |

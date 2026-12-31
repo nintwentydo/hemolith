@@ -146,6 +146,7 @@ priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolit
             "disk_full" => hemolith.wire.disk_full(message),
             "write_too_large" => hemolith.wire.Error.new(.Limit, code, message),
             "database_stopped" => shut_for_now("This database"),
+            "cache_busy" => hemolith.wire.Error.new(.Busy, "cache_busy", "Every page of this database that's in memory was being used. This request changed nothing. Send it again in a moment."),
             "no_text_indexes" => hemolith.wire.Error.new(.BadRequest, code, "Databases on this server can't have a text index yet. Nothing was changed."),
             _ => hemolith.wire.Error.new(.Broken, code, message),
         },

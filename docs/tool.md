@@ -18,7 +18,7 @@ This makes a database, and keeps the admin's password in a file that only you ca
 
 ```sh
 cd "$TRIAL" &&
-(umask 077 && ./hemolith setup data ann > password.txt) &&
+(umask 077 && set -C && ./hemolith setup data ann > password.txt) &&
 ./hemolith create-database data shop
 ```
 
