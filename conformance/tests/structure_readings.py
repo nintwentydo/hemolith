@@ -259,14 +259,16 @@ class StructureReadings:
         optional, required = "alter column r set optional", "alter column r drop optional"
         for changes, blamed in (((required, "alter column s drop value 'b'"), 1), (("alter column s drop value 'b'", required), 2),
                                 (("alter column s rename value 'b' to 'z'", required, "alter column s drop value 'z'"), 1),
-                                (("alter column s drop value 'b'", required, "alter column s type enum('z', 'a')"), 1),
+                                (("alter column s drop value 'b'", required, "alter column s type enum('z', 'a')"), 2),
+                                (("alter column s type enum('b', 'a')", required, "alter column s drop value 'b'"), 1),
                                 ((required, "alter column b drop optional"), 1), ((required, "alter column b drop optional", optional, required), 1),
                                 ((required, "alter column s drop value 'b'", optional, required), 2), ((required, "alter column s drop value 'b'", required), 1)):
             found = self.misfits("does_not_fit", *start, f"alter table Item {', '.join(changes)}")
             self.assertEqual(found["first"], [ids[blamed - 1]], changes)
         both = "alter table Item alter column s add value 'c', alter column s drop value 'a', alter column s {}"
         self.assertEqual(self.misfits("does_not_fit", *start, both.format("drop value 'b'"))["count"], 1)
-        self.assertEqual(self.misfits("does_not_fit", *start, both.format("type enum('z', 'c')"))["count"], 2)
+        self.assertEqual(self.misfits("does_not_fit", *start, both.format("type enum('z', 'c')"))["count"], 1)
+        self.assertEqual(self.misfits("does_not_fit", *start, "alter table Item alter column s type enum('z', 'c')")["count"], 2)
 
     def test_table_back(self):
         start = "insert into Shop set n = 1", ROW + ", r = one(Shop where n = 1)", "alter table Item alter column r type references Shop | Bin | Item"

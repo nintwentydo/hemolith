@@ -41,7 +41,6 @@ class Owing:
     def __init__(self):
         self.change = 0         # which change is running, counted from 1
         self.added = {}         # each new field, to the change that added it
-        self.rewritten = {}     # each field that has to be written again in every row, to the change that needs it
         self.required = {}      # each field that stopped being optional, to the last change that did it
         self.uniques = set()    # the unique rules that are new, or had to be built again
         self.checks = []        # (a table, the text of a check to ask), in the order of the request
@@ -82,14 +81,14 @@ def ask_new_fields(work, tables, owing):
 
 
 def ask_values(work, table, owing):
-    """Every value has to fit its field, and a required field needs one. The rows that one change spoils in one field go together.
-    The earliest change comes first, then the field that was made first."""
+    """Every value has to fit its field, and a required field needs one. The rows that one change spoils in one field go together,
+    and it's always the change that took the value's place away. The earliest one comes first, then the field that was made first."""
     wrong = []
     for f in table.fields.values():
         rows, unfit = work.state.rows[table.name].items(), {}
         for id, row in rows:
             if isinstance(row[f.name], Unfit):
-                unfit.setdefault(owing.rewritten.get(f.made, row[f.name].change), []).append(id)
+                unfit.setdefault(row[f.name].change, []).append(id)
         missing = [id for id, row in rows if row[f.name] is None and not f.optional]
         for change, found in unfit.items():
             wrong.append((change, f.made, found, f"{len(found)} rows of {table.name} have a {f.name!r} that wouldn't fit."))
@@ -408,8 +407,6 @@ class Changer:
         def act(work):
             for row in work.state.rows[table.name].values():
                 row[name] = convert(row[name], old, new, work.owing.change)
-            if again:
-                work.owing.rewritten[f.made] = work.owing.change
             work.owing.uniques |= built
             work.owing.checks += [(table.made, said) for said in asked]
         return self.done(e.what, act)

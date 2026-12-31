@@ -524,7 +524,6 @@ class Side:
             case "type":
                 self.convert(after, table, new, e.name, i, notes)
                 if self.written_again(table, new, e.name):      # Otherwise no value changes, so no rule has to look again.
-                    notes.rewritten[key] = i
                     notes.checks += [(table.made, bare(check)) for check in table.checks
                                      if any(isinstance(x, t.Name) and x.name == e.name for x in generate.nodes(check))]
                     notes.build_again(table.made, lambda names: e.name in names, i)
@@ -645,7 +644,7 @@ class Side:
             for n, f in enumerate(table.fields):
                 lost = {}
                 for id, (i, _) in notes.unfits.get((table.made, f), {}).items():
-                    lost.setdefault(notes.rewritten.get((table.made, f), i), []).append(id)
+                    lost.setdefault(i, []).append(id)
                 wrong += [(i, n, ids) for i, ids in lost.items()]
                 lost = [] if f in table.optional else self.missing(table, f, notes)
                 wrong += [(notes.required[table.made, f], n, lost)] if lost else []
@@ -699,7 +698,7 @@ class Notes:
     """What a list has to show about the rows once it ends. A field goes by its table's number and its own name."""
 
     def __init__(self):
-        self.added, self.required, self.rewritten = {}, {}, {}      # field to the change that did it
+        self.added, self.required = {}, {}      # field to the change that did it
         self.unfits = {}        # field to the rows it lost a value in, each with the change that took it, and what a link pointed at
         self.rules = {}         # unique rule to the change that made it, or 0 if it was there
         self.checks = []        # (table's number, a check)
@@ -709,7 +708,7 @@ class Notes:
             self.rules[table.made, names] = i
 
     def parts(self):
-        return self.added, self.required, self.rewritten, self.unfits
+        return self.added, self.required, self.unfits
 
     def forget(self, key):
         for part in self.parts():

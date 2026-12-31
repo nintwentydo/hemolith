@@ -110,9 +110,8 @@ MISTAKES = [
     # Which change is to blame
     ("a dropped choice doesn't say which change took it", S, "Unfit(work.owing.change))", "Unfit(0))"),
     ("a new type doesn't say which change it was", S, "convert(row[name], old, new, work.owing.change)", "convert(row[name], old, new)"),
-    ("a field that's written again blames the change that took the choice", S, "owing.rewritten.get(f.made, row[f.name].change)", "row[f.name].change"),
-    ("a field that's written again only takes the blame for what's left", S, "owing.rewritten.get(f.made, row[f.name].change)", "min(row[f.name].change, owing.rewritten.get(f.made, 99))"),
-    ("rows that two changes spoil are counted together", S, "            if isinstance(row[f.name], Unfit):\n                unfit.setdefault(owing.rewritten.get(f.made, row[f.name].change), []).append(id)\n",
+    ("a change of type takes the blame for what was gone already", S, "value.was.table in new.tables else value\n", "value.was.table in new.tables else replace(value, change=change or value.change)\n"),
+    ("rows that two changes spoil are counted together", S, "            if isinstance(row[f.name], Unfit):\n                unfit.setdefault(row[f.name].change, []).append(id)\n",
      "            if isinstance(row[f.name], Unfit):\n                unfit.setdefault(min(v[f.name].change for _, v in rows if isinstance(v[f.name], Unfit)), []).append(id)\n"),
     ("the first change that made a field required is to blame", S, "work.owing.required[f.made] = work.owing.change", "work.owing.required.setdefault(f.made, work.owing.change)"),
     ("asking again for a required field takes the blame", S, "            if was.optional:\n", "            if True:\n"),
