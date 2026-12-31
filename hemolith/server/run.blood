@@ -141,11 +141,11 @@ priv fn out_of_time() -> hemolith.wire.Error {
     hemolith.wire.Error.new(.Limit, "out_of_time", "This request ran out of time and changed nothing. Set time_limit_ms to give it longer.")
 }
 
-/// Nobody reads this one, but the log has its code.
 /// What the log says about a request that did all its work, and whose client had gone before it had the whole answer.
 priv fn code_for_left(answer: hemolith.wire.AnswerWriter) -> str {
     // One that only reads has nothing to save.
     if answer.only_reads() { "client_left" } else { "saved_but_client_left" }
 }
 
+/// Nobody reads this one, but the log has its code.
 priv fn client_left() -> hemolith.wire.Error { hemolith.wire.Error.new(.Limit, "client_left", "The client closed the connection.") }
