@@ -3,6 +3,15 @@
 /// The answers here were worked out by hand, or with Python's `decimal`.
 namespace hemolith.tables
 
+/// A copy of the structure that's saved.
+priv fn structure_now(mut s: Session) -> hemolith.schema.Schema needs { std.sys.Fs } fails { Error } {
+    let m = s.start()?
+    defer m.close()
+    copy_of(m.schema())
+}
+
+priv fn copy_of(s: hemolith.schema.Schema) -> hemolith.schema.Schema { s.clone() }
+
 /// What came of a structure change in a request of its own.
 priv fn try_change(mut s: Session, changes: [hemolith.schema.Change]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
     let before = fingerprint(mut s)?
@@ -245,7 +254,7 @@ test "rebuild: rows keep their choice when the choices are put in another order"
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        let schema = { let m = s.start()?; defer m.close(); m.schema().to_owned() }
+        let schema = structure_now(mut s)?
         fill_table(mut s, "T", [(1, [("size", choice_in(schema, "T", "size", 0))]), (2, [("size", choice_in(schema, "T", "size", 2))])])?
         assert try_change(mut s, [.SetType { table: "T", field: "size", kind: .Choices(["l", "m", "s"]) }])? == "done"
         let m = s.start()?
@@ -261,7 +270,7 @@ test "rebuild: choices go by their numbers, even when the same change gives one 
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        let schema = { let m = s.start()?; defer m.close(); m.schema().to_owned() }
+        let schema = structure_now(mut s)?
         fill_table(mut s, "T", [(1, [("size", choice_in(schema, "T", "size", 0))]), (2, [("size", choice_in(schema, "T", "size", 2))]), (3, []), (4, [("size", choice_in(schema, "T", "size", 1))])])?
         let of: hemolith.schema.EnumName = .On { table: "T", field: "size" }
         // Someone has the choice that goes.
@@ -283,7 +292,7 @@ test "rebuild: a refusal counts every row, names the lowest IDs, and is the firs
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        let schema = { let m = s.start()?; defer m.close(); m.schema().to_owned() }
+        let schema = structure_now(mut s)?
         let (a, b) = (number_of_table(schema, "A"), number_of_table(schema, "B"))
         // The highest ID goes in first. Rows 1 to 12 have no `n`. Rows 21 to 23 have the same `k`, and so do 31 and 32.
         let rows: Vec<(u64, Vec<(str, hemolith.value.Value)>)> = [(12 - i, [("k", .Int(100 + i.to_i64())), ("to", ref_to(a, 12 - i))]) for i in 0u64..12]
@@ -338,7 +347,7 @@ priv fn stricter_ones() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.R
             .AddField { table: "T", field: size }, .AddField { table: "T", field: must }, .AddField { table: "T", field: int_field("plain") },
             .AddField { table: "T", field: ref_field("to", ["A", "B", "T"], .Restrict) },
         ])?
-        let schema = { let m = s.start()?; defer m.close(); m.schema().to_owned() }
+        let schema = structure_now(mut s)?
         let (a, b) = (number_of_table(schema, "A"), number_of_table(schema, "B"))
         fill_table(mut s, "T", [
             (2, [("must", .Int(1)), ("size", choice_in(schema, "T", "size", 0)), ("to", ref_to(a, 1)), ("plain", .Int(1))]),
@@ -392,7 +401,7 @@ test "rebuild: both ends of a link can still be found from the other side when t
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        let schema = { let m = s.start()?; defer m.close(); m.schema().to_owned() }
+        let schema = structure_now(mut s)?
         let p = number_of_table(schema, "P")
         fill_table(mut s, "P", [(1, []), (2, []), (3, [])])?
         // One row goes the other way, and one has the same row at both ends.
@@ -428,7 +437,7 @@ test "rebuild: a row that would be too long to save is named, and isn't cut shor
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        let schema = { let m = s.start()?; defer m.close(); m.schema().to_owned() }
+        let schema = structure_now(mut s)?
         let half = "x".repeat(500_000)
         // How long the second text can be, so that the row is saved with nothing to spare.
         let empty = row_of(schema, "T", [("a", .Text(half.clone())), ("b", .Text("y".repeat(500_000))), ("n", .Int(1))])?.len() - 500_000
@@ -488,7 +497,7 @@ test "rebuild: rows that lost different things are each told by the step that to
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        let schema = { let m = s.start()?; defer m.close(); m.schema().to_owned() }
+        let schema = structure_now(mut s)?
         fill_table(mut s, "T", [(1, [("a", a_kind(schema, 50)), ("b", a_kind(schema, 3))]), (2, [("a", a_kind(schema, 3)), ("b", a_kind(schema, 41))]), (3, [("a", a_kind(schema, 59)), ("b", a_kind(schema, 41))]), (4, [("b", a_kind(schema, 59))])])?
         // Nobody has these. Each is a step for `Other.k`, one for `a` and one for `b`, in that order.
         let changes: Vec<hemolith.schema.Change> = [drop_kind(c) for c in 10u64..40]
