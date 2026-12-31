@@ -1,0 +1,138 @@
+// The users and roles that every request is checked against, and how they change.
+namespace hemolith.server
+
+/// Every user and role, shared by every connection.
+///
+/// **What's in here is always saved already.** A change is made to a copy, the copy is saved, and only then does it
+/// take the place of what was here. So nobody can use a change that could still be lost, and a change that couldn't
+/// be saved was never here.
+///
+/// Reading takes a moment's lock to get hold of the state of that moment, which never changes. Requests that check
+/// logins don't wait for each other's checks, or for a change that's being saved.
+pub struct Users {
+    priv live: std.sync.Mutex<std.sync.Shared<hemolith.access.State>>,
+    /// Whoever makes a change holds this, from before the copy is made until it's in place. Otherwise the second of
+    /// two at once would save a copy without the first.
+    priv turn: std.sync.Semaphore,
+    /// Whether something else may be on the disk than what's in use, after a save that nobody knows about. Until
+    /// that's settled, nobody gets a sure answer about users and roles.
+    priv unsure: std.sync.Atomic<bool>,
+    /// How many states have come after the first one. See [[look_while_same]].
+    priv changes: std.sync.Atomic<u64>,
+}
+
+/// `state` has to be what's saved.
+pub fn Users.new(move state: hemolith.access.State) -> Users {
+    Users { live: std.sync.Mutex.new(std.sync.Shared.new(move state)), turn: std.sync.Semaphore.new(1), unsure: std.sync.Atomic.new(false), changes: std.sync.Atomic.new(0u64) }
+}
+
+/// Lets go of the memory, once the server has stopped.
+pub fn Users.release(move u: Users) {
+    let Users { live, .. } = move u
+    std.sync.Shared.release(std.sync.Mutex.into_inner(move live))
+}
+
+/// For [[Database.has_admin]].
+pub fn Users.has_admin(u: Users) -> bool { look_at(u) { s => s.has_admin() } }
+
+/// For [[Database.log_in]].
+pub fn Users.log_in(u: Users, name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
+    let tried = look_at(u) { s => try s.log_in(name, password) }
+    tried?
+}
+
+/// For [[Database.allowed]]. `is_table` is as in [[hemolith.access.State.allowed]].
+pub fn Users.allowed(u: Users, by: hemolith.access.Login, database: u32, is_table: u32 -> bool) -> hemolith.access.Allowed {
+    look_at(u) { s => s.allowed(by, database, is_table) }
+}
+
+/// Runs `body` on the state of this moment.
+priv fn look_at<R>(u: Users, body: |hemolith.access.State| -> R) -> R {
+    let now = u.live.with() { mut live => live.share() }
+    let found = now.with(body)
+    std.sync.Shared.release(move now)
+    found
+}
+
+/// How often [[look_while_same]] tries.
+priv const MOST_LOOKS: u64 = 3
+
+/// Like [[look_at]], for a `body` that also asks about databases, which aren't part of the state. A change that comes between two
+/// of its questions could give an answer that was never true: the roles from before it, with the databases from after.
+///
+/// So if the users and roles changed meanwhile, this throws the answer away and runs `body` again. If they change every time, it gives
+/// nothing, and only [[with_turn]] can help.
+priv fn look_while_same<R>(u: Users, body: |hemolith.access.State| -> R) -> Option<R> {
+    for _ in 0..MOST_LOOKS {
+        let before = u.changes.load(.Acquire)
+        let found = look_at(u, body)
+        if u.changes.load(.Acquire) == before { return .Some(found) }
+    }
+    .None
+}
+
+/// Runs `body` while no other change to users, roles or databases can. It waits for that until `until`, on the
+/// clock of [[std.sys.Clock.now]].
+priv fn with_turn<R>(u: Users, until: u64, body: || -> Result<R, Refusal>) -> Result<R, Refusal> needs { std.sys.Clock } {
+    if !u.turn.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now()))) { return .Err(other_changes()) }
+    defer u.turn.release(1)
+    body()
+}
+
+/// Makes one change, and returns once it's saved and in use. `edit` gets a copy. If it fails, or the copy can't be
+/// saved, the copy is thrown away and nothing has changed.
+///
+/// If a save fails without knowing, what's in use is saved again, so that the two are the same. If that fails too,
+/// the client hears that nobody knows.
+///
+/// Only call this inside [[with_turn]], after [[settle]].
+priv fn change_users<R>(u: Users, edit: |mut hemolith.access.State| -> Result<R, Refusal>) -> Result<R, Refusal> needs { Management } {
+    let next = look_at(u) { s => s.clone() }
+    let edited = edit(mut next)
+    if edited is .Err(_) { return edited }
+    let bytes = next.to_bytes()
+    let saved = try Management.save_users(bytes.view_of())
+    if move saved is .Err(e) {
+        if !e.maybe_done() { return .Err(Refusal { status: status_of(e.refusal()), error: e }) }
+        u.unsure.store(true, .Release)
+        if (try settle(u)) is .Ok(_) { return .Err(undone()) }
+        return .Err(Refusal { status: 500, error: e })
+    }
+    show(u, move next)
+    edited
+}
+
+/// After a save that nobody knows about, saves what's in use, so that the two are surely the same again.
+///
+/// Without this, someone could hear that a user isn't there, and find it after a restart. Only call it inside
+/// [[with_turn]].
+priv fn settle(u: Users) needs { Management } fails { Refusal } {
+    if is_sure(u) { return }
+    let bytes = look_at(u) { s => s.to_bytes() }
+    Management.save_users(bytes.view_of()) catch { _ => fail still_unsure() }
+    u.unsure.store(false, .Release)
+}
+
+priv fn is_sure(u: Users) -> bool { !u.unsure.load(.Acquire) }
+
+/// Puts a saved state in the place of the one that's in use.
+priv fn show(u: Users, move next: hemolith.access.State) {
+    let new = std.sync.Shared.new(move next)
+    // Taking the old one apart can take a while, so that comes after the lock.
+    let old = u.live.with() { mut live => std.mem.replace(mut live, move new) }
+    // Before this change gives up its turn, so nothing that comes after it can be seen without this.
+    let _ = u.changes.fetch_add(1, .AcqRel)
+    std.sync.Shared.release(move old)
+}
+
+priv fn other_changes() -> Refusal {
+    refusal(503, .Busy, "management_busy", "This server makes one change to users, roles and databases at a time, and others are waiting too. This one did nothing. Try again soon.")
+}
+
+priv fn undone() -> Refusal {
+    refusal(503, .Broken, "not_saved", "The disk failed while this was being saved. What was there before is saved again, so nothing changed.")
+}
+
+priv fn still_unsure() -> Refusal {
+    refusal(503, .Broken, "not_saved", "The disk failed during an earlier change to users, roles or databases, and it's still failing. This request did nothing.")
+}

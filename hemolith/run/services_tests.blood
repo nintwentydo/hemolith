@@ -1,0 +1,102 @@
+/// The two services: that one layer can give both, and that batches keep their promises.
+namespace hemolith.run
+
+priv struct Toy { rows: Vec<Vec<u8>>, gone: u64 }
+
+/// One table whose rows are numbered from 1, held in a list. It only does what the test needs.
+priv layer ToyTables: Rows, Changes {
+    let toy: std.sync.Shared<std.sync.Mutex<Toy>> = std.sync.Shared.new_mutex<Toy>(Toy { rows: [], gone: 0 })
+
+    fn structure(mut _known: Structure) fails { ReadError } { }
+    fn scan(_table: u32, after: Option<u64>, mut batch: RowBatch) -> bool fails { ReadError } {
+        let more = false
+        std.sync.Shared.with_mutex<Toy, ()>(toy) { mut t =>
+            let next = after ?? 0
+            while next < t.rows.len() && batch.has_room() {
+                batch.add(next + 1, std.Uuid.nil(), t.rows[next])
+                next += 1
+            }
+            more = next < t.rows.len()
+        }
+        more
+    }
+    fn get(_table: u32, _numbers: [u64], mut _batch: RowBatch) fails { ReadError } { }
+    fn find(_table: u32, _ids: [std.Uuid], mut _batch: RowBatch) fails { ReadError } { }
+    fn number_of(_table: u32, _id: std.Uuid) -> Option<u64> fails { ReadError } { .None }
+    fn range(_index: u32, _keys: KeyRange, _backwards: bool, mut _place: Place, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
+    fn links(_index: u32, _target: RowAt, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
+    fn targets(_index: u32, _table: u32, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
+
+    fn begin(_structure: StructureId, _cutoff: Cutoff) fails { ChangeError } { }
+    fn insert(_table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } {
+        let number: u64 = 0
+        std.sync.Shared.with_mutex<Toy, ()>(toy) { mut t =>
+            t.rows.push(row.to_vec())
+            number = t.rows.len()
+        }
+        NewRow { id: id ?? std.Uuid.nil(), number }
+    }
+    fn update(_table: u32, _number: u64, _row: [u8]) fails { ChangeError } { }
+    fn delete(_table: u32, _numbers: [u64], _most: u64, _cutoff: Cutoff, mut _cleared: Vec<RowAt>) -> u64 fails { ChangeError } { fail .TooManyRows }
+    fn restructure(_next: hemolith.schema.Schema, _steps: [hemolith.schema.Step], _cutoff: Cutoff) fails { ChangeError } { }
+    fn earlier(_write: WriteKey) -> Earlier fails { ChangeError } { .New }
+    fn finish(_reply: Option<SavedReply>, _cutoff: Cutoff) fails { ChangeError } { }
+    fn keep_refusal(_reply: SavedReply) -> Earlier fails { ChangeError } { .New }
+    fn undo() { std.sync.Shared.with_mutex<Toy, ()>(toy) { mut t => t.rows.clear() } }
+    fn settle() fails { ChangeError } { }
+}
+
+priv fn count_rows(room: u64) -> (u64, u64) needs { Rows } fails { ReadError } {
+    let batch = RowBatch.new()
+    let after: Option<u64> = .None
+    let rows: u64 = 0
+    let calls: u64 = 0
+    while true {
+        batch.reset(room, 1_000)
+        let more = Rows.scan(1, after, mut batch)?
+        calls += 1
+        rows += batch.len()
+        if !more { break }
+        after = .Some(batch.number(batch.len() - 1))
+    }
+    (rows, calls)
+}
+
+test "one layer gives both services, and reads see changes" {
+    provide { ToyTables } {
+        Changes.begin(Structure.unknown().id, Cutoff {})?
+        for i in 0u8..5 { let _ = Changes.insert(1, .None, [i, i])? }
+        assert count_rows(2)? == (5u64, 3u64)
+        assert count_rows(5)? == (5u64, 1u64)
+        // A batch with no room still takes one, so a reader always gets somewhere.
+        assert count_rows(0)? == (5u64, 5u64)
+        let cleared: Vec<RowAt> = []
+        assert (try Changes.delete(1, [1], 10, Cutoff {}, mut cleared)) == Result<u64, ChangeError>.Err(.TooManyRows)
+        Changes.undo()
+        assert count_rows(2)? == (0u64, 1u64)
+    }
+}
+
+test "a row batch drops an unfinished row and keeps its place for absent ones" {
+    let b = RowBatch.new()
+    b.reset(10, 100)
+    b.add(7, std.Uuid { hi: 1, lo: 2 }, b"first")
+    // A read that found a page changed under it starts its row again.
+    b.start_row()
+    b.bytes.push_bytes(b"rubb")
+    b.start_row()
+    b.bytes.push_bytes(b"second")
+    b.end_row(8, std.Uuid { hi: 3, lo: 4 })
+    b.bytes.push_bytes(b"more rubbish")
+    b.add_absent()
+    b.add(9, std.Uuid.nil(), b"third")
+    assert b.len() == 4
+    assert b.row(0) == b"first"
+    assert b.row(1) == b"second" && b.number(1) == 8 && b.id(1) == std.Uuid { hi: 3, lo: 4 }
+    assert !b.is_here(2) && b.row(2).is_empty()
+    assert b.is_here(3) && b.row(3) == b"third"
+    b.reset(2, 3)
+    assert b.len() == 0 && b.has_room()
+    b.add(1, std.Uuid.nil(), b"over")
+    assert !b.has_room()
+}

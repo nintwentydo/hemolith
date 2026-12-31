@@ -1,0 +1,579 @@
+/// A login can't tell a table it isn't allowed to use from one that isn't there.
+///
+/// Each test sends the same random requests to two databases that a login mustn't be able to tell apart.
+/// Everything it gets back has to be the same: answers, refusals, places and suggestions.
+namespace hemolith.run
+
+/// The part of the database that a login can see. `badge` and `thing` are more fields for Person.
+priv fn seen_part(more: str) -> str {
+    "create table Shop (name text unique, size int optional, kind enum('big', 'small') default 'small');
+    create table Person (name text, age int optional, code text unique optional, shop references Shop optional inverse staff on delete set null, boss references Person optional inverse team, note json optional$more);
+    create table Trip (a references Shop inverse leaving on delete cascade, b references Shop inverse arriving on delete cascade, cost int check (cost >= 0), from a to b);"
+}
+
+priv const SEEN_ROWS: str = "
+    insert into Shop set name = 'North', size = 3; insert into Shop set name = 'South'; insert into Shop set name = 'West', size = 9, kind = 'big'; insert into Shop set name = 'Empty';
+    insert into Person set name = 'Ann', age = 40, code = 'a', shop = one(Shop where name = 'North');
+    insert into Person set name = 'Bo', age = 30, code = 'b', shop = one(Shop where name = 'South'), boss = one(Person where name = 'Ann');
+    insert into Person set name = 'Cy', boss = one(Person where name = 'Ann'), note = '[1]';
+    insert into Person set name = 'Di', age = 7;
+    insert into Trip set a = one(Shop where name = 'North'), b = one(Shop where name = 'South'), cost = 4;
+    insert into Trip set a = one(Shop where name = 'South'), b = one(Shop where name = 'West'), cost = 5;"
+
+/// Tables that hold on to rows that a login can see, with every kind of link to them.
+priv const PAYROLL: str = "
+    create table Payroll (person references Person inverse pay on delete restrict, salary int, secret text unique optional);
+    create table Knows (x references Person, y references Person, weight int check (weight > 0), between x and y inverse friends);
+    create index on Payroll (salary);"
+
+/// The same two tables, with every name in them different and other fields as well.
+priv const ZEBRA: str = "
+    create table Zebra (extra boolean optional, owner references Person inverse stripes on delete restrict, height decimal(2), label text unique optional);
+    create table Likes (p references Person, q references Person, depth int check (depth > 0), size float optional, between p and q inverse fans);
+    create index on Zebra (height, label);"
+
+priv const PAYROLL_ROWS: str = "
+    insert into Payroll set person = one(Person where name = 'Ann'), salary = 100, secret = 's1';
+    insert into Payroll set person = one(Person where name = 'Di'), salary = 200;
+    insert into Knows set x = one(Person where name = 'Ann'), y = one(Person where name = 'Bo'), weight = 1;"
+
+priv const ZEBRA_ROWS: str = "
+    insert into Zebra set owner = one(Person where name = 'Ann'), height = 1.5, label = 's1';
+    insert into Zebra set owner = one(Person where name = 'Di'), height = 2;
+    insert into Likes set p = one(Person where name = 'Ann'), q = one(Person where name = 'Bo'), depth = 1;"
+
+// --- Random requests ---
+
+/// Names from both databases, so that some are wrong in one, some in the other, and some in both.
+priv const TABLES: [str; 14] = ["Shop", "Person", "Trip", "Shop", "Person", "Trip", "Payroll", "Knows", "Zebra", "Likes", "Lease", "Stall", "Payrol", "Persn"]
+priv const NAMES: [str; 44] = ["name", "size", "kind", "age", "shop", "boss", "code", "note", "a", "b", "cost", "staff", "team", "leaving", "arriving", "id", "name", "age", "shop", "boss",
+    "hops", "start", "end", "first", "pay", "friends", "stripes", "fans", "salary", "secret", "height", "label", "weight", "depth", "x", "p", "person", "owner", "badge", "thing", "wearers", "things", "salry", "stripe"]
+priv const VALUES: [str; 14] = ["1", "0", "2.5", "'Ann'", "'big'", "null", "$$n", "$$gone", "'x'", "true", "$$paid", "$$striped", "$$shopped", "$$big"]
+
+/// Things that make sense in Shop, in Person and in Trip.
+priv const SHOP_VALUES: [str; 9] = ["size", "name", "kind", "count(staff)", "id", "exists(staff where age > 8)", "max(age from staff)", "count(leaving)", "list(name from staff)"]
+priv const PERSON_VALUES: [str; 11] = ["name", "age", "code", "shop.name", "shop", "boss.name", "badge.id", "thing", "count(team)", "one(Shop where name = 'North').size", "id"]
+priv const TRIP_VALUES: [str; 4] = ["a.name", "b.size", "cost", "a"]
+priv const SHOP_TESTS: [str; 7] = ["kind = $$big", "size > 2", "name = 'Empty'", "name = 'Far'", "exists(staff)", "size is null", "name = 'New'"]
+priv const PERSON_TESTS: [str; 12] = ["shop = $$shopped", "badge = $$paid", "thing = $$paid", "thing = $$shopped", "age > 8", "name = 'Di'", "name = 'Ann'", "name = 'Cy'", "shop is not null", "badge is not null", "exists(team)", "name = 'New'"]
+priv const TRIP_TESTS: [str; 3] = ["cost > 4", "a.name = 'North'", "b.size > 1"]
+priv const SHOP_SETS: [str; 6] = ["size = 4", "name = 'North'", "name = 'Far'", "kind = 'big'", "size = size + 1", "size = null"]
+priv const PERSON_SETS: [str; 15] = ["badge = $$paid", "thing = $$paid", "thing = $$striped", "shop = $$shopped", "age = 1", "code = 'a'", "shop = $$gone", "boss = $$gone", "badge = $$gone", "thing = badge", "thing = shop", "badge = $$gone, thing = badge", "shop = one(Shop where name = 'South')", "name = 'Zoe'", "code = null"]
+priv const TRIP_SETS: [str; 4] = ["cost = 9", "cost = -1", "a = $$gone", "b = one(Shop where name = 'North')"]
+
+priv fn sensible(mut d: PlainDice, table: str, shop: [str], person: [str], trip: [str]) -> Option<str> {
+    if chance(mut d, 35) { return .None }
+    match table {
+        "Shop" => .Some(any_of(mut d, shop)),
+        "Person" => .Some(any_of(mut d, person)),
+        "Trip" => .Some(any_of(mut d, trip)),
+        _ => .None,
+    }
+}
+
+priv fn value_for(mut d: PlainDice, table: str) -> str {
+    if sensible(mut d, table, SHOP_VALUES, PERSON_VALUES, TRIP_VALUES) is .Some(good) { return good.clone() }
+    any_expression(mut d, 2)
+}
+
+priv fn test_for(mut d: PlainDice, table: str) -> str {
+    if sensible(mut d, table, SHOP_TESTS, PERSON_TESTS, TRIP_TESTS) is .Some(good) { return good.clone() }
+    any_condition(mut d, 1)
+}
+
+priv fn sets_for(mut d: PlainDice, table: str) -> str {
+    if sensible(mut d, table, SHOP_SETS, PERSON_SETS, TRIP_SETS) is .Some(good) { return good.clone() }
+    any_sets(mut d)
+}
+
+priv fn any_of(mut d: PlainDice, words: [str]) -> str { words[pick(mut d, words.len())].clone() }
+
+priv fn any_table(mut d: PlainDice) -> str { if chance(mut d, 70) { TABLES[pick(mut d, 6)].clone() } else { any_of(mut d, TABLES) } }
+
+priv fn any_name(mut d: PlainDice) -> str { if chance(mut d, 65) { NAMES[pick(mut d, 20)].clone() } else { any_of(mut d, NAMES) } }
+
+priv fn any_path(mut d: PlainDice) -> str {
+    let path = any_name(mut d)
+    while chance(mut d, 25) { path = "$path.${any_name(mut d)}" }
+    path
+}
+
+priv fn any_rows(mut d: PlainDice, depth: u64) -> str {
+    let from = if chance(mut d, 50) { any_table(mut d) } else { any_path(mut d) }
+    if chance(mut d, 25) { from = "$from as ${any_name(mut d)}" }
+    if chance(mut d, 60) { from = "$from where ${any_condition(mut d, depth)}" }
+    from
+}
+
+priv fn any_expression(mut d: PlainDice, depth: u64) -> str {
+    if depth == 0 || chance(mut d, 55) { return if chance(mut d, 70) { any_path(mut d) } else { any_of(mut d, VALUES) } }
+    match pick(mut d, 6) {
+        0 => "count(${any_rows(mut d, depth - 1)})",
+        1 => "list(${any_expression(mut d, depth - 1)} from ${any_rows(mut d, depth - 1)})",
+        2 => "one(${any_rows(mut d, depth - 1)}).${any_name(mut d)}",
+        3 => "max(${any_expression(mut d, depth - 1)} from ${any_rows(mut d, depth - 1)})",
+        4 => "sum(${any_path(mut d)})",
+        _ => "${any_expression(mut d, depth - 1)} + ${any_expression(mut d, depth - 1)}",
+    }
+}
+
+priv fn any_condition(mut d: PlainDice, depth: u64) -> str {
+    match pick(mut d, 8) {
+        0 => "true",
+        1 => "exists(${any_rows(mut d, if depth == 0 { 0 } else { depth - 1 })})",
+        2 => "${any_path(mut d)} is null",
+        3 => "${any_path(mut d)} is not null",
+        4 => "name = ${any_of(mut d, ["'Ann'", "'Bo'", "'Di'", "'North'", "'South'", "'Empty'"])}",
+        5 if depth > 0 => "${any_condition(mut d, depth - 1)} and ${any_condition(mut d, depth - 1)}",
+        _ => "${any_expression(mut d, depth)} ${any_of(mut d, ["=", "!=", "<", ">="])} ${any_expression(mut d, depth)}",
+    }
+}
+
+priv fn any_sets(mut d: PlainDice) -> str {
+    let sets: Vec<str> = []
+    for _ in 0..=pick(mut d, 3) {
+        // References get a row that isn't there quite often, and a row that is.
+        let value = if chance(mut d, 25) { "$$gone" } else if chance(mut d, 30) { "one(${any_table(mut d)} where ${any_condition(mut d, 0)})" } else { any_expression(mut d, 1) }
+        sets.push("${any_name(mut d)} = $value")
+    }
+    std.text.join(sets, ", ")
+}
+
+priv fn any_statement(mut d: PlainDice) -> str {
+    let table = any_table(mut d)
+    match pick(mut d, 12) {
+        0 | 1 | 2 | 3 | 4 => {
+            let from = match pick(mut d, 9) {
+                0 => "reachable($table)",
+                1 => "paths($table, ${any_of(mut d, ["1", "2"])})",
+                2 => "cheapest($table, ${any_name(mut d)})",
+                _ => table.clone(),
+            }
+            if chance(mut d, 20) { from = "$from as ${any_name(mut d)}" }
+            if chance(mut d, 50) { from = "$from where ${test_for(mut d, table)}" }
+            if chance(mut d, 12) { from = "$from group by ${any_path(mut d)}" }
+            if chance(mut d, 25) { from = "$from order by ${value_for(mut d, table)}" }
+            let heading: str = if chance(mut d, 20) { " as ${any_name(mut d)}" } else { "" }
+            "select ${value_for(mut d, table)}$heading, ${value_for(mut d, table)} as other from $from"
+        },
+        5 | 6 => {
+            // Most random inserts leave something out, so some start from a good one.
+            let start: str = if chance(mut d, 25) { "" } else if table == "Trip" { "cost = 1, a = one(Shop where name = 'North'), b = one(Shop where name = 'West'), " } else { "name = 'New', " }
+            "insert into $table set $start${sets_for(mut d, table)}"
+        },
+        7 | 8 => "update $table set ${sets_for(mut d, table)} where ${test_for(mut d, table)}",
+        9 | 10 => "delete from $table where ${test_for(mut d, table)}",
+        _ => any_of(mut d, ["create table Payroll (n int)", "create table Zebra (n int)", "create table Lunch (n int, p references Payroll)", "drop table Payroll restrict", "drop table Zebra restrict",
+            "create index on Payroll (salary)", "create index on Person (age)"]),
+    }
+}
+
+/// How often each kind of thing came back, so that a test can tell it wasn't about nothing.
+@derive(Copy)
+priv struct Heard { fine: u64, unknown: u64, refused: u64, missing: u64, blocked: u64, clash: u64, not_read: u64, other: u64 }
+
+priv fn hear(mut h: Heard, said: str) {
+    if said.starts_with("changed") { h.fine += 1 }
+    else if said.starts_with("unknown_table") { h.unknown += 1 }
+    else if said.starts_with("missing_permission") { h.refused += 1 }
+    else if said.starts_with("missing_row") { h.missing += 1 }
+    else if said.starts_with("delete_blocked") { if said.contains("this login can't see") { h.blocked += 1 } }
+    else if said.starts_with("unique_clash") { h.clash += 1 }
+    else if said.starts_with("not read") { h.not_read += 1 }
+    else { h.other += 1 }
+}
+
+/// What a login may do, from what it may do to `Shop`, `Person` and `Trip`. It can't do anything else.
+@derive(Copy)
+priv struct TestLogin { shop: [bool; 4], person: [bool; 4], trip: [bool; 4] }
+
+priv const ALL: [bool; 4] = [true, true, true, true]
+priv const READS: [bool; 4] = [true, false, false, false]
+priv const ADDS: [bool; 4] = [false, true, false, false]
+priv const NONE: [bool; 4] = [false, false, false, false]
+
+priv fn may_do(login: TestLogin, tables: [u32; 3], need: Need) -> bool {
+    let at: u64 = match need.action {
+        .Read => 0,
+        .Add => 1,
+        .Change => 2,
+        .Delete => 3,
+        .Structure => return false,
+    }
+    if need.table == tables[0] { login.shop[at] } else if need.table == tables[1] { login.person[at] } else if need.table == tables[2] { login.trip[at] } else { false }
+}
+
+/// Everything a login hears from one database, request by request, with what's saved after each.
+priv fn hear_all(setup: str, login: TestLogin, seed: u64, count: u64, others: Vec<str>, mut heard: Heard) -> Vec<str> fails { ReadError } {
+    let out: Vec<str> = []
+    // Both databases get the same clock and the same random numbers, so new rows get the same IDs.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(setup)?
+        defer MemoryStore.release(move store)
+        let s = store.schema()
+        let tables = [number_of_table(s, "Shop"), number_of_table(s, "Person"), number_of_table(s, "Trip")]
+        let params = Params.new()
+        params.set("n", .Int(1))
+        params.set("gone", .Text(uid(999).text()))
+        // One names a table that's hidden in the first database, one in the second, and one that anyone can see.
+        params.set("paid", named("Payroll", 1))
+        params.set("striped", named("Zebra", 1))
+        params.set("shopped", named("Shop", 999))
+        params.set("big", .Choice("big"))
+        let d = PlainDice { state: seed }
+        let mine: Vec<str> = ["Shop", "Person", "Trip"]
+        let hidden = saved_rows(store, others)?
+        let before = saved_rows(store, mine)?
+        for _ in 0..count {
+            let text = any_statement(mut d)
+            let said = say(store, text, params, { need => may_do(login, tables, need) })
+            hear(mut heard, said)
+            let after = saved_rows(store, mine)?
+            // A refusal saves nothing, and nothing ever touches what's hidden.
+            if !said.starts_with("changed") { assert after == before }
+            assert saved_rows(store, others)? == hidden
+            out.push("$text\n  $said\n$after")
+            before = move after
+        }
+    }
+    out
+}
+
+priv fn compare_heard(a: Vec<str>, b: Vec<str>) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        if a[i] != b[i] { dbg("They differ.\n${start_of(a[i])}\n--- and\n${start_of(b[i])}") }
+        assert a[i] == b[i]
+    }
+}
+
+/// The request and what came back.
+priv fn start_of(text: str) -> str { "${text[..text.floor_char_boundary(600)]}…" }
+
+priv const LOGINS: [TestLogin; 4] = [
+    TestLogin { shop: ALL, person: ALL, trip: ALL },
+    TestLogin { shop: READS, person: ALL, trip: READS },
+    TestLogin { shop: READS, person: ADDS, trip: NONE },
+    TestLogin { shop: ADDS, person: [true, true, false, true], trip: READS },
+]
+
+test "a hidden table looks the same as no table" (seed: u64) {
+    let heard = Heard { fine: 0, unknown: 0, refused: 0, missing: 0, blocked: 0, clash: 0, not_read: 0, other: 0 }
+    for i in 0..LOGINS.len() {
+        // With no rows in the hidden tables, even a delete is the same.
+        let with = hear_all("${seen_part("")}$PAYROLL$SEEN_ROWS", LOGINS[i], seed * 7 + i, 150, ["Payroll", "Knows"], mut heard)?
+        let without = hear_all("${seen_part("")}$SEEN_ROWS", LOGINS[i], seed * 7 + i, 150, [], mut heard)?
+        compare_heard(with, without)
+    }
+}
+
+test "nothing about a hidden table comes out, even if a row points to it or it points back" (seed: u64) {
+    let heard = Heard { fine: 0, unknown: 0, refused: 0, missing: 0, blocked: 0, clash: 0, not_read: 0, other: 0 }
+    for i in 0..LOGINS.len() { compare_named(LOGINS[i], seed * 7 + i, 150, chance_of(seed), mut heard)? }
+}
+
+/// Half the time there's another hidden table, whose rows go when a shop does.
+priv fn chance_of(seed: u64) -> bool { seed % 2 == 0 }
+
+/// The same database twice, with every name in its hidden tables changed.
+priv fn compare_named(login: TestLogin, seed: u64, count: u64, cascades: bool, mut heard: Heard) fails { ReadError } {
+    let lease: str = if cascades { "create table Lease (shop references Shop on delete cascade, rent int);" } else { "" }
+    let stall: str = if cascades { "create table Stall (area int, spot references Shop inverse stalls on delete cascade);" } else { "" }
+    let a = "${seen_part(", badge references Payroll optional inverse wearers, thing references Shop | Payroll optional inverse things")}$PAYROLL$lease$SEEN_ROWS$PAYROLL_ROWS
+        update Person set badge = one(Payroll where salary = 100), thing = one(Payroll where salary = 200) where name = 'Bo'"
+    let b = "${seen_part(", badge references Zebra optional inverse holders, thing references Shop | Zebra optional inverse things")}$ZEBRA$stall$SEEN_ROWS$ZEBRA_ROWS
+        update Person set badge = one(Zebra where height = 1.5), thing = one(Zebra where height = 2) where name = 'Bo'"
+    let one = hear_all(a, login, seed, count, ["Payroll", "Knows"], mut heard)?
+    let two = hear_all(b, login, seed, count, ["Zebra", "Likes"], mut heard)?
+    compare_heard(one, two)
+}
+
+test "a delete only says that a hidden table is in the way if nothing else is wrong" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let lease = "create table Lease (shop references Shop on delete cascade, rent int);"
+        let secret = "create table Secret (trip references Trip on delete set null optional);"
+        let onward = "create table Onward (shop references Shop on delete cascade); create table Beyond (onward references Onward on delete cascade);"
+        let reads = "This request would delete rows of"
+        for (extra, trip, shop, text, wanted) in [
+            (lease.clone(), ALL, READS, "delete from Shop where true", "missing_permission at nowhere: $reads Shop, and"),
+            (lease.clone(), ALL, ALL, "delete from Shop where true; select bogus from Shop", "unknown_field at 36..41:"),
+            (secret.clone(), READS, ALL, "delete from Shop where true", "missing_permission at nowhere: $reads Trip, and"),
+            (lease.clone(), READS, ALL, "delete from Shop where true", "missing_permission at nowhere: $reads Trip, and"),
+            (lease.clone(), ALL, ALL, "delete from Shop where true", "missing_permission at nowhere: This delete also reaches rows in a table that this login can't use"),
+            (secret.clone(), ALL, ALL, "delete from Shop where true", "missing_permission at nowhere: This delete also reaches rows in a table that this login can't use"),
+            (onward, ALL, ALL, "delete from Shop where true", "missing_permission at nowhere: This delete also reaches rows in a table that this login can't use"),
+        ] {
+            let login = TestLogin { shop, person: ALL, trip }
+            let with = store_with("${seen_part("")}$extra")?
+            defer MemoryStore.release(move with)
+            let without = store_with(seen_part(""))?
+            defer MemoryStore.release(move without)
+            let tables = [number_of_table(with.schema(), "Shop"), number_of_table(with.schema(), "Person"), number_of_table(with.schema(), "Trip")]
+            let said = say(with, text, Params.new(), { need => may_do(login, tables, need) })
+            if !said.starts_with(wanted) { dbg("$extra $text: $said") }
+            assert said.starts_with(wanted)
+            if !wanted.contains("also reaches") { assert say(without, text, Params.new(), { need => may_do(login, tables, need) }) == said }
+        }
+    }
+}
+
+test "the random requests hear every kind of refusal" {
+    let heard = Heard { fine: 0, unknown: 0, refused: 0, missing: 0, blocked: 0, clash: 0, not_read: 0, other: 0 }
+    for seed in 1_000..1_012u64 { for i in 0..LOGINS.len() { compare_named(LOGINS[i], seed * 7 + i, 150, seed % 2 == 0, mut heard)? } }
+    dbg("fine ${heard.fine} unknown ${heard.unknown} refused ${heard.refused} missing ${heard.missing} blocked ${heard.blocked} clash ${heard.clash} not read ${heard.not_read} other ${heard.other}")
+    assert heard.fine > 500 && heard.unknown > 500 && heard.refused > 500 && heard.missing > 20
+    assert heard.blocked > 20 && heard.clash > 10 && heard.not_read < heard.fine + heard.unknown + heard.refused + heard.other
+}
+
+/// Every refusal from the storage that carries a table, a field or a row's ID, and what each login hears.
+/// The first can read everything. The second can change and delete people, but not read them, can read
+/// shops, and can't see Payroll or Knows at all.
+test "a refusal from the storage says no more than the login can see" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("${seen_part(", badge references Payroll optional, thing references Shop | Payroll optional")}$PAYROLL")?
+        defer MemoryStore.release(move store)
+        let s = store.schema()
+        let (shop, person, payroll) = (number_of_table(s, "Shop"), number_of_table(s, "Person"), number_of_table(s, "Payroll"))
+        let (badge, thing) = (person_slot(s, "badge"), person_slot(s, "thing"))
+        let code_index: u32 = if s.table_named("Person") is .Some(t) { t.uniques[0].number } else { 0 }
+        let (one, two) = (uid(1), uid(2))
+        let blockers: Vec<Blocker> = [Blocker { table: person, slot: person_slot(s, "shop"), count: 2, first: [one] }, Blocker { table: payroll, slot: 0, count: 7, first: [two] }]
+        for (error, all, some) in [
+            (ChangeError.IdTaken { table: person, id: one }, "Person has already used the ID $one.", "Person has already used the ID $one."),
+            (.UniqueClash { table: person, index: code_index, ids: (one, two) }, "Two rows of Person have the same code, which has to be unique: $one and $two.", "Two rows of Person have the same code, which has to be unique."),
+            (missing_target(person, badge, payroll), "Person.badge points at a Payroll that isn't there.", "Person.badge points at a row that isn't there."),
+            (missing_target(person, thing, payroll), "Person.thing points at a Payroll that isn't there.", "Person.thing points at a row that isn't there."),
+            (missing_target(person, thing, shop), "Person.thing points at a Shop that isn't there.", "Person.thing points at a Shop that isn't there."),
+            (.KeyTooLong { table: person, index: code_index, id: one }, "What's in code of a Person is too long to index.", "What's in code of a Person is too long to index."),
+            (.DeleteBlocked(move blockers), "2 in Person, through shop and 7 in Payroll, through person", "Rows still point at what this deletes: some that this login can't see."),
+        ] {
+            assert hear_failure(store, error, anything).contains(all)
+            let heard = hear_failure(store, error, { need => if need.table == person { !(need.action is .Read) } else { need.table == shop && need.action is .Read } })
+            if !heard.contains(some) { dbg("$heard, and not: $some") }
+            assert heard.contains(some) && !heard.contains("Payroll") && !heard.contains("$two")
+        }
+    }
+}
+
+priv fn person_slot(s: hemolith.schema.Schema, name: str) -> u16 {
+    let .Some(t) = s.table_named("Person") else { return 0 }
+    if t.field_named(name) is .Some(f) { f.slot } else { 0 }
+}
+
+priv fn missing_target(table: u32, slot: u16, target: u32) -> ChangeError {
+    ChangeError.MissingRow { table, slot, id: uid(1), target: hemolith.value.RowRef { table: target, id: uid(2) } }
+}
+
+/// What a login hears when the storage refuses its change with a certain error.
+priv fn hear_failure(store: MemoryStore, error: ChangeError, may: Need -> bool) -> str needs { std.sys.Clock, std.sys.Random } {
+    let watch = new_watch()
+    defer end_watch(move watch)
+    fail_change(watch, .Finish, 1, error)
+    match (try send_watched(store, watch, "insert into Person set name = 'Zoe'; delete from Person where true", PLENTY, may)) {
+        .Ok(_) => "fine",
+        .Err(e) => error_text(e),
+    }
+}
+
+/// A reference has the ID in it. After a change the row might be gone, and only someone who can read its table
+/// gets to know that.
+test "the ID in a reference never leads to a table that the login can't read" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for secret in ["x", "x".repeat(50_000)] {
+            let store = store_with("create table Payroll (secret text); create table Person (name text, age int, badge references Payroll optional);
+                insert into Payroll set secret = '$secret'; insert into Person set name = 'Bo', age = 30, badge = one(Payroll where secret != '')")?
+            defer MemoryStore.release(move store)
+            let person = number_of_table(store.schema(), "Person")
+            let watch = new_watch()
+            defer end_watch(move watch)
+            let text = "update Person set age = 31 where name = 'Bo'; select badge.id as id, name from Person where badge.id is not null"
+            let limits = Limits { memory: 20_000, ..PLENTY }
+            let said = refused_code(try send_watched(store, watch, text, limits, { need => need.table == person }))
+            if said != "changed 1" { dbg("${secret.len()} bytes: $said") }
+            assert said == "changed 1"
+            assert calls_of(watch, .Find) == 0 && rows_of(watch, .Get) == 0
+        }
+    }
+}
+
+/// That login can still be told an ID that opens nothing, but only inside a request that can't succeed.
+test "the ID of a deleted row never gets out to someone who can't read its table" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Payroll (secret text); create table Person (name text, badge references Payroll optional);
+            insert into Payroll set id = '${uid(5).text()}', secret = 'x'; insert into Person set name = 'Bo', badge = one(Payroll)")?
+        defer MemoryStore.release(move store)
+        let person = number_of_table(store.schema(), "Person")
+        let before = saved_rows(store, ["Payroll", "Person"])?
+        let text = "delete from Payroll where true; select badge.id as id from Person"
+        // Someone who can read it hears about the ID, and someone who can't hears about the save.
+        for (reads, wanted) in [(true, "missing_row at 39..47:"), (false, "delete_blocked at nowhere:")] {
+            let said = say(store, text, Params.new(), { need => need.table == person || need.action is .Delete || reads })
+            if !said.starts_with(wanted) { dbg("$reads: $said") }
+            assert said.starts_with(wanted) && !said.contains(uid(5).text())
+            assert saved_rows(store, ["Payroll", "Person"])? == before
+        }
+    }
+}
+
+test "a login that may only do one thing with a table still knows that it's there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); insert into T set n = 1")?
+        defer MemoryStore.release(move store)
+        for action in [Action.Read, .Add, .Change, .Delete] {
+            for (text, needs) in [("select n from T", Action.Read), ("insert into T set n = 2", .Add), ("update T set n = 3 where true", .Change), ("delete from T where true", .Delete)] {
+                let said = say(store, text, Params.new(), { need => need.action == action })
+                let right = said.starts_with("changed") || said.starts_with("missing_permission")
+                if !right || said.starts_with("changed") && needs != action { dbg("$action, $text: $said") }
+                assert right && (needs == action || said.starts_with("missing_permission"))
+            }
+        }
+        assert say(store, "delete from T where true", Params.new(), { _need => false }).starts_with("unknown_table")
+    }
+}
+
+/// How a request with little work left ends, for every amount up to `most`.
+priv fn ends_by_work(store: MemoryStore, text: str, params: Params, most: u64, may: Need -> bool) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return ["not read: ${e.message}"] }
+    let ends: Vec<str> = []
+    for work in 0..most {
+        match (try send(store, request, text, params, Limits { work, ..PLENTY }, may)) {
+            .Ok(done) => ends.push("changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}"),
+            .Err(e) => ends.push(error_text(e)),
+        }
+    }
+    ends
+}
+
+/// The login can guess at an ID in a table that it can't see. The answer doesn't say whether the row is there, and
+/// neither does the work it takes to find that nothing points at it.
+test "a guess at a hidden row's ID takes the same work, right or wrong" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Payroll (salary int); create table Shop (size int); create table Person (name text, badge references Payroll optional, spot references Payroll | Shop optional inverse here);
+            insert into Payroll set id = '${uid(5).text()}', salary = 1; insert into Shop set size = 1")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into Person set name = 'p$i'" for i in 0..40u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 40")
+        let payroll = number_of_table(store.schema(), "Payroll")
+        let (there, not_there) = (Params.new(), Params.new())
+        there.set("guess", .Row { table: .None, id: uid(5) })
+        not_there.set("guess", .Row { table: .None, id: uid(6) })
+        for before in ["", "update Person set name = name where name = 'p7'; ", "update Shop set size = 2 where true; "] {
+            for ask in ["select name from Person where badge = $$guess", "select count(Person where badge = $$guess) as n from Shop", "select exists(Person as p where p.badge = $$guess and p.name = 'p3') as x from Shop"] {
+                let text = "$before$ask"
+                let right = ends_by_work(store, text, there, 150, { need => need.table != payroll })
+                let wrong = ends_by_work(store, text, not_there, 150, { need => need.table != payroll })
+                for work in 0..right.len() {
+                    if right[work] != wrong[work] { dbg("$text with $work: ${right[work]}, not ${wrong[work]}") }
+                    assert right[work] == wrong[work]
+                }
+                // Some of them were refused, and the last one wasn't. A change saves the same row each time.
+                assert right[0].starts_with("work_limit") && right[right.len() - 1].starts_with("changed")
+            }
+        }
+    }
+}
+
+/// What it takes to refuse a request: how much checking, how often it asks what the login may do, and the refusal.
+priv fn work_to_refuse(known: Structure, text: str, params: Params, seen: [u32]) -> (u64, u64, str) {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return (0, 0, "") }
+    let asked = std.sync.Atomic.new(0u64)
+    let effort: u64 = 0
+    let _ = check_as(request, text, known, params, 0, true, { need =>
+        let _ = asked.fetch_add(1, .Relaxed)
+        has_number(seen, need.table)
+    }, mut effort) catch { e => return (effort, asked.load(.Relaxed), "${e.code()} ${e.message}") }
+    (effort, asked.load(.Relaxed), "")
+}
+
+/// Nobody has to see the refusal to learn from it: how long it takes says something too. So this counts the work.
+test "refusing a hidden table takes the same work as refusing one that isn't there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Person (name text); create table Shop (name text); create table Secret (n int, person references Person inverse pay); create table Pair (a references Person, b references Person, between a and b inverse friends); create table Last (n int)")?
+        defer MemoryStore.release(move store)
+        let seen = [number_of_table(store.schema(), "Person"), number_of_table(store.schema(), "Shop"), number_of_table(store.schema(), "Last")]
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        let many = " or 1 = 1".repeat(5_000)
+        let params = Params.new()
+        params.set("hidden_row", .Row { table: .Some("Secret"), id: uid(1) })
+        params.set("absent_row", .Row { table: .Some("Sacret"), id: uid(1) })
+        for (text, there, gone) in [
+            ("select 1 as x from TABLE where false$many", "Secret", "Sacret"),
+            ("select 1 as x from paths(TABLE, 1) where false$many", "Pair", "Pare"),
+            ("insert into TABLE set n = 1; select 1 as x from Person where false$many", "Secret", "Sacret"),
+            ("update TABLE set n = 1 where false$many", "Secret", "Sacret"),
+            ("delete from TABLE where false$many", "Secret", "Sacret"),
+            ("select 1 as x from Person where exists(TABLE)$many", "Secret", "Sacret"),
+            ("select 1 as x from Person where exists(TABLE)$many", "pay", "poy"),
+            ("select 1 as x from Person where exists(TABLE)$many", "friends", "fronds"),
+            ("select 1 as x from Person where $$TABLE is null$many", "hidden_row", "absent_row"),
+            ("select 1 as x from Person; drop table TABLE", "Secret", "Sacret"),
+        ] {
+            let (effort, asked, said) = work_to_refuse(known, text.replace("TABLE", there), params, seen)
+            let (plain_effort, plain_asked, plain_said) = work_to_refuse(known, text.replace("TABLE", gone), params, seen)
+            assert said != ""
+            if effort != plain_effort || asked != plain_asked { dbg("${text[..40]} with $there: $effort and $asked, not $plain_effort and $plain_asked") }
+            assert effort == plain_effort && asked == plain_asked
+            // The words are the same but for the name.
+            assert said.replace(there, gone).replace("Secret", "Sacret") == plain_said
+        }
+    }
+}
+
+test "looking for a hidden name goes just as far as looking for one that isn't there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Person (name text); create table Secret (n int, person references Person inverse pay); create table Pair (a references Person, b references Person, between a and b inverse friends); create table Shop (owner references Person inverse shops)")?
+        defer MemoryStore.release(move store)
+        let schema = structure_of(store)?
+        let text = "select 1 as x from Person"
+        let request = hemolith.query.parse(text)?
+        let params = Params.new()
+        let person = number_of_table(schema, "Person")
+        let q = Asked { request, text, everything: schema, hidden: [number_of_table(schema, "Secret"), number_of_table(schema, "Pair")], may_restructure: false, params, now: 0 }
+        let far: u64 = 0
+        assert find_table(q, "Nothing", mut far) is .None
+        for name in ["Secret", "Pair"] {
+            let looked: u64 = 0
+            assert find_table(q, name, mut looked) is .None
+            assert looked == far
+        }
+        far = 0
+        assert find_way(q, person, "nothing", mut far) is .None
+        for name in ["pay", "friends"] {
+            let looked: u64 = 0
+            assert find_way(q, person, name, mut looked) is .None
+            assert looked == far
+        }
+        // Those that can be seen are found, past the hidden ones too.
+        assert seen_table_named(q, "Shop").is_some() && seen_way(q, person, "shops").is_some()
+        let everyone = Asked { hidden: [], ..q }
+        assert seen_table_named(everyone, "Secret").is_some() && seen_way(everyone, person, "pay") is .Some(.Field(_)) && seen_way(everyone, person, "friends") is .Some(.Pair { .. })
+    }
+}
+
+/// How much checking a delete from `T` counts.
+priv fn effort_of_delete(setup: str, hide: [str]) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = store_with(setup)?
+    defer MemoryStore.release(move store)
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let hidden: Vec<u32> = [number_of_table(known.schema, name) for name in hide]
+    let text = "delete from T where true"
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return 0 }
+    let params = Params.new()
+    let q = Asked { request, text, everything: known.schema, hidden, may_restructure: false, params, now: 0 }
+    let c = new_checker(true)
+    assert (try reach(mut c, q, number_of_table(known.schema, "T"), NOWHERE)).is_ok()
+    MOST_EFFORT - c.effort_left
+}
+
+test "how much a delete counts says nothing about hidden tables" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let seen = "create table T (n int); create table A (t references T on delete cascade); create table B (a references A optional on delete set null)"
+        let secret = "$seen; create table S1 (t references T); create table S2 (a references A, t references T); create table S3 (n int)"
+        let plain = effort_of_delete(seen, [])?
+        assert effort_of_delete(secret, ["S1", "S2", "S3"])? == plain
+        // The same tables do count for someone who can see them.
+        assert effort_of_delete(secret, [])? > plain
+    }
+}

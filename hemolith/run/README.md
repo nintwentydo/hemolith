@@ -1,0 +1,131 @@
+# Running requests
+
+This package takes a request that has been parsed, checks it against the structure of
+the database, chooses how to run it, and runs it. The result is the whole answer or
+one error. It's never part of an answer.
+
+It never touches a file. Rows come and go through two services, `Rows` and `Changes`,
+which are in `services.blood`. Each kind of storage gives them a layer.
+`Tables.InMemory` is one, for tests.
+
+## Run a request
+
+| Call | For |
+| --- | --- |
+| `read_request` | a request made only of `select`s |
+| `change_request` | a request that changes something |
+| `change_request_once` | the same, with an ID, so that sending it again doesn't repeat it |
+
+`changes_anything` says which kind a request is.
+
+```blood
+let request = hemolith.query.parse(text)?
+let q = Question { request, text, params, now, limits, stop }
+let answer = read_request(q, mut known, may)?
+for row in 0..answer.row_count() { show(answer.cell(row, 0)) }
+```
+
+- `known` is the structure you used last. Start with `Structure.unknown()`. Every call
+  brings it up to date first.
+- `may` says what the login can do. It's asked about each table the request touches.
+- `params` are the values for each `$name`. If you know a value's type, use
+  `Param.Exact`, `Param.Choice` or `Param.Row`.
+- `Ready.explain` says in words how a request will run.
+
+If you want to keep the check apart from the run, use `check`, then `read` or `change`.
+
+## What you can count on
+
+- **Changes happen together or not at all.** The reply is made before the save. If
+  `encode` can't make it, nothing is changed.
+- **`maybe_done` says whether anyone knows.** If it's false, the request changed
+  nothing. If it's true, the save may or may not have worked.
+- **A write with an ID gets its first reply again, even if that was a refusal.** Going
+  over the limit on work, memory or rows is a refusal too, so after that the app needs
+  a new ID. Running out of time, being stopped and a failure of the storage aren't.
+  Those are never saved, so the same ID can still work.
+- **A hidden table looks like one that doesn't exist.** The code and the words are the
+  same, so an error can't tell a login what it isn't allowed to know.
+  A request is only checked as its own login sees it, so a refusal takes as long either way.
+- **A plan never changes an answer.** `check_plainly` makes a request that looks at
+  every row and takes no shortcuts. Its answers are the same, in the same order
+  wherever the request asks for one. Without `order by`, rows can come in any order.
+- **`error.code()` never changes.** The message can.
+
+## Stop a request
+
+A request can end early in three ways, and then it changes nothing:
+
+- It goes over a limit: work, memory, rows in the answer, or time.
+- Someone sets the `stop` flag, from any thread.
+- The storage gives up, for either reason.
+
+Running code looks at the flag and the clock at least every 1,024 rows or comparisons,
+and sooner when the values are long. It looks once more just before the save. A layer has
+to look at both at least every 100 ms. Only the save can't be stopped once it starts.
+After that, the request says what became of it.
+
+A short request can finish just after its time is up, because it never got as far as
+looking at the clock.
+
+## Limits
+
+**Work** is one unit for each of these:
+
+- each row, link or index entry that's read, and each step of a walk
+- each row that's sorted, changed or removed, cascades included
+- every 1,024 bytes that are read as text, copied, compared or hashed
+- every 64 parts of an expression that are worked out
+
+Looking for rows costs at least one, even if there are none.
+
+**Memory** is the bytes that this request holds at once. Rows that belong to the
+database don't count, and neither does anything another request holds.
+
+Set both to fixed numbers, never to what the server can spare just then. Otherwise a
+write could be refused for good because of what someone else was doing.
+
+**Checking** a request, before it runs, has a limit of its own that nobody sets. It only
+matters for requests that are made to be slow, such as thousands of inserts into a table
+with thousands of fields, or a request that keeps changing the structure of a very large
+database. They're refused with `work_limit`. The time limit and the `stop` flag only
+count once the request runs. The slowest check we know of takes about 2 seconds.
+
+## Speed
+
+These are whole requests over the in-memory layer, in a release build, on a computer that
+was busy with other work. Each time is the middle one of 15.
+
+| Request | Time |
+| --- | --- |
+| One row by its ID | 4.5 µs |
+| The latest ten of a customer's hundred purchases, from an index | 9.4 µs |
+| Friends of friends, for someone with four friends | 23 µs |
+| The sum of a million rows | 106 ms |
+| A million rows, in groups | 189 ms |
+| Sorting a million numbers, to get the last ten | 1.2 s |
+| Sorting a million texts, to get the last ten | 1.2 s |
+
+A row by its ID takes 1.0 µs to read the text, 2.6 µs to check it and 1.2 µs to run it.
+Of the time to run it, about 0.25 µs is the in-memory layer finding the row.
+
+To run it again:
+
+```sh
+blood bench hemolith/run
+```
+
+## Files
+
+| File | What it has |
+| --- | --- |
+| `run.blood` | the calls above, in the right order |
+| `services.blood` | what a layer has to do |
+| `checker.blood`, `names.blood`, `expressions.blood`, `calls.blood`, `reads.blood`, `writes.blood`, `structure.blood` | checking a request |
+| `sight.blood` | what a login can see |
+| `ready.blood`, `plan.blood` | a request that has been checked |
+| `choose.blood`, `explain.blood` | choosing how to read, and saying so in words |
+| `runner.blood`, `loops.blood`, `select.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
+| `evaluate.blood`, `cell.blood`, `adder.blood`, `keeper.blood`, `seen.blood` | values, totals, sorting and repeats |
+| `answer.blood`, `error.blood` | what goes in and what comes out |
+| `memory.blood` and the other `memory_*.blood` | the in-memory layer |
