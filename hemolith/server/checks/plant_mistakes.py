@@ -623,6 +623,8 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "            c.head_only = asks_for_head(c.rx.view_of())\n            put_error(", "            put_error(", attack("too many connections")),
     ("a full server only reads once, and gives a HEAD that comes in pieces a body", S + "connection.blood",
      "    while blank_start(c.rx.view_of()) == c.rx.len() && ", "    if blank_start(c.rx.view_of()) == c.rx.len() && ", attack("too many connections")),
+    ("the server says that it's listening before it can accept anyone", S + "server.blood", "    std.sys.Net.set_nonblocking(listener, true)?\n",
+     "    say_listening(shared, address)\n    std.sys.Net.set_nonblocking(listener, true)?\n", attack("accepting can't start")),
     ("nobody hears that accepting couldn't start", S + "server.blood",
      "{ failed = .Some(cannot(\"accept connections\", e)) }", "{ say(shared.log, \"Can't accept connections: ${e.kind.message()}\") }", attack("accepting can't start")),
     ("a web page can ask for /health", S + "head.blood",

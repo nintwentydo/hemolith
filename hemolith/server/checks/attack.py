@@ -1225,6 +1225,8 @@ def accepting_cannot_start(server, ann):
         # The stand-in has nowhere to write its notes either, and ends with 1 for that too. What `serve` failed with comes first.
         text = said.read_text(errors="replace")
         expect(code == 1 and text.splitlines()[-2:] == ["Stopped", "Can't accept connections: Too many open files"], f"it ended with {code}, and said {text!r}")
+        # Whoever starts a server waits for this, and takes it that the server is up.
+        expect("Listening on" not in text, f"it said that it was listening, and then it couldn't accept anyone: {text!r}")
         return
     raise Wrong("the limit on files came too late 8 times in a row")
 

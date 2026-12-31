@@ -239,8 +239,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         // started, a thread gets its share like any other. So they all start before anyone can ask for anything.
         all_started = wait_for_threads(shared, settings.connections + OTHER_THREADS)
         if all_started {
-            say_listening(shared, address.with_port(port))
-            let accepting = try accept_until_told(listener, ready.signals, waiting, extra, shared)
+            let accepting = try accept_until_told(listener, address.with_port(port), ready.signals, waiting, extra, shared)
             if accepting is .Err(e) { failed = .Some(cannot("accept connections", e)) }
         }
         shared.phase.store(FINISHING, .Release)
@@ -343,9 +342,9 @@ priv const MS: u64 = 1_000_000
 
 priv fn cannot(what: str, e: std.sys.IoError) -> StartError { StartError { message: "Can't $what: ${e.kind.message()}" } }
 
-/// Hands each new connection to a thread until a signal comes. Nothing that goes wrong with one
-/// connection, or with accepting, ends this.
-priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
+/// Hands each new connection to a thread until a signal comes. It only fails before it has said that the server is listening. After
+/// that, nothing that goes wrong with one connection, or with accepting, ends this.
+priv fn accept_until_told(listener: std.os.Fd, address: std.sys.SocketAddr, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
                           extra: std.sync.Channel<std.os.Fd>, shared: Shared)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
@@ -355,6 +354,8 @@ priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, w
     if std.sys.Signals.poll_fd(signals) is .Some(watched) {
         std.sys.Poll.register_fd(mut poll, watched, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     }
+    // Whoever started the server waits for this, so everything that can fail comes before it.
+    say_listening(shared, address)
     let events: Vec<std.sys.PollEvent> = []
     let in_a_row: u64 = 0
     while true {
