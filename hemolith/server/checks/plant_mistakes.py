@@ -27,6 +27,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ending import end_all
+
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[2]
 S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
@@ -748,6 +750,7 @@ def run(command, folder):
     try:
         return process.returncode, process.communicate(timeout=300)[0], process.returncode
     except subprocess.TimeoutExpired:
+        end_all(process.pid)  # Blood's test program has a group of its own.
         os.killpg(process.pid, 9)
         return None, "ran out of time", None
 

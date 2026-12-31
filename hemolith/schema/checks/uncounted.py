@@ -69,13 +69,16 @@ def main():
             try:
                 if text:
                     path.write_text(text)
-                ran = subprocess.run(["blood", "--db", str(copy / "cache"), "--json", "test", "hemolith/schema", "-k", "count"], cwd=copy, capture_output=True, text=True, timeout=300)
+                # If Python kills `blood`, its test program runs on. `timeout` asks `blood` to end, and then both do.
+                ran = subprocess.run(["timeout", "--foreground", "-k", "30", "300", "blood", "--db", str(copy / "cache"), "--json", "test", "hemolith/schema", "-k", "count"], cwd=copy, capture_output=True, text=True)
+                if ran.returncode == 124:
+                    return "no result: it took more than 300 s"
                 said = json.loads(ran.stdout)
                 if said["refused"] or not said["choices"]:
                     return "didn't build"
                 stops = [choice["observation"]["stop"] for choice in said["choices"]]
                 return "noticed" if "Failed" in stops else "NOT NOTICED" if all(stop == "Complete" for stop in stops) else f"no result: {stops}"
-            except (ValueError, KeyError, subprocess.TimeoutExpired) as error:
+            except (ValueError, KeyError) as error:
                 return f"no result: {error!r}"[:300]
             finally:
                 path.write_text(right)

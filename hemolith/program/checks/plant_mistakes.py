@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from real import WORKSPACE, build
+from ending import run_with_limit  # After real.py, which says where that is.
 
 E, P, S, L = "hemolith/engine/", "hemolith/program/", "hemolith/store/", "hemolith/log/"
 KILL = ("kill.py", "--seconds", "20", "--seed", "7")
@@ -341,13 +342,13 @@ def run(folder, program, check):
     """What this check says is wrong with the code in this folder. An empty text if nothing is. The second is whether it broke instead."""
     script, *words = check
     if script == "blood":
-        ran = subprocess.run(["blood", "--db", str(folder / "db"), *words], cwd=folder, capture_output=True, text=True, timeout=600)
+        ran = run_with_limit(["blood", "--db", str(folder / "db"), *words], 600, cwd=folder)
         said = ran.stdout + ran.stderr
         failed = re.search(r"^  fail .*", said, re.M)
         return ("", False) if ran.returncode == 0 else (failed[0].strip()[:220], False) if failed else (said[-600:], True)
     own = Path(tempfile.mkdtemp(prefix="check-", dir=folder))
-    ran = subprocess.run([sys.executable, folder / "hemolith/program/checks" / script, "--program", program, *words], capture_output=True, text=True,
-                         timeout=600, env={**os.environ, "CHECK_FOLDER": str(own), "PYTHONDONTWRITEBYTECODE": "1"})
+    ran = run_with_limit([sys.executable, folder / "hemolith/program/checks" / script, "--program", program, *words], 600,
+                         env={**os.environ, "CHECK_FOLDER": str(own), "PYTHONDONTWRITEBYTECODE": "1"})
     if ran.returncode == 0:
         return "", False
     found = [line for line in ran.stdout.splitlines() if line.startswith("PROBLEM")]
