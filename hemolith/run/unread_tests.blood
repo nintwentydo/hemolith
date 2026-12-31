@@ -1,0 +1,52 @@
+/// What a login can work out about rows in a table that it knows of and can't read.
+namespace hemolith.run
+
+/// `author.id` never asks for the right to read Person. So neither the answer nor the work may say whether the row is there.
+test "a guess at the ID of a row that a login can't read takes the same work, right or wrong" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Person (name text); create table Post (title text, author references Person inverse posts);
+            insert into Person set id = '${uid(5).text()}', name = 'No posts'; insert into Person set name = 'Ann'; insert into Post set title = 'x', author = one(Person where name = 'Ann')")?
+        defer MemoryStore.release(move store)
+        let person = number_of_table(store.schema(), "Person")
+        let (there, not_there) = (Params.new(), Params.new())
+        there.set("guess", .Row { table: .None, id: uid(5) })
+        not_there.set("guess", .Row { table: .None, id: uid(6) })
+        for ask in ["select title from Post where author = $$guess", "select title from Post where author.id = $$guess"] {
+            // It may add people, so it knows of the table.
+            let right = ends_by_work(store, ask, there, 20, { need => need.table != person || need.action is .Add })
+            let wrong = ends_by_work(store, ask, not_there, 20, { need => need.table != person || need.action is .Add })
+            for work in 0..right.len() {
+                if right[work] != wrong[work] { dbg("$ask with $work: ${right[work]}, not ${wrong[work]}") }
+            }
+            assert right == wrong
+        }
+    }
+}
+
+/// The least work that a request succeeds with, if that's under `most`.
+priv fn least_unread_work(store: MemoryStore, text: str, most: u64, may: Need -> bool) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let ends = ends_by_work(store, text, Params.new(), most, may)
+    for work in 0..ends.len() { if ends[work].starts_with("changed") { return work } }
+    most
+}
+
+/// Nothing in these asks for the right to read Person. So what a Person has in it can't change the work or the memory.
+test "how long a row is that a login can't read shows nowhere" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for ask in ["select title from Post where author = '${uid(5).text()}'", "select title from Post where author.id = '${uid(5).text()}'", "select title from Post where exists(author.posts where title = 'x')"] {
+            let heard: Vec<str> = []
+            for secret in ["x", "x".repeat(50_000)] {
+                let store = store_with("create table Person (name text); create table Post (title text, author references Person inverse posts); create index on Post (title);
+                    insert into Person set id = '${uid(5).text()}', name = '$secret'; insert into Post set title = 'x', author = one(Person)")?
+                defer MemoryStore.release(move store)
+                let person = number_of_table(store.schema(), "Person")
+                let watch = new_watch()
+                defer end_watch(move watch)
+                let said = refused_code(try send_watched(store, watch, ask, Limits { memory: 40_000, ..PLENTY }, { need => need.table != person || need.action is .Add }))
+                heard.push("${least_unread_work(store, ask, 100, { need => need.table != person || need.action is .Add })} units, $said")
+            }
+            if heard[0] != heard[1] { dbg("$ask: ${heard[0]} with a short name, ${heard[1]} with a long one") }
+            assert heard[0] == heard[1]
+        }
+    }
+}
