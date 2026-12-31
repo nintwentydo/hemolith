@@ -144,7 +144,7 @@ priv fn spread_out() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
 }
 
 /// Where an index is in the plan.
-priv fn place_of(m: Moment, index: u32) -> u64 { m.s.plan.index_at(index) ?? 0 }
+priv fn place_of(m: Moment, index: u32) -> u64 { m.s.plan.with({ p => p.index_at(index) }) ?? 0 }
 
 /// All the rows of a table, with room for `room` of them at a time. With room for 100 it runs out of bytes long before that.
 priv fn all_rows(table: u32, room: u64) -> Vec<u64> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
@@ -190,7 +190,7 @@ priv fn all_users(m: Moment, i: u64, target: RowKey) -> Vec<u64> needs { std.sys
     let got: Vec<u64> = []
     // The way a layer takes the session's desk, and gives it back.
     let d = m.s.desk.with { mut own => std.mem.replace(mut own, Vec.new_linear<Desk>()) }
-    let done = try find_users(here, m.s.plan, mut d[0], i, target, hemolith.run.Cutoff {}) { row => got.push(row.number); true }
+    let done = m.s.plan.with { p => try find_users(here, p, mut d[0], i, target, hemolith.run.Cutoff {}) { row => got.push(row.number); true } }
     let old = m.s.desk.with { mut own => std.mem.replace(mut own, move d) }
     for x in move old { drop_desk(m.s.inner, move x) }
     match done {
@@ -212,7 +212,7 @@ test "damage: rows read in order are never left out without an error" {
         let page = FIRST_PAGE
         let want = [i for i in 1..=SPREAD]
         provide { Tables.Stored(m) } {
-            try_every_place(m, rows_tree(c), rows_spot(m.s.plan.table_at(c) ?? 0), mut page, want, { room => try all_rows(c, room) })?
+            try_every_place(m, rows_tree(c), rows_spot(m.s.plan.with({ p => p.table_at(c) }) ?? 0), mut page, want, { room => try all_rows(c, room) })?
         }
     }
 }
@@ -232,7 +232,7 @@ test "damage: an index read forwards or backwards never leaves rows out without 
             let want = [i for i in 1..=SPREAD]
             if backwards { want.reverse() }
             provide { Tables.Stored(m) } {
-                try_every_place(m, index_tree(index), m.s.plan.index_spot(place_of(m, index)), mut page, want, { room => try all_in_index(index, backwards, room) })?
+                try_every_place(m, index_tree(index), m.s.plan.with({ p => p.index_spot(place_of(m, index)) }), mut page, want, { room => try all_in_index(index, backwards, room) })?
             }
         }
     }
@@ -252,7 +252,7 @@ test "damage: the links of a row, and the rows that have links, are never left o
             let index = index_of(m.schema(), if targets { "D" } else { "C" }, "p")
             let want = [i for i in 1..=SPREAD]
             provide { Tables.Stored(m) } {
-                try_every_place(m, links_tree(index), m.s.plan.index_spot(place_of(m, index)), mut page, want, { room => try all_links(index, p, targets, room) })?
+                try_every_place(m, links_tree(index), m.s.plan.with({ p => p.index_spot(place_of(m, index)) }), mut page, want, { room => try all_links(index, p, targets, room) })?
             }
         }
     }
@@ -272,7 +272,7 @@ test "damage: a delete never misses a row that points at the one it deletes with
         let page = FIRST_PAGE
         let want = [i for i in 1..=SPREAD]
         provide { Tables.Stored(m) } {
-            try_every_place(m, links_tree(index), m.s.plan.index_spot(i), mut page, want, { _room => try all_users(m, i, target) })?
+            try_every_place(m, links_tree(index), m.s.plan.with({ p => p.index_spot(i) }), mut page, want, { _room => try all_users(m, i, target) })?
         }
     }
 }
@@ -295,12 +295,13 @@ test "damage: two rows with the same key are never the wrong two without an erro
             for cut in 2..SPREAD {
                 for harm in [Harm.Nothing, .TooHigh, .TooLow, .Early, .Late] {
                     if harm == .Late && cut + 1 == SPREAD { continue }
-                    let _ = put_in_two(m, index_tree(index), m.s.plan.index_spot(i), cut, harm, mut page)?
-                    let found = m.s.desk.with { mut d =>
-                        d[0].from.clear()
-                        hemolith.value.push_key(mut d[0].from, .Int(5), .Int, false) ?? ()
-                        try rows_with_key(here, m.s.plan, mut d[0], i)
-                    }
+                    let _ = put_in_two(m, index_tree(index), m.s.plan.with({ p => p.index_spot(i) }), cut, harm, mut page)?
+                    let d = m.s.desk.with { mut own => std.mem.replace(mut own, Vec.new_linear<Desk>()) }
+                    d[0].from.clear()
+                    hemolith.value.push_key(mut d[0].from, .Int(5), .Int, false) ?? ()
+                    let found = m.s.plan.with { p => try rows_with_key(here, p, mut d[0], i) }
+                    let old = m.s.desk.with { mut own => std.mem.replace(mut own, move d) }
+                    for x in move old { drop_desk(m.s.inner, move x) }
                     // They're both in the first leaf. There's nothing wrong with that one if it's `Late`, and the second may not be read.
                     if found is .Err(e) { assert harm != .Nothing && e is .Failed(why) && why.code == "damaged_page"; noticed += 1 }
                     else { assert (harm == .Nothing || harm == .Late) && found == .Ok((1u64, 2u64)) }

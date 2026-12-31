@@ -23,7 +23,7 @@ test "batches: any guess about how many are looked at gives the same entries, wh
         let m = s.start()?
         defer m.close()
         let t = number_of_table(m.schema(), "P")
-        let spot = rows_spot(m.s.plan.table_at(t) ?? 0)
+        let spot = rows_spot(m.s.plan.with({ p => p.table_at(t) }) ?? 0)
         for writing in [false, true] {
             // Not saved: the last hundred are new, and every tenth row before that is gone.
             let all: Vec<u64> = [i for i in 1..=ROWS_TO_WALK]
