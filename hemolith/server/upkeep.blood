@@ -19,10 +19,12 @@ priv fn keep_up(shared: Shared) needs { Database, Management, std.sys.Clock } {
     let trouble = Trouble { what: "Upkeep" }
     let trimmed_at: u64 = 0
     let last = false
+    let calls: u64 = 0
     loop {
-        let sure = settle_users()
+        calls += 2
+        let sure = inside_upkeep(shared.upkeep, calls - 1, IN_USERS) { settle_users() }
         if last && !sure { say(shared.log, "The disk still fails, so nobody knows whether the last change to users and roles was saved. After a restart it may be there.") }
-        let done = try Database.upkeep()
+        let done = inside_upkeep(shared.upkeep, calls, IN_UPKEEP) { try Database.upkeep() }
         if line_for(mut trouble, done, std.sys.Clock.now()) is .Some(line) { say(shared.log, line) }
         trim(shared, mut trimmed_at)
         if last { return }

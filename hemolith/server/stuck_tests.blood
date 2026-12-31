@@ -1,0 +1,441 @@
+/// Lines about requests and upkeep that hang.
+namespace hemolith.server
+
+priv const SECOND: u64 = 1_000 * MS
+
+/// Which second each line came at, if a thread's notes are looked at once a second.
+priv fn lines_over(p: Progress, mut said: Said, from: u64, seconds: u64) -> Vec<(u64, str)> {
+    let log = new_log()
+    let lines: Vec<(u64, str)> = []
+    for s in from..from + seconds {
+        say_if_stuck(p, mut said, Look { now: s * SECOND }, log)
+        let text = taken_from(log)
+        for line in text.lines() { lines.push((s, line.clone())) }
+    }
+    end_log(move log)
+    lines
+}
+
+/// Takes everything out of the log.
+priv fn taken_from(log: Log) -> str {
+    log.waiting.with() { mut w =>
+        let text = std.text.from_utf8_lossy(w.text.view_of())
+        w.text.clear()
+        text
+    }
+}
+
+test "a request gets a line 10 seconds after the last moment it could still be going, then after 10 more, 20 and 40" {
+    let p = Progress {}
+    let said = Said {}
+    // Its first byte came at 100 seconds. It has 30 to arrive in, and 7 for whatever comes after that.
+    begin_request(p, 812, 100 * SECOND, Settings { head_time_ms: 5_000, request_time_ms: 30_000 })
+    assert lines_over(p, mut said, 100, 47) == []
+    go_to(p, IN_LOG_IN, 101 * SECOND)
+    note_path(p, .Query)
+    let lines = lines_over(p, mut said, 147, 200)
+    assert [l.0 for l in lines] == [147, 157, 177, 217, 297]
+    assert lines[0].1 == "Request 812 to /query has been going for 47 s. It has been in Database.log_in for 46 s."
+    assert lines[4].1 == "Request 812 to /query has been going for 197 s. It has been in Database.log_in for 196 s."
+    // The next one on the same thread is news again. The time for its head is the longer one here.
+    end(p)
+    assert lines_over(p, mut said, 347, 100) == []
+    begin_request(p, 900, 500 * SECOND, Settings { head_time_ms: 40_000, request_time_ms: 30_000 })
+    assert lines_over(p, mut said, 500, 60) == [(557, "Request 900 has been going for 57 s. It has been in the server's own code for 57 s.")]
+}
+
+test "the pause between two lines stops growing at an hour" {
+    let p = Progress {}
+    let said = Said {}
+    begin(p, 1, A_QUERY, IN_RUN, 0, 100 * SECOND)
+    let came = [l.0 - 100 for l in lines_over(p, mut said, 0, 13_000)]
+    assert came == [0, 10, 30, 70, 150, 310, 630, 1_270, 2_550, 5_110, 5_110 + 3_600, 5_110 + 7_200]
+}
+
+test "the moment moves once it's known how long a request may run" {
+    let settings = Settings { head_time_ms: 1_000, request_time_ms: 1_000, turn_wait_ms: 5_000, time_limit_ms: 30_000 }
+    let p = Progress {}
+    let said = Said {}
+    begin_request(p, 3, 0, settings)
+    note_path(p, .Structure)
+    may_run_until(p, 60 * SECOND)
+    go_to(p, IN_RUN, 2 * SECOND)
+    assert lines_over(p, mut said, 0, 80) == [(77, "Request 3 to /structure is 17 s past its time limit. It has been in Database.run for 75 s.")]
+    // The next one has no limit, so nothing says that it's past one. It gets twice its turn, and as long as any other request.
+    end(p)
+    begin_request(p, 4, 100 * SECOND, settings)
+    note_path(p, .Manage)
+    begin_managing(p, 103 * SECOND, settings)
+    go_to(p, IN_USERS, 104 * SECOND)
+    assert lines_over(p, mut said, 100, 65) == [(160, "Request 4 to /manage has been going for 60 s. It has been in Management.with_users for 56 s.")]
+}
+
+test "upkeep gets a line after a minute, for each of its calls" {
+    provide { std.sys.Clock.Live } {
+        let p = Progress {}
+        let said = Said {}
+        let began = std.sys.Clock.now() / SECOND
+        for (number, place, name) in [(1u64, IN_USERS, "Management.with_users"), (2, IN_UPKEEP, "Database.upkeep")] {
+            let lines = inside_upkeep(p, number, place) { lines_over(p, mut said, began, 100) }
+            assert lines.len() == 3 && lines[0].0 - began >= 60 && lines[0].0 - began <= 65 && lines[0].1.starts_with("Upkeep has been in $name for 6")
+            assert lines[1].0 - lines[0].0 == 10 && lines[2].0 - lines[1].0 == 20
+            assert lines_over(p, mut said, began + 100, 100) == []
+        }
+    }
+}
+
+test "only requests that are far past their time are counted" {
+    let progress = [Progress {} for _ in 0..4]
+    for i in 1..4u64 { begin(progress[i], i, A_QUERY, IN_RUN, 0, i * SECOND) }
+    for (now, want) in [(0u64, 0u64), (999 * MS, 0), (1_000 * MS, 1), (2_000 * MS, 2), (9_000 * MS, 3)] { assert count_stuck(progress, now) == want }
+    end(progress[2])
+    assert count_stuck(progress, 9 * SECOND) == 2
+}
+
+test "a line says how late the looks were, if that was while the request was going" {
+    let p = Progress {}
+    let log = new_log()
+    let look = Look { now: SECOND }
+    // It's 5 seconds late before the request begins, on time once, and then late by 0.9 seconds, 7, and 2.
+    look = next_look(look, 7 * SECOND)
+    let said = Said {}
+    say_if_stuck(p, mut said, look, log)
+    begin(p, 5, A_QUERY, IN_RUN, 8 * SECOND, 30 * SECOND)
+    for (at, lost) in [(8_000u64, 0u64), (9_900, 0), (17_900, 7), (20_900, 9)] {
+        look = next_look(look, at * MS)
+        say_if_stuck(p, mut said, look, log)
+        assert (look.lost - said.lost) / SECOND == lost
+    }
+    assert taken_from(log) == ""
+    look = next_look(look, 21_900 * MS)
+    say_if_stuck(p, mut said, Look { now: 31 * SECOND, lost: look.lost, lost_before: look.lost_before }, log)
+    assert taken_from(log) == "Request 5 to /query has been going for 23 s. It has been in Database.run for 23 s. The looks for this should come every second, and were 9 s late in all.\n"
+    // One that began during the late look counts it, because that may be why it's late.
+    end(p)
+    begin(p, 6, A_QUERY, IN_RUN, 32 * SECOND, 30 * SECOND)
+    look = next_look(Look { now: 31 * SECOND, lost: look.lost }, 36 * SECOND)
+    say_if_stuck(p, mut said, look, log)
+    assert taken_from(log).ends_with("were 4 s late in all.\n")
+    end_log(move log)
+}
+
+/// What can happen to a request while there's about to be a line about it.
+@derive(Copy)
+priv enum WhileMade { Nothing, Ends, Moves, NextBegins }
+
+test "nothing is said about a request that ended or moved on while its line was being made" {
+    if !std.os.linux() { return }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemFs } {
+        for (meanwhile, want) in [(WhileMade.Nothing, "Request 5 to /query has been going for 2 s. It has been in Database.run for 2 s.\n"), (.Ends, ""), (.Moves, ""), (.NextBegins, "")] {
+            let p = Progress {}
+            let log = new_log()
+            begin(p, 5, A_QUERY, IN_RUN, 0, SECOND)
+            let held = std.sync.WaitFlag.new()
+            let me = new_taker()
+            scope {
+                let watcher = fork {
+                    let _ = held.wait_timeout(20 * SECOND)
+                    begin_taking(me)
+                    me.waiting.store(true, .Release)
+                    let said = Said {}
+                    say_if_stuck(p, mut said, Look { now: 2 * SECOND }, log)
+                }
+                // While this has the log, the other thread reads the notes and then falls asleep, because it wants the log too.
+                let asleep = log.waiting.with() { _ =>
+                    held.notify_all()
+                    let asleep = wait_until_asleep(me)
+                    match meanwhile {
+                        .Nothing => (),
+                        .Ends => end(p),
+                        .Moves => go_to(p, IN_SERVER, SECOND),
+                        .NextBegins => { end(p); begin(p, 6, A_QUERY, IN_RUN, 0, SECOND) },
+                    }
+                    asleep
+                }
+                std.tasks.Task.join_ok(move watcher)
+                assert asleep
+            }
+            assert taken_from(log) == want
+            end_log(move log)
+        }
+    }
+}
+
+test "a request notes that it has ended before its own line can go in" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = Progress {}
+        let log = new_log()
+        begin(p, 5, A_QUERY, IN_RUN, 0, SECOND)
+        let held = std.sync.WaitFlag.new()
+        scope {
+            let request = fork {
+                let _ = held.wait_timeout(20 * SECOND)
+                end_and_log(p, log, 5, 0, Outcome {})
+            }
+            // While this has the log, the request can't get any further than its own line.
+            let ended = log.waiting.with() { mut w =>
+                held.notify_all()
+                soon() { => read_notes(p) is .None } && w.text.is_empty()
+            }
+            std.tasks.Task.join_ok(move request)
+            assert ended
+        }
+        assert taken_from(log).contains(" request=5 ")
+        end_log(move log)
+    }
+}
+
+/// Takes a moment, or no line would ever be ready in time.
+priv fn stay(p: Progress, looks: u64) { for _ in 0..looks { let _ = p.changes.load(.Relaxed) } }
+
+/// What a thread notes about request `n`, before and after it moves to another place. Everything depends on `n`, so that
+/// a mix of two can't look right.
+priv fn noted_for(n: u64, moved: bool) -> Noted {
+    let m = n % 40 + (if moved { 50 } else { 0 })
+    Noted { changes: 0, number: n, what: (n % 4).to_u32(), place: (m % 5).to_u32(), began: n % 40 * SECOND, since: m * SECOND, until: 0, stuck_from: (n % 30 + 20) * SECOND }
+}
+
+test "a thread's notes can't be read during a change" {
+    let p = Progress {}
+    begin(p, 1, A_QUERY, IN_RUN, 0, SECOND)
+    change(p) {
+        p.number.store(2, .Release)
+        assert read_notes(p) is .None
+    }
+    assert read_notes(p) is .Some(n) && n.number == 2
+}
+
+/// Reads a thread's notes while it rushes through its requests, until enough reads began between two changes and then met
+/// one. Only those could go wrong. Gives back how many did, and how many reads got something.
+priv fn read_in_a_rush(p: Progress, until: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let enough = std.sync.Atomic.new(false)
+    let (met, read) = (0u64, 0u64)
+    scope {
+        let rusher = fork {
+            let n: u64 = 0
+            while !enough.load(.Acquire) {
+                n += 1
+                let (first, then) = (noted_for(n, false), noted_for(n, true))
+                begin(p, n, first.what, first.place, first.since, first.stuck_from)
+                stay(p, n % 23)
+                go_to(p, then.place, then.since)
+                stay(p, n % 19)
+                end(p)
+            }
+        }
+        while (met < 400 || read < 400) && std.sys.Clock.now() < until {
+            for _ in 0..50 {
+                let before = p.changes.load(.Acquire)
+                let found = read_notes(p)
+                if before % 6 is 2 | 4 && p.changes.load(.Acquire) != before { met += 1 }
+                let .Some(n) = found else { continue }
+                read += 1
+                assert Noted { changes: 0, ..n } == noted_for(n.number, n.changes % 6 == 4)
+            }
+        }
+        enough.store(true, .Release)
+        std.tasks.Task.join_ok(move rusher)
+    }
+    (met, read)
+}
+
+// Both of these are over once enough has happened, which usually takes less than a second. It takes far longer if both threads have to share
+// a processor.
+@timeout(ms: 150_000)
+test "while a thread rushes through its requests, nobody reads a mix of two moments" {
+    // A processor fetches 64 bytes at once, and notes that lie within those are nearly always read whole. These are 56
+    // bytes each, so eight in a row lie in every way they can.
+    let all = [Progress {} for _ in 0..8]
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let until = std.sys.Clock.now() + 120 * SECOND
+        for i in 0..all.len() {
+            let (met, read) = read_in_a_rush(all[i], until)
+            assert met >= 400 && read >= 400
+        }
+    }
+}
+
+@timeout(ms: 150_000)
+test "while a thread rushes through its requests, no line mixes two of them or comes after the request's own" {
+    let p = Progress {}
+    let log = new_log()
+    let now = 100 * SECOND
+    let enough = std.sync.Atomic.new(false)
+    let lines: u64 = 0
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        scope {
+            let rusher = fork {
+                let n: u64 = 0
+                while !enough.load(.Acquire) {
+                    n += 1
+                    let (first, then) = (noted_for(n, false), noted_for(n, true))
+                    begin(p, n, first.what, first.place, first.since, first.stuck_from)
+                    stay(p, n % 97 * 100)
+                    go_to(p, then.place, then.since)
+                    stay(p, n % 89 * 100)
+                    end(p)
+                    say(log, "own $n")
+                }
+            }
+            let said = Said {}
+            // The last request whose own line has come.
+            let own: u64 = 0
+            // Until enough of them were caught for this to mean something.
+            let until = std.sys.Clock.now() + 120 * SECOND
+            while lines < 300 && std.sys.Clock.now() < until {
+                for _ in 0..50 { say_if_stuck(p, mut said, Look { now }, log) }
+                for line in taken_from(log).lines() {
+                    let n = std.text.parse_u64(line.split(" ")[1]) ?? 0
+                    if line.starts_with("own ") { own = n; continue }
+                    lines += 1
+                    assert n == own + 1
+                    assert line == stuck_line(noted_for(n, false), now, 0) || line == stuck_line(noted_for(n, true), now, 0)
+                }
+            }
+            enough.store(true, .Release)
+            std.tasks.Task.join_ok(move rusher)
+        }
+    }
+    end_log(move log)
+    assert lines >= 300
+}
+
+// --- Every order of events ------------------------------------------------------------------------------
+//
+// A thread has two requests, one after the other, and each moves from one place to another. The watching thread looks
+// once, at any moment. This is a model of `begin`, `go_to`, `end`, the request's own line, `read_notes` and `say_if`,
+// with one step for each thing that's stored or read.
+//
+// Here everything happens in one order that all threads agree on. On a real machine that takes `.Release` on whatever
+// is stored between the two counts, and `.Acquire` on whatever is read. Then whoever sees something new also sees the
+// count from before it. The model doesn't prove that part.
+
+@derive(Copy, Eq, Show, Ord, Hash)
+priv enum StuckSlip {
+    None,
+    /// What's noted is stored before the first count.
+    CountsLate,
+    /// The second count comes before the last thing that's noted.
+    CountsEarly,
+    /// The watching thread doesn't look at the count again after reading.
+    ReadsOnce,
+    /// It doesn't look at the count again when it adds its line.
+    AddsBlindly,
+    /// The request's own line comes before the note that it has ended.
+    EndsLate,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+struct Rush {
+    /// How many steps the thread has done.
+    step: u8,
+    changes: u8,
+    number: u8,
+    /// These two go together, and each place is only used once.
+    place: u8,
+    since: u8,
+    /// The last request that has its own line in the log.
+    own: u8,
+    /// The watching thread's next step, and what it has read.
+    look: u8,
+    read: [u8; 4],
+    /// Whether there's a line that mixes two moments, or that comes after the request's own.
+    wrong: bool,
+    after: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum StuckMove { Works, Looks, Rest }
+
+/// What the thread stores or adds in one step.
+@derive(Copy)
+priv enum Store { Count, Number(u8), Place(u8), Since(u8), Own(u8) }
+
+@derive(Copy)
+struct Watching { slip: StuckSlip }
+
+/// Everything one request does, in order.
+priv fn steps_of(slip: StuckSlip, n: u8) -> Vec<Store> {
+    let (a, b) = (2 * n - 1, 2 * n)
+    let changes: Vec<Vec<Store>> = [[.Number(n), .Place(a), .Since(a)], [.Place(b), .Since(b)], [.Number(0)]]
+    let all: Vec<Store> = []
+    for change in changes {
+        if change.len() == 1 && slip == .EndsLate { all.push(.Own(n)) }
+        let last = change.len() - 1
+        if slip != .CountsLate { all.push(.Count) }
+        for j in 0..change.len() {
+            if j == last && slip == .CountsEarly { all.push(.Count) }
+            all.push(change[j])
+            if j == 0 && slip == .CountsLate { all.push(.Count) }
+        }
+        if slip != .CountsEarly { all.push(.Count) }
+    }
+    if slip != .EndsLate { all.push(.Own(n)) }
+    all
+}
+
+fn Watching.works(m: Watching, s: Rush) -> Option<Rush> {
+    let all = steps_of(m.slip, 1)
+    all.append_move(steps_of(m.slip, 2))
+    let at = s.step.to_u64()
+    if at >= all.len() { return .None }
+    let n = s
+    n.step += 1
+    match all[at] { .Count => n.changes += 1, .Number(x) => n.number = x, .Place(x) => n.place = x, .Since(x) => n.since = x, .Own(x) => n.own = x }
+    .Some(n)
+}
+
+fn Watching.looks(m: Watching, s: Rush) -> Option<Rush> {
+    let n = s
+    n.look += 1
+    match s.look {
+        0 => { n.read[0] = s.changes; if s.changes % 2 == 1 { n.look = 9 } },
+        1 => n.read[1] = s.number,
+        2 => n.read[2] = s.place,
+        3 => n.read[3] = s.since,
+        4 => { if s.read[1] == 0 || (m.slip != .ReadsOnce && s.changes != s.read[0]) { n.look = 9 } },
+        // Nobody else can add to the log during this, so it's one step.
+        5 => {
+            if m.slip != .AddsBlindly && m.slip != .ReadsOnce && s.changes != s.read[0] { n.look = 9; return .Some(n) }
+            let (number, place, since) = (s.read[1], s.read[2], s.read[3])
+            n.wrong = place != since || (place + 1) / 2 != number
+            n.after = s.own >= number
+            n.look = 9
+        },
+        _ => return .None,
+    }
+    .Some(n)
+}
+
+impl verify.Model<Rush, StuckMove> for Watching {
+    fn init(_m: Self, mut out: Vec<Rush>) {
+        out.push(Rush { step: 0, changes: 0, number: 0, place: 0, since: 0, own: 0, look: 0, read: [0, 0, 0, 0], wrong: false, after: false })
+    }
+    fn actions(m: Self, s: Rush, mut out: Vec<StuckMove>) { for a in [StuckMove.Works, .Looks, .Rest] { if m.step(s, a) is .Some(_) { out.push(a) } } }
+    fn step(m: Self, s: Rush, a: StuckMove) -> Option<Rush> {
+        match a { .Works => m.works(s), .Looks => m.looks(s), .Rest => if m.works(s) is .None && m.looks(s) is .None { .Some(s) } else { .None } }
+    }
+    fn check(_m: Self, s: Rush, mut broken: Vec<verify.FailureId>) {
+        if s.wrong { broken.push(verify.FailureId.invariant("line", verify.FailureKind.Custom("it mixes two moments"))) }
+        if s.after { broken.push(verify.FailureId.invariant("line", verify.FailureKind.Custom("the request had ended"))) }
+    }
+}
+
+priv fn every_order_of_looking(slip: StuckSlip) -> verify.Proof<StuckMove> {
+    let spec = verify.spec<Watching, Rush, StuckMove>(Watching { slip })
+    spec.try_explore(.{ name: "stuck", max_states: .Some(200_000), deadlock: true }).verdict
+}
+
+test "in any order of events, a line is about one moment of a request that hasn't ended" {
+    let proof = every_order_of_looking(.None)
+    assert proof is .Proved { stats: .Graph { states, .. } } && states > 300
+    let mixes: Option<verify.FailureKind> = .Some(verify.FailureKind.Custom("it mixes two moments"))
+    let late: Option<verify.FailureKind> = .Some(verify.FailureKind.Custom("the request had ended"))
+    verify.assert_all_break([
+        verify.breaks("the first count comes late", every_order_of_looking(.CountsLate), op: Option.Some("line"), kind: mixes.clone()),
+        verify.breaks("the second count comes early", every_order_of_looking(.CountsEarly), op: Option.Some("line"), kind: mixes.clone()),
+        verify.breaks("the count isn't looked at again", every_order_of_looking(.ReadsOnce), op: Option.Some("line")),
+        verify.breaks("the line is added without looking", every_order_of_looking(.AddsBlindly), op: Option.Some("line"), kind: late.clone()),
+        verify.breaks("its own line comes first", every_order_of_looking(.EndsLate), op: Option.Some("line"), kind: late.clone()),
+    ])
+}

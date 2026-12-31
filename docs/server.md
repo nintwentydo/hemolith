@@ -92,7 +92,16 @@ There's a line for each request, with the time, the status, how long it took and
 2026-12-31T02:31:22.367Z request=2 status=200 code=ok ms=127.874 rows=0 bytes=29 user="ann"
 ```
 
-It never has a password, a value or the text of a query in it. If the log can't be written fast enough, lines are left out, and a line says how many.
+**If a request hangs, it gets a line of its own** about 17 seconds after its time limit, and more while it lasts. The line says which request it is and which part of the server it's in:
+
+<!-- not run: nothing should hang -->
+```text
+Request 2 to /query is 17 s past its time limit. It has been in Database.run for 47 s.
+```
+
+Nothing else ends such a request, so restart the server. Please report it too, with that line.
+
+The log never has a password, a value or the text of a query in it. If the log can't be written fast enough, lines are left out, and a line says how many.
 
 `GET /health` says whether the server is up. It needs no login.
 

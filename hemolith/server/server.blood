@@ -8,6 +8,7 @@
 /// | `head.blood` | who may ask: the checks made before a body is read |
 /// | `rights.blood` | what a login may do, and whose write it is |
 /// | `room.blood` | what requests share: memory, and how many run at once |
+/// | `takers.blood` | the threads that take connections, and waking another one when the first is late |
 /// | `connection.blood` | one connection, on one thread, from start to end |
 /// | `turns.blood` | whose turn it is to run, so that one database can't stop the others |
 /// | `run.blood` | running a request and sending its answer |
@@ -15,6 +16,7 @@
 /// | `users.blood` | the users and roles that every request is checked against |
 /// | `upkeep.blood` | what the database needs done beside requests |
 /// | `heap.blood` | how much freed memory may stay with the server |
+/// | `stuck.blood` | saying so in the log when a request or upkeep hangs |
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
 /// | `log.blood` | the log, which nothing ever waits for |
@@ -148,7 +150,7 @@ pub shareable service Database {
     /// then [[serve]] returns. Nothing uses the database after that.
     ///
     /// **Requests go on while it runs, however long it takes.** Stopping waits for it, and so does giving back the
-    /// memory that requests have freed.
+    /// memory that requests have freed. Once a call has taken a minute, there's a line about it in the log.
     ///
     /// **When it fails, the server logs the message and calls it again.** The same failure is logged once a minute
     /// at most. People who may not see the data can read the log, so never quote any data in the message.
@@ -162,8 +164,8 @@ pub struct StartError { pub message: str }
 
 /// Threads that tell a connection there's no room for it.
 priv const TURNING_AWAY: u64 = 4
-/// Those, the one that calls `upkeep`, the one that writes the log, and the one that ends the program when stopping takes too long.
-priv const OTHER_THREADS: u64 = TURNING_AWAY + 3
+/// Those, the one that calls `upkeep`, the one that looks for what's stuck, the one that writes the log, and the one that ends the program when stopping takes too long.
+priv const OTHER_THREADS: u64 = TURNING_AWAY + 4
 /// The one that calls [[serve]], and room for a few that the program around it has, such as those that look after the databases.
 priv const THREADS_BESIDES: u64 = 8
 
@@ -181,12 +183,26 @@ priv struct Shared {
     /// Has one to give once everything has been told to stop, and another one once it has.
     priv stopping: std.sync.Semaphore,
     priv stopped: std.sync.Semaphore,
+    /// Set once upkeep has ended too, so there's nothing left that could hang.
+    priv nothing_left: std.sync.WaitFlag,
     priv log: Log,
     /// Whether new connections can be taken.
     priv taking: std.sync.Mutex<Trouble>,
     priv free: Free,
     /// Whether a request has ended since the last [[trim]].
     priv leftovers: std.sync.Atomic<bool>,
+    /// One for each thread that takes connections.
+    priv takers: Vec<Taker>,
+    /// How often another thread was woken for a connection that nobody had taken.
+    priv helped: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    /// How often every thread was asleep then, which shouldn't happen.
+    priv asleep: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    /// How often it couldn't be told whether they all were.
+    priv unsure: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    /// What each of those threads is doing.
+    priv progress: Vec<Progress>,
+    /// What the thread for upkeep is doing.
+    priv upkeep: Progress = Progress {},
 }
 
 // The phases, in order.
@@ -199,15 +215,20 @@ priv const STOPPING: u32 = 2
 priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 
 /// Serves until SIGINT or SIGTERM, then lets running requests finish and returns. A second signal stops
-/// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use.
+/// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use,
+/// how often another thread had to be woken for a connection, and how many requests take unusually long.
+///
+/// **A request that takes unusually long gets a line in the log.** A query gets it 17 seconds after its time limit, and a
+/// call of `upkeep` after a minute.
 ///
 /// **If something still can't stop, this doesn't return.** A request that waits for a disk that doesn't answer is one. Five seconds after
 /// everything was told to stop, the log says what it was, and the program ends with 1. See `ending.blood`.
 ///
 /// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`. Call it once. If the program has
-/// threads of its own before this, use [[get_ready]] and [[serve_ready]] instead.
+/// threads of its own before this, use [[get_ready]] and [[serve_ready]] instead. It only uses
+/// `std.sys.Fs` to ask Linux whether its own threads are asleep.
 pub fn serve(settings: Settings)
-    needs { Database, Management, Malloc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+    needs { Database, Management, Malloc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { StartError } {
     let ready = get_ready(settings)?
     defer ready.close()
@@ -216,7 +237,7 @@ pub fn serve(settings: Settings)
 
 /// [[serve]], after [[get_ready]] with the same settings.
 pub fn serve_ready(settings: Settings, ready: view Prepared)
-    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { StartError } {
     let address = check_settings(settings)?
     if !Database.has_admin() {
@@ -229,8 +250,9 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
         over: std.sync.Semaphore.new(0), stopping: std.sync.Semaphore.new(0), stopped: std.sync.Semaphore.new(0),
         log: new_log(), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
+        nothing_left: std.sync.WaitFlag.new(), takers: [new_taker() for _ in 0..settings.connections], progress: [Progress {} for _ in 0..settings.connections],
     }
-    let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
+    let waiting: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.new(line_length(settings.connections))
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
     let all_started = false
     let failed: Option<StartError> = .None
@@ -241,7 +263,8 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         // Before anything that can wait for a disk.
         let ending = fork { see_it_end(shared) }
         let upkeep = fork { keep_up(shared) }
-        for _ in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, shared) }) }
+        let watcher = fork { watch_for_stuck(shared) }
+        for number in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, number, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
         // Blood starts a thread once a processor is free, and long queries can keep them all busy. After it has
         // started, a thread gets its share like any other. So they all start before anyone can ask for anything.
@@ -265,15 +288,17 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         for t in move tasks { std.tasks.Task.join_ok(move t) }
         shared.over.release(1)
         std.tasks.Task.join_ok(move upkeep)
+        shared.nothing_left.notify_all()
         shared.stopped.release(1)
         std.tasks.Task.join_ok(move ending)
+        std.tasks.Task.join_ok(move watcher)
         say(shared.log, "Stopped")
         shared.log.ended.store(true, .Release)
         // The log can be on a disk that doesn't answer, and then the writer never ends.
         if !shared.log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS)) { std.sys.Process.exit(1) }
         std.tasks.Task.join_ok(move writer)
     }
-    std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move waiting) { move next => close_one(move next) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
     let Shared { log, taking, free, .. } = move shared
     end_log(move log)
@@ -364,9 +389,9 @@ priv fn cannot(what: str, e: std.sys.IoError) -> StartError { StartError { messa
 
 /// Hands each new connection to a thread until a signal comes. It only fails before it has said that the server is listening. After
 /// that, nothing that goes wrong with one connection, or with accepting, ends this.
-priv fn accept_until_told(listener: std.os.Fd, address: std.sys.SocketAddr, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
+priv fn accept_until_told(listener: std.os.Fd, address: std.sys.SocketAddr, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<Option<std.os.Fd>>,
                           extra: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
@@ -378,11 +403,13 @@ priv fn accept_until_told(listener: std.os.Fd, address: std.sys.SocketAddr, sign
     say_listening(shared, address)
     let events: Vec<std.sys.PollEvent> = []
     let in_a_row: u64 = 0
+    let line = Queue {}
     while true {
+        let rest = help(mut line, waiting, shared) { thread => is_awake(thread) }
         let accepted = try std.sys.Net.accept_nonblocking(listener)
         let pause = match move accepted {
             .Ok(fd) => {
-                hand_over(move fd, waiting, extra, shared)
+                hand_over(move fd, mut line, waiting, extra, shared)
                 in_a_row += 1
                 // However many are waiting, a signal is never far off.
                 if in_a_row % ACCEPT_IN_A_ROW == 0 && must_stop(std.sys.Signals.wait(signals, .Some(0)) ?? .None, shared) { return }
@@ -392,13 +419,13 @@ priv fn accept_until_told(listener: std.os.Fd, address: std.sys.SocketAddr, sign
         }
         // Too many files are open, most likely. The connection that's waiting would wake the poller straight
         // away, so this waits on the signals alone.
-        if pause == 0 { let _ = std.sys.Poll.wait(mut poll, mut events, .Some(LOOK_NS)) ?? 0 }
+        if pause == 0 { let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rest)) ?? 0 }
         if must_stop(std.sys.Signals.wait(signals, .Some(pause)) ?? .None, shared) { return }
     }
 }
 
 /// Whether a signal means stop. The other one asks how much is in use.
-priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool {
+priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool needs { std.sys.Clock } {
     match signal {
         .Some(.Usr1) => { say(shared.log, held_line(shared)); false },
         .Some(_) => true,
@@ -421,15 +448,16 @@ priv const ACCEPT_IN_A_ROW: u64 = 64
 priv const ACCEPT_PAUSE_NS: u64 = 20_000_000
 
 /// Gives a connection to a thread, or to the ones that say there's no room.
-priv fn hand_over(move fd: std.os.Fd, waiting: std.sync.Channel<std.os.Fd>, extra: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { std.sys.Net } {
+priv fn hand_over(move fd: std.os.Fd, mut line: Queue, waiting: std.sync.Channel<Option<std.os.Fd>>, extra: std.sync.Channel<std.os.Fd>,
+                  shared: Shared) needs { std.sys.Net, std.sys.Clock } {
     let before = shared.open.fetch_add(1, .AcqRel)
-    let sent = if before < shared.settings.connections { waiting.try_send(move fd) } else {
-        let _ = shared.open.fetch_sub(1, .AcqRel)
-        extra.try_send(move fd)
+    if before < shared.settings.connections {
+        if put(.Some(move fd), waiting) { line.put.push_back(.Some(std.sys.Clock.now())) }
+        return
     }
+    let _ = shared.open.fetch_sub(1, .AcqRel)
     // A flood of connections past the limit gets nothing but a close.
-    match move sent {
+    match extra.try_send(move fd) {
         .Ok(_) => (),
         .Err(e) => match move e { .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item) },
     }
