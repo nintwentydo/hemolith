@@ -116,7 +116,7 @@ priv fn about_unknown(folder: str, e: hemolith.engine.Engine) -> Option<str> nee
     if names.is_empty() { return .None }
     let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
     let some = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), MOST_NAMES)], ", ")
-    .Some("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
+    .Some("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. They can be what a removal had to leave, or, if someone put back an older copy of $folder/users, databases that were made after it.")
 }
 
 priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {

@@ -301,4 +301,7 @@ If that disk fails just as you remove a database, the answer has `"maybe_done": 
 - A database whose folder is from another one isn't opened, and neither is one whose folder is a mix of two. The log says which. So empty a folder before you copy another one there.
 - To get such a database back, stop the server and put back the `users` that goes with it.
 
-**Removing a database only deletes files that the server made.** If you put a file of your own in its folder, or moved part of it to another disk and left a link, those stay. The log says which folder still has something in it.
+**Removing a database only deletes files that the server made.** Whatever else is in its folder stays, and so does the folder. The log says what's left and where, and you can delete it yourself. That's also what happens if:
+
+- you moved the database, part of it or all of `databases` to another disk, and left a link. Another server could be using the same files through a link of its own.
+- the removal was cut off, and what's there now doesn't look like the server's.

@@ -4,30 +4,43 @@ namespace hemolith.store
 /// Every file that a store can have in its folder, for whoever wants to delete one. Anything else in there is someone else's.
 pub const FILES: [str; 5] = ["data", "data.new", "log0", "log1", "lock"]
 
-/// Whether the file at `path` can be one that [[create]] made with this name, which is one of [[FILES]]. It has to start the way that a
-/// store starts it, or have nothing at its start yet.
+/// Whether the file at `path` can be one that [[create]] made with this name, which is one of [[FILES]]. The first block with anything
+/// in it has to start the way that a store starts one. A file with nothing in it can be a store's too.
 ///
-/// This is for a folder where `create` may have stopped part way. Someone can have put a file of their own there, with a name that the
-/// store hadn't used yet.
-pub fn starts_as_own(path: str, name: str) -> bool needs { std.sys.Fs } fails { Error } {
-    let file = std.sys.Fs.open(path, .Read) catch { e => fail disk_error(e) }
+/// This is for a folder where the store may not have made all of its files, or has lost some. Someone can have put a file of their own
+/// there, with one of those names.
+pub fn is_likely_own(path: str, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    // One that this program may not read is someone else's.
+    let file = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { kind: .Denied, .. } => { return false }, e => fail disk_error(e) }
     defer std.sys.Fs.close_quiet(move file)
-    let start = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(file, 0, START, mut start) catch { e => fail disk_error(e) }
-    let b = start.view_of()
-    // The disk can be full at the first write, and a power cut can leave zeros where that write was.
-    let is_blank = for byte in b { if byte != 0 { break false } } else { true }
-    if is_blank { return true }
+    let bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    // A store fills its files with zeros first, and a power cut can lose the start of a write and keep the rest. Many other files start
+    // with zeros too, such as an image of a disk. So this goes on until there's something else.
+    while true {
+        bytes.clear()
+        let had = std.sys.Fs.read_at(file, at, AT_ONCE, mut bytes) catch { e => fail disk_error(e) }
+        // Nothing is ever written in the lock, zeros included.
+        if had == 0 { return name != "lock" || at == 0 }
+        let b = bytes.view_of()
+        // Two of the log's blocks are as long as a page, so this finds the start of either.
+        for i in 0..b.len { if b[i] != 0 { return starts_as_own(b[i / LOG_BLOCK * LOG_BLOCK..], name) } }
+        at += had
+    }
+    false
+}
+
+/// Whether a block starts the way that a store starts one in the file with this name.
+priv fn starts_as_own(b: [u8], name: str) -> bool {
     match name {
         "data" | "data.new" => b.len >= 8 && std.bytes.load_u64_le(b, 0) == hemolith.pages.MAGIC,
         "log0" | "log1" => b.len >= 8 && std.bytes.load_u32_le(b, 4) == hemolith.log.MAGIC,
-        // Nothing is ever written in the lock.
         _ => false,
     }
 }
 
-/// How much of a file to look at. It's one sector, so after a power cut either all of it was written or none of it.
-priv const START: u64 = 512
+/// How much of a file to read at once.
+priv const AT_ONCE: u64 = 1 << 20
 
 /// The most that [[Options.sessions]] can be. Each has a seat in the cache, and the store keeps one for itself.
 pub const MOST_SESSIONS: u64 = hemolith.cache.MOST_SEATS - 1

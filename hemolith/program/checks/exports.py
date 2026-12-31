@@ -743,18 +743,21 @@ def check_own_files(program, old, export, rng, times):
         finally:
             shutil.rmtree(folder)
 
-    jobs = []
-    for i in range(times):
-        name = names[i % len(names)]
+    def any_change(name):
         data = (old.data / name).read_bytes()
         # Most of a log is zeros that nobody has used yet.
         used = [n for n in range(0, len(data), 4096) if data[n:n + 4096].strip(b"\0")] or [0]
         start = rng.choice(used)
-        jobs.append((name, rng.randrange(start, min(start + 4096, len(data))), rng.randrange(8)))
+        return name, rng.randrange(start, min(start + 4096, len(data))), rng.randrange(8)
+
     with ThreadPoolExecutor(4) as pool:
-        list(pool.map(lambda job: one(*job), jobs))
-    for wanted in ("users/data", "databases/"):
-        check(any(wanted in name for name in noticed), f"no changed byte in {wanted} was noticed")
+        list(pool.map(lambda job: one(*job), [any_change(names[i % len(names)]) for i in range(times)]))
+        # Old pages that nothing uses any more aren't empty, and a small database's file is mostly those. So it can take a few more tries.
+        for wanted in ("users/data", "databases/1/data"):
+            for _ in range(10):
+                if not noticed[wanted]:
+                    list(pool.map(lambda job: one(*job), [any_change(Path(wanted)) for _ in range(8)]))
+            check(noticed[wanted], f"no changed byte in {wanted} was noticed")
     print("own files: noticed", dict(noticed), "and no difference from", dict(same))
 
 

@@ -173,7 +173,7 @@ shipping
 - **If a database is on another disk, make sure that the disk is there.** Without it, the copy can have an older version of the database, or none.
 - **Don't leave out `sync`.** Until both have finished, a power cut can still take the copy. The `.` is the folder that the copy is in, so change it if you copy to somewhere else. If any of the commands fails, don't trust the copy.
 - **Read the whole list.** If a database can't be used, the list says why. The command still prints all of it, and then ends with 1, so a script can tell.
-- **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out.
+- **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out. Both servers would then use the same files.
 - **Copy to a name that isn't there yet.** If `copy` is there already, `cp` puts the new one inside it, and you'd be looking at the old one.
 - **Copy all of it, and put all of it back.** The list of databases and the users are in `users`, and the rows are in `databases`. An older `users` doesn't know the databases that were made after it.
 - **Check the copy by starting a server on it,** on another port. Ask each database for something that you changed just before the copy. `hemolith databases` only shows that the files open.
