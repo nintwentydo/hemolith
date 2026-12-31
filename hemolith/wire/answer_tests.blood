@@ -340,3 +340,12 @@ test "a detail that's set twice is there once, with the last value and in its fi
     let text = std.text.from_utf8_lossy(out.view_of())
     std.test.assert_eq("details", text, "{\"error\":{\"code\":\"x\",\"message\":\"y\",\"settled\":false,\"maybe_done\":false,\"details\":{\"a\":\"3\",\"b\":\"2\"}}}")
 }
+
+test "a detail that's in an error twice goes out once, with the last value" {
+    let e = Error.new(.BadRequest, "x", "y").with_detail("b", "2")
+    e.details.push(Detail { name: "a", value: .Int(1) })
+    e.details.push(Detail { name: "b", value: .Bool(true) })
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_error(mut out, e)
+    std.test.assert_eq("details", std.text.from_utf8_lossy(out.view_of()), "{\"error\":{\"code\":\"x\",\"message\":\"y\",\"settled\":false,\"maybe_done\":false,\"details\":{\"a\":1,\"b\":true}}}")
+}
