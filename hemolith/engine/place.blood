@@ -90,6 +90,8 @@ linear struct Place {
     is_removed: bool,
     /// The disk failed while it was being made or removed, so nobody knows whether it exists. Nobody can use it until that's certain.
     is_in_doubt: bool,
+    /// Its own files have been deleted, and this is why its folder is still there.
+    why_it_stays: Option<str>,
     is_claimed: bool,
     /// Whether a keeper has cleared its log, or tried, since the server was told to stop.
     is_cleared: bool,
@@ -101,7 +103,7 @@ linear struct Place {
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, is_claimed: false, is_cleared: false, claimed_at: 0, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, why_it_stays: .None, is_claimed: false, is_cleared: false, claimed_at: 0, next_look: 0, tries: Tries {} }
 }
 
 fn Place.claim(mut p: Place, now: u64) {
