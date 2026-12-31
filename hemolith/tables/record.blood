@@ -94,7 +94,7 @@ fn push_structure(mut r: Vec<u8>, number: u64, schema: [u8], steps: [hemolith.sc
             .CheckRows => r.push(2),
             .BuildUnique { index } => { r.push(3); push_varint(mut r, index.to_u64()) },
             .NeedsNoRows => r.push(4),
-            .BuildText { index } => { r.push(6); push_varint(mut r, index.to_u64()) },
+            .BuildText { index } => { r.push(7); push_varint(mut r, index.to_u64()) },
             .Rewrite { from, to, choices } => {
                 r.push(5)
                 push_varint(mut r, from.to_u64())
@@ -163,7 +163,8 @@ priv fn next_steps(b: [u8], mut at: u64) -> Vec<hemolith.schema.Step> fails { Er
                 }
                 .Rewrite { from, to, choices }
             },
-            6 => .BuildText { index: next_u32(b, mut at)? },
+            // 6 is for a kind of step that's still to come.
+            7 => .BuildText { index: next_u32(b, mut at)? },
             _ => fail bad_record(at),
         }
         steps.push(hemolith.schema.Step { change, table, work })

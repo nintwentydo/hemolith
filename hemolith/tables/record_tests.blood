@@ -61,6 +61,44 @@ priv fn is_refused(s: hemolith.store.Session, bytes: [u8]) -> bool needs { std.s
     done.is_err()
 }
 
+/// Where each kind of step is in the list below. A new kind doesn't compile until it has a place here.
+priv fn place_of(work: hemolith.schema.Work) -> u64 {
+    match work {
+        .LosesData => 0,
+        .BuildIndex { .. } => 1,
+        .BuildText { .. } => 2,
+        .CheckRows => 3,
+        .BuildUnique { .. } => 4,
+        .NeedsNoRows => 5,
+        .Rewrite { .. } => 6,
+    }
+}
+
+test "each kind of step has a number of its own in the log, and comes back as it was" {
+    let kinds: Vec<hemolith.schema.Work> = [
+        .LosesData, .BuildIndex { index: 1 }, .BuildText { index: 300 }, .CheckRows, .BuildUnique { index: 4_000_000_000 }, .NeedsNoRows,
+        .Rewrite { from: 7, to: 65_535, choices: [hemolith.schema.ChoiceMove { from: 0, to: 2 }] },
+    ]
+    assert [place_of(work) for work in kinds] == [i for i in 0..kinds.len()]
+    let steps = [hemolith.schema.Step { change: i, table: 9, work: kinds[i].clone() } for i in 0..kinds.len()]
+    let record: Vec<u8> = []
+    push_structure(mut record, 5, [1, 2, 3], steps)
+    let at: u64 = 1
+    assert next_number(record, mut at, std.u64.MAX)? == 5 && next_long(record, mut at)? == [1, 2, 3]
+    assert next_steps(record, mut at)? == steps && at == record.len()
+    // These are in logs that are already there, so they can never change.
+    let numbers: Vec<u8> = []
+    for step in steps {
+        let alone: Vec<u8> = []
+        push_structure(mut alone, 5, [], [step.clone()])
+        // After the record's own number and the structure, there's how many steps there are, and then the change and the table.
+        let at: u64 = 1
+        for _ in 0u64..5 { let _ = next_number(alone, mut at, std.u64.MAX)? }
+        numbers.push(alone[at])
+    }
+    assert numbers == [0u8, 1, 7, 2, 3, 4, 5]
+}
+
 test "log: a damaged record never makes it trap, wherever the damage is" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
