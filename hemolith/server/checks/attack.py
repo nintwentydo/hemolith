@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 
 from client import Client, Incomplete, Refused, Server, basic, build, check_marks, side_by_side
 
@@ -1009,7 +1010,7 @@ def few_files(server, ann):
         with Server(server.program, before=["prlimit", "--nofile=64"]):
             expect(False, "it started with room for 64 open files")
     except SystemExit as e:
-        expect("200 connections need 656 open files" in str(e), f"it said {e}")
+        expect("200 connections need 856 open files" in str(e), f"it said {e}")
     subprocess.run(["prlimit", "--nofile=64", "--pid", str(server.process.pid)], check=True)
     held = []
     try:
@@ -1029,6 +1030,118 @@ def few_files(server, ann):
         except (OSError, Wrong):
             expect(time.monotonic() < until, "it never came back")
             time.sleep(0.05)
+
+
+def files_for_every_connection(server, ann):
+    """Every connection takes a file, and so does everything that watches it. Either there's room for all of them, or the
+    server says so and doesn't start. These connections never log in, and most of them never send anything."""
+    most, limit = 300, 870
+    try:
+        small = Server(server.program, before=["prlimit", f"--nofile={limit}"], connections=most).__enter__()
+    except SystemExit as e:
+        expect("open files" in str(e), f"it said {e}")
+        return
+    try:
+        held = [connect(small.port) for _ in range(most)]
+        time.sleep(1)
+        used = len(os.listdir(f"/proc/{small.process.pid}/fd"))
+        for s in held:
+            send(s, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        up, until = 0, time.monotonic() + 8
+        for s in held:
+            s.settimeout(max(0.01, until - time.monotonic()))
+            try:
+                up += s.recv(4096).startswith(b"HTTP/1.1 200 ")
+            except OSError:
+                pass
+            s.close()
+        expect(up == most, f"it started with room for {limit} open files and {most} connections, had {used} open, and {most - up} connections got no answer")
+    finally:
+        small.__exit__()
+
+
+def table_stays_as_long(server, ann):
+    """Linux makes its table of open files longer when it's full, and that can stop accepting for seconds. So start-up has to
+    make it long enough for every connection."""
+    with Server(server.program, connections=350) as full:
+        room = full.longest_file_table()
+        held = [connect(full.port) for _ in range(350)]
+        time.sleep(1.5)
+        after = full.longest_file_table()
+        for s in held:
+            s.close()
+    expect(after == room, f"room for {room} open files became {after} with 350 connections that sent nothing")
+
+
+def says_it_has_no_files(server, ann):
+    """With no open files left, the log says why nobody can connect, but not once for each connection. It's
+    also in there once they can again."""
+    # The next file it opens gets the lowest number that's free.
+    used = {int(n) for n in os.listdir(f"/proc/{server.process.pid}/fd")}
+    free = next(n for n in range(1000) if n not in used)
+    usual = Path(f"/proc/{server.process.pid}/limits").read_text().split("Max open files")[1].split()[:2]
+    # First it can't accept a connection at all. Then it can, but it can't open what watches the connection.
+    for what, limit in (("accept", free), ("watch", free + 1)):
+        before = server.log().count("Taking connections")
+        subprocess.run(["prlimit", f"--nofile={limit}:{usual[1]}", "--pid", str(server.process.pid)], check=True)
+        for _ in range(20):
+            s = connect(server.port, 0.05)
+            try:
+                s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                expect(not s.recv(100), f"it answered with no file to {what} the connection with")
+            except OSError:
+                pass
+            s.close()
+        until = time.monotonic() + 10
+        while server.log().count("Taking connections") == before and time.monotonic() < until:
+            time.sleep(0.01)
+        said = server.log().split("Taking connections")[before + 1:]
+        expect(len(said) == 1 and said[0].startswith(" failed: Too many open files\n"), f"with no file to {what} a connection with, it said {said}")
+        subprocess.run(["prlimit", f"--nofile={':'.join(usual)}", "--pid", str(server.process.pid)], check=True)
+        until = time.monotonic() + 10
+        while "Taking connections works again" not in server.log().split("Taking connections failed")[-1]:
+            expect(time.monotonic() < until, f"it never said that it could {what} connections again")
+            healthy(server)
+            time.sleep(0.05)
+        expect(server.log().count("Taking connections") == before + 2, "it said it more than once")
+
+
+def files_are_closed(server, ann):
+    """Its log goes into a pipe here. Whatever it opens for a request, a connection or a piece of the log is
+    closed again, so it can run for years."""
+    c = server.client()
+
+    def one_line():
+        # Waits for the line, so each is written on its own.
+        before = server.log().count(" request=")
+        c.value("who")
+        until = time.monotonic() + 10
+        while server.log().count(" request=") == before:
+            expect(time.monotonic() < until, "the log stopped")
+            time.sleep(0.002)
+
+    def settled():
+        # Nothing opens a file while it's idle, apart from upkeep for a moment.
+        return min(server.open_files() for _ in range(20) if not time.sleep(0.01))
+
+    def many():
+        other = server.client()
+        for _ in range(50):
+            other.value("who")
+        other.close()
+
+    for _ in range(3):
+        one_line()
+    before = settled()
+    for _ in range(40):
+        one_line()
+    after = settled()
+    expect(after == before, f"{before} files were open, and {after} after 40 more pieces of the log")
+    side_by_side([many] * 80, 8)
+    one_line()
+    until = time.monotonic() + 5
+    while (after := settled()) != before:
+        expect(time.monotonic() < until, f"{before} files were open, and {after} after 80 connections and 4,000 requests")
 
 
 def every_thread_starts_first(server, ann):
@@ -1372,6 +1485,10 @@ SLOW_ATTACKS = [
     ("bodies cost what is counted", bodies_cost_what_is_counted, {"max_structure_body_bytes": 8 * MB, "max_bodies_bytes": 80 * MB, "request_time_ms": 20_000}, 0),
     ("every way out gives memory back", leaving_gives_memory_back, {**MEMORY, "structure_reading_bytes": 16 * MB}, 0),
     ("too many open files", few_files, {}, 0),
+    ("files for every connection", files_for_every_connection, {}, 0),
+    ("the table of open files stays as long", table_stays_as_long, {}, 0),
+    ("no open files left", says_it_has_no_files, {}, 0),
+    ("every file is closed again", files_are_closed, {"piped": True, "idle_time_ms": 60_000}, 0),
     ("every thread starts first", every_thread_starts_first, {"before": ["taskset", "-c", "2,3"]}, 0),
     ("busy processors", busy_processors, {"before": ["taskset", "-c", "2,3"]}, 0),
     ("stopping while idle", stop_when_idle, {"idle_time_ms": 60_000}, 1),
@@ -1551,8 +1668,10 @@ def main():
         return 0
     if a.other:
         return attack_other(a.other)
-    program = a.program or build()
     slow = [x for x in SLOW_ATTACKS if a.only in x[0]]
+    if not slow and not any(a.only in x[0] for x in one_shot_attacks(b"")):
+        raise SystemExit("There's no such attack")
+    program = a.program or build()
     jobs = [lambda: run_one_shots(program, lambda what: a.only in what)] + [lambda x=x: run_slow(program, x) for x in slow]
     started = time.monotonic()
     first = [what for names in side_by_side(jobs, 8) for what in names]
