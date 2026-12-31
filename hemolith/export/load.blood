@@ -35,10 +35,11 @@ pub fn load(folder: str, into: str, options: hemolith.tables.Options, memory: u6
 fn load_into(folder: str, into: str, options: hemolith.tables.Options, memory: u64, mut made: Vec<Made>) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let m = check_all_files(folder)?
     let schema = schema_in(folder, m)?
-    let before = database_files(into)
+    // Making a database starts over from a half-made one, and that would overwrite these.
+    let there = database_files(into)
+    if !there.is_empty() { fail trouble(.Exists, "", 0, "There's already something at ${there[0].path}.") }
     let created = try hemolith.tables.NewDatabase.create(into, options)
-    // A file that was there already is someone else's, whatever it's called.
-    for file in database_files(into) { if !before.any({ b => b.path == file.path }) { made.push(file.clone()) } }
+    for file in database_files(into) { made.push(file.clone()) }
     let new = match move created { .Ok(new) => move new, .Err(e) => fail database_trouble(e) }
     let done = try fill(new, folder, m, schema, memory)
     new.close()

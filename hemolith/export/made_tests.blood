@@ -164,8 +164,8 @@ test "clean-up: an export never removes or replaces what someone else put in its
         for what in ["", "/rows", "/$STRUCTURE"] {
             out = "$folder/moved${what.len()}"
             said = provide { Interrupted(Moment { step: "flush $out.partial/rows", act: .Move("$out.partial$what"), fails: .Some(FAILED), done: "$out.done" }) } { export_said("$folder/db", out)? }
-            must_say(said, ["The disk said", "${out}.partial$what"])
-            assert said.contains("isn't there any more") || said.contains("something else in $out.partial")
+            // If only a part was moved, it's still in the folder, and that's why the folder stays.
+            must_say(said, ["The disk said", if what == "" { "What was written to $out.partial isn't there any more. If it was moved" } else { "There's something else in $out.partial, so" }])
         }
 
         // Nobody can tell what was just made.
