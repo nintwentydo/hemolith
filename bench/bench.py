@@ -74,7 +74,7 @@ class Trouble(Exception):
 
 STARTED = {}  # every program we started, with a handle that stays its own, and the name of the container it asked Docker for
 RUN = os.urandom(8).hex()  # what our containers are labelled with. Our process number won't do, because Linux gives those out again
-MINE = []  # the working folders that this run made
+MINE = {}  # the working folders that this run made, each with a handle that stays its own, also if somebody puts another folder in its place
 TOLD = []  # the signals that told us to stop
 BUSY = []  # while this has something in it, stopping has to wait: a program is being started and we don't know which yet, or results are being saved
 
@@ -90,7 +90,7 @@ def begin(command, **kw):
     BUSY.append(True)
     try:
         p = subprocess.Popen(command, text=True, start_new_session=True, **kw)
-        STARTED[p] = os.pidfd_open(p.pid), command[command.index("--name") + 1] if command[:2] == ["docker", "run"] else f"baselines-build-{p.pid}" if command[0].endswith("build.sh") else None
+        STARTED[p] = os.pidfd_open(p.pid), command[command.index("--name") + 1] if command[:2] == ["docker", "run"] else f"baselines-build-{RUN}-{p.pid}" if command[0].endswith("build.sh") else None
     finally:
         BUSY.pop()
     if TOLD:
@@ -142,11 +142,13 @@ def remove(ids):
 def delete(path):
     """Delete a folder that this run made, or something in it."""
     real = os.path.realpath(path)
-    if not any(real == mine or real.startswith(mine + os.sep) for mine in MINE):
+    if not os.path.exists(real):
+        return
+    if not any((real == mine or real.startswith(mine + os.sep)) and os.path.samestat(os.stat(mine), os.fstat(handle)) for mine, handle in MINE.items()):
         raise Trouble("failed", f"something asked to delete {path}, which this run didn't make. Nothing happened to it, but there's a mistake in these tools")
     if os.path.isdir(real):
         shutil.rmtree(real, ignore_errors=True)
-    elif os.path.exists(real):
+    else:
         os.unlink(real)
 
 
@@ -292,7 +294,9 @@ class Server:
 
     def group(self):
         """Its cgroup, where Linux says what it uses."""
-        pid, whole = capture(["docker", "container", "inspect", "-f", "{{.State.Pid}} {{.Id}}", self.name]).split()
+        run_, pid, whole = capture(["docker", "container", "inspect", "-f", '{{index .Config.Labels "baselines.run"}} {{.State.Pid}} {{.Id}}', self.name]).strip("\n").split(" ")
+        if run_ != RUN:  # programs in this group get moved, traced and killed
+            raise Trouble("failed", f"something asked for the programs of {self.name}, which this run didn't start. Nothing happened to them, but there's a mistake in these tools")
         path = text_of(f"/proc/{pid}/cgroup").strip().split("::", 1)[1]
         if whole not in path:  # it has just ended, and somebody else's program has its number
             raise Trouble("stopped by itself", "its container has gone")
@@ -390,7 +394,7 @@ class Bench:
 
     def build(self):
         os.makedirs(self.work)  # this fails if it's there already, so it's ours
-        MINE.append(os.path.realpath(self.work))
+        MINE[os.path.realpath(self.work)] = os.open(self.work, os.O_DIRECTORY)
         write(os.path.join(self.work, "passwd"), f"root:x:0:0::/root:/bin/sh\nbench:x:{os.getuid()}:{os.getgid()}::/tmp:/bin/sh\n")  # some servers want to know who they are
         shutil.copytree(HERE, self.tools, ignore=shutil.ignore_patterns("results", "__pycache__"))  # or somebody could change a setting between a check and a timing
         client, image = os.path.join(self.tools, "driver"), ["docker", "images", "-q", "--no-trunc", TOOLS]
@@ -485,7 +489,7 @@ class Bench:
         return a
 
     def name(self, db, what):
-        return f"baselines-{db['name']}-{what}-{os.getpid()}-{next(self.numbers)}"
+        return f"baselines-{db['name']}-{what}-{RUN}-{next(self.numbers)}"  # so nobody else's container can have it
 
     @contextlib.contextmanager
     def server(self, db, data, cores, memory=MEMORY, more=(), extra=()):

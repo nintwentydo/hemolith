@@ -247,7 +247,7 @@ class Quiet(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.dir, self.said = os.path.realpath(folder.name), io.StringIO()
         self.patch(bench, "STARTED", {})
-        self.patch(bench, "MINE", [])
+        self.patch(bench, "MINE", {})
         out = contextlib.redirect_stdout(self.said)
         out.__enter__()
         self.addCleanup(out.__exit__, None, None, None)
@@ -290,9 +290,7 @@ class Programs(Quiet):
 
     def shared_docker(self):
         """A stand-in with a container of this run between two of other people. It really removes what it's told to. Returns a function that lists what's there."""
-        folder = os.path.join(self.dir, "containers")
-        shutil.rmtree(folder, ignore_errors=True)
-        os.mkdir(folder)
+        folder = tempfile.mkdtemp(dir=self.dir)
         for name, run in (("a-theirs", str(os.getpid())), ("b-ours", bench.RUN), ("c-nobodys", "")):  # theirs had our process number before us
             bench.write(os.path.join(folder, name), run)
         self.docker(f"""
@@ -305,7 +303,7 @@ elif asked[:2] == ["container", "inspect"]:
     print(asked[-1], open(asked[-1]).read())
 elif asked[0] == "rm":
     for name in asked[3:]:
-        os.unlink(name)
+        os.unlink(os.path.basename(name))
 """)
         return lambda: sorted(os.listdir(folder))
 
@@ -329,20 +327,29 @@ elif asked[0] == "rm":
         bench.write(os.path.join(self.dir, "work", "file"), "x")
         os.symlink(os.path.join(self.dir, "other"), os.path.join(self.dir, "work", "link"))
         self.fails("failed", bench.delete, os.path.join(self.dir, "work"))  # nobody has said yet that it's ours
-        bench.MINE.append(os.path.join(self.dir, "work"))
+        bench.MINE[os.path.join(self.dir, "work")] = os.open(os.path.join(self.dir, "work"), os.O_DIRECTORY)
         for name in ("", "other", "work-of-others", "work/../other", "work/link"):
             self.fails("failed", bench.delete, os.path.join(self.dir, name))
+        os.rename(os.path.join(self.dir, "work"), os.path.join(self.dir, "moved"))
+        os.makedirs(os.path.join(self.dir, "work", "copy"))  # somebody else's, in the place of ours
+        for name in ("work/copy", "work"):
+            self.fails("failed", bench.delete, os.path.join(self.dir, name))
+        os.rename(os.path.join(self.dir, "work"), os.path.join(self.dir, "theirs"))
+        os.rename(os.path.join(self.dir, "moved"), os.path.join(self.dir, "work"))
         for name in ("work/copy", "work/file", "work"):
             bench.delete(os.path.join(self.dir, name))
             self.assertFalse(os.path.exists(os.path.join(self.dir, name)))
-        self.assertEqual(sorted(os.listdir(self.dir)), ["other", "work-of-others"])
+        self.assertEqual(sorted(os.listdir(self.dir)), ["other", "theirs", "work-of-others"])
 
     def test_every_container_says_whose_it_is(self):
         b = bench.Bench(bench.options().parse_args(["HEAD", "--out", self.dir]))
         self.assertIn(f"--label baselines.run={bench.RUN} ", " ".join(b.docker(SPEC["databases"][0], "n", "d", "0")))
         self.docker("print(*sys.argv)")
         build = [os.path.join(bench.HERE, "driver", "build.sh"), self.dir + "/cache", self.dir + "/out"]
-        self.assertIn("--label baselines.run=77 ", bench.capture(build, env=os.environ | {"RUN": "77"}))
+        p = bench.begin(build, stdout=subprocess.PIPE, env=os.environ | {"RUN": bench.RUN})
+        self.assertIn(f"--name {bench.STARTED[p][1]} --label baselines.run={bench.RUN} ", p.communicate(timeout=5)[0])
+        self.assertIn(bench.RUN, bench.STARTED[p][1])  # a number of its own in every name, because stopping and moving go by name
+        self.assertIn(bench.RUN, b.name(SPEC["databases"][0], "server"))
 
     def test_somebody_elses_program_goes_on(self):
         other = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
@@ -359,7 +366,9 @@ elif asked[0] == "rm":
             other.wait()
 
     def test_a_group_that_isnt_the_containers_is_refused(self):
-        self.docker("print('77 abc')")
+        self.docker("print('somebody 77 abc')")
+        self.assertIn("which this run didn't start", self.fails("failed", bench.Server("x").group))
+        self.docker(f"print('{bench.RUN} 77 abc')")
         for path, right in (("/system.slice/docker-abc.scope", True), ("/user.slice/somebody-else.scope", False)):
             self.patch(bench, "text_of", lambda p: {"/proc/77/cgroup": f"0::{path}\n"}[p])
             if right:
@@ -368,9 +377,14 @@ elif asked[0] == "rm":
                 self.fails("stopped by itself", bench.Server("x").group)
 
     def test_the_tests_refuse_another_docker(self):
-        self.docker("print('Docker version 99')")
-        with self.assertRaisesRegex(SystemExit, "NOT STARTED: these tests would use .*, which may be the real Docker"):
-            setUpModule()
+        setUpModule()
+        with patch.dict(os.environ, {"DOCKER_HOST": "unix:///run/docker.sock"}):
+            self.assertRaisesRegex(SystemExit, "NOT STARTED: these tests would use .*, which may be the real Docker", setUpModule)
+        self.docker(f"print({NO_DOCKER!r})")  # it says the right thing, but it isn't ours
+        self.assertRaisesRegex(SystemExit, "NOT STARTED", setUpModule)
+        self.docker("print('Docker version 99')")  # it's where ours should be, but it says something else
+        with patch.object(sys.modules[__name__], "STAND_IN", argparse.Namespace(name=self.dir)):
+            self.assertRaisesRegex(SystemExit, "NOT STARTED", setUpModule)
 
     def test_one_that_takes_too_long_ends_with_all_it_started(self):
         child = "import os, time; pid = os.fork(); print(pid or '', end='', flush=True); time.sleep(60)"
@@ -1108,7 +1122,7 @@ class Steps(AStep):
         self.assertEqual([c for c in started if c[0] == "docker"], [])
 
     def test_a_copy_has_logs_of_its_own_and_goes_away(self):
-        bench.MINE.append(self.b.work)
+        bench.MINE[self.b.work] = os.open(self.b.work, os.O_DIRECTORY)
         source = self.b.loaded({"name": "a"})
         os.makedirs(source + "/wal")
         for name in ("rows", "log1", "log2", "wal/x"):
