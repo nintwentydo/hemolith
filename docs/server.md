@@ -48,7 +48,7 @@ A cache usually takes its memory as it fills, but plan for all of them to be ful
 
 To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Checking a very big request before it runs can take hundreds of MB more. Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
 
-If all the caches together could take more than the computer or the container has, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. It doesn't notice a limit that's set on a systemd service, such as `MemoryMax`.
+If all the caches together could take more than there is, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. A limit counts too, such as a container's, or `MemoryMax` on a systemd service or on a group around it. When the server reaches it, Linux ends the server on the spot. That's like any other [crash](#after-a-crash).
 
 ## Open files
 
