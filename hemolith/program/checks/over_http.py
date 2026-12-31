@@ -13,8 +13,11 @@ Two things the server can't say:
 """
 
 import argparse
+import collections
+import copy
 import json
 import queue
+import re
 import sys
 import threading
 from pathlib import Path
@@ -23,6 +26,8 @@ from real import WORKSPACE, Real, Refused, build
 
 sys.path.insert(0, str(WORKSPACE))
 from conformance.reader import BadQuestion, add_tables  # noqa: E402
+from conformance.reference import text as t  # noqa: E402
+from conformance.reference.errors import Refused as NotAllowed  # noqa: E402
 from conformance.reference.schema import Schema  # noqa: E402
 
 READY = 3  # databases made ahead, because making one is slow on a busy disk
@@ -167,7 +172,10 @@ class Target:
     # --- ask --------------------------------------------------------------------------------------
 
     def ask(self, text, params):
-        answer = self.ask_server(text, {name: untyped(value) for name, value in (params or {}).items()})
+        params = params or {}
+        rows = {name for name, value in params.items() if is_row(value)}
+        json_ones = rows & self.set_into_json(text, params) if rows else ()
+        answer = self.ask_server(text, {name: {"json": value} if name in json_ones else untyped(value) for name, value in params.items()})
         try:
             add_tables(self.schema, text)
         except BadQuestion:
@@ -175,6 +183,22 @@ class Target:
         if "columns" in answer:
             answer["columns"] = [[c["name"], c["type"]] for c in answer["columns"]]
         return answer
+
+    def set_into_json(self, text, params):
+        """The parameters that are only there to set JSON fields. An object with only a table and an ID is JSON there, and a row anywhere
+        else. Over HTTP an app has to say which of the two it means, so this says it too."""
+        schema = copy.deepcopy(self.schema)
+        try:
+            add_tables(schema, text)
+        except BadQuestion:
+            pass
+        try:
+            changes = [s for s in t.parse(text) if isinstance(s, (t.Insert, t.Update)) and s.table in schema.tables]
+        except NotAllowed:
+            return set(params)  # It's refused before anyone asks what a parameter means.
+        fields = [(schema.tables[s.table].fields.get(field), value) for s in changes for field, _, value in s.sets]
+        found = collections.Counter(value.name for field, value in fields if field and field.type.name == "json" and isinstance(value, t.Param))
+        return {name for name, n in found.items() if n == len(re.findall(rf"\${re.escape(name)}\b", text))}
 
     # --- dump -------------------------------------------------------------------------------------
 
