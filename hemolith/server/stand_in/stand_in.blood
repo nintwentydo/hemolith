@@ -252,6 +252,7 @@ priv struct SavedReply { priv fingerprint: [u8; 32], priv bytes: Vec<u8> }
 priv layer StandIn(kept: std.sync.Shared<Kept>):
     hemolith.server.Database needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn has_admin() -> bool { kept.with() { k => k.users.has_admin() } }
+    fn if_it_cant_close() -> Option<str> { .None }
     fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
         hang_if_told(kept, "log_in")
         let tried = kept.with() { k => try k.users.log_in(name, password) }

@@ -457,7 +457,7 @@ These come from the server itself, from reading the request and from opening or 
 | 500 | `damaged_reply` | The write came before, but its saved answer is damaged. | look first |
 | 500 | `saved_without_answer` | **The write happened,** but the server couldn't write its answer. That's a mistake in Hemolith. | look first |
 | 501 | `not_supported` | The server doesn't know the method or the transfer encoding. | fix it |
-| 503 | `database_unavailable` | The database is being opened. If there's no `Retry-After`, it can't be opened until someone looks at the server. | soon |
+| 503 | `database_unavailable` | The database is being opened, or its disk has just failed. If there's no `Retry-After`, it can't be opened until someone looks at the server. | soon |
 | 503 | `lost_request` | The server lost track of the request. That's a mistake in Hemolith. | fix it |
 | 503 | `broken_answer` | The server couldn't write the answer. That's a mistake in Hemolith. | fix it |
 | 503 | `too_many_connections` | Every connection is in use. | soon |

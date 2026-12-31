@@ -8,7 +8,7 @@ Users and roles belong to the whole server. One role can have permissions in sev
 
 ## Give an app its own login
 
-You manage users with requests to `/manage`. Each one has an `action`. The login has to be an admin's, or a [manager's](#managers).
+You manage users with requests to `/manage`. Each one has an `action`. The login has to be an admin's, or a [manager's](#managers). [The command-line tool](tool.md#users-roles-and-databases) can do all of this too.
 
 Make a role, and say what it allows:
 
