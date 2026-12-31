@@ -11,6 +11,7 @@ Without --program it builds the stand-in first.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -444,7 +445,8 @@ def always_more(server, ann, seconds, begun=None):
         return got, took_since(started)
     finally:
         # That stops the sender too.
-        s.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):  # The server may have closed it by now.
+            s.shutdown(socket.SHUT_RDWR)
         sender.join()
         s.close()
 
@@ -483,12 +485,32 @@ def stop_while_more_comes(server, ann):
 
     def stop():
         begun.wait()
+        # On a busy machine they can have sent it all before the server has taken any of them, and then it closes them without an answer.
+        wait_until_held(server, "connections", 3)
         time.sleep(0.5)
         return server.stop()
 
     *answers, (code, took) = side_by_side([lambda: always_more(server, ann, 12, begun)] * 3 + [stop], 4)
     for got, _ in answers:
         expect(got.startswith(b"HTTP/1.1 503 ") and b'"stopping"' in got, f"got {got[:300]!r}")
+    expect(code == 0, f"exit {code} after {took:.1f} s")
+    in_time(took < 5, f"it took {took:.1f} s to stop")
+
+
+def stop_while_all_is_quiet(server, ann):
+    """Each client has sent part of a request, says nothing more, and has a minute left for the rest."""
+    in_a_chunk = post(ann, b"%x\r\n" % len(GOOD_BODY) + GOOD_BODY[:9], b"Transfer-Encoding: chunked", length=False)
+    clients = []
+    for part in (post(ann)[:40], post(ann, GOOD_BODY)[:-5], in_a_chunk):
+        clients.append(connect(server.port))
+        clients[-1].sendall(part)
+    wait_until_held(server, "connections", 3)
+    time.sleep(0.5)
+    code, took = server.stop()
+    for s in clients:
+        got = read_to(s, b"}}")
+        expect(got.startswith(b"HTTP/1.1 503 ") and b'"stopping"' in got, f"got {got[:300]!r}")
+        s.close()
     expect(code == 0, f"exit {code} after {took:.1f} s")
     in_time(took < 5, f"it took {took:.1f} s to stop")
 
@@ -2577,6 +2599,7 @@ SLOW_ATTACKS = [
     ("a body with never a gap", never_a_gap, {"request_time_ms": 1000}, 0),
     ("a body that came before its time was up", here_before_its_time_was_up, {"request_time_ms": 1000, "idle_time_ms": 60_000}, 0),
     ("stopping while more of a body comes", stop_while_more_comes, {"request_time_ms": 60_000, "stop_time_ms": 60_000}, 1),
+    ("stopping while half a request is there", stop_while_all_is_quiet, {"head_time_ms": 60_000, "request_time_ms": 60_000, "stop_time_ms": 60_000}, 1),
     ("a head that never ends", endless_head, {}, 0),
     ("a big body before a login", login_before_body, {}, 0),
     ("a refusal to someone still sending", refusal_reaches_a_sender, {}, 0),
