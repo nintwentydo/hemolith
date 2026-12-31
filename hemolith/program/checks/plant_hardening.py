@@ -127,6 +127,8 @@ def plant(source, base, number, mistake, given, running):
         running.append(check)
         try:
             out, err = check.communicate(timeout=600)
+        except subprocess.TimeoutExpired:
+            return f"{script} hadn't ended after ten minutes", ""
         finally:
             check.kill()
             check.wait()
