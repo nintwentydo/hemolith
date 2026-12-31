@@ -95,6 +95,9 @@ def fill(client, name, tables, rows):
 def request(rng, maker, database):
     """A path and a body."""
     if rng.random() < 0.12:
+        if rng.random() < 0.1:
+            # Only names that no check looks at. Making one is slow, so these are rare.
+            return "/manage", json.dumps({"action": rng.choice(("create_database", "remove_database")), "database": rng.choice(("odd", "odder", "../odd", "\x00", "", "y" * 129, 7, None))})
         action = rng.choice(("create_user", "replace_password", "remove_user", "give_role", "take_role", "create_role", "remove_role", "grant", "revoke", "list_users", "list_roles", "allow_handing_out",
                              "stop_handing_out", "list_databases", "nonsense"))
         fields = {"action": action, "user": rng.choice(("u1", "u2", "", "x" * 200, "\x00", 5)), "role": rng.choice(("r1", "r2", "", None)), "password": "p" * rng.choice((3, 30, 2000)),
@@ -119,6 +122,10 @@ def request(rng, maker, database):
     return rng.choice(("/query",) * 5 + ("/structure",)), made
 
 
+# Everything else over 499 is a mistake in the server, or trouble with a disk that nobody caused here.
+FINE = {(503, code) for code in ("too_busy", "management_busy", "structure_busy", "structure_changed", "memory_busy", "too_many_bodies")}
+
+
 def hammer(server, given, number, until, counts, lock, wrong):
     rng, maker = random.Random(given.seed * 1000 + number), generate.Maker(given.seed * 1000 + number)
     client, sent, n = server.client(timeout=60), None, 0
@@ -138,9 +145,12 @@ def hammer(server, given, number, until, counts, lock, wrong):
             status, got = client.post(path, sent)
             answer = json.loads(got)
             if "error" in answer:
-                code = answer["error"]["code"]
-                if status >= 500 and status != 503 or not isinstance(answer["error"].get("message"), str):
+                code, error = answer["error"]["code"], answer["error"]
+                if status >= 500 and (status, code) not in FINE or not isinstance(error.get("message"), str):
                     raise AssertionError(f"{status}: {got[:300]}")
+                # Nothing here fails while it's being saved, so nobody should be left in doubt.
+                if error["settled"] not in (True, False) or error["maybe_done"] is not (code == "write_id_too_old"):
+                    raise AssertionError(f"its marks are wrong: {got[:300]}")
             elif status != 200 or answer.get("complete") is not True:
                 raise AssertionError(f"{status}: {got[:300]}")
             else:
@@ -186,10 +196,12 @@ def main():
                 problems.append(f"it used {memory / 2**30:.1f} GB")
             if server.stop() != 0:
                 problems.append("it didn't stop cleanly")
+            said = server.odd_lines()
             server.start()
             if server.client(timeout=60).ask("select n, words from Kept order by n", database="quiet") != kept:
                 problems.append("after a new start, a database that nobody touched has changed")
             server.stop()
+            problems += [f"the server said: {line[:300]}" for line in said + server.odd_lines()]
         if "trap" in server.log():
             problems.append(f"it trapped: {server.log()[-800:]}")
     total = sum(counts.values())

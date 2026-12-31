@@ -437,6 +437,8 @@ class Parser:
     def dots(self):
         at, value = self.now.at, self.simple()
         while self.now.word == ".":
+            if not (isinstance(value, (Name, Dot)) or isinstance(value, Call) and value.name == "one"):
+                self.fail("A dot follows one row, so it can only come after a field or one(…).")
             self.take()
             value = Dot(at, self.now.end, value, self.name("a field name").text)
         return value
@@ -506,8 +508,25 @@ class Parser:
         self.levels -= 1
         return Call(name.at, self.last_end, function, how, args, small)
 
+    def small_table(self):
+        """Where a function takes a table or a small table, only a name fits, or names joined by dots."""
+        if self.now.kind == "name" and self.ahead().word == "(" and self.now.word not in RESERVED:
+            if self.now.word in ROUTES:
+                raise Refused("unsupported", f"{self.now.text}(…) only works straight after the main from.", self.now.at)
+            raise Refused("unknown_function", f"{self.now.text}(…) can't go where a small table goes. Name the table or the way back.", self.now.at)
+        name = self.name("a table or a small table")
+        value = Name(name.at, name.end, name.text)
+        while self.eat("."):
+            value = Dot(name.at, self.now.end, value, self.name("a field name").text)
+        return value
+
     def small(self, function, source=None):
-        source = source or self.dots()
+        source = source or self.small_table()
+        base = source
+        while isinstance(base, Dot):
+            base = base.base
+        if not isinstance(base, Name):
+            self.fail(f"{function}(… where …) takes a table or a small table by name.", source.at)
         alias = self.new_name("a row").text if self.eat("as") else None
         where = self.expression() if self.eat("where") else None
         if function == "list":

@@ -153,10 +153,11 @@ class Real:
         if self.plug:
             self.sectors_lost += plug_c.pull(self.folder / "journal", rng)
 
-    def fail_flush(self, path, lose=False, always=None):
-        """Makes the next flush of a file with this in its path fail, once. With `always`, that many in 100 fail, until `mend`."""
+    def fail_flush(self, path, lose=False, always=None, after=0):
+        """Makes the next flush of a file with this in its path fail, once. With `always`, that many in 100 fail, until `mend`. The first
+        `after` still work."""
         ready = self.folder / "fail.new"
-        ready.write_text(f"{path}\n{'lose' if lose else 'keep'}{f' always {always}' if always else ''}\n")
+        ready.write_text(f"{path}\n{'lose' if lose else 'keep'}{f' always {always}' if always else ''}{f' after {after}' if after else ''}\n")
         ready.rename(self.folder / "fail")
 
     def mend(self):

@@ -14,6 +14,7 @@ import re
 import shutil
 import signal
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -451,6 +452,28 @@ def one_at_a_time(program):
             check(ran.returncode == 1 and "Make its first admin" in ran.stderr and not (server.folder / folder).exists(), f"{folder}: {ran.stderr}")
 
 
+def private_folders(program):
+    """Everyone's password hashes are in `users`. If that folder was there before, and others can look inside, setup has to say so."""
+    with Real(program, ()) as server:
+        for mode, is_link in ((0o755, False), (0o750, False), (0o755, True), (0o700, False), (0o700, True)):
+            data = server.folder / f"made before {mode:o} {is_link}"
+            users = server.folder / f"elsewhere {mode:o}" if is_link else data / "users"
+            data.mkdir()
+            users.mkdir()
+            users.chmod(mode)
+            if is_link:
+                (data / "users").symlink_to(users)
+            ran = server.command("setup", data, "ann", works=False)
+            what = f"{mode:o}{' through a link' if is_link else ''}"
+            if mode == 0o700:
+                check(ran.returncode == 0, f"setup refused a private folder, {what}: {ran.stderr}")
+            else:
+                check(ran.returncode == 1 and "chmod 700" in ran.stderr, f"setup with a folder that others can look inside, {what}, ended with {ran.returncode}: {ran.stderr}")
+                check(not list(users.iterdir()), f"setup left {sorted(p.name for p in users.iterdir())} in a folder that others can look inside")
+        others = [str(p.relative_to(server.data)) for p in server.data.rglob("*") if p.is_dir() and p.stat().st_mode & 0o077]
+        check(not others, f"others can look inside these: {others}")
+
+
 def odd_names(program):
     """A name can be any text, and is never a file name."""
     names = ["../../escaped", "a/b", "/etc/passwd", ".", "..", "new\nline", "nul\0byte", "Ω" * 64, " ", "shop", "Shop", "'; drop", "con", "🦀" * 32]
@@ -591,7 +614,8 @@ def room_for_files(program):
         print(f"  a database keeps {each:g} files open, and with 1 and 5 of them there's room for {rooms[1]} and {rooms[5]}")
         check(each == 4, "place.blood says that it's 4")
         for there in rooms:
-            need = 2 * connections + 40 + int(each) * (there + new)
+            # 40 for everything else, and 72 for the connections that wait to hear that there's no room.
+            need = 3 * connections + 40 + 72 + int(each) * (there + new)
             check(rooms[there] >= need, f"with {there} databases there's room for {rooms[there]} files, and it can need {need}")
 
 
@@ -664,6 +688,158 @@ def left_alone(program):
         check((code := refusal(server.client().ask, look, database="shop")) is None, f"after a new start it gets {code}")
 
 
+def removal_in_doubt(program):
+    """The disk fails while a removal is being saved, so nobody knows whether the database still exists. Until that's certain, nobody may
+    be told that a row was saved in it: if it did go, the row goes too. The others go on."""
+    with Real(program, ("shop", "other"), plug=True) as server:
+        server.start()
+        for name in ("shop", "other"):
+            server.client().ask("create table T (n int)", database=name)
+        c, sure, is_there = server.client(), 0, True
+        for turn in range(12):
+            server.fail_flush("/users/", lose=turn % 2 == 0, always=100)
+            try:
+                c.manage("remove_database", database="shop")
+                check(False, "a removal was saved on a disk that doesn't work")
+            except Refused as e:
+                check(e.maybe_done or e.code == "not_saved", f"the removal got {e}")
+                if not e.maybe_done:
+                    server.mend()
+                    time.sleep(0.3)
+                    continue
+            sure += 1
+            got = refusal(c.ask, f"insert into T set n = {turn}", database="shop")
+            check(got == "database_unavailable", f"nobody knows whether this database was removed, and a write in it got {got or 'done'}")
+            check((got := refusal(c.ask, f"insert into T set n = {turn}", database="other")) is None, f"another database got {got}")
+            server.mend()
+            until = time.monotonic() + 90
+            while (got := refusal(c.ask, "select n from T", database="shop")) == "database_unavailable" and time.monotonic() < until:
+                time.sleep(0.05)
+            listed = "shop" in c.manage("list_databases")["databases"]
+            check(listed == (got is None), f"with {got or 'an answer'} from it, the list says {listed}")
+            if not listed:
+                break
+        check(sure > 0, "no removal was in doubt, so this shows nothing")
+        # The same while one is being made. Whoever wants to know what became of it can't be told that it isn't there.
+        make_user(server, c, "bob")
+        made, kept = 0, 0
+        # Its number is saved first, and its name later. So the disk stops working after each number of flushes.
+        for turn in range(10):
+            # A new start, because after many failures in a row the server waits a minute before it tries that disk again.
+            check(server.stop() == 0, "it didn't stop")
+            server.start()
+            c, bob, name = server.client(), server.client("bob"), f"new {turn}"
+            server.fail_flush("/users/", lose=turn % 2 == 0, always=100, after=turn // 2)
+            try:
+                c.manage("create_database", database=name)
+            except Refused as e:
+                if e.maybe_done:
+                    made += 1
+                    check((got := refusal(c.ask, "create table T (n int)", database=name)) == "database_unavailable", f"nobody knows whether this database was made, and a request in it got {got or 'done'}")
+                    check((got := refusal(bob.ask, "create table T (n int)", database=name)) == "unknown_database", f"someone who may not see it got {got or 'done'}")
+            server.mend()
+            until = time.monotonic() + 90
+            while ((got := refusal(c.ask, "create table T (n int)", database=name)) == "database_unavailable" or refusal(c.manage, "list_databases")) and time.monotonic() < until:
+                time.sleep(0.05)
+            listed = name in c.manage("list_databases")["databases"]
+            check(listed == (got is None), f"with {got or 'an answer'} from it, the list says {listed}")
+            kept += listed
+        check(made > 0, "no new database was in doubt, so this shows nothing")
+        print(f"  {sure} removals were in doubt, and {made} new databases. {kept} of those were there afterwards")
+        time.sleep(2)
+        check(" stays" not in server.log(), f"the files of a database that never came to be are still there: {server.odd_lines()[-3:]}")
+        check(server.stop() == 0, "it didn't stop")
+    # The commands have to say it too, wherever in their work the disk stops working.
+    for action, name, done in (("remove-database", "shop", "Removed"), ("create-database", "new", "Made")):
+        unsure = 0
+        for works in range(20):
+            with Real(program, plug=True) as server:
+                server.fail_flush("/users/log", always=100, after=works)
+                env = {**os.environ, "LD_PRELOAD": str(server.plug), "PLUG_ROOT": str(server.folder), "PLUG_JOURNAL": str(server.folder / "journal"), "PLUG_FAIL": str(server.folder / "fail")}
+                ran = subprocess.run([server.program, action, server.data, name], env=env, capture_output=True, text=True, timeout=60)
+                listed = name in server.command("databases", server.data).stdout.split()
+                said = "\n".join(line for line in ran.stderr.split("\n") if not line.startswith("plug:"))
+                if ran.returncode == 0:
+                    check(done in said and listed == (action == "create-database"), f"{action} worked, and listed is {listed}: {said}")
+                    if "plug:" not in ran.stderr:
+                        break
+                    continue
+                check(ran.returncode == 1, f"{action} ended with {ran.returncode}: {said}")
+                if "nobody knows" in said.lower():
+                    unsure += 1
+                    check("wasn't" not in said and "hemolith databases" in said, f"{action} says that it's certain and that it isn't: {said}")
+                else:
+                    # It says that nothing happened, so nothing may have.
+                    check(listed == (action == "remove-database"), f"after {works} flushes, {action} said this, and listed is {listed}: {said}")
+        else:
+            check(False, f"{action} still fails after {works} flushes")
+        check(unsure > 0, f"{action} was never in doubt, so this shows nothing")
+
+
+def while_making(program):
+    """While a database is being made, the save of another change fails, so the server reads its list again. The new one is on it, and
+    only half made. It mustn't be taken for what's left of one that nobody finished."""
+    with Real(program, ("one",), plug=True) as server:
+        server.env["PLUG_SLOW"] = f"200 {server.data}/databases/2"
+        server.start()
+        c, got = server.client(timeout=60), []
+        making = threading.Thread(target=lambda: got.append(refusal(server.client(timeout=60).manage, "create_database", database="two")))
+        making.start()
+        until = time.monotonic() + 30
+        while not (server.data / "databases/2/data.new").exists() and time.monotonic() < until:
+            time.sleep(0.005)
+        server.fail_flush("/users/log")
+        failed = refusal(c.manage, "remove_database", database="one")
+        server.mend()
+        while refusal(c.manage, "list_databases") and time.monotonic() < until:
+            time.sleep(0.02)
+        check(failed is not None and making.is_alive(), "nothing failed while the database was being made, so this shows nothing")
+        making.join()
+        check(got == [None], f"making a database got {got[0]}, because another change failed meanwhile")
+        for again in (False, True):
+            if again:
+                check(server.stop() == 0, "it didn't stop")
+                server.start()
+                c = server.client()
+            else:
+                check((code := refusal(c.ask, "create table T (n int); insert into T set n = 7", database="two")) is None, f"a write in the new database got {code}")
+            code = refusal(c.ask, "select n from T", database="two")
+            check(code is None and c.value("select n from T", database="two") == 7, f"{'after a restart' if again else 'at first'} the row in the new database is gone: {code}")
+
+
+def another_list(program):
+    """While a database is being made, the disk fails and another disk appears in its place, with an older list on it. That list has never
+    heard of the new database, so nobody may be told that it was made: the next start wouldn't know it either."""
+    with Real(program, ("one",), plug=True) as server:
+        # It takes a while to make the second one, so that all this fits in between.
+        server.env["PLUG_SLOW"] = f"200 {server.data}/databases/2"
+        users, spare, away = server.data / "users", server.folder / "spare", server.folder / "away"
+        shutil.copytree(users, spare)
+        server.start()
+        c, got = server.client(), []
+        making = threading.Thread(target=lambda: got.append(refusal(server.client(timeout=60).manage, "create_database", database="two")))
+        making.start()
+        until = time.monotonic() + 30
+        while not (server.data / "databases/2/data.new").exists() and time.monotonic() < until:
+            time.sleep(0.005)
+        away.mkdir()
+        users.rename(away / "users")
+        spare.rename(users)
+        # The server still has the old files open. When a flush fails, it opens whatever is there now.
+        server.fail_flush("/away/users/log")
+        refusal(c.manage, "remove_database", database="one")
+        while "one" not in (refusal(c.manage, "list_databases") or c.manage("list_databases")["databases"]) and time.monotonic() < until:
+            time.sleep(0.05)
+        check(making.is_alive(), "the database was made too fast, so this shows nothing")
+        making.join()
+        listed = c.manage("list_databases")["databases"]
+        check(got[0] is not None and "two" not in listed, f"making a database that isn't on the list any more got {got[0] or 'done'}, and the list says {listed}")
+        check(server.stop() == 0, "it didn't stop")
+        said = server.command("databases", server.data).stdout.split()
+        check(said == listed, f"it said that there are {listed}, and after a restart there are {said}")
+        check((server.data / "databases/2/data").exists() or (server.data / "databases/2/data.new").exists(), "the files that the list doesn't know are gone")
+
+
 def odd_settings(program):
     """Whatever a setting is, the server either works or says what's wrong with it. It never just crashes."""
     settings = ["port"] + re.findall(r'^        "(\w+)" => (?:s\.|o\.)', (WORKSPACE / "hemolith/program/settings.blood").read_text(), re.M)
@@ -691,7 +867,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, room_for_files, little_memory, left_alone, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, odd_settings]
 
 
 def main():
@@ -700,6 +876,8 @@ def main():
     options.add_argument("--only", default="")
     given = options.parse_args()
     program = given.program or build()
+    if not any(given.only in run.__name__ for run in CHECKS):
+        sys.exit(f"nothing here is called {given.only}")
     for run in CHECKS:
         if given.only in run.__name__:
             print(run.__name__.replace("_", " "), flush=True)

@@ -10,7 +10,8 @@
 //                       If its second line starts with "lose", what was written since the last flush that worked goes too, because
 //                       Linux can forget a page after it couldn't be written. If it has "always 90" in it, 90 in 100 of such
 //                       flushes that have something to write fail, until the file is gone. A flush with nothing new to write works even on a
-//                       disk that's broken, and that includes the one after a flush that failed.
+//                       disk that's broken, and that includes the one after a flush that failed. With "after 3" as well, the
+//                       first 3 that have something to write still work, counted once for each run of the program.
 //   PLUG_QUIET=1        Says nothing when it makes a flush fail. For when nobody reads what the server says.
 //   PLUG_SLOW=MS PATH   Each flush of a file whose path contains PATH takes this much longer, as on a disk that's busy.
 //
@@ -40,6 +41,8 @@ enum {
     RENAMED = 5,   // the rest is the new path
     REMOVED = 6,   // the rest is where the file still is, or nothing for a folder
     ZEROS = 7,     // a write over nothing but zeros. The rest is how many there were (u64). New files are full of these.
+    CUT = 8,       // the offset, and the old bytes, of what went when a file was made shorter
+    NEVER = 9,     // the change to a name with this number failed, so it never happened
 };
 struct head { uint32_t kind, path_len; uint64_t offset, len, number; };
 
@@ -73,7 +76,7 @@ __attribute__((constructor)) static void begin(void) {
     if (journal_path && journal < 0) broken("the journal");
 }
 
-// Which files were written to since their last flush, whether that worked or not. The caller has the turn.
+// Which files and folders were changed since their last flush, whether that worked or not. The caller has the turn.
 static struct { char *path; int dirty; } files[4096];
 static int *dirty(const char *path) {
     for (int i = 0; i < 4096; i++) {
@@ -83,6 +86,14 @@ static int *dirty(const char *path) {
     errno = ENOMEM;
     broken("too many files");
     return NULL;
+}
+
+// A name in this folder came, went or changed.
+static void dirty_folder_of(const char *path) {
+    char folder[4096];
+    snprintf(folder, sizeof folder, "%s", path);
+    char *end = strrchr(folder, '/');
+    if (end) { *end = 0; *dirty(folder) = 1; }
 }
 
 static int is_ours(const char *path) { return !strncmp(path, root, root_len) && (path[root_len] == '/' || !path[root_len]); }
@@ -126,6 +137,22 @@ static void note_write(const char *path, uint64_t offset, uint64_t len, const ch
     else note(WRITE, path, offset, len, old);
 }
 
+// After a change to a name. The caller has the turn, so the number is still the one that this change has.
+static void note_end(const char *path, int worked) {
+    int why = errno;
+    if (worked) dirty_folder_of(path); else note(NEVER, path, 0, 0, NULL);
+    errno = why;
+}
+
+static void read_old(int fd, char *old, uint64_t len, uint64_t offset) {
+    for (uint64_t got = 0; got < len;) {
+        ssize_t r = pread(fd, old + got, len - got, offset + got);
+        if (r < 0) broken("reading what was there");
+        if (r == 0) break;  // past the end, where there were no bytes: zeros
+        got += r;
+    }
+}
+
 static void note_size(int fd, const char *path, uint64_t to, int always) {
     struct stat s;
     if (fstat(fd, &s)) broken("the size of a file");
@@ -135,16 +162,11 @@ static void note_size(int fd, const char *path, uint64_t to, int always) {
 ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
     char path[4096];
     path_of(fd, path, sizeof path);
-    if ((journal < 0 && !stopping_at_all) || !is_ours(path)) return REAL(pwrite)(fd, bytes, len, offset);
+    if ((journal < 0 && !stopping_at_all && !fail_file) || !is_ours(path)) return REAL(pwrite)(fd, bytes, len, offset);
     char *old = calloc(1, len ? len : 1);
     if (!old) broken("memory");
     pthread_mutex_lock(&turn);
-    for (size_t got = 0; got < len;) {
-        ssize_t r = pread(fd, old + got, len - got, offset + got);
-        if (r < 0) broken("reading what was there");
-        if (r == 0) break;  // past the end, where there were no bytes: zeros
-        got += r;
-    }
+    read_old(fd, old, len, offset);
     step();
     note_size(fd, path, offset + len, 0);
     note_write(path, offset, len, old);
@@ -161,7 +183,17 @@ int ftruncate(int fd, off_t to) {
     if (!is_ours(path)) return REAL(ftruncate)(fd, to);
     pthread_mutex_lock(&turn);
     step();
+    struct stat s;
+    if (fstat(fd, &s)) broken("the size of a file");
+    if (journal >= 0 && to < s.st_size) {
+        char *old = calloc(1, s.st_size - to);
+        if (!old) broken("memory");
+        read_old(fd, old, s.st_size - to, to);
+        note(CUT, path, to, s.st_size - to, old);
+        free(old);
+    }
     note_size(fd, path, to, 1);
+    *dirty(path) = 1;
     int r = REAL(ftruncate)(fd, to);
     pthread_mutex_unlock(&turn);
     return r;
@@ -176,10 +208,14 @@ static int open_file(int dir, const char *name, int flags, mode_t mode) {
     }
     pthread_mutex_lock(&turn);
     struct stat s;
-    if (lstat(path, &s)) { step(); note(MADE, path, 0, 0, NULL); }
+    int is_new = lstat(path, &s);
+    if (is_new) { step(); note(MADE, path, 0, 0, NULL); }
     else if (flags & O_TRUNC) { errno = ENOSYS; broken("this can't undo O_TRUNC"); }
     int fd = REAL(openat)(dir, name, flags, mode);
+    if (is_new) note_end(path, fd >= 0);
+    int why = errno;
     pthread_mutex_unlock(&turn);
+    errno = why;
     return fd;
 }
 
@@ -193,8 +229,10 @@ int mkdirat(int dir, const char *name, mode_t mode) {
     if (!is_ours(path)) return REAL(mkdirat)(dir, name, mode);
     pthread_mutex_lock(&turn);
     struct stat s;
-    if (lstat(path, &s)) { step(); note(MADE, path, 0, 0, NULL); }
+    int is_new = lstat(path, &s);
+    if (is_new) { step(); note(MADE, path, 0, 0, NULL); }
     int r = REAL(mkdirat)(dir, name, mode);
+    if (is_new) note_end(path, !r);
     int why = errno;
     pthread_mutex_unlock(&turn);
     errno = why;
@@ -210,7 +248,11 @@ int rename(const char *from, const char *to) {
     step();
     note(RENAMED, from, 0, strlen(to), to);
     int r = REAL(rename)(from, to);
+    note_end(from, !r);
+    if (!r) dirty_folder_of(to);
+    int why = errno;
     pthread_mutex_unlock(&turn);
+    errno = why;
     return r;
 }
 
@@ -229,7 +271,10 @@ int unlinkat(int dir, const char *name, int flags) {
     }
     note(REMOVED, path, 0, strlen(kept), kept);
     int r = REAL(unlinkat)(dir, name, flags);
+    note_end(path, !r);
+    int why = errno;
     pthread_mutex_unlock(&turn);
+    errno = why;
     return r;
 }
 int unlink(const char *path) { return unlinkat(AT_FDCWD, path, 0); }
@@ -252,7 +297,8 @@ long syscall(long what, ...) {
     return REAL(syscall)(what, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
-// Puts back what was in this file before every write since its last good flush. The caller has the turn.
+// Puts back what was in this file before every write since its last good flush, as Linux does when it drops pages that it couldn't write.
+// The file keeps its length, because Linux doesn't forget that. The caller has the turn.
 static void lose(int fd, const char *path) {
     struct entry { uint64_t at, offset, len, data; } *all = NULL;
     size_t count = 0, room = 0;
@@ -297,6 +343,9 @@ static int should_fail(int fd, const char *path, int was_dirty) {
     if (!want[0] || !strstr(path, want)) return 0;
     // Whoever removes the file is the one that fails, unless they all do.
     char *always = how ? strstr(how, "always") : NULL;
+    char *after = how ? strstr(how, "after") : NULL;
+    static int let_through;
+    if (after && was_dirty && __atomic_fetch_add(&let_through, 1, __ATOMIC_RELAXED) < atoi(after + 5)) return 0;
     if (always) { if (!was_dirty || rand() % 100 >= atoi(always + 6)) return 0; } else if (REAL(unlink)(fail_file)) return 0;
     if (how && !strncmp(how, "lose", 4) && journal >= 0) {
         pthread_mutex_lock(&turn);

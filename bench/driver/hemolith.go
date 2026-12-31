@@ -103,8 +103,15 @@ func (n *asNumber) UnmarshalJSON(b []byte) error {
 	}
 	high, err1 := strconv.ParseInt(string(b[1:9]), 16, 64)
 	low, err2 := strconv.ParseInt(string(b[10:14]), 16, 64)
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
 	*n = asNumber(high<<16 + low - firstMoment)
-	return errors.Join(err1, err2)
+	// The rest of the ID follows from the number too. If it's anything else, the server mixed up two rows.
+	if want := hemolithID(int64(*n)); string(b[1:37]) != want {
+		return fmt.Errorf("%s isn't one of ours. %d is %s", b, *n, want)
+	}
+	return nil
 }
 
 // ------------------------------------------------------------ requests

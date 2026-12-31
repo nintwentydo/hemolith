@@ -16,7 +16,7 @@ priv const UPKEEP_PAUSE_MS: i64 = 100
 /// users in use are the ones on the disk. After the last one, a restart goes by what's on the disk.
 priv fn keep_up(shared: Shared) needs { Database, Management, std.sys.Clock } {
     shared.started.fetch_add(1, .AcqRel)
-    let trouble = Trouble {}
+    let trouble = Trouble { what: "Upkeep" }
     let last = false
     loop {
         let sure = settle_users()
@@ -30,11 +30,17 @@ priv fn keep_up(shared: Shared) needs { Database, Management, std.sys.Clock } {
 
 /// What's been said about failures, so that one that goes on for days doesn't fill the log.
 priv struct Trouble {
+    /// What fails. Each line starts with it.
+    priv what: str,
+    /// How long nothing may fail before it's over, besides [[GOOD_AGAIN]].
+    priv calm_ns: u64 = 0,
     /// The last message that was logged, while it still counts.
     priv said: Option<str> = .None,
     priv said_at: u64 = 0,
     /// Failures since then.
     priv more: u64 = 0,
+    /// When the last one was.
+    priv failed_at: u64 = 0,
     /// Calls that worked, one after the other, since the last failure.
     priv good: u64 = 0,
 }
@@ -65,11 +71,12 @@ priv fn note(mut t: Trouble, failed: Option<str>, now: u64) -> Option<str> {
     let .Some(message) = failed else {
         if t.said is .None { return .None }
         t.good += 1
-        if t.good < GOOD_AGAIN { return .None }
-        t = Trouble {}
-        return .Some("Upkeep works again")
+        if t.good < GOOD_AGAIN || now.saturating_sub(t.failed_at) < t.calm_ns { return .None }
+        t = Trouble { what: t.what.clone(), calm_ns: t.calm_ns }
+        return .Some("${t.what} works again")
     }
     t.good = 0
+    t.failed_at = now
     let shown = shown_part(message)
     if t.said is .Some(before) {
         let pause = if before == shown { SAME_AGAIN_NS } else { ANOTHER_NS }
@@ -79,5 +86,5 @@ priv fn note(mut t: Trouble, failed: Option<str>, now: u64) -> Option<str> {
     t.said = .Some(shown.clone())
     t.said_at = now
     t.more = 0
-    .Some("Upkeep failed$count: $shown")
+    .Some("${t.what} failed$count: $shown")
 }

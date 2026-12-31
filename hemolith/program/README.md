@@ -217,6 +217,12 @@ To choose a number, take the memory you can spare, leave a good part of it for t
 
 If the caches of all the databases could take more than the computer or the container has, the server warns about it in its log, with both figures. It does that when it starts and when a database is made, and it goes on working.
 
+**With 20 databases or more, let the server open more files.** Each database keeps 4 files open, and each connection up to 3. Many systems stop a program at 1,024 open files. The server works out what it could need, and if that's too much, it says so and doesn't start. This raises the limit for whatever you start in the same terminal:
+
+```text
+ulimit -n 65536
+```
+
 ## Stopping the server
 
 `SIGTERM` or Ctrl-C stops it. It lets running requests finish for up to 10 seconds (`stop_time_ms`), closes every database and ends with 0.
@@ -237,16 +243,14 @@ One database in trouble doesn't stop the others.
 
 The users, the roles and the list of databases are in a small database of their own. If its disk fails, logins and queries carry on, and changes to users and databases are refused with `not_saved` until it works again. The server can't start without it.
 
-**If the disk keeps failing,** the server refuses to open a database at all, and says that changes keep failing to reach the disk. That's to protect what was saved: Linux can show a program something that never got to the disk, and only a restart of the computer clears that up. So:
+If that disk fails just as you remove a database, the answer has `"maybe_done": true`, because nobody knows whether the removal was saved. Nobody can use that database until the server has found out. Then it's either there with everything in it, or gone.
 
-1. Check the disk, and copy the folder somewhere safe if you can.
-2. Restart the computer. Starting only the server again isn't enough.
-3. Start the server once with `machine_restarted=yes`. From then on, start it without.
-
-Don't say `machine_restarted=yes` if it isn't true. The server could then build on something that was never saved, and lose what was.
+**If the disk keeps failing,** the server refuses to open a database at all, and says that changes keep failing to reach the disk. That's to protect what was saved. There's no way past it yet, so keep a copy of the folder.
 
 **If you put back a copy of the folder,** put back all of it: `users` and `databases` together, both from the same time. The list of databases is in `users`, so an older `users` doesn't know the databases that were made after it. Then:
 
 - The server names every folder in `databases` that isn't on its list, each time it starts. It never uses one, deletes one or gives its number to a new database.
-- A database whose folder is from another one isn't opened. The log says which.
+- A database whose folder is from another one isn't opened, and neither is one whose folder is a mix of two. The log says which. So empty a folder before you copy another one there.
 - To get such a database back, stop the server and put back the `users` that goes with it.
+
+**Removing a database only deletes files that the server made.** If you put a file of your own in its folder, or moved part of it to another disk and left a link, those stay. The log says which folder still has something in it.

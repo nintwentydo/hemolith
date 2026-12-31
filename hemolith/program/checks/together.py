@@ -7,6 +7,8 @@
                 both, and nobody is refused what every version allows. Once a change is answered, the next request goes by it.
   structure     While two fields swap their names over and over, every part of a request sees them the same way round. Once a swap is
                 answered, the next request sees it.
+  made again    A table is dropped, and another one is made with its name. Permissions on the old one don't count for the new one, and the
+                new one can be given to a role as soon as it's there.
   just then     A write begins while a change to the structure is being saved. It has to start again with the new structure, and nobody
                 hears about it.
   no answer     If the answer can't be made, because it's too long or takes too much, then nothing that came before it happened.
@@ -150,6 +152,45 @@ def structure(program, seconds):
         need(ways[1] > 5 and ways[2] > 5 and times > 3, "only one version was ever seen, so this shows nothing")
 
 
+def made_again(program, seconds):
+    with Real(program) as server:
+        server.start()
+        admin = server.client()
+        server.passwords["cat"] = "the password of cat, long enough"
+        admin.manage("create_user", user="cat", password=server.passwords["cat"])
+        admin.manage("create_role", role="reader")
+        admin.manage("give_role", user="cat", role="reader")
+        cat, given, counts, turn = server.client("cat"), [-1], collections.Counter(), [0]
+        read = [{"allow": "read", "database": "shop", "table": "T"}]
+
+        def ask(client):
+            refused, got = code(client.ask, "select n from T")
+            need(refused in (None, "unknown_table", "unknown_database"), f"cat: {got}")
+            need(refused or got["rows"] == [] or got["rows"][0][0] <= given[0], f"cat reads {got}, and was only ever given the tables up to {given[0]}")
+            counts["refused" if refused else "read"] += 1
+
+        def change():
+            n = turn[0]
+            make = f"create table T (n int); insert into T set n = {n}"
+            if n % 2 or not n:
+                if n:
+                    admin.ask("drop table T with data")
+                admin.ask(make)
+            else:
+                admin.ask(f"drop table T with data; {make}")
+            refused, got = code(cat.ask, "select n from T")
+            need(refused in ("unknown_table", "unknown_database"), f"table {n} is new, nobody gave it to cat, and cat got {got}")
+            given[0] = n
+            refused, got = code(admin.manage, "grant", role="reader", permissions=read)
+            need(not refused, f"table {n} was just made, and can't be given to a role: {got}")
+            need(cat.value("select n from T") == n, f"cat was just given table {n}, and can't read it")
+            turn[0] += 1
+
+        times = while_others_ask(server, [("cat", ask)] * 3, change, seconds)
+        print(f"  the table was made {times} times: {dict(counts)}")
+        need(times > 10 and counts["read"] > 5 and counts["refused"] > 5, "too little happened for this to show anything")
+
+
 def just_then(program, _):
     # Each flush takes 400 ms longer, so there's plenty of time to begin a write before the new structure is saved.
     with Real(program, slow=(400, "databases/")) as server:
@@ -216,8 +257,11 @@ def main():
     options.add_argument("--only", default="")
     options.add_argument("--seconds", type=float, default=15)
     given = options.parse_args()
+    checks = (permissions, structure, made_again, just_then, no_answer)
+    if not any(given.only in check.__name__.replace("_", " ") for check in checks):
+        sys.exit(f"nothing here is called {given.only}")
     program, problems = given.program or build(), 0
-    for check in (permissions, structure, just_then, no_answer):
+    for check in checks:
         name = check.__name__.replace("_", " ")
         if given.only not in name:
             continue

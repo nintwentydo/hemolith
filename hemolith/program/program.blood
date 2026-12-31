@@ -16,7 +16,7 @@ priv const USAGE: str = "Usage:
   hemolith remove-database FOLDER NAME     remove a database and everything in it
   hemolith databases FOLDER                list the databases
 
-FOLDER is where everything is kept. Only serve can run while other programs use the server, so stop it before the others."
+FOLDER is where everything is kept. Only one hemolith can use a folder at a time, so stop the server before you run any other command."
 
 /// Why the program stopped, in words for whoever ran it.
 struct Failed { text: str }
@@ -48,20 +48,30 @@ priv fn start()
         "create-database" => {
             let e = open_folder(folder, hemolith.engine.Options {})?
             defer e.close()
-            e.create_database(name) catch { why => fail Failed { text: "'$name' wasn't made: $why." } }
+            e.create_database(name) catch {
+                hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "made") },
+                why => fail Failed { text: "'$name' wasn't made: $why." },
+            }
             say_trouble(e)
             std.sys.Stdio.eprintln("Made the database '$name'.")
         },
         "remove-database" => {
             let e = open_folder(folder, hemolith.engine.Options {})?
             defer e.close()
-            e.remove_database(name) catch { why => fail Failed { text: "'$name' wasn't removed: $why." } }
+            e.remove_database(name) catch {
+                hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "removed") },
+                why => fail Failed { text: "'$name' wasn't removed: $why." },
+            }
             e.finish_removals()
             say_trouble(e)
             std.sys.Stdio.eprintln("Removed the database '$name'.")
         },
         _ => fail Failed { text: USAGE },
     }
+}
+
+priv fn nobody_knows(folder: str, name: str, what: str) -> str {
+    "Nobody knows whether '$name' was $what, because the disk failed while that was being saved. Check the disk, then look at the list: hemolith databases $folder"
 }
 
 /// While it's serving, the server's log does this.

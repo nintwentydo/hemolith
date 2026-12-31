@@ -7,6 +7,8 @@ pub enum Error {
     NotSetUp,
     /// There are databases in this folder, and the part that has their names and the users is missing.
     UsersGone,
+    /// The folder for the small database was there already, and others can look inside.
+    OpenToOthers { folder: str },
     /// Another program is using this folder.
     InUse,
     NameTaken { name: str },
@@ -37,6 +39,7 @@ pub fn Error.code(e: Error) -> str {
     match e {
         .NotSetUp => "not_set_up",
         .UsersGone => "users_gone",
+        .OpenToOthers { .. } => "open_to_others",
         .InUse => "folder_in_use",
         .NameTaken { .. } => "name_taken",
         .NameEmpty => "name_empty",
@@ -59,13 +62,14 @@ impl Show for Error {
         match e {
             .NotSetUp => s.push("there's no server in this folder yet"),
             .UsersGone => s.push("there are databases here, but the \"users\" folder that has their names and everyone's logins is missing. Put it back from a backup"),
+            .OpenToOthers { folder } => s.push("others can look inside $folder, and everyone's password hashes go in there. To change that: chmod 700 $folder"),
             .InUse => s.push("another server or command is using this folder"),
             .NameTaken { name } => s.push("there's already a database called '$name'"),
             .NameEmpty => s.push("a database needs a name"),
             .NameTooLong => s.push("a database's name can have up to $MAX_NAME_BYTES bytes"),
             .UnknownDatabase { name } => s.push("there's no database called '$name'"),
             .NumbersRunOut => s.push("this server has made as many databases as it ever can"),
-            .Own { why } => s.push("the server's own small database can't be used: $why${way_out(why)}"),
+            .Own { why } => s.push("the server's own small database can't be used: $why"),
             .OwnWaiting => s.push("the disk with the server's own small database failed, and the server will try it again soon"),
             .OwnGivenUp => s.push("the disk with the server's own small database kept failing. Check the disk, then start the server again"),
             .BadList => s.push("the server's own small database is damaged"),
@@ -76,8 +80,5 @@ impl Show for Error {
         }
     }
 }
-
-/// The store can't know how its caller is told that the computer has been restarted.
-fn way_out(why: hemolith.store.Error) -> str { if why == .DiskKeepsFailing { ". After that, start the server once with machine_restarted=yes" } else { "" } }
 
 priv fn disk_error(e: std.sys.IoError) -> Error { .Disk { kind: e.kind } }

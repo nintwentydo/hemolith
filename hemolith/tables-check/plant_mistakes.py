@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plants one mistake at a time in hemolith.tables and checks that something notices.
 
-    python3 hemolith/tables-check/plant_mistakes.py [--only PATTERN] [--jobs N] [--folder PATH]
+    python3 hemolith/tables-check/plant_mistakes.py [--only PATTERN] [--jobs N] [--folder PATH] [--through COMMAND]
 
 The mistakes are in `mistakes.py`. Each one goes into a copy of the code, so nothing here changes your files. Three things look for it,
 until one notices: `check.py`, then `power_tests.blood`, then the rest of the tests in hemolith.tables. A mistake about saving starts
@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[1]
+
+# What runs each `blood` command, if there is anything.
+THROUGH = []
 
 
 class Turns:
@@ -84,7 +88,7 @@ class Workshop:
                                                                     and n not in ("hemolith", "workspace.blood", "package.lock")])
 
     def blood(self, *words):
-        command = ["blood", "--db", str(self.folder / "cache"), "--json", *words]
+        command = [*THROUGH, "blood", "--db", str(self.folder / "cache"), "--json", *words]
         env = os.environ | {"BLOOD_JOBS": os.environ.get("BLOOD_JOBS", "4"), "BLOOD_NO_VERDICT_CACHE": "1"}
         return subprocess.run(command, cwd=self.folder, env=env, capture_output=True, text=True)
 
@@ -199,8 +203,10 @@ def main():
     parser.add_argument("--seeds", type=int, default=60, help="how many random histories to try each one with")
     parser.add_argument("--folder", default=tempfile.gettempdir(), help="where to put the copies")
     parser.add_argument("--layer", default="stored")
+    parser.add_argument("--through", default="", help="a command that runs each `blood` command, such as one that waits for free memory")
     parser.add_argument("--list", default=str(HERE / "mistakes.py"), help="the file that has the mistakes")
     options = parser.parse_args()
+    THROUGH[:] = shlex.split(options.through)
     spec = importlib.util.spec_from_file_location("mistakes", options.list)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -89,6 +89,12 @@ test "check: it names every kind of damage" {
             push_tail(mut rows[3], [], std.Uuid.nil())
             (rows[0].clone(), rows[1].clone(), rows[2].clone(), rows[3].clone())
         }
+        // A row that says it's from a later version of its table than there is, and one whose choice takes a byte more than it's ever
+        // written with.
+        let too_new = saved_at(s, rows_tree(k), one)?
+        let padded: Vec<u8> = [too_new[0], 0, 1, 1, 0]
+        push_tail(mut padded, [], uid(31))
+        too_new[0] += 1
         let two = both(key_of_two, number_key(2))
         let clash = saved_at(s, rows_tree(p), number_key(2))?
         let damage: Vec<(u64, Vec<u8>, Option<Vec<u8>>, Vec<str>)> = [
@@ -110,6 +116,7 @@ test "check: it names every kind of damage" {
             (used_tree(p), id_key(uid(3)).to_vec(), .Some([]), ["used_id_has_a_row $p 0 0"]),
             (used_tree(p), id_key(ours).to_vec(), .Some([]), ["used_id_is_ours $p 0 0", "used_id_has_a_row $p 0 0"]),
             (used_tree(p), [1, 2, 3], .Some([]), ["bad_used_id $p 0 0"]),
+            (used_tree(p), id_key(uid(77)).to_vec(), .Some([1]), ["bad_used_id $p 0 0"]),
             // The rows.
             (rows_tree(l), one.to_vec(), .Some(astray), ["wrong_pointer $l 0 1"]),
             (rows_tree(l), one.to_vec(), .Some([1, 2, 3]), ["damaged_row $l 0 1", "extra_entry $l $link 1", "extra_entry $l 0 1"]),
@@ -117,6 +124,8 @@ test "check: it names every kind of damage" {
             (rows_tree(p), [1], .Some([]), ["bad_row_number $p 0 0"]),
             (rows_tree(k), one.to_vec(), .Some(stateless), ["missing_value $k 0 1"]),
             (rows_tree(k), one.to_vec(), .Some(unknown), ["unknown_choice $k 0 1"]),
+            (rows_tree(k), one.to_vec(), .Some(too_new), ["damaged_row $k 0 1"]),
+            (rows_tree(k), one.to_vec(), .Some(padded), ["damaged_row $k 0 1"]),
             (rows_tree(t), one.to_vec(), .Some(lonely), ["points_at_nothing $t 0 1"]),
             (rows_tree(p), number_key(3).to_vec(), .Some(nameless), ["bad_row_id $p 0 3"]),
             // The settings.
@@ -125,6 +134,8 @@ test "check: it names every kind of damage" {
             (META, text_key("ids"), .Some(number_key(0).to_vec()), ["id_past_the_limit $p 0 4"]),
             (META, text_key("floor"), .Some(id_key(write_key(0, 1, 0).id).to_vec()), ["reply_below_floor 0 0 0"]),
             (REPLIES, id_key(uid(2)).to_vec(), .Some([1]), ["bad_reply 0 0 0"]),
+            // Long enough, but its key isn't a UUIDv7.
+            (REPLIES, Vec.filled<u8>(16, 255), .Some(Vec.filled<u8>(FINGERPRINT, 0)), ["bad_reply 0 0 0"]),
             (99, [1], .Some([1]), ["extra_tree 0 0 0"]),
         ]
         for i in 0..damage.len() {

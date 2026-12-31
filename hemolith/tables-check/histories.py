@@ -209,6 +209,24 @@ class Histories:
             said["at"] = rng.choice([-2 * DAY, -DAY - 1, -DAY, -DAY + 1, -1, 1, DAY, DAY + 1, 2 * DAY])
         return said
 
+    def go_back_past_a_write(self):
+        """The clock goes back to more than a day before some writes, and they come again. Now and then a write clears their replies first."""
+        if not self.write:
+            return
+        ahead = self.rng.choice([0, 0, DAY + 1000, 2 * DAY])
+        if ahead:
+            self.do(["clock", {"ms": ahead}])
+            for _ in range(2):
+                self.write += 1
+                self.do(["begin", {"key": f"w{self.write}", "print": 1}])
+                if self.runner.request:
+                    self.do(["finish"])
+        self.do(["clock", {"ms": -ahead - self.rng.choice([DAY + 1000, 3 * DAY, 400 * DAY])}])
+        for _ in range(3):
+            self.do(["begin", {"key": f"w{self.rng.randint(1, self.write)}", "print": self.rng.choice([1, 1, 2])}])
+            if self.runner.request:
+                self.do(["undo"])
+
     def mix(self):
         """Steps that change rows and steps that change the structure, in any order, and mostly about the same few tables."""
         rng = self.rng
@@ -432,5 +450,7 @@ class Histories:
                 self.do(["tidy"])
             elif what < 0.12:
                 self.do(["clock", {"ms": self.rng.choice([1, 50, 3_600_000, 90_000_000, -1, -3_600_000, -90_000_000, -31_536_000_000])}])
+            elif what < 0.14:
+                self.go_back_past_a_write()
             else:
                 self.request()

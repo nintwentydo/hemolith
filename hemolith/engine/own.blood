@@ -12,9 +12,8 @@ priv const PIECE_BYTES: u64 = 524_288
 
 struct Own { store: hemolith.store.Store }
 
-priv fn own_options(machine_restarted: bool) -> hemolith.store.Options {
+priv fn own_options() -> hemolith.store.Options {
     hemolith.store.Options {
-        machine_restarted,
         cache_bytes: 8_388_608, sessions: 8, step: 1_048_576, kept_back: 1_048_576, log_limit: 4_194_304,
         log: hemolith.log.Options { first_size: 1_048_576, step: 1_048_576, kept_back: 262_144 },
     }
@@ -32,7 +31,7 @@ priv fn lock_folder(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { Error
 
 /// Makes the small database if it isn't there, and the folder too. It holds nothing at first.
 priv fn make_own(folder: str) needs { std.sys.Fs } fails { Error } {
-    let made = try hemolith.store.create(own_folder(folder), own_options(false))
+    let made = try hemolith.store.create(own_folder(folder), own_options())
     if made is .Err(e) { if e != hemolith.store.Error.AlreadyThere { fail own_error(e) } }
     // `create` flushes what's inside its folder. This makes sure that the folder itself is still there after a power cut.
     keep_folder(folder)?
@@ -44,10 +43,29 @@ fn private_folder(folder: str) needs { std.sys.Fs } fails { Error } {
     if made is .Err(e) { if e.kind != .Exists { fail disk_error(e) } }
 }
 
-/// Flushes a folder, and the one it's in, so that both are still there after a power cut.
+/// Fails if anyone but the owner can look inside. Someone can have made the folder themselves, or it's a link to one.
+priv fn check_private(folder: str) needs { std.sys.Fs } fails { Error } {
+    let there = std.sys.Fs.open(folder, .Read) catch { e => fail disk_error(e) }
+    defer std.sys.Fs.close_quiet(move there)
+    let mode = (std.sys.Fs.stat_fd(there) catch { e => fail disk_error(e) }).mode
+    if mode & 0o077 != 0 { fail Error.OpenToOthers { folder: folder.clone() } }
+}
+
+/// Flushes a folder and every one that it's inside, so that all of them are still there after a power cut.
+///
+/// Any of those could be new. This try can have made them, or an earlier one that stopped before it got here.
 priv fn keep_folder(folder: str) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => fail disk_error(e) }
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_of(folder))) catch { e => fail disk_error(e) }
+    let at = parent_of(folder)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(at)) catch { e => fail disk_error(e) }
+    loop {
+        let up = parent_of(at)
+        if up == at { return }
+        let flushed = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up))
+        // Further up, a folder can be someone else's, or on a disk that can't do this. Then nothing in it was made here.
+        if flushed is .Err(e) { if !(e.kind is .Denied | .Invalid | .NotPermitted) { fail disk_error(e) } }
+        at = up
+    }
 }
 
 priv fn parent_of(folder: str) -> str {
@@ -60,8 +78,8 @@ priv fn parent_of(folder: str) -> str {
     folder[0..at].clone()
 }
 
-priv fn open_own(folder: str, machine_restarted: bool) -> Own needs { std.sys.Fs } fails { Error } {
-    let opened = try hemolith.store.open<hemolith.store.Error>(own_folder(folder), own_options(machine_restarted)) { mut w, s, r => put_again(mut w, s, r.bytes)? }
+priv fn open_own(folder: str) -> Own needs { std.sys.Fs } fails { Error } {
+    let opened = try hemolith.store.open<hemolith.store.Error>(own_folder(folder), own_options()) { mut w, s, r => put_again(mut w, s, r.bytes)? }
     match move opened {
         .Ok(store) => Own { store: move store },
         .Err(e) => fail own_error(e),

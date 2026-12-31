@@ -5,9 +5,13 @@
 
   out of time   A write runs out of time while it works. Sent again with more time, it happens, once.
   client left   The client goes while it works, so it isn't saved. Sent again, it happens, once.
+  in the queue  A write runs out of time while it waits for another one, so it never began. Sent again, it happens, once.
   stopped       The server is told to stop while it works, and starts again. Sent again, it has happened once, whether or not the
                 first one got to its end.
+  cut short     The same, with a server that doesn't give it the time to end.
   refused       A refusal that's the write's own fault is kept. It gets the same bytes again, even when it would work by then.
+  never ran     A write that's refused before it runs changes nothing, whatever it's refused for. Its ID belongs to it from then on if
+                the refusal is final.
   too old       An ID from long ago is refused with its own code, and nothing changes.
 """
 
@@ -16,6 +20,7 @@ import json
 import re
 import socket
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -121,6 +126,60 @@ def stopped(server):
     return f"{cut} were still going"
 
 
+def in_the_queue(server):
+    c, other, cut = server.client(timeout=120), server.client(timeout=120), 0
+    for ms in (30, 60, 90):
+        before, id, long, got = times(c), uuid7(), uuid7(), []
+        slow = threading.Thread(target=lambda: got.append(other.send(body(SLOW, long))))
+        slow.start()
+        time.sleep(0.05)
+        status, answer = c.send(body(f"insert into Queue set n = {ms}", id, time_limit_ms=ms))
+        was_going = slow.is_alive()
+        slow.join()
+        need(got[0][0] == 200 and times(c) == before + 1, f"the slow write got {got[0]}")
+        if status != 200 and was_going:
+            error = json.loads(answer)["error"]
+            need(error["code"] == "out_of_time" and not error["settled"], f"waiting for {ms} ms, it got {status} {error}")
+            cut += 1
+        need(c.value(f"select count(*) as n from Queue where n = {ms}") == (status == 200), f"after {status} {answer[:200]}, the row is there or not, and it should be the other way")
+        for _ in range(2):
+            status, answer = c.send(body(f"insert into Queue set n = {ms}", id))
+            need(status == 200, f"sent again, it got {status} {answer[:300]}")
+        need(c.value(f"select count(*) as n from Queue where n = {ms}") == 1, "it didn't happen once")
+    need(cut, "none ran out of time in the queue, so this shows nothing")
+    return f"{cut} ran out of time before they began"
+
+
+def cut_short(server):
+    server.settings["stop_time_ms"] = 1
+    server.stop()
+    cut = 0
+    try:
+        for seconds in (0.02, 0.06, 0.1):
+            server.start()
+            before, id = times(server.client(timeout=120)), uuid7()
+            s, was_going = start_and_leave(server, id, seconds)
+            server.process.terminate()
+            s.settimeout(60)
+            try:
+                got = s.recv(4000) if was_going else b""
+            except OSError:
+                got = b""
+            need(server.process.wait(60) == 0, "the server didn't stop properly")
+            s.close()
+            if was_going and b" 200 " not in got[:20]:
+                need(b'"settled":true' not in got, f"a stop became the write's final answer: {got}")
+                cut += 1
+            server.start()
+            again(server.client(timeout=120), before, id)
+            server.stop()
+    finally:
+        del server.settings["stop_time_ms"]
+        server.start()
+    need(cut, "none was cut short, so this shows nothing")
+    return f"{cut} of 3 were cut short"
+
+
 def refused(server):
     c, id = server.client(), uuid7()
     query = "insert into Once set n = 1"
@@ -132,6 +191,26 @@ def refused(server):
     need(c.send(body(query, id)) == first, "it got another answer the second time")
     need(c.value("select count(*) as n from Once") == 0, "a write that was refused happened later")
     return "the same bytes"
+
+
+def never_ran(server):
+    c = server.client()
+    used = uuid7()
+    need(c.send(body("insert into Queue set n = 1000", used))[0] == 200, "a plain write was refused")
+    before, seen = c.value("select count(*) as n from Queue"), []
+    write = "insert into Queue set n = 1001"
+    for query, id, more, code in ((write + " and more", uuid7(), {}, None), (write, uuid7(), {"read_only": True}, "not_read_only"), ("insert into Nothing set n = 1", uuid7(), {}, "unknown_table"),
+                                  (write, uuid7(int((time.time() + 3 * 86400) * 1000)), {}, "write_id_too_new"), (write, used, {}, "write_id_reused")):
+        first = c.send(body(query, id, **more))
+        error = json.loads(first[1])["error"]
+        need(code in (None, error["code"]) and not error["maybe_done"], f"{query} {more} got {first}")
+        need(c.send(body(query, id, **more)) == first, f"{query} {more} got another answer the second time")
+        if error["settled"]:
+            need(json.loads(c.send(body(write, id))[1]).get("error", {}).get("code") == "write_id_reused", f"after a final {error['code']}, its ID can be used for another write")
+        need(c.value("select count(*) as n from Queue") == before, f"it was refused with {error['code']}, and changed something")
+        seen.append(error["code"] + (" (final)" if error["settled"] else ""))
+    need(any("final" in s for s in seen), "none was final, so this shows less than it should")
+    return ", ".join(seen)
 
 
 def too_old(server):
@@ -153,9 +232,10 @@ def main():
     with Real(Path(given.program or build())) as server:
         server.start()
         c = server.client(timeout=120)
-        c.ask("create table Slow (k int, n int); create table Other (m int); create table Once (n int unique)")
+        c.ask("create table Slow (k int, n int); create table Other (m int); create table Once (n int unique); create table Queue (n int)")
         c.ask(";".join(f"insert into Slow set k = {k}, n = 0; insert into Other set m = {k}" for k in range(ROWS)))
-        for name, check in (("out of time", out_of_time), ("client left", client_left), ("stopped", stopped), ("refused", refused), ("too old", too_old)):
+        for name, check in (("out of time", out_of_time), ("client left", client_left), ("in the queue", in_the_queue), ("stopped", stopped), ("cut short", cut_short),
+                            ("refused", refused), ("never ran", never_ran), ("too old", too_old)):
             try:
                 print(f"{name}: {check(server)}", flush=True)
             except Bad as e:

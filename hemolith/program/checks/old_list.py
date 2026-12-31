@@ -181,13 +181,14 @@ def not_its_own(program):
                 path.rename(aside / path.name)
             # Someone moved this one to another disk. It's still the same database, so it works.
             linked.symlink_to(aside / linked.name)
-            (aside / linked.name / "precious.txt").write_text("mine")
+            for theirs in ("precious.txt", "new.txt", "database.bak"):
+                (aside / linked.name / theirs).write_text("mine")
             file.write_text("someone's file")
             (aside / "other").mkdir()
             (aside / "other/precious.txt").write_text("mine too")
             link.symlink_to(aside / "other")
             (noted / "notes.txt").write_text("and mine")
-            had = {name: sorted(contents(server, f"../../{aside.name}/{name}")) for name in (linked.name, file.name, link.name, "other")}
+            had = {name: contents(server, f"../../{aside.name}/{name}") for name in (linked.name, file.name, link.name, "other")}
 
             if by_command:
                 said = "".join(server.command("remove-database", server.data, name).stderr for name in names)
@@ -201,14 +202,20 @@ def not_its_own(program):
                     c.manage("remove_database", database=name)
                 until(lambda: not plain.exists(), "the plain database's files are gone")
                 settle(server, c)
+                until(lambda: all(f"databases/{path.name} stays" in server.log() for path in (linked, file, link, noted)), "the log says which folders stay")
                 end(server)
                 said = server.log()
             need(not plain.exists(), "the plain database's files are still there")
             need(linked.is_symlink() and link.is_symlink(), "a link that the server didn't make is gone")
             need(file.is_file() and file.read_text() == "someone's file", "a file that the server didn't make is gone")
             need(noted.is_dir() and [p.name for p in noted.iterdir()] == ["notes.txt"], f"in the folder with someone's notes there's now {sorted(p.name for p in noted.iterdir()) if noted.exists() else 'nothing'}")
-            has = {name: sorted(contents(server, f"../../{aside.name}/{name}")) for name in had}
-            need(has == had, f"files that a link leads to are gone: {had} became {has}")
+            has = {name: contents(server, f"../../{aside.name}/{name}") for name in had}
+            # This one was opened before it was removed, and that can change its own files. None of them may be gone.
+            need(sorted(has[linked.name]) == sorted(had[linked.name]) and all(has[linked.name][theirs] == b"mine" for theirs in ("precious.txt", "new.txt", "database.bak")), f"files that a link leads to are gone: {sorted(has[linked.name])}")
+            need(all(len(has[linked.name][name]) >= len(had[linked.name][name]) for name in ("data", "log0", "log1")), "files that a link leads to were made shorter")
+            del has[linked.name], had[linked.name]
+            changed = [f"{folder}/{name}" for folder in had for name in had[folder].keys() | has[folder].keys() if had[folder].get(name) != has[folder].get(name)]
+            need(not changed, f"files that a link leads to have changed: {changed}")
             stays = [linked.name, file.name, link.name, noted.name]
             for name in stays:
                 need(f"databases/{name} stays" in said, f"it said nothing about databases/{name}, which it left: {said}")
@@ -221,6 +228,62 @@ def not_its_own(program):
                 for path in (linked, file, link):
                     path.unlink(missing_ok=True)
                 shutil.rmtree(noted, ignore_errors=True)
+
+
+def mixed_up(program):
+    """Someone's file has the name of one of the server's, or a folder was copied over another. The files of a removed database only go
+    if they're surely its own, and nobody is ever given another database's rows."""
+    names = ("with a file", "with a link", "a mix", "copied over", "in use", "plain")
+    with Real(program, names) as server:
+        server.start()
+        for n, name in enumerate(names):
+            fill(server.client(), name, n)
+        end(server)
+        named, linked, mix, over, used, plain = (server.data / "databases" / str(i + 1) for i in range(6))
+        # A finished database has no file with this name, so the server didn't make it.
+        (named / "data.new").write_text("mine")
+        # Someone moved the log to another disk.
+        elsewhere = server.folder / "log-on-another-disk"
+        (linked / "log0").rename(elsewhere)
+        (linked / "log0").symlink_to(elsewhere)
+        for path in plain.iterdir():
+            shutil.copy(path, mix)
+            if not path.name.startswith("database."):
+                shutil.copy(path, over)
+        (over / next(plain.glob("database.*")).name).touch()
+        had = {path: contents(server, path.name) for path in (mix, over)}
+        rows_there = len(elsewhere.read_bytes())
+
+        # Another server was given a link to this one, and is using it.
+        other = server.folder / "other"
+        (other / "data/databases").mkdir(parents=True)
+        shutil.copytree(server.data / "users", other / "data/users")
+        (other / "data/databases" / used.name).symlink_to(used)
+        with Real(program, there=(other, server.passwords)) as second:
+            second.start()
+            need(rows(second.client(), "in use") == [4], "the other server can't use it, so this shows nothing")
+            server.start()
+            c = server.client()
+            for name in ("a mix", "copied over"):
+                need(rows(c, name) == "database_unavailable", f"{name}: a folder with two databases' files gave {rows(c, name)}")
+            need(rows(c, "in use") == "database_unavailable", f"two servers use one database at once: {rows(c, 'in use')}")
+            for name in names:
+                c.manage("remove_database", database=name)
+            until(lambda: not plain.exists(), "the plain database's files are gone")
+            settle(server, c)
+            until(lambda: all(f"databases/{path.name} stays" in server.log() for path in (named, linked, mix, over, used)), "the log says which folders stay")
+            end(server)
+            second.client().ask("insert into T set n = 40", database="in use")
+            end(second)
+            second.start()
+            need(rows(second.client(), "in use") == [4, 40], f"another server's rows are gone: {rows(second.client(), 'in use')}")
+            end(second)
+        need([p.name for p in named.iterdir()] == ["data.new"] and (named / "data.new").read_text() == "mine", f"someone's data.new is gone: {sorted(p.name for p in named.iterdir())}")
+        need((linked / "log0").is_symlink() and len(elsewhere.read_bytes()) >= rows_there > 0, "the log that someone moved is gone, or nobody can tell where it is")
+        for path, files in had.items():
+            need(contents(server, path.name) == files, f"files of a folder that's a mix of two databases have changed: {sorted(contents(server, path.name))}")
+        for path in (named, linked, mix, over, used):
+            need(f"databases/{path.name} stays" in server.log(), f"it said nothing about databases/{path.name}, which it left: {server.log()}")
 
 
 def old_stages(program):
@@ -316,8 +379,11 @@ def main():
     options.add_argument("--program")
     options.add_argument("--only", default="")
     given = options.parse_args()
+    checks = (newest_missing, made_by_hand, not_its_own, mixed_up, old_stages)
+    if not any(given.only in check.__name__.replace("_", " ") for check in checks):
+        sys.exit(f"nothing here is called {given.only}")
     program, problems = given.program or build(), 0
-    for check in (newest_missing, made_by_hand, not_its_own, old_stages):
+    for check in checks:
         name = check.__name__.replace("_", " ")
         if given.only not in name:
             continue

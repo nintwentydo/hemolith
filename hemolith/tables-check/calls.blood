@@ -49,7 +49,7 @@ priv fn call(ask: Ask, cuts: Cuts, mut c: Caller) -> Answer needs { hemolith.run
         .Delete { table, numbers, most } => {
             let cleared: Vec<hemolith.run.RowAt> = []
             match (try hemolith.run.Changes.delete(table, numbers, most, cuts.cutoff(), mut cleared)) {
-                .Ok(_) => .Cleared { rows: [Spot { table: r.table, number: r.number } for r in cleared] },
+                .Ok(removed) => .Deleted { removed, cleared: [Spot { table: r.table, number: r.number } for r in cleared] },
                 .Err(e) => .Refused { why: say_refusal(e) },
             }
         },

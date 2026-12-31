@@ -68,7 +68,7 @@ priv fn upkeep(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
 }
 
 /// The small database needs the same. If someone is using it, that can wait. [[Engine.with_own]] notes it if it can't be opened.
-fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     if !e.turn.try_acquire(1) { return }
     defer e.turn.release(1)
     let kept = try { e.be_sure()?; e.with_own { o => try o.upkeep() }? }
@@ -100,7 +100,7 @@ pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
     e.places.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed { continue }
-            if all[i].health is .Waiting(why) | .Broken(why) { found.push("Database ${all[i].number} can't be opened: $why") }
+            if all[i].health is .Waiting(why) | .Broken(why) { found.push("Database ${all[i].number} can't be opened: $why.") }
         }
     }
     if found.is_empty() { .None } else { .Some(std.text.join(found, " ")) }
@@ -210,9 +210,9 @@ priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, 
     let folder = e.database_folder(number)
     let is_right = match e.listed(number) { .Some(d) => is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why", can_pass: true } }, .None => false }
     if !is_right {
-        fail CantOpen { why: "the folder databases/$number is missing, or it's from another database. If someone put back an older copy of a folder, put the right one back", can_pass: false }
+        fail CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
     }
-    open_database(folder, number, e.options.database) catch { why => fail CantOpen { why: "$why${match why { .Store { error } => way_out(error), _ => "" }}", can_pass: can_pass(why) } }
+    open_database(folder, number, e.options.database) catch { why => fail CantOpen { why: "$why", can_pass: can_pass(why) } }
 }
 
 /// What the list says about a database.
@@ -223,11 +223,14 @@ fn Engine.listed(e: Engine, number: u32) -> Option<Listed> {
     }
 }
 
-/// Whether trying again could help. Damage stays damaged, and only the machine or the disk can get better by itself.
+/// Whether trying again could help. Damage stays damaged, and only the machine or the disk can get better by itself. A disk that wouldn't
+/// read a page says nothing about what's on it, so that isn't damage.
 priv fn can_pass(why: hemolith.tables.Error) -> bool {
     match why {
         .NoRandomness => true,
-        .OtherFormat { .. } | .Failed { .. } => false,
+        .OtherFormat { .. } => false,
+        // The store's errors come through here by their code while the structure is read or the log is played back.
+        .Failed { error } => error.code == "disk_error" || error.code == "disk_full" || error.code == "database_stopped",
         .Store { error } => can_store_pass(error),
     }
 }
@@ -235,6 +238,7 @@ priv fn can_pass(why: hemolith.tables.Error) -> bool {
 fn can_store_pass(why: hemolith.store.Error) -> bool {
     match why {
         .Disk { .. } | .DiskFull | .Stopped | .InUse | .NotEnoughMemory { .. } | .Cache { .. } => true,
+        .Page { error: .Disk { .. } } => true,
         .Log { error: .Stopped | .DiskFull } => true,
         _ => false,
     }
