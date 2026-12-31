@@ -584,6 +584,8 @@ def is_whole(history, found):
 
 def needs_of(settings, needs):
     """How much of everything a run with these settings needs. A run that hardly did anything shows nothing."""
+    if "level" in settings:  # From Postgres, which gets no write IDs, walks or kills.
+        return history_postgres.LEAST
     part, kills = min(1, settings["seconds"] / 20), settings.get("kills", 0)
     needs = {what: max(1, round(least * part)) for what, least in needs.items()}
     if kills:

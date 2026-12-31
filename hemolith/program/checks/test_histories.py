@@ -1839,6 +1839,16 @@ class Recording(unittest.TestCase):
                 histories.enough({"seconds": 20, "kills": 9, "log_mb": 1}, found, {"units that happened": 7})
                 self.assertEqual({kind for _, kind, _ in found.problems}, wanted)
 
+    def test_what_a_run_of_postgres_has_to_have(self):
+        """Nobody walks there, sends a write twice or kills anything, so `check` can't ask for that."""
+        for less in (None, *history_postgres.LEAST):
+            with self.subTest(less=less):
+                found = Found()
+                found.counts.update({**history_postgres.LEAST, "units": 300})
+                if less:
+                    found.counts[less] -= 1
+                histories.enough({"seconds": 8, "level": "serializable"}, found, history_lists.NEEDS)
+                self.assertEqual({kind for _, kind, _ in found.problems}, {less} - {None})
 
     def pace(self, kills=0, fills=lambda at: True, needs=None, died=False):
         """A run of 20 seconds, by a pretend clock. Gives back how long it went on, how much of that was extra, and each ending: when that
@@ -1905,9 +1915,9 @@ class Recording(unittest.TestCase):
             self.place.start()
         self.assertAlmostEqual(self.place.took, 1.5, delta=0.02)
 
-    def run_with(self, plug=False, kills=6, last="whole", odd=(), up_when=lambda: 1):
+    def run_with(self, plug=False, kills=6, last="whole", odd=(), up_when=lambda: 1, seed=5):
         """`record`, with a pretend server, no clients and one last read. Gives back its problems, its lines and how each server was ended."""
-        clock, hows, folder = PretendClock(), [], self.folder / "databases" / "1"
+        clock, hows, gone, folder = PretendClock(), [], [], self.folder / "databases" / "1"
         folder.mkdir(parents=True, exist_ok=True)
         for name in ("log0", "log1", "data"):
             (folder / name).write_text("x")
@@ -1922,7 +1932,8 @@ class Recording(unittest.TestCase):
             def end(self, how, code):
                 hows.append(how)
                 clock.sleep(1)  # It takes a while to go, and it can still do things.
-                self.process.returncode, self.gone = code, clock.monotonic_ns()
+                self.process.returncode = code
+                gone.append(clock.monotonic_ns())
 
             def stop(self, how=signal.SIGTERM, timeout=60):
                 self.end(how.name, 0 if how == signal.SIGTERM else -9)
@@ -1942,26 +1953,21 @@ class Recording(unittest.TestCase):
         given = types.SimpleNamespace(seconds=20, clients=0, kills=kills, plug=plug, slow_ms=0, restructure=1, log_mb=1, cache_mb=8)
         with unittest.mock.patch.object(histories, "time", clock), unittest.mock.patch.object(histories, "set_up", set_up), unittest.mock.patch.object(histories, "needs_of", lambda *_: {}), \
                 unittest.mock.patch.dict(histories.WORKLOADS, lists=(lambda: workload, history_lists)), unittest.mock.patch.object(histories.Someone, "send", lambda *_, **__: last):
-            problems = histories.record("p", "lists", path, given, 5)
+            problems = histories.record("p", "lists", path, given, seed)
         lines = list(map(json.loads, path.read_text().splitlines()))
-        self.assertEqual([line["how"] for line in lines if line.get("did") == "ended"], [{"plug": "unplugged", "SIGKILL": "killed", "SIGTERM": "stopped"}[how] for how in hows])
+        ended = [line for line in lines if line.get("did") == "ended"]
+        self.assertEqual([line["how"] for line in ended], [{"plug": "unplugged", "SIGKILL": "killed", "SIGTERM": "stopped"}[how] for how in hows])
+        self.assertTrue(all(line["at"] >= at for line, at in zip(ended, gone, strict=True)), "Until it has gone, it can still save something.")
         return problems, lines, hows
 
     def test_how_servers_are_ended_in_a_run(self):
         """With --plug every hard ending is a power cut, and without it none is. The first one is hard. The last two are clean stops."""
         for plug, hard in ((False, "SIGKILL"), (True, "plug")):
-            for kills in (1, 6):
-                with self.subTest(plug=plug, kills=kills):
-                    problems, _, hows = self.run_with(plug, kills)
+            for kills, seed in ((1, 5), *((6, seed) for seed in range(8))):
+                with self.subTest(plug=plug, kills=kills, seed=seed):
+                    problems, _, hows = self.run_with(plug, kills, seed=seed)
                     self.assertEqual((problems, hows[0], hows[-2:], set(hows)), (0, hard, ["SIGTERM"] * 2, {hard, "SIGTERM"}))
                     self.assertGreaterEqual(len(hows), kills + 2)
-
-    def test_an_ending_is_timed_once_the_server_has_gone(self):
-        """Until then it can still save something. This one takes a second."""
-        _, lines, _ = self.run_with(kills=1)
-        up, ended = (next(line["at"] for line in lines if line.get("did") == did) for did in ("up", "ended"))
-        moment = 0.3 * S  # The earliest that anything is ended.
-        self.assertGreaterEqual(ended - up, moment + S)
 
     def test_what_a_run_must_not_overlook(self):
         # Two servers are stopped in a run without kills, and each has the odd line in its log.
