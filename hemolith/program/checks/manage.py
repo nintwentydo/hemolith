@@ -29,7 +29,8 @@ if os.path.exists(pid):
     with open(os.path.join(data, "lock")) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
 log = open(os.path.join(folder, "log"), "ab")
-new = subprocess.Popen([program, "serve", data, f"port={port}"], stdout=log, stderr=log, start_new_session=True)
+# As patient as the stand-in is for its slow checks. On a busy disk each change takes a while, and they come many at once.
+new = subprocess.Popen([program, "serve", data, f"port={port}", "turn_wait_ms=20000"], stdout=log, stderr=log, start_new_session=True)
 open(pid, "w").write(str(new.pid))
 for _ in range(6000):
     try:
