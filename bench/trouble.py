@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes mistakes and failures on purpose, to prove that bench.py notices each one and shows no figure for it.
 
-    python3 bench/trouble.py COMMIT --out FOLDER --db postgres
+    python3 bench/trouble.py COMMIT --out FOLDER
 
 It uses the tiny data, and nothing in it is a measurement. First everything has to go well. Then the client answers wrongly or loses writes, servers die, hang or
 never start, and whole runs are told to stop at bad moments. With --db for one database at a time, several can go side by side, each with a --port-shift.
@@ -33,8 +33,9 @@ MISTAKES = {
     "wrong-product": [("time", "place_order", [LOST, "'line_products'"])],
     "lost-update": [("time", "update_order", [LOST, "'orders on hold'"])],
     "slow-start": [("time", "order_by_id", ["still speeding up"])],
-    "busy-client": [("time", "order_by_id", ["client was the limit"])],
+    "busy-client": [("time", "order_by_id", ["the client's cores were full"])],
 }
+ONLY_A_NOTE = ["slow-start", "busy-client"]  # after these there's still a figure, with a warning. After the others, nobody may use one
 # What happens to a server, when, and what we have to call it.
 SERVERS = {
     "dies-in-check": ("ask", "KILL", "stopped by itself"), "hangs-in-check": ("ask", "STOP", "stopped answering"),
@@ -90,8 +91,8 @@ class Kinds:
     def __init__(self, b, db):
         self.b, self.db, self.bad = b, db, []
 
-    def judge(self, name, step, words, *args, **how):
-        """Do this step, and see whether what we say about it has all these words. With no words, nothing may be wrong at all."""
+    def judge(self, name, step, words, *args, only_a_note=False, **how):
+        """Do this step, and see whether we say all these words about it, and whether there's a figure only if there should be. With no words, nothing may be wrong at all."""
         b, began, had = self.b, time.time(), len(self.b.run["results"])
         b.run["failed"], b.may_time = [], {self.db["name"]: []}
         try:
@@ -99,10 +100,14 @@ class Kinds:
         except Exception as e:
             b.failed(step, self.db, e, *(args if step == b.time else ()))
         found = b.run["results"][had:]
-        said = "; ".join([f"it {x['kind']}. {x['why']}" for x in b.run["failed"]] + [note for m in found for note in m["void"] + (m["notes"] if words else [])])
-        right = all(w in said for w in words) if words else not said and (step != b.time or found)
-        if step == b.time and b.run["failed"] and found or step == b.check and b.run["failed"] and b.may_time[self.db["name"]]:
-            right, said = False, said + ", but there are figures"
+        bad = "; ".join([f"it {x['kind']}. {x['why']}" for x in b.run["failed"]] + [why for m in found for why in m["void"]])
+        notes = "; ".join(note for m in found for note in m["notes"])
+        usable = [m for m in found if not m["void"]] or b.may_time[self.db["name"]]
+        if words and not only_a_note:
+            right = all(w in bad for w in words) and not usable
+        else:
+            right = all(w in notes for w in words) and not bad and (usable or step not in (b.time, b.check))
+        said = "; ".join(filter(None, [bad, notes if words else "", "but there are figures" if bad and usable else ""]))
         print(f"{'right' if right else 'WRONG'}: {self.db['name']}, {name}, {step.__name__} {' '.join(map(str, args))} in {time.time() - began:.0f} s: {said[:300] or 'nothing was wrong'}", flush=True)
         if not right:
             self.bad.append(name)
@@ -118,9 +123,9 @@ class Kinds:
                 if any(w.removeprefix("WRONG ") in cannot for w in words) or name == "busy-client" and db.get("embedded"):
                     print(f"not tried: {db['name']}, {name}, because it can't be asked that, or its own work is in the client")
                     continue
-                self.judge(name, getattr(b, step), words, *([[workload]] if workload else []), plant=name, **({"settle": 90} if name == "slow-start" else {}))
+                self.judge(name, getattr(b, step), words, *([[workload]] if workload else []), plant=name, only_a_note=name in ONLY_A_NOTE, **({"settle": 90} if name == "slow-start" else {}))
         with neighbours(b.args.server_cores):
-            self.judge("a busy neighbour", b.time, ["other programs took"], ["order_by_id"])
+            self.judge("a busy neighbour", b.time, ["other programs took"], ["order_by_id"], only_a_note=True)
         b.swap = 1 << 30
         self.judge("a container that may swap", b.time, ["had another memory cap"], ["order_by_id"])
         b.swap = 0
@@ -201,11 +206,14 @@ def main():
     p = bench.options()
     p.description = __doc__
     p.set_defaults(size="tiny", preset="planted", clients=[8], lock="")
-    p.add_argument("--only", default="kinds,stops", help="kinds for one thing at a time, and stops for whole runs that are told to stop")
+    p.add_argument("--only", choices=["kinds", "stops"], help="kinds for one thing at a time, and stops for whole runs that are told to stop")
     args = p.parse_args()
+    stops = args.only != "kinds" and bench.OURS in args.db.split(",")  # the moments to stop it at are Hemolith's
+    if args.only == "stops" and not stops:
+        p.error("whole runs are only stopped with Hemolith")
     args.out = os.path.realpath(args.out)
     # One order in 100 asks for too much, so a very short run may not have any. A result from this can't be taken for a measurement
-    bench.PRESETS["planted"] = {"reads": (3, 1.0, 0.2), "writes": (3, 1.0, 0.2), "settle": 6}
+    bench.PRESETS["planted"] = {"reads": (3, 1.0, 0.2), "writes": (3, 3.0, 0.2), "settle": 6}
     os.environ["PORT_SHIFT"] = str(args.port_shift)
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, bench.told_to_stop)
@@ -214,20 +222,18 @@ def main():
     try:
         b = Bench(args)
         b.build()
-        if "kinds" in args.only:
+        if args.only != "stops":
             b.make_data()
             for db in b.databases:
                 k = Kinds(b, db)
                 k.everything()
                 bad += k.bad
-        if "stops" in args.only:
-            server, found = os.path.join(args.out, "hemolith"), []
-            os.rename(b.program, server)
-            room = threading.Semaphore(4)
+        if stops:
+            found, room = [], threading.Semaphore(4)
 
             def one(number, moment):
                 with room:
-                    found.append(stopped(*moment, args, server, number))
+                    found.append(stopped(*moment, args, b.program, number))
 
             threads = [threading.Thread(target=one, args=x) for x in enumerate(MOMENTS)]
             for t in threads:
@@ -237,7 +243,7 @@ def main():
             bad += ["a stop"] * (sum(map(bool, found)) + len(MOMENTS) - len(found))  # one that broke down hasn't shown anything
     finally:
         bench.TOLD.append("done")
-        bench.leave_nothing()
+        bad += [] if bench.leave_nothing() else ["clearing up"]
         shutil.rmtree(os.path.join(args.out, "work"), ignore_errors=True)
     print(f"WRONG: {', '.join(bad)}" if bad else "Everything was noticed")
     sys.exit(1 if bad else 0)

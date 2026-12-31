@@ -255,7 +255,8 @@ func numbers(s string) (out []int, err error) {
 // bench.py holds the timing lock and moves the containers between GO and DONE.
 func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, repeats int, warm, seconds, settleFor float64, out, plant string, cores int) error {
 	secs := func(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
-	if _, err := b.connect(ctx, slices.Max(counts)); err != nil {
+	const settlers = 32 // many clients warm it up the fastest, and every run has to warm up the same way
+	if _, err := b.connect(ctx, max(settlers, slices.Max(counts))); err != nil {
 		return err
 	}
 	settling, stops := map[string][]Stretch{}, map[string][]Stop{}
@@ -264,7 +265,7 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 	runtime.ReadMemStats(&mem) // the questions and answers are nearly all of this
 	for _, w := range workloads {
 		var err error
-		if settling[w], stops[w], err = b.settle(ctx, w, slices.Max(counts), secs(settleFor)); err != nil { // the most clients warm it up the fastest
+		if settling[w], stops[w], err = b.settle(ctx, w, settlers, secs(settleFor)); err != nil {
 			return fmt.Errorf("settling %s: %w", w, err)
 		}
 	}
@@ -403,8 +404,11 @@ func commits(ctx context.Context, d DB, pool string, n int) error {
 		}
 		saved[k] -= w.ledger.Refused - refused // a refused order saves nothing
 	}
+	if err := json.NewEncoder(os.Stdout).Encode(saved); err != nil {
+		return err
+	}
 	fmt.Println("END")
-	return json.NewEncoder(os.Stdout).Encode(saved)
+	return nil
 }
 
 // askEverything asks every question in the pool once and writes the answers for oracle.py to check.

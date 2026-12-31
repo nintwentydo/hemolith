@@ -22,6 +22,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -29,7 +30,6 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SETTINGS = os.path.join(HERE, "settings")
 OURS = "hemolith"
 TOOLS = "baselines-tools"  # the image that has a compiler and strace. SQLite runs in it too
 MEMORY, LOADING_MEMORY = 3 << 30, 5 << 30  # loading isn't timed, so it may use more
@@ -71,23 +71,23 @@ class Trouble(Exception):
 
 STARTED = {}  # every program we started, with the name of the container it asked Docker for
 TOLD = []  # the signals that told us to stop
-BEGINNING = []  # while this has something in it, a program is being started, and stopping has to wait until we know which
+BUSY = []  # while this has something in it, stopping has to wait: a program is being started and we don't know which yet, or results are being saved
 
 
 def told_to_stop(number, _):
     TOLD.append(number)
-    if len(TOLD) == 1 and not BEGINNING:  # a second signal mustn't cut off the clearing up
+    if len(TOLD) == 1 and not BUSY:  # a second signal mustn't cut off the clearing up
         raise Stopped
 
 
 def begin(command, **kw):
     """Start a program in a group of its own, so that whatever it starts can end with it."""
-    BEGINNING.append(True)
+    BUSY.append(True)
     try:
         p = subprocess.Popen(command, text=True, start_new_session=True, **kw)
         STARTED[p] = command[command.index("--name") + 1] if command[:2] == ["docker", "run"] else f"baselines-build-{p.pid}" if command[0].endswith("build.sh") else None
     finally:
-        BEGINNING.pop()
+        BUSY.pop()
     if TOLD:
         raise Stopped
     return p
@@ -96,12 +96,18 @@ def begin(command, **kw):
 def end(p):
     """Stop a program, and remove the container it asked for. Docker goes on making one when nobody waits for it any more, so we wait until it's there."""
     name, until = STARTED[p], time.time() + 60
-    while name and p.poll() is None and time.time() < until and not containers(name):
-        time.sleep(0.2)
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(p.pid, signal.SIGKILL)
+    try:
+        while name and p.poll() is None and time.time() < until and not containers(name):
+            time.sleep(0.2)
+    finally:
+        kill_group(p)
     if name:
         remove(containers(name))
+
+
+def kill_group(p):
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(p.pid, signal.SIGKILL)
 
 
 def containers(name=""):
@@ -109,7 +115,7 @@ def containers(name=""):
     mine = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=baselines.run={os.getpid()}", *(["--filter", f"name=^{name}$"] if name else [])],
                           capture_output=True, text=True, timeout=STUCK_SECONDS)
     if mine.returncode:
-        say(f"Docker couldn't say which containers are ours: {mine.stderr.strip()[-200:]}")
+        raise Trouble("failed", f"Docker couldn't say which containers are ours: {mine.stderr.strip()[-200:]}")
     return mine.stdout.split()
 
 
@@ -119,11 +125,21 @@ def remove(ids):
 
 
 def leave_nothing():
-    """End every program and remove every container of this run."""
+    """End every program and remove every container of this run. Returns whether that worked."""
     for p in STARTED:
-        if p.poll() is None:
-            end(p)
-    remove(containers())
+        if p.returncode is None:  # also one that has ended without what it started. Linux keeps its number until we ask how it ended, so nobody else's group can have it
+            with contextlib.suppress(Exception):
+                end(p)
+    for _ in range(10):  # Docker may still be removing one
+        try:
+            if not (left := containers()):
+                return True
+            remove(left)
+        except Trouble as t:
+            left = [t.why]
+        time.sleep(1)
+    say(f"LEFT BEHIND: {', '.join(left)}")
+    return False
 
 
 def run(command, seconds=STUCK_SECONDS, check=True, **kw):
@@ -134,6 +150,8 @@ def run(command, seconds=STUCK_SECONDS, check=True, **kw):
     except subprocess.TimeoutExpired:  # and don't wait for it, because a program that waits for the disk can't be killed
         end(p)
         raise Trouble("stopped answering", f"`{' '.join(os.path.basename(w) for w in command[:2])}` wasn't done after {seconds / 60:.0f} minutes") from None
+    if p.returncode:  # it may not have ended what it started
+        kill_group(p)
     if check and p.returncode:
         raise Trouble("stopped answering" if p.returncode == HUNG and "driver" in map(os.path.basename, command) else "failed",
                       f"exit code {p.returncode} from {' '.join(os.path.basename(w) for w in command[-6:])}. {(err or '').strip()[-300:]}")
@@ -162,9 +180,9 @@ def expect(p, word, seconds):
             lines.append(line.rstrip("\n"))
             if line.startswith("LATE "):  # a request is still waiting, long after its time
                 say(line.strip())
+        code = p.wait()  # it can close its output and go on, so the time limit still holds
     finally:
         timer.cancel()
-    code = p.wait()
     if late.is_set():
         raise Trouble("stopped answering", f"we stopped it after {seconds / 60:.0f} minutes, before it said {word}")
     raise Trouble("stopped answering" if code == HUNG else "failed", f"the client ended with exit code {code} before it said {word}. " + " ".join(lines[-3:]))
@@ -230,6 +248,17 @@ def held(lock):
         yield
 
 
+@contextlib.contextmanager
+def only_us(port):
+    """Only one run at a time may have a port, or one could write in the other's database. Linux forgets the name when we end, however we end."""
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.bind(f"\0baselines {port}")
+        except OSError:
+            raise Trouble("never started", "another run is using its port. Use another --port-shift") from None
+        yield
+
+
 class Server:
     """A container that runs a database's server."""
 
@@ -267,7 +296,8 @@ class Bench:
         self.out, self.work = args.out, os.path.join(args.out, "work")
         self.driver, self.program = os.path.join(self.work, "driver"), os.path.join(self.work, "hemolith")
         self.size = args.size
-        self.before = read_json(args.before) if args.before else None
+        self.tools = os.path.join(self.work, "bench")
+        self.before = None if args.before is None else earlier(args.before)
         self.may_time = {}  # the workloads that each database may be timed on, once its answers and its flushes were right
         self.run = {"started": now(), "finished": None, "size": args.size, "preset": args.preset, "limit": args.limit, "clients": args.clients, "options": args.opt,
                     "server_cores": args.server_cores, "client_cores": args.client_cores, "machine": machine(args.out), "databases": {}, "wanted": {}, "failed": [], "results": []}
@@ -320,8 +350,12 @@ class Bench:
 
     def save(self):
         text, good = page(self.run, self.before)
-        write(os.path.join(self.out, "results.json"), json.dumps(self.run, indent=1, sort_keys=True) + "\n")
-        write(os.path.join(self.out, "page.md"), text)
+        BUSY.append(True)
+        try:
+            write(os.path.join(self.out, "page.md"), text)
+            write(os.path.join(self.out, "results.json"), json.dumps(self.run, indent=1, sort_keys=True) + "\n")  # last, because --before goes by this one
+        finally:
+            BUSY.pop()
         return good
 
     # ------------------------------------------------------------ what's timed, and what it runs on
@@ -329,12 +363,13 @@ class Bench:
     def build(self):
         os.makedirs(self.work)
         write(os.path.join(self.work, "passwd"), f"root:x:0:0::/root:/bin/sh\nbench:x:{os.getuid()}:{os.getgid()}::/tmp:/bin/sh\n")  # some servers want to know who they are
-        client = os.path.join(HERE, "driver")
-        if not capture(["docker", "images", "-q", TOOLS]).strip():
+        shutil.copytree(HERE, self.tools, ignore=shutil.ignore_patterns("results", "__pycache__"))  # or somebody could change a setting between a check and a timing
+        client, image = os.path.join(self.tools, "driver"), ["docker", "images", "-q", "--no-trunc", TOOLS]
+        if not capture(image).strip():
             say("building the tools image")
             run(["docker", "build", "-q", "-t", TOOLS, client], MOST_SECONDS["small"], stdout=subprocess.DEVNULL)
         run([os.path.join(client, "build.sh"), self.args.cache, self.work], MOST_SECONDS["small"], env=os.environ | {"CORES": self.args.work_cores})
-        self.run["client"] = folder_id(client, lambda name: name.endswith(".go") and not name.endswith("_test.go"))
+        self.run["client"] = folder_id(client, lambda name: not name.endswith("_test.go"))
         self.spec = json.loads(capture([self.driver, "spec"]))
         known, chosen = {d["name"]: d for d in self.spec["databases"] if d["is_database"]}, self.args.db.split(",")
         if wrong := set(chosen) - set(known) | set(self.args.workloads.split(",") if self.args.workloads else []) - set(self.spec["workloads"]):
@@ -344,8 +379,12 @@ class Bench:
         self.databases, self.run["writes"] = [known[name] for name in chosen], self.spec["writes"]
         for db in self.databases:
             asked = [w for w in self.args.workloads.split(",") if w] or self.spec["workloads"]
-            self.run["wanted"][db["name"]] = [w for w in asked if w not in (db.get("cannot") or {}) and (not self.before or db["name"] == OURS or w in A_FEW)]
-            self.run["databases"][db["name"]] = {k: db.get(k) for k in ("label", "image", "notes", "cannot", "embedded")} | {"settings_files": folder_id(os.path.join(SETTINGS, db["name"]))}
+            few = self.before and not self.args.workloads and db["name"] != OURS
+            self.run["wanted"][db["name"]] = [w for w in asked if w not in (db.get("cannot") or {}) and (not few or w in A_FEW)]
+            if not self.run["wanted"][db["name"]]:
+                raise SystemExit(f"NOT STARTED: {db['label']} can't do any of that, so there's nothing to time")
+            self.run["databases"][db["name"]] = {k: db.get(k) for k in ("label", "notes", "cannot", "embedded")} | {
+                "image": db.get("image") or capture(image).strip(), "settings_files": folder_id(os.path.join(self.tools, "settings", db["name"]))}  # SQLite is in the tools image
         if OURS in chosen:
             self.run["program"] = self.build_server()
         say(f"built the client and {program_words(self.run)}")
@@ -369,7 +408,7 @@ class Bench:
         """The same data and questions every time, because they come from the same seed."""
         on = ["taskset", "-c", self.args.work_cores]
         run([*on, self.driver, "gen", "-size", self.size, "-seed", str(SEED), "-out", self.csv], MOST_SECONDS["small"])
-        run([*on, "python3", os.path.join(HERE, "oracle.py"), "answers", "--csv", self.csv, "--out", self.pool, "--workers", "8"], MOST_SECONDS["small"])
+        run([*on, "python3", os.path.join(self.tools, "oracle.py"), "answers", "--csv", self.csv, "--out", self.pool, "--workers", "8"], MOST_SECONDS["small"])
         self.run |= {"data": file_id(os.path.join(self.csv, "manifest.json")), "questions": folder_id(self.pool)}
         say(f"made the {self.size} data and its questions")
 
@@ -380,12 +419,10 @@ class Bench:
             theirs = self.before["databases"].get(name) or {}
             if name != OURS and (theirs.get("image"), theirs.get("settings_files")) != (mine["image"], mine["settings_files"]):
                 other.append(f"{mine['label']} (its version or settings)")
-        if self.args.opt and list(self.run["databases"]) != [OURS]:
-            other.append("options for the other databases. Leave them out with --db hemolith")
+        if sorted(self.args.opt) != sorted(self.before["options"]) and list(self.run["databases"]) != [OURS]:
+            other.append("options, which may change the other databases too. Leave those out with --db hemolith")
         if other:
             raise SystemExit(f"NOT STARTED: the earlier run had different {', '.join(other)}, so nothing could be compared")
-        if not self.before["finished"] or self.before["preset"] == "try":
-            raise SystemExit("NOT STARTED: the earlier run was only a trial, or never finished")
 
     def jobs(self):
         """What to time, in order: each is a database and a few workloads that share a server. A write has one to itself, because it changes what the reads
@@ -411,7 +448,7 @@ class Bench:
         n = str(len(core_list(self.args.server_cores)))
         a = ["docker", "run", "--name", name, "--label", f"baselines.run={os.getpid()}", "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}", "--memory", str(memory),
              "--memory-swap", str(memory), "--shm-size", "1g", "--cpuset-cpus", cores, "--ulimit", "nofile=65536:65536", "--stop-timeout", "120", "-e", f"CORES={n}", "-e", f"GOMAXPROCS={n}",
-             "-v", f"{SETTINGS}:/settings:ro", "-v", f"{self.work}/passwd:/etc/passwd:ro", "-v", f"{data}:/data", *more]
+             "-v", f"{self.tools}/settings:/settings:ro", "-v", f"{self.work}/passwd:/etc/passwd:ro", "-v", f"{data}:/data", *more]
         if db.get("program"):
             a += ["-v", f"{self.program}:/program:ro"]
         for k, v in (db.get("env") or {}).items():
@@ -427,27 +464,28 @@ class Bench:
         if db.get("embedded"):
             yield None
             return
-        ready = self.client(db, "wait", "-seconds", "1", data=data)
-        if run(ready, check=False, stderr=subprocess.DEVNULL).returncode == 0:  # we'd be asking that one, and writing in it
-            raise Trouble("never started", "another server already answers on its port. Use another --port-shift")
-        changed = {o.partition("=")[0]: o for o in self.args.opt}
-        args = [changed.get(a.partition("=")[0], a) if "=" in a else a for a in db.get("args") or []]
-        s = Server(self.name(db, "server"))
-        try:
-            run([*self.docker(db, s.name, data, cores, memory, more), "-d", *(["--entrypoint", db["entrypoint"]] if db.get("entrypoint") else []), db["image"], *args, *extra], stdout=subprocess.DEVNULL)
-            until = time.time() + START_SECONDS
-            while run(ready, check=False, stderr=subprocess.DEVNULL).returncode:
-                if (gone := s.ended()) or time.time() > until:
-                    raise Trouble("never started", gone.why if gone else f"it runs, but gave no answer in {START_SECONDS} s", gone.log if gone else s.log())
+        with only_us(f"{db['name']} {self.args.port_shift}"):
+            ready = self.client(db, "wait", "-seconds", "1", data=data)
+            if run(ready, check=False, stderr=subprocess.DEVNULL).returncode == 0:  # we'd be asking that one, and writing in it
+                raise Trouble("never started", "another server already answers on its port. Use another --port-shift")
+            changed = {o.partition("=")[0]: o for o in self.args.opt}
+            args = [changed.get(a.partition("=")[0], a) if "=" in a else a for a in db.get("args") or []]
+            s = Server(self.name(db, "server"))
             try:
-                yield s
-            except Exception as e:  # what the client saw is only the result, if the server has gone
-                raise s.ended() or (e if not isinstance(e, Trouble) else Trouble(e.kind, e.why, e.log or s.log())) from e
-            if gone := s.ended():
-                raise gone
-            run(["docker", "stop", s.name], stdout=subprocess.DEVNULL)
-        finally:
-            remove(containers(s.name))
+                run([*self.docker(db, s.name, data, cores, memory, more), "-d", *(["--entrypoint", db["entrypoint"]] if db.get("entrypoint") else []), db["image"], *args, *extra], stdout=subprocess.DEVNULL)
+                until = time.time() + START_SECONDS
+                while run(ready, check=False, stderr=subprocess.DEVNULL).returncode:
+                    if (gone := s.ended()) or time.time() > until:
+                        raise Trouble("never started", gone.why if gone else f"it runs, but gave no answer in {START_SECONDS} s", gone.log if gone else s.log())
+                try:
+                    yield s
+                except Exception as e:  # what the client saw is only the result, if the server has gone
+                    raise s.ended() or (e if not isinstance(e, Trouble) else Trouble(e.kind, e.why, e.log or s.log())) from e
+                if gone := s.ended():
+                    raise gone
+                run(["docker", "stop", s.name], stdout=subprocess.DEVNULL)
+            finally:
+                remove(containers(s.name))
 
     def client(self, db, command, *args, data, cores=None, name=None, memory=MEMORY):
         """A command of the client. It runs beside the server, or for an embedded database in a container with the same memory cap."""
@@ -457,7 +495,7 @@ class Bench:
             a = self.docker(db, name or self.name(db, command), data, cores or self.args.quiet_cores, memory, ["-v", f"{self.driver}:/driver:ro", "-v", f"{self.work}:{self.work}"])
             a += ["--rm", "-i", "--entrypoint", "/driver", TOOLS, command, "-data", "/data", "-settings", "/settings"]
         else:
-            a = ["taskset", "-c", cores or self.args.quiet_client_cores, self.driver, command, "-settings", SETTINGS]
+            a = ["taskset", "-c", cores or self.args.quiet_client_cores, self.driver, command, "-settings", os.path.join(self.tools, "settings")]
         return [*a, "-db", db["name"], "-pool", self.pool, "-quiet", str(QUIET_SECONDS), *args, *(x for o in self.args.opt for x in ("-opt", o))]
 
     def ask(self, db, command, *args, **how):
@@ -538,7 +576,7 @@ class Bench:
         cannot = dict(line.removeprefix("CAN'T ").split(": ", 1) for line in r.stdout.splitlines() if line.startswith("CAN'T "))
         if not (left := [w for w in asked if w not in cannot]):
             raise Trouble("couldn't do everything", "; ".join(cannot.values())[:600])
-        marked = run(["taskset", "-c", self.args.work_cores, "python3", os.path.join(HERE, "oracle.py"), "compare", "--csv", self.csv, "--pool", self.pool, "--got", answers,
+        marked = run(["taskset", "-c", self.args.work_cores, "python3", os.path.join(self.tools, "oracle.py"), "compare", "--csv", self.csv, "--pool", self.pool, "--got", answers,
                       "--only", ",".join(left)], MOST_SECONDS[self.size], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         wrong = {}
         for line in marked.stdout.splitlines():
@@ -569,11 +607,12 @@ class Bench:
             wait_for_trace(pids, tracer)
             p.stdin.write("GO\n")
             p.stdin.flush()
-            expect(p, "END", STUCK_SECONDS)
-            commits = sum(json.loads(p.stdout.readline()).values())
+            commits = sum(json.loads(expect(p, "END", STUCK_SECONDS)[-1]).values())
             run(["docker", "stop", "-s", "INT", "-t", "10", trace.name], stdout=subprocess.DEVNULL)
+            tracer.wait(60)
             p.stdin.close()
-            p.wait(60)
+            if p.wait(60):
+                raise Trouble("failed", f"the client ended with exit code {p.returncode} after its writes")
         flushes = flushes_in(text_of(os.path.join(self.work, "flushes.txt")))
         if flushes < commits:
             raise Trouble("didn't flush every commit", f"{commits} commits, and only {flushes} flushes")
@@ -622,7 +661,7 @@ class Bench:
         """After writing: do the counts and sums match what the client was told, and can every row be read back?"""
         quick = self.args.size == "large"  # adding up every loaded row again would take too long there, so only count those and add up the new ones
         got = self.ask(db, "changes" if quick else "totals", data=data, cores=self.args.work_cores)
-        want = json.loads(capture(["taskset", "-c", self.args.work_cores, "python3", os.path.join(HERE, "oracle.py"), "after", "--csv", self.csv, "--pool", self.pool, "--ledger", ledger,
+        want = json.loads(capture(["taskset", "-c", self.args.work_cores, "python3", os.path.join(self.tools, "oracle.py"), "after", "--csv", self.csv, "--pool", self.pool, "--ledger", ledger,
                                    *(["--changes"] if quick else [])], seconds=MOST_SECONDS[self.size]))
         back = self.ask(db, "readback", "-ledger", ledger, data=data)
         return {"off_by": off_by(got, want), "wrong_rows": back["wrong"], "read_back": back["checked"], "unknown": read_json(ledger)["unknown"]}
@@ -650,8 +689,8 @@ def memory_of(group):
 
 
 def flushes_in(trace):
-    """How many flushes strace saw. A call that another thread interrupts is on two lines, and only the first has its bracket."""
-    return len(re.findall(r"\b(?:fsync|fdatasync)\(", trace))
+    """How many flushes worked. A call that another thread interrupts is on two lines, and only the second says how it ended."""
+    return len(re.findall(r"\b(?:fsync\(|fdatasync\(|(?:fsync|fdatasync) resumed).*= 0$", trace, re.MULTILINE))
 
 
 def wait_for_trace(pids, tracer):
@@ -696,25 +735,29 @@ def still_climbing(settling):
 
 def why_void(m, balance):
     """Why nobody may use a figure. A mistake in our own client can do any of these too."""
-    silent = sum(r["requests"] == 0 for r in m["repeats"])
+    silent = sum(r["requests"] == 0 for r in m["repeats"] + (m.get("thrown_away") or []))
     out = [f"{m['wrong']} wrong answers"] if m["wrong"] else []
     if balance:
         out += [f"counts are off by {balance['off_by']}"] if balance["off_by"] else []
         out += [f"{balance['wrong_rows']} rows were wrong when they were read back"] if balance["wrong_rows"] else []
         out += [f"nobody knows what became of {balance['unknown']} writes"] if balance["unknown"] else []
-    return out + ([f"nothing was answered in {silent} of {len(m['repeats'])} repeats"] if silent else [])
+    out += ["it ran out of orders to delete before one whole repeat"] if not m["repeats"] else []
+    return out + ([f"nothing was answered in {silent} repeats"] if silent else [])
 
 
 def notes_on(m):
     """What a reader must know about a figure before leaning on it."""
-    most = lambda key: max(r.get(key) or 0 for r in m["repeats"])
+    if not m["repeats"]:
+        return []
+    most = lambda *keys: max(sum(r.get(k) or 0 for k in keys) for r in m["repeats"])
     settled, out = m.get("settling") or [], []
     if m["errors"] or m["timeouts"]:
         out.append(f"{max(m['errors'], m['timeouts'])} requests failed, and {m['timeouts']} of them had no answer in time")
-    if m["client_cores_allowed"] and most("client_cores") > 0.8 * m["client_cores_allowed"] and m["database"] != "sqlite":  # SQLite's own work is in the client's figure
-        out.append("client was the limit")
-    if most("other_cores") + most("stolen_cores") > 0.4:
-        out.append(f"other programs took up to {most('other_cores') + most('stolen_cores'):.1f} of the timing cores")
+    # Its cores can also be full of other programs' work. SQLite's own work is in the client's figure
+    if m["client_cores_allowed"] and max(most("client_cores"), most("client_cores_busy")) > 0.8 * m["client_cores_allowed"] and m["database"] != "sqlite":
+        out.append("the client's cores were full, so it may have been the limit")
+    if (others := most("other_cores", "stolen_cores")) > 0.4:
+        out.append(f"other programs took up to {others:.1f} of the timing cores")
     if most("frozen_seconds"):
         out.append(f"the machine froze for {most('frozen_seconds'):.1f} s")
     if m.get("thrown_away"):
@@ -729,7 +772,7 @@ def notes_on(m):
     elif len(settled) <= 3:
         out.append("settled too briefly to say whether it was warm")
     if m.get("stopped_early"):
-        out.append("ran out of orders to delete")
+        out.append(f"ran out of orders to delete after {len(m['repeats'])} whole repeats")
     return out
 
 
@@ -741,6 +784,22 @@ def waiting(m):
     long, measured = [s["seconds"] for s in m.get("stops") or [] if m["clients"] > 1 or s["seconds"] * 1e6 >= 10 * m["p50_us"]], sum(r["seconds"] for r in m["repeats"])
     return f"{m['slowest_us'] / 1e6:.2f} s", (f"{sum(long):.1f} s in {len(long)}, of {measured:.0f} s" if long else
                                              "nobody counted" if m.get("stops") is None and m["slowest_us"] >= 1e6 else f"none in {measured:.0f} s")
+
+
+def earlier(path):
+    """The results of an earlier run. Its figures are judged again, because our rules may be stricter now."""
+    try:
+        run = read_json(path)
+        for m in run["results"]:
+            m |= {"void": why_void(m, m["balance"]), "notes": notes_on(m)}
+            if not (run["databases"][m["database"]]["check"] and run["databases"][m["database"]]["flushes"]):
+                raise ValueError(f"nobody checked {m['database']}")
+        finished = run["finished"] and run["preset"] != "try"
+    except (OSError, ValueError, LookupError, TypeError) as e:
+        raise SystemExit(f"NOT STARTED: {path} doesn't have the results of a whole run. {type(e).__name__}: {e}") from None
+    if not finished:
+        raise SystemExit("NOT STARTED: the earlier run was only a trial, or never finished")
+    return run
 
 
 # ---------------------------------------------------------------- the page
@@ -789,7 +848,8 @@ def change(old, new, write_):
 def missing(run, counts, wanted, when):
     """Every figure that was asked for and can't be used."""
     have = {(m["database"], m["workload"], m["clients"]): m for m in run["results"]}
-    out = [f"{when}{x['database']}, {x['step']}{' of ' + ', '.join(x['workloads']) if x['workloads'] else ''}: it **{x['kind']}**. {one_line(x['why'])}" for x in run["failed"] if x["database"] in wanted]
+    out = [f"{when}{x['database']}, {x['step']}{' of ' + ', '.join(x['workloads']) if x['workloads'] else ''}: it **{x['kind']}**. {one_line(x['why'])}" for x in run["failed"]
+           if x["database"] in wanted and (not x["workloads"] or {*x["workloads"]} & {*wanted[x["database"]]})]
     out += [f"{when}{db}, {w} with {clients([n])}: void, {one_line('; '.join(m['void']))}" for (db, w, n), m in have.items() if m["void"] and w in wanted.get(db, []) and n in counts]
     for db, ws in wanted.items():
         gaps = {}
@@ -848,7 +908,7 @@ def page(run, before=None):
         out += [f"Of {len(words)} speeds, {words.count('faster')} are faster and {words.count('SLOWER')} are slower by more than chance.", ""]
     out += [f"Requests a second, with {clients(counts)}" + ("" if before else ", and the median time of one request") + ":", "", *table(header, rows)]
     out += ["`~` means that there's something to know about the figure. The notes below say what." + (
-        " For the older figures, the page of that run has them. A change has a word beside it only if it's more than two equal runs were apart: "
+        " For the older figures, and why one of them is void, see the page of that run. A change has a word beside it only if it's more than two equal runs were apart: "
         f"{100 * MEANS_NOTHING['reads']:.0f}% for reads and {100 * MEANS_NOTHING['writes']:.0f}% for writes." if before else ""), ""]
     waits = []
     for w, db, n in itertools.product([w for w in asked if w in writes], dbs, counts):
@@ -863,10 +923,12 @@ def page(run, before=None):
                 *table(["", "seconds", "MB on disk", "stops of a second or more", "seconds to start again"],
                        [[name, x["seconds"], round(x["bytes"] / 1e6), "nobody counted" if x.get("stops") is None else len(x["stops"]), x.get("start_seconds", "–")] for name, x in loads])]
     out += ["**What to know about each database:**", ""]
+    if run["options"]:
+        out += [f"- **This run had {', '.join(run['options'])}.** What's said here about a setting is about the usual one."]
     for db, d in dbs.items():
         out += [f"- {d['label']}: `{w}` is left out, because {why}." for w, why in (d["cannot"] or {}).items()] + [f"- {d['label']}: {note}" for note in d["notes"] or []]
         if d.get("check") and d.get("flushes"):
-            out.append(f"- {d['label']}: every answer was right, {d['check']['refused']} orders that must be refused were, and Linux saw {d['flushes']['flushes']} flushes for {d['flushes']['commits']} commits.")
+            out.append(f"- {d['label']}, before its timings: every answer it gave was right, {d['check']['refused']} orders that must be refused were, and Linux saw {d['flushes']['flushes']} flushes for {d['flushes']['commits']} commits.")
     said = {}
     for (db, w, n), m in new.items():
         for note in m["notes"] if not m["void"] else ():
@@ -916,13 +978,14 @@ def main(argv=None):
         raise SystemExit(f"NOT STARTED: it {t.kind}. {t.why}") from None
     finally:
         TOLD.append("done")  # from here on, being told to stop mustn't cut off the clearing up
-        leave_nothing()
+        clean = leave_nothing()
         shutil.rmtree(os.path.join(args.out, "work"), ignore_errors=True)
         with contextlib.suppress(OSError):  # only if there's nothing in it
             os.rmdir(args.out)
     page_ = os.path.join(args.out, "page.md")
     if os.path.exists(page_):
         print("\n" + text_of(page_))
+    good = good and clean
     say(f"{'ALL DONE' if good else 'NOT ALL OF IT IS RIGHT'} after {(time.time() - began) / 60:.0f} minutes. The page is {page_}")
     sys.exit(0 if good else 1)
 

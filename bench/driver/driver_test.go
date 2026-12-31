@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -313,6 +314,43 @@ type countingDB struct {
 
 func (d *countingDB) Client(context.Context) (Client, error) { d.opened.Add(1); return nil, nil }
 
+type warmDB struct {
+	DB
+	mu    sync.Mutex
+	asked map[*warmClient]bool
+}
+
+type warmClient struct {
+	Client
+	db *warmDB
+}
+
+func (d *warmDB) Client(context.Context) (Client, error) { return &warmClient{db: d}, nil }
+
+func (c *warmClient) OrderByID(context.Context, int64) (Order, bool, error) {
+	c.db.mu.Lock()
+	defer c.db.mu.Unlock()
+	c.db.asked[c] = true
+	return Order{}, false, nil
+}
+
+// Figures with one client can only be compared if both runs had warmed up the same way, whatever else was timed.
+func TestEveryRunWarmsUpWithAsManyClients(t *testing.T) {
+	defer func(f *os.File) { os.Stdin = f }(os.Stdin)
+	os.Stdin, _ = os.Open(os.DevNull) // so it's never told to go
+	work := &Work{pool: &Pool{}}
+	work.pool.Orders.Rows = make([]Point[int64], 1)
+	for _, counts := range [][]int{{1}, {1, 8, 32}} {
+		db := &warmDB{asked: map[*warmClient]bool{}}
+		if err := timeAll(context.Background(), &Bench{db: db, work: work}, []string{"order_by_id"}, counts, 1, 0, 0, 0, t.TempDir(), "", 4); err == nil || !strings.Contains(err.Error(), "told to stop") {
+			t.Fatal(err)
+		}
+		if len(db.asked) != 32 {
+			t.Errorf("with %v to time, %d clients warmed it up", counts, len(db.asked))
+		}
+	}
+}
+
 func TestPlantingNeedsSomethingToBreak(t *testing.T) {
 	q := map[string]string{"a": "ORDER BY id DESC"}
 	if err := change(q, "id DESC", "id ASC", "a"); err != nil || q["a"] != "ORDER BY id ASC" {
@@ -398,21 +436,27 @@ type deaf struct {
 	DB
 	clients atomic.Int64
 	answers bool // whether it still answers on another connection
+	takes   time.Duration
+	early   atomic.Int64 // how many questions about friends it answers before it stops
 }
 
 type deafClient struct {
 	Client
+	db    *deaf
 	never bool
 }
 
 func (d *deaf) Client(context.Context) (Client, error) {
-	return &deafClient{never: d.clients.Add(1) == 1}, nil
+	return &deafClient{db: d, never: d.clients.Add(1) == 1}, nil
 }
+
+func (d *deaf) Retries() int64 { return 0 }
 
 func (d *deaf) Settings(ctx context.Context) (map[string]string, error) {
 	if !d.answers {
 		<-ctx.Done()
 	}
+	time.Sleep(d.takes)
 	return nil, ctx.Err()
 }
 
@@ -424,8 +468,16 @@ func (c *deafClient) OrderByID(ctx context.Context, _ int64) (Order, bool, error
 }
 
 func (c *deafClient) Reachable3(ctx context.Context, _ int64) (int64, error) {
+	if c.db.early.Add(-1) >= 0 {
+		return 0, nil
+	}
 	<-ctx.Done()
 	return 0, ctx.Err()
+}
+
+func (c *deafClient) DeleteOrder(context.Context, int64) (bool, error) {
+	time.Sleep(time.Millisecond)
+	return true, nil
 }
 
 func (c *deafClient) Close() error { return nil }
@@ -453,6 +505,42 @@ func TestARequestWithNoAnswerIsCounted(t *testing.T) {
 		b.db = &deaf{answers: answers}
 		if said, there := b.stillThere(context.Background()); there != answers || strings.HasPrefix(said, "but another connection got its answer") != answers {
 			t.Errorf("when the server answers is %v, it says: %s", answers, said)
+		}
+	}
+}
+
+// Asking whether the server is still there takes time too, but by then nobody is waiting for an answer to a question.
+func TestLookingAtTheServerIsNotAStop(t *testing.T) {
+	work := &Work{pool: &Pool{Reach: make([]PoolRow[int64], 1)}}
+	b := &Bench{db: &deaf{answers: true, takes: 1200 * time.Millisecond}, work: work, limit: 10 * time.Millisecond}
+	began := time.Now()
+	s, err := b.burst(context.Background(), "reachable_3", 1, 20*time.Millisecond)
+	if err != nil || s.tallies[0].timeouts == 0 || time.Since(began) < time.Second {
+		t.Fatalf("it never looked: %v, %d timeouts after %v", err, s.tallies[0].timeouts, time.Since(began))
+	}
+	if len(s.stops) > 0 {
+		t.Errorf("it took that for a stop: %v", s.stops)
+	}
+}
+
+// A repeat that ran out of orders is shorter than the others, so it's left out.
+func TestOnlyWholeRepeatsCount(t *testing.T) {
+	for _, c := range []struct {
+		orders int64
+		whole  bool
+	}{{150, true}, {10, false}} {
+		b := &Bench{db: &deaf{}, work: &Work{pool: &Pool{}, orders: c.orders}, limit: time.Second}
+		m, err := b.measure(context.Background(), "delete_order", 1, 100, 0, 40*time.Millisecond, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.StoppedEarly || m.Repeats == nil || (len(m.Repeats) > 0) != c.whole || m.Errors > 0 {
+			t.Fatalf("with %d orders: %+v", c.orders, m)
+		}
+		for _, r := range m.Repeats {
+			if r.Seconds < 0.04 {
+				t.Errorf("a repeat of %v s counts", r.Seconds)
+			}
 		}
 	}
 }
@@ -527,11 +615,17 @@ func TestAServerThatIsGoneWhileItIsTimedIsNoticed(t *testing.T) {
 		lateAfter, lookFor = 50*time.Millisecond, 100*time.Millisecond
 		work := &Work{pool: &Pool{}}
 		work.pool.Orders.Rows, work.pool.Reach = make([]Point[int64], 1), make([]PoolRow[int64], 1)
-		b := &Bench{name: "deaf", db: &deaf{}, work: work, limit: 10 * time.Millisecond}
-		_, err := b.burst(context.Background(), os.Getenv("GONE"), 1, 20*time.Millisecond)
+		db := &deaf{}
+		workload, early := strings.CutSuffix(os.Getenv("GONE"), " after one answer")
+		if early {
+			db.early.Store(1)
+		}
+		b := &Bench{name: "deaf", db: db, work: work, limit: 10 * time.Millisecond}
+		_, err := b.burst(context.Background(), workload, 1, 20*time.Millisecond)
 		t.Fatal("it went on", err)
 	}
-	for _, workload := range []string{"order_by_id", "reachable_3"} { // the second has a limit for each request, so none of them is ever late
+	// Each request about friends has a limit of its own, so none of them is ever late
+	for _, workload := range []string{"order_by_id", "reachable_3", "reachable_3 after one answer"} {
 		c := exec.Command(os.Args[0], "-test.run=TestAServerThatIsGoneWhileItIsTimedIsNoticed")
 		c.Env = append(os.Environ(), "GONE="+workload)
 		out, err := c.CombinedOutput()

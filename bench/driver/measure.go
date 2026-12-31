@@ -278,6 +278,7 @@ type tally struct {
 	examples                []string
 	last                    time.Time
 	none                    bool
+	unanswered              bool // its last request got no answer in time
 }
 
 // seen is what one burst found out.
@@ -350,7 +351,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 				}
 				wrong, err := w.do(rctx, workload)
 				after := time.Now()
-				if err != nil && rctx.Err() != nil {
+				if t.unanswered = err != nil && rctx.Err() != nil; t.unanswered {
 					t.timeouts++
 				}
 				if cancel != nil {
@@ -390,12 +391,9 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 		})
 	}
 	wg.Wait()
-	answered, timeouts := int64(0), int64(0)
-	for _, t := range tallies {
-		answered, timeouts = answered+t.took.total, timeouts+t.timeouts
-	}
-	// We gave up on what was late, or every request ran into its own limit. Was that only slow, or has the server gone for good?
-	if ctx.Err() == nil && (bctx.Err() != nil || answered == 0 && timeouts > 0) {
+	found := &seen{tallies, start, stops()} // before we ask anything else, or that would count as waiting too
+	// A client's last request got no answer. Was that only slow, or has the server gone for good?
+	if ctx.Err() == nil && slices.ContainsFunc(tallies, func(t tally) bool { return t.unanswered }) {
 		said, answers := b.stillThere(ctx)
 		fmt.Printf("LATE %s\n", said)
 		if !answers {
@@ -403,7 +401,6 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 			os.Exit(exitHung)
 		}
 	}
-	found := &seen{tallies, start, stops()}
 	if e := fatal.Load(); e != nil {
 		return nil, fmt.Errorf("reconnecting: %w", *e)
 	}
@@ -489,7 +486,7 @@ func level(s []Stretch) bool {
 }
 
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
-	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores, Stops: []Stop{}}
+	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores, Repeats: []Repeat{}, Stops: []Stop{}}
 	warming, err := b.burst(ctx, workload, n, warm)
 	if err != nil {
 		return nil, err
@@ -550,10 +547,13 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 			}
 			m.StoppedEarly = m.StoppedEarly || t.none
 		}
+		if m.StoppedEarly { // so this isn't a whole repeat, and says nothing about the speed
+			break
+		}
 		took := after.at.Sub(before.at)
 		// Never throw away more than we keep. A very busy database might starve the thread that watches for freezes, and then every slow
 		// repeat would look frozen.
-		if frozen > 0 && b.spare >= took && len(m.ThrownAway) < repeats && !m.StoppedEarly {
+		if frozen > 0 && b.spare >= took && len(m.ThrownAway) < repeats {
 			b.spare -= took
 			m.ThrownAway = append(m.ThrownAway, r)
 			continue
@@ -565,9 +565,6 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		m.Requests += r.Requests
 		m.Retries += b.db.Retries() - retries
 		m.Refused += b.ledger.Refused - refused
-		if m.StoppedEarly {
-			break
-		}
 	}
 	m.P50, m.P95, m.P99, m.Slowest = all.at(0.50), all.at(0.95), all.at(0.99), float64(all.slowest)/1000
 	return m, nil
