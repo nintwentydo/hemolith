@@ -170,8 +170,8 @@ test "pace: a large write comes back whole after a power cut, or not at all" (se
             let edges = Drive.counts().edges
             let _ = dbg("$edges writes and flushes, answers at ${day.answers}, tidy-up at ${day.steps}, ${day.pages} pages")
             assert day.saved == 4 && edges > 100
-            // Only the tidy-up in the middle, and it does something: at least the map, a flush, the root and another flush.
-            assert day.tidied == [0, 0, 0, 0, 1] && day.steps.len() >= 4
+            // The only tidy-up is the one before the fourth write, and it does something: at least the map, a flush, the root and another flush.
+            assert day.tidied == [0, 0, 0, 1, 1] && day.steps.len() >= 4
             // The third write needs hardly any new room, so it uses the first one's numbers again.
             assert day.pages[1] > day.pages[0] + 350 && day.pages[2] < day.pages[1] + 50
             for at in 1u64..edges + 2 { if at % 8 == seed % 8 || day.answers.contains(at) || day.steps.contains(at) { cuts.push(at) } }
