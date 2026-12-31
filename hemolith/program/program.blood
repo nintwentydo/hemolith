@@ -70,12 +70,17 @@ priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.St
 }
 
 priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
-    let e = hemolith.engine.open(folder, options) catch {
+    let e = open_quietly(folder, options)?
+    say_unknown(folder, e)
+    e
+}
+
+/// The same without a word about folders that nobody knows. Saying something starts a thread, and [[serve]] can't have one yet.
+priv fn open_quietly(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failed } {
+    hemolith.engine.open(folder, options) catch {
         hemolith.engine.Error.NotSetUp => fail Failed { text: "There's no server in $folder yet. Make its first admin with: hemolith setup $folder NAME" },
         why => fail Failed { text: "Can't open $folder: $why." },
     }
-    say_unknown(folder, e)
-    e
 }
 
 /// Someone who put back an older copy of the list would think that the databases made since then are gone.
@@ -143,10 +148,10 @@ priv fn close_all(move shared: std.sync.Shared<hemolith.engine.Engine>, until: u
 priv fn serve(folder: str)
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (settings, options) = read_settings(folder)?
-    let e = open_folder(folder, options)?
+    let e = open_quietly(folder, options)?
     settings.other_files = e.more_files()
     let shared = std.sync.Shared.new(move e)
-    // This has to come before the keepers start.
+    // This has to come before any thread starts, and so before anything is said. Otherwise SIGTERM could end the program there and then.
     let ready = try hemolith.server.get_ready(settings)
     let signals = match move ready {
         .Ok(signals) => signals,
@@ -155,6 +160,7 @@ priv fn serve(folder: str)
             fail Failed { text: why.message.clone() }
         },
     }
+    shared.with { e => say_unknown(folder, e) }
     let served: Option<str> = .None
     let (go, kept) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     let until: u64 = 0
