@@ -49,7 +49,7 @@ class Table:
     fields: dict = field(default_factory=dict)
     ways: dict = field(default_factory=dict)
     uniques: list = field(default_factory=list)     # tuples of field names
-    checks: list = field(default_factory=list)      # (checked condition, its text)
+    checks: list = field(default_factory=list)      # (checked condition, its text). It's only checked once a list of changes ends.
     ends: Ends | None = None
     indexes: list = field(default_factory=list)     # (name or None, field names, the ones that are desc)
     rule_names: dict = field(default_factory=dict)  # a rule's name to its field names, or to a check's text
@@ -111,10 +111,7 @@ class Declarer:
         for names, at in new.uniques:
             self.unique(table, names, at)
         for value, at in [c for f in new.fields for c in f.checks] + list(new.checks):
-            rule = self.checker.rule(table, value, at)
-            if any(rule[0] == other for other, _ in table.checks):
-                raise Refused("bad_rule", f"{table.name} already has check ({rule[1]}).", at)
-            table.checks.append(rule)
+            self.checker.changer.new_check(table, value, at)
         for f in new.fields:
             if f.default:
                 default = self.checker.starting_value(f, table.fields[f.name])

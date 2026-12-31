@@ -2310,12 +2310,12 @@ alter table Item add column status Nothing optional
 --- refuse syntax
 
 === A check uses every word and every quoted text in it
-why: The check on d has the word date in it, so it counts as using the field called date, although it doesn't read it. The check on t has 'a' in it, and that counts as the choice a of s too. Nothing holds on to 'b', and the check on name has the word day in quotes, which isn't a word in the check. In Other, no check uses anything, so its own a can go. Once a check goes, what it used can go.
+why: The check on d has the word date in it, so it counts as using the field called date, although it doesn't read it. The check on t has 'a' in it, and that counts as the choice a of s too. Nothing holds on to 'b', and the check on name has the word day in quotes, which isn't a word in the check. Other has no checks, so its own a can go. But Kind is for both tables, so the check in Item holds on to its choice. Once a check goes, what it used can go.
 reading: words-in-checks
 --- schema
 create type Kind as enum ('x', 'it''s');
-create table Item (n int, date int, day int, d date, s enum('a', 'b', 'c'), t text, name text, k Kind, check (d > date '2020-01-01'), check (t != 'a' and t != 'it''s'), check (name != 'day'));
-create table Other (n int, s enum('a', 'b', 'c'))
+create table Other (n int, s enum('a', 'b', 'c'), k Kind);
+create table Item (n int, date int, day int, d date, s enum('a', 'b', 'c'), t text, name text, k Kind, check (d > date '2020-01-01'), check (t != 'a' and t != 'it''s'), check (name != 'day'))
 --- ask
 alter table Item drop column date
 --- refuse field_in_use
@@ -2340,13 +2340,14 @@ alter table Other alter column s drop value 'a'
 --- changed 0
 --- after
 ~ table Item (n int, date int, d date, s enum('a', 'c'), t text, name text, k enum('x', 'it''s'))
-~ table Other (n int, s enum('b', 'c'))
+~ table Other (n int, s enum('b', 'c'), k enum('x', 'it''s'))
 --- ask
 alter table Item drop check (d > date '2020-01-01'), drop column date, drop check (t != 'a' and t != 'it''s'), alter column s rename value 'a' to 'z';
 alter type Kind drop value 'it''s'
 --- changed 0
 --- after
 ~ table Item (n int, d date, s enum('z', 'c'), t text, name text, k enum('x'))
+~ table Other (n int, s enum('b', 'c'), k enum('x'))
 
 === A table and an enum type can't share a name
 why: Status is a type and Shop is a table, and each of these would give one name to both. Once a name is free, the other kind can have it, even in the same list.
@@ -4216,6 +4217,64 @@ insert into Shop set item = one(Item where n = 2)
 alter table Item add check (n < 9);
 insert into Item set n = 0;
 create table Other (n int)
+--- refuse check_failed
+
+=== A check is read once the list ends
+why: a < b would compare a float with an int after the first change, and that makes no sense. After the second it does. A new check can name a field that comes later in the list, and one that the list drops again is never read. A read ends the list, so the check has to make sense by then. The rows are still asked: g is 1 in x.
+reading: structure-in-turn, check-after-type
+--- schema
+create table Item (n int, a int, b int, check (a < b))
+--- rows
+table Item n a b
+x [1, 1, 2]
+--- ask
+alter table Item alter column a type float
+--- refuse type_mismatch
+--- ask
+alter table Item add check (g > 5), add column g int default 1
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Item add check (g > 0);
+select n from Item;
+alter table Item add column g int default 1
+--- refuse unknown_field
+--- ask
+alter table Item add check (g > 0), drop check (g > 0)
+--- changed 0
+--- after
+--- ask
+alter table Item drop check (g > 0)
+--- refuse unknown_rule
+--- ask
+alter table Item alter column a type float, add check (g > 0), alter column b type float, add column g int default 1
+--- changed 0
+--- after
+~ table Item (n int, a float, b float, g int)
+~ x {"a": 1.0, "b": 2.0, "g": 1}
+--- ask
+insert into Item set n = 2, a = 3, b = 2, g = 1
+--- refuse check_failed
+--- ask
+insert into Item set n = 2, a = 1, b = 2, g = 0
+--- refuse check_failed
+
+=== A check in a new table is read once the list ends
+why: more isn't there yet when Shop is made, and the next change adds it. Without that change, the check names nothing. The check is asked of new rows from then on.
+reading: structure-in-turn, structure-list
+--- schema
+create table Item (n int)
+--- ask
+create table Shop (n int, check (more > n))
+--- refuse unknown_field
+--- ask
+create table Shop (n int, check (more > n));
+alter table Shop add column more int
+--- changed 0
+--- after
++ table Shop (n int, more int)
+--- ask
+insert into Shop set n = 2, more = 1
 --- refuse check_failed
 
 === The structure is judged one change at a time

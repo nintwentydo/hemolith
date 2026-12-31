@@ -3,14 +3,14 @@
 Every change is checked first, against the structure the changes before it leave behind. That needs no rows.
 Then it runs in its turn, between the other statements, on the rows there are by then.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
 from functools import partial
 from types import SimpleNamespace
 
 from . import structure_text as s
 from . import text as t
-from .check import Checker, Get, Row, everything
+from .check import Checker
 from .errors import Refused
 from .evaluate import Frame
 from .schema import NOW, Ends, Field, Schema, Unique, Way
@@ -118,6 +118,13 @@ class Unfit:
     was: Ref | None = None
 
 
+def bare(tree):
+    """A tree without its positions, so the same words in two places are equal."""
+    if is_dataclass(tree):
+        return (type(tree).__name__, *(bare(getattr(tree, f.name)) for f in fields(tree) if f.name not in ("at", "end")))
+    return tuple(map(bare, tree)) if isinstance(tree, tuple) else tree
+
+
 def rewrites(old, new, named):
     """Whether another type means writing a field again in every row. A reference to several tables saves which one it is, so it
     can take another list of them. Choices are saved by their place, so new ones can go at the end, as long as at least one stays.
@@ -154,6 +161,8 @@ class Changer:
         self.checker, self.declarer = checker, checker.declarer
         self.fresh = set()      # (table, field) for each field this list added, or has to write again in every row
         self.owed = {}          # a table this list dropped, to the tables that pointed at it and have to go too
+        self.places = {}        # (table, text) for each check in this request, to where it is
+        self.going = False      # whether there's a list that hasn't ended yet
 
     @property
     def schema(self):
@@ -161,6 +170,8 @@ class Changer:
 
     def statement(self, tree):
         """The plan for one statement, or None if it's for the checker."""
+        if isinstance(tree, (t.Create, *s.OWN)):
+            self.going = True
         if isinstance(tree, t.Create):
             self.fresh |= {(tree.table, f.name) for f in tree.fields}
         elif not isinstance(tree, (t.CreateIndex, *s.OWN)):
@@ -182,6 +193,8 @@ class Changer:
 
     def end_list(self):
         """What only has to be right once the list ends, because nobody can see it before that."""
+        if not self.going:
+            return
         for gone, tables in self.owed.items():
             if tables:
                 raise Refused("table_in_use", f"{' and '.join(sorted(tables))} can point at {gone}, so {gone} can't go first.")
@@ -194,22 +207,24 @@ class Changer:
         for table, f in ((table, f) for table in self.schema.tables.values() for f in table.fields.values()):
             if f.type.name == "enum" and not f.type.choices:
                 raise Refused("bad_rule", f"{table.name}.{f.name} has no choices left, and an enum needs one.")
-        self.fresh, self.owed = set(), {}
+        for table in self.schema.tables.values():
+            table.checks = [self.read(table, said) for _, said in table.checks]
+        self.fresh, self.owed, self.going = set(), {}, False
 
     def start(self):
         """Every change works on its own copy, so the steps before it keep the structure they saw."""
         self.checker.schema = self.declarer.schema = self.checker.schema.copy()
 
     def done(self, what, *acts):
-        """Reads every check again, now that the fields it names might be different."""
-        for table in self.schema.tables.values():
-            table.checks = [self.read_again(table, said) for _, said in table.checks]
         return Step(what, self.schema, acts)
 
-    def read_again(self, table, said):
+    def read(self, table, said):
+        """Reads a check with the structure the list ends with."""
         try:
             return Checker(self.schema, {}, said).rule(table, t.Parser(said).expression(), 0)
         except Refused as error:
+            if (table.made, said) in self.places:
+                raise Refused(error.code, error.message, self.places[table.made, said] + (error.at or 0)) from None
             raise Refused(error.code, f"{table.name} has check ({said}), which wouldn't work any more. {error.message}") from None
 
     # Finding things
@@ -286,15 +301,22 @@ class Changer:
                 row[name] = work.moment if f.default is NOW else f.default
             work.owing.added[f.made] = work.owing.change
             work.owing.uniques |= {table.uniques[-1].made} if new.unique else set()     # The field has no other rule yet.
-            work.owing.checks += [(table.made, said) for _, said in rules]
+            work.owing.checks += [(table.made, said) for said in rules]
         return self.done(e.what, act)
 
     def new_check(self, table, value, at):
-        rule = self.checker.rule(table, value, at)
-        if any(rule[0] == other for other, _ in table.checks):
-            raise Refused("bad_rule", f"{table.name} already has check ({rule[1]}).", at)
-        table.checks.append(rule)
-        return rule
+        """Adds a check, and gives its text. It's read when the list ends, so it can name something that isn't there yet."""
+        said = self.checker.said(value)
+        if self.find_check(table, value):
+            raise Refused("bad_rule", f"{table.name} already has check ({said}).", at)
+        table.checks.append((None, said))
+        self.places[table.made, said] = value.at
+        return said
+
+    @staticmethod
+    def find_check(table, value):
+        """The text of the check that says the same as this one, whatever its spaces and brackets."""
+        return next((said for _, said in table.checks if bare(t.Parser(said).expression()) == bare(value)), None)
 
     def drop_column(self, table, e):
         name, f = e.name, self.field(table, e.name, e.at)
@@ -519,9 +541,9 @@ class Changer:
                           "or neither.", at)
 
     def add_check(self, table, e):
-        rule = self.new_check(table, e.value, e.at)
-        self.name_rule(table, e, rule[1])
-        return self.done(e.what, lambda work: work.owing.checks.append((table.made, rule[1])))
+        said = self.new_check(table, e.value, e.at)
+        self.name_rule(table, e, said)
+        return self.done(e.what, lambda work: work.owing.checks.append((table.made, said)))
 
     def drop_constraint(self, table, e):
         if e.name not in table.rule_names:
@@ -547,10 +569,9 @@ class Changer:
         return self.drop_rule(table, found, e)
 
     def drop_check(self, table, e):
-        rule = self.checker.rule(table, e.value, e.at)
-        found = next((said for node, said in table.checks if node == rule[0]), None)
+        found = self.find_check(table, e.value)
         if found is None:
-            raise Refused("unknown_rule", f"{table.name} has no check ({rule[1]}).", e.at)
+            raise Refused("unknown_rule", f"{table.name} has no check ({self.checker.said(e.value)}).", e.at)
         return self.drop_rule(table, found, e)
 
     def add_ends(self, table, e):

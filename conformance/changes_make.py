@@ -11,6 +11,7 @@ from .reference import text as t
 from .reference.database import Database
 from .reference.errors import Refused
 from .shape import Shape, is_change, join
+from .to_sql import shape as bare
 
 # Every kind of change, and whether it looks at the rows that are there. Each has to work at least once and be refused at least
 # once, and one that looks at rows has to be refused because of them.
@@ -165,7 +166,8 @@ class Maker(generate.Maker):
 
     def requested(self):
         """One request, the kinds of its changes, which one got it refused, and the code."""
-        made = self.chance(0.12) and self.pick([self.clash_on_the_way] * 5 + [self.checks_in_turn] + [self.nothing_left] * 2)()
+        plans = [self.clash_on_the_way] * 5 + [self.checks_in_turn] + [self.nothing_left] * 2 + [self.checks_read_later]
+        made = self.chance(0.13) and self.pick(plans)()
         if made:
             return made
         request, kinds, culprit, code, state = (), (), None, None, None
@@ -272,6 +274,28 @@ class Maker(generate.Maker):
                     return new
         checks = broken(self.pick([x for x in tables if x is not table])), broken(table)
         return self.whole((change, *checks)) if change and all(checks) else None
+
+    def checks_read_later(self):
+        """A list with a check that makes no sense on the way. It names a field that comes later, or compares two numbers that both
+        become floats. Sometimes the part that puts it right is missing."""
+        table = self.table()
+        if not table:
+            return None
+        numbers = [w for w, k in table.fields.items() if k[0] == "int"]
+        if len(numbers) > 1 and self.chance(0.5):
+            a, b = self.rng.sample(numbers, 2)
+            rule = t.Compare(0, 0, self.pick(["<", "!=", ">="]), name(a), name(b))
+            there = any(bare(rule) == bare(check) for check in table.checks)
+            steps = [self.edit(table, "type", name=w, value=self.new_field(w, "float", ())) for w in (a, b)]
+            steps = [*([] if there else [self.edit(table, "add check", value=rule)]), *steps]
+        else:
+            word = self.new_field_name(table)
+            f = replace(self.scalar_field(word), optional=True, unique=False)
+            kind = Shape().kind(table, f)
+            rule = self.edit(table, "add check", value=self.simple_rule(word, kind))
+            back = self.edit(table, "drop check", value=rule.edits[0].value)
+            steps = [rule, self.pick([back, *[self.edit(table, "add column", value=f)] * 3])]
+        return self.whole(steps[:-1] if self.chance(0.2) else steps, codes=("unknown_field", "type_mismatch"))
 
     def nothing_left(self):
         """A list that takes a table's last field or an enum's last choice, and then mostly puts something right: a new one, or the

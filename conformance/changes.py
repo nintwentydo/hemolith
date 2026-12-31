@@ -127,7 +127,7 @@ class Checks(generate.Checks):
                         raise Different(f"{where} it changes {changed} rows, not {one.changed}.")
                 elif last.code is None and one.code not in ("converted_twice", "table_in_use"):
                     raise Different(f"{where} each one works, and together they give {one.code}.")
-                elif one.code is None and last.code not in RUNNING | {"table_in_use"} and not (last.code == "bad_rule" and takes_away(part)):
+                elif one.code is None and last.code not in RUNNING and not can_come_right(part, last.code):
                     raise Different(f"{where} one of them gives {last.code}, and together they work.")
             if one.code is None:
                 for tree in filter(is_change, request):
@@ -194,9 +194,12 @@ class Checks(generate.Checks):
         return Outcome()
 
 
-def takes_away(change):
-    """Whether a change can take a table's only field or an enum's only choice. In a longer list, another one can come after it."""
-    return isinstance(change, s.Alter) and change.edits[0].what in ("drop column", "drop value") or isinstance(change, s.AlterType) and change.edit.what == "drop value"
+def can_come_right(change, code):
+    """Whether a longer list can put right what a change is refused for by itself. It can drop a table that others point at, or take
+    the last field or choice, if more comes after that. And its checks only have to make sense at the end."""
+    what = change.edits[0].what if isinstance(change, s.Alter) else change.edit.what if isinstance(change, s.AlterType) else type(change).__name__
+    return what in {"table_in_use": ("DropTable",), "bad_rule": ("drop column", "drop value")}.get(code, ()) or \
+        code in ("unknown_field", "type_mismatch", "bad_value") and what in ("add check", "add column", "type", "Create", "add value", "drop value", "rename value")
 
 
 def cuts(case):
