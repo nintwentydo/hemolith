@@ -500,6 +500,7 @@ test "a login that may only do one thing with a table still knows that it's ther
 /// A login that can use every table but one. Nothing's hidden from one that can change the structure, so it can't.
 priv fn sees_all_but(table: u32, need: Need) -> bool { !(need.action is .Structure) && need.table != table }
 
+@derive(Copy)
 priv enum Scarce { Work, Memory }
 
 /// How a request ends with little work left, or with little memory.
