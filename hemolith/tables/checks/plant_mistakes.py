@@ -199,6 +199,8 @@ MISTAKES = [
      "        .Expired => fail .WriteExpired,\n", "        .Expired => {},\n"),
     ("a write whose ID got too old while it ran failed because of the storage", "replies.blood",
      "        .Expired => fail .WriteExpired,\n", "        .Expired => fail refused(\"write_expired\", 0),\n"),
+    ("a write that's told its ID is no good as it finishes hears that for good", "../run/run.blood",
+     "if e.kind is .BadWriteId | .WriteExpired {", "if e.kind is .WriteExpired {"),
     ("a refusal replaces a reply that's there", "replies.blood",
      "        if earlier is .New { save_one_reply(m, mut d, r, now)? }", "        save_one_reply(m, mut d, r, now)?"),
     ("a reply isn't in the log", "finish.blood",

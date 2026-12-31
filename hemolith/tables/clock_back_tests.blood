@@ -136,3 +136,21 @@ test "clock: a write whose ID gets too old while it runs hears what a late one d
         check_all_is_well(mut s)?
     }
 }
+
+test "clock: a write that's told its ID is no good, because the clock was wrong for a moment, can be sent again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { At(100 * HOUR) } { create("/db", small())? }
+        let db = provide { At(100 * HOUR) } { open("/db", small())? }
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        assert say_late(mut s, write_key(100, 1, 1), "create table T (n int unique)", 100 * HOUR, 100 * HOUR)? == "changed 0"
+        let (write, add) = (write_key(110, 1, 1), "insert into T set n = 1")
+        // At 85 the ID is from more than a day ahead. The clock is right again as soon as the write is refused.
+        assert say_late(mut s, write, add, 100 * HOUR, 85 * HOUR)? == "bad_write_id, false"
+        assert standing(mut s, 100 * HOUR, write)? == .New
+        assert say_late(mut s, write, add, 100 * HOUR, 100 * HOUR)? == "changed 1"
+        assert say_late(mut s, write, add, 100 * HOUR, 85 * HOUR)? == "changed 1"
+        check_all_is_well(mut s)?
+    }
+}

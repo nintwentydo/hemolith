@@ -362,6 +362,30 @@ test "a write whose ID gets too old while it runs hears what a late one does, an
     }
 }
 
+test "a write that's told its ID is no good, because the clock was wrong for a moment, can be sent again" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let key = WriteKey { id: write_id(110, 1), fingerprint: [1; 32] }
+        let request = hemolith.query.parse("insert into Shop set name = 'East'")?
+        let known = Structure.unknown()
+        let q = Question { request, text: "insert into Shop set name = 'East'", params: Params.new(), now: 0, limits: PLENTY }
+        set_hour(store, 100)
+        let before = saved_rows(store, ["Shop"])?
+        // At 85 the ID is from more than a day ahead. The clock is right again as soon as the write is refused.
+        for (hour, wanted) in [(85i64, "bad_write_id, false"), (100, "changed 1"), (100, "changed 1")] {
+            let bytes = provide { Tables.InMemory(store) } {
+                change_request_once(q, key, mut known, anything) { result => {
+                    set_hour(store, if result.is_ok() { hour } else { 100 })
+                    code_and_mark(result)
+                } }?
+            }
+            assert std.text.from_utf8_lossy(bytes) == wanted
+            assert (saved_rows(store, ["Shop"])? == before) == (hour == 85)
+        }
+    }
+}
+
 /// Everything the storage can refuse with, whether or not the call it comes from ever should.
 priv fn every_failure() -> Vec<ChangeError> {
     let (one, two) = (uid(1), uid(2))

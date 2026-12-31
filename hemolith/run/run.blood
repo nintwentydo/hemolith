@@ -79,7 +79,8 @@ priv const MOST_TRIES: u64 = 5
 ///
 /// Every refusal is saved, even one from the check, because of `may`, or for going past `limits.work`,
 /// `limits.memory` or `limits.rows`. If it weren't, two copies of a write could be told "no" and "yes". Once one
-/// is saved, the app needs a new ID to try again, even if someone has raised the limit since.
+/// is saved, the app needs a new ID to try again, even if someone has raised the limit since. A refusal that's
+/// only about the time in the ID isn't saved, because that can be the clock's fault.
 ///
 /// So whether a limit is passed can only depend on the request, the data and the limit. Give limits that are
 /// settings, never what the server can spare just then.
@@ -180,8 +181,9 @@ priv fn change_once(ready: Ready, limits: Limits, stop: Option<view std.sync.Ato
     match (try run_and_keep(ready, limits, stop, key, encode)) {
         .Ok(bytes) => bytes,
         .Err(e) => {
-            // The ID got too old since `earlier` looked. That's a reply, but it can't be kept.
-            if e.kind is .WriteExpired {
+            // The clock has moved since `earlier` looked, and the ID isn't any good by it. That's a reply, but it can't be
+            // kept. The clock can be right again by the time that's saved, and then every repeat would hear it.
+            if e.kind is .BadWriteId | .WriteExpired {
                 give_up(true)?
                 return encode(.Err(e))
             }
