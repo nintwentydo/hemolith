@@ -949,6 +949,15 @@ alter table Item drop column id with data
 --- ask
 alter table Item alter column id type int
 --- refuse id_fixed
+--- ask
+alter table Item alter column id add value 'a'
+--- refuse id_fixed
+--- ask
+alter table Item alter column id rename value 'a' to 'b'
+--- refuse id_fixed
+--- ask
+alter table Item alter column id drop value 'a'
+--- refuse id_fixed
 
 # Numbers that change type
 
