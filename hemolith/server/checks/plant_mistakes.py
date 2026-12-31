@@ -186,6 +186,7 @@ MISTAKES = [
     ("a request's own line comes before the note that it has ended", S + "stuck.blood", "    end(p)\n    write_log(log, mut line, number, took_ns, o)\n", "    write_log(log, mut line, number, took_ns, o)\n    end(p)\n", BLOOD_STUCK),
     ("a request that's still arriving is called stuck", S + "stuck.blood", "started + std.num.max(s.head_time_ms, s.request_time_ms) * MS + ", "started + ", BLOOD_STUCK),
     ("there's a line at every look", S + "stuck.blood", "    said.next = look.now + said.pause\n", "", BLOOD_STUCK),
+    ("there's a line at every look while the server stops", S + "stuck.blood", "    said.next = look.now + said.pause\n", "", attack("stopping while things hang")),
     ("the pause between two lines doesn't grow", S + "stuck.blood", "    said.pause = std.num.min(said.pause * 2, LONGEST_PAUSE_NS)\n", "", BLOOD_STUCK),
     ("the pause between two lines grows for ever", S + "stuck.blood", "std.num.min(said.pause * 2, LONGEST_PAUSE_NS)", "said.pause * 2", BLOOD_STUCK),
     ("the time limit of an earlier request stays", S + "stuck.blood", "        p.until.store(0, .Release)\n", "", BLOOD_STUCK),

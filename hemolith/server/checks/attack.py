@@ -1924,7 +1924,7 @@ def late_threads(server, ann):
             s = connect(server.port)
             s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             expect(b'"up"' in read_to(s, b'"up"'), "no answer about health")
-            (thread,) = soon("no thread has the connection", lambda: new if len(new := with_one() - before) == 1 else None, 5)
+            (thread,) = soon("no thread has the connection", lambda: new if len(new := with_one() - before - set(held)) == 1 else None, 5)
             held[thread] = s
         # Three of them get one very busy processor, where everything else goes first.
         for thread in list(held)[:3] if not kept_waiting else []:
@@ -2354,7 +2354,7 @@ class Hanging:
     """Has things hang in the server, and notes each line about that with when it came."""
 
     def __init__(self, server):
-        self.server, self.lines, self.got, self.threads, self.planned = server, [], {}, [], 0
+        self.server, self.lines, self.got, self.threads, self.planned = server, [], {}, [], None
         self.started = time.monotonic()
 
     def now(self):
@@ -2393,11 +2393,14 @@ class Hanging:
             self.file(place, "go").touch()
 
     def watch(self, until, lines=0):
-        """Looks at the log until then, or a bit longer if the machine stood still or there aren't as many lines yet."""
-        begun, self.planned = self.now(), until
+        """Looks at the log until then, or a bit longer if the machine stood still or there aren't as many lines yet.
+
+        With each line goes when somebody meant to stop looking for it. What's there at the first look came after the end of the watch before."""
+        begun, planned = self.now(), self.planned or until
         while (now := self.now() - self.frozen(begun)) < until or len(self.lines) < lines and now < until + 8:
             found = re.findall(r"^((?:Request \d+ |Upkeep has been ).*)$", self.server.log(), re.M)
-            self.lines += [(self.now(), self.frozen(0), line) for line in found[len(self.lines):]]
+            self.lines += [(self.now(), self.frozen(0), line, planned) for line in found[len(self.lines):]]
+            planned = self.planned = until
             time.sleep(0.02)
 
     def check(self, *wanted):
@@ -2412,16 +2415,16 @@ class Hanging:
             least = [int(n) for n in re.findall(r"\((\d+)\)", want)]
             pattern = re.sub(r"\\\(\d+\\\)", r"(\\d+)", re.escape(want))
             here = []
-            for at, frozen, line in left:
+            for at, frozen, line, planned in left:
                 if found := re.fullmatch(pattern + LATE, line):
                     *numbers, late = (int(n or 0) for n in found.groups())
                     more = frozen + late
                     if first + after <= at <= last + after + 5 + more and all(n - (last - first) <= m <= n + 4 + more for n, m in zip(least, numbers)):
-                        here.append((at, frozen, line))
+                        here.append((at, frozen, line, planned))
             expect(here, f"no line like {want!r} {after} s after something between {first:.1f} and {last:.1f} s. These came: {self.lines}")
             left.remove(here[0])
         # One that came after the planned end can be the next reminder, if this script stood still and so looked for longer.
-        left = [line for line in left if line[0] <= self.planned]
+        left = [(at, frozen, line) for at, frozen, line, planned in left if at <= planned]
         expect(not left, f"these lines shouldn't be there: {left}")
 
     def finish(self):
