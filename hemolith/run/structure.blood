@@ -21,6 +21,15 @@ priv const EFFORT_PER_TABLE: u64 = 200
 /// The same for a field, an index, a rule or a choice of an enum type.
 priv const EFFORT_PER_FIELD: u64 = 50
 
+/// Counts making an enum type, which compares each choice with all the ones before it. A request can have about
+/// 12,000 of them in one go, and `add value` takes more later.
+priv fn count_choices(mut c: Checker, choices: u64, at: hemolith.query.Span) fails { Stop } { take_effort(mut c, choices.saturating_mul(choices) / 8, at)? }
+
+/// The same for a field whose type lists its own choices.
+priv fn count_own_choices(mut c: Checker, kind: hemolith.query.ValueType, at: hemolith.query.Span) fails { Stop } {
+    if kind is .Enum(values) { count_choices(mut c, values.len(), at)? }
+}
+
 /// What copying the whole structure counts as. A request can change it thousands of times, and each change makes
 /// a copy that lasts until the request is done.
 priv fn copy_effort(s: hemolith.schema.Schema) -> u64 {
@@ -163,6 +172,7 @@ priv fn ask(mut c: Checker, q: Asked, mut a: Asking, s: hemolith.query.Statement
         .DropIndex(.Named(name)) => add(mut a, .DropIndex(.Named(name.text.clone())), name.span),
         .DropIndex(.On { table, fields }) => add(mut a, .DropIndex(.On { table: table.text.clone(), fields: index_fields(fields) }), table.span),
         .CreateType { name, values } => {
+            count_choices(mut c, values.len(), name.span)?
             let choices: Vec<str> = [v.text.clone() for v in values]
             add(mut a, .CreateType { name: name.text.clone(), choices }, name.span)
         },
@@ -236,6 +246,7 @@ priv fn new_ends(e: hemolith.query.Ends) -> hemolith.schema.NewEnds {
 }
 
 priv fn new_field(mut c: Checker, q: Asked, f: hemolith.query.Field) -> hemolith.schema.NewField fails { Stop } {
+    if f.kind is .Value(v) { count_own_choices(mut c, v, f.name.span)? }
     let kind = new_kind(f.kind)
     let default: Option<hemolith.schema.NewDefault> = if f.default is .Some(value) { .Some(new_default(mut c, q, f.name.text, value, plain_kind(kind))?) } else { .None }
     let (on_delete, inverse): (hemolith.schema.OnDelete, Option<str>) = match f.kind {
@@ -369,6 +380,7 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
         },
         .RenameColumn { from, to } => add(mut a, .RenameField { table: t, field: from.text.clone(), to: to.text.clone() }, from.span),
         .SetType { column, kind } => {
+            if kind is .Value(v) { count_own_choices(mut c, v, column.span)? }
             let new: hemolith.schema.NewType = match kind {
                 .Value(v) => value_kind(v),
                 .References(tables) => .Reference([x.text.clone() for x in tables]),

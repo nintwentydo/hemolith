@@ -510,7 +510,7 @@ priv fn checking_effort(store: MemoryStore, text: str, params: Params) -> (u64, 
 test "every copy of a long value counts while a request is checked" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let long: u64 = 60_000
-        let store = store_with("create table T (n int check (n > 0), a text default '${"z".repeat(long)}', b text default '${"y".repeat(long)}'); create table A (x text)")?
+        let store = store_with("create table T (n int check (n > 0), a text default '${"z".repeat(long)}', b text default '${"y".repeat(long)}'); create table A (x text); create table E (k enum ('c0'))")?
         defer MemoryStore.release(move store)
         let flips = std.text.join(["alter table A rename to B; select n from T; alter table B rename to A; select n from T" for _ in 0..5u64], "; ")
         let (effort, plan) = checking_effort(store, "$flips; insert into A set x = 'ok'", Params.new())?
@@ -534,6 +534,13 @@ test "every copy of a long value counts while a request is checked" {
         let (once, _) = checking_effort(kinds, "select k from T where k = 'c5'", Params.new())?
         let (often, _) = checking_effort(kinds, "select k from T where k = 'c5'${" or k = 'c5'".repeat(9)}", Params.new())?
         assert often - once >= 9 * 1_600 / CHOICES_PER_EFFORT
+        // Making a type compares its choices with each other, however it's written.
+        let many = std.text.join(["'c$i'" for i in 0..800u64], ", ")
+        for text in ["create type K as enum ($many)", "create table K (k enum ($many))", "alter table A add column k enum ($many) optional", "alter table E alter column k type enum ($many)"] {
+            let (effort, _) = checking_effort(store, text, Params.new())?
+            if effort < 800 * 800 / 8 { dbg("${text[..30]}: $effort") }
+            assert effort >= 800 * 800 / 8
+        }
         // So the places of all of them fit in 32 bits, whatever a request holds.
         assert MOST_EFFORT * (BYTES_PER_EFFORT + 1) < MOST_HELD_BYTES
     }
