@@ -346,8 +346,12 @@ priv struct StructureStep {
     priv places: Vec<hemolith.query.Span>,
 }
 
-/// Something that would be lost. It's only refused if there's anything in the table.
-priv struct Unsaid { priv table: u32, priv what: str, priv at: hemolith.query.Span }
+/// Something that would be lost. It's only refused if there's anything there. With no `field`, it's every row of the table.
+priv struct Unsaid { priv table: u32, priv field: Option<SavedField>, priv what: str, priv at: hemolith.query.Span }
+
+/// `older_have` says whether rows that are older than the field have a value for it.
+@derive(Copy)
+priv struct SavedField { priv slot: u16, priv older_have: bool }
 
 priv fn new_plan() -> Plan {
     Plan { nodes: [], lists: [], fields: [], constants: new_held(CONSTANTS), smalls: [], loops: [], ways: [], totals: [], searches: [], scores: [], nears: [], tables: [] }

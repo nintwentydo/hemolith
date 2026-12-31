@@ -262,30 +262,31 @@ priv fn change_once_as(ready: Ready, limits: Limits, stop: Option<view std.sync.
 
 /// Runs every step, makes the answer, then saves the changes. Whoever calls it has to undo if it fails.
 priv fn run_and_save<T>(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, encode: (move Done) -> Option<T>, allowed: Allowed, mut is_short: bool) -> T needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
-    let done = run_to_end(ready, limits, stop, allowed, mut is_short)?
+    let (done, first_new) = run_to_end(ready, limits, stop, allowed, mut is_short)?
     let .Some(reply) = encode(move done) else { fail was_stopped() }
     // It waits for whatever this request read, too, even if nothing changed.
-    save(ready, .None, Cutoff { until: limits.until, stop })?
+    save(ready, first_new, .None, Cutoff { until: limits.until, stop })?
     move reply
 }
 
 /// [[run_and_save]] for a write that has an ID. Its reply is saved together with its changes.
 priv fn run_and_keep(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, write: WriteKey, encode: Result<Done, Error> -> Vec<u8>, allowed: Allowed, mut is_short: bool) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
-    let done = run_to_end(ready, limits, stop, allowed, mut is_short)?
+    let (done, first_new) = run_to_end(ready, limits, stop, allowed, mut is_short)?
     let bytes = encode(.Ok(move done))
     if bytes.len() > MAX_REPLY_BYTES {
         fail refusal(.ReplyTooLong, .None, "The answer to a write with an ID can't be longer than 1 MiB, and this one is. Nothing was changed. Read the rows in a request of their own.")
     }
-    save(ready, .Some(SavedReply { write, reply: bytes.clone() }), Cutoff { until: limits.until, stop })?
+    save(ready, first_new, .Some(SavedReply { write, reply: bytes.clone() }), Cutoff { until: limits.until, stop })?
     bytes
 }
 
-priv fn run_to_end(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, allowed: Allowed, mut is_short: bool) -> Done needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
+/// Runs every step. It gives [[Runner.first_new]] as well, for what a refusal says.
+priv fn run_to_end(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, allowed: Allowed, mut is_short: bool) -> (Done, std.Map<u32, u64>) needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
     let r = new_runner(ready, limits, stop)?
     r.allowed = allowed
     let ran = try run_steps(ready, mut r, limits)
     match move ran {
-        .Ok(done) => move done,
+        .Ok(done) => (move done, std.mem.replace(mut r.first_new, std.Map.new())),
         .Err(_) => {
             is_short = ran_short(r)
             fail reason(move r)
@@ -293,9 +294,9 @@ priv fn run_to_end(ready: Ready, limits: Limits, stop: Option<view std.sync.Atom
     }
 }
 
-priv fn save(ready: Ready, reply: Option<SavedReply>, cutoff: Cutoff) needs { Changes, std.sys.Clock } fails { Error } {
+priv fn save(ready: Ready, first_new: std.Map<u32, u64>, reply: Option<SavedReply>, cutoff: Cutoff) needs { Changes, std.sys.Clock } fails { Error } {
     last_look(cutoff)?
-    Changes.finish(reply, cutoff) catch { e => fail change_error(e, ready.schema(), ready.unseen, NOWHERE) }
+    Changes.finish(reply, cutoff) catch { e => fail save_refused(e, ready.schema(), ready.unseen, first_new) }
 }
 
 /// The last chance to give up. After this, the save wins.

@@ -350,6 +350,12 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
         r?
     }
 
+    fn refused_rows(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_find(s, table, ids, mut batch) }
+        r?
+    }
+
     fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
         let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_keep_refusal(mut s, reply) }

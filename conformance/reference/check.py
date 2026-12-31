@@ -17,6 +17,13 @@ from .values import (ANY_DECIMAL, BOOLEAN, FLOAT, ID, INT, MOST_DIGITS, MOST_PLA
                      read_text_as, read_vector, shorten, to_float)
 
 
+MOST_LISTS = 32     # how many lists can be inside each other
+
+
+def lists_deep(type):
+    return 1 + max(map(lists_deep, type.items), default=0) if type.name == "list" else 0
+
+
 # What a request means
 
 @dataclass(frozen=True)
@@ -778,6 +785,8 @@ class Checker:
             if tree.how:
                 self.selected_only(order, args)
             type = Type("list", items=tuple(a.type for a in args))
+            if lists_deep(type) > MOST_LISTS:
+                raise Refused("too_deep", f"This puts lists more than {MOST_LISTS} deep, one inside another.", at)
         elif not args:
             type = INT
         else:

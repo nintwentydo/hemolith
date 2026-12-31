@@ -10,7 +10,7 @@ priv fn run_one(o: RunOptions) -> u8
     let query = find_request(o)?
     let ask = hemolith.client.Ask { query, parameters: read_parameters(o)?, write_id: read_write_id(o.write_id)?, time_limit_ms: .Some(read_time_limit(o.connection)?) }
     if ask.write_id.is_some() && !o.structure && hemolith.client.only_reads(ask.query) { fail usage("--write-id is for a write, and this request only reads.") }
-    let db = connect(o.connection)?
+    let db = connect_for_queries(o.connection)?
     defer hemolith.client.Client.close(move db)
     let lost: Option<Lost> = .None
     send(db, ask, o.structure, o.connection, if ask.write_id.is_some() { .CommandWithId } else { .Command }, mut lost)
@@ -34,7 +34,7 @@ priv fn send(db: hemolith.client.Client, ask: hemolith.client.Ask, structure: bo
         // library says so.
         let named = ask.clone()
         if ask.write_id.is_none() && (try std.Uuid.v7()) is .Ok(id) { named.write_id = .Some(id); named.write_id_is_new = true }
-        let ended = send_watched(db, named, structure, o, source)
+        let ended = send_watched(db, .Write { ask: named, structure, connection: o.clone() }, source)
         lost = ended.lost
         return ended.code
     }

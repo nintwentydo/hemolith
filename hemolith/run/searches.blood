@@ -60,11 +60,11 @@ priv fn searched_field(mut c: Checker, q: Asked, of: hemolith.query.SearchKind, 
             let one = one_row(mut c, q, rows, at)?
             follow(mut c, q, .Value(move one), q.request.path(rest), 0)?
         },
-        _ => fail refuse(mut c, .TypeMismatch, at, "The first part of ${of.name()} has to be $wanted, and '${said(q, at)}' isn't a field."),
+        _ => fail refuse(mut c, .TypeMismatch, at, "The first part of ${of.name()} has to be $wanted, and ${quoted(q, at)} isn't a field."),
     }
     let f = match move named {
         .Value(found) => move found,
-        .Rows(_) => fail refuse(mut c, .TypeMismatch, at, "The first part of ${of.name()} has to be $wanted, and '${said(q, at)}' can be many rows."),
+        .Rows(_) => fail refuse(mut c, .TypeMismatch, at, "The first part of ${of.name()} has to be $wanted, and ${quoted(q, at)} can be many rows."),
     }
     let number: Option<u32> = match c.plan.nodes[f.node.to_u64()].op {
         .Own { field, .. } | .Through { field, .. } => .Some(field),
@@ -72,7 +72,7 @@ priv fn searched_field(mut c: Checker, q: Asked, of: hemolith.query.SearchKind, 
     }
     let is_right = if of is .Distance { f.kind is .Vector(_) } else { f.kind is .Text }
     if is_right { if number is .Some(n) { return (f, n) } }
-    fail refuse(mut c, .TypeMismatch, at, "The first part of ${of.name()} has to be $wanted, and '${said(q, at)}' is ${a_type(q, f)}.")
+    fail refuse(mut c, .TypeMismatch, at, "The first part of ${of.name()} has to be $wanted, and ${quoted(q, at)} is ${a_type(q, f)}.")
 }
 
 /// The number of the text index that a field has.
@@ -84,7 +84,7 @@ priv fn text_index_of(mut c: Checker, q: Asked, field: u32, at: hemolith.query.S
             fail refuse(mut c, .NoTextIndex, at, "${t.name}.${f.name} has no text index, so nothing can search it. Make one with create text index on ${t.name} (${f.name}).")
         }
     }
-    fail refuse(mut c, .NoTextIndex, at, "'${said(q, at)}' has no text index, so nothing can search it.")
+    fail refuse(mut c, .NoTextIndex, at, "${quoted(q, at)} has no text index, so nothing can search it.")
 }
 
 /// Notes the words to look for, without splitting them yet.
@@ -101,7 +101,7 @@ priv fn searched_words(mut c: Checker, q: Asked, of: hemolith.query.SearchKind, 
         _ => {},
     }
     let f = expression(mut c, q, id)?
-    fail refuse(mut c, .TypeMismatch, at, "The second part of ${of.name()} is text in quotes or a text parameter, and '${said(q, at)}' ${what_else(q, f)}.")
+    fail refuse(mut c, .TypeMismatch, at, "The second part of ${of.name()} is text in quotes or a text parameter, and ${quoted(q, at)} ${what_else(q, f)}.")
 }
 
 /// Why something can't be the second part of a search.
@@ -109,7 +109,7 @@ priv fn what_else(q: Asked, f: Found) -> str { if f.soft is .No { "is worked out
 
 @cold
 priv fn no_words_sent(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop {
-    refuse(mut c, .NoWords, at, "'${said(q, at)}' is missing, so there are no words to look for.")
+    refuse(mut c, .NoWords, at, "${quoted(q, at)} is missing, so there are no words to look for.")
 }
 
 /// Every place in a request that looks something up in one of these lists goes through this.
@@ -270,7 +270,7 @@ priv fn vector_of_value(mut c: Checker, q: Asked, v: hemolith.value.Value, lengt
 
 @cold
 priv fn bad_vector(mut c: Checker, q: Asked, at: hemolith.query.Span, length: u32, why: str) -> Stop {
-    refuse(mut c, .BadValue, at, "'${said(q, at)}' isn't a vector($length). $why")
+    refuse(mut c, .BadValue, at, "${quoted(q, at)} isn't a vector($length). $why")
 }
 
 priv fn near_vector(mut c: Checker, q: Asked, id: hemolith.query.ExprId, field: u32, length: u32) -> u32 needs { std.sys.Clock } fails { Stop } {
@@ -287,11 +287,11 @@ priv fn near_vector(mut c: Checker, q: Asked, id: hemolith.query.ExprId, field: 
             c.plan.nears.push(PlanNear { given: id, length, measure, numbers, query: .None })
             return c.plan.nears.len().to_u32() - 1
         },
-        .Missing => fail refuse(mut c, .BadValue, at, "'${said(q, at)}' is missing, so there's nothing to measure the distance to."),
+        .Missing => fail refuse(mut c, .BadValue, at, "${quoted(q, at)} is missing, so there's nothing to measure the distance to."),
         .Other => {},
     }
     let f = expression(mut c, q, id)?
-    fail refuse(mut c, .TypeMismatch, at, "The second part of distance is a list of $length numbers, in quotes or a parameter, and '${said(q, at)}' ${what_else(q, f)}.")
+    fail refuse(mut c, .TypeMismatch, at, "The second part of distance is a list of $length numbers, in quotes or a parameter, and ${quoted(q, at)} ${what_else(q, f)}.")
 }
 
 /// Which of the values that were sent this is, if it's one.
@@ -323,7 +323,7 @@ priv fn vector_for(mut c: Checker, q: Asked, id: hemolith.query.ExprId, length: 
     if !f.is_route && f.kind is .Null { return f.node }
     if !f.is_route && f.kind == Type.Vector(length) { return f.node }
     plain(mut c, q, f, place)?
-    fail refuse(mut c, .TypeMismatch, at, "$place is a vector($length), and '${said(q, at)}' is ${a_type(q, f)}.")
+    fail refuse(mut c, .TypeMismatch, at, "$place is a vector($length), and ${quoted(q, at)} is ${a_type(q, f)}.")
 }
 
 /// Keeps a vector with the plan, in the form that rows have it in.

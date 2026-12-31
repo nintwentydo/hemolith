@@ -49,6 +49,10 @@ If you want to keep the check apart from the run, use `check`, then `read` or `c
 - **A hidden table looks like one that doesn't exist.** The code and the words are the
   same, so an error can't tell a login what it isn't allowed to know.
   A request is only checked as its own login sees it, so a refusal takes as long either way.
+  A hidden table's name and rows never count towards the limits, because a request right at
+  the edge of one would give them away.
+- **A login that can change a table can find out how long its rows are**, even if it can't
+  read them. Rows count towards the limits, and one that gets too long is refused.
 - **A plan never changes an answer.** `check_plainly` makes a request that looks at
   every row and takes no shortcuts. Its answers are the same, in the order that the
   request asks for. Rows that tie can come in any order, unless they tie on a score or

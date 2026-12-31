@@ -523,3 +523,28 @@ test "shortcuts: a text index never gets a request refused" {
         }
     }
 }
+
+/// Dropping a column looks for data in it, with the work that's left. If a shortcut before it used that up, the change has to start over too.
+test "shortcuts: what one costs never keeps a column that can go" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Post (a int, b int, at int, score int, tag int optional); create index on Post (at desc); create index on Post (a); create index on Post (b, at)"]
+        for i in 0..300u64 { parts.push("insert into Post set a = ${i % 100}, b = 1, at = ${i * 7 % 300}, score = ${i % 10}") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        let text = "select at from Post where a = 1 and b = 1 and score = 77 order by at, score limit 2; alter table Post drop column tag"
+        let least: Option<u64> = .None
+        for step in 0..60u64 {
+            let work = step * 20
+            let said = limited(store, text, Limits { work, ..PLENTY })
+            if said.starts_with("changed") {
+                if least is .None { least = .Some(work) }
+                assert say(store, "alter table Post add column tag int optional", Params.new(), anything).starts_with("changed")
+            } else if least is .Some(enough) {
+                dbg("$enough is enough, but $work isn't: $said")
+                assert false
+            }
+        }
+        // It has to look at each row, and the shortcut never pays here.
+        assert least is .Some(enough) && enough > 300 && enough < 600
+    }
+}

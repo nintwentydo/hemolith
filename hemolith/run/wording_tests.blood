@@ -1,0 +1,373 @@
+/// What refusals say. The words can change. These check the ones that would mislead someone if they were wrong.
+namespace hemolith.run
+
+/// Sends each request to its own copy of a store, and checks everything it's told.
+priv fn each_says(setup: str, wanted: Vec<(str, str)>) needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let all_right = true
+    for (text, words) in wanted {
+        let store = store_with(setup)?
+        let said = say(store, text, Params.new(), anything)
+        MemoryStore.release(move store)
+        if !said.contains(words) {
+            dbg("$text\n  said:   $said\n  wanted: $words")
+            all_right = false
+        }
+    }
+    assert all_right
+}
+
+test "a refusal says how to write a value once, and only what would work" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        each_says(TWO_TABLES, [
+            ("select name from Person where at = 'soon'", ": 'soon' isn't a timestamp. Write a timestamp as a date, a T, a time with its seconds, and a time zone, like 2026-12-31T09:30:00Z or 2026-12-31T09:30:00+11:00. There can be up to 6 digits after a point. []"),
+            ("select name from Person where day = 'soon'", ": 'soon' isn't a date. Write a date as a year, a month and a day, like 2026-12-31. []"),
+            ("select name from Person where day = '2026-02-30'", ": '2026-02-30' isn't a date. There's no such date or time, or it's outside the years 1 to 9999. Times stop at 23:59:59.999999, and time zones are at most 15:59 from UTC. []"),
+            ("update Person set extra = '{' where true", ": '{' isn't json. This isn't valid JSON. Write one like '{\"a\": 1}'. []"),
+            // Hemolith doesn't round, so it can't say to ask for that.
+            ("create table T (d decimal(2) default 1.255)", "bad_default at 13..14: The default for T.d doesn't fit. Hemolith doesn't round, so write it with no more than 2 decimal places. []"),
+            ("create table T (d decimal(1) default 1.25)", "so write it with no more than 1 decimal place. []"),
+            ("alter table Chat alter column rate set default 0.05", "so write it with no more than 1 decimal place. []"),
+        ])?
+    }
+}
+
+test "something too long is refused with the most there can be" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (a text, b text optional)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("long", .Text("x".repeat(600_000)))
+        let said = say(store, "insert into T set a = $$long, b = $$long", params, anything)
+        assert said.ends_with(": This row doesn't fit in T. It's too long. One value can have up to 1048576 bytes, and a whole row up to 1114112 as it's stored. []")
+        params.set("long", .Text("x".repeat(1_048_577)))
+        let alone = say(store, "insert into T set a = $$long", params, anything)
+        if !alone.contains("1048576 bytes") { dbg(alone.clone()) }
+        assert alone.starts_with("bad_value ") && alone.contains("One value can have up to 1048576 bytes")
+    }
+}
+
+test "text in a refusal has one pair of quotes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let long = "'${"a".repeat(80)}'"
+        each_says(TWO_TABLES, [
+            ("select name from Person where 'a' = true", "Can't compare 'a', which is text, with 'true', which is a boolean. []"),
+            ("select name from Person where 'it''s' = true", "Can't compare 'it''s', which is text, with"),
+            ("select name from Person where '' = true", "Can't compare '', which is text, with"),
+            ("select name from Person where $long = true", "Can't compare '${"a".repeat(59)}…', which is text, with"),
+            // A doubled quote isn't cut in half, and a longer expression isn't taken for the text it starts with.
+            ("select name from Person where '${"a".repeat(58)}''s' = true", "Can't compare '${"a".repeat(58)}…', which is text, with"),
+            ("select name from Person where '${"a".repeat(57)}''s' = true", "Can't compare '${"a".repeat(57)}''…', which is text, with"),
+            ("select name from Person where ($long = 'b') = 'c'", "Can't compare ''${"a".repeat(59)}…', which is a boolean, with"),
+            ("select name from Person where name = true", "Can't compare 'name', which is text, with 'true', which is a boolean. []"),
+            ("select name from Person where ('a' = 'b') = 'c'", "Can't compare ''a' = 'b'', which is a boolean, with"),
+        ])?
+    }
+}
+
+test "a route that can't carry on says where its links go" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        each_says("create table Inspector (name text); create table Shipment (n int); create table Inspection (by references Inspector, of references Shipment, from by to of)", [
+            ("select hops from paths(Inspection, 3)", ": Inspection goes from Inspector to Shipment, so a route can't carry on after one step. Use paths(Inspection, 1). []"),
+        ])?
+    }
+}
+
+test "an average that never ends says what to do instead" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let instead = "This average needs more digits than a decimal has, and Hemolith doesn't round. Ask for the sum and the count of those values, and divide in your app. []"
+        each_says("create table T (g int); create table Kid (n int, of references T inverse kids);
+            insert into T set g = 1; insert into Kid set n = 1, of = one(T); insert into Kid set n = 1, of = one(T); insert into Kid set n = 2, of = one(T)", [
+            ("select avg(n) as x from Kid", instead.clone()),
+            ("select of.g as g, avg(n) as x from Kid group by of.g", instead.clone()),
+            ("select avg(n from kids) as x from T", instead),
+            // It's the division that never ends here, and there's no count to ask for.
+            ("select g / 3 as x from T", "The exact result needs more digits than a decimal has, and Hemolith doesn't round. []"),
+            ("select sum(n) / count(*) as x from Kid", "The exact result needs more digits than a decimal has, and Hemolith doesn't round. []"),
+        ])?
+    }
+}
+
+test "a name that a reference is waiting for says so" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let pin = "create table Pin (n int, city references City)"
+        let waits = "Pin.city points to a new table called City, so nothing else can take the name before that table is made. []"
+        each_says(TWO_TABLES, [
+            ("$pin; alter table Chat rename to City; create table City (n int)", waits.clone()),
+            ("$pin; select n from Pin; alter table Chat rename to City; create table City (n int)", waits.clone()),
+            ("$pin; select n from Pin; create type City as enum ('a'); create table City (n int)", waits),
+            ("$pin; alter table Pin rename to Tack, rename column city to town; alter table Chat rename to City; create table City (n int)", "Tack.town points to a new table called City"),
+            ("alter table Chat rename to Person", ": There's already a table or enum type called Person. []"),
+            ("create type Mood as enum ('a'); create table Mood (n int)", ": There's already a table or enum type called Mood. []"),
+            ("create table Mood (n int); create type Mood as enum ('a')", ": There's already a table or enum type called Mood. []"),
+        ])?
+    }
+}
+
+/// `depth` lists inside each other, on a table whose rows have others of the same table under them.
+priv fn lists_in_lists(depth: u64, innermost: str) -> str {
+    let text = "list($innermost from kids)"
+    for _ in 1..depth { text = "list($text from kids)" }
+    text
+}
+
+/// The same, with something else in front of the second list.
+priv fn lists_after(start: str, depth: u64, innermost: str) -> str {
+    if start.is_empty() { return lists_in_lists(depth, innermost) }
+    "list($start${lists_in_lists(depth - 1, innermost)} from kids)"
+}
+
+test "lists can go 32 deep, and one more is refused before anything runs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, up references T optional inverse kids); insert into T set n = 1")?
+        defer MemoryStore.release(move store)
+        for (inner, start) in [("n", ""), ("n, n + 1", ""), ("n", "1, "), ("distinct n", "")] {
+            let fits = say(store, "select ${lists_after(start, MOST_LISTS, inner)} as x from T", Params.new(), anything)
+            if !fits.starts_with("changed 0 x |") { dbg(fits.clone()) }
+            assert fits.starts_with("changed 0 x |")
+            let said = say(store, "select ${lists_after(start, MOST_LISTS + 1, inner)} as x from T", Params.new(), anything)
+            if !said.starts_with("too_deep at 7..") || !said.contains(": Lists can only go 32 deep, one inside another, and this one goes deeper. []") { dbg(said.clone()) }
+            assert said.starts_with("too_deep at 7..") && said.contains(": Lists can only go 32 deep, one inside another, and this one goes deeper. []")
+        }
+        // The deepest thing in a pair counts, wherever it is.
+        assert say(store, "select list(${lists_in_lists(MOST_LISTS, "n")}, n from kids) as x from T", Params.new(), anything).starts_with("too_deep ")
+        assert say(store, "select list(${lists_in_lists(MOST_LISTS - 1, "n")}, n from kids) as x from T", Params.new(), anything).starts_with("changed 0 x |")
+        // Lists next to each other don't add up, inside a list or out of one.
+        assert say(store, "select list(${lists_in_lists(20, "n")}, ${lists_in_lists(20, "n")} from kids) as x from T", Params.new(), anything).starts_with("changed 0 x |")
+        let wide = std.text.join(["list(n from kids) as x$i" for i in 0..40u64], ", ")
+        assert say(store, "select $wide from T", Params.new(), anything).starts_with("changed 0 x0, x1, ")
+        // A change in the same request isn't kept, and neither is one that comes with nothing to run.
+        assert say(store, "insert into T set n = 2; select ${lists_in_lists(33, "n")} as x from T", Params.new(), anything).starts_with("too_deep ")
+        assert say(store, "select ${lists_in_lists(33, "n")} as x from T where false", Params.new(), anything).starts_with("too_deep ")
+        assert say(store, "select count(*) as n from T", Params.new(), anything) == "changed 0 n | 1"
+    }
+}
+
+test "dropping a column only needs with data if a row has something in it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, a int optional, b int optional, c text optional, d int optional); create table Other (x int optional, y int optional, z int optional);
+            insert into T set n = 1; insert into T set n = 2, b = 5; insert into T set n = 3, c = ''; insert into Other set x = 1"
+        each_says(setup, [
+            ("alter table T drop column a", "changed 0"),
+            ("alter table T drop column a, drop column d", "changed 0"),
+            ("alter table T drop column n", "This would lose what's in T.n, and there's data in it. If that's what you want, add with data. []"),
+            ("alter table T drop column b", "This would lose what's in T.b, and"),
+            // Empty text is a value.
+            ("alter table T drop column c", "This would lose what's in T.c, and"),
+            // The first command that loses something is the one that's named, whichever row it's in.
+            ("alter table T drop column c, drop column b", "loses_data at 26..27: This would lose what's in T.c, and"),
+            ("alter table T drop column a, drop column c, drop column n", "loses_data at 41..42: This would lose what's in T.c, and"),
+            ("alter table T drop column a, drop column c with data, drop column n", "This would lose what's in T.n, and"),
+            ("alter table Other drop column y; alter table T drop column a; alter table Other drop column x", "This would lose what's in Other.x, and"),
+            ("alter table T drop column a; alter table Other drop column x; alter table T drop column b", "This would lose what's in Other.x, and"),
+            ("alter table T drop column a; alter table Other drop column y; alter table T drop column b; alter table Other drop column x", "This would lose what's in T.b, and"),
+            // Whatever it's called by then, it's the saved field that counts.
+            ("alter table T drop column a, rename column b to a", "changed 0"),
+            ("alter table T rename column b to e, drop column e", "This would lose what's in T.e, and"),
+            ("alter table T rename column a to e, drop column e", "changed 0"),
+            ("alter table T rename column a to z, rename column b to a, drop column a", "This would lose what's in T.a, and"),
+            ("alter table T rename column b to z, rename column a to b, drop column b", "changed 0"),
+            ("alter table T drop column a, rename column b to a, drop column a", "This would lose what's in T.a, and"),
+            ("alter table T rename to U; alter table Other rename to T; alter table U drop column b", "This would lose what's in U.b, and"),
+            // The column got its new name while the table still had its old one.
+            ("alter table T rename column a to z; alter table T rename to U; alter table U drop column z", "changed 0"),
+            ("alter table T rename column a to z, rename column b to a; alter table T rename to U; alter table U drop column a", "This would lose what's in U.a, and"),
+            ("alter table T rename to U; alter table Other rename to T; alter table T drop column y", "changed 0"),
+            ("alter table T alter column b type decimal(1), drop column b", "This would lose what's in T.b, and"),
+            ("alter table T alter column a type decimal(1), drop column a", "changed 0"),
+            // Rows that are older than a field have whatever it starts with.
+            ("alter table T add column e int default 7; select n from T; alter table T drop column e", "This would lose what's in T.e, and"),
+            ("alter table T add column e int optional; select n from T; alter table T drop column e", "changed 0"),
+            ("alter table T add column e int default 7, drop column e", "changed 0"),
+            // It goes by what this request has done so far.
+            ("update T set b = null where true; alter table T drop column b", "changed 3"),
+            ("update T set a = 1 where n = 3; alter table T drop column a", "This would lose what's in T.a, and"),
+            ("delete from T where true; alter table T drop column n", "changed 3"),
+            // A whole table goes by its rows.
+            ("drop table Other", "This would lose the rows of Other, and there's data in it."),
+        ])?
+    }
+}
+
+test "a login that can't read a table isn't told whether a column has anything in it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let heard: Vec<str> = []
+        for size in ["null", "1"] {
+            let store = store_with("create table T (n int, a int optional); insert into T set n = 1, a = $size")?
+            heard.push(say(store, "alter table T drop column a", Params.new(), { need => need.action is .Structure }))
+            MemoryStore.release(move store)
+        }
+        assert heard[0] == "loses_data at 26..27: This would lose what's in T.a, and there are rows in the table, which this login can't read. If that's what you want, add with data. []"
+        assert heard[1] == heard[0]
+    }
+}
+
+test "looking for data in a column counts as work" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, a int optional)")?
+        defer MemoryStore.release(move store)
+        let rows = std.text.join(["insert into T set n = $i" for i in 0..3_000u64], "; ")
+        assert say(store, rows, Params.new(), anything).starts_with("changed 3000")
+        let request = hemolith.query.parse("alter table T drop column a") catch { _ => { assert false; return } }
+        // Too little work to see every row, so it can't promise that nothing goes.
+        let said = try send(store, request, "alter table T drop column a", Params.new(), Limits { work: 2_000, ..PLENTY }, anything)
+        let .Err(e) = said else { assert false; return }
+        assert error_text(e) == "loses_data at 26..27: This would lose what's in T.a. The table has too many rows to look through them all for data. If that's what you want, add with data. []"
+        assert limited(store, "alter table T drop column a with data", Limits { work: 2_000, ..PLENTY }).starts_with("changed")
+    }
+}
+
+test "a clash in a unique rule shows what's already taken, and only IDs that can be looked up" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create type Kind as enum ('big', 'small'); create table Person (name text optional unique, n int);
+            create table Seat (line int, spot decimal(1), kind Kind, unique (line, spot, kind)); create table Pass (who references Person unique);
+            insert into Person set id = '${uid(1).text()}', name = 'Ana', n = 1; insert into Person set id = '${uid(2).text()}', name = 'Ben', n = 2;
+            insert into Seat set id = '${uid(3).text()}', line = 4, spot = 1.5, kind = 'big'; insert into Pass set id = '${uid(4).text()}', who = one(Person where n = 1)"
+        let (ana, ben, seat, pass) = (uid(1), uid(2), uid(3), uid(4))
+        let long = "x".repeat(80)
+        each_says(setup, [
+            ("insert into Person set name = 'Ana', n = 3", "unique_clash at nowhere: Another Person already has the same name, 'Ana', which has to be unique: $ana. []"),
+            ("insert into Person set name = 'Cy', n = 3; insert into Person set name = 'Cy', n = 4", "unique_clash at nowhere: This request adds two rows to Person with the same name, 'Cy', which has to be unique. []"),
+            ("update Person set name = 'Ana' where n = 2", "unique_clash at nowhere: Two rows of Person have the same name, 'Ana', which has to be unique: $ana and $ben. []"),
+            // The one that was there took the value in this request, so that's what it has.
+            ("insert into Person set name = 'Cy', n = 3; update Person set name = 'Cy' where n = 1", "Another Person already has the same name, 'Cy', which has to be unique: $ana. []"),
+            ("insert into Seat set line = 4, spot = 1.5, kind = 'big'", "Another Seat already has the same line and spot and kind, 4 and 1.5 and 'big', which has to be unique: $seat. []"),
+            // A row's ID is no use to anyone here.
+            ("insert into Pass set who = one(Person where n = 1)", "Another Pass already has the same who, which has to be unique: $pass. []"),
+            ("insert into Person set name = '$long', n = 3; insert into Person set name = '$long', n = 4", "with the same name, '${"x".repeat(60)}…', which has to be unique. []"),
+            // The row is older than the field, so it has what the field starts with.
+            ("alter table Pass add column n int default 7 unique; insert into Pass set who = one(Person where n = 2)", "Another Pass already has the same n, 7, which has to be unique: $pass. []"),
+        ])?
+    }
+}
+
+test "text in a refused search has one pair of quotes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        each_says("create table Doc (body text optional, n int, spot vector(2) optional); create text index on Doc (body)", [
+            ("select score('cat', 'dog') as s from Doc", "has to be a text field, and 'cat' isn't a field. []"),
+            ("select distance('[1, 2]', '[1, 2]') as d from Doc", "has to be a vector field, and '[1, 2]' isn't a field. []"),
+            ("select distance(spot, '[1, x]') as d from Doc", ": '[1, x]' isn't a vector(2). "),
+            ("insert into Doc set n = 1, spot = '[1, x]'", ": '[1, x]' isn't a vector(2). "),
+            // Anything but text gets quotes, because it has none of its own.
+            ("select id from Doc where matches(n, 'dog')", "has to be a text field, and 'n' is an int. []"),
+            ("select id from Doc where matches(body, null)", ": 'null' is missing, so there are no words to look for. []"),
+        ])?
+    }
+}
+
+/// A vector can have 16,000 numbers, and nobody would know a row by them.
+test "a refused delete never writes out a vector" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); create table Spot (at vector(3), of references T, named by at); insert into T set n = 1; insert into Spot set at = '[1.5, 2.5, 3.5]', of = one(T)")?
+        defer MemoryStore.release(move store)
+        let said = say(store, "delete from T where n = 1", Params.new(), anything)
+        if !said.contains("deletes: 1 in Spot, through of. [") { dbg(said.clone()) }
+        assert said.contains("deletes: 1 in Spot, through of. [") && !said.contains("2.5")
+    }
+}
+
+test "rows in the way of a delete are given by name, if their table says what that is" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); create table Named (name text optional, of references T, other references T optional, named by name); create table Plain (of references T); create table Kind (kind enum ('a', 'b'), of references T, named by kind);
+            insert into T set n = 1; insert into T set n = 2; insert into T set n = 3; insert into T set n = 4; insert into T set n = 5;
+            insert into Named set name = 'Ana', of = one(T where n = 1); insert into Named set name = 'Ben', of = one(T where n = 1), other = one(T where n = 2);
+            insert into Named set of = one(T where n = 1); insert into Plain set of = one(T where n = 3); insert into Kind set kind = 'b', of = one(T where n = 4);
+            ${std.text.join(["insert into Named set name = 'P$i', of = one(T where n = 5)" for i in 1..8u64], "; ")}")?
+        defer MemoryStore.release(move store)
+        for (n, wanted) in [
+            // The third has no name, so it's only counted.
+            (1u64, "delete_blocked at nowhere: Rows still point at what this deletes: 3 in Named, through of ('Ana', 'Ben' and 1 more). ["),
+            (2, "deletes: 1 in Named, through other ('Ben'). ["),
+            (3, "deletes: 1 in Plain, through of. ["),
+            (4, "deletes: 1 in Kind, through of ('b'). ["),
+            (5, "deletes: 7 in Named, through of ('P1', 'P2', 'P3', 'P4', 'P5' and 2 more). ["),
+        ] {
+            let said = say(store, "delete from T where n = $n", Params.new(), anything)
+            if !said.contains(wanted) { dbg("$said, and not $wanted") }
+            assert said.contains(wanted)
+        }
+        assert say(store, "delete from T where n = 1 or n = 4", Params.new(), anything).contains("('Ana', 'Ben' and 1 more) and 1 in Kind, through of ('b'). [")
+        // Rows that this request made or changed count as well.
+        assert say(store, "update Named set name = 'Bo' where name = 'Ben'; insert into Plain set of = one(T where n = 2); delete from T where n = 2", Params.new(), anything).contains("through other ('Bo') and 1 in Plain, through of. [")
+        // A login that can't read the rows doesn't get their names.
+        let kind = number_of_table(store.schema(), "Kind")
+        let said = say(store, "delete from T where n = 1 or n = 4", Params.new(), { need => need.table != kind || !(need.action is .Read) })
+        assert said.contains("('Ana', 'Ben' and 1 more) and some that this login can't see. [") && !said.contains("'b'")
+    }
+}
+
+test "a login that can't read a table doesn't see what clashed in it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int unique); insert into T set n = 5")?
+        defer MemoryStore.release(move store)
+        let said = say(store, "insert into T set n = 5", Params.new(), { need => !(need.action is .Read) })
+        assert said == "unique_clash at nowhere: Two rows of T have the same n, which has to be unique. []"
+    }
+}
+
+test "two enum fields that can't be compared say why, and giving them one type works" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, x enum ('a', 'b', 'c'), y enum ('a', 'c'), z enum ('c', 'a')); insert into T set n = 1, x = 'c', y = 'a', z = 'c'"
+        let dropped = "alter table T alter column x drop value 'b'"
+        let differ = "They're enums that don't have the same choices in the same order. []"
+        let look_same = "Their choices look the same, but one list has been changed since it was made, so Hemolith can't match them up. Make an enum type, and give both fields that type. []"
+        each_says(setup, [
+            ("select n from T where x = y", ": Can't compare 'x' with 'y'. $differ"),
+            ("select n from T where y > z", ": Can't compare 'y' with 'z'. $differ"),
+            ("$dropped; select n from T where x = y", ": Can't compare 'x' with 'y'. $look_same"),
+            ("$dropped; update T set y = x where true", ": T.y can't take what's in 'x'. $look_same"),
+            ("update T set y = z where true", ": T.y can't take what's in 'z'. $differ"),
+            ("$dropped; alter table T add check (x != y)", "Can't compare 'x' with 'y'. $look_same"),
+            ("$dropped; create type K as enum ('a', 'c'); alter table T alter column x type K, alter column y type K; select n from T where x > y", "changed 0 n | 1"),
+            ("select n from T where x = true", ": Can't compare 'x', which is an enum, with 'true', which is a boolean. []"),
+        ])?
+        // Both lists are ('a') at the end, and x > y isn't true of them any more. So the row would break its own check.
+        each_says("create table T (x enum ('a', 'b'), y enum ('a', 'b'), check (x > y)); insert into T set x = 'b', y = 'a'", [
+            ("alter table T alter column x drop value 'a', alter column x rename value 'b' to 'a', alter column y drop value 'b'", "type_mismatch"),
+        ])?
+    }
+}
+
+// The shared questions take `syntax` for these as well, so they can't notice a change.
+test "a keyword in place of a name and a comparison with null have codes of their own" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        each_says("create table T (n int)", [
+            ("select n as null from T", "not read: reserved_word "),
+            ("select n from null", "not read: reserved_word "),
+            ("select n from T where n = null", "not read: null_comparison "),
+            ("select n from T where n < null", "not read: null_comparison "),
+        ])?
+    }
+}
+
+test "a quote in a name is doubled, so one name can't look like two" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        each_says("create table T (n int); create table U (name text unique, of references T, kind enum('it''s', 'b') default 'it''s', named by name); create table V (kind enum('it''s', 'b') unique, of references T, named by kind);
+            insert into T set n = 1; insert into T set n = 2; insert into U set name = 'a'' and ''b', of = one(T where n = 1); insert into V set kind = 'it''s', of = one(T where n = 2)", [
+            ("delete from T where n = 1", "1 in U, through of ('a'' and ''b'). ["),
+            ("delete from T where n = 2", "1 in V, through of ('it''s'). ["),
+            ("insert into U set name = 'a'' and ''b', of = one(T where n = 1)", "the same name, 'a'' and ''b', which has to be unique"),
+            ("insert into V set kind = 'it''s', of = one(T where n = 1)", "the same kind, 'it''s', which has to be unique"),
+        ])?
+    }
+}
+
+/// Only so many tables have their rows named. If hidden ones counted, the names that are left out would say how many of those there are.
+test "how many rows are named in a refused delete says nothing about hidden tables" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let heard: Vec<str> = []
+        for more in ["", ", b = one(T)", ", b = one(T), c = one(T)"] {
+            let parts: Vec<str> = ["create table T (n int); create table Secret (a references T, b references T optional, c references T optional); insert into T set n = 1; insert into Secret set a = one(T)$more"]
+            for i in 1..=12u64 { parts.push("create table N$i (name text, of references T, named by name); insert into N$i set id = '${uid(i).text()}', name = 'Name$i', of = one(T)") }
+            let store = store_with(std.text.join(parts, "; "))?
+            defer MemoryStore.release(move store)
+            let secret = number_of_table(store.schema(), "Secret")
+            heard.push(say(store, "delete from T where true", Params.new(), { need => need.table != secret || need.action is .Delete }))
+        }
+        if !heard[0].contains("'Name10'") || heard[0].contains("'Name11'") { dbg(heard[0].clone()) }
+        assert heard[0].starts_with("delete_blocked") && heard[0].contains("'Name10'") && !heard[0].contains("'Name11'") && heard[0].contains("some that this login can't see")
+        for i in 1..heard.len() {
+            if heard[i] != heard[0] { dbg("${heard[i]}, not ${heard[0]}") }
+            assert heard[i] == heard[0]
+        }
+    }
+}

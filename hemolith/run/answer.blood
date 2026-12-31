@@ -113,6 +113,17 @@ pub enum Type {
     List(Vec<Type>),
 }
 
+/// How many lists can go inside each other, counting the one outside. It's as many as an answer can be sent with.
+pub const MOST_LISTS: u64 = 32
+
+/// How many lists are inside each other. [[MOST_LISTS]] keeps it from running out of stack.
+priv fn lists_deep(t: Type) -> u64 {
+    let .List(items) = t else { return 0 }
+    let most: u64 = 0
+    for i in 0..items.len() { most = std.num.max(most, lists_deep(items[i])) }
+    most + 1
+}
+
 /// The name of a type in an answer, such as `decimal(2)` or `list(int, text)`.
 pub fn Type.name(t: Type) -> str {
     match t {

@@ -91,7 +91,7 @@ MISTAKES = [
     ("a request that runs short is refused, and never starts over", "turns.blood",
      "r.took_a_chance && if r.problem", "r.took_a_chance && r.states.is_empty() && if r.problem"),
     ("only running out of work makes a request start over", "turns.blood",
-     "why.kind is .WorkLimit | .MemoryLimit }", "why.kind is .WorkLimit }"),
+     "why.kind is .WorkLimit | .MemoryLimit ||", "why.kind is .WorkLimit ||"),
     ("a read that starts over tries both ways again", "run.blood",
      "    read_once(ready, limits, stop, .OnlyPlainly, mut is_short)?", "    read_once(ready, limits, stop, ready.allowed, mut is_short)?"),
     ("a change that starts over tries both ways again", "run.blood",
