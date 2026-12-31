@@ -51,6 +51,11 @@ TRIES = 20
 SMALL, PARTS = int(os.environ.get("SMALL", 8000)), 4  # how many small histories, and in how many processes
 
 
+def any_time():
+    """For histories where a write gives up on the structure long before it really could."""
+    return unittest.mock.patch.object(history_ledger, "LEAST_TIME", 0)
+
+
 def whole(rows, changed=0):
     return json.dumps({"rows": rows, "changed": changed, "complete": True}, separators=(",", ":"))
 
@@ -975,7 +980,8 @@ class HandWrittenLedger(unittest.TestCase):
             with self.subTest(do=do, sent=sent):
                 self.expect(wanted, [1], parent, (do, ["n"], sent, 4, refusal(code)), kinds=kinds)
 
-    def restructured(self, wanted, do, sent, answered, changes=5, read=("n",), later=None, change=("swap",), over=10, kinds=None):
+    @any_time()
+    def restructured(self, wanted, do, sent, answered, changes=1, read=("n",), later=None, change=("swap",), over=10, kinds=None):
         """Some changes that go on from 1 to `over`, and a write that's told that the structure keeps changing. `later` is what a read from 20 on sees."""
         first = (["add extra", 1], ["n"], 0.1, 0.2, [[1]])
         units = [(list(change) if change[0] != "parent" else ["parent", n, 5, 6], ["n"], 1, over, [[n + 2]]) for n in range(changes)]
@@ -985,12 +991,26 @@ class HandWrittenLedger(unittest.TestCase):
 
     def test_a_structure_that_keeps_changing(self):
         self.restructured("yes", self.PARENT, 2, 3)
-        self.restructured("no", self.PARENT, 2, 3, changes=4)
-        self.restructured("no", self.PARENT, 2, 3, changes=2)
+        self.restructured("yes", self.PARENT, 2, 3, changes=5)
+        self.restructured("no", self.PARENT, 2, 3, changes=0)
         self.restructured("no", self.PARENT, 2, 3, change=("parent",))  # Ordinary writes don't change the structure.
         self.restructured("no", self.PARENT, 11, 12)  # They were all over by then.
         self.restructured("yes", self.PARENT, 9, 12)
         self.restructured("no", self.PARENT, 0.5, 0.9)  # None had begun.
+
+    def test_a_write_that_gives_up_on_the_structure_has_no_time_left(self):
+        soon = {"a write gave up on the structure too soon"}
+        # The last one got its answer in time, from a server that had ended before that.
+        for took, ended, wanted, kinds in ((0.001, None, "no", soon), (29.8, None, "no", soon), (29.95, None, "yes", set()), (31, None, "yes", set()), (31, 31.8, "no", soon)):
+            with self.subTest(took=took, ended=ended):
+                s = Story("ledger")
+                for n in range(1, 6):
+                    s.unit({"do": [["swap"]], "read": ["n"]}, 1, 40, whole([[n]], 2))
+                s.unit({"do": [self.PARENT], "read": ["n"]}, 2, 2 + took, refusal("structure_changed"))
+                if ended:
+                    s.ended(1, ended)
+                s.unit({"read": ["ledger"]}, 50, 51, whole([[5, [[i, i] for i in range(1, 6)]]]), server=2 if ended else 1)
+                self.assertEqual((verdict(found := s.found()), {kind for _, kind, _ in found.problems}), (wanted, kinds), found.problems)
 
     def test_nobody_looked_at_the_ledger(self):
         for looked, wanted in ((True, "yes"), (False, "no")):
@@ -1003,12 +1023,13 @@ class HandWrittenLedger(unittest.TestCase):
                 self.assertEqual({kind for _, kind, _ in found.problems}, set() if looked else {"nobody looked at the ledger"})
 
     def test_changes_to_the_structure_are_there_for_later_reads(self):
-        """It was told at 3, so by then five had been made, and the first change was another one."""
-        for n, wanted, kinds in ((6, "yes", []), (5, "no", None), (1, "no", None)):
+        """It was told at 3, so by then one had been made, and the first change was another one."""
+        for n, wanted, kinds in ((6, "yes", []), (2, "yes", []), (1, "no", None)):
             with self.subTest(n=n):
-                self.restructured(wanted, self.PARENT, 2, 3, later=(4, n), kinds=kinds)
-        self.restructured("yes", self.PARENT, 2, 5, later=(4, 5))  # It wasn't over yet.
+                self.restructured(wanted, self.PARENT, 2, 3, changes=5, later=(4, n), kinds=kinds)
+        self.restructured("yes", self.PARENT, 2, 5, changes=5, later=(4, 1))  # It wasn't over yet.
 
+    @any_time()
     def test_a_structure_that_never_had_the_field(self):
         self.restructured("yes", ["set extra", 1, 9], 2, 3)
         # The first change here takes the field away, and the others don't bring it back.
@@ -1016,15 +1037,17 @@ class HandWrittenLedger(unittest.TestCase):
         for code, wanted in (("structure_changed", "no"), ("unknown_field", "yes")):
             with self.subTest(code=code):
                 self.expect(wanted, range(1, 8), first, *swaps, (["set extra", 1, 9], ["n"], 2, 3, refusal(code)))
-        # The field comes and goes. Each start needs it, so five changes don't do, and nine do.
-        for n, wanted in ((5, "no"), (8, "no"), (9, "yes")):
+        # The field comes and goes. A start needs it, and then another change.
+        for n, wanted in ((0, "no"), (1, "yes"), (5, "yes")):
             with self.subTest(n=n):
                 units = [((["drop extra"] if i % 2 else ["add extra", 1]), ["n"], 1, 10, [[i + 1]]) for i in range(n + 1)]
                 self.expect(wanted, range(1, n + 2), *units, (["set extra", 1, 9], ["n"], 2, 3, refusal("structure_changed")))
 
+    @any_time()
     def test_each_try_that_blames_the_structure(self):
         """It happened in the end, and one try before that was told that the structure keeps changing."""
-        for changes, maybe, write_id, wanted, kinds in ((5, True, "w", "yes", []), (4, True, "w", "no", ["the structure didn't keep changing"]), (0, True, "w", "no", ["the structure didn't keep changing"]),
+        for changes, maybe, write_id, wanted, kinds in ((5, True, "w", "yes", []), (1, True, "w", "yes", []), (0, True, "w", "no", ["the structure didn't keep changing"]),
+                                                        (5, False, "w", "no", ["a write with an ID was told that it didn't happen, and nobody had looked"]),
                                                         (5, False, None, "yes", []), (5, True, None, "no", ["an error says why it was refused, and also that it may have happened"])):
             with self.subTest(changes=changes, maybe=maybe, write_id=write_id):
                 s = Story("ledger")
@@ -1036,6 +1059,17 @@ class HandWrittenLedger(unittest.TestCase):
                 there = [*range(1, changes + 1), *([n] if write_id else [])]
                 s.unit({"read": ["ledger"]}, 20, 21, whole([[len(there), [[i, u] for i, u in enumerate(there, 1)]]]))
                 self.assertEqual((verdict(found := s.found()), {kind for _, kind, _ in found.problems}), (wanted, set(kinds)))
+
+    @any_time()
+    def test_a_write_that_gave_up_on_the_structure_never_happened(self):
+        """With an ID the answer says `maybe_done`, but that's about copies sent before it, and here there are none."""
+        for write_id in ("w", None):
+            with self.subTest(write_id=write_id):
+                s = Story("ledger")
+                s.unit({"do": [["swap"]], "read": ["n"]}, 1, 10, whole([[1]], 2))
+                s.unit({"do": [self.PARENT], "read": ["n"]}, 2, 3, refusal("structure_changed", maybe_done=write_id is not None), write_id)
+                s.unit({"read": ["ledger"]}, 20, 21, whole([[2, [[1, 1], [2, 2]]]]))
+                self.assertEqual((verdict(found := s.found()), {kind for _, kind, _ in found.problems}), ("no", {"a write that didn't happen was seen"}), found.problems)
 
     def test_a_blocked_delete(self):
         # It's only blocked once the last statement has run. Reading a strict row's parent comes before that, and the parent is gone.
@@ -2377,11 +2411,11 @@ class EveryOrder(unittest.TestCase):
                     unit["when"].append((line["sent"], over))
         return list(units.values())
 
-    def fits(self, units, in_time, model, start, starts=2):
+    def fits(self, units, in_time, model, start):
         """Whether any order gives everyone the answer they got. This knows nothing about edges or circles.
 
         Someone who was told that the structure keeps changing is there twice: when it began, and when it gave up. In between, the
-        structure has to change that many times."""
+        structure has to change."""
         known = [u for u in units if u["answer"] is not None]
         maybe = [u for u in units if u["answer"] is None and any(u["wants"].get(w) for w in ("links", "claim", "do"))]
 
@@ -2398,7 +2432,7 @@ class EveryOrder(unittest.TestCase):
                     if u["unit"] not in begun:
                         if go(state, owners, swaps, {**begun, u["unit"]: swaps}, left, at):
                             return True
-                    elif swaps - begun[u["unit"]] >= starts and go(state, owners, swaps, begun, rest, at):
+                    elif swaps > begun[u["unit"]] and go(state, owners, swaps, begun, rest, at):
                         return True
                     continue
                 if u["write_id"] in owners:
@@ -2457,7 +2491,7 @@ def compare_some(workload, seed):
     every = EveryOrder()
     if workload == "lists":
         return every.compare(every.small_lists, Pretend, every.LISTS, seed, SMALL // PARTS)
-    with unittest.mock.patch.object(history_ledger, "MOST_STARTS", 2):  # There's no room for five in a history that's this small.
+    with any_time():
         return every.compare(every.small_ledger, PretendLedger, PretendLedger.empty(), seed, SMALL // PARTS)
 
 

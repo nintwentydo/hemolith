@@ -41,6 +41,7 @@ def structure(words):
 # Blood's own tests, for what can't be brought about from outside.
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
 TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
+STARTING = ("blood", "test", "hemolith/engine", "-k", "starting again:")
 USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
 
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice. Several pieces of code go in tuples,
@@ -168,6 +169,10 @@ MISTAKES = [
     ("a write with an ID is refused if the structure changes just as it begins", E + "answer.blood",
      "                    if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }\n", "", ("together.py", "--only", "just then")),
     # Two looks are only a moment apart, and a change takes longer than that. So this waits between them.
+    ("a request gives up after five starts, whatever time is left", E + "answer.blood", "if asked.work.until.saturating_sub(std.sys.Clock.now()) <= wait {", "if wait >= 16 * MS {", STARTING),
+    ("a request waits although there's no time to start again", E + "answer.blood", "std.sys.Clock.now()) <= wait {", "std.sys.Clock.now()) == 0 {", STARTING),
+    ("a request starts again at once", E + "answer.blood", "                std.sys.Clock.sleep(std.time.nanos(wait))\n", "", STARTING),
+    ("a request that starts again never waits any longer", E + "answer.blood", "                wait = std.num.min(wait * 2, LONGEST_WAIT)\n", "", STARTING),
     ("a request looks at its permissions twice", (E + "layer.blood", *[E + "answer.blood"] * 6),
      ("try answer_request(x, e.options, work, mut answer, send)", "priv fn answer_request(o: Opened, options: Options,", "read_work(o.number, options, work)\n",
       "priv fn read_work(number: u32, options: Options, work: hemolith.server.Work) -> Asked from { work } needs { std.sys.Clock } {\n",
