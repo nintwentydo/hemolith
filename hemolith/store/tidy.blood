@@ -260,7 +260,7 @@ priv fn finish_tidy(s: Session, log: hemolith.log.Log, move t: Tidy) needs { std
     let Tidy { switched, state, changes, log_sizes } = move t
     let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes)? }
     if done.is_none() { store.stop(); fail Error.Stopped }
-    // Not after one that failed. On a full disk every tidy-up may fail, and then writes shouldn't wait for the next one all over again.
+    // Only one that worked makes room, so only that starts the second again.
     store.with_desk { mut d => d.pace.idle = 0 }
     leave_note(store, log)?
 }

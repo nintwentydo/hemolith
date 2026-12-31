@@ -51,8 +51,7 @@ priv const MS: u64 = 1_000_000
 priv const A_WHILE: u64 = 3_600_000 * MS
 /// How long a write that's held back sleeps before it looks again.
 priv const NAP: u64 = 5 * MS
-/// How long writes wait for a tidy-up that should be running and isn't. Then something's wrong with whoever calls `upkeep`, or the disk is
-/// full and tidy-ups don't work.
+/// How long writes wait for a tidy-up that should be running and isn't. Then something's wrong with whoever calls `upkeep`.
 const OVERDUE: u64 = 1000 * MS
 
 /// Waits for the turn, for about `wait` nanoseconds, and says whether it got it.

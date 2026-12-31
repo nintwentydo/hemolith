@@ -302,7 +302,7 @@ test "pace: a delete that asks for a moment at a time still gets through, on a f
     }
 }
 
-test "pace: a delete still gets through when the tidy-ups keep failing on a full disk" {
+test "pace: only a tidy-up that ends well starts the second again" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
@@ -311,7 +311,8 @@ test "pace: a delete still gets through when the tidy-ups keep failing on a full
         defer s.close()
         s.upkeep()?
         save(s, 1, "x", "x".repeat(150_000))?
-        // As if each tidy-up began and then found no room. It's the same for a write that waits: there never is any more room.
+        // As if one tidy-up after another began and none got to its end. The store stops if one fails, so today that can't go on for long. But
+        // if it ever could, a write shouldn't wait for ever.
         let tries: u64 = 0
         while tries < 120 && !(save_within(s, "x", "", std.time.millis(20), .Frees)?) {
             db.core.with_desk { mut d => d.pace.is_running = true }
@@ -322,7 +323,7 @@ test "pace: a delete still gets through when the tidy-ups keep failing on a full
         let _ = dbg("got in after $tries tries, ${db.stats()}")
         assert tries > 1 && tries < 120
         assert value_of(s, 1, "x")? == .None
-        // Whoever calls `upkeep` came back once, got nowhere, and is gone for good. Nobody waits for them now, so writes have to do it.
+        // Whoever calls `upkeep` came back, and was gone again before a tidy-up ended. As long as nobody waits for them, writes have to do it.
         db.core.with_desk { mut d => d.pace.idle = OVERDUE; d.pace.is_overdue = false }
         let before = db.stats().tidied
         save(s, 1, "y", "y".repeat(150_000))?
