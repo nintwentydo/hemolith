@@ -34,7 +34,7 @@ from leaving import WAYS, Bad, need
 from real import Real, build, uuid7
 
 ROWS = 150
-SOON = 3.0  # Seconds. The server looks ten times a second, and a busy machine can stand still for a moment.
+SOON = 3.0  # Seconds. The server looks 20 times a second, and a busy machine can stand still for a moment.
 # It's never so, and it takes every pair of rows for every row of two more to find out. That's half a billion.
 NEVER = "exists(T as b where exists(T as c where exists(T as d where a.n + b.n + c.n + d.n < -1000)))"
 LONG = f"exists(T as a where {NEVER})"

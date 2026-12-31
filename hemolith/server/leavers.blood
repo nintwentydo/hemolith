@@ -30,8 +30,11 @@ priv fn look_for_leavers(progress: Vec<Progress>, is_stopping: bool, now: u64) n
         std.sys.Poll.register(mut poll, socket_of(progress[i]), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable)) ?? ()
     }
     let events: Vec<std.sys.PollEvent> = []
-    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0)) ?? 0
-    for e in events { if says_gone(e) { if progress.get_view(e.token.raw) is .Some(p) { give_hint(p) } } }
+    // One wait only tells so much, and also tells of clients that have sent more. The next one goes on from there.
+    for _ in 0..=running.len() / std.sys.Poll.batch_capacity() {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0)) ?? 0
+        for e in events { if says_gone(e) { if progress.get_view(e.token.raw) is .Some(p) { give_hint(p) } } }
+    }
     std.sys.Poll.close(mut poll) ?? ()
 }
 
