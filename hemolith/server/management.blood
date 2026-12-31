@@ -81,7 +81,8 @@ pub shareable service Management {
     /// one, and get to [[Database.run]] when there's another. `work.allowed` says no to everything there, because
     /// its number is another one.
     ///
-    /// Failing works as in [[Management.create_database]].
+    /// Failing works as in [[Management.create_database]]. After `maybe_done`, no request may start using this database until it's
+    /// certain that it's still there. Otherwise a write in it could be confirmed, and then go with it.
     fn remove_database(number: u32) fails { hemolith.wire.Error }
 }
 

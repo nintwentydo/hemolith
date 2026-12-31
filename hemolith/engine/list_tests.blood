@@ -18,7 +18,7 @@ test "a list is read back as it was, with databases at every stage" {
 
 test "every list on the way from making a database to removing it can be read" {
     let l = a_list()
-    l.make_ready(5, "new")
+    assert l.make_ready(5, std.Uuid { hi: 50, lo: 5 }, "new")
     assert l.has("new")
     assert read_list(l.to_bytes())? == l
     l.set_stage(5, .BeingRemoved)
@@ -27,6 +27,14 @@ test "every list on the way from making a database to removing it can be read" {
     l.drop(5)
     assert read_list(l.to_bytes())? == l
     assert l.next == 9
+}
+
+test "only a database that's being made gets a name, and only if the list knows it" {
+    let l = a_list()
+    assert !l.make_ready(7, std.Uuid { hi: 70, lo: 7 }, "new")
+    assert !l.make_ready(5, std.Uuid { hi: 60, lo: 6 }, "new")
+    assert !l.make_ready(3, std.Uuid { hi: 30, lo: 3 }, "new")
+    assert l == a_list()
 }
 
 priv fn is_refused(bytes: [u8]) -> bool { (try read_list(bytes)) is .Err(.BadList) }

@@ -10,6 +10,13 @@ priv layer OneBadRead(count: std.sync.Atomic<u64>, fails_at: u64): std.sys.Fs ne
     ..
 }
 
+priv fn small_options() -> hemolith.tables.Options {
+    hemolith.tables.Options { store: hemolith.store.Options {
+        cache_bytes: 4_194_304, sessions: 8, write_bytes: 2_097_152, step: 65_536, kept_back: 32_768, log_limit: 262_144,
+        log: hemolith.log.Options { first_size: 65_536, step: 32_768, kept_back: 8192, pending_limit: 65_536 },
+    } }
+}
+
 /// Opens and closes a database. Gives the error if it can't be opened.
 priv fn open_once(options: hemolith.tables.Options) -> Option<hemolith.tables.Error> needs { std.sys.Fs, std.sys.Random } {
     match move (try hemolith.tables.open("/db", options)) {
@@ -24,10 +31,7 @@ priv fn open_with_bad_read(options: hemolith.tables.Options, count: std.sync.Ato
 
 test "opening: a read that fails once is always worth another try" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let options = hemolith.tables.Options { store: hemolith.store.Options {
-            cache_bytes: 4_194_304, sessions: 8, write_bytes: 2_097_152, step: 65_536, kept_back: 32_768, log_limit: 262_144,
-            log: hemolith.log.Options { first_size: 65_536, step: 32_768, kept_back: 8192, pending_limit: 65_536 },
-        } }
+        let options = small_options()
         hemolith.tables.create("/db", options)?
         let given_up: Vec<str> = []
         for n in 1u64..200 {
@@ -47,4 +51,32 @@ test "opening: a read that fails once is always worth another try" {
 test "opening: a page that the disk wouldn't read is worth another try" {
     assert can_store_pass(hemolith.store.Error.Disk { kind: .Other { code: 5 } })
     assert can_store_pass(hemolith.store.Error.Page { error: hemolith.pages.Error.Disk { page: 1, kind: .Other { code: 5 } } })
+}
+
+/// Goes over enough of a file to hit every copy of what the store keeps twice.
+priv fn damage(path: str, from: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.write_at(file, from, [0xa5u8; 65_536])?
+}
+
+/// Real damage never gets better, so nobody may think that waiting helps.
+test "opening: damage isn't worth another try" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let options = small_options()
+        let refused: Vec<str> = []
+        for name in ["data", "log0"] {
+            for from in [0u64, 8192, 40_960] {
+                hemolith.tables.create("/db", options)?
+                damage("/db/$name", from)?
+                if open_once(options) is .Some(e) {
+                    refused.push("$name from $from: $e")
+                    assert !can_pass(e)
+                }
+                for made in hemolith.store.FILES { if std.sys.Fs.exists("/db/$made")? { std.sys.Fs.remove("/db/$made")? } }
+            }
+        }
+        // Otherwise this shows nothing.
+        assert refused.len() >= 2
+    }
 }

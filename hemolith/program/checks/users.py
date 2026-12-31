@@ -312,9 +312,12 @@ def main():
     options.add_argument("--only", default="")
     given = options.parse_args()
     program = Path(given.program or build()).resolve()
+    checks = (answers, no_rush, given_up)
+    if not any(given.only in check.__name__.replace("_", " ") for check in checks):
+        sys.exit(f"nothing here is called {given.only}")
     print(f"seed {given.seed}", flush=True)
     problems = 0
-    for check in (answers, no_rush, given_up):
+    for check in checks:
         name = check.__name__.replace("_", " ")
         if given.only not in name:
             continue

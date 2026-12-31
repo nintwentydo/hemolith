@@ -8,7 +8,9 @@
 // database.ID   it has had a name, so somebody has rows in it
 // ```
 //
-// The server makes a folder only where there's nothing at all, and deletes one only if the file in it says that it may.
+// The server makes a folder only where there's nothing at all, and deletes one only if the file in it says that it may. A folder with
+// two of those files is a mix of two databases, such as when someone copied one folder over another. Nobody can say whose rows are in
+// it, so the server neither opens nor deletes it.
 namespace hemolith.engine
 
 priv fn new_mark(id: std.Uuid) -> str { "new.$id" }
@@ -30,11 +32,31 @@ fn make_folder(folder: str, id: std.Uuid) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.close_quiet(move file)
 }
 
+/// The mark in a folder, if it's the only one there. There's none if this isn't a folder, or if it's a link to one that's gone.
+priv fn mark_in(folder: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let found: Option<str> = .None
+    let names = std.sys.Fs.list(folder) catch { std.sys.IoError { kind: .NotFound | .NotDir, .. } => { return .None }, why => fail disk_error(why) }
+    for f in names {
+        if !f.name.starts_with("new.") && !f.name.starts_with("database.") { continue }
+        if found.is_some() || !is_plain_file("$folder/${f.name}")? { return .None }
+        found = .Some(f.name.clone())
+    }
+    found
+}
+
+/// Whether there's a file here, and not a folder or a link.
+priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if !is_there(path)? { return false }
+    let there = std.sys.Fs.stat(path) catch { why => fail disk_error(why) }
+    there.kind == .File
+}
+
 /// Whether the folder of a ready database holds that database, and not another one with its number. It can be a link to the folder, for
 /// someone who moved the database to another disk.
 fn is_its_own(folder: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } {
-    if !is_there("$folder/${named_mark(id)}")? {
-        if !is_there("$folder/${new_mark(id)}")? { return false }
+    let mark = mark_in(folder)?
+    if mark != .Some(named_mark(id)) {
+        if mark != .Some(new_mark(id)) { return false }
         std.sys.Fs.rename("$folder/${new_mark(id)}", "$folder/${named_mark(id)}") catch { why => fail disk_error(why) }
     }
     // Even with the right mark there already. An earlier try can have got as far as this, and then the disk failed.
@@ -44,7 +66,8 @@ fn is_its_own(folder: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Er
 
 /// Whether the folder is what the list says it is. If not, it's someone's, and only a person can say whose.
 priv fn is_as_listed(folder: str, d: Listed) -> bool needs { std.sys.Fs } fails { Error } {
-    is_there("$folder/${new_mark(d.id)}")? || (d.stage != .BeingMade && is_there("$folder/${named_mark(d.id)}")?)
+    let .Some(mark) = mark_in(folder)? else { return false }
+    mark == new_mark(d.id) || (d.stage != .BeingMade && mark == named_mark(d.id))
 }
 
 /// Deletes the folder of a database that was removed or never finished, as far as the server made it. Gives back why the folder is still
@@ -57,26 +80,37 @@ fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fai
     if there.kind != .Dir { return .Some("the server didn't put a file or a link there") }
     let is_ours = is_as_listed(folder, d)?
     if is_ours {
+        // Another server can have been given a link to this folder, and be using it now.
+        let locks = Vec.new_linear<std.os.Fd>()
+        defer Vec.drain_with(move locks) { move l => std.sys.Fs.close_quiet(move l) }
+        if is_plain_file("$folder/lock")? {
+            let lock = std.sys.Fs.open("$folder/lock", .ReadWrite) catch { why => fail disk_error(why) }
+            let taken = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
+            locks.push_linear(move lock)
+            if taken is .Err(why) { if why.kind == .WouldBlock { return .Some("another program has that database open") }; fail disk_error(why) }
+        }
+        // Once a database has had a name, it has no `data.new` any more. So that one would be someone else's.
+        let has_had_name = is_there("$folder/${named_mark(d.id)}")?
         // The mark goes last. Until then, the next start can see that it may go on with this.
-        delete_all(folder, hemolith.store.FILES)?
+        for name in hemolith.store.FILES { if name != "data.new" || !has_had_name { delete_file("$folder/$name")? } }
         flush_names(folder)?
-        delete_all(folder, [new_mark(d.id), named_mark(d.id)])?
+        delete_file("$folder/${new_mark(d.id)}")?
+        delete_file("$folder/${named_mark(d.id)}")?
     }
     // On a folder, this only works if it's empty. One without a mark is what's left if the server ended just after making or emptying it.
     let removed = try std.sys.Fs.remove(folder)
     match removed {
         .Ok(_) => .None,
         .Err(why) => if why.kind != .NotEmpty { fail disk_error(why) } else if is_ours {
-            .Some("something in it isn't part of the database. The database's own files are gone")
+            .Some("the server didn't make what's still in it. The files that it did make are gone")
         } else {
             .Some("this server can't be sure that it's the one it was going to delete")
         },
     }
 }
 
-priv fn delete_all(folder: str, names: [str]) needs { std.sys.Fs } fails { Error } {
-    for name in names { if is_there("$folder/$name")? { std.sys.Fs.remove("$folder/$name") catch { why => fail disk_error(why) } } }
-}
+/// The server only makes plain files in there. A folder or a link with the name of one is someone's.
+priv fn delete_file(path: str) needs { std.sys.Fs } fails { Error } { if is_plain_file(path)? { std.sys.Fs.remove(path) catch { why => fail disk_error(why) } } }
 
 /// The same, but an empty folder counts too. The server could have ended just after making or emptying it.
 priv fn could_be_listed(folder: str, d: Listed) -> bool needs { std.sys.Fs } fails { Error } {

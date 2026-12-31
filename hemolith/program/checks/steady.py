@@ -69,11 +69,32 @@ class Things:
     """What people do to a server. Each is one thing, start to end."""
 
     def __init__(self, server):
-        self.server, self.counts, self.lock = server, collections.Counter(), threading.Lock()
+        self.server, self.counts, self.busy, self.lock = server, collections.Counter(), collections.Counter(), threading.Lock()
         c = server.client()
         c.ask("create table T (n int unique, words text); create table Long (n int, words text)")
         c.ask("; ".join(f"insert into T set n = {n}, words = 'x'" for n in range(100)))
         c.ask("; ".join(f"insert into Long set n = {n}, words = $w" for n in range(200)), {"w": "x" * 5000})
+
+    def client(self, name, password):
+        """One that asks again when the server is busy. Others change the structure and make databases at the same time."""
+        c = Client(self.server.port, name, password, 60)
+
+        def patient(ask):
+            def keep_asking(*given, **more):
+                until = time.monotonic() + 60
+                while True:
+                    try:
+                        return ask(*given, **more)
+                    except Refused as e:
+                        if e.code not in ("structure_changed", "too_busy", "management_busy", "structure_busy") or e.maybe_done or time.monotonic() > until:
+                            raise
+                        with self.lock:
+                            self.busy[e.code] += 1
+                        time.sleep(random.random() * 0.05)
+            return keep_asking
+
+        c.ask, c.manage = patient(c.ask), patient(c.manage)
+        return c
 
     def refused(self, code, ask, *given, **more):
         try:
@@ -107,7 +128,7 @@ class Things:
         need(c.ask(f"select n from T where n = {n}")["rows"] == [[n]], "a read got the wrong row")
 
     def read_on_a_new_connection(self, c, rng):
-        new = Client(self.server.port, "ann", self.server.passwords["ann"], 60)
+        new = self.client("ann", self.server.passwords["ann"])
         self.read(new, rng)
         new.close()
 
@@ -132,7 +153,7 @@ class Things:
         self.refused("out_of_time", c.ask, "select count(*) as n from Long as a where exists(Long as b where exists(Long as c where a.words != b.words and b.words != c.words and a.n > c.n))", time_limit_ms=20)
 
     def use_a_wrong_password(self, c, rng):
-        self.refused("bad_login", Client(self.server.port, "ann", "not it at all", 60).ask, "select n from T")
+        self.refused("bad_login", self.client("ann", "not it at all").ask, "select n from T")
 
     def leave_before_the_end_of_a_request(self, c, rng):
         self.request(self.query(c, "select n from T", length=100_000))
@@ -163,7 +184,7 @@ class Things:
 
 # These flush a lot, so there are fewer of them.
 SLOW = {"make_and_remove_a_database": 60, "change_users": 6, "change_the_structure": 6, "run_out_of_time": 3, "read_a_long_answer": 3}
-KINDS = [name for name in vars(Things) if not name.startswith("_") and name not in ("refused", "request", "query")]
+KINDS = [name for name in vars(Things) if not name.startswith("_") and name not in ("client", "refused", "request", "query")]
 
 
 def together(server, things, kinds, times, at_once, seed):
@@ -173,20 +194,14 @@ def together(server, things, kinds, times, at_once, seed):
     wrong = []
 
     def work(n):
-        c, rng = server.client(timeout=60), random.Random(seed * 100 + n)
+        c, rng = things.client("ann", server.passwords["ann"]), random.Random(seed * 100 + n)
         try:
             while todo and not wrong:
                 try:
                     kind = todo.pop()
                 except IndexError:
                     break
-                try:
-                    getattr(things, kind)(c, rng)
-                except Refused as e:
-                    # Others change the structure or make databases too, and this machine can be busy with other checks.
-                    need(e.code in ("structure_changed", "too_busy", "management_busy", "structure_busy") and not e.maybe_done, f"{kind}: {e}")
-                    with things.lock:
-                        things.counts[e.code] += 1
+                getattr(things, kind)(c, rng)
                 with things.lock:
                     things.counts[kind] += 1
         except Exception as e:
@@ -200,6 +215,7 @@ def together(server, things, kinds, times, at_once, seed):
     for t in threads:
         t.join()
     need(not wrong, wrong[0] if wrong else "")
+    need(not todo, f"{len(todo)} things were never done")
 
 
 def more_than(most, now):
@@ -256,16 +272,18 @@ def rounds(program, given):
         asked = sum(things.counts.values())
         need(len(server.log().splitlines()) > asked / 2, f"the log has {len(server.log().splitlines())} lines after more than {asked} requests, so this didn't try the log")
         need(server.stop() == 0, "it didn't stop")
-        print(f"  {asked} things in {i} rounds: {dict(things.counts)}")
+        print(f"  {asked} things in {i} rounds: {dict(things.counts)}. Tried again: {dict(things.busy)}")
 
 
 def main():
     options = argparse.ArgumentParser()
     options.add_argument("--program")
     options.add_argument("--seconds", type=float, default=60)
-    options.add_argument("--at-once", type=int, default=8)
+    options.add_argument("--at-once", type=int, default=8, choices=range(1, 65), metavar="1..64")
     options.add_argument("--only", default="")
     given = options.parse_args()
+    if given.only not in "one by one" and given.only not in "together":
+        sys.exit(f"nothing here is called {given.only}")
     program, problems = Path(given.program or build()).resolve(), 0
     for name, check in (("one by one", one_by_one), ("together", rounds)):
         if given.only not in name:

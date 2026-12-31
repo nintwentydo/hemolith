@@ -16,8 +16,9 @@ struct Opened {
 /// The files that an open database keeps open: its lock, its data and its two logs.
 priv const FILES_EACH: u64 = 4
 /// The same for everything else in the engine: the lock on the folder, the small database, the files and folders that are open for a
-/// moment by each keeper and each request that makes or removes a database, and the ones every program has.
-priv const FILES_BESIDES: u64 = 64
+/// moment by each keeper and each request that makes or removes a database, the ones every program has, and the connections that wait to
+/// hear that there's no room for them. The server takes up to 64 of those, and tells four at a time.
+priv const FILES_BESIDES: u64 = 144
 /// How many databases can be made before the next start without running into what [[Engine.more_files]] counted.
 priv const FILES_FOR_NEW: u64 = 48
 
@@ -87,6 +88,8 @@ linear struct Place {
     health: Health,
     /// It's gone as far as anyone can tell. Its files go once nobody is using them.
     is_removed: bool,
+    /// The disk failed while its removal was being saved, so it may be gone at the next start. Nobody can use it until that's certain.
+    is_in_doubt: bool,
     is_claimed: bool,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
     next_look: u64,
@@ -94,7 +97,14 @@ linear struct Place {
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_claimed: false, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, is_claimed: false, next_look: 0, tries: Tries {} }
+}
+
+/// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.
+fn Place.why_shut(p: Place) -> Option<Health> {
+    if p.is_in_doubt { return .Some(.Waiting("the disk failed while it was being removed, so nobody knows yet whether it still exists")) }
+    if p.health != .Fine { return .Some(p.health.clone()) }
+    if p.open.len_linear() == 0 { .Some(.Opening) } else { .None }
 }
 
 /// The numbers of its tables, if it's open or has been. The caller has the lock on the places.
@@ -122,7 +132,7 @@ fn Places.find(p: Places, name: str) -> Found {
     p.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed || all[i].name != name { continue }
-            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number: all[i].number, name: all[i].name.clone(), health: all[i].health.clone(), known: all[i].tables_known() } }
+            if all[i].why_shut() is .Some(health) { return .Shut { number: all[i].number, name: all[i].name.clone(), health, known: all[i].tables_known() } }
             return .Open(all[i].open[0].share())
         }
         .NotThere
@@ -134,7 +144,7 @@ fn Places.find_number(p: Places, number: u32) -> Found {
     p.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed || all[i].number != number { continue }
-            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number, name: all[i].name.clone(), health: all[i].health.clone(), known: all[i].tables_known() } }
+            if all[i].why_shut() is .Some(health) { return .Shut { number: all[i].number, name: all[i].name.clone(), health, known: all[i].tables_known() } }
             return .Open(all[i].open[0].share())
         }
         .NotThere

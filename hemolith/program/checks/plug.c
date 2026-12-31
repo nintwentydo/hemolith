@@ -10,7 +10,8 @@
 //                       If its second line starts with "lose", what was written since the last flush that worked goes too, because
 //                       Linux can forget a page after it couldn't be written. If it has "always 90" in it, 90 in 100 of such
 //                       flushes that have something to write fail, until the file is gone. A flush with nothing new to write works even on a
-//                       disk that's broken, and that includes the one after a flush that failed.
+//                       disk that's broken, and that includes the one after a flush that failed. With "after 3" as well, the
+//                       first 3 that have something to write still work.
 //   PLUG_QUIET=1        Says nothing when it makes a flush fail. For when nobody reads what the server says.
 //   PLUG_SLOW=MS PATH   Each flush of a file whose path contains PATH takes this much longer, as on a disk that's busy.
 //
@@ -161,7 +162,7 @@ static void note_size(int fd, const char *path, uint64_t to, int always) {
 ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
     char path[4096];
     path_of(fd, path, sizeof path);
-    if ((journal < 0 && !stopping_at_all) || !is_ours(path)) return REAL(pwrite)(fd, bytes, len, offset);
+    if ((journal < 0 && !stopping_at_all && !fail_file) || !is_ours(path)) return REAL(pwrite)(fd, bytes, len, offset);
     char *old = calloc(1, len ? len : 1);
     if (!old) broken("memory");
     pthread_mutex_lock(&turn);
@@ -296,7 +297,8 @@ long syscall(long what, ...) {
     return REAL(syscall)(what, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
-// Puts back what was in this file before every write since its last good flush. The caller has the turn.
+// Puts back what was in this file before every write since its last good flush, as Linux does when it drops pages that it couldn't write.
+// The file keeps its length, because Linux doesn't forget that. The caller has the turn.
 static void lose(int fd, const char *path) {
     struct entry { uint64_t at, offset, len, data; } *all = NULL;
     size_t count = 0, room = 0;
@@ -341,6 +343,9 @@ static int should_fail(int fd, const char *path, int was_dirty) {
     if (!want[0] || !strstr(path, want)) return 0;
     // Whoever removes the file is the one that fails, unless they all do.
     char *always = how ? strstr(how, "always") : NULL;
+    char *after = how ? strstr(how, "after") : NULL;
+    static int let_through;
+    if (after && was_dirty && __atomic_fetch_add(&let_through, 1, __ATOMIC_RELAXED) < atoi(after + 5)) return 0;
     if (always) { if (!was_dirty || rand() % 100 >= atoi(always + 6)) return 0; } else if (REAL(unlink)(fail_file)) return 0;
     if (how && !strncmp(how, "lose", 4) && journal >= 0) {
         pthread_mutex_lock(&turn);

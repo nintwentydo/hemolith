@@ -226,6 +226,8 @@ One database in trouble doesn't stop the others.
 
 The users, the roles and the list of databases are in a small database of their own. If its disk fails, logins and queries carry on, and changes to users and databases are refused with `not_saved` until it works again. The server can't start without it.
 
+If that disk fails just as you remove a database, the answer has `"maybe_done": true`, because nobody knows whether the removal was saved. Nobody can use that database until the server has found out. Then it's either there with everything in it, or gone.
+
 **If the disk keeps failing,** the server refuses to open a database at all, and says that changes keep failing to reach the disk. That's to protect what was saved: Linux can show a program something that never got to the disk, and only a restart of the computer clears that up. So:
 
 1. Check the disk, and copy the folder somewhere safe if you can.
@@ -237,5 +239,7 @@ Don't say `machine_restarted=yes` if it isn't true. The server could then build 
 **If you put back a copy of the folder,** put back all of it: `users` and `databases` together, both from the same time. The list of databases is in `users`, so an older `users` doesn't know the databases that were made after it. Then:
 
 - The server names every folder in `databases` that isn't on its list, each time it starts. It never uses one, deletes one or gives its number to a new database.
-- A database whose folder is from another one isn't opened. The log says which.
+- A database whose folder is from another one isn't opened, and neither is one whose folder is a mix of two. The log says which. So empty a folder before you copy another one there.
 - To get such a database back, stop the server and put back the `users` that goes with it.
+
+**Removing a database only deletes files that the server made.** If you put a file of your own in its folder, or moved part of it to another disk and left a link, those stay. The log says which folder still has something in it.

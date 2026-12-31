@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import traceback
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -32,6 +33,14 @@ import plug
 from real import Real, Refused, build
 
 ROWS = 30
+
+
+def numbers_in(name):
+    """The rows of each database are its own, so that nobody can take one for another."""
+    first = zlib.crc32(name.encode()) % 1_000_000
+    return [first + n for n in range(ROWS)]
+
+
 BY_HAND = "put here by hand.txt"
 HOW = {"none": "and nothing was lost", "all": "without anything that wasn't flushed", "some": "without some of what wasn't flushed"}
 
@@ -49,13 +58,15 @@ def copy(a, b):
     subprocess.run(["cp", "-a", "--reflink=auto", a, b], check=True)
 
 
-def fill(client, name):
+def fill(client, name, made=lambda: None):
+    """`made` is called as soon as the table is sure to be there."""
     client.ask("create table T (n int unique)", database=name)
-    client.ask(";".join(f"insert into T set n = {n}" for n in range(ROWS)), database=name)
+    made()
+    client.ask(";".join(f"insert into T set n = {n}" for n in numbers_in(name)), database=name)
 
 
 def whole(client, name):
-    return client.ask("select count(*) as n, sum(n) as s from T", database=name)["rows"] == [[ROWS, ROWS * (ROWS - 1) // 2]]
+    return client.ask("select n from T order by n", database=name)["rows"] == [[n] for n in numbers_in(name)]
 
 
 def template(program, folder, names):
@@ -134,18 +145,19 @@ def setting_up(program, case, first, finished):
 
 
 def works(client, name, state):
-    """Whether a database is as it should be: `full` has every row, `new` never had a table, and `filling` can be anywhere in between."""
+    """Whether a database is as it should be: `full` has every row, `new` never had a table, `filling` can have one or not, and `made` has
+    its table. The rows are all there or none of them are."""
     if state == "full":
         need(whole(client, name), f"{name} lost rows")
         return
     try:
         (n,), = client.ask("select count(*) as n from T", database=name)["rows"]
     except Refused as e:
-        need(e.code == "unknown_table", f"{name}: {e}")
+        need(e.code == "unknown_table" and state != "made", f"{name}, which is {state}: {e}")
         n = 0
     else:
-        need(state == "filling", f"{name} is new, and it has a table")
-    need(n in (0, ROWS), f"{name} has {n} of the {ROWS} rows that were added together")
+        need(state != "new", f"{name} is new, and it has a table")
+    need(n == 0 or whole(client, name), f"{name} has {n} of the {ROWS} rows that were added together, or other ones")
     client.ask("create table U (n int unique); insert into U set n = 7", database=name)
     need(client.ask("select n from U", database=name)["rows"] == [[7]], f"{name} doesn't work")
 
@@ -184,7 +196,7 @@ def serve_until(program, library, case, passwords, stop, rng):
                 maybe = {name: "new"}
                 c.manage("create_database", database=name)
                 maybe, sure[name] = {}, "filling"
-                fill(c, name)
+                fill(c, name, lambda: sure.update({name: "made"}))
                 sure[name] = "full"
     except Refused as e:
         raise Bad(f"{e}") from None
@@ -241,6 +253,8 @@ def main():
     options.add_argument("--at-once", type=int, default=4)
     options.add_argument("--seed", type=int, default=1)
     given = options.parse_args()
+    if not any(given.only in kind for kind in ("setting up", "making", "removing", "serving")):
+        sys.exit(f"nothing here is called {given.only}")
     program = Path(given.program or build()).resolve()
     problems = 0
     with tempfile.TemporaryDirectory(prefix="hemolith-cuts-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(given.at_once) as pool:

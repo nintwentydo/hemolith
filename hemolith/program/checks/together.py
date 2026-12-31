@@ -257,8 +257,11 @@ def main():
     options.add_argument("--only", default="")
     options.add_argument("--seconds", type=float, default=15)
     given = options.parse_args()
+    checks = (permissions, structure, made_again, just_then, no_answer)
+    if not any(given.only in check.__name__.replace("_", " ") for check in checks):
+        sys.exit(f"nothing here is called {given.only}")
     program, problems = given.program or build(), 0
-    for check in (permissions, structure, made_again, just_then, no_answer):
+    for check in checks:
         name = check.__name__.replace("_", " ")
         if given.only not in name:
             continue
