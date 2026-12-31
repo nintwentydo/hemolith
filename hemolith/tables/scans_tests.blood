@@ -315,6 +315,45 @@ test "scans: a damaged row is an error, wherever it is and whatever is around it
     }
 }
 
+test "scans: a row whose ID can't be one is an error, in a scan and by its number and its ID" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_t()])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (table, all) = fill_t(mut s)?
+        let tree = rows_tree(table)
+        let ends = Ends { rows: 0, bytes: 0, long: 0 }
+        // The first and the last, some in between, and two long ones.
+        for n in [1u64, 5, 60, 85, 120] {
+            let good = saved_at(s, tree, number_key(n))?
+            // Only zeros, only ones, another version, and the right version but not the right kind of UUID.
+            for id in [std.Uuid.nil(), std.Uuid { hi: std.u64.MAX, lo: std.u64.MAX }, std.Uuid { hi: uid(n).hi ^ 0x3000, lo: uid(n).lo }, std.Uuid { hi: uid(n).hi, lo: n }] {
+                let bad = good.clone()
+                bad.truncate(good.len() - 16)
+                push_id(mut bad, id)
+                harm_is_noticed(mut s, table, all, BadKey { key: number_key(n).to_vec(), value: bad.clone(), gone: .None, before: n - 1, blamed: n }, mut ends)?
+                meddle(s, tree, number_key(n), .Some(bad))?
+                {
+                    let m = s.start()?
+                    defer m.close()
+                    let rows = hemolith.run.RowBatch.new()
+                    provide { Tables.Stored(m) } {
+                        rows.reset(2, 65_536)
+                        assert (try hemolith.run.Rows.get(table, [n], mut rows)) == Result<(), hemolith.run.ReadError>.Err(fault("damaged_row", n))
+                        rows.reset(2, 65_536)
+                        assert (try hemolith.run.Rows.find(table, [uid(n)], mut rows)) == Result<(), hemolith.run.ReadError>.Err(fault("damaged_row", n))
+                    }
+                }
+                meddle(s, tree, number_key(n), .Some(good.clone()))?
+            }
+        }
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } { let _ = scan_is(table, all, .None, 256, 65_536, mut hemolith.run.RowBatch.new())? }
+    }
+}
+
 test "scans: a row whose own key is damaged isn't left out, wherever the batch before it ended" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_t()])?

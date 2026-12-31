@@ -16,6 +16,7 @@ pub fn read_uuid(s: str) -> std.Uuid fails { Error } {
 }
 
 /// Whether an ID is a UUIDv7: version 7, and the variant every modern UUID has.
+@inline
 pub fn is_v7(id: std.Uuid) -> bool { (id.hi >> 12) & 15 == 7 && id.lo >> 62 == 2 }
 
 /// Makes row IDs. Each one sorts after the last, even when many are made in one millisecond or the
