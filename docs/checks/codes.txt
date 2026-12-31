@@ -1,0 +1,733 @@
+# Requests that get each error code, for guide.py. They run in order on one server that has the sample data in shipments.txt.
+#
+# A line such as `--- check_failed` begins a request, and says which code it has to get. `ok` has to work, and sets something up.
+# After it can come lines of `name: value`:
+#
+#   to: /manage       send the body as it is to that path. Otherwise the body is the text of a query, and goes to /query.
+#   user: clerk       who sends it. Without this it's ann, an admin.
+#   parameters: {}    for a query, as JSON. `more: {}` adds other fields to the request.
+#   raw: yes          send the body as bytes, with nothing added but LOGIN, ann's login.
+#   server: work=9    use a server of its own, with these settings.
+#   idle: 2           open that many connections first, and send nothing on them.
+#
+# Some codes have no request. They can share an entry, as in `--- a, b`, and each entry has one of these:
+#
+#   none: REASON      a client can get it, but not from one request.
+#   mistake: REASON   a client can only get it if Hemolith has a mistake in it, so the guide doesn't have to have it.
+#   never: REASON     it's in the source, and never reaches a client. The guide mustn't have it.
+#
+# In a body, NEW_ID is a UUIDv7 made now, and SAME_ID is one that stays the same. LONG(x, 5) is xxxxx, FIELDS(2) is `f0 int, f1 int,`,
+# and MANY(2) is two parameters.
+
+--- ok
+create table Road (
+  a references Warehouse, b references Warehouse, km int check (km > 0), toll int optional, notes json optional, size float optional, fee decimal(2) optional,
+  between a and b inverse neighbours, constraint tolls check (toll < km), unique (a, b)
+);
+create type Stage as enum ('new', 'sent');
+create type Spare as enum ('one');
+create table Parcel (code text unique, stage Stage default 'new', weight int optional, kind enum('big', 'small') default 'big', about references Shipment | Road optional);
+create table Empty (n int, m int, at date optional, stage Stage optional);
+create index on Empty (n);
+insert into Parcel set code = 'P1'
+
+--- ok
+to: /manage
+{"action": "create_role", "role": "reader"}
+
+--- ok
+to: /manage
+{"action": "grant", "role": "reader", "permissions": [{"allow": "read", "database": "shipping", "table": "Shipment"}]}
+
+--- ok
+to: /manage
+{"action": "create_user", "user": "clerk", "roles": ["reader"], "password": "a-password-for-the-clerk"}
+
+--- ok
+to: /manage
+{"action": "create_user", "user": "keeper", "kind": "manager", "password": "a-password-for-the-keeper"}
+
+--- ok
+to: /manage
+user: keeper
+{"action": "create_user", "user": "kept", "password": "a-password-for-the-kept-one"}
+
+# About your data
+
+--- unique_clash
+insert into Warehouse set name = 'Sydney'
+--- check_failed
+update Shipment set cost = -1 where number = 1
+--- needs_value
+insert into Warehouse set id = $id
+parameters: {"id": {"id": "NEW_ID"}}
+--- bad_value
+update Road set fee = 1.255 where true
+--- not_one
+delete one from Shipment where cost = 500
+--- missing_row
+update Shipment set origin = $w where number = 1
+parameters: {"w": {"id": "NEW_ID"}}
+--- delete_blocked
+delete from Shipment where number = 1
+--- id_taken
+insert into Warehouse set id = '019b7e00-0000-7000-8000-000000000001', name = 'A';
+insert into Warehouse set id = '019b7e00-0000-7000-8000-000000000001', name = 'B'
+--- key_too_long
+insert into Warehouse set name = 'LONG(x, 2000)'
+--- number_overflow
+select cost * 9223372036854775807 from Shipment where number = 1
+--- underflow
+select 1e-300 * 1e-300 from Shipment where number = 1
+--- inexact
+select 1 / 3 from Shipment where number = 1
+--- divide_by_zero
+select cost / 0 from Shipment where number = 1
+--- not_empty
+alter table Shipment add column colour text
+--- loses_data
+alter table Shipment drop column weight
+--- change_needs_every_row
+create index on Shipment (cost)
+
+# Queries that are written wrongly
+
+--- unknown_table
+select name from Warehouses
+--- unknown_field
+select nam from Warehouse
+--- unknown_type
+create table T (a $b)
+--- unknown_param
+select name from Warehouse where name = $name
+--- unknown_function
+select upper(name) from Warehouse
+--- unknown_source
+select a from longest(Shipment)
+--- duplicate_name
+create table T (a int, a text)
+--- duplicate_heading
+select origin.name, destination.name from Shipment
+--- reserved_word
+select number from select
+--- bad_name
+select 1a from Warehouse
+--- many_rows
+select departures.number from Warehouse
+--- whole_row
+select origin from Shipment
+--- type_mismatch
+select number from Shipment where cost = 'text' and number
+--- null_comparison
+select number from Shipment where weight = null
+--- same_both_sides
+select number from Shipment where cost = cost
+--- missing_where
+delete from Shipment
+--- id_fixed
+update Shipment set id = $id where number = 1
+parameters: {"id": {"id": "NEW_ID"}}
+--- not_supported
+select number from Shipment where number in (1, 2)
+--- unsupported
+select about.number from Parcel
+--- repeats
+select sum(shipment.cost) from Inspection
+--- misplaced_total
+select number from Shipment where count(inspections) > 1 and sum(cost) > 1
+--- not_fixed
+select origin.name, number from Shipment group by origin
+--- having_needs_group
+select number from Shipment having number > 1
+--- count_row
+select count(origin) from Shipment
+--- distinct_total
+select sum(distinct cost) from Shipment
+--- distinct_order
+select distinct cost from Shipment order by number
+--- bad_sort
+select number from Shipment order by 1
+--- misplaced_order
+select name, sum(cost from departures order by cost) from Warehouse
+--- bad_limit
+select number from Shipment limit -1
+--- bad_count
+select number from Shipment limit $n
+parameters: {"n": -1}
+--- bad_cost
+select cost from cheapest(Shipment, weight)
+--- bad_ends
+select hops from paths(Warehouse, 2)
+--- expected
+select number + from Shipment
+--- misspelt_keyword
+selct number from Shipment
+--- clause_order
+from Shipment select number
+--- implicit_alias
+select number n from Shipment
+--- select_star
+select * from Shipment
+--- wrong_quotes
+select number from Shipment where origin.name = "Sydney"
+--- unclosed_text
+select number from Shipment where origin.name = 'Sydney
+--- unclosed_bracket
+select count(number from Shipment
+--- extra_bracket
+select number from Shipment )
+--- trailing_comma
+select number, from Shipment
+--- unexpected_character
+select number；from Shipment
+--- bad_operator
+select number from Shipment where cost == 500
+--- comparison_chain
+select number from Shipment where 1 < cost < 600
+--- not_needs_brackets
+select number from Shipment where cost = not weight
+--- dot_not_allowed
+select 'x'.name from Shipment
+--- bad_function_use
+select sum(*) from Shipment
+--- bad_parameter
+select number from @Shipment
+--- bad_number
+select 1e from Shipment
+--- number_out_of_range
+select 1e309 from Shipment
+--- bad_date
+select date 'today' from Shipment
+--- bad_time
+select time '9:30' from Shipment
+--- bad_timestamp
+select timestamp '2026-12-31' from Shipment
+--- bad_uuid
+select uuid '123' from Shipment
+--- bad_bytes
+select bytes '0' from Shipment
+--- empty_request
+-- nothing but a comment
+--- empty_statement
+;
+--- too_long
+select number from Shipment where LONG(cost > 1 and , 21000) cost > 1
+--- too_deep
+select LONG(-(, 200)1LONG(), 200) from Shipment
+
+# Mistakes in the structure
+
+--- table_taken
+create table Shipment (a int)
+--- field_taken
+alter table Empty add column n int
+--- inverse_taken
+create table T (a references Warehouse inverse departures)
+--- rule_taken
+alter table Empty add constraint k check (n < 9), add constraint k check (n < 8)
+--- index_taken
+create index k on Empty (m); create index k on Empty (m, n)
+--- choice_taken
+alter type Stage add value 'new'
+--- unknown_choice
+alter type Stage rename value 'old' to 'older'
+--- unknown_rule
+alter table Shipment drop check (cost > 5)
+--- unknown_index
+drop index on Shipment (weight)
+--- table_in_use
+drop table Warehouse with data
+--- field_in_use
+alter table Shipment drop column cost with data
+--- type_in_use
+drop type Stage
+--- choice_in_use
+alter table Parcel alter column kind drop value 'big'
+--- choice_in_check
+create table T (a enum('x', 'y'), check (a != 'x')); alter table T alter column a drop value 'x'
+--- not_structure
+to: /structure
+{"database": "shipping", "query": "select number from Shipment"}
+--- no_fields
+create table T ()
+--- undeclared_field
+create table T (a int, unique (b))
+--- field_twice
+create index on Empty (n, n)
+--- bad_field_option
+create table T (a int inverse b)
+--- bad_decimal_places
+create table T (a decimal)
+--- bad_default
+alter table Road alter column fee set default 1.255
+--- default_not_allowed
+alter table Shipment alter column origin set default 5
+--- now_needs_timestamp
+create table T (a date default now())
+--- null_needs_optional
+alter table Shipment alter column origin set on delete set null
+--- no_choices
+alter type Spare drop value 'one'
+--- bad_choice
+create type Lines as enum ('LONG(x, 300)')
+--- choices_are_shared
+alter table Parcel alter column stage add value 'lost'
+--- bad_rule
+create table T (a int, unique (id))
+--- bad_check
+create table T (a int check (a > $n))
+--- not_comparable
+create index on Road (notes)
+--- rule_twice
+alter table Empty add unique (n, m), add unique (n, m)
+--- index_twice
+create index on Empty (n)
+--- same_ends
+create table T (a references Warehouse, from a to a)
+--- end_not_reference
+create table T (a int, b references Warehouse, from a to b)
+--- end_several_tables
+create table T (a references Warehouse | Inspector, b references Warehouse, from a to b)
+--- end_optional
+create table T (a references Warehouse optional, b references Warehouse, from a to b)
+--- ends_differ
+create table T (a references Warehouse, b references Inspector, between a and b)
+--- one_end_unique
+create table T (a references Warehouse unique, b references Warehouse, between a and b)
+--- end_inverse
+create table T (a references Warehouse inverse xs, b references Warehouse, between a and b)
+--- not_both_ways
+alter table Shipment set inverse nearby
+--- not_reference
+alter table Empty alter column n set on delete cascade
+--- cannot_convert
+alter table Empty alter column n type date
+--- converted_twice
+alter table Empty add column z int optional, alter column z type float
+--- slots_ran_out
+to: /structure
+{"database": "shipping", "query": "create table Wide (FIELDS(4097) z int)"}
+--- numbers_ran_out
+none: a database would have to have made four billion tables
+
+# The request itself
+
+--- bad_json
+to: /query
+{"database": "shipping"
+--- bad_utf8
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Authorization: LOGIN
+Content-Type: application/json
+Content-Length: 3
+
+"\xff"
+--- json_too_deep
+to: /query
+{"database": "shipping", "query": "select $j from Shipment", "parameters": {"j": {"json": LONG([, 200)LONG(], 200)}}}
+--- missing_request_field
+to: /query
+{"database": "shipping"}
+--- unknown_request_field
+to: /query
+{"database": "shipping", "query": "select name from Warehouse", "limit": 5}
+--- repeated_request_field
+to: /query
+{"database": "shipping", "database": "shipping", "query": "select name from Warehouse"}
+--- bad_request_field
+to: /query
+{"database": 5, "query": "select name from Warehouse"}
+--- bad_parameter
+select name from Warehouse where name = $n
+parameters: {"n": ["Sydney"]}
+--- bad_parameter_name
+select name from Warehouse where name = $n
+parameters: {"$n": "Sydney"}
+--- repeated_parameter
+select name from Warehouse where name = $n
+parameters: {"n": "Sydney", "n": "Perth"}
+--- too_many_parameters
+to: /query
+{"database": "shipping", "query": "select name from Warehouse", "parameters": MANY(10001)}
+--- wrong_type
+select name from Warehouse where name = $n
+parameters: {"n": {"date": 5}}
+--- bad_text
+select name from Warehouse where name = $n
+parameters: {"n": {"date": "today"}}
+--- overflow
+select name from Warehouse where name = $n
+parameters: {"n": {"int": "9223372036854775808"}}
+--- out_of_range
+select name from Warehouse where name = $n
+parameters: {"n": {"date": "2026-02-30"}}
+--- no_time_zone
+select name from Warehouse where name = $n
+parameters: {"n": {"timestamp": "2026-12-31T09:30:00"}}
+--- json_name_twice
+select name from Warehouse where name = $n
+parameters: {"n": {"json": {"a": 1, "a": 2}}}
+--- json_int_too_big
+select name from Warehouse where name = $n
+parameters: {"n": {"json": 92233720368547758080}}
+--- json_too_many_digits
+select name from Warehouse where name = $n
+parameters: {"n": {"json": 0.12345678901234567890123}}
+--- not_read_only
+update Shipment set cost = 5 where number = 1
+more: {"read_only": true}
+--- bad_write_id
+update Shipment set cost = 5 where number = 1
+more: {"write_id": "5"}
+--- write_id_too_new
+update Shipment set cost = 5 where number = 1
+more: {"write_id": "01ffffff-0000-7000-8000-000000000001"}
+--- write_id_too_old
+update Shipment set cost = 5 where number = 1
+more: {"write_id": "019b7e00-0000-7000-8000-000000000001"}
+--- ok
+update Shipment set cost = 500 where number = 1
+more: {"write_id": "SAME_ID"}
+--- write_id_reused
+update Shipment set cost = 501 where number = 1
+more: {"write_id": "SAME_ID"}
+--- time_limit_too_long
+select name from Warehouse
+more: {"time_limit_ms": 600001}
+--- wrong_content_type
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Authorization: LOGIN
+Content-Type: text/plain
+Content-Length: 2
+
+{}
+--- compressed_body
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Authorization: LOGIN
+Content-Type: application/json
+Content-Encoding: gzip
+Content-Length: 2
+
+{}
+--- body_too_big
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Authorization: LOGIN
+Content-Type: application/json
+Content-Length: 8388609
+
+--- unknown_path
+raw: yes
+GET /queries HTTP/1.1
+Host: localhost
+
+--- wrong_method
+raw: yes
+GET /query HTTP/1.1
+Host: localhost
+
+--- bad_target
+raw: yes
+GET http://localhost/health HTTP/1.1
+Host: localhost
+
+--- bad_http
+raw: yes
+HELLO
+
+--- http_version
+raw: yes
+GET /health HTTP/1.0
+Host: localhost
+
+--- bad_chunks
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Authorization: LOGIN
+Content-Type: application/json
+Transfer-Encoding: chunked
+
+zz
+--- bad_expectation
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Authorization: LOGIN
+Content-Type: application/json
+Content-Length: 2
+Expect: a miracle
+
+{}
+--- repeated_header
+raw: yes
+GET /health HTTP/1.1
+Host: localhost
+Origin: https://a.example
+Origin: https://b.example
+
+--- bad_request_id
+raw: yes
+GET /health HTTP/1.1
+Host: localhost
+Hemolith-Request: not a name!
+
+--- head_too_big
+raw: yes
+GET /health HTTP/1.1
+Host: localhost
+X-Long: LONG(x, 20000)
+
+--- unknown_host
+raw: yes
+GET /health HTTP/1.1
+Host: db.example.com
+
+--- web_page
+raw: yes
+GET /health HTTP/1.1
+Host: localhost
+Origin: https://example.com
+
+# Logging in and permissions
+
+--- not_logged_in
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Content-Type: application/json
+Content-Length: 2
+
+{}
+--- bad_login_header
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Authorization: Basic !!!
+Content-Type: application/json
+Content-Length: 2
+
+{}
+--- bad_login_name
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Authorization: Basic YSViOmM=
+Content-Type: application/json
+Content-Length: 2
+
+{}
+--- bad_login
+raw: yes
+POST /query HTTP/1.1
+Host: localhost
+Authorization: Basic YW5uOndyb25n
+Content-Type: application/json
+Content-Length: 2
+
+{}
+--- unknown_database
+to: /query
+{"database": "nothing", "query": "select name from Warehouse"}
+--- missing_permission
+user: clerk
+update Shipment set cost = 5 where number = 1
+--- not_allowed
+user: clerk
+to: /manage
+{"action": "list_users"}
+
+# Managing users
+
+--- unknown_action
+to: /manage
+{"action": "fly"}
+--- bad_permission
+to: /manage
+{"action": "grant", "role": "reader", "permissions": [{"allow": "everything"}]}
+--- too_many_listed
+to: /manage
+{"action": "create_user", "user": "new", "roles": [LONG("reader"\, , 1000)"reader"]}
+--- name_taken
+to: /manage
+{"action": "create_role", "role": "reader"}
+--- name_empty
+to: /manage
+{"action": "create_role", "role": ""}
+--- name_too_long
+to: /manage
+{"action": "create_role", "role": "LONG(x, 129)"}
+--- password_too_short
+to: /manage
+{"action": "create_user", "user": "new", "password": "short"}
+--- password_too_long
+to: /manage
+{"action": "create_user", "user": "new", "password": "LONG(x, 1025)"}
+--- unknown_user
+to: /manage
+{"action": "remove_user", "user": "nobody"}
+--- unknown_role
+to: /manage
+{"action": "give_role", "user": "clerk", "role": "nothing"}
+--- last_admin
+to: /manage
+{"action": "remove_user", "user": "ann"}
+--- not_a_manager
+to: /manage
+{"action": "allow_handing_out", "user": "clerk", "role": "reader"}
+--- maker_cannot_hand_out
+to: /manage
+{"action": "give_role", "user": "kept", "role": "reader"}
+
+# Too much for one request
+
+--- out_of_time
+select count(*) from Shipment as a where exists(Shipment as b where exists(Shipment as c where exists(Shipment as d where exists(Shipment as e where exists(Shipment as f where a.cost + b.cost + c.cost + d.cost + e.cost + f.cost = 7)))))
+server: time_limit_ms=1
+--- work_limit
+select number from Shipment order by number
+server: work=3
+--- memory_limit
+select list(number from departures) from Warehouse
+server: memory_mb=0
+--- too_many_rows
+select number from Shipment
+more: {"row_limit": 5}
+--- ok
+create table Note (body text)
+--- ok
+insert into Note set body = 'LONG(x, 200000)'; insert into Note set body = 'LONG(y, 50000)'
+--- reply_too_big
+insert into Note set body = 'z'; select a.body, list(body from Note) as l, list(body from Note) as m, list(body from Note) as n, list(body from Note) as o, list(body from Note) as p from Note as a
+more: {"write_id": "NEW_ID"}
+--- ok
+create table Big (a text, b text, w references Warehouse, v references Warehouse optional)
+# The storage adds a few bytes for each reference, so a row that's only just small enough gets this instead of bad_value.
+--- row_too_long
+insert into Big set a = $a, b = $b, w = one(Warehouse where name = 'Sydney'), v = one(Warehouse where name = 'Sydney')
+parameters: {"a": "LONG(x, 1000000)", "b": "LONG(y, 114050)"}
+--- row_too_big
+none: a row over 8 MB takes many requests to save. hemolith/program/checks/together.py gets it.
+--- write_too_large
+none: one write has to need more than 256 MB of memory
+
+# Busy
+
+--- too_many_connections
+raw: yes
+server: connections=1
+idle: 1
+GET /health HTTP/1.1
+Host: localhost
+
+--- head_too_slow
+raw: yes
+server: head_time_ms=50
+GET /health HTTP/1.1
+Host: localhost
+...
+--- request_too_slow
+raw: yes
+server: request_time_ms=200
+POST /query HTTP/1.1
+Host: localhost
+Authorization: LOGIN
+Content-Type: application/json
+Content-Length: 500
+
+{
+--- too_busy
+none: it takes several requests at the same moment. hemolith/server/checks/attack.py gets it.
+--- too_many_bodies
+none: it takes several big requests at the same moment. hemolith/server/checks/attack.py gets it.
+--- memory_busy
+none: it takes several big requests at the same moment. hemolith/server/checks/attack.py gets it.
+--- structure_busy
+none: it takes two structures at the same moment. hemolith/server/checks/attack.py gets it.
+--- management_busy
+none: it takes several changes to users at the same moment. hemolith/server/checks/manage.py gets it.
+--- structure_changed
+none: the structure has to change again and again while a request starts. hemolith/program/checks/together.py gets it.
+--- stopping
+none: the server has to be stopping. hemolith/server/checks/attack.py gets it.
+
+# When the disk or the computer fails
+
+--- disk_full
+none: the disk has to be full.
+--- disk_error, damaged_page
+none: the disk has to refuse a page, or give back something else than what was saved.
+--- maybe_saved, not_saved, database_stopped, database_unavailable
+none: the disk has to fail while something is being saved, or when a database is opened again.
+--- random_failed, no_randomness
+none: the system has to refuse to give random numbers.
+--- cache_busy
+none: every page in memory has to be in use, ten thousand tries in a row.
+
+# When something is used up
+
+--- file_full
+none: a database would have to have four billion pages.
+--- ids_run_out
+none: a server would have to have made four billion users and roles.
+
+# Mistakes in Hemolith itself
+
+--- broken_answer, broken_storage, saved_without_answer, no_users, impossible, lost_request, not_kept
+mistake: it says that one of Hemolith's own parts did something impossible.
+--- damaged, damaged_entry, damaged_reply, damaged_row, damaged_schema, damaged_settings, bad_row, old_row_version, other_schema_format
+mistake: every page has a checksum, so a damaged one is damaged_page. A page that's whole and makes no sense was written that way.
+--- row_numbers_ran_out
+mistake: a table has numbers for four quintillion rows.
+--- ids_exhausted
+mistake: an ID has room for the time up to the year 10889.
+--- already_begun, busy, must_undo, not_begun, request_over, write_stopped, other_database, loaded_for_another_write
+mistake: one part would have to call another in the wrong order.
+--- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, value_too_long, write_id_used, log_still_switching
+mistake: another part checks this first, so the storage would have to be asked for something that can't be.
+--- write_id_expired
+none: the write_id would have to turn 24 hours old while the write runs.
+
+# Codes that stay inside
+
+--- bad_root
+never: when a database is opened, a client gets database_unavailable or not_saved, with this in its words. While the store saves or tidies up, the database stops instead, and that has codes of its own.
+--- bad_record, cache_too_small, too_many_seats, database_exists, database_in_use, database_not_found, disk_keeps_failing, log_bad_mark, log_damaged, log_no_such_record, log_not_all_read, log_other_version, not_a_hemolith_file, not_enough_memory, other_format_version, other_page_size
+never: it only happens when a database is opened or made. A client gets database_unavailable or not_saved, with this in its words.
+--- too_many_sessions, no_seats
+never: it's sent as too_busy.
+--- stopped
+never: the server sends its own reason in its place.
+--- log_stopped
+never: it's sent as database_stopped or database_unavailable.
+--- cache_full
+never: the store makes room and tries again.
+--- does_not_fit
+never: only the storage that tests keep in memory says this. A real database says change_needs_every_row.
+--- not_finite
+never: a parameter that isn't a number gets bad_text, and a sum that gets too big number_overflow.
+--- wrong_table
+never: it's sent as bad_value, or the query is refused first, with type_mismatch.
+--- no_key
+never: the query is refused first, with not_comparable or type_mismatch.
+--- too_many_fields
+never: the query is refused first, with slots_ran_out.
+--- needs_names
+never: only what writes a request for a client says this.
+--- reserved_name, built_in_type
+never: the query is refused first, with reserved_word.
+--- long_name
+never: the query is refused first, with bad_name.
+--- bad_places
+never: the query is refused first, with bad_decimal_places.
+--- no_targets
+never: the query is refused first, with expected.
+--- target_twice
+never: the query is refused first, with duplicate_name.
