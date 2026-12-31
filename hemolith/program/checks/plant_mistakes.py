@@ -258,6 +258,8 @@ MISTAKES = [
      "    push_varint(mut r, steps.len())\n    for step in steps {", "    push_varint(mut r, 0)\n    for step in steps[..0] {", structure("cuts")),
     ("a new structure is answered before it's in the log", S + "write.blood",
      "    if (try log.wait(logged)).is_err() {", "    if logged < 6 && (try log.wait(logged)).is_err() {", structure("cuts")),
+    ("a load that fails also clears up other databases that wait for it", E + "exports.blood", "e.finish_removal(.Some(number))", "e.finish_removals()",
+     ("blood", "test", "hemolith/engine", "-k", "a load that fails")),
     ("a disk that won't do still gets half a server", E + "engine.blood", "    if !is_there(\"${own_folder(folder)}/data\")? { hemolith.store.check_disk(", "    if false { hemolith.store.check_disk(",
      ("blood", "test", "hemolith/engine", "-k", "disks:")),
     ("the server opens a data file from another database", E + "place.blood", "hemolith.store.Options { id: .Some(id), ..o.store.clone() }", "o.store.clone()",
