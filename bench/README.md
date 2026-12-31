@@ -65,6 +65,9 @@ A failure is written down as what it is, and the rest goes on: it **never starte
 answer**, **couldn't do everything**, **has the wrong rows** or **didn't flush every commit**. The page lists them at the top. Starting the same
 command again tries only what's missing.
 
+**A server that dies or hangs is always on the page,** also if the next try went well: when it happened, the exit code, whether Linux stopped it for its
+memory, and the last lines of its log.
+
 A failure also decides which figures can be shown. These are void, whatever their own run looked like:
 
 - every figure of a database that gave a wrong answer when it was checked, on that size

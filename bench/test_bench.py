@@ -806,6 +806,8 @@ class Failures(unittest.TestCase):
             b.load_one(db)
             self.assertEqual(went, ["prepare", "from the start", "carry on", "carry on"])
             self.assertEqual(b.marker("load", "a")["result"]["goes"], 3)
+            found = [bench.read_json(p) for p in glob.glob(os.path.join(self.dir, "small", "fault-load-a-*"))]
+            self.assertEqual([(x["kind"], x["why"]) for x in found if x["kind"] == kind], [(kind, "exit code 137")] * 2)
         # But it doesn't go on for ever, and what's there stays for the next run. The same goes for a server that doesn't work at all.
         for trouble, even_empty in ((bench.Trouble("stopped by itself", "exit code 137"), None), (bench.Trouble("never started", "exit code 1"), bench.Trouble("never started", "exit code 1"))):
             went.clear()
@@ -924,6 +926,9 @@ class Failures(unittest.TestCase):
         b.time()
         self.assertEqual(tried, [("a", ("friend_feed",))])
         self.assertEqual(glob.glob(os.path.join(self.dir, "small", "failed-*")), [])
+        # That went well, and the results still have both times that it hung: with the others, and alone.
+        found = [bench.read_json(p) for p in sorted(glob.glob(os.path.join(self.dir, "small", "fault-*")))]
+        self.assertEqual([(x["step"], x["database"], x["kind"], x["workload"].count(",") > 0) for x in found], [("time", "a", "stopped answering", True), ("time", "a", "stopped answering", False)])
 
     def test_gives_up_on_a_server_that_never_starts(self):
         b = self.loaded(self.bench(size="large", no_lock=True, db="a,b"))
@@ -1021,6 +1026,34 @@ class Failures(unittest.TestCase):
         self.assertEqual(self.failure("load", "a")["why"], "no such file WORK/small/x, or HOME/y")
 
 
+    def test_how_a_server_ended_goes_in_the_results(self):
+        b = self.bench(db="a", port_shift=0)
+        db, state, log = b.spec["databases"][0], ["false true 137 2026-12-31T04:40:41.99Z"], "".join(f"line {n} of {self.dir}/x\n\n" for n in range(12))
+        with unittest.mock.patch.object(bench, "capture", lambda *a, **k: state[0]), unittest.mock.patch.object(bench, "run", lambda *a, **k: argparse.Namespace(stdout=log)):
+            b.failed("load", db, bench.Trouble("stopped by itself", b.how_it_ended(db)))
+            state[0] = "false false 101 2026-12-31T04:50:41.99Z"
+            b.keep_fault("load", db, bench.Trouble("stopped by itself", b.how_it_ended(db)))
+            state[0] = "true false 0 0001-01-01T00:00:00Z"
+            self.assertIsNone(b.how_it_ended(db))
+            # One that hangs is still there, so only its log can say anything.
+            b.stop, b.docker_args, b.wait_until_ready = lambda db: None, lambda *a: [], lambda db: True
+            with unittest.mock.patch.object(bench, "Server", lambda name: name), self.assertRaises(subprocess.CalledProcessError) as e, b.running(db | {"image": "i"}, None, "0", (), 1):
+                raise subprocess.CalledProcessError(bench.HUNG, ["driver"])
+            b.failed("check", db, e.exception)
+            state[0] = ""
+            self.assertEqual(b.how_it_ended(db), "its container is gone")
+        b.failed("load", db, bench.Trouble("has the wrong rows", "off by 1"))  # that isn't the server dying, and the failure itself says it
+        found = [bench.read_json(p) for p in sorted(glob.glob(os.path.join(self.dir, "small", "fault-*")), key=lambda p: p[-27:])]  # the end of the name is the time
+        self.assertEqual([(x["kind"], x.get("exit_code"), x.get("killed_for_memory"), x.get("ended")) for x in found], [
+            ("stopped by itself", 137, True, "2026-12-31T04:40:41+00:00"), ("stopped by itself", 101, False, "2026-12-31T04:50:41+00:00"), ("stopped answering", None, None, None)])
+        for x in found:
+            self.assertEqual(x["log"], [f"line {n} of WORK/x" for n in range(2, 12)])
+        with unittest.mock.patch.object(bench, "STOPPING", threading.Event()) as told:
+            told.set()
+            b.keep_fault("load", db, bench.Trouble("stopped by itself", "we did that"))
+        self.assertEqual(len(glob.glob(os.path.join(self.dir, "small", "fault-*"))), 3)
+
+
 class Page(unittest.TestCase):
     """The results page never shows a figure that isn't what it looks like."""
 
@@ -1080,6 +1113,20 @@ class Page(unittest.TestCase):
         self.assertNotIn("cleared", self.page())
         bench.write_json(self.path("small", "load-a.json"), loaded | {"clearing_seconds": 57.1, "start_seconds": 0.4})
         self.assertIn("which cleared the log in 57.1 s, and then it started in 0.4 s. Postgres does this by itself when it stops.", self.page())
+
+    def test_servers_that_died_are_on_the_page(self):
+        self.assertNotIn("Servers that died", self.page())
+        died = {"size": "small", "step": "load", "database": "a", "label": "A", "workload": None, "kind": "stopped by itself", "why": "exit code 137", "when": "2026-12-31T04:41:00+00:00",
+                "ended": "2026-12-31T04:40:41+00:00", "exit_code": 137, "killed_for_memory": False, "program": self.program("a", "one"), "log": ["request=1", "request=2"]}
+        bench.write_json(self.path("small", "fault-load-a-1.json"), died)
+        page = self.page()
+        self.assertIn("- 2026-12-31 04:40:41 UTC, small, A, load: it **stopped by itself**. exit code 137. Linux did not stop it for its memory. Built from commit cccccccccccc (file one).", page)
+        self.assertIn("  ```\n  request=1\n  request=2\n  ```\n", page)
+        bench.write_json(self.path("small", "fault-load-a-1.json"), died | {"killed_for_memory": True})
+        self.assertIn("Linux stopped it for going over its memory cap", self.page())
+        bench.write_json(self.path("small", "fault-load-a-1.json"), {k: died[k] for k in died if k not in ("exit_code", "ended")} | {"kind": "stopped answering", "why": "gave up", "log": []})
+        self.assertIn("- 2026-12-31 04:41:00 UTC, small, A, load: it **stopped answering**. gave up.", self.page())
+        self.assertIn("Its log was empty or gone.", self.page())
 
     def test_stops_are_on_the_page(self):
         self.assertNotIn("Stops:", self.page())

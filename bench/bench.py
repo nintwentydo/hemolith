@@ -71,7 +71,12 @@ class Trouble(SystemExit):
 
     def __init__(self, kind, why=""):
         super().__init__(f"{kind}: {why}" if why else kind)
-        self.kind, self.why = kind, why
+        self.kind, self.why, self.words = kind, why, getattr(why, "words", {})
+
+
+class Ended(str):
+    """How a server ended, in words. `words` has the parts, and the last lines of its log."""
+    words = {}
 
 
 class CantAddUp(Trouble):
@@ -84,8 +89,12 @@ class SomeFailed(SystemExit):
 
 def trouble_of(e):
     """Any failure, as a Trouble."""
-    if isinstance(e, Trouble):
-        return e
+    t = e if isinstance(e, Trouble) else as_trouble(e)
+    t.words = t.words or getattr(e, "words", {})
+    return t
+
+
+def as_trouble(e):
     if isinstance(e, subprocess.TimeoutExpired):
         return Trouble("stopped answering", f"gave up after {e.timeout / 60:.0f} minutes")
     if isinstance(e, subprocess.CalledProcessError):
@@ -273,9 +282,23 @@ class Bench:
         t.why = self.without_paths(t.why)
         what = ": ".join(filter(None, [db and db["name"], step, workload]))
         say(f"FAILED: {self.size}, {what}. It {t.kind}. {t.why}")
+        if db and t.kind in ("never started", "stopped by itself", "stopped answering"):
+            self.keep_fault(step, db, t, workload)
         write_json(self.failure_path(step, db, workload), {"size": self.size, "step": step, "database": db and db["name"], "label": db and db["label"],
                                                            "workload": workload, "kind": t.kind, "why": t.why, "when": now().isoformat(timespec="seconds"),
                                                            "program": self.program_made(db) if db else None})
+
+    def keep_fault(self, step, db, t, workload=None):
+        """A server that dies or hangs is a fault, also when trying again goes well. A failure is forgotten then, but this stays with the results."""
+        if STOPPING.is_set():
+            return
+        when = now()
+        name = "-".join(filter(None, ["fault", step, db["name"] + (self.args.tag if workload else ""), when.strftime("%Y%m%d-%H%M%S-%f")]))
+        say(f"{self.size}, {db['name']}: this stays in the results, whatever happens next")
+        write_json(os.path.join(self.raw, name + ".json"), {
+            "size": self.size, "step": step, "database": db["name"], "label": db["label"], "workload": workload, "kind": t.kind, "why": self.without_paths(t.why),
+            "when": when.isoformat(timespec="seconds"), "program": self.program_made(db)}
+            | t.words | {"log": [self.without_paths(line) for line in t.words.get("log") or []]})
 
     def without_paths(self, text):
         """Results get published, and nobody else needs to know where things are on this machine."""
@@ -437,6 +460,7 @@ class Bench:
                 # What the driver saw is only the result, if the server has gone.
                 if ended := self.how_it_ended(db):
                     raise Trouble("stopped by itself", ended) from e
+                e.words = getattr(e, "words", {}) or {"log": self.last_lines(db)}
                 raise
             if ended := self.how_it_ended(db):
                 raise Trouble("stopped by itself", ended)
@@ -445,16 +469,22 @@ class Bench:
 
     def how_it_ended(self, db):
         """Nothing if a server still runs. Otherwise, how it ended and the last it said."""
-        state = capture(["docker", "inspect", "-f", "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}", self.container(db)], check=False).split()
+        state = capture(["docker", "inspect", "-f", "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}} {{.State.FinishedAt}}", self.container(db)], check=False).split()
         if state[:1] == ["true"]:
             return None
         if not state:
-            return "its container is gone"
+            return Ended("its container is gone")
+        last = self.last_lines(db)
+        out = Ended(f"exit code {state[2]}" + (", because Linux killed it for going over its memory cap" if state[1] == "true" else "")
+                    + (f". The last it said: {last[-1][:200]}" if last else ". It said nothing"))
+        out.words = {"ended": state[3][:19] + "+00:00", "exit_code": int(state[2]), "killed_for_memory": state[1] == "true", "log": last}
+        return out
+
+    def last_lines(self, db):
+        """The end of a server's log. It's printed too, and longer."""
         logs = run(["docker", "logs", "--tail", "40", self.container(db)], check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
         print(logs, end="", flush=True)
-        last = [line.strip() for line in logs.splitlines() if line.strip()][-1:]
-        return (f"exit code {state[2]}" + (", because Linux killed it for going over its memory cap" if state[1] == "true" else "")
-                + (f". The last it said: {last[0][:200]}" if last else ". It said nothing"))
+        return [line.strip()[:300] for line in logs.splitlines() if line.strip()][-10:]
 
     def wait_until_ready(self, db):
         end = time.time() + (self.start_seconds or START_SECONDS)
@@ -678,6 +708,7 @@ class Bench:
                     old = None  # it works, but not with these files
                 elif not old and not (tried and t.kind == "has the wrong rows"):
                     raise
+                self.keep_fault("load", db, t)
                 say(f"{self.size}, {db['name']}: the load was cut off. It {t.kind}. {t.why}. "
                     + ("Carrying on with what's loaded so far" if old else "This server can't use what's there, so it's loaded from the start"))
 
@@ -1032,6 +1063,7 @@ class Bench:
                     continue
                 if len(r.workloads) > 1:
                     say(f"{name}: {', '.join(r.workloads)} failed together, so each will be tried by itself. It {r.trouble.kind}. {r.trouble.why}")
+                    self.keep_fault("time", r.db, r.trouble, ", ".join(r.workloads))
                     again.extend([(r.db, [w])] for w in r.workloads)
                     continue
                 self.failed("time", r.db, r.trouble, r.workloads[0])
@@ -1525,8 +1557,9 @@ class Run:
         if self.server and t.kind not in ("never started", "stopped by itself"):
             if ended := self.bench.how_it_ended(self.db):
                 return Trouble("stopped by itself", ended)
+            t.words = t.words or {"log": self.bench.last_lines(self.db)}
         if self.proc and self.proc.poll() == HUNG or self.overran and t.kind == "failed":
-            return Trouble("stopped answering", self.overran or t.why)
+            t.kind, t.why = "stopped answering", self.overran or t.why
         return t
 
     def start(self):
@@ -2250,8 +2283,22 @@ def how_whole(folder, everything):
     if failures:
         out += ["**What went wrong.** Each of these was left out, or is void below:", ""]
         out += [f"- {x['size']}, {x['label'] + ', ' if x['label'] else ''}{x['step']}{', ' + x['workload'] if x['workload'] else ''}: "
-                f"{'' if x['kind'].startswith('a check') or not x['label'] else 'it '}**{x['kind']}**" + (f". {one_line(x['why'])}" if x["why"] else "") for x in failures] + [""]
-    return out
+                f"{'it ' if x['label'] else ''}**{x['kind']}**" + (f". {one_line(x['why'])}" if x["why"] else "") for x in failures] + [""]
+    return out + faults_seen(folder)
+
+
+def faults_seen(folder):
+    """Every time a server died or hung, also if the next try went well."""
+    found = [read_json(p) for size in SIZES for p in sorted(glob.glob(os.path.join(folder, size, "fault-*.json")))]
+    if not found:
+        return []
+    out = ["**Servers that died, hung or failed.** Each time is here, also if trying again went well:", ""]
+    for x in sorted(found, key=lambda x: x["when"]):
+        how = f"exit code {x['exit_code']}. Linux {'stopped it for going over its memory cap' if x['killed_for_memory'] else 'did not stop it for its memory'}" if "exit_code" in x else one_line(x["why"])
+        out += [f"- {(x.get('ended') or x['when'])[:19].replace('T', ' ')} UTC, {x['size']}, {x['label']}, {x['step']}{', ' + x['workload'] if x['workload'] else ''}: it **{x['kind']}**. "
+                f"{how.rstrip('.')}." + (f" Built from {program_words(x['program'])}." if x.get("program") else "")]
+        out += (["", "  The last of its log:", "", "  ```", *(f"  {line.replace('```', '')}" for line in x["log"]), "  ```", ""] if x["log"] else ["  Its log was empty or gone."])
+    return [*out, ""]
 
 
 def one_line(text):
