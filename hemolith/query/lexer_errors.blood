@@ -189,6 +189,7 @@ priv fn strange_letter(source: str, start: u64, mut report: Report) -> Stop {
 priv fn strange(source: str, tokens: Vec<Token>, start: u64, mut report: Report) -> Stop {
     let bytes: [u8] = source
     let rest: view str = source[start..]
+    if strange_search(source, tokens, start, mut report) is .Some(found) { return found }
     let known: [(str, Code, str, str); 26] = [
         ("===", .BadOperator, "Compare with a single =.", "="),
         ("==", .BadOperator, "Compare with a single =.", "="),

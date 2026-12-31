@@ -48,7 +48,7 @@ An error is the whole reply. Leave `error` out of an answer, instead of sending 
 
 - Each line is JSON in UTF-8, with no half of a character pair.
 - A name is in an object once.
-- A number with a point or an exponent is the shortest one that gives its float, and so is any number in a `float` field. That's what Python and JavaScript print. `0.1`, `0.10` and `1e-1` are all fine, because they're the same number. `0.10000000000000001` isn't, and neither are `1e-500` and `-0`.
+- A number with a point or an exponent is the shortest one that gives its float, and so is any number in a `float` field or a vector. That's what Python and JavaScript print. `0.1`, `0.10` and `1e-1` are all fine, because they're the same number. `0.10000000000000001` isn't, and neither are `1e-500` and `-0`.
 - Lists and objects are nested at most 500 deep. What's inside the deepest one doesn't count.
 
 A program that's still being built can answer with the code `not_built`. The runner counts those apart, and they still fail the run unless you pass `--allow-not-built`.
@@ -72,12 +72,17 @@ Both directions use the same forms.
 | `id` | Text, lower case | `"019b0000-0000-7000-8000-000000000001"` |
 | `table_and_id` | What `owner.id` gives if `owner` can name several tables. It can be a parameter too, for any reference. A parameter like this is only JSON if it's set into a `json` field. Always an object with these two names. | `{"table": "Post", "id": "019b0000-0000-7000-8000-000000000001"}` |
 | A reference, in `open` and `dump` | The row's ID. If it can name several tables, `{"table": "Post", "id": "…"}`. | |
+| `vector(3)` | An array of numbers, with points or without | `[0.1, -2, 3e-05]` |
 | `list(int)`, `list(int, text)` | An array, or an array of arrays | `[1, 4]`, `[[1, "a"]]` |
 | A missing value | `null` | |
 
 Floats are compared exactly, including the sign, so `-0.0` isn't `0.0`. A `float` never comes back as `-0.0`.
 
 In a `table_and_id`, the table is `null` if this login can't see it. In a parameter, a table this login can't see is `unknown_table`, with the same words as one that isn't there. The reference has no logins, so no question covers either.
+
+**Vectors.** The type is `vector(3)` in an answer, whatever its measure. Each number that comes back is the shortest decimal that gives its 32-bit float, as [search.md](search.md) explains. The runner compares them exactly, except that `5` and `5.0` are the same.
+
+**A parameter that's a list** takes the type of the vector field it meets, either in `distance` or when it's saved. If it meets a JSON field, it's still JSON. The two treat long numbers differently. A vector reads each one as a float and rounds it, so `0.12345678901234567890` is fine. JSON refuses it (`bad_value`), because it would come back different. A vector can also be sent as text, such as `"[0.1, -2, 3e-5]"`. In `open` it's always a list.
 
 A column's type is one of these names. `decimal` with no places is the result of a division. A bare `select null` has the type `null`.
 
@@ -96,6 +101,9 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `bad_value` | A value that doesn't fit its type, such as a date that isn't real or a timestamp with no zone |
 | `use_is_null` | `= null` and its relatives |
 | `many_rows` | A small table where one value is needed |
+| `no_text_index` | A search of a text field that has no text index |
+| `no_words` | A search with no words in it, or a missing one |
+| `too_many_words` | A search with more than 1,000 different words, or more than 65,536 bytes of text |
 | `whole_row` | A row where one value is needed |
 | `misplaced_total` | A total where there's nothing to add up |
 | `not_fixed` | A field that varies within a group |
@@ -254,5 +262,11 @@ s1 [1, "@A", "@B", 500, null]
 `"@A"` means the row labelled `A`. The runner turns each label into a fixed ID before it sends anything, and turns IDs back into labels in what it gets. Labels are unique across a data set. They work in `rows`, `params` and `after`, and in an answer's `id` columns, but not inside the text of a request. Text that really starts with `@` is written `@@`.
 
 A `.rows` file can start with a line such as `schema shop`. It then uses the tables in `data/shop.sql`, so several data sets can share them. Without that line it uses the `.sql` file with its own name. Lines that start with `#` are comments, both in `.rows` files and between questions.
+
+**Close enough.** Write `float~` for a column that holds a `score` or a `distance`, as in `{"title": "text", "score": "float~"}`. It works inside a list too, as in `list(float~)`. In `--- after`, put the `~` after the field's name: `{"rank~": 0.5}`. The program still has to say `float`, and each value has to be within `1e-12 × max(1, the larger size)` of the one written here.
+
+Two right programs can differ in the last digits, because logarithms aren't rounded the same everywhere, and a sum can be added in another order. [search.md](search.md) works out the limit. It's off unless a question asks for it, because everything else in Hemolith has one exact answer, and being close would hide a mistake there. A score that's out by 1e-9 fails.
+
+**Rows that tie on a score.** They come back oldest first, so their order is part of the answer. A question that depends on it names `search-ties`. Then `--shuffle` leaves its rows in the order they're written.
 
 **Order inside a list.** If a list has an `order by` or comes from `edges` or `nodes`, its order counts. If it doesn't, write `{"any order": [1, 2]}` for the value.

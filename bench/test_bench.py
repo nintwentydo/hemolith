@@ -173,13 +173,16 @@ class Ledger(unittest.TestCase):
             write_csv(d, "orders", "id,customer,placed_at,status,total,note", self.ORDERS)
             write_csv(d, "order_lines", "order,line,product,quantity,price", self.LINES)
             start = {"stock": 1000}
+            write_csv(d, "products", "id,sku,name,category,price,stock", [(i, "s", "N", "x", 10, 250) for i in (518, 519, 8482, 8483)])
             for name in ("orders", "order_lines"):
                 start |= oracle.part_of_totals((d, name))
-            nothing = dict.fromkeys(("orders", "order_total", "order_lines", "line_quantity", "line_value", "line_products", "order_ids"), 0)
-            for name, value in (("totals.json", start), ("ledger.json", nothing | {"deleted": None, "updated": None} | ledger)):
+            nothing = dict.fromkeys(("orders", "order_total", "order_lines", "line_quantity", "line_value", "line_products", "order_ids", "line_marks"), 0)
+            for name, value in (("totals.json", start), ("ledger.json", nothing | {"deleted": None, "updated": None, "taken": None} | ledger)):
                 with open(os.path.join(d, name), "w") as f:
                     json.dump(value, f)
-            return oracle.after(d, d, os.path.join(d, "ledger.json"), changes)
+            got = oracle.after(d, d, os.path.join(d, "ledger.json"), changes)
+            self.marks, self.stock = got.pop("line_marks"), {k: got.pop(k) for k in list(got) if k.startswith("stock of ")}
+            return got
 
     def test_totals_before_any_write(self):
         self.assertEqual(self.after(), {
@@ -198,6 +201,19 @@ class Ledger(unittest.TestCase):
     def test_an_order_changed_and_then_deleted(self):
         got = self.after(deleted=[3], updated={"3": "on hold"})
         self.assertEqual((got["orders"], got["orders paid"], got["order_ids paid"], got.get("orders on hold", 0)), (2, 1, 2, 0))
+
+    def test_each_product_has_a_stock_of_its_own(self):
+        for changes in (False, True):
+            self.after(changes, line_marks=-5)
+            self.assertEqual((self.marks, set(self.stock.values())), (-5, {250}))
+            self.after(changes, taken={"518": 1, "8483": 1}, line_quantity=2)
+            self.assertEqual(self.stock, {"stock of 518": 249, "stock of 519": 250, "stock of 8482": 250, "stock of 8483": 249})
+            # The right orders, and what they took came from other products. The sum of the stock is right, and so was the sum of a simple hash
+            wrong = {"stock of 518": 250, "stock of 519": 249, "stock of 8482": 249, "stock of 8483": 250}
+            self.assertEqual(sum(wrong.values()), sum(self.stock.values()))
+            off = bench.off_by(wrong, self.stock)
+            self.assertEqual(off, {"stock of 518": 1, "stock of 519": -1, "stock of 8482": -1, "stock of 8483": 1})
+            self.assertEqual(bench.why_void(measurement([1]), GOOD | {"off_by": off}), ["4 products have the wrong stock, such as number 518"])
 
     def test_quick_changes(self):
         got = self.after(changes=True, orders=1, order_total=20, order_lines=1, line_quantity=2, line_value=20, line_products=8, order_ids=9)
@@ -537,6 +553,24 @@ sys.exit(sys.argv[1] == "rm" and not {works})
             time.sleep(0.1)
             self.assertEqual((rest, going(pid)), (["cleared up", ""], False), got.stderr)
 
+    def test_being_told_to_stop_while_python_closes_down(self):
+        # Python has put back its own way of taking signals by the time that it lets go of `late`. This run ends at once, because the tests have no Docker
+        program = """if True:
+            import os, signal, sys
+            import bench
+
+            class Late:
+                def __del__(self, kill=os.kill, me=os.getpid(), number=signal.SIGTERM):
+                    print("told", flush=True)
+                    kill(me, number)
+
+            late = Late()
+            bench.containers = lambda name="": []
+            bench.main(["HEAD", "--out", sys.argv[1]])
+            """
+        got = subprocess.run([sys.executable, "-c", program, os.path.join(self.dir, "out")], cwd=bench.HERE, capture_output=True, text=True, timeout=20)
+        self.assertEqual((got.stdout.split("\n")[-2:], got.returncode), (["told", ""], 1), got.stderr)
+
     def test_waits_for_strace_but_not_for_one_that_ended(self):
         status = os.path.join(self.dir, "status")
         ended, tracing = argparse.Namespace(poll=lambda: 1), argparse.Namespace(poll=lambda: None)
@@ -608,6 +642,16 @@ class Worth(unittest.TestCase):
         void = lambda balance=GOOD, **changes: "; ".join(bench.why_void(measurement([100, 100], **changes), balance))
         self.assertEqual((void(), void(None)), ("", ""))
         self.assertEqual(void(wrong=1), "1 wrong answers")
+        self.assertEqual(void(repeats=[{"requests": 999, "per_second": 9}], errors=1), "")
+        self.assertEqual("2 requests failed, and 0 while it warmed up, which is more than one in a thousand", void(repeats=[{"requests": 999, "per_second": 9}], errors=2, timeouts=1))
+        self.assertIn("2 requests failed", void(repeats=[{"requests": 999, "per_second": 9}], timeouts=2))
+        self.assertEqual(void(repeats=[{"requests": 999, "per_second": 9}], thrown_away=[{"requests": 999, "per_second": 9}], errors=2), "")  # it's a share of all
+        warm = {"requests": 1999, "errors": 0, "timeouts": 0, "wrong": 0}
+        self.assertEqual(void(warming=warm | {"errors": 1}), "")
+        self.assertEqual("0 requests failed, and 3 while it warmed up, which is more than one in a thousand", void(warming=warm | {"errors": 3}))
+        self.assertEqual("1 wrong answers while it warmed up", void(warming=warm | {"wrong": 1}))
+        self.assertEqual(void(GOOD | {"off_by": {"stock of 7": 1}}), "1 products have the wrong stock, such as number 7")
+        self.assertEqual(void(GOOD | {"off_by": {"line_marks": 12345, "stock": 1}}), "some new order line isn't what was ordered; counts are off by {'stock': 1}")
         self.assertIn("counts are off by {'orders': -1}", void(GOOD | {"off_by": {"orders": -1}}))
         self.assertIn("2 rows were wrong", void(GOOD | {"wrong_rows": 2}))
         self.assertIn("what became of 9 writes", void(GOOD | {"unknown": 9}))
@@ -620,6 +664,7 @@ class Worth(unittest.TestCase):
         busy = lambda **more: [{"requests": 5, "seconds": 10, "per_second": 100, "client_cores": 1.0} | more]
         self.assertEqual(notes(), "")
         self.assertEqual(notes(errors=3, timeouts=2), "3 requests failed, and 2 of them had no answer in time")
+        self.assertEqual(notes(warming={"requests": 9999, "errors": 1, "timeouts": 2, "wrong": 0}), "2 requests failed while it warmed up")
         self.assertIn("unsteady (50% spread)", notes([50, 100, 100]))
         self.assertIn("the client's cores were full", notes(repeats=busy(client_cores=3.3)))
         self.assertIn("the client's cores were full", notes(repeats=busy(client_cores_busy=3.3)))  # somebody else's work on its cores
@@ -627,8 +672,8 @@ class Worth(unittest.TestCase):
         self.assertIn("other programs took up to 0.5 of the timing cores", notes(repeats=busy(other_cores=0.3, stolen_cores=0.2)))
         self.assertEqual("", notes(repeats=busy(other_cores=0.3) + busy(stolen_cores=0.3)))  # never more than 0.3 at once
         self.assertIn("the machine froze for 0.5 s", notes(repeats=busy(frozen_seconds=0.5)))
-        self.assertIn("2 frozen repeats were done again. Counting those too, the median is 60", notes([100, 102], thrown_away=[{"per_second": 20}] * 2))
-        self.assertEqual("2 frozen repeats were done again", notes([100, 102], thrown_away=[{"per_second": 97}] * 2))
+        self.assertIn("2 frozen repeats were done again. Counting those too, the median is 60", notes([100, 102], thrown_away=[{"requests": 5, "per_second": 20}] * 2))
+        self.assertEqual("2 frozen repeats were done again", notes([100, 102], thrown_away=[{"requests": 5, "per_second": 97}] * 2))
         self.assertIn("ran out of orders to delete after 2 whole repeats", notes(stopped_early=True))
 
     def test_whether_it_was_warm(self):
@@ -644,21 +689,24 @@ class Worth(unittest.TestCase):
         self.assertIn("under half the 20,000 a second", notes(*level, clients=32))
         self.assertEqual("", notes(*level, clients=8))  # it settles with 32, so fewer being slower says nothing
 
-    def test_only_a_change_bigger_than_chance_gets_a_word(self):
+    def test_only_a_change_that_is_big_enough_gets_a_word(self):
         m = lambda speed, **k: measurement([speed], **k)
         for old, new, write, want in ((100, 119, False, ("+19%", "")), (100, 121, False, ("+21%", "faster")), (100, 82, False, ("-18%", "SLOWER")), (100, 84, False, ("-16%", "")),
                                       (100, 149, True, ("+49%", "")), (100, 151, True, ("+51%", "faster")), (100, 60, True, ("-40%", "SLOWER")), (100, 70, True, ("-30%", ""))):
             self.assertEqual(bench.change(m(old), m(new), write), want)
-        for old, new in ((None, m(1)), (m(1), None), (m(1, void=["x"]), m(1)), (m(1), m(1, void=["x"])), (m(0), m(1))):
+        failed = {"requests": 9999, "errors": 1, "timeouts": 0, "wrong": 0}
+        for old, new in ((None, m(1)), (m(1), None), (m(1, void=["x"]), m(1)), (m(1), m(1, void=["x"])), (m(0), m(1)), (m(1, errors=1), m(9)), (m(1), m(9, errors=1)), (m(1), m(9, timeouts=1)),
+                         (m(1, warming=failed), m(9)), (m(1), m(9, warming=failed))):
             self.assertEqual(bench.change(old, new, False), ("–", ""))
 
     def test_waits(self):
         stops = [{"seconds": 2.0}, {"seconds": 1.5}]
-        self.assertEqual(bench.waiting(measurement([1, 1], slowest_us=2e6, stops=stops)), ("2.00 s", "3.5 s in 2, of 20 s"))
-        self.assertEqual(bench.waiting(measurement([1], slowest_us=2e6, stops=stops, clients=1, p50_us=1e6)), ("2.00 s", "none in 10 s"))
-        self.assertEqual(bench.waiting(measurement([1], slowest_us=2e6, stops=None)), ("2.00 s", "nobody counted"))
-        self.assertEqual(bench.waiting(measurement([1], void=["x"], stops=stops)), ("–", "–"))
-        self.assertEqual(bench.waiting(None), ("–", "–"))
+        self.assertEqual(bench.writing(measurement([1, 1], slowest_us=2e6, stops=stops, orders=1234567)), ("1,234,567", "2.00 s", "3.5 s in 2, of 20 s"))
+        self.assertEqual(bench.writing(measurement([1], slowest_us=2e6, stops=stops, clients=1, p50_us=1e6)), ("nobody counted", "2.00 s", "none in 10 s"))
+        self.assertEqual(bench.writing(measurement([1], slowest_us=2e6, stops=None, orders=0)), ("0", "2.00 s", "nobody counted"))
+        self.assertEqual(bench.writing(measurement([1], void=["x"], stops=stops, orders=5)), ("–", "–", "–"))
+        self.assertEqual(bench.writing(None), ("–", "–", "–"))
+        self.assertEqual([bench.duration(us) for us in (4321, 45678, 999_000, 1_234_000)], ["4.3 ms", "46 ms", "999 ms", "1.23 s"])
 
 
 def a_run(speed=100, dbs=("hemolith", "postgres"), counts=(1, 8), **changes):
@@ -666,7 +714,7 @@ def a_run(speed=100, dbs=("hemolith", "postgres"), counts=(1, 8), **changes):
     run = {"started": "2026-12-31T00:00:00+00:00", "finished": "2026-12-31T01:00:00+00:00", "size": "small", "preset": "again", "limit": 10, "clients": list(counts), "options": [], "server_cores": "4-7",
            "client_cores": "8-15", "machine": {"processor": "P", "cores": 56, "memory_gb": 101, "kernel": "6", "file_system": "xfs"}, "failed": [], "writes": WRITES, "client": "c", "data": "d", "questions": "q",
            "program": {"id": "i", "commit": "0123456789abcdef"},
-           "databases": {db: {"label": db.title(), "image": "i", "settings_files": "s", "notes": [], "cannot": {}, "embedded": False, "load": {"seconds": 9, "bytes": 5e6, "stops": []},
+           "databases": {db: {"label": db.title(), "image": "i", "settings_files": "s", "notes": [], "cannot": {}, "embedded": False, "asked": f"{db} is asked nicely", "isolation": "some", "load": {"seconds": 9, "bytes": 5e6, "stops": []},
                               "check": {"marked": [], "refused": 6}, "flushes": {"commits": 599, "flushes": 600}} for db in dbs},
            "wanted": {db: ["order_by_id", "insert_order"] for db in dbs}}
     run["results"] = [measurement([speed], database=db, workload=w, clients=n) for db in dbs for w in run["wanted"][db] for n in counts]
@@ -684,6 +732,12 @@ class Page(unittest.TestCase):
         self.assertTrue(text.startswith("# How fast each database is\n\n- **What was timed:** commit 0123456789ab"))
         self.assertEqual(rows_of(text, "order_by_id"), [["order_by_id, 1", "100", "1.50", "100", "1.50"], ["order_by_id, 8", "100", "1.50", "100", "1.50"]])
         self.assertIn("before its timings: every answer it gave was right, 6 orders that must be refused were, and Linux saw 600 flushes for 599 commits", text)
+        self.assertNotIn("isn't a comparison", text)
+        self.assertIn("\n- Hemolith: hemolith is asked nicely. Isolation: some.\n- Postgres: postgres is asked nicely. Isolation: some.\n", text)
+        for words in ("at least 1.2 times the other for reads, or 1.5 times for writes. That's a rule of thumb", "They don't show which flush belongs to which commit", "with the client's own work in them"):
+            self.assertIn(words, text)
+        self.assertNotIn("What isn't checked", text)
+        self.assertNotIn("Thrown away", text)
 
     def test_beside_an_earlier_run(self):
         now, before = a_run(150), a_run(100, ("hemolith", "postgres", "sqlite"))
@@ -697,7 +751,40 @@ class Page(unittest.TestCase):
         self.assertEqual(rows_of(text, "order_by_id, 8"), [["order_by_id, 8", "100", "150", "+50%", "faster", "100", "101", "+1%", "", "100"]])
         self.assertEqual(rows_of(text, "insert_order, 8"), [["insert_order, 8", "100", "150", "+50%", "", "100", "", "", "", "100"]])
         self.assertIn("Of 4 speeds, 2 are faster and 0 are slower", text)
+        self.assertLess(text.index("This isn't a comparison of databases"), text.index("**Before:**"))
+        self.assertIn("for a read, -17% is enough", text)
         self.assertNotIn("Careful", text)
+        self.assertNotIn("Not compared", text)
+        self.assertNotIn("chance", text)
+
+    def test_after_a_failed_request_there_is_no_verdict(self):
+        for which in ("now", "before"):
+            runs = {"now": a_run(150), "before": a_run(100)}
+            for r in runs.values():
+                for m in r["results"]:
+                    m["repeats"][0]["requests"] = 5000
+            m = next(m for m in runs[which]["results"] if m["workload"] == "order_by_id" and m["clients"] == 8)
+            m |= {"errors": 1, "notes": ["1 requests failed"]}
+            text, good = bench.page(runs["now"], runs["before"])
+            self.assertTrue(good)
+            self.assertEqual(rows_of(text, "order_by_id, 8")[0][1:5], ["100", "150~", "–", ""] if which == "now" else ["100~", "150", "–", ""])
+            self.assertIn("Of 3 speeds, 1 are faster", text)
+            self.assertIn("**Not compared, because requests failed before or now:** hemolith order_by_id with 8 clients.\n", text)
+
+    def test_what_the_timing_could_not_show_is_said(self):
+        run = a_run()
+        run["wanted"]["postgres"].append("shortest_route")
+        run["results"] += [measurement([5], workload="shortest_route", clients=n) for n in run["clients"]]
+        run["results"][0]["thrown_away"] = [{"requests": 5, "per_second": 1}] * 2
+        run["results"][1] |= {"thrown_away": [{"requests": 5, "per_second": 1}], "void": ["x"]}
+        next(m for m in run["results"] if m["workload"] == "insert_order")["orders"] = 500123
+        text, _ = bench.page(run)
+        self.assertIn("**What isn't checked while timing:** for `shortest_route`, only the length of each route and both its ends", text)
+        self.assertIn("**Thrown away and done again, because the whole machine stood still:** 3 of the repeats of hemolith.\n", text)
+        self.assertEqual(rows_of(text, "hemolith insert_order, 1"), [["hemolith insert_order, 1", "500,123", "9.0 ms", "none in 10 s"]])
+        before = a_run()
+        self.assertEqual(rows_of(bench.page(run | {"wanted": before["wanted"]}, before)[0], "hemolith insert_order, 1"),
+                         [["hemolith insert_order, 1", "nobody counted", "9.0 ms", "none in 10 s", "500,123", "9.0 ms", "none in 10 s"]])
 
     def test_a_void_figure_shows_nowhere_and_ends_as_a_failure(self):
         for which in ("now", "before"):
@@ -1140,12 +1227,14 @@ class Steps(AStep):
     def test_the_balance_after_writing(self):
         ledger = os.path.join(self.dir, "ledger.json")
         bench.write(ledger, '{"unknown": 2}')
-        self.patch(bench, "capture", lambda command, **k: json.dumps({"orders": 5, "asked": "--changes" in command}))
-        said = {"totals": {"orders": 4, "asked": False}, "changes": {"orders": 5, "asked": True}, "readback": {"wrong": 1, "checked": 7}}
+        self.patch(bench, "capture", lambda command, **k: json.dumps({"orders": 5, "asked": "--changes" in command, "line_marks": 8}))
+        said = {"totals": {"orders": 4, "asked": False}, "changes": {"orders": 5, "asked": True}, "readback": {"wrong": 1, "checked": 7}, "rows": {"line_marks": 8}}
         self.b.ask = lambda db, command, *a, **k: said[command]
         self.assertEqual(self.b.balance(self.db, "", ledger), {"off_by": {"orders": -1}, "wrong_rows": 1, "read_back": 7, "unknown": 2})
         self.b.args.size = "large"
         self.assertEqual(self.b.balance(self.db, "", ledger)["off_by"], {})
+        said["rows"]["line_marks"] = 9
+        self.assertEqual(self.b.balance(self.db, "", ledger)["off_by"], {"line_marks": 1})
 
     def test_the_memory_cap_is_read_back_from_linux(self):
         for cap, swap, right in ((str(bench.MEMORY), "0", True), (str(bench.MEMORY), "1", False), ("max", "0", False)):

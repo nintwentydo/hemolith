@@ -74,6 +74,23 @@ pub service Rows {
     /// much memory they take. So it can't be `.None` one time and a number the next while the request sees the
     /// same rows. If a read goes wrong, it fails like any other.
     fn highest(_table: u32) -> Option<u64> fails { ReadError } { .None }
+
+    /// Puts the value of one entry of a text index in `value`, which it empties first. Gives false if
+    /// there's no entry with this key.
+    ///
+    /// `index` is the number of a text index in the schema, here and in the next two. Its entries always
+    /// agree with the rows, changes that this request has made included. A layer that has no text indexes
+    /// leaves all three out, and then each fails with `no_text_indexes`.
+    fn text_entry(_index: u32, _key: [u8], mut _value: Vec<u8>) -> bool fails { ReadError } { fail no_text_indexes() }
+
+    /// The values of the entries with these keys, from key `from` of the list on. The keys are in ascending
+    /// order. The first item answers key `from`, and one with no entry gets `add_absent`. If the batch
+    /// fills up first, the caller asks again for the rest. Keys needn't be given back.
+    fn text_entries(_index: u32, _keys: KeyList, _from: u64, mut _batch: EntryBatch) fails { ReadError } { fail no_text_indexes() }
+
+    /// The entries in a stretch of a text index, in ascending order of key. To carry on, the caller asks
+    /// again from the last key with a zero byte after it, which is the lowest key that comes next.
+    fn text_range(_index: u32, _keys: KeyRange, mut _batch: EntryBatch) -> bool fails { ReadError } { fail no_text_indexes() }
 }
 
 /// How a request changes things. One layer gives both this and [[Rows]], so each statement reads what
@@ -119,10 +136,12 @@ pub service Changes {
     /// Adds a row and gives its ID and number. `row` is in row form, written for the table's current
     /// version. With no `id`, the layer makes one. An `id` is already known to be a UUIDv7. One that has
     /// ever been used in this table is refused at once, even if its row is gone.
-    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError }
+    ///
+    /// A long text can have a lot of words, so putting them in a text index can take a while.
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8], cutoff: Cutoff = Cutoff {}) -> NewRow fails { ChangeError }
 
     /// Puts new contents in a row that's there. Its ID and number stay.
-    fn update(table: u32, number: u64, row: [u8]) fails { ChangeError }
+    fn update(table: u32, number: u64, row: [u8], cutoff: Cutoff = Cutoff {}) fails { ChangeError }
 
     /// Removes rows, and does what the delete rules say straight away: rows with `on delete cascade` go
     /// too, and references with `on delete set null` are cleared. Rows with `on delete restrict` are
@@ -132,10 +151,14 @@ pub service Changes {
     /// caller can check it again. If more than `most` rows would be removed or cleared, it fails with
     /// `TooManyRows`.
     ///
+    /// `pointed_from` gets the tables that still have a row pointing at one that this removed, each once. If there's none, no reference
+    /// can point at one of those rows later in the request either, except one that [[Changes.insert]] or [[Changes.update]]
+    /// is given after this.
+    ///
     /// Gives how many rows it removed, so that the request pays for them all. Each counts once, and so do the
     /// ones that went because of `on delete cascade`. Rows that were already gone don't count, and rows that
     /// only had a reference cleared are in `cleared` instead.
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError }
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>, mut pointed_from: Vec<u32>) -> u64 fails { ChangeError }
 
     /// Moves the database to a new schema, doing every step in `steps`, which come from `schema.apply`.
     ///
@@ -476,6 +499,12 @@ pub fn NumberBatch.add(mut b: NumberBatch, number: u64) { b.numbers.push(number)
 pub fn NumberBatch.add_link(mut b: NumberBatch, number: u64, other: u64) {
     b.numbers.push(number)
     b.others.push(other)
+}
+
+/// Adds many links at once. The two lists have to be as long as each other, and there has to be room.
+pub fn NumberBatch.add_links(mut b: NumberBatch, numbers: Vec<u64>, others: Vec<u64>) {
+    b.numbers.append_copy(numbers)
+    b.others.append_copy(others)
 }
 
 @inline

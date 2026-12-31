@@ -133,6 +133,9 @@ func (d noopDB) Client(context.Context) (Client, error)          { return noopCl
 func (noopDB) Load(context.Context, string) error                { return nil }
 func (noopDB) Totals(context.Context) (map[string]int64, error)  { return nil, nil }
 func (noopDB) Changes(context.Context) (map[string]int64, error) { return nil, nil }
+func (noopDB) Rows(context.Context, func(_, _ int64), func(_, _, _, _, _ int64)) error {
+	return nil
+}
 func (noopDB) Settings(context.Context) (map[string]string, error) {
 	return map[string]string{"saves writes": "no"}, nil
 }

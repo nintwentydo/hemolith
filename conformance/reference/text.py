@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from difflib import get_close_matches
 
 from .errors import Refused
+from .values import MEASURES
 
 MOST_LEVELS = 128
 MOST_NAME = 63      # bytes, and every letter in a name is one
@@ -11,8 +12,9 @@ RESERVED = set("""select from where having and or not is null true false as dist
     references""".split())
 TOTALS = ("count", "sum", "min", "max", "avg")
 SMALL = ("exists", "one", "list", *TOTALS)
+SEARCH = ("matches", "matches_all", "score", "distance")
 ROUTES = ("paths", "reachable", "shortest", "cheapest")
-TYPES = ("text", "boolean", "bytes", "json", "int", "float", "date", "time", "timestamp", "decimal", "enum")
+TYPES = ("text", "boolean", "bytes", "json", "int", "float", "date", "time", "timestamp", "decimal", "enum", "vector")
 
 TYPED = ("date", "time", "timestamp", "bytes", "json", "uuid")      # These can go straight before a quoted literal.
 
@@ -196,7 +198,7 @@ class NewField:
     name: str
     at: int
     type: str       # a type word, or `references`
-    details: tuple  # places, choices or tables
+    details: tuple  # places, choices, tables, or a length and a measure
     type_at: int
     optional: bool
     unique: bool
@@ -237,6 +239,7 @@ class CreateIndex(Tree):
     table_at: int
     fields: tuple
     down: tuple = ()    # the ones that are desc
+    text: bool = False      # for searching the words of one field
 
 
 def depth(tree):
@@ -504,6 +507,10 @@ class Parser:
                 args = (Star(at, at + 1),)
             elif function == "list":
                 self.fail("A list needs a small table, as in list(name from friends).")
+        elif function in SEARCH:
+            field = self.expression()
+            self.need(",")
+            args = field, self.expression()
         elif self.now.word != ")":
             args = self.several(self.expression)
         self.need(")")
@@ -672,6 +679,8 @@ class Parser:
         at = self.take().at
         if self.eat("index"):
             return self.index(at)
+        if self.eat("text", "index"):
+            return self.index(at, text=True)
         self.need("table")
         table = self.new_name("a table")
         self.need("(")
@@ -702,13 +711,23 @@ class Parser:
         return Create(at, self.last_end, table.text, table.at, tuple(fields), tuple(uniques), tuple(checks),
                       tuple(ends), tuple(named))
 
-    def index(self, at):
+    def index(self, at, text=False):
         name, name_at = None, self.now.at
         if self.now.word != "on" or self.ahead(2).word != "(":     # so an index or a table can be called `on`
             name = self.new_name("an index").text
         self.need("on")
         table = self.name("a table")
-        return CreateIndex(at, self.last_end, name, name_at, table.text, table.at, *self.index_fields())
+        if text:
+            fields, down = self.one_text_field(table), ()
+        else:
+            fields, down = self.index_fields()
+        return CreateIndex(at, self.last_end, name, name_at, table.text, table.at, fields, down, text)
+
+    def one_text_field(self, table):
+        fields = self.names()
+        if len(fields) > 1:
+            self.fail("A text index covers one field. Make another one for the other field.", table.at)
+        return fields
 
     def index_fields(self):
         """The fields of an index, and which of them are desc."""
@@ -818,7 +837,26 @@ class Parser:
             choices = self.several(self.choice)
             self.need(")")
             return word, choices
+        if word == "vector":
+            return word, self.vector()
         return word, ()
+
+    def vector(self):
+        """The length of a vector, and how to measure from it."""
+        said = "Say how many numbers, as in vector(384), and perhaps how to measure, as in vector(384, dot)."
+        if self.now.word != "(":
+            self.fail(said)
+        self.need("(")
+        length, measure = self.take(), "cosine"
+        if length.kind != "number" or "." in length.text:
+            self.fail(said, length.at)
+        if self.eat(","):
+            measure = self.now.word
+            if self.now.kind != "name" or measure not in MEASURES:
+                self.fail(f"A vector is measured by {', '.join(MEASURES)}.")
+            self.take()
+        self.need(")")
+        return length.text, length.at, measure
 
     def choice(self):
         token = self.take()
@@ -832,6 +870,8 @@ class Parser:
             self.take()
             self.need("(", ")")
             return Call(at, self.last_end, "now", "", (), None)
+        if self.now.word in SEARCH and self.ahead().word == "(":        # The checker says why it can't work.
+            return self.call()
         if self.now.word == "-" and self.ahead().kind == "number":
             self.take()
             number = self.take()
