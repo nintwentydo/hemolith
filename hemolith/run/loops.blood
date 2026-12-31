@@ -152,7 +152,7 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
             let found = loose(p, mut r, target)?
             reset(mut r, n, rows, .InHand)
             if table_in(found) != rows { return }
-            if way is .ById(value) && !r.changed { if start_between(p, mut r, n, l, found, value)? { return } }
+            if way is .ById(value) && !r.may_miss { if start_between(p, mut r, n, l, found, value)? { return } }
             if found is .At(row) {
                 aim(mut r.states[n.to_u64()], .PairLinks, index, row)
                 return
@@ -163,7 +163,7 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
             let number: Option<u64> = if r.shortcuts { row_number(mut r, to)? } else { .None }
             if number is .Some(row) {
                 aim(mut r.states[n.to_u64()], .PairLinks, index, RowAt { table: to.table, number: row })
-            } else if !r.shortcuts || r.changed {
+            } else if !r.shortcuts || r.may_miss {
                 reset(mut r, n, table, .PairScan { rows, a, b })
             }
         },
@@ -309,7 +309,7 @@ priv fn aim(mut s: LoopState, coming: Coming, index: u32, target: RowAt) {
 /// Refuses to look back from a row that has gone, the same as reading any other field of it. Only one that a
 /// reference leads to can be, because a loop never stops at a row that isn't there.
 priv fn still_there(p: Plan, mut r: Runner, target: u32, to: hemolith.value.RowRef) needs { Rows, std.sys.Clock } fails { Stop } {
-    if r.changed && !(p.nodes[target.to_u64()].op is .Row(_)) { let _ = follow_row(mut r, to, p.nodes[target.to_u64()].at)? }
+    if r.may_miss && !(p.nodes[target.to_u64()].op is .Row(_)) { let _ = follow_row(mut r, to, p.nodes[target.to_u64()].at)? }
 }
 
 priv fn row_number(mut r: Runner, to: hemolith.value.RowRef) -> Option<u64> needs { Rows, std.sys.Clock } fails { Stop } {
@@ -327,9 +327,9 @@ priv fn row_number(mut r: Runner, to: hemolith.value.RowRef) -> Option<u64> need
 /// If this login can't read that row's table, it mustn't learn whether the row is there from how much work this
 /// takes, or how long. So it does the same either way.
 priv fn start_links(mut r: Runner, n: u32, to: hemolith.value.RowRef, index: u32, table: u32, instead: Coming) needs { Rows, std.sys.Clock } fails { Stop } {
-    let look = r.shortcuts && !(r.changed && has_number(r.unseen, to.table))
+    let look = r.shortcuts && !(r.may_miss && has_number(r.unseen, to.table))
     let number: Option<u64> = if look { row_number(mut r, to)? } else { .None }
-    if number is .None && (!r.shortcuts || r.changed) {
+    if number is .None && (!r.shortcuts || r.may_miss) {
         // A row that's gone can only have anything pointing at it part way through a request.
         reset(mut r, n, table, instead)
     } else {
@@ -566,7 +566,7 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
                 let wanted = r.states[n.to_u64()].target_id
                 let other = if x is .Ref(one) && one == wanted { y } else if y is .Ref(two) && two == wanted { x } else { continue }
                 let .Ref(id) = other else { continue }
-                if r.changed && row_number(mut r, id)? is .None { continue }
+                if r.may_miss && row_number(mut r, id)? is .None { continue }
                 r.spots[l.level.to_u64()] = Spot { table: rows, number: 0, id: id.id, buffer: NOTHING, item: 0 }
                 return true
             },
@@ -575,7 +575,7 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
         let table = r.states[n.to_u64()].table
         if !l.reads_rows && !(coming is .ScanFor(_)) {
             if coming is .PairLinks && r.states[n.to_u64()].numbers.others()[i] == 0 {
-                if !r.changed { fail damaged(mut r) }
+                if !r.may_miss { fail damaged(mut r) }
                 continue
             }
             // Nothing looks inside the row, so there's nothing to know about it but its number.
@@ -586,7 +586,7 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
         if !r.states[n.to_u64()].batch.is_here(i) {
             // A link that has lost an end leads nowhere, the same as in a walk. If it's still there at the end,
             // the request is refused.
-            if coming is .PairLinks && r.changed { continue }
+            if coming is .PairLinks && r.may_miss { continue }
             fail damaged(mut r)
         }
         let b: view RowBatch = r.states[n.to_u64()].batch

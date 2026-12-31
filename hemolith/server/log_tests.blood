@@ -1,0 +1,78 @@
+/// The end of the log, when some writes fail.
+namespace hemolith.server
+
+/// What a disk took, and which of the next writes fail.
+priv struct LogDisk { priv said: str = "", priv fails: Vec<bool> = [], priv writes: u64 = 0 }
+
+priv layer Failing(disk: std.sync.Shared<std.sync.Mutex<LogDisk>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(b: [u8]) fails { std.sys.IoError } {
+        let is_bad = disk.with { m => m.with { mut d =>
+            let is_bad = d.fails.get(d.writes) ?? false
+            d.writes += 1
+            if !is_bad { d.said = "${d.said}${std.text.from_utf8_lossy(b)}" }
+            is_bad
+        } }
+        if is_bad { fail std.sys.io_of(std.os.EIO, "<stderr>") }
+    }
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// How many lines a line says are missing, if it's about that.
+priv fn missing_in(line: str) -> u64 { if line.ends_with(" lines were left out of the log, because it couldn't be written fast enough") { std.text.parse_u64(line.split(" ")[0]) ?? 0 } else { 0 } }
+
+test "whichever writes fail, each line is written once or counted, and nothing comes after the last one" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (whole, gaps, late) = (0u64, 0u64, 0u64)
+    for _ in 0..200 {
+        let often = rng.below(4)
+        let disk = std.sync.Shared.new(std.sync.Mutex.new(LogDisk { fails: [rng.below(4) < often for _ in 0..40] }))
+        let end = LogEnd.new()
+        let (given, logs) = (0u64, 1 + rng.below(5))
+        for k in 0..logs {
+            let log = log_after(end)
+            for _ in 0..rng.below(4) { given += 1; say(log, "line $given") }
+            // The server's own log ends without a last line, unless something hangs.
+            let has_last = k > 0 || rng.below(2) == 0
+            let last = ""
+            if has_last {
+                // What happened in the last moment can take more than one line.
+                let lines = 1 + rng.below(3)
+                last = std.text.join(["line ${given + 1 + i}" for i in 0..lines], "\n")
+                given += lines
+                say_end(log, last)
+                for _ in 0..rng.below(3) { late += 1; say(log, "too late"); say_end(log, "too late") }
+            }
+            log.ended.store(true, .Release)
+            log.wake.release(1)
+            provide { Failing(disk), std.sys.Poll.Test, std.sys.Clock.Fixed } { write_to(Out { poll: .None }, log) }
+            end.follow(log.end)
+            end_log(move log)
+            let said = disk.with { m => m.with { mut d => d.said.clone() } }
+            let (written, missing, newest) = (0u64, 0u64, 0u64)
+            for line in said.lines() {
+                if line.is_empty() { continue }
+                let n = missing_in(line)
+                if n > 0 { missing += n; continue }
+                assert line.starts_with("line ")
+                let number = std.text.parse_u64(line[5..]) ?? 0
+                assert number > newest
+                newest = number
+                written += 1
+            }
+            let left = end.left_out.load(.Acquire)
+            std.test.assert_eq("lines", written + missing + left, given)
+            if missing > 0 { gaps += 1 }
+            if has_last && left == 0 {
+                whole += 1
+                assert said.ends_with("$last\n")
+            } else if has_last { assert !said.ends_with("$last\n") }
+        }
+        std.sync.Shared.release_with(move disk) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+    }
+    // Otherwise this shows nothing.
+    assert whole > 50 && gaps > 50 && late > 50
+}

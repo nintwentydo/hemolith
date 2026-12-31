@@ -15,6 +15,9 @@ import (
 )
 
 func plantMistake(ctx context.Context, d DB, name string) (DB, error) {
+	if name == "oversell" { // on a crowded disk SQLite only got to 114 orders, and none of the timed ones asked for too much
+		shortEvery = 10
+	}
 	switch name {
 	case "wrong-answer", "lost-write", "half-order", "lost-update", "busy-client", "oversell", "slow-start":
 		return &plantedDB{DB: d, name: name, start: time.Now()}, nil
@@ -61,6 +64,24 @@ func breakQueries(ctx context.Context, d DB, name string) error {
 			return change(d.queries, ">= ?2", ">= ?2 - 86400000", "friends_since")
 		case "wrong-product":
 			return change(d.queries, "?2, ?3, ?4", "?2, 1, ?4", "insert_line")
+		}
+	case *hemolithDB:
+		switch name {
+		case "wrong-tie": // in the queries, and in the step of `friend_feed` that the driver does
+			hemolithNewer = func(a, b FeedItem) int {
+				return cmp.Or(cmp.Compare(b.CreatedAt, a.CreatedAt), cmp.Compare(a.Post, b.Post))
+			}
+			return change(d.queries, "id desc", "id asc", "customer_orders", "friend_feed")
+		case "wrong-product": // every line goes to the order's first product
+			for items := 2; items <= 5; items++ {
+				q := fmt.Sprintf("place_order_%d", items)
+				for i := 2; i <= items; i++ {
+					if err := change(d.queries, fmt.Sprintf(", product = $p%d,", i), ", product = $p1,", q); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
 		}
 	}
 	return fmt.Errorf("don't know how to make the mistake %q in this database", name)
@@ -114,9 +135,14 @@ type plantedClient struct {
 	p *plantedDB
 }
 
-// now is true once every so many calls, for the mistake it's asked about.
+// now is true once every so many calls, for the mistake it's asked about. It's also true for the 10th call. A slow server may not
+// get to the 200th, and then there'd be no mistake to notice.
 func (c *plantedClient) now(name string, every int64) bool {
-	return c.p.name == name && c.p.n.Add(1)%every == 0
+	if c.p.name != name {
+		return false
+	}
+	n := c.p.n.Add(1)
+	return n == 10 || n%every == 0
 }
 
 func (c *plantedClient) OrderByID(ctx context.Context, id int64) (Order, bool, error) {
@@ -161,6 +187,9 @@ func (c *plantedClient) PlaceOrder(ctx context.Context, o Order, items []Item) (
 		t, ok, err := c.Client.PlaceOrder(ctx, o, items)
 		if ok && c.now("half-order", 200) {
 			// Loses the lines and keeps the order, with the right total. Only the counts can notice.
+			if h, ok := c.Client.(*hemolithClient); ok { // it never lets a deleted order's ID be used again
+				return t, ok, h.loseLines(ctx, o.ID)
+			}
 			if _, err := c.Client.DeleteOrder(ctx, o.ID); err != nil {
 				return t, ok, err
 			}

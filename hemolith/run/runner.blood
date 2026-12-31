@@ -44,6 +44,8 @@ priv struct Runner {
     priv work_left: u64,
     /// Whether a loop went a way that can cost more than the plain one. See [[ran_short]].
     priv took_a_chance: bool,
+    /// Whether any of that was for a step's second plan. See [[next_try]].
+    priv took_second_plan: bool,
     /// Bytes that haven't added up to a unit of work yet.
     priv unpaid: u64,
     /// The most bytes it may hold.
@@ -61,8 +63,9 @@ priv struct Runner {
     priv wary: bool,
     /// Both, except for tests.
     priv allowed: Allowed,
-    /// Whether this request has changed any rows. If so, a reference can point at a row that's gone.
-    priv changed: bool,
+    /// Whether a reference can point at a row that's gone, or that isn't there yet. It's false until a step leaves one, or could have. From
+    /// then on it stays true, whatever a later step puts right.
+    priv may_miss: bool,
     /// The number of the first row that this request added to each table. Every later one is new too.
     priv first_new: std.Map<u32, u64>,
     /// Keeps anyone from choosing values that make a set slow.
@@ -116,6 +119,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         problem: .None,
         work_left: limits.work,
         took_a_chance: false,
+        took_second_plan: false,
         unpaid: 0,
         memory: std.num.min(limits.memory, MOST_MEMORY),
         other_bytes: 0,
@@ -125,7 +129,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         shortcuts: r.shortcuts,
         wary: r.wary,
         allowed: r.allowed,
-        changed: false,
+        may_miss: false,
         first_new: std.Map.new(),
         hash_key,
     }

@@ -562,9 +562,16 @@ MISTAKES = [
      "    std.sync.Shared.release(share_plan(m.s.db, Plan.of(d.common[0].structures, next.clone())))\n"),
     ("a session starts with the newest structure and never looks at the moment", "tables.blood",
      "    let known = s.plan.with { p => p.number }\n",
-     "    let taken = s.db.newest.with { mut newest => newest.share() }\n        let is_newer = taken.with { p => p.number } > s.plan.with { p => p.number }\n"
-     "        std.sync.Shared.release(std.mem.replace(mut s.plan, move taken))\n        if is_newer { return Moment { s, snapshot: s.inner.read() catch { e => fail store_error(e) } } }\n"
-     "        let known = s.plan.with { p => p.number }\n"),
+     "    let taken = s.db.newest.with { mut newest => newest.share() }\n    let is_newer = taken.with { p => p.number } > s.plan.with { p => p.number }\n"
+     "    std.sync.Shared.release(std.mem.replace(mut s.plan, move taken))\n    if is_newer { return Moment { s, snapshot: s.inner.read() catch { e => fail store_error(e) } } }\n"
+     "    let known = s.plan.with { p => p.number }\n"),
+    ("a start goes round again once it has the new structure", "tables.blood",
+     "        .Ok(.Some(plan)) => std.sync.Shared.release(std.mem.replace(mut s.plan, move plan)),\n",
+     "        .Ok(.Some(plan)) => {\n            snapshot.close()\n            std.sync.Shared.release(std.mem.replace(mut s.plan, move plan))\n            return s.start()?\n        },\n"),
+    ("a start goes round again if it had to work out the new structure", "tables.blood",
+     "    .Some(share_plan(db, newer))\n}\n", "    std.sync.Shared.release(share_plan(db, newer))\n    newer_plan(db, n, known)?\n}\n"),
+    ("a start drops the new structure and goes on with the one it knew", "tables.blood",
+     "std.sync.Shared.release(std.mem.replace(mut s.plan, move plan))", "std.sync.Shared.release(move plan)"),
     ("a request that's running goes by the newest structure", "layer.blood",
      "            if known.id != id { known = hemolith.run.Structure { id, schema: plan.schema.clone() } }\n",
      "            if known.id != id { known = hemolith.run.Structure { id, schema: here.s.db.newest.with { mut newest => newest.with { p => p.schema.clone() } } } }\n"),

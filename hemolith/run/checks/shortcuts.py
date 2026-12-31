@@ -9,7 +9,8 @@ It makes random tables, rows and requests, all of them shaped so that a shortcut
   - the reference in `conformance/`, which is written in Python and has no shortcuts
 
 All of them have to agree. The rows have missing values, links from a row to itself, several links between the same two rows, links that go
-both ways, tables with nothing in them, and a few rows with nearly all of the links.
+both ways, tables with nothing in them, and a few rows with nearly all of the links. Many requests have several steps, and leave a reference to a
+missing row for a while, or until the end.
 
     blood build hemolith.conform.main --release -o ./conform
     python3 hemolith/run/checks/shortcuts.py ./conform --count 25000 --seed 1
@@ -59,16 +60,22 @@ class Shapes:
         self.both = self.chance(0.6)
         self.one_link = self.chance(0.45)
         self.loose = self.chance(0.4)        # whether a post can have no author
+        self.named = self.chance(0.3)        # whether every name is another one
+
+        def rule(can_be_missing):
+            """What happens to a reference when its row is deleted. Without a rule, the delete is refused at the end."""
+            return self.pick("", "", "", " on delete cascade", " on delete set null" if can_be_missing else " on delete cascade")
         between = "between a and b inverse friends" if self.both else "from a to b"
-        ends = ("a references Person, b references Person" if self.both else
-                "a references Person inverse following, b references Person inverse followers")
+        ends = (f"a references Person{rule(False)}, b references Person{rule(False)}" if self.both else
+                f"a references Person{rule(False)} inverse following, b references Person{rule(False)} inverse followers")
         unique = self.pick("unique (a, b)", "unique (b, a)") if self.one_link else ""
         tables = [
-            "create table Person (name text, n int optional, boss references Person optional inverse staff)",
-            f"create table Link ({ends}, w int optional, by references Person optional, {', '.join(x for x in (unique, between) if x)})",
-            f"create table Post (author references Person {'optional ' if self.loose else ''}inverse posts, at int{' optional' if self.chance(0.4) else ''}, "
-            f"score int optional, kind text, about references Person optional)",
-            f"create table Liked (post references Post inverse likes, person references Person inverse liked, m int{', unique (post, person)' if self.chance(0.6) else ''})",
+            f"create table Person (name text{' unique' if self.named else ''}, n int optional, boss references Person optional{rule(True)} inverse staff)",
+            f"create table Link ({ends}, w int optional, by references Person optional{rule(True)}, {', '.join(x for x in (unique, between) if x)})",
+            f"create table Post (author references Person{' optional' if self.loose else ''}{rule(self.loose)} inverse posts, at int{' optional' if self.chance(0.4) else ''}, "
+            f"score int optional, kind text, about references Person optional{rule(True)})",
+            f"create table Liked (post references Post{rule(False)} inverse likes, person references Person{rule(False)} inverse liked, m int{', unique (post, person)' if self.chance(0.6) else ''})",
+            "create table Seen (k int, n int optional)",      # for what a step in the middle of a request reads
         ]
         indexes = []
         for index in ["Post (author, at desc)", "Post (author, at)", "Post (at)", "Post (at desc, score)", "Post (kind, at)", "Post (author, kind, at desc)",
@@ -92,9 +99,9 @@ class Shapes:
 
         def anyone():
             return r.choice(busy) if busy and self.chance(0.35) else r.choice(people)
-        rows = {"Person": [], "Link": [], "Post": [], "Liked": []}
+        rows = {"Person": [], "Link": [], "Post": [], "Liked": [], "Seen": []}
         for i, id in enumerate(people):
-            rows["Person"].append({"id": id, "name": self.pick("ann", "bob", cat, f"p{i}", f"p{i}"), "n": self.pick(None, "0", "1", "2", "3"),
+            rows["Person"].append({"id": id, "name": ("ann", "bob", cat, f"p{i}")[min(i, 3)] if self.named else self.pick("ann", "bob", cat, f"p{i}", f"p{i}"), "n": self.pick(None, "0", "1", "2", "3"),
                                    "boss": None if self.chance(0.4) else r.choice(people)})
         if people:
             pairs = set()
@@ -196,7 +203,7 @@ class Shapes:
         self.params = {}
         make = self.pick(self.of_friends, self.of_friends, self.joined, self.joined, self.reaching, self.feed, self.feed, self.feed, self.newest, self.newest, self.pair_of_ends,
                          self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted, self.beside, self.beside,
-                         self.paged, self.paged, self.paged)
+                         self.several, self.several, self.several, self.several, self.several, self.mended, self.mended, self.mended, self.paged, self.paged, self.paged)
         text = make()
         return tuple(t.parse(text))
 
@@ -291,6 +298,9 @@ class Shapes:
         return f"select id as i, list({values} from {base}{self.where(extra=extra)}{few}) as newest from Person{self.where(self.pick(f'id = {self.person()}', ''))}"
 
     def paged(self):
+        return self.page(self.pick(0, 0, 0, 0, 1, 1, 2, 3))
+
+    def page(self, changes=0):
         """The first few rows in order of ID, from anywhere, as someone does who reads a table page by page. The request can change the table first."""
         table, number, words = self.pick(("Person", "n", "name"), ("Post", "at", "kind"), ("Post", "score", "author.name"), ("Liked", "m", "person.name"), ("Liked", "m", "post.kind"),
                                          ("Link", "w", "by.name"))
@@ -319,10 +329,7 @@ class Shapes:
         else:
             named = ", ".join(f"{c} as c{k}" for k, c in enumerate(columns.split(", ")))
             seen = f"select id as i, {named} from {table}{self.where(self.pick('', stretch(), stretch()), extra=extra)}{order()}"
-        if self.chance(0.5):
-            return seen
-        steps = [self.changed(table, number, there, stretch) for _ in range(self.pick(1, 1, 2, 3))]
-        return "; ".join([*steps, seen])
+        return "; ".join([*(self.changed(table, number, there, stretch) for _ in range(changes)), seen])
 
     def changed(self, table, number, there, stretch):
         """Changes a table a little. Nothing points at a like or a link, so any of those can go."""
@@ -409,6 +416,150 @@ class Shapes:
                           f"update Person set n = 9 where exists({self.linked('')})", f"update Post set score = 8 where exists({self.linked('author')})", "update Person set n = count(posts where at > 4) where true")
         seen = self.pick("select id as i, n from Person", "select id as i, score, at from Post", self.of_friends(), self.feed(), self.joined())
         return "; ".join(x for x in (breaks[0], looks, breaks[1], seen) if x)
+
+    def several(self):
+        """Several changes, with something between them that a shortcut is for. Now and then one leaves a reference to a missing row, and a later step
+        may put that right. If none does, every step has to find the same rows as it would by itself."""
+        new = [row_id(9_000 + i) for i in range(3)]
+        added, wanted, gone, n = set(), set(), [], 9_100
+        trouble = self.pick(0, 0, 0.1, 0.25)         # how often a step points at someone who isn't there
+
+        def who():
+            if self.chance(trouble) or not self.people:
+                id = self.pick(*new, *gone)
+                wanted.add(id)
+                return f"'{id}'"
+            return f"'{self.pick(*sorted(added))}'" if added and self.chance(0.3) else self.pick(f"'{self.pick(*self.people)}'", f"'{self.pick(*self.people)}'", self.param(self.pick(*self.people)))
+
+        def fresh():
+            nonlocal n
+            n += 1
+            return row_id(n)
+
+        def add_person():
+            left = [x for x in new if x not in added and x not in gone]      # An ID can't be used again, even once its row is gone.
+            if not left:
+                return add_post()
+            id = self.pick(*left)
+            boss = self.pick("", f", boss = '{id}'", f", boss = {who()}", f", boss = {who()}")
+            added.add(id)
+            return f"insert into Person set id = '{id}', name = {self.pick(repr('ann'), repr('p3'), repr('new'))}, n = {self.pick(1, 2, 3)}{boss}"
+
+        def add_post():
+            return f"insert into Post set id = '{fresh()}', author = {who()}, at = {self.pick(1, 2, 3, 99)}, kind = 'x'{self.pick('', f', about = {who()}')}"
+
+        def delete_person():
+            id = self.pick(*(self.people or new), *sorted(added))      # Python orders a set differently each time it runs.
+            gone.append(id)
+            added.discard(id)
+            return f"delete from Person where id = '{id}'"
+
+        def structure():
+            return self.pick(f"create table Extra{fresh()[-4:]} (person references Person optional)", f"create index on Post ({self.pick('kind', 'score', 'at, kind')})")
+
+        def change():
+            make = self.pick(add_person, add_post, add_post, lambda: f"insert into Link set id = '{fresh()}', a = {who()}, b = {who()}, w = {self.pick(1, 2)}",
+                             lambda: f"insert into Liked set id = '{fresh()}', post = {self.id_of('Post')}, person = {who()}, m = 2",
+                             lambda: f"update Post set author = {who()} where at < {self.pick(1, 3, 9)}", lambda: f"update Post set about = {who()} where {self.simple('score')}",
+                             lambda: f"update Person set boss = {self.pick(who(), who(), 'boss.boss')} where {self.simple('n')}", lambda: f"update Link set b = {who()} where a = {self.person(whole=True)}" if not self.both else
+                             f"update Link set b = {who()} where w = {self.pick(1, 2)}", lambda: f"update Person set n = 2 where name = 'ann'", lambda: f"delete from Liked where m = {self.pick(1, 2, 3)}",
+                             lambda: f"delete from Link where w = {self.pick(1, 2)}", lambda: f"delete from Post where at = {self.pick(1, 2, 3)}", *([delete_person] if self.chance(max(trouble, 0.1) * 2) else []),
+                             *([structure] if self.chance(0.2) else []))
+            return make()
+
+        def look():
+            how = self.pick(self.of_friends, self.joined, self.reaching, self.feed, self.feed, self.newest, self.newest, self.through, self.through, self.lists, self.beside, self.busy_change, self.busy_change, self.page, self.page)
+            return how()
+        steps = []
+        for _ in range(self.pick(1, 1, 2, 2, 3)):
+            steps += [change() for _ in range(self.pick(1, 1, 2))]
+            if self.chance(0.6):
+                steps.append(look())
+        # Most requests that leave something pointing at a missing row are refused at the end, and then there's little to compare.
+        if self.chance(0.7):
+            other = f"'{self.people[-1]}'" if self.people else f"'{new[0]}'"
+            for id in sorted(wanted - added):
+                if id not in gone and id not in self.people:
+                    steps.append(f"insert into Person set id = '{id}', name = 'late', n = 1")
+            for id in gone if self.chance(0.6) else []:
+                steps += [f"update {name} set {to} = {other} where {to} = '{id}'" for name, to in (("Post", "author"), ("Post", "about"), ("Person", "boss"), ("Liked", "person"), ("Link", "a"), ("Link", "b"), ("Link", "by"))]
+        steps.append(look())
+        return "; ".join(steps)
+
+    def mended(self):
+        """Breaks a rule that only has to hold at the end of a request, and mends it before that. Unique rules and references are the only two.
+        What the steps in between read is saved in rows, or nobody would see it."""
+        n, late = 9_200, row_id(9_100)
+
+        def fresh():
+            nonlocal n
+            n += 1
+            return row_id(n)
+
+        def someone():
+            return f"'{self.pick(*self.people)}'" if self.people else f"'{late}'"
+
+        def twice(table, change):
+            """Rows that clash, or would if the table had the rule."""
+            return [change], [f"delete from {table} where true"]
+
+        def same_pair():
+            a, b = someone(), someone()
+            pairs = [(a, b) if self.chance(0.7) else (b, a) for _ in range(self.pick(2, 3, 5))]
+            return ([f"insert into Link set id = '{fresh()}', a = {x}, b = {y}, w = 7" for x, y in pairs],
+                    ["delete from Link where w = 7"])
+
+        def same_name():
+            back = [f"update Person set name = 'q{i}' where id = '{id}'" for i, id in enumerate(self.people)]
+            return [f"update Person set name = {self.pick(repr('ann'), repr('p3'))} where {self.pick('true', self.simple('n'))}"], back
+
+        def not_yet():
+            ways = [f"insert into Post set id = '{fresh()}', author = '{late}', at = {self.pick(1, 99)}, kind = 'x'", f"update Post set {self.pick('author', 'about')} = '{late}' where {self.simple('at')}",
+                    f"update Person set boss = '{late}' where {self.pick('true', self.simple('n'))}", f"update Link set {self.pick('a', 'b', 'by')} = '{late}' where {self.simple('w')}",
+                    f"insert into Link set id = '{fresh()}', a = {someone()}, b = '{late}', w = 1"]
+            mend = [f"insert into Person set id = '{late}', name = 'late', n = 1, boss = {self.pick('null', someone())}"]
+            return self.rng.sample(ways, self.pick(1, 1, 2)), mend + (["delete from Link where true"] if self.one_link else [])
+
+        def gone():
+            id = someone()
+            other = f"'{self.people[-1]}'" if self.people else id
+            mend = [f"update {table} set {to} = {other} where {to} = {id}" for table, to in (("Post", "author"), ("Post", "about"), ("Person", "boss"), ("Link", "by"))]
+            return [f"delete from Person where id = {id}"], mend + ["delete from Link where true" if self.both else f"delete from Link where a = {id} or b = {id}", f"delete from Liked where person = {id}"]
+        broken, mend = [], []
+        for make in self.rng.sample([lambda: twice("Link", f"update Link set {self.pick('a', 'b')} = {someone()} where {self.pick('true', self.simple('w'))}"), same_pair, same_name, not_yet, gone,
+                                     lambda: twice("Liked", f"update Liked set {self.pick('post = ' + self.id_of('Post'), 'person = ' + someone())} where true")], self.pick(1, 1, 2)):
+            a, b = make()
+            broken += a
+            mend += b
+
+        def read(k):
+            """A number that depends on what's there at the time."""
+            by = self.pick(f"exists({self.linked('author')})", f"author.name = {self.pick(repr('ann'), repr('bob'), repr('p3'))}", f"author.boss = {self.person(whole=True)}", f"author.n = {self.pick(0, 1, 2)}",
+                           f"author = {self.pick(self.person(whole=True), repr(late))}", f"author.id = {self.person()}", f"exists(likes where person = {self.person(whole=True)})", f"about = {self.pick(someone(), repr(late))}")
+            who = self.pick(f"exists({self.linked('p')})", f"boss.name = {self.pick(repr('ann'), repr('p3'))}", f"exists(p.posts where {self.simple('at')})", f"count({self.linked('p')}) > {self.pick(0, 1, 2)}",
+                            f"name = {self.pick(repr('ann'), repr('p3'))}", f"exists(p.staff where {self.simple('n')})")
+            more = self.pick("", "", f" and {self.simple('o.at')}")
+            what = self.pick(f"count(Post as o where {by}{more})", f"max(at from Post as o where {by}{more})", f"sum(score from Post as o where {by}{more})", f"count(Person as p where {who})",
+                             f"count(Liked as l where l.post.{self.pick('author.name = ' + repr('ann'), 'author = ' + someone())})", f"count(Link as l where l.{'by' if self.both else self.pick('a', 'b', 'by')} = {self.pick(someone(), repr(late))})",
+                             f"one(Person where {'name = ' + repr('ann') if self.chance(0.2) else 'id = ' + someone()}).n")
+            return f"insert into Seen set id = '{fresh()}', k = {k}, n = {what}"
+        steps = list(broken)
+        self.rng.shuffle(steps)
+        reads = [read(k) for k in range(self.pick(1, 2, 3))]
+        if self.chance(0.6):
+            reads.append(f"update Person set n = count({self.linked('')}) where {self.pick('true', self.simple('n'), 'id = ' + someone(), 'boss.n < 3 and id = ' + someone())}")
+        self.rng.shuffle(reads)
+        # A read before the rule is broken, or between two breaks, can have its shortcuts.
+        for x in reads:
+            steps.insert(self.rng.randrange(1, len(steps) + 1) if self.chance(0.9) else 0, x)
+        return "; ".join(steps + mend + [self.pick("select k, n from Seen order by k", "select k, n from Seen order by k", "select id as i, n from Person")])
+
+    def busy_change(self):
+        """A change that finds its rows through a reference."""
+        by = self.pick(f"author.name = {self.pick(repr('ann'), repr('p3'), repr('new'))}", f"exists({self.linked('author', 'about')})", f"author.boss = {self.person(whole=True)}", f"author.n = {self.pick(1, 2)}")
+        values = self.pick("score = 3", "score = author.n", "about = author.boss", "score = count(author.posts)", "about = author")
+        return self.pick(f"update Post set {values} where {by}", f"update Post set {values} where {by}", f"delete from Post where {by}",
+                         f"delete from Liked where post.author.name = {self.pick(repr('ann'), repr('p3'))}")
 
     def deleted(self):
         """Deletes some rows in one of many ways, and goes on to use the same IDs. Until the request ends, other rows can still point at them."""
@@ -606,13 +757,32 @@ class Two(Checks):
             return self.check(case)
         return "same, refused" if said[0][0][1] else "same"
 
+    def agree(self, case):
+        """Compares the four ways with each other, for when the reference can't say what's right."""
+        codes, saved, rows = {}, {}, {}
+        for how, checks in self.ways.items():
+            if checks.program.open(case.schema, case.rows):
+                return
+            reply = checks.program.ask(case.text, case.params)
+            codes[how], saved[how] = code_of(reply), checks.program.dump()
+            rows[how] = sorted(json.dumps(x, sort_keys=True) for x in reply.get("rows") or [])
+        # Which refusal comes first can depend on the order it reads rows in, but not whether there is one.
+        if len({code is None for code in codes.values()}) > 1:
+            raise Different(f"They don't agree, and it's too much for the reference. {codes}")
+        if any(x != saved["With shortcuts"] for x in saved.values()):
+            raise Different("They don't agree about what to save, and it's too much for the reference.")
+        # Which rows come within a limit, and the order of a list, can be up to the program.
+        if not any(word in case.text for word in ("limit", "list(")) and None in codes.values() and any(x != rows["With shortcuts"] for x in rows.values()):
+            raise Different("They don't agree about the rows, and it's too much for the reference.")
+
     def check(self, case):
         case = with_fitting_indexes(case)
         asked = self.ask(case)
-        if asked.code == "work_limit":
-            return "too much for the reference"
         for checks in self.ways.values():
             checks.program.reads = only_reads(case)
+        if asked.code == "work_limit":
+            self.agree(case)
+            return "too much for the reference"
         found = {how: self.compare_one(how, checks, case, asked) for how, checks in self.ways.items()}
         # A request can break two rules at once, and which one it meets first depends on the order it reads rows in. Either will do, as
         # `any-one-error` in `conformance/readings.md` says. Each has already been held against the reference.
@@ -679,7 +849,7 @@ def main():
     if checks.troubles:
         print(f"{len(checks.troubles)} were asked twice, because the program broke the first time: {collections.Counter(checks.troubles)}")
     print(f"Of every tenth one, {filled} gave rows. Refusals: {dict(codes)}")
-    return 1 if found else 0
+    return 1 if found or checks.troubles else 0
 
 
 if __name__ == "__main__":

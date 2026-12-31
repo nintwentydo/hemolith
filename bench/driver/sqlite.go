@@ -115,7 +115,6 @@ func init() {
 	register(Spec{
 		Name: "sqlite", Label: "SQLite 3.55", IsDatabase: true, Embedded: true,
 		UnsafeArgs: []string{"-opt", "synchronous=OFF"},
-		LoadFiles:  []string{"schema.sql", "indexes.sql"},
 		Isolation:  "serialisable (the only one it has): one writer at a time",
 		Notes:      []string{"Runs inside the client, so it skips the network."},
 	}, func(ctx context.Context, c Config) (DB, error) {
@@ -147,6 +146,9 @@ type liteConn struct {
 	st  map[string]*C.sqlite3_stmt
 }
 
+// liteOptions are the settings that every connection gets, also the one that loads.
+var liteOptions = []string{"synchronous", "mmap_size", "cache_size"}
+
 func (d *liteDB) path() string { return filepath.Join(d.cfg.DataDir, "bench.db") }
 
 func (d *liteDB) open(pragmas string) (*liteConn, error) {
@@ -159,7 +161,7 @@ func (d *liteDB) open(pragmas string) (*liteConn, error) {
 	if err := c.exec(pragmas); err != nil {
 		return nil, err
 	}
-	for _, p := range []string{"synchronous", "mmap_size", "cache_size"} {
+	for _, p := range liteOptions {
 		if s := d.cfg.Options[p]; s != "" {
 			if err := c.exec("PRAGMA " + p + " = " + s); err != nil {
 				return nil, err
