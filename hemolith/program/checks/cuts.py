@@ -7,7 +7,7 @@ plug.c kills the real program just before its Nth change to the disk, for every 
 plug.py takes away all of what wasn't flushed, and in another copy some mix of it. After each of those the server has to start, with
 nothing half there:
 
-  setting up   the password that was shown works. If none was shown, setting up again either works or says there's an admin.
+  setting up   the password that was shown works. If none was shown, setting up again works, or it does with another name.
   making       the new database is there and works, or it isn't there at all. If the command said it was made, it's there.
   removing     the same, the other way round, and with every row if it's still there.
   serving      the same for databases that are made and removed over HTTP, one after another, until the power goes.
@@ -91,13 +91,13 @@ def by_hand(data):
     return {p.parent.name: ([f.name for f in p.parent.iterdir()], p.read_text()) for p in (data / "databases").glob(f"*/{BY_HAND}")}
 
 
-def after(program, case, passwords, expected, put_there=()):
+def after(program, case, passwords, expected, put_there=(), login="ann"):
     """Starts a server on what's left. `expected` gets a client and the names there are, and says what's wrong with them."""
     used, others = numbers(case / "data"), by_hand(case / "data")
     need(list(others.values()) == list(put_there), f"what someone put there by hand is {others}")
     with Real(program, there=(case, passwords)) as server:
         server.start()
-        c = server.client()
+        c = server.client(login)
         names = sorted(c.manage("list_databases")["databases"])
         expected(c, names)
         until = time.monotonic() + 20
@@ -122,8 +122,12 @@ def setting_up(program, case, first, finished):
         need(not finished, "it finished and showed no password")
         again = subprocess.run([program, "setup", case / "data", "ann"], capture_output=True, text=True, timeout=120)
         if again.returncode:
-            need("admin" in again.stderr, f"setting up again said: {again.stderr}")
-            return "there's an admin already"
+            # The admin was saved, and nobody saw their password. The way back is the one it says: another name.
+            need("already a user or role called 'ann'. Pick another name" in again.stderr, f"setting up again said: {again.stderr}")
+            again = subprocess.run([program, "setup", case / "data", "bea"], capture_output=True, text=True, timeout=120)
+            need(again.returncode == 0, f"setting up with another name said: {again.stderr}")
+            after(program, case, {"bea": again.stdout.strip()}, lambda c, names: need(names == [], f"there are databases: {names}"), login="bea")
+            return "another name works"
         shown = again.stdout.strip()
     after(program, case, {"ann": shown}, lambda c, names: need(names == [], f"there are databases: {names}"))
     return "the password works"

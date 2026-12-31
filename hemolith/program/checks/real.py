@@ -168,6 +168,10 @@ class Real:
     def alive(self):
         return self.process.poll() is None
 
+    def memory(self):
+        """The most memory it has used, in bytes."""
+        return int(re.search(r"VmHWM:\s+(\d+) kB", Path(f"/proc/{self.process.pid}/status").read_text())[1]) * 1024
+
     def client(self, name="ann", timeout=30):
         client = Patient(self.port, name, self.passwords[name], timeout)
         client.server = self

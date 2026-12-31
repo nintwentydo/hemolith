@@ -104,6 +104,7 @@ MISTAKES = [
      "    Rows.structure(mut known) catch { e => fail storage_error(e) }\n    let ready = check(q.request, q.text, known, q.params, q.now, may)?\n    read_until(",
      "    if known.schema.tables().len() == 0 { Rows.structure(mut known) catch { e => fail storage_error(e) } }\n    let ready = check(q.request, q.text, known, q.params, q.now, may)?\n    read_until(",
      ("together.py", "--only", "structure")),
+    ("the largest int stops the server", E + "words.blood", ".Int(x) => w.int(x)?,", ".Int(x) => w.int(x + 1 - 1)?,", ("hostile.py", "--seconds", "40", "--seed", "3")),
     ("the server doesn't know how many files its databases need", P + "program.blood", "    settings.other_files = e.files()\n", "    settings.other_files = 1\n",
      databases("room_for")),
     ("settings are used before they're checked", "hemolith/server/server.blood",
