@@ -9,6 +9,8 @@ What each has to come back as is written out here from hemolith/wire/README.md, 
   meets      A value that says its type is refused by every field of another type. Text on its own takes the type of what it meets.
   rows       A row can be sent for a field that points at one table, or at several. A login can't tell a table that's hidden from it
              from one that isn't there.
+  shown      An ID that comes with its table says which one it is, in a row and in a list. For a table that's hidden from the login, it
+             says null, and a refusal doesn't name it either.
 """
 
 import argparse
@@ -53,6 +55,9 @@ SAVED = [
     ("j", '{"json": {"a": [1, 2.50, null]}}', '{"a": [1, 2.50, null]}'),
     # A plain -0.0 is an exact decimal, and those have no minus zero. With `json` it's kept as it was sent.
     ("j", '{"json": -0.0}', "-0.0"),
+    # With `json` it's never a row, even if it looks like one, or like one that can't be right.
+    ("j", f'{{"json": {{"table": "Two", "id": "{TWO}"}}}}', f'{{"table": "Two", "id": "{TWO}"}}'),
+    ("j", '{"json": {"table": "Nothing", "id": "x"}}', '{"table": "Nothing", "id": "x"}'),
     ("day", '{"date": "2026-12-31"}', '"2026-12-31"'),
     ("day", '"2026-12-31"', '"2026-12-31"'),
     ("at", '{"time": "09:30:00.5"}', '"09:30:00.5"'),
@@ -118,12 +123,14 @@ def read(c, field, n):
     """What a row has in this field, as it was answered."""
     if field != "any":
         return cell(ask(c, f"select {field}{'.id' if field == 'one' else ''} from Every where n = $n", n=str(n)))
-    # `any.id` doesn't work yet, so this asks each table whether the row is one of its own.
+    # Each table is asked whether the row is one of its own as well, and that has to say the same.
     found = []
     for table in ("One", "Two"):
         for (id,) in json.loads(ask(c, f"select target.id from {table} as target where exists(Every as saved where saved.n = $n and saved.any = target)", n=str(n)))["rows"]:
             found.append(f'{{"table":"{table}","id":"{id}"}}')
-    return " and ".join(found)
+    said, found = cell(ask(c, "select any.id from Every where n = $n", n=str(n))), " and ".join(found) or "null"
+    need(said == found, f"any.id says {said}, and the tables say {found}")
+    return said
 
 
 def saved(c):
@@ -189,6 +196,32 @@ def rows(server, admin):
     return "one table, several, and one that's hidden"
 
 
+def shown(server, admin):
+    """Runs after `rows`, which makes bob. He can use every table but Two."""
+    bob = server.client("bob")
+    for n, table, id in ((3001, "One", ONE), (3002, "Two", TWO)):
+        ask(admin, "insert into Every set n = $n, any = $p", n=str(n), p=f'{{"table": "{table}", "id": "{id}"}}')
+    ways = {"a row": "select any.id as x from Every where n = $n", "a list": "select list(saved.any.id from Every as saved where saved.n = $n) as x from One"}
+    for who, client in (("the admin", admin), ("bob", bob)):
+        for n, table, id in ((3001, "One", ONE), (3002, "Two", TWO)):
+            name = "null" if client is bob and table == "Two" else f'"{table}"'
+            for where, query in ways.items():
+                said, wanted = ask(client, query, n=str(n)), f'{{"table":{name},"id":"{id}"}}'
+                need(cell(said) == (wanted if where == "a row" else f"[{wanted}]"), f"{who} got {said} in {where}, not {wanted}")
+                need('table_and_id' in said, f"the column of {where} isn't table_and_id: {said}")
+    # The name isn't in what bob is refused, but there's a field that points at something.
+    for query in ("select any.n as x from Every", "select any as x from Every", "select n from Every where any = 5", "update Every set any = 5 where true"):
+        e = refusal(bob, query)
+        need(e, f"bob could ask {query}")
+        need("Two" not in json.dumps(e.error), f"a refusal names the hidden table: {e.error}")
+        need("Two" in json.dumps(refusal(admin, query).error) or "any = 5" not in query, f"the admin isn't told which tables any can name, so this shows nothing: {query}")
+    # The same object is a row on its own, and JSON when it says so.
+    for sent, wanted, kind in ((f'{{"table": "One", "id": "{ONE}"}}', f'{{"table":"One","id":"{ONE}"}}', "table_and_id"), (f'{{"json": {{"table": "One", "id": "{ONE}"}}}}', f'{{"table": "One", "id": "{ONE}"}}', "json")):
+        said = ask(bob, "select $p as x from One", p=sent)
+        need(cell(said) == wanted and f'"{kind}"' in said, f"{sent} was answered with {said}")
+    return "a row, a list and a refusal, with one table hidden"
+
+
 def main():
     options = argparse.ArgumentParser()
     options.add_argument("--program")
@@ -201,7 +234,7 @@ def main():
         c.ask("create table Every (n int, " + ", ".join(f"{name} {kind} optional" for name, kind in FIELDS.items()) + ")")
         for table, id in (("One", ONE), ("Two", TWO), ("Sad", SAD)):
             ask(c, f"insert into {table} set id = $id, n = 1", id=f'{{"id": "{id}"}}')
-        for name, check in (("saved", lambda: saved(c)), ("meets", lambda: meets(c)), ("rows", lambda: rows(server, c))):
+        for name, check in (("saved", lambda: saved(c)), ("meets", lambda: meets(c)), ("rows", lambda: rows(server, c)), ("shown", lambda: shown(server, c))):
             try:
                 print(f"{name}: {check()}", flush=True)
             except Bad as e:

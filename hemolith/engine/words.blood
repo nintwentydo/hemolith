@@ -33,6 +33,7 @@ priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType {
         .Timestamp => .Timestamp,
         // `run` never gives a whole row as a column.
         .Id(_) | .Row(_) => .Id,
+        .TableAndId(_) => .TableAndId,
         .List(items) => .List([column_type(item) for item in items]),
     }
 }
@@ -70,6 +71,9 @@ priv fn write_shown(mut w: hemolith.wire.AnswerWriter, a: hemolith.run.Answer, s
         .Time(x) => w.time(x)?,
         .Timestamp(x) => w.timestamp(x)?,
         .Id(x) => w.id(x)?,
+        .TableAndId { table: .Some(name), id } => w.id_in(std.text.from_utf8_lossy(name), id)?,
+        // The table is one that this login can't see.
+        .TableAndId { table: .None, id } => w.id_in_hidden(id)?,
         .List(place) => {
             w.begin_list()?
             for at in 0..place.count {
