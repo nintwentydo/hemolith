@@ -54,9 +54,9 @@ MISTAKES = [
      look("flush", "log", "--every", "1"), BACK),
     ("opening doesn't notice that the log ends before a save that the root knows of",
      [(S + "open.blood", "        if opening.last() < saved { fail Error.LogEndsEarly { last: opening.last(), saved } }\n", "        let _ = opening.last() < saved\n")], look("lied", "log", "--every", "1", "--endings", "4"), f"{GONE}|ends at"),
-    # A lie can leave a folder like that too, but only one that lost something. This leaves every one.
+    # A lie can leave a log too, but only one that lost its start. This leaves every one.
     ("the logs of a database that was never finished stay",
-     [(E + "folders.blood", "if name.starts_with(\"log\") && !is_surely_own(folder, main, d.id)? { continue }", "if name.starts_with(\"log\") && (d.stage == .BeingMade || !is_surely_own(folder, main, d.id)?) { continue }")],
+     [(E + "folders.blood", "            if is_likely_own(folder, name, d.id)? {", "            if !(name.starts_with(\"log\") && d.stage == .BeingMade) && is_likely_own(folder, name, d.id)? {")],
      look("lied", "users", "--every", "30"), r"databases/\d+ stays with \['log0'(, 'log1')?\], and only"),
     ("a full disk is only found out after the write is in the log",
      [(S + "write.blood", "    s.room_for(pages + FEW, room)?\n", "    let _ = pages\n    let _ = room\n"),
