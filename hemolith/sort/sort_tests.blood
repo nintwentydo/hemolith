@@ -6,7 +6,7 @@ namespace hemolith.sort
 priv struct Faults { priv taken: u64 = 0, priv read: u64 = 0, priv write: u64 = 0, priv flip: u64 = 0, priv short: u64 = 0, priv remove: u64 = 0, priv bit: u64 = 0 }
 
 @derive(Copy)
-priv struct Seen { priv tries: u64 = 0, priv reads: u64 = 0, priv writes: u64 = 0, priv removes: u64 = 0, priv opened: u64 = 0, priv closed: u64 = 0 }
+priv struct Seen { priv tries: u64 = 0, priv reads: u64 = 0, priv writes: u64 = 0, priv longest: u64 = 0, priv removes: u64 = 0, priv opened: u64 = 0, priv closed: u64 = 0 }
 
 priv shareable service Spoiler {
     fn set(f: Faults)
@@ -30,6 +30,7 @@ priv layer SpoilerState(): Spoiler {
             s.seen.tries += more.tries
             s.seen.reads += more.reads
             s.seen.writes += more.writes
+            s.seen.longest = std.num.max(s.seen.longest, more.longest)
             s.seen.removes += more.removes
             s.seen.opened += more.opened
             s.seen.closed += more.closed
@@ -55,7 +56,7 @@ priv layer SpoiltFs: std.sys.Fs needs { std.sys.Fs, Spoiler } {
         std.sys.Fs.remove(path)?
     }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
-        let n = Spoiler.count(Seen { reads: 1 }).reads
+        let n = Spoiler.count(Seen { reads: 1, longest: len }).reads
         let f = Spoiler.faults()
         if n == f.read { fail std.sys.io(.Other { code: 5 }, "read") }
         let had = into.len()
@@ -67,7 +68,7 @@ priv layer SpoiltFs: std.sys.Fs needs { std.sys.Fs, Spoiler } {
         got
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        if Spoiler.count(Seen { writes: 1 }).writes == Spoiler.faults().write { fail std.sys.io(.Other { code: std.os.ENOSPC }, "write") }
+        if Spoiler.count(Seen { writes: 1, longest: bytes.len }).writes == Spoiler.faults().write { fail std.sys.io(.Other { code: std.os.ENOSPC }, "write") }
         std.sys.Fs.write_at(fd, at, bytes)?
     }
     ..
@@ -111,17 +112,21 @@ priv fn plainly(all: [Entry]) -> Vec<u64> {
 /// A sorter that has all of these in it.
 priv fn filled(all: [Entry], memory: u64) -> Sorter needs { std.sys.Fs } fails { Error } {
     let s = Sorter.open("/tmp-sort", memory)?
-    for e in all { s.add(e.group, e.key, e.value) catch { e => { s.give_up(); fail e } } }
+    for e in all { s.add(e.group, e.key, e.value, { => true }) catch { e => { s.give_up(); fail e } } }
     s
 }
 
 priv fn sort_them(all: [Entry], memory: u64) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
-    let sorted = filled(all, memory)?.finish()?
+    let sorted = filled(all, memory)?.finish({ => true })?
     defer sorted.close()
+    all_of(mut sorted, { => true })?
+}
+
+priv fn all_of(mut sorted: Sorted, carry_on: () -> bool) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
     let back: Vec<Entry> = []
-    while sorted.next()? { back.push(Entry { group: sorted.group(), key: sorted.key().to_vec(), value: sorted.value().to_vec() }) }
+    while sorted.next(carry_on)? { back.push(Entry { group: sorted.group(), key: sorted.key().to_vec(), value: sorted.value().to_vec() }) }
     // It keeps saying so.
-    assert !sorted.next()?
+    assert !sorted.next(carry_on)?
     back
 }
 
@@ -201,18 +206,18 @@ test "sort: two at once with the same path don't get in each other's way" {
         let b = filled(two, 1000) catch { e => { a.give_up(); fail e } }
         // Neither could keep them all in memory, so both files are in use.
         let both = a.runs.len() > 1 && b.runs.len() > 1
-        let a = a.finish() catch { e => { b.give_up(); fail e } }
+        let a = a.finish({ => true }) catch { e => { b.give_up(); fail e } }
         defer a.close()
-        let b = b.finish()?
+        let b = b.finish({ => true })?
         defer b.close()
         assert both
         let (from_one, from_two): (Vec<Entry>, Vec<Entry>) = ([], [])
         for _ in 0u64..200 {
-            assert a.next()? && b.next()?
+            assert a.next({ => true })? && b.next({ => true })?
             from_one.push(Entry { group: a.group(), key: a.key().to_vec(), value: a.value().to_vec() })
             from_two.push(Entry { group: b.group(), key: b.key().to_vec(), value: b.value().to_vec() })
         }
-        assert !a.next()? && !b.next()?
+        assert !a.next({ => true })? && !b.next({ => true })?
         assert same(one, plainly(one), from_one) && same(two, plainly(two), from_two)
         assert !std.sys.Fs.exists("/tmp-sort")? && !std.sys.Fs.exists("/tmp-sort.1")?
     }
@@ -255,13 +260,61 @@ test "sort: whatever goes wrong with the file, it says so" (seed: u64) {
     }
 }
 
+/// Sorts these. It says no the `no`th time that it's asked whether to carry on, and 0 is never.
+priv fn sort_until(all: [Entry], memory: u64, no: u64, mut asks: u64) -> Vec<Entry> needs { std.sys.Fs, Spoiler } fails { Error } {
+    asks = 0
+    Spoiler.set(Faults {})
+    let s = Sorter.open("/tmp-sort", memory)?
+    for e in all { s.add(e.group, e.key, e.value, { => asks += 1; asks != no }) catch { e => { s.give_up(); fail e } } }
+    let sorted = s.finish({ => asks += 1; asks != no })?
+    defer sorted.close()
+    all_of(mut sorted, { => asks += 1; asks != no })?
+}
+
+/// Sorting a big file can take minutes, so whoever asked for it can stop it at any point.
+test "sort: it asks before each read and write whether to carry on, and stops at the first no" {
+    provide { std.sys.MemFs, SpoilerState, SpoiltFs } {
+        let r = std.rand.seeded(8)
+        let mixed = some(mut r, 300)
+        let long = [Entry { group: 0, key: [r.below(256).to_u8() for _ in 0u64..8], value: Vec.filled<u8>(1000, i.to_u8()) } for i in 0u64..4000]
+        // Two of these are too much for one write or read, and one alone never is.
+        let huge = [Entry { group: 0, key: Vec.filled<u8>(AT_ONCE - HEAD - 1, r.below(3).to_u8()), value: [] } for _ in 0u64..5]
+        // Many small runs, then eight runs that are merged four at a time, then two that take more than one write each, and then the huge ones.
+        for (all, memory) in [(mixed.view_of(), 1000u64), (long.view_of(), 512 << 10), (long.view_of(), 2 << 20), (huge.view_of(), 3 << 20)] {
+            let asks: u64 = 0
+            assert same(all, plainly(all), sort_until(all, memory, 0, mut asks)?)
+            let whole = Spoiler.seen()
+            assert whole.writes > 2 && whole.reads > 2 && asks == whole.writes + whole.reads
+            assert whole.longest <= 1 << 20
+            for no in 1..=asks {
+                let made: u64 = 0
+                assert (try sort_until(all, memory, no, mut made)) is .Err(.Stopped)
+                let end = Spoiler.seen()
+                assert made == no && end.writes + end.reads == no - 1
+                assert end.opened == 1 && end.closed == 1
+            }
+        }
+        // It never goes to the disk here, so there's nothing to stop.
+        let asks: u64 = 0
+        let few = some(mut r, 20)
+        assert same(few, plainly(few), sort_until(few, 1 << 20, 1, mut asks)?)
+        assert asks == 0 && Spoiler.seen().writes == 0 && Spoiler.seen().reads == 0
+    }
+}
+
+test "sort: the runs it reads at once fit in memory, and it never reads more than 1 MB of one" {
+    for (memory, ways, each) in [
+        (0u64, 4u64, 64u64), (2048, 4, 512), (1 << 20, 4, 256 << 10), (64 << 20, 256, 256 << 10), (256 << 20, 256, 1 << 20), (4 << 30, 256, 1 << 20), (std.u64.MAX, 256, 1 << 20),
+    ] { assert share_out(memory) == (ways, each) }
+}
+
 test "sort: a key or value that's too long is refused" {
     provide { std.sys.MemFs } {
         let s = Sorter.open("/tmp-sort", 1000)?
         let long = Vec.filled<u8>(MAX_BYTES + 1, 0)
-        assert (try s.add(1, long, [])) is .Err(.TooLong)
-        assert (try s.add(1, [], long)) is .Err(.TooLong)
-        assert (try s.add(1, long.view_of()[0..MAX_BYTES], [])) is .Ok(_)
+        assert (try s.add(1, long, [], { => true })) is .Err(.TooLong)
+        assert (try s.add(1, [], long, { => true })) is .Err(.TooLong)
+        assert (try s.add(1, long.view_of()[0..MAX_BYTES], [], { => true })) is .Ok(_)
         assert s.len() == 1
         s.give_up()
         assert !std.sys.Fs.exists("/tmp-sort")?
@@ -285,15 +338,15 @@ test "sort: a big one on a real disk" {
             sum = sum.wrapping_add(std.bytes.load_u64_be(key, 0).wrapping_mul(i + 1))
             let value: Vec<u8> = []
             value.push_u64_le(i)
-            if (try s.add(i % 3, key, value)) is .Err(e) { refused = .Some(e) }
+            if (try s.add(i % 3, key, value, { => true })) is .Err(e) { refused = .Some(e) }
         }
         assert refused.is_none()
-        let sorted = s.finish()?
+        let sorted = s.finish({ => true })?
         defer sorted.close()
         let seen: u64 = 0
         let back: u64 = 0
         let last = (0u64, 0u64)
-        while sorted.next()? {
+        while sorted.next({ => true })? {
             let now = (sorted.group(), std.bytes.load_u64_be(sorted.key(), 0))
             assert seen == 0 || last < now
             last = now

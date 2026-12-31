@@ -230,6 +230,16 @@ priv fn Finds.is_refused(f: Finds) -> bool { f.has_misfits || f.has_long }
 /// Goes through every row that the change needs, writes the ones that change, and builds the new indexes. Says whether there was
 /// anything to do. If it's refused, all that's left for the write is to give up.
 fn rebuild(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step], sorting: Sorting, cutoff: hemolith.run.Cutoff) -> bool needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+    rebuild_all(mut w, s, old, new, steps, sorting, cutoff) catch {
+        e => {
+            // A refusal because of what's in the rows can go on record. So it mustn't, if the request was over before anyone knew.
+            if e is .DoesNotFit { .. } | .SavedRowsClash { .. } | .SavedKeysTooLong { .. } { cutoff.check()? }
+            fail e
+        },
+    }
+}
+
+priv fn rebuild_all(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step], sorting: Sorting, cutoff: hemolith.run.Cutoff) -> bool needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     let jobs = find_jobs(mut w, s, old, new, steps)?
     if jobs.is_empty() { return false }
     let builds: Vec<u64> = []
@@ -258,13 +268,26 @@ fn rebuild(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, ne
     if builds.is_empty() { return true }
     cutoff.check()?
     let sorter = bench.sorters.pop_linear() catch { std.NotFound => fail refused("lost_sorter", 0) }
-    let sorted = sorter.finish() catch { e => fail sort_refusal(e) }
+    let over: Option<hemolith.run.ChangeError> = .None
+    let sorted = sorter.finish({ => is_on(cutoff, mut over) }) catch { e => fail over ?? sort_refusal(e) }
     defer sorted.close()
     load_indexes(mut w, s, new, builds, mut sorted, mut bench, cutoff)?
     true
 }
 
-/// What stopped the sort. It goes to whoever sent the change, so it says nothing about where the file is.
+/// [[hemolith.sort.Sorted.next]], for as long as the request has.
+priv fn next_of(mut sorted: hemolith.sort.Sorted, cutoff: hemolith.run.Cutoff) -> bool needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+    let over: Option<hemolith.run.ChangeError> = .None
+    sorted.next({ => is_on(cutoff, mut over) }) catch { e => fail over ?? sort_refusal(e) }
+}
+
+/// Whether the sort should carry on. If not, `over` is what the request ends with.
+priv fn is_on(cutoff: hemolith.run.Cutoff, mut over: Option<hemolith.run.ChangeError>) -> bool needs { std.sys.Clock } {
+    if (try cutoff.check()) is .Err(why) { over = .Some(why) }
+    over.is_none()
+}
+
+/// What went wrong with the sort. It goes to whoever sent the change, so it says nothing about where the file is.
 @cold
 priv fn sort_refusal(e: hemolith.sort.Error) -> hemolith.run.ChangeError {
     let detail: str = match e {
@@ -272,6 +295,7 @@ priv fn sort_refusal(e: hemolith.sort.Error) -> hemolith.run.ChangeError {
         .Disk { kind } => "the disk refused the file that a new index is sorted in: ${std.sys.IoKind.message(kind)}",
         .Damaged => "the file that a new index is sorted in didn't come back the way it was written",
         .TooLong => "a key is too long to sort",
+        .Stopped => "the sort was stopped",
     }
     .Failed(hemolith.run.ReadError { code: e.code(), at: 0, detail })
 }
@@ -294,12 +318,12 @@ priv fn go_through(mut w: hemolith.store.Write, s: hemolith.store.Session, new: 
             match batch.value(i) {
                 .Short { bytes } => {
                     copied += bytes.len()
-                    one_row(s, new, job, number, bytes, mut finds, mut bench)?
+                    one_row(s, new, job, number, bytes, mut finds, mut bench, cutoff)?
                     pace.step(bytes.len(), cutoff)?
                 },
                 .Long { value } => {
                     w.load(s, value, mut long) catch { e => fail page_refusal(e) }
-                    one_row(s, new, job, number, long, mut finds, mut bench)?
+                    one_row(s, new, job, number, long, mut finds, mut bench, cutoff)?
                     pace.step(long.len(), cutoff)?
                 },
             }
@@ -313,7 +337,7 @@ priv fn go_through(mut w: hemolith.store.Write, s: hemolith.store.Session, new: 
 }
 
 /// Checks one row, writes it again if it changes, and works out what goes in the new indexes for it.
-priv fn one_row(s: hemolith.store.Session, new: Plan, job: Redo, number: u64, bytes: [u8], mut finds: Finds, mut bench: Bench) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn one_row(s: hemolith.store.Session, new: Plan, job: Redo, number: u64, bytes: [u8], mut finds: Finds, mut bench: Bench, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     let .Some(saved) = open_saved(bytes) else { fail .Failed(damaged_row(number)) }
     let .Some(row) = hemolith.value.Row.open(saved.row) else { fail .Failed(damaged_row(number)) }
     let fits = true
@@ -329,20 +353,20 @@ priv fn one_row(s: hemolith.store.Session, new: Plan, job: Redo, number: u64, by
     if finds.has_misfits { return }
     if job.rewrite.is_none() {
         if !read_pointers(saved.pointers, mut finds.places.pointers) { fail .Failed(damaged_row(number)) }
-        find_places(new, job, number, row, saved.id, mut finds, mut bench)?
+        find_places(new, job, number, row, saved.id, mut finds, mut bench, cutoff)?
         return
     }
     // The buffer goes back, whatever happens to the row.
     let fresh = std.mem.take(mut finds.fresh)
-    let done = try add_fresh(s, new, job, number, fresh, size, saved.id, mut finds, mut bench)
+    let done = try add_fresh(s, new, job, number, fresh, size, saved.id, mut finds, mut bench, cutoff)
     finds.fresh = fresh
     done?
 }
 
 /// Finds every new index's entries for a row that was written again, and adds the row to the table's new tree.
-priv fn add_fresh(s: hemolith.store.Session, new: Plan, job: Redo, number: u64, fresh: [u8], size: u64, id: std.Uuid, mut finds: Finds, mut bench: Bench) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn add_fresh(s: hemolith.store.Session, new: Plan, job: Redo, number: u64, fresh: [u8], size: u64, id: std.Uuid, mut finds: Finds, mut bench: Bench, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     let .Some(row) = hemolith.value.Row.open(fresh[..size]) else { fail .Failed(damaged_row(number)) }
-    find_places(new, job, number, row, id, mut finds, mut bench)?
+    find_places(new, job, number, row, id, mut finds, mut bench, cutoff)?
     if finds.has_long || bench.loads.is_empty_linear() { return }
     bench.loads[0].add(s, number_key(number), fresh) catch { e => fail store_refusal(e) }
 }
@@ -436,7 +460,7 @@ priv fn move_pointers(job: Redo, mut pointers: Vec<Pointer>) {
 /// Works out a row's entries for each new index, and gives them to the sorter. `finds.places.pointers` has to be the row's own.
 ///
 /// A key that's too long is only counted. It mustn't reach a load, which could make the file grow before it's refused.
-priv fn find_places(new: Plan, job: Redo, number: u64, row: hemolith.value.Row, id: std.Uuid, mut finds: Finds, mut bench: Bench) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn find_places(new: Plan, job: Redo, number: u64, row: hemolith.value.Row, id: std.Uuid, mut finds: Finds, mut bench: Bench, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     for at in job.builds {
         finds.places.clear()
         let is_unique = new.indexes[at].job is .Unique
@@ -453,7 +477,8 @@ priv fn find_places(new: Plan, job: Redo, number: u64, row: hemolith.value.Row, 
         for i in 0..finds.places.marks.len() {
             // A unique rule has nothing in its tree but keys. Here the value says whether the key is whole, because only those can clash.
             let value: [u8] = if !is_unique { finds.places.value(i) } else if finds.places.marks[i].is_whole { WHOLE } else { [] }
-            bench.sorters[0].add(at, finds.places.key(i), value) catch { e => fail sort_refusal(e) }
+            let over: Option<hemolith.run.ChangeError> = .None
+            bench.sorters[0].add(at, finds.places.key(i), value, { => is_on(cutoff, mut over) }) catch { e => fail over ?? sort_refusal(e) }
         }
     }
 }
@@ -462,7 +487,7 @@ priv const WHOLE: [u8; 1] = [1]
 
 /// Loads each index from the sorted entries, and refuses if rows clash in one. An index that no row has an entry in is emptied.
 priv fn load_indexes(mut w: hemolith.store.Write, s: hemolith.store.Session, new: Plan, builds: [u64], mut sorted: hemolith.sort.Sorted, mut bench: Bench, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
-    let more = sorted.next() catch { e => fail sort_refusal(e) }
+    let more = next_of(mut sorted, cutoff)?
     let pace = Pace {}
     for at in builds {
         cutoff.check()?
@@ -476,12 +501,12 @@ priv fn load_indexes(mut w: hemolith.store.Write, s: hemolith.store.Session, new
                 let value: [u8] = if lots.is_unique { [] } else { sorted.value() }
                 bench.loads[0].add(s, sorted.key(), value) catch { e => fail store_refusal(e) }
             }
-            more = sorted.next() catch { e => fail sort_refusal(e) }
+            more = next_of(mut sorted, cutoff)?
         }
         lots.end()
         if lots.clashes.refusal(table, new.indexes[at].number) is .Some(why) {
             // The sort only knows that its file came back right once it has read all of it.
-            while more { pace.step(0, cutoff)?; more = sorted.next() catch { e => fail sort_refusal(e) } }
+            while more { pace.step(0, cutoff)?; more = next_of(mut sorted, cutoff)? }
             fail why
         }
         let load = bench.loads.pop_linear() catch { std.NotFound => fail refused("lost_load", at) }

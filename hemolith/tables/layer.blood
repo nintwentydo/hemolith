@@ -148,10 +148,9 @@ fn check_open(d: Desk) fails { hemolith.run.ChangeError } {
 ///   the request is over in the same way. After `keep_refusal` or `settle`, reads carry on, because no row has changed.
 /// - **If `begin` fails with `StructureChanged`, start again from a new [[Moment]].** This one will never have the new structure.
 /// - In the middle of a request, the other end of a link is 0 if there's no row there. That's never a row.
-/// - A request that's been told to give up does so within about a thousand entries, one row, or 50 ms of waiting for its turn. Three
-///   things can't be stopped partway. Two are waiting for the disk and dropping one tree. The third is the end of the sort that new
-///   indexes are built from. It writes out whatever is still in the sort's memory, so up to [[Options.sort_bytes]]. With the usual
-///   64 MiB, it only goes through all the entries once more if there are more than about 16 GB of them.
+/// - A request that's been told to give up does so within about a thousand entries, one row, or 50 ms of waiting for its turn. The sort
+///   that new indexes are built from looks about once for every MB that it reads or writes. Three things can't be stopped partway: waiting
+///   for the disk, dropping one tree, and putting what's in the sort's memory in order, which is up to [[Options.sort_bytes]].
 /// - Calls in the wrong order are refused with `not_begun`, `already_begun` or `must_undo`. After a change that failed, that goes for
 ///   reads of rows as well, because they could see half of it. `structure` still answers then, because all it can give is the structure
 ///   from before that change. Once a save has failed, it's refused as well, because the request's own structure has gone.
