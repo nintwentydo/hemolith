@@ -29,8 +29,8 @@ results page again after each step.
 both the same folders and options.
 
 Each step also runs alone: `build`, `gen`, `answers`, `load`, `check`, `safety`, `clone-test`, `plant`, `time` and `report`. Finished steps are
-skipped, so an interrupted run picks up where it stopped. A step runs again if something it rests on has changed, such as the data, the settings,
-the preset or Hemolith's server, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
+skipped, so an interrupted run picks up where it stopped. A step runs again if something it rests on has changed, such as the data, the questions,
+the settings, the `--opt` options, the preset or Hemolith's server, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
 
 **A new Hemolith server doesn't load its data again.** It's checked and timed again, but with the files that an older one loaded, and the results say
 which build that was. `load` first has a new server answer a question, and count and add up every row. If it can't use the files, because their
@@ -40,6 +40,9 @@ A server that doesn't start even with nothing in it is broken, so then the files
 **A Hemolith load that's cut off carries on** where it stopped the next time, even with another build. The page says how many goes it took, and
 which builds did it. If the server dies on the way, the same run carries on up to twice. Every row is added up at the end, as always. It only starts
 again from nothing if the server can't use what's there, or a sum is off. The others load fast enough to start again.
+
+**A second configuration** has other options and a name of its own, such as `--opt log_mb=64 --tag +log64`. Give the same two to `check` and `safety`
+before `time`. Proof for one configuration says nothing about another, so without its own its figures are void.
 
 **Then Hemolith's log is cleared.** Stopping its server leaves the log as it is, and every start goes through it again. Postgres clears its log by
 itself when it stops. So after a load the runner starts Hemolith once more, which clears the log, and then again to see how long a start takes. The page
@@ -71,13 +74,16 @@ python3 bench/again.py COMMIT --before RESULTS --before-work WORK --data DATA --
 ```
 
 It builds that commit, loads the small data with it, checks every answer, counts flushes and times it. The earlier run's folders are only read, and
-their figures go beside the new ones. Three things are timed on Postgres in between. Postgres hasn't changed, so if its figures have, the machine isn't
-as it was, and the page says so.
+it refuses a `--work` folder that overlaps with them. Their figures go beside the new ones. Three things are timed on Postgres in between. Postgres
+hasn't changed, so if its figures have, the machine isn't as it was, and the page says so.
 
 - **It takes about 40 minutes on a quiet machine.** With `--prepare` first, which doesn't need one, 5 of those are done already. It doesn't start on
   anything that would end after `--minutes`, and it lists what it left out.
 - **The timings are shorter than in `final`:** 3 repeats of 5 seconds for reads, and 3 of 10 for writes.
 - **A change only counts if it's more than two equal runs were apart:** 20% for reads and 50% for writes.
+- **Only like is compared with like.** If the data, the questions, the image, the cores or the time limit differ, there's no comparison. Other settings
+  or another client only get a warning, because they may be what changed.
+- **It ends with 0 only if nothing is missing or void,** before or now. The page lists every gap. It doesn't start at all if the earlier run was only a trial.
 - **It uses the same cores as the earlier run.** Other options are the same as for `bench.py`. `--rehearse` does all of it in a few minutes, and its
   figures mean nothing.
 
@@ -93,13 +99,14 @@ memory, and the last lines of its log.
 A failure also decides which figures can be shown. These are void, whatever their own run looked like:
 
 - every figure of a database that gave a wrong answer when it was checked, on that size
-- figures of a database whose answers weren't checked, or were checked with another build or other settings
+- figures of a database whose answers weren't checked, or were checked with other data, questions, settings, options or another build
 - figures for a workload that the database couldn't answer every question of
-- write figures, if we couldn't show that every commit was flushed
+- write figures, if nobody counted the flushes, some were missing, or they were counted with anything else that differs
 - figures from another build of the server than the newest ones
+- a figure from before, if timing it again failed. It stays void until that works
 - a figure whose own run had a wrong answer, a write that got lost, or a write that nobody knows the outcome of
 
-A void result shows no figures anywhere on the page. It says **void**, and why. That's the same for every database, because a mistake in our client can
+A void result shows no figures anywhere on the page, and `compare` leaves it out. It says **void**, and why. That's the same for every database, because a mistake in our client can
 do it too.
 
 A workload that fails while it shares a server with others is tried once more by itself, so one bad workload can't take good ones with it. A server that
@@ -165,7 +172,7 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
   at the end, the result says so.
 - **Never more than three settling at once,** each on its own cores.
 - **Stops are shown.** When no client gets an answer for a second or more, the results say when, for how long, and how busy the disk was. An average
-  would hide it.
+  would hide it. With one client, a wait only counts if it's ten times the usual one, because a slow question takes as long every time.
 - **IDs are whole numbers**, because that's what an expert would pick for these three. Hemolith's IDs are UUIDv7, so its adapter makes one from each number.
 
 ### Differences you should know about
