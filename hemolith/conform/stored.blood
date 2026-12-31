@@ -36,7 +36,8 @@ priv fn serve_stored(folder: str, shortcuts: Shortcuts) needs { std.sys.Stdio, s
     clear_away(own)?
 }
 
-priv fn stored_options() -> hemolith.tables.Options { hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: STORED_CACHE } } }
+/// Every database in here is thrown away at the end, so any disk will do.
+priv fn stored_options() -> hemolith.tables.Options { hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: STORED_CACHE, allow_unproven_disk: true } } }
 
 priv fn storage_trouble(e: hemolith.tables.Error) -> Trouble { .Store(hemolith.run.ReadError { code: e.code(), at: 0, detail: "$e" }) }
 

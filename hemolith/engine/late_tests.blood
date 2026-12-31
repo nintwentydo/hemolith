@@ -6,7 +6,7 @@ priv const PASSWORD: str = "long enough for a test"
 /// A server with one admin, ann.
 priv fn with_ann() -> (Engine, hemolith.access.Login) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, hemolith.access.Error } {
     let options = Options { database: small_options() }
-    set_up("/srv")?
+    set_up("/srv", options)?
     let state = hemolith.access.State.new()?
     match move state.add_admin_without_login("ann", .Some(PASSWORD))? { .Some(p) => { let _ = hemolith.access.Password.into_text(move p) }, .None => () }
     let first = open("/srv", options)?

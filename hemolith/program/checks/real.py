@@ -29,6 +29,11 @@ NOT_CLOSED = "Not closed properly after trouble with the disk: "
 # Lines the server writes when nothing is wrong. Anything else is worth a look. On a machine this busy with checks, the log can fall
 # behind, and then it says how much is missing.
 USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't be written fast enough|Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
+# What a disk loses here comes from a pretend one, so these folders can be in memory. Hemolith only makes a database there if it's told to,
+# and then it warns.
+ANY_DISK = "allow_unproven_disk=1"
+UNTESTED = re.compile(r"^Warning: The folder .*, where Hemolith hasn't been tested\.")
+TESTED = {"ext2/ext3", "xfs"}   # as `stat` calls them. The first is ext4 too.
 
 
 def uuid7(ms=None):
@@ -104,6 +109,8 @@ class Real:
             self.command("create-database", self.data, name)
 
     def command(self, *words, works=True):
+        if words[0] in ("setup", "create-database") and len(words) == 3:
+            words += (ANY_DISK,)
         ran = subprocess.run([self.program, *map(str, words)], capture_output=True, text=True, timeout=60)
         if works and ran.returncode:
             raise SystemExit(f"hemolith {' '.join(map(str, words))} failed: {ran.stderr}")
@@ -133,7 +140,7 @@ class Real:
                 before = ["unshare", "--map-root-user", "--mount", "sh", "-c", f'mkdir -p "$0.disk" && mount -t tmpfs -o size={self.disk_mb}m none "$0.disk" && cp -a "$0/." "$0.disk" && mount --bind "$0.disk" "$0" && exec "$@"', str(self.data)]
             # If this script is killed, its server goes too. Only the server gets these variables, because `setpriv` can't run with the plug.
             self.process = subprocess.Popen([*before, "setpriv", "--pdeathsig", "KILL", "env", *(f"{k}={v}" for k, v in env.items()), self.program, "serve", self.data, "port=0",
-                                             *(f"{k}={v}" for k, v in self.settings.items())], stdout=out, stderr=out)
+                                             *(f"{k}={v}" for k, v in {"allow_unproven_disk": 1, **self.settings}.items() if v is not None)], stdout=out, stderr=out)
             if out is not log:
                 os.close(out)
 
@@ -257,7 +264,10 @@ class Real:
 
     def odd_lines(self):
         """What the server said that it doesn't say on a good day."""
-        return [line for line in self.log().split("\n")[:-1] if not USUAL.match(line)]
+        kind = subprocess.run(["stat", "--file-system", "--format=%T", self.data], capture_output=True, text=True).stdout.strip()
+        # With `disk_mb`, only the server sees what it's really on.
+        warns = self.disk_mb is not None or kind not in TESTED
+        return [line for line in self.log().split("\n")[:-1] if not USUAL.match(line) and not (warns and UNTESTED.match(line))]
 
     def alive(self):
         return self.process.poll() is None

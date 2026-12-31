@@ -74,6 +74,10 @@ pub struct Engine {
     priv has_more: std.sync.Atomic<bool>,
     /// Why the small database can't be opened, until it is.
     priv own_trouble: std.sync.Mutex<Option<str>>,
+    /// What to know about the disk that the small database is on, if there's something.
+    priv own_disk: Option<str>,
+    /// The same for any of them, until [[Engine.warning]] says it.
+    priv disks: std.sync.Mutex<Vec<str>>,
 }
 
 /// How the small database has been doing, and when it may be opened again if it isn't open. With `.None` that's never.
@@ -86,7 +90,7 @@ struct OwnTries {
 }
 
 /// Makes a folder that a server can use, or does nothing if there's one already.
-pub fn set_up(folder: str) needs { std.sys.Fs } fails { Error } {
+pub fn set_up(folder: str, options: Options) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.make_dir_all(folder) catch { e => fail disk_error(e) }
     let lock = lock_folder(folder)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -94,7 +98,7 @@ pub fn set_up(folder: str) needs { std.sys.Fs } fails { Error } {
     private_folder("$folder/databases")?
     private_folder(own_folder(folder))?
     check_private(own_folder(folder))?
-    make_own(folder)?
+    make_own(folder, options)?
 }
 
 /// Whether there are databases in this folder, and nothing that says who may use them or what they're called. Setting it up again would
@@ -128,7 +132,7 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
     if !is_there("${own_folder(folder)}/data")? { if is_beheaded(folder)? { fail Error.UsersGone }; fail Error.NotSetUp }
     let lock = lock_folder(folder)?
     errdefer std.sys.Fs.close_quiet(move lock)
-    let own = open_own(folder)?
+    let own = open_own(folder, options)?
     errdefer own.close()
     // `set_up` can have failed just before it did this, and then nobody would know what a power cut could take.
     keep_folder(folder)?
@@ -137,6 +141,7 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
         .None => hemolith.access.State.new() catch { e => fail Error.Users { why: e } },
     }
     let list = own.load_list()?
+    let own_disk = own.store.warning()
     let owns = Vec.new_linear<Own>()
     owns.push_linear(move own)
     let e = Engine {
@@ -146,6 +151,7 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
         making: std.sync.Mutex.new([]), prepared: std.sync.Mutex.new(Vec.new_linear<Prepared>()), coming: std.sync.Mutex.new(0),
         is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false), clear_until: std.sync.Atomic.new(0),
         notes: std.sync.Mutex.new([]), has_more: std.sync.Atomic.new(true), own_trouble: std.sync.Mutex.new(.None),
+        disks: std.sync.Mutex.new(if own_disk is .Some(text) { ["The folder $folder $text"] } else { [] }), own_disk,
     }
     e.fit_places()
     e
@@ -160,7 +166,7 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } { let _ = e.close_and_t
 ///
 /// A database that this program never opened isn't in there. Nobody has saved anything in it, and it's as the last program left it.
 pub fn Engine.close_and_tell(move e: Engine) -> Option<str> needs { std.sys.Fs } {
-    let Engine { lock, users, places, own, own_tries, list, making, prepared, coming, notes, own_trouble, .. } = move e
+    let Engine { lock, users, places, own, own_tries, list, making, prepared, coming, notes, own_trouble, disks, .. } = move e
     let Places { all } = move places
     let unfinished: Vec<u32> = []
     for p in move std.sync.Mutex.into_inner(move all) {
@@ -182,6 +188,7 @@ pub fn Engine.close_and_tell(move e: Engine) -> Option<str> needs { std.sys.Fs }
     let _ = std.sync.Mutex.into_inner(move making)
     let _ = std.sync.Mutex.into_inner(move notes)
     let _ = std.sync.Mutex.into_inner(move own_trouble)
+    let _ = std.sync.Mutex.into_inner(move disks)
     let _ = std.sync.Mutex.into_inner(move coming)
     let _ = std.sync.Mutex.into_inner(move list)
     users.release()
@@ -238,7 +245,7 @@ priv fn Engine.open_own_again(e: Engine) -> Own needs { std.sys.Fs, std.sys.Cloc
     let now = std.sys.Clock.now()
     let .Some(next) = e.own_tries.with { mut t => t.next } else { fail Error.OwnGivenUp }
     if now < next { fail Error.OwnWaiting }
-    match move (try open_own(e.folder)) {
+    match move (try open_own(e.folder, e.options)) {
         .Ok(o) => {
             e.own_tries.with { mut t => t.tries.opened(now) }
             e.own_trouble.with { mut why => why = .None }
@@ -469,10 +476,13 @@ fn Engine.add_removed(e: Engine, number: u32) {
 fn Engine.make_files(e: Engine, number: u32, id: std.Uuid) -> Opened needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let folder = e.database_folder(number)
     make_folder(folder, id)?
-    hemolith.tables.create(folder, e.options.database) catch { why => fail Error.NotMade { why } }
+    let options = e.options_for(id)
+    hemolith.tables.create(folder, options) catch { why => fail Error.NotMade { why } }
     // `create` has flushed what's in the folder. This is for the folder's own name.
     flush_names("${e.folder}/databases")?
-    open_database(folder, number, e.options.database) catch { why => fail Error.NotMade { why } }
+    let made = open_database(folder, number, options) catch { why => fail Error.NotMade { why } }
+    e.look_at_disk(made)
+    made
 }
 
 /// Removes a database and everything in it. Once this returns, no request can start using it, even after a power cut. The ones that
