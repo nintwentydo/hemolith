@@ -63,7 +63,9 @@ One `Ask` can hold several statements with `;` between them. All of them happen,
 
 Every statement has to start with `select`. The library checks that before it sends anything, and the server checks again.
 
-A value has its own type, so nothing is lost on the way. A missing one is `.Value(.Missing)`, whatever its column's type is.
+A value has its own type, so nothing is lost on the way, apart from one thing: **a JSON `null` in a `json` column comes back as a missing value.** A missing one is `.Value(.Missing)`, whatever its column's type is.
+
+**Check how many cells there are first.** `cells[1]` stops the whole program if a row has fewer than you expect.
 
 ```blood
 let found = db.read(hemolith.client.Ask { query: "select rows 3" })?
@@ -71,7 +73,7 @@ let .Some(table) = found.answer.table else { return }
 let i: u64 = 0
 while table.row(i) is .Some(cells) {
     i += 1
-    if cells[1] is .Value(.Text(name)) && cells[5] is .Value(.Int(quantity)) { print("$name has $quantity") }
+    if cells.len() > 5 && cells[1] is .Value(.Text(name)) && cells[5] is .Value(.Int(quantity)) { print("$name has $quantity") }
 }
 ```
 
@@ -89,11 +91,14 @@ customer number 2 has 2
 
 ```blood
 let total: i64 = 0
+let too_big = false
 let last = db.read_each(hemolith.client.Ask { query: "select rows 100000" }) { row =>
-    if row.cells()[5] is .Value(.Int(quantity)) { total += quantity }
+    if row.cells().len() > 5 && row.cells()[5] is .Value(.Int(quantity)) {
+        total = total.checked_add(quantity) catch { _ => { too_big = true; total } }
+    }
     .GoOn
 }?
-print("${last.rows} rows, and $total in all")
+if too_big { print("The total is too big") } else { print("${last.rows} rows, and $total in all") }
 ```
 
 ```
@@ -129,7 +134,7 @@ let parameters: Vec<hemolith.wire.Parameter> = [
 ]
 let found = db.read(hemolith.client.Ask { query: "select echo", parameters })?
 let .Some(table) = found.answer.table else { return }
-print("${table.columns()[1].name} is an ${table.columns()[1].kind.name()}")
+if table.columns().len() > 1 { print("${table.columns()[1].name} is an ${table.columns()[1].kind.name()}") }
 ```
 
 ```
@@ -148,6 +153,8 @@ Every error has an `ending`. Look at that first.
 
 The library already tries again when that could help: up to 6 times, for up to a minute. So don't put a loop of your own around it.
 
+**A write that meets a full server on every try ends as `.Unknown`, and not as `.Refused`.** The code is `too_many_connections`. A server with no free connection answers before it has read which request it's answering, and an old answer from a proxy would look the same. So the library waits longer between those tries, half a minute or more in all.
+
 ```blood
 let ended = try db.write(hemolith.client.Ask { query: "refuse" })
 if ended is .Err(e) {
@@ -163,15 +170,16 @@ if ended is .Err(e) {
 Nothing changed: refused
 ```
 
-**After `.Unknown`, send exactly the same write again with the same ID** to find out, within a day. If `e.can_ask_again()` is false, that won't help, so look at the data. To be able to ask even if your program stops halfway, make the ID yourself and save it first:
+**After `.Unknown`, send exactly the same write again with the same ID** to find out, within a day. If `e.can_ask_again()` is false, that won't help, so look at the data. To be able to ask even if your program stops halfway, make the ID yourself and save it first. `write_id_is_new` says that it has never been sent, so a server that can't be reached means `.NoAnswer`. **Leave it out when you send the write again**, or a write that happened can look as if it didn't:
 
 ```blood
 let id = std.Uuid.v7() catch { _ => return }
 // Save the ID beside the work it belongs to. Then:
-let ask = hemolith.client.Ask { query: "change 1", write_id: .Some(id) }
+let ask = hemolith.client.Ask { query: "change 1", write_id: .Some(id), write_id_is_new: true }
 let ended = try db.write(ask)
 if ended is .Err(e) && e.can_ask_again() {
     // Later on, and as often as you like:
+    ask.write_id_is_new = false
     let done = db.write(ask)?
     print("It happened, once. ${done.answer.changed} changed.")
 }
@@ -189,7 +197,7 @@ if ended is .Err(e) && e.can_ask_again() {
 | `no_reply_in_time` | The reply didn't come, or didn't end, in time. |
 | `bad_answer` | What came back wasn't from Hemolith. It's often a proxy's own error page. |
 | `unknown_column_type` | The answer has a type of column that this version doesn't know. A newer one may. |
-| `wrong_reply` | The reply was to another request, or didn't say which one it was to. |
+| `wrong_reply` | The reply was to another request, or didn't say which one it was to. For a write, even a refusal like that isn't believed. |
 | `answer_too_big` | The answer is over `most_answer_bytes`. Use `read_each`. |
 | `not_a_read` | `read` got something that doesn't only read. Nothing was sent. |
 | `bad_settings` | A setting is empty or out of range, or `total_ms` is too short for one try. |
@@ -206,11 +214,11 @@ Only `user`, `password` and `database` have to be there.
 | `address`, `port` | `"127.0.0.1"`, 7654 | Where the server is |
 | `allow_unprotected` | false | See [another machine](#another-machine) |
 | `time_limit_ms` | 30,000 | How long the server may work on a request that doesn't say |
-| `extra_wait_ms` | 5,000 | How much longer than that to wait for the reply |
+| `extra_wait_ms` | 5,000 | How much longer than that to wait for the reply. One that's still arriving then gets as long again. |
 | `connect_ms` | 5,000 | How long to wait for a connection. Looking up a name isn't part of it. |
 | `tries` | 6 | The most times to send one request |
-| `total_ms` | 60,000 | The most time for all of them. It has to be at least `time_limit_ms` and `extra_wait_ms` together. |
-| `first_wait_ms`, `longest_wait_ms` | 50, 2,000 | The waits between tries. Each is twice the one before. |
+| `total_ms` | 60,000 | The most time for all of them. It has to be at least `time_limit_ms` and `extra_wait_ms` together. A request with a longer limit of its own gets enough for one try. |
+| `first_wait_ms`, `longest_wait_ms` | 50, 2,000 | The waits between tries. Each can be twice as long as the one before, and is a random time between half of that and all of it. The server can ask for longer. While the server is full, they start at `longest_wait_ms` and go up to 8 times that. |
 | `most_answer_bytes` | 67,108,864 | The biggest answer that `read` holds |
 | `idle_connections`, `idle_ms` | 8, 30,000 | How many open connections to keep, and for how long |
 

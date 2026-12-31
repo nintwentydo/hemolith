@@ -1,7 +1,7 @@
 // Where the server is, who's asking, and every limit.
 namespace hemolith.client
 
-/// How to reach a server. Only the first four have to be given.
+/// How to reach a server. Only the first three have to be given.
 pub struct Settings {
     pub user: str,
     pub password: Password,
@@ -17,7 +17,7 @@ pub struct Settings {
     pub allow_unprotected: bool = false
     /// How long the server may work on a request that doesn't say.
     pub time_limit_ms: u64 = 30_000
-    /// How much longer than that to wait for the reply.
+    /// How much longer than that to wait for the reply. One that's still arriving then gets as long again.
     pub extra_wait_ms: u64 = 5_000
     /// How long to wait for a connection.
     pub connect_ms: u64 = 5_000
@@ -27,7 +27,9 @@ pub struct Settings {
     /// `time_limit_ms` and `extra_wait_ms` together, which is one try. A request that gives a longer limit of its
     /// own gets enough for one try, even if that's more than this.
     pub total_ms: u64 = 60_000
-    /// The wait after the first try. Each one after it is twice as long, up to `longest_wait_ms`.
+    /// The wait after the first try. Each one after it can be twice as long, up to `longest_wait_ms`. While
+    /// the server has no free connection, they start there and go up to 8 times as long.
+    /// Each is really a random time between half of that and all of it, and the server can ask for longer.
     pub first_wait_ms: u64 = 50
     pub longest_wait_ms: u64 = 2_000
     /// The longest answer that [[Client.read]] holds. [[Client.read_each]] has no such limit.

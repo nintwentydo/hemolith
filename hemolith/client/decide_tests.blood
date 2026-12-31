@@ -163,6 +163,13 @@ test "what an error's marks mean" {
 
 priv fn lost(code: str) -> Error { Error { ending: .Unknown, code: code.clone(), message: "", write_id: .Some(std.Uuid.nil()), tries: 1 } }
 
+test "an ID counts as sent before unless it's marked as new" {
+    let id = std.Uuid.nil()
+    assert sent_before(Ask { query: "add 1", write_id: .Some(id) }) == .Some(id)
+    assert sent_before(Ask { query: "add 1", write_id: .Some(id), write_id_is_new: true }).is_none()
+    assert sent_before(Ask { query: "add 1" }).is_none()
+}
+
 test "it only says to ask again when that would tell something" {
     for code in ["lost_connection", "no_reply_in_time", "bad_answer", "too_busy", "bad_login", "internal"] { assert lost(code).can_ask_again() }
     // The server would only say the same again.

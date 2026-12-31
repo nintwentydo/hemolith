@@ -96,7 +96,10 @@ priv fn finish(mut p: Printer, columns: Option<[hemolith.wire.Column]>, changed:
     if ended is .Err(e) { p.trouble = .Some(e.message.clone()) }
     flush(mut p)
     // The answer's own rows are all that a CSV file should hold.
-    if p.format is .Csv && p.is_write { say("${rows(changed)} changed.") }
+    if p.format is .Csv && p.is_write {
+        let wrote = try std.sys.Stdio.write_err_bytes_no_sigpipe("${one_message(["${rows(changed)} changed."])}\n")
+        if wrote is .Err(e) && p.trouble.is_none() { p.trouble = .Some(e.kind.message()) }
+    }
 }
 
 priv fn push_end(mut p: Printer, columns: Option<[hemolith.wire.Column]>, changed: u64) fails { hemolith.wire.Error } {

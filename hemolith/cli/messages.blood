@@ -6,9 +6,11 @@ priv fn say(text: str) needs { std.sys.Stdio } { say_lines([text.clone()]) }
 
 /// One message, on these lines. A server's words, and whatever was typed, can be in any of them. So a line
 /// break inside one is escaped like the rest, or it could start something that looks like a line of ours.
-priv fn say_lines(lines: Vec<str>) needs { std.sys.Stdio } {
+priv fn say_lines(lines: Vec<str>) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(one_message(lines)) }
+
+priv fn one_message(lines: Vec<str>) -> str {
     let safe: Vec<str> = [escaped(line) for line in lines]
-    std.sys.Stdio.eprintln("hemolith-cli: ${std.text.join(safe, "\n")}")
+    "hemolith-cli: ${std.text.join(safe, "\n")}"
 }
 
 /// Explains a failure, and gives the exit code for it. `shown` is whether any of the answer has been written
@@ -32,7 +34,8 @@ priv fn add_how_to_ask(mut lines: Vec<str>, e: hemolith.client.Error, source: So
         return
     }
     lines.push("Write ID: ${id.text()}")
-    if e.can_ask_again() { lines.push("To find out, type again on a line of its own.") }
+    if !e.can_ask_again() { return }
+    lines.push(if source is .Shell { "To find out, type again on a line of its own." } else { "To find out, run exactly the same command again." })
 }
 
 priv fn rows(n: u64) -> str { if n == 1 { "1 row" } else { "$n rows" } }

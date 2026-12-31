@@ -9,6 +9,9 @@ priv fn cell_writer(kind: hemolith.wire.ColumnType) -> hemolith.wire.AnswerWrite
     w
 }
 
+/// The longest value whose room a column keeps for the next one.
+priv const MOST_KEPT: u64 = 65_536
+
 /// The text of one cell, or `.None` if it's missing. Everything but text and choices looks just as it does in
 /// the server's JSON, without the quotes. `w` is the column's own.
 priv fn cell_text(mut w: hemolith.wire.AnswerWriter, kind: hemolith.wire.ColumnType, cell: hemolith.wire.Cell) -> Option<str> fails { hemolith.wire.Error } {
@@ -25,6 +28,8 @@ priv fn cell_text(mut w: hemolith.wire.AnswerWriter, kind: hemolith.wire.ColumnT
     w.end_row()?
     let row = std.text.from_utf8_lossy(w.ready())
     w.clear_ready()
+    // It keeps all the room it ever needed, and there's one of these for every column.
+    if row.len() > MOST_KEPT { w = cell_writer(kind)? }
     // It's `[…]`, with a comma before it after the first. What was text there has quotes around it, and none of
     // those need escapes.
     let inner = row[(if row.starts_with(",") { 2 } else { 1 })..row.len() - 1]
