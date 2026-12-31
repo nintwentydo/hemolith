@@ -38,8 +38,12 @@ format has changed, or a sum is off, they're loaded again.
 A server that doesn't start even with nothing in it is broken, so then the files stay.
 
 **A Hemolith load that's cut off carries on** where it stopped the next time, even with another build. The page says how many goes it took, and
-which builds did it. Every row is added up at the end, as always. If it can't carry on, it starts again from nothing. The others load fast enough to
-start again.
+which builds did it. Every row is added up at the end, as always. If the server can't use what's there, it starts again from nothing. The others load
+fast enough to start again.
+
+**Then Hemolith's log is cleared.** Stopping its server leaves the log as it is, and every start goes through it again. Postgres clears its log by
+itself when it stops. So after a load the runner starts Hemolith once more, which clears the log, and then again to see how long a start takes. The page
+has both times.
 
 **To see that everything works,** `all --size tiny --preset try` does every step in minutes. Its page starts by saying that nobody should
 use its figures.
