@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 from client import Client, Incomplete, Refused, Server, basic, build, check_marks, side_by_side
@@ -673,6 +674,117 @@ def says_when_it_closes(server, ann):
             expect(("transfer-encoding" in headers) == (text == "rows 200"), f"{text} has {headers}")
 
 
+def memory_comes_back(server, ann):
+    """However many connections stay open, the server keeps little of the memory that their big requests needed."""
+    n, big = 40, "x" * (5 * MB)
+    # A value can be up to 1 MiB long, unless it's text.
+    json_text, hex_text = '"' + "x" * 900_000 + '"', "ab" * 900_000
+    many_names = "{" + ",".join(f'"{i:x}":0' for i in range(100_000)) + "}"
+    who = lambda **parameters: query("who", parameters=parameters)
+    one_text, in_the_answer, many = who(a=big), query("echo", parameters={"a": big}), who(**{f"p{i}": "x" * 500 for i in range(9_900)})
+    names, digits = (b'{"database":"shop","query":"who","parameters":{"a":{"%s":%s}}}' % x for x in ((b"json", many_names.encode()), (b"decimal", b"1" * 5 * MB)))
+    write = lambda values: b'{"database":"shop","query":"add 1","write_id":"%s","parameters":%s}' % (new_id().encode(), values)
+    texts, jsons, all_bytes = (("{" + ",".join(f'"p{i}":{x}' for i in range(times)) + "}").encode()
+                               for x, times in ((f'"{big}"', 1), (f'{{"json":{json_text}}}', 7), (f'{{"bytes":"{hex_text}"}}', 3)))
+    root = server.client(timeout=30)
+    for i in range(150):
+        root.manage("create_database", database=f"d{i}")
+    every = [{"allow": what, "database": f"d{i}", "all_tables": True} for i in range(150) for what in ("read", "add", "change", "delete")]
+    for i in range(60):
+        root.manage("create_role", role=f"r{i}")
+        root.manage("grant", role=f"r{i}", permissions=every)
+
+    def short_questions(c):
+        took = [c.value("crowd 26") for _ in range(3)]
+        return 200 if took == ["26000000"] * 3 else 0, f"{took}"
+
+    shapes = {
+        "a long body": (200, lambda c: c.send(one_text)),
+        "a long body in chunks": (200, lambda c: c.send(iter([one_text]))),
+        "thousands of parameters": (200, lambda c: c.send(many)),
+        "a long write": (200, lambda c: c.send(write(texts))),
+        "a write with long JSON": (200, lambda c: c.send(write(jsons))),
+        "a write with long bytes": (200, lambda c: c.send(write(all_bytes))),
+        "JSON with 100,000 names": (200, lambda c: c.send(names)),
+        "a number with millions of digits": (400, lambda c: c.send(digits)),
+        "a long text in an answer": (200, lambda c: c.send(in_the_answer)),
+        "a long answer of short values": (200, lambda c: c.send(query("rows 100000"))),
+        "a long body to /manage": (400, lambda c: c.post("/manage", json.dumps({"action": "create_role", "role": "x" * 1_000_000}))),
+        "a long list from /manage": (200, lambda c: c.post("/manage", '{"action":"list_roles"}')),
+        "short questions that take 26 MB to answer": (200, short_questions),
+    }
+    clients = [server.client(timeout=30) for _ in range(n)]
+    for c in clients:
+        c.value("who")
+    sockets = [c.http.sock for c in clients]
+    still_open = lambda: None not in sockets and [c.http.sock for c in clients] == sockets
+    before, most, after = server.memory_now(), 0, ""
+    kept = lambda: (server.memory_now() - before) / MB
+    for what, (wanted, ask) in shapes.items():
+        # Several at once, so that what they need lies between each other's pieces.
+        for status, got in side_by_side([lambda c=c: ask(c) for c in clients], 4):
+            expect(status == wanted, f"{what} got {status} {got[:300]}")
+        expect(still_open(), f"a connection was closed after {what}, and only open ones say how much they keep")
+        # Nobody asks for anything now, and the last one's memory has to go back too.
+        until = time.monotonic() + 10
+        while kept() > MOST_KEPT_MB and time.monotonic() < until:
+            time.sleep(0.05)
+        if kept() > most:
+            most, after = kept(), what
+        expect(most <= MOST_KEPT_MB, f"after {what}, {n} connections kept {most:.0f} MB between them")
+    # A client only finds out that its connection was closed when it asks for something.
+    for c in clients:
+        c.value("who")
+    expect(still_open(), "a connection was closed at the end, and only open ones say how much they keep")
+    for c in clients:
+        c.close()
+    print(f"      {n} connections kept {most:.0f} MB between them once it was under {MOST_KEPT_MB}, after {after}")
+
+
+# There are 16 pools of memory, and each gives some back once 8 MB is free at its end, as heap.blood says. That's 128 MB, and some
+# small pieces stay on top of it. Without those limits, the first 40 long bodies leave far more.
+MOST_KEPT_MB = 150
+
+
+def memory_is_used_again(server, ann):
+    """A big request uses memory that an earlier one gave back. Asking the machine for fresh memory every time made big
+    requests from many clients 24 times as slow. This counts the pages, which a busy machine hardly changes."""
+    # Otherwise Linux may hand out 2 MB at once and count that as one page.
+    with Server(server.program, before=[sys.executable, "-c", ONLY_SMALL_PAGES]) as small:
+        used_again(small)
+
+
+# 41 is PR_SET_THP_DISABLE. The program that's started next keeps it.
+ONLY_SMALL_PAGES = '''
+import ctypes, os, sys
+if ctypes.CDLL(None).prctl(41, 1, 0, 0, 0): sys.exit("Linux won't do without big pages")
+os.execv(sys.argv[1], sys.argv[1:])
+'''
+
+
+def used_again(server):
+    c = server.client(timeout=30)
+    body = query("who", parameters={"a": "x" * (2 * MB)})
+    pages = lambda: int(open(f"/proc/{server.process.pid}/stat").read().rsplit(")", 1)[1].split()[7])
+    def ask(n):
+        for _ in range(n):
+            status, got = c.send(body)
+            expect(status == 200 and '"complete":true' in str(got), f"got {status} {got[:300]}")
+
+    ask(10)
+    before, n = pages(), 100
+    ask(n)
+    fresh = (pages() - before) / n
+    c.close()
+    print(f"      a request of 2 MB needed {fresh:.0f} fresh pages of memory")
+    expect(fresh < 256, f"a request of 2 MB needed {fresh:.0f} fresh pages of memory, and it is only 512 pages long")
+
+
+def new_id():
+    """A UUIDv7 made now."""
+    return str(uuid.UUID(int=int(time.time() * 1000) << 80 | 7 << 76 | random.getrandbits(12) << 64 | 2 << 62 | random.getrandbits(62)))
+
+
 class Waiting:
     """A server that runs one request at a time, with one running and one waiting for its turn."""
 
@@ -808,6 +920,12 @@ def too_many_connections(server, ann):
         got, end = read_all(s)
         expect(b" 503 " in got and b"too_many_connections" in got and b"Retry-After" in got, f"got {got!r}, {end}")
         s.close()
+    # This refusal doesn't name the write, so it says nothing about it.
+    try:
+        server.client().ask("add 1", write_id=new_id())
+        raise Wrong("a write got in")
+    except Refused as e:
+        expect((e.code, e.error["maybe_done"], e.settled, e.maybe_done) == ("too_many_connections", False, False, True), f"got {e}, with {e.settled} and {e.maybe_done}")
     # One that leaves makes room for one more.
     held.pop().close()
     time.sleep(0.2)
@@ -890,7 +1008,7 @@ def query(text, **more):
 
 
 def more_memory_than_there_is(server, ann):
-    """12 requests that each set aside 16 MB, where 64 MB is all there is. Four run at a time, some never get
+    """12 requests that each set aside 32 MB, where 128 MB is all there is. Four run at a time, some never get
     a place, small ones carry on beside them, and the server never uses more than it said it would."""
     before = server.memory()
     results = []
@@ -914,11 +1032,12 @@ def more_memory_than_there_is(server, ann):
     for t in threads:
         t.join()
     worked = [r for r in results if isinstance(r, str)]
-    expect(len(results) == 12 and all(r in ("query 16777216", (503, "memory_busy")) for r in results), f"got {results}")
+    expect(len(results) == 12 and all(r in (f"query {32 * MB}", (503, "memory_busy")) for r in results), f"got {results}")
     expect(len(worked) < 12, "all 12 found a place, so none had to wait too long")
     expect(len(worked) >= 4 and small > 20 and slowest < 0.5, f"{len(worked)} big ones worked, beside {small} small ones, the slowest in {slowest:.2f} s")
     grew = server.memory() - before
-    expect(grew < 90 * MB, f"it used {grew / MB:.0f} MB more, where 64 MB was set aside")
+    # Its 16 pools of memory may keep 8 MB each of what was freed, beside what's in use. All 12 at once would take 384 MB.
+    expect(grew < (128 + 128 + 26) * MB, f"it used {grew / MB:.0f} MB more, where 128 MB was set aside and 128 MB may be kept")
     print(f"      {len(worked)} of 12 big ones ran beside {small} small ones (slowest {slowest * 1000:.0f} ms), in {grew / MB:.0f} MB")
 
 
@@ -1408,6 +1527,23 @@ def log_has_everything(server, ann):
     expect(server.log().index("\nStopped\n") > server.log().index(" request=800 "), "it said Stopped before the last line")
 
 
+def last_lines_wait_for_a_reader(server, ann):
+    """Whoever reads the log falls behind, and only catches up after the server has said its last word. Everything still
+    comes out."""
+    server.reading.clear()
+    # The pipe holds 64 KB, which is about 700 lines. After that the lines wait in the server.
+    c = server.client()
+    for _ in range(3000):
+        c.value("who")
+    c.close()
+    # It gives up on the log a second after its last word, and gets there in about a tenth of one.
+    threading.Timer(0.5, server.reading.set).start()
+    code, _ = server.stop()
+    numbers = [int(n) for n in re.findall(r"^\S+ request=(\d+) ", server.log(), re.M)]
+    expect(code == 0 and numbers == list(range(1, 3001)), f"exit {code}, and {len(numbers)} lines for 3,000 requests")
+    expect(server.log().endswith("\nStopping\nStopped\n"), f"the log ends with {server.log()[-100:]!r}")
+
+
 # --- Stopping ----------------------------------------------------------------------------------------------
 
 
@@ -1491,6 +1627,7 @@ SLOW_ATTACKS = [
     ("upkeep once more at the end", stop_after_upkeep, {"idle_time_ms": 60_000}, 1),
     ("a log that nobody reads", log_nobody_reads, {}, 0),
     ("a log with every request", log_has_everything, {"idle_time_ms": 60_000}, 1),
+    ("a log that's read too late", last_lines_wait_for_a_reader, {"piped": True}, 1),
     ("named requests", named_requests, {"request_time_ms": 1000}, 0),
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),
@@ -1506,10 +1643,12 @@ SLOW_ATTACKS = [
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
     ("too many requests to one database", one_database_has_most, {"running": 4, "turn_wait_ms": 300}, 0),
     ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),
-    ("more memory than there is", more_memory_than_there_is, {**MEMORY, "structure_reading_bytes": 16 * MB}, 0),
+    ("more memory than there is", more_memory_than_there_is, {**MEMORY, "query_reading_bytes": 32 * MB, "max_reading_bytes": 128 * MB, "structure_reading_bytes": 16 * MB}, 0),
     ("two structures at once", two_structures_at_once, {**MEMORY, "structure_reading_bytes": 16 * MB, "max_body_bytes": MB, "turn_wait_ms": 200}, 0),
     ("bodies cost what is counted", bodies_cost_what_is_counted, {"max_structure_body_bytes": 8 * MB, "max_bodies_bytes": 80 * MB, "request_time_ms": 20_000}, 0),
     ("every way out gives memory back", leaving_gives_memory_back, {**MEMORY, "structure_reading_bytes": 16 * MB}, 0),
+    ("memory comes back", memory_comes_back, {"idle_time_ms": 60_000, "request_time_ms": 20_000, "first_piece_bytes": 8 * MB}, 0),
+    ("memory is used again", memory_is_used_again, {}, 0),
     ("too many open files", few_files, {}, 0),
     ("files for every connection", files_for_every_connection, {}, 0),
     ("the table of open files stays as long", table_stays_as_long, {}, 0),

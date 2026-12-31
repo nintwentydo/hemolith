@@ -28,7 +28,7 @@ priv const KEEPERS: u64 = 4
 priv const MOST_NAMES: u64 = 20
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process } {
-    let ended = provide { std.tasks.PoolTasks } { try start() }
+    let ended = provide { std.tasks.PoolTasks, hemolith.server.Malloc } { try start() }
     if ended is .Err(why) {
         // For the server, this can go to a log that nobody reads.
         provide { std.tasks.PoolTasks } { hemolith.server.say_last(why.text) }
@@ -37,7 +37,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, st
 }
 
 priv fn start()
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (.Some(verb), .Some(folder)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else { fail Failed { text: USAGE } }
     if verb == "serve" { return serve(folder)? }
     if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
@@ -154,7 +154,7 @@ priv fn close_all(move shared: std.sync.Shared<hemolith.engine.Engine>, until: u
 }
 
 priv fn serve(folder: str)
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (settings, options) = read_settings(folder)?
     let e = open_quietly(folder, options)?
     settings.other_files = e.more_files()
@@ -162,9 +162,9 @@ priv fn serve(folder: str)
     let unknown = about_unknown(folder, e)
     let shared = std.sync.Shared.new(move e)
     // This has to come before any thread starts, and so before anything is said. Otherwise SIGTERM could end the program there and then.
-    let ready = try hemolith.server.get_ready(settings)
-    let signals = match move ready {
-        .Ok(signals) => signals,
+    let done = try hemolith.server.get_ready(settings)
+    let ready = match move done {
+        .Ok(ready) => ready,
         .Err(why) => {
             close_all(move shared, std.sys.Clock.now() + CLOSE_NS)
             fail Failed { text: why.message.clone() }
@@ -177,7 +177,7 @@ priv fn serve(folder: str)
     scope {
         let keepers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..KEEPERS { keepers.push_linear(fork { shared.with { e => e.look_after() } }) }
-        let ended = provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve(settings) }
+        let ended = provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve_ready(settings, ready) }
         if ended is .Err(why) { served = .Some(why.message.clone()) }
         until = std.sys.Clock.now() + CLOSE_NS + shared.with({ e => e.stop(); e.databases().len() }) * CLOSE_EACH_NS
         let watcher = fork { see_it_close(go, kept, until) }
@@ -188,6 +188,6 @@ priv fn serve(folder: str)
     }
     close_all(move shared, until)
     // Only now. Without this, a second signal would end the program while a database closes.
-    std.sys.Signals.close(move signals) ?? ()
+    ready.close()
     if served is .Some(text) { fail Failed { text: text.clone() } }
 }

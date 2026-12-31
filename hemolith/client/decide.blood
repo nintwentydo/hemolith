@@ -1,0 +1,99 @@
+// What to do after each try. Nothing here touches the network, a clock or randomness.
+namespace hemolith.client
+
+/// What one try came to.
+@derive(Copy, Eq, Hash, Show)
+priv enum Outcome {
+    /// A whole answer to this request.
+    Worked,
+    /// A whole error from Hemolith. `soon` means that another try may work. `settled` means it's the answer for
+    /// every copy of the write. `certain` is false if it says that something may have changed.
+    Refused { soon: bool, settled: bool, certain: bool },
+    /// This try can't have done anything: there was no connection, or not all of the request went.
+    NotRun,
+    /// All of the request went, and what came back wasn't a whole reply to it.
+    Unsure,
+    /// The same, but another try would only end the same way.
+    Hopeless,
+}
+
+/// What a request has been through, over all its tries.
+@derive(Copy, Eq, Hash, Show)
+priv struct Story {
+    priv is_write: bool,
+    /// Whether an earlier copy of a write might have happened. **It never goes back to false.**
+    priv maybe_happened: bool,
+    /// Whether any try was refused.
+    priv was_refused: bool = false,
+    priv tries_left: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Step {
+    Worked,
+    Stop(Ending),
+    /// Another try is worth it. If there's no time for one, it ends like this.
+    Again { or_else: Ending },
+}
+
+/// `id_was_given` is whether the app chose the write ID. It may be asking about a write it lost track of, so
+/// that one might have happened before the first try.
+priv fn new_story(is_write: bool, id_was_given: bool, tries: u64) -> Story {
+    Story { is_write, maybe_happened: is_write && id_was_given, tries_left: tries }
+}
+
+/// Adds the result of one try, and says what comes next.
+priv fn next_step(mut s: Story, o: Outcome) -> Step {
+    s.tries_left = s.tries_left.saturating_sub(1)
+    match o {
+        .Worked => return .Worked,
+        .Refused { soon, settled, certain } => {
+            if s.is_write && !certain { return .Stop(.Unknown) }
+            if s.is_write && settled { return .Stop(.Refused) }
+            s.was_refused = true
+            if !soon { return .Stop(ending_of(s)) }
+        },
+        .NotRun => (),
+        .Unsure => s.maybe_happened = s.is_write,
+        .Hopeless => return .Stop(if s.is_write { .Unknown } else { .NoAnswer }),
+    }
+    if s.tries_left == 0 { .Stop(ending_of(s)) } else { .Again { or_else: ending_of(s) } }
+}
+
+/// How it ends if there are no more tries.
+priv fn ending_of(s: Story) -> Ending {
+    if s.maybe_happened { .Unknown } else if s.was_refused { .Refused } else { .NoAnswer }
+}
+
+/// What a refusal says, with the status it came with. Any 500 means that nobody knows, and so do a few codes,
+/// whatever their marks say. The server should never send marks that say otherwise.
+priv fn heard(status: u16, e: hemolith.wire.Error) -> Outcome {
+    let certain = status != 500 && !e.maybe_done() && asking_tells(e.code)
+    .Refused { soon: is_soon(status, e.code), settled: certain && e.settled(), certain }
+}
+
+/// Whether a refusal means "not now". The server says the same for its own mistake in writing an answer, and
+/// it would only make that again.
+priv fn is_soon(status: u16, code: str) -> bool { (status == 408 || status == 503) && code != "broken_answer" }
+
+/// Whether sending the same write again would tell what became of it. After these it would only get the same
+/// reply, so its message doesn't offer that.
+priv fn asking_tells(code: str) -> bool {
+    code != "write_id_too_old" && code != "write_id_reused" && code != "damaged_reply" && code != "saved_without_answer"
+        && code != "unknown_column_type"
+}
+
+// --- Waiting between tries ----------------------------------------------------------------------------
+
+/// How long to wait after `made` tries. Each wait doubles, up to `longest_ms`, and then takes a random point
+/// between half of it and all of it, so that many clients don't come back at once. `random` is any number.
+priv fn wait_ms(made: u64, first_ms: u64, longest_ms: u64, retry_after_ms: Option<u64>, random: u64) -> u64 {
+    let wait = std.num.min(first_ms, longest_ms)
+    for _ in 1..std.num.min(made, 64u64) { wait = std.num.min(wait.saturating_mul(2), longest_ms) }
+    let half = wait / 2
+    let backoff = half + random % (wait - half + 1)
+    match retry_after_ms {
+        .Some(least) => std.num.max(backoff, least.saturating_add(random % (first_ms.saturating_add(1)))),
+        .None => backoff,
+    }
+}

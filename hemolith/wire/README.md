@@ -34,7 +34,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Content-Type` | `application/json` |
 | `Authorization` | HTTP Basic. Every request needs it. |
 | `Content-Length`, or `Transfer-Encoding: chunked` | One of the two, as usual |
-| `Hemolith-Request` | Only if you like: a name for this request, of 1 to 64 letters, digits or hyphens. The answer has the same one. |
+| `Hemolith-Request` | A new name for each request, of 1 to 64 letters, digits or hyphens. The answer has the same one. You can leave it out, but **don't send a write without one**. See [below](#naming-a-request). The examples leave it out to stay short. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
 - **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request and you get no answer. A change may still have happened.
@@ -44,13 +44,18 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 
 ### Naming a request
 
-Send `Hemolith-Request` with a new name each time, and you can be sure that an answer belongs to the request you're waiting on. Refusals and `/health` have it too. It isn't part of a saved answer, so a write that's sent again gets the name it was sent with this time.
+Send `Hemolith-Request` with a new name each time. **An answer is only yours if it has the same name.** Without that, it could be an old answer to something else, from a connection that was used before or from something between you and the server.
 
-Three kinds of refusal can't have it:
+**An answer that doesn't name your write settles nothing,** whatever `settled` and `maybe_done` say in it. Nobody knows whether the write happened, just as if no answer had come. With a `write_id`, send it again with the same ID and a new name. Without one, look at the data first. If you believe such an answer instead, a write can happen twice or get lost.
 
-- **The headers couldn't be read:** `bad_http`, `head_too_big`, `head_too_slow`, `bad_expectation`, and sometimes `http_version`, `not_supported`, `body_too_big` and `stopping`.
-- **They were never read:** `too_many_connections`.
-- **The name itself was refused:** `bad_request_id`.
+Refusals and `/health` have the name too. It isn't part of a saved answer, so a write that's sent again gets the name it was sent with this time. Only these refusals can come without it, because the server hadn't read it:
+
+| Refusal | Why it has no name |
+| --- | --- |
+| `too_many_connections` | The server never read the request. |
+| `bad_http`, `head_too_big`, `head_too_slow`, `bad_expectation` | It couldn't read the headers. |
+| `http_version`, `not_supported`, `stopping` | Sometimes it couldn't read the headers. Otherwise they have the name. |
+| `bad_request_id` | The name itself was refused. |
 
 ### Logging in
 
@@ -113,6 +118,7 @@ A field that's unknown, or there twice, is refused.
 
 - **Text on its own takes the type of whatever it meets in the query.** `"2026-12-31"` works as a date, an exact number, an enum's choice or an ID. To say a type, use an object with one key.
 - A number with a point or an exponent is a `decimal`, read exactly as it's written. If your JSON library only writes floats, send `{"decimal": "12.50"}`.
+- **`-0.0` loses its minus sign,** as a `decimal` and as a `float`. `{"json": -0.0}` keeps it.
 - **Dates and times have one form.** Write seconds even if they're 0, put a `T` between a date and a time, and give a time zone as `Z` or like `+11:00`. So `"09:30"` is refused, and `"09:30:00"` is right.
 - A list or any other object is refused. To send JSON, use `{"json": …}`.
 - **JSON comes back exactly as you sent it, or it's refused.** It's refused if most programs would lose part of it: a name that's there twice in one object, or a number with more digits than an `int` or a `float` can keep. Put such a number in quotes.
@@ -183,7 +189,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 
 ### Did the write happen?
 
-`settled` and `maybe_done` answer that. They're never both true.
+`settled` and `maybe_done` answer that, **but only in an answer that [names your request](#naming-a-request).** In any other, they say nothing about your write. They're never both true.
 
 | `settled` | `maybe_done` | What it means |
 | --- | --- | --- |
@@ -210,13 +216,14 @@ A connection can break after a write is saved and before you hear about it. **To
 
 | What you got | The write had a `write_id` | It didn't |
 | --- | --- | --- |
+| Anything that doesn't [name your request](#naming-a-request) | It isn't your answer. Send the write again, with the same ID. | It isn't your answer. **Not safe. It may have happened.** Look at the data first. |
 | `"complete":true` | It's done. | It's done. **Sending it again would do it twice.** |
 | An error with `settled` | It didn't happen, and it never will with this ID. | This never comes. |
 | An error with neither mark | Safe to send again, with the same ID | This try changed nothing, so it's safe. If you'd already sent it before and never heard back, that one may have happened. |
 | An error with `maybe_done` | Send it again with the same ID to find out. If it's marked **look first** below, that won't help, so look at the data. | **Not safe. It may have happened.** Look at the data first. |
 | No answer, a cut-off one, or your own time ran out | Safe to send again, with the same ID | **Not safe. It may have happened.** Look at the data first. |
 
-A request that only reads is always safe to send again.
+A request that only reads is always safe to send again. An answer that doesn't name it isn't its answer either, so don't use the rows in it.
 
 ## Managing users, roles and databases
 
