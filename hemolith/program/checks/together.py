@@ -7,6 +7,8 @@
                 both, and nobody is refused what every version allows. Once a change is answered, the next request goes by it.
   structure     While two fields swap their names over and over, every part of a request sees them the same way round. Once a swap is
                 answered, the next request sees it.
+  just then     A write begins while a change to the structure is being saved. It has to start again with the new structure, and nobody
+                hears about it.
   no answer     If the answer can't be made, because it's too long or takes too much, then nothing that came before it happened.
 """
 
@@ -148,6 +150,34 @@ def structure(program, seconds):
         need(ways[1] > 5 and ways[2] > 5 and times > 3, "only one version was ever seen, so this shows nothing")
 
 
+def just_then(program, _):
+    # Each flush takes 400 ms longer, so there's plenty of time to begin a write before the new structure is saved.
+    with Real(program, slow=(400, "databases/")) as server:
+        server.start()
+        admin, clerk = server.client(), server.client()
+        admin.ask("create table T (n int)")
+        begun, turns = 0, 12
+        for turn in range(turns):
+            ended = []
+
+            def change():
+                admin.ask(f"alter table T add column x{turn} int optional")
+                ended.append(time.monotonic())
+
+            t = threading.Thread(target=change)
+            t.start()
+            time.sleep(0.05 + 0.03 * (turn // 2))
+            sent = time.monotonic()
+            refused, got = code(clerk.ask, f"insert into T set n = {turn}", **({"write_id": uuid7()} if turn % 2 else {}))
+            t.join()
+            need(not refused, f"the structure changed once, just as a write began, and the write was refused: {got}")
+            need(ended, "the structure couldn't be changed")
+            begun += ended[0] > sent + 0.05
+        need([n for (n,) in admin.ask("select n from T order by n")["rows"]] == list(range(turns)), "a write that began during a change isn't there once")
+        print(f"  {begun} of {turns} writes began while a change to the structure was being saved")
+        need(begun > turns / 2, "hardly any write began at the right moment, so this shows nothing")
+
+
 def no_answer(program, _):
     with Real(program, memory_mb=64, work=2_000_000) as server:
         server.start()
@@ -187,7 +217,7 @@ def main():
     options.add_argument("--seconds", type=float, default=15)
     given = options.parse_args()
     program, problems = given.program or build(), 0
-    for check in (permissions, structure, no_answer):
+    for check in (permissions, structure, just_then, no_answer):
         name = check.__name__.replace("_", " ")
         if given.only not in name:
             continue

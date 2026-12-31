@@ -105,6 +105,11 @@ MISTAKES = [
      "    Rows.structure(mut known) catch { e => fail storage_error(e) }\n    let ready = check(q.request, q.text, known, q.params, q.now, may)?\n    read_until(",
      "    if known.schema.tables().len() == 0 { Rows.structure(mut known) catch { e => fail storage_error(e) } }\n    let ready = check(q.request, q.text, known, q.params, q.now, may)?\n    read_until(",
      ("together.py", "--only", "structure")),
+    ("a write is refused if the structure changes just as it begins", E + "answer.blood",
+     "        if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }\n        fail refuse(asked, e)\n    }\n    .Answered",
+     "        fail refuse(asked, e)\n    }\n    .Answered", ("together.py", "--only", "just then")),
+    ("a write with an ID is refused if the structure changes just as it begins", E + "answer.blood",
+     "                    if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }\n", "", ("together.py", "--only", "just then")),
     # Two looks are only a moment apart, and a change takes longer than that. So this waits between them.
     ("a request looks at its permissions twice", (E + "layer.blood", *[E + "answer.blood"] * 6),
      ("try answer_request(x, e.options, work, mut answer, send)", "priv fn answer_request(o: Opened, options: Options,", "read_work(o.number, options, work)\n",
