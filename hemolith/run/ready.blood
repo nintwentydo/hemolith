@@ -52,7 +52,7 @@ pub struct Ready {
 /// without that table, and it takes as long. See `sight.blood`.
 pub fn check(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    check_as(request, text, known, params, now, true, may, cutoff, NO_LIMIT, mut effort)?
+    check_as(request, text, known, params, now, true, may, cutoff, NO_MEMORY_LIMIT, mut effort)?
 }
 
 /// [[check]] for a request with limits. What it looks for takes memory too, and that counts from here on.
@@ -65,14 +65,14 @@ priv fn check_within(q: Question, known: view Structure, may: Need -> bool) -> R
 /// have to be the same. It's for tests that make sure of that.
 pub fn check_plainly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    check_as(request, text, known, params, now, false, may, cutoff, NO_LIMIT, mut effort)?
+    check_as(request, text, known, params, now, false, may, cutoff, NO_MEMORY_LIMIT, mut effort)?
 }
 
 /// [[check]], for a request that gives up on every shortcut as soon as it can. A shortcut that turns out to be no help is dropped part way
 /// through, which otherwise takes a lot of rows. The answers have to be the same. It's for tests too.
 pub fn check_warily(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    let ready = check_as(request, text, known, params, now, true, may, cutoff, NO_LIMIT, mut effort)?
+    let ready = check_as(request, text, known, params, now, true, may, cutoff, NO_MEMORY_LIMIT, mut effort)?
     ready.wary = true
     ready
 }
@@ -81,7 +81,7 @@ pub fn check_warily(request: hemolith.query.Request, text: [u8], known: view Str
 /// table, and a test never sees what the shortcut would have said. The answers have to be the same.
 pub fn check_stubbornly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    let ready = check_as(request, text, known, params, now, true, may, cutoff, NO_LIMIT, mut effort)?
+    let ready = check_as(request, text, known, params, now, true, may, cutoff, NO_MEMORY_LIMIT, mut effort)?
     ready.allowed = .OnlyByLead
     ready
 }
@@ -90,7 +90,7 @@ pub fn check_stubbornly(request: hemolith.query.Request, text: [u8], known: view
 pub fn anything(_: Need) -> bool { true }
 
 /// For a check that isn't told how much memory the request will have. [[new_runner]] is.
-priv const NO_LIMIT: u64 = std.u64.MAX
+priv const NO_MEMORY_LIMIT: u64 = std.u64.MAX
 
 /// `effort` goes up by what checking took, whether or not the request is refused. `memory` is the most that its
 /// searches can hold.
