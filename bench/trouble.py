@@ -217,7 +217,7 @@ def main():
     # One order in 100 asks for too much, so a very short run may not have any. A result from this can't be taken for a measurement
     bench.PRESETS["planted"] = {"reads": (3, 1.0, 0.2), "writes": (3, 3.0, 0.2), "settle": 6}
     os.environ["PORT_SHIFT"] = str(args.port_shift)
-    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for number in bench.STOPS:
         signal.signal(number, bench.told_to_stop)
     os.mkdir(args.out)
     bad = []

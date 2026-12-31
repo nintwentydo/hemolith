@@ -553,6 +553,24 @@ sys.exit(sys.argv[1] == "rm" and not {works})
             time.sleep(0.1)
             self.assertEqual((rest, going(pid)), (["cleared up", ""], False), got.stderr)
 
+    def test_being_told_to_stop_while_python_closes_down(self):
+        # Python has put back its own way of taking signals by the time that it lets go of `late`. This run ends at once, because the tests have no Docker
+        program = """if True:
+            import os, signal, sys
+            import bench
+
+            class Late:
+                def __del__(self, kill=os.kill, me=os.getpid(), number=signal.SIGTERM):
+                    print("told", flush=True)
+                    kill(me, number)
+
+            late = Late()
+            bench.containers = lambda name="": []
+            bench.main(["HEAD", "--out", sys.argv[1]])
+            """
+        got = subprocess.run([sys.executable, "-c", program, os.path.join(self.dir, "out")], cwd=bench.HERE, capture_output=True, text=True, timeout=20)
+        self.assertEqual((got.stdout.split("\n")[-2:], got.returncode), (["told", ""], 1), got.stderr)
+
     def test_waits_for_strace_but_not_for_one_that_ended(self):
         status = os.path.join(self.dir, "status")
         ended, tracing = argparse.Namespace(poll=lambda: 1), argparse.Namespace(poll=lambda: None)

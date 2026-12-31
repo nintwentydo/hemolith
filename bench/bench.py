@@ -76,7 +76,8 @@ class Trouble(Exception):
 STARTED = {}  # every program we started, with a handle that stays its own, and the name of the container it asked Docker for
 RUN = os.urandom(8).hex()  # what our containers are labelled with. Our process number won't do, because Linux gives those out again
 MINE = {}  # the working folders that this run made, each with a handle that stays its own, also if somebody puts another folder in its place
-TOLD = []  # the signals that told us to stop
+STOPS = signal.SIGTERM, signal.SIGINT, signal.SIGHUP
+TOLD = []  # the ones that told us to stop
 BUSY = []  # while this has something in it, stopping has to wait: a program is being started and we don't know which yet, or results are being saved
 
 
@@ -1052,7 +1053,7 @@ def main(argv=None):
     args = options().parse_args(argv)
     args.out, began = os.path.realpath(args.out), time.time()
     os.environ["PORT_SHIFT"] = str(args.port_shift)  # for the client
-    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for number in STOPS:
         signal.signal(number, told_to_stop)
     try:
         os.mkdir(args.out)  # a new one, so there's nothing in it that another run made
@@ -1072,6 +1073,8 @@ def main(argv=None):
             delete(folder)
         with contextlib.suppress(OSError):  # only if there's nothing in it
             os.rmdir(args.out)
+        for number in STOPS:  # it's all cleared up. Python drops our way of taking these when it closes down, and then a second one would change how we end
+            signal.signal(number, signal.SIG_IGN)
     page_ = os.path.join(args.out, "page.md")
     if os.path.exists(page_):
         print("\n" + text_of(page_))

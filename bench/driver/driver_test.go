@@ -1115,10 +1115,29 @@ func TestRowsNoticeWhatSumsCannot(t *testing.T) {
 		a[i], b[i] = b[i], a[i]
 	}
 	compare("nothing wrong again")
-	// With a simple hash, these cancelled each other out.
-	for d := range int64(6) {
-		if mark(1, 1, 1, 1, 518)+mark(1, 2, 1, 1, 8483) == mark(1, 1, 1, 1, 518^1<<d)+mark(1, 2, 1, 1, 8483^1<<d) {
-			t.Errorf("two lines with a wrong bit %d in their price pass", d)
+}
+
+// TestTwoWrongLinesDontCancelOut puts one wrong bit in one value of a line, for many lines. The sum of the marks is right again if one of them adds what
+// another takes away. With a simple hash that multiplies and shifts, 30 pairs of these do.
+func TestTwoWrongLinesDontCancelOut(t *testing.T) {
+	type wrong struct {
+		line [5]int64
+		bit  int
+	}
+	of := func(l [5]int64) int64 { return mark(l[0], l[1], l[2], l[3], l[4]) }
+	seen := map[int64]wrong{}
+	for n := range int64(10_000) {
+		line := [5]int64{newOrderBase + n/3, n%3 + 1, n*7919%50_000 + 1, n%5 + 1, 100 + n*3137%99_900}
+		for i := range line {
+			for bit := range 12 {
+				w := wrong{line, bit}
+				w.line[i] ^= 1 << bit
+				off := of(w.line) - of(line)
+				if other, there := seen[-off]; there {
+					t.Fatalf("these two wrong lines cancel each other out: %v and %v", other, w)
+				}
+				seen[off] = w
+			}
 		}
 	}
 }
