@@ -263,19 +263,19 @@ priv fn Engine.about_shut(e: Engine, room: u64) -> Option<str> {
     .Some(about_copying([s.0 for s in shut], room))
 }
 
-/// If there are too many for `room` bytes, it says how many more there are. The last line of a stop names every one.
+/// If there are too many for `room` bytes, it says how many more there are, and where to find them: the last line of a stop names every one.
 fn about_copying(move numbers: Vec<u32>, room: u64) -> str {
     numbers.sort_by { a, b => a.cmp(b) }
     let advice = "The server leaves them shut, because on this kind of file system, opening them again now could lose everything in them. ${copy_first("their folders in \"databases\"")}."
     let named: Vec<str> = []
-    let bytes = advice.len() + 100
+    let bytes = advice.len() + 170
     for n in numbers {
         bytes += "$n, ".len()
         if bytes > room && !named.is_empty() { break }
         named.push("$n")
     }
     let more = numbers.len() - named.len()
-    let which = if more > 0 { "${std.text.join(named, ", ")} and $more more" } else { std.text.join(named, ", ") }
+    let which = if more > 0 { "${std.text.join(named, ", ")} and $more more (stop the server, and its last line names them all)" } else { std.text.join(named, ", ") }
     "Databases that can't be opened, because their disk failed: $which. $advice"
 }
 
@@ -381,33 +381,39 @@ fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock,
     for number in numbers { e.open_place(number) }
 }
 
-/// Remembers whether anything couldn't be flushed. The error by itself doesn't say. A computer that's out of memory gives the same one
+/// Remembers whether the disk failed to save anything. The error by itself doesn't say. A computer that's out of memory gives the same one
 /// for a flush and for something that saves nothing.
-layer FailedFlushes(failed: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
+///
+/// A write counts too, because a write can be where Linux tells that it lost an earlier one, and then the next flush may say that all is well.
+/// A disk that's full only refuses.
+layer FailedSaves(failed: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.write_at(fd, at, bytes) catch { why => { if !hemolith.store.is_full(why.kind) { failed.store(true, .Relaxed) }; fail why } }
+    }
     fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
         std.sys.Fs.sync(fd, mode) catch { why => { failed.store(true, .Relaxed); fail why } }
     }
+    /// It opens the folder itself, because `sync_dir_os` doesn't say if it was the opening that failed. That says nothing about the disk.
     fn sync_dir_os(folder: std.path.OsPath) fails { std.sys.IoError } {
-        std.sys.Fs.sync_dir_os(folder) catch { why => {
-            // These mean that it couldn't open the folder, or that this disk can't flush one.
-            if !(why.kind is .NotFound | .NotDir | .Denied | .NotPermitted | .Invalid || is_out_of_files(why)) { failed.store(true, .Relaxed) }
-            fail why
-        } }
+        let fd = std.sys.Fs.open_mode_os(folder, .Read, 0)?
+        let done = try std.sys.Fs.sync(fd, .Stable)
+        std.sys.Fs.close_quiet(move fd)
+        // Some file systems can't flush a folder. `sync_dir_os` takes that for done too.
+        if done is .Err(why) { if !cant_flush(why) { failed.store(true, .Relaxed); fail why.with_path(folder.display_safe()) } }
     }
     ..
 }
 
-priv fn is_out_of_files(why: std.sys.IoError) -> bool { why.kind is .Other { code } && (code == std.os.EMFILE || code == std.os.ENFILE) }
+priv fn cant_flush(why: std.sys.IoError) -> bool { why.kind == .Invalid || why.kind is .Other { code } && code == std.os.ENOTSUP }
 
 /// Opens a claimed place, and gives up the claim.
 fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } { e.open_and_note(number, std.sync.Atomic.new(false)) }
 
 priv fn Engine.open_and_note(e: Engine, number: u32, failed: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } {
     e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number && all[i].health == .Stopped { all[i].health = .Opening } } }
-    match move (provide { FailedFlushes(failed) } { try e.open_files(number) }) {
+    match move (provide { FailedSaves(failed) } { try e.open_files(number) }) {
         .Ok(o) => e.put_in_place(number, move o),
         .Err(CantOpen { why, can_pass }) => {
-            // The store hasn't written anything after that either.
             if failed.load(.Relaxed) && !hemolith.store.is_on_proven_disk(e.database_folder(number)) { return e.leave_shut(number, why, true) }
             if !can_pass { return e.leave_shut(number, why, false) }
             let now = std.sys.Clock.now()

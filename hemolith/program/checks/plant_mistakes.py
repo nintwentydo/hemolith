@@ -47,6 +47,7 @@ def structure(words):
 
 
 # Blood's own tests, for what can't be brought about from outside.
+LOADS = ("blood", "test", "hemolith/export", "-k", "load:")
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
 TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
 FOLDERS = ("blood", "test", "hemolith/engine", "-k", "folders:")
@@ -76,7 +77,17 @@ MISTAKES = [
     ("a removal that wasn't saved opens a database that had to stay shut", E + "keep.blood",
      "|| (all[i].health is .Broken(_) && !all[i].is_removed) {", "{", SHUT_TESTS),
     ("nobody notices that a folder's names couldn't be flushed", E + "keep.blood",
-     "|| is_out_of_files(why)) {", "|| is_out_of_files(why) || true) {", SHUT_TESTS),
+     "if !cant_flush(why) { failed.store(true, .Relaxed); fail", "if !cant_flush(why) { fail", SHUT_TESTS),
+    ("a folder that can't be opened just now counts as one that couldn't be flushed", E + "keep.blood",
+     "std.sys.Fs.open_mode_os(folder, .Read, 0)?", "std.sys.Fs.open_mode_os(folder, .Read, 0) catch { why => { failed.store(true, .Relaxed); fail why } }", SHUT_TESTS),
+    ("nobody notices that something couldn't be written while a database was opened", E + "keep.blood",
+     "if !hemolith.store.is_full(why.kind) {", "if false && !hemolith.store.is_full(why.kind) {", SHUT_TESTS),
+    ("a server that can't open its small database doesn't say what to copy", E + "engine.blood",
+     "fail Error.HasToBeCopied { why: \"$why\" }", "fail why", SHUT_TESTS),
+    ("a server that can't close everything says that all is well on any disk", E + "engine.blood",
+     "if e.has_unproven.load(.Relaxed) {", "if false && e.has_unproven.load(.Relaxed) {", SHUT_TESTS),
+    ("a load hands over a database that couldn't be saved to the end", "hemolith/export/load.blood",
+     "if !is_told && !", "if false && !is_told && !", LOADS),
     ("a new database whose name couldn't be flushed is opened anyway", E + "engine.blood",
      "if failed.load(.Relaxed) && !", "if false && failed.load(.Relaxed) && !", SHUT_TESTS),
     ("whatever goes wrong while a database is opened keeps it shut", E + "keep.blood",

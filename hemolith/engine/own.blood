@@ -80,6 +80,15 @@ priv fn parent_of(folder: str) -> str {
     folder[0..at].clone()
 }
 
+/// Opens the small database for the first time. `failed` is for [[FailedSaves]].
+fn open_first(folder: str, options: Options, failed: std.sync.Atomic<bool>) -> Own needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
+    provide { FailedSaves(failed) } {
+        // `set_up` can have failed just before it did this, and then nobody would know what a power cut could take.
+        keep_folder(folder)?
+        open_own(folder, options)?
+    }
+}
+
 priv fn open_own(folder: str, options: Options) -> Own needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
     let opened = try hemolith.store.open<hemolith.store.Error>(own_folder(folder), own_options(options)) { mut w, s, r => put_again(mut w, s, r.bytes)? }
     match move opened {

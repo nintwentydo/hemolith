@@ -1270,6 +1270,7 @@ def stays_shut(program):
             aside = server.folder / "copy"
             shutil.copytree(server.data / folder, aside)
             code = server.stop()
+            server.mend()
             last = server.log().strip().split("\n")[-1]
             check(code == 1 and last.startswith(NOT_CLOSED + folder) and f"First copy {folder} to another disk. Then restart the computer if you can" in last, f"with {folder} shut, it ended with {code} and {last}")
             if uses_copy:

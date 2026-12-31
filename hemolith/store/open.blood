@@ -61,7 +61,8 @@ pub fn create(folder: str, options: Options) needs { std.sys.Fs, hemolith.direct
     defer std.sys.Fs.close_quiet(move lock)
     if !is_our_lock(lock)? { fail Error.AlreadyThere }
     check_free(folder)?
-    flush_lock(lock) catch { e => fail disk_error(e) }
+    let _ = std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK)) catch { e => fail disk_error(e) }
+    std.sys.Fs.sync(lock, .Stable) catch { e => fail disk_error(e) }
     for name in ["log0", "log1"] { if exists("$folder/$name")? { std.sys.Fs.remove("$folder/$name") catch { e => fail disk_error(e) } } }
     make_files(folder, options)?
 }
@@ -94,7 +95,7 @@ priv fn check_free(folder: str) needs { std.sys.Fs } fails { Error } {
     for name in ["log0", "log1"] { if exists("$folder/$name")? && !(was_left && is_likely_own(folder, name, std.Uuid.nil())?) { fail Error.AlreadyThere } }
 }
 
-/// Whether a `lock` that was there already has nothing in it but what `flush_lock` writes, or as much of that as a power cut left. Anything
+/// Whether a `lock` that was there already has nothing in it but [[IN_LOCK]], or as much of that as a power cut left. Anything
 /// else is somebody's own file.
 priv fn is_our_lock(lock: std.os.Fd) -> bool needs { std.sys.Fs } fails { Error } {
     let ours = std.bytes.of_str(IN_LOCK)
@@ -261,18 +262,22 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
 /// If the first round fails, that can be about something from long ago, because Linux tells the next program that asks. So there's one more.
 /// But if nobody has tested what this kind of disk leaves behind then, what it shows may not be there, and nothing may build on that.
 priv fn flush_first(folder: str, lock: std.os.Fd, data: std.os.Fd, is_proven: bool) needs { std.sys.Fs } fails { Error } {
-    let .Some(e) = flush_all(folder, lock, data) else { return }
+    let .Some(e) = flush_all(folder, lock, data, is_proven) else { return }
     if !is_proven { fail e }
-    if flush_all(folder, lock, data) is .Some(e) { fail e }
+    if flush_all(folder, lock, data, is_proven) is .Some(e) { fail e }
 }
 
 /// One round, and the first thing that went wrong in it. It goes on after an error, because Linux tells about old trouble once for each
 /// file.
-priv fn flush_all(folder: str, lock: std.os.Fd, data: std.os.Fd) -> Option<Error> needs { std.sys.Fs } {
+priv fn flush_all(folder: str, lock: std.os.Fd, data: std.os.Fd, is_proven: bool) -> Option<Error> needs { std.sys.Fs } {
     let was_empty = (std.sys.Fs.size(lock) ?? 1) == 0
     let why: Option<Error> = .None
-    // If somebody deleted `lock`, or left it out of a copy, it's empty. Then a full disk is no reason to keep the database shut.
-    flush_lock(lock) catch { e => if !(was_empty && is_full(e.kind)) { why = .Some(disk_error(e)) } }
+    // If somebody deleted `lock`, or left it out of a copy, it's empty. Then a full disk is no reason to keep the database shut. But once
+    // it's written, a flush that fails is one like any other.
+    let wrote = try std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK))
+    if wrote is .Err(e) { if !(was_empty && is_full(e.kind)) { why = .Some(disk_error(e)) } } else {
+        std.sys.Fs.sync(lock, .Stable) catch { e => if !(is_proven && was_empty && is_full(e.kind)) { why = .Some(disk_error(e)) } }
+    }
     // `create` may have been killed between giving the data file its name and making that safe. Without this, a power cut could take the name
     // away again, and everything that's saved from here on with it.
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => why = .Some(why ?? disk_error(e)) }
@@ -282,12 +287,6 @@ priv fn flush_all(folder: str, lock: std.os.Fd, data: std.os.Fd) -> Option<Error
 
 /// What's in `lock`. `create` puts it there, so writing it again needs no room on the disk.
 priv const IN_LOCK: str = "Hemolith"
-
-/// Writes over the few bytes in `lock`, and flushes them.
-priv fn flush_lock(lock: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let _ = std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK))?
-    std.sys.Fs.sync(lock, .Stable)?
-}
 
 /// More than any disk or program has, so that sums with these can't overflow.
 priv const VAST: u64 = 1 << 50

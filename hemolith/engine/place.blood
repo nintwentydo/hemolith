@@ -41,6 +41,7 @@ pub fn Engine.more_files(e: Engine) -> u64 {
 /// said already.
 fn Engine.look_at_disk(e: Engine, o: Opened) {
     let .Some(text) = o.db.warning() else { return }
+    e.has_unproven.store(true, .Relaxed)
     if e.own_disk != .Some(text.clone()) { e.disks.with { mut all => all.push("Database ${o.number} $text") } }
 }
 

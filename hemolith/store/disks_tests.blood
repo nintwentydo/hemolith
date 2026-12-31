@@ -171,3 +171,33 @@ test "disks: a flush that fails while it opens ends that at once, where nobody t
         assert (went_on > 3) == (kind != BTRFS)
     }
 }
+
+/// A disk that has no room for what's in `lock`. It says so when that's written, or only when it's flushed.
+priv layer NoRoomForLock(at_flush: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if !at_flush && bytes.len == IN_LOCK.len() { fail out_of_room(false, "write") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        if at_flush && std.sys.Fs.size(fd)? == IN_LOCK.len() { fail out_of_room(false, "sync") }
+        std.sys.Fs.sync(fd, mode)?
+    }
+    ..
+}
+
+test "disks: no room to write an empty lock file again is fine anywhere, but a flush of it that fails is like any other" {
+    for (kind, at_flush, opens) in [(hemolith.direct.EXT4, false, true), (hemolith.direct.EXT4, true, true), (BTRFS, false, true), (BTRFS, true, false)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Kind(kind, .Some(true), true) } {
+            create("/db", Options { allow_unproven_disk: true, ..small() })?
+            {
+                let lock = std.sys.Fs.open("/db/lock", .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move lock)
+                std.sys.Fs.truncate(lock, 0)?
+            }
+            provide { NoRoomForLock(at_flush) } {
+                let opened = try open<Error>("/db", small(), again)
+                match move opened { .Ok(db) => { db.close(); assert opens }, .Err(e) => { assert !opens; assert e == .DiskFull } }
+            }
+        }
+    }
+}

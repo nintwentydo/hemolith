@@ -81,7 +81,7 @@ fn is_its_own(folder: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Er
 }
 
 /// The same, and remembers whether something couldn't be flushed.
-fn mark_ready(folder: str, id: std.Uuid, failed: std.sync.Atomic<bool>) -> Result<bool, Error> needs { std.sys.Fs } { provide { FailedFlushes(failed) } { try is_its_own(folder, id) } }
+fn mark_ready(folder: str, id: std.Uuid, failed: std.sync.Atomic<bool>) -> Result<bool, Error> needs { std.sys.Fs } { provide { FailedSaves(failed) } { try is_its_own(folder, id) } }
 
 /// Whether the folder is what the list says it is. If not, it's someone's, and only a person can say whose.
 priv fn is_as_listed(folder: str, d: Listed) -> bool needs { std.sys.Fs } fails { Error } {

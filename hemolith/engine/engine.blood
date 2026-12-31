@@ -78,6 +78,8 @@ pub struct Engine {
     /// What to know about the disk that the small database is on, if there's something. Then nobody has tested what's left there after it has
     /// failed, so the small database isn't opened again after that. See [[stays_shut]].
     priv own_disk: Option<str>,
+    /// Whether anything it has opened is on a disk that this wasn't tested on.
+    priv has_unproven: std.sync.Atomic<bool>,
     /// The same for any of them, until [[Engine.warning]] says it.
     priv disks: std.sync.Mutex<Vec<str>>,
 }
@@ -136,10 +138,13 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
     if !is_there("${own_folder(folder)}/data")? { if is_beheaded(folder)? { fail Error.UsersGone }; fail Error.NotSetUp }
     let lock = lock_folder(folder)?
     errdefer std.sys.Fs.close_quiet(move lock)
-    let own = open_own(folder, options)?
+    let failed = std.sync.Atomic.new(false)
+    let own = open_first(folder, options, failed) catch { why => {
+        if !failed.load(.Relaxed) || hemolith.store.is_on_proven_disk(own_folder(folder)) { fail why }
+        // Nobody else is going to say it, because the program ends now.
+        fail Error.HasToBeCopied { why: "$why" }
+    } }
     errdefer own.close()
-    // `set_up` can have failed just before it did this, and then nobody would know what a power cut could take.
-    keep_folder(folder)?
     let state = match own.load(USERS)? {
         .Some(bytes) => hemolith.access.State.from_bytes(bytes) catch { e => fail Error.Users { why: e } },
         .None => hemolith.access.State.new() catch { e => fail Error.Users { why: e } },
@@ -155,10 +160,17 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
         making: std.sync.Mutex.new([]), prepared: std.sync.Mutex.new(Vec.new_linear<Prepared>()), coming: std.sync.Mutex.new(0),
         is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false), clear_until: std.sync.Atomic.new(0),
         notes: std.sync.Mutex.new([]), has_more: std.sync.Atomic.new(true), own_trouble: std.sync.Mutex.new(.None),
-        disks: std.sync.Mutex.new(if own_disk is .Some(text) { ["The folder $folder $text"] } else { [] }), own_disk,
+        disks: std.sync.Mutex.new(if own_disk is .Some(text) { ["The folder $folder $text"] } else { [] }), has_unproven: std.sync.Atomic.new(own_disk.is_some()), own_disk,
     }
     e.fit_places()
     e
+}
+
+/// What to tell whoever runs the server if it has to end before [[Engine.close_and_tell]] is done, because a disk doesn't answer. Nobody
+/// knows then whether another disk has failed too.
+pub fn Engine.if_it_cant_close(e: Engine) -> str {
+    if e.has_unproven.load(.Relaxed) { return "On a disk that isn't ext4 or XFS, the next start could lose a whole database now. ${copy_first("the server's whole folder")}." }
+    "Everything that was answered as saved is saved. Until the next start has read it, don't change or remove any of the server's files."
 }
 
 /// Closes everything. Everyone who was using it has to be done. A server uses [[Engine.close_and_tell]].

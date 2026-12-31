@@ -20,6 +20,8 @@ pub enum Error {
     NumbersRunOut,
     /// The server's own small database can't be used.
     Own { why: hemolith.store.Error },
+    /// The same, and the disk failed to save something, where nobody tested what's left then. So somebody has to copy it first.
+    HasToBeCopied { why: str },
     /// Its disk failed a moment ago, and it hasn't been tried again yet.
     OwnWaiting,
     /// Its disk failed, and it won't be tried again until the server is started again.
@@ -57,6 +59,7 @@ pub fn Error.code(e: Error) -> str {
         .UnknownDatabase { .. } => "unknown_database",
         .NumbersRunOut => "numbers_run_out",
         .Own { why } => why.code(),
+        .HasToBeCopied { .. } => "disk_error",
         .OwnWaiting => "own_waiting",
         .OwnGivenUp => "own_given_up",
         .BadList => "bad_list",
@@ -86,6 +89,7 @@ impl Show for Error {
             .NumbersRunOut => s.push("this server has made as many databases as it ever can"),
             .Own { why: .AlreadyThere } => s.push("the folder \"users\" in it has a file with a name that Hemolith needs (data, data.new, log0, log1 or lock). If it's yours, move it somewhere else first. If the power went during an earlier try, data.new may be left from that, and you can delete it"),
             .Own { why } => s.push("the server's own small database can't be used: $why"),
+            .HasToBeCopied { why } => s.push("$why. On this kind of file system, opening it again now could lose everything in it. ${copy_first("the folder users")}"),
             .OwnWaiting => s.push("the disk with the server's own small database failed, and the server will try it again soon"),
             .OwnGivenUp => s.push("the disk with the server's own small database failed, and the server won't try it again until somebody starts it again. Its log says what to do first"),
             .BadList => s.push("the server's own small database is damaged"),

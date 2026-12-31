@@ -3,7 +3,7 @@
 
     python3 hemolith/program/checks/hanging.py [--program HEMOLITH] [--only WORDS]
 
-The disks are pretend, as in both.py. That one tries every kind of failure at every step, with a few clients. This one has crowds. Six
+The disks are pretend, as in both.py. That one tries every kind of failure at every step, with a few clients. This one has crowds. Seven
 servers run at the same time, each with a disk that hangs until this script says otherwise:
 
   crowds   Two databases are on that disk, and far more writes wait for it than can run at once. A third database is on a good disk. Its
@@ -13,6 +13,9 @@ servers run at the same time, each with a disk that hangs until this script says
            rows, and the next writes work.
   users    The server's own users are on that disk. A crowd of changes to them waits, and every database goes on.
   closing  The disk starts to hang when nobody uses the database. The server has to write to it once more as it closes the database.
+  closing_untested
+           The same on a file system that Hemolith wasn't tested on. The last line has to say what to copy before the next start, because
+           another disk could have failed meanwhile, and nobody would know.
   logs     Only the server's own log is on that disk. Nobody has to wait for it, and the end only waits for a moment.
 
 Apart from `back`, each of them ends with SIGTERM while the disk still hangs. The server gives up on it after `stop_time_ms` and a little more, says in its
@@ -40,10 +43,10 @@ from pathlib import Path
 
 import both
 from both import HANG, HANG_FLUSH, HANG_WRITE, Bad, Disks, need
-from real import ANY_DISK, Incomplete, Real, Refused, build, uuid7
+from real import ANY_DISK, BTRFS, Incomplete, Real, Refused, build, uuid7
 
 # What's on the disk that hangs.
-ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "back": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",),
+ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "back": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",), "closing_untested": ("data/databases/1",),
          "logs": ("logs",)}
 CROWD = 90      # Writes that wait at once. More than the 86 that can run.
 LIMIT = 1.0     # Their time limit, in seconds.
@@ -52,6 +55,7 @@ STOP = 1.0      # `stop_time_ms`, in seconds.
 GIVE_UP = 5.0   # How long the server waits after that. See ending.blood in hemolith/server.
 CLOSE, CLOSE_EACH = 20.0, 1.0    # How long the databases get to close, and how much more for each. See program.blood.
 LAST_LINES = 2.0                 # And the last lines of its log.
+FAILED_TO_CLOSE = "Ended without closing every database"
 # How a write that waits for the disk can be refused. All of these come before it's in the log, so it isn't there.
 WHY = {"out_of_time", "too_busy", "management_busy", "stopping"}
 
@@ -112,6 +116,8 @@ class Hanging:
         both.SPLITS[name] = {"names": ("the disk that hangs", "nothing"), "paths": ((), ON_IT[name], ())}
         self.disks = Disks(self.folder / "control", name)
         env = {"LD_PRELOAD": str(library), "DISKS_ROOT": str(self.folder / "disks"), "DISKS_JOURNAL": str(self.folder / "journal"), "DISKS_CONTROL": str(self.folder / "control")}
+        if name.endswith("_untested"):
+            env["DISKS_KIND"] = BTRFS
 
         def command(*words):
             ran = subprocess.run([program, *map(str, words)], env={**os.environ, **env}, capture_output=True, text=True, timeout=120)
@@ -335,7 +341,7 @@ def users(h):
     return f"{CROWD} changes to users need the disk that hangs. Meanwhile {went}. Ended {took:.1f} s after SIGTERM"
 
 
-def closing(h):
+def closing(h, wants=(FAILED_TO_CLOSE, "Everything that was answered as saved is saved.")):
     c = h.client("one")
     writes = [Write(i).send(c, 5) for i in range(50)]
     h.waiting.append(("one", writes, []))
@@ -343,8 +349,12 @@ def closing(h):
     # These can call for upkeep, and that has to be over.
     need(until(h.is_idle), "the server never leaves its disk alone")
     h.hang(HANG_FLUSH | HANG_WRITE)
-    took = h.stop(("Ended without closing every database",), CLOSE + len(h.names) * CLOSE_EACH, is_waiting=False)
+    took = h.stop(wants, CLOSE + len(h.names) * CLOSE_EACH, is_waiting=False)
     return f"nobody used the database when its disk began to hang. Ended {took:.1f} s after SIGTERM"
+
+
+def closing_untested(h):
+    return closing(h, (FAILED_TO_CLOSE, "First copy the server's whole folder to another disk. Then restart the computer if you can"))
 
 
 def logs(h):
@@ -361,11 +371,11 @@ def main():
     options.add_argument("--only", default="", help="only the ones with this in their name")
     given = options.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    chosen = [w for w in (crowds, reads, back, users, closing, logs) if given.only in w.__name__]
+    chosen = [w for w in (crowds, reads, back, users, closing, closing_untested, logs) if given.only in w.__name__]
     if not chosen:
         sys.exit(f"nothing here has '{given.only}' in its name")
     problems, late, began, open_now = 0, [], time.monotonic(), []
-    with tempfile.TemporaryDirectory(prefix="hemolith-hanging-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(6) as pool:
+    with tempfile.TemporaryDirectory(prefix="hemolith-hanging-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(7) as pool:
         base = Path(base).resolve()
         program = Path(given.program or build(into=base)).resolve()
         library = base / "libdisks.so"

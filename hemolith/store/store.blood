@@ -280,7 +280,7 @@ fn disk_error(e: std.sys.IoError) -> Error { if is_full(e.kind) { .DiskFull } el
 /// Linux's code for a disk quota that has run out, or macOS's.
 priv const EDQUOT: i32 = if std.os.linux() { 122 } else { 69 }
 /// Whether a write ran out of room. Never ask this about a flush.
-fn is_full(k: std.sys.IoKind) -> bool { k is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
+pub fn is_full(k: std.sys.IoKind) -> bool { k is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
 
 /// Runs `body` with the desk, while nobody else can use it. It must not reach the disk, and it can't fail: in Blood 0.0.27 that would
 /// skip giving the turn back.

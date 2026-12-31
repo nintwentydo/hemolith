@@ -151,3 +151,46 @@ test "export: a write or a flush that fails never leaves an export that passes" 
         assert failed > 12
     }
 }
+
+/// A disk where flush number `left` fails, counting down, and everything works again after that.
+priv layer OneFlushFails(left: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        if left.load(.Relaxed) > 0 && left.fetch_sub(1, .Relaxed) == 1 { fail std.sys.io(.Other { code: std.os.EIO }, "sync") }
+        std.sys.Fs.sync(fd, mode)?
+    }
+    ..
+}
+
+/// Another file system.
+priv layer OnKind(kind: u64): hemolith.direct.Disk needs { hemolith.direct.Disk } {
+    fn about(folder: str, name: str) -> hemolith.direct.About fails { std.sys.IoError } { let _ = folder; let _ = name; hemolith.direct.About { kind, reads_directly: .Some(true) } }
+    ..
+}
+
+/// Loads a small export while one flush fails. Gives how the load says that it went, and whether there were that many flushes.
+priv fn load_with_failure(kind: u64, at: u64, left: std.sync.Atomic<u64>) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, Error } {
+    small_export()?
+    let options = small()
+    options.store.allow_unproven_disk = true
+    provide { OnKind(kind), OneFlushFails(left) } {
+        left.store(at, .Relaxed)
+        let said = code_of(try load("/out", "/new", options, MEMORY))
+        (said, left.load(.Relaxed) == 0)
+    }
+}
+
+/// Whoever loads one opens it next. Linux may show things then that aren't on the disk.
+test "load: where nobody tested what's left after a failed flush, no flush fails without a word" {
+    for kind in [hemolith.direct.EXT4, 0x9123_683Eu64] {
+        let (flushes, fine): (u64, u64) = (0, 0)
+        loop {
+            let (said, failed) = provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { load_with_failure(kind, flushes + 1, std.sync.Atomic.new(0u64))? }
+            if !failed { assert said == "ok"; break }
+            flushes += 1
+            if said == "ok" { fine += 1 }
+        }
+        assert flushes > 5
+        // Where it was tested, the last one is no reason to refuse it.
+        assert (fine > 0) == (kind == hemolith.direct.EXT4)
+    }
+}
