@@ -1769,7 +1769,7 @@ CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
 ]
 
 # These need the stand-in's bad or slow disk, its slow queries, or its log.
-STAND_IN_ONLY = [own_password_and_no_answer, a_database_goes_during_a_list, a_list_is_from_one_moment, a_list_that_keeps_changing, asked_before_they_left, saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running, stopping_slowly]
+STAND_IN_ONLY = [own_password_and_no_answer, a_database_goes_during_a_list, a_list_is_from_one_moment, a_list_that_keeps_changing, asked_before_they_left, saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running, stopping_slowly, sent_with_it]
 
 
 def check_given(a, chosen):

@@ -1663,3 +1663,159 @@ select n from Trip where place != uuid '019B0000-0000-7000-8000-00000000000A'
 --- answer
 {"n": "int"}
 [2]
+
+=== A parameter with a table and an ID has nothing beside it
+why: Nothing here asks for a row, but it's still a table and an ID. Nobody looks for the row, so it doesn't matter that 999 isn't there. It's never missing. All three rows of Comment count it, and all three show the same one.
+reading: reference-parameter
+--- schema
+create table Post (title text);
+create table Comment (n int, data json optional)
+--- rows
+table Post title
+p1 ["first"]
+table Comment n data
+c1 [1, null]
+c2 [2, null]
+c3 [3, null]
+--- ask
+select n, $ref as what from Comment where n < 3 order by n
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-7000-8000-000000000999"}}
+--- answer
+{"n": "int", "what": "table_and_id"}
+[1, {"table": "Post", "id": "019b0000-0000-7000-8000-000000000999"}]
+[2, {"table": "Post", "id": "019b0000-0000-7000-8000-000000000999"}]
+--- ask
+select distinct $ref as what from Comment
+--- params
+{"ref": {"table": "Post", "id": "019B0000-0000-7000-8000-000000000001"}}
+--- answer
+{"what": "table_and_id"}
+[{"table": "Post", "id": "@p1"}]
+--- ask
+select count($ref) as many, count(distinct $ref) as different, list($ref from Post) as l from Comment
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"many": "int", "different": "int", "l": "list(table_and_id)"}
+[3, 1, [{"table": "Post", "id": "@p1"}]]
+--- ask
+select n from Comment where $ref is null
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+--- ask
+select n from Comment where $ref is not null order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+--- ask
+select n from Comment where $ref = $nothing or $nothing != $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}, "nothing": null}
+--- answer
+{"n": "int"}
+
+=== A parameter with a table that isn't there, and nothing beside it
+why: The table has to be there and the ID has to be a UUIDv7, whatever the parameter is used for. Two of them can't meet, because neither says what the other has to be.
+reading: reference-parameter
+--- schema
+create table Post (title text);
+create table Comment (n int, data json optional)
+--- rows
+table Post title
+p1 ["first"]
+table Comment n data
+c1 [1, null]
+--- ask
+select $ref as what from Comment
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where $ref is null
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where $ref is not null
+--- params
+{"ref": {"table": "post", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select count($ref) as many from Comment
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select $ref as what from Comment
+--- params
+{"ref": {"table": "Post", "id": "first"}}
+--- refuse bad_value
+--- ask
+select n from Comment where $ref is not null
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-4000-8000-000000000001"}}
+--- refuse bad_value
+--- ask
+select n from Comment where $a = $b
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment order by n limit $ref
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse bad_count
+
+=== A parameter with a table and an ID is only JSON in a JSON field
+why: The decided rule. No table is called Nothing and "first" isn't an ID, but JSON can hold any text. Beside a reference in the same change, the same parameter still has to name a row.
+reading: reference-parameter, json-opaque
+--- schema
+create table Post (title text);
+create table Comment (n int, data json optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Comment n data post
+c1 [1, null, null]
+--- ask
+insert into Comment set n = 2, data = $ref;
+select data from Comment where n = 2
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- answer
+{"data": "json"}
+[{"table": "Nothing", "id": "@p1"}]
+--- changed 1
+--- after
++ Comment {"n": 2, "data": {"table": "Nothing", "id": "@p1"}}
+--- ask
+update Comment set data = $ref where n = 1
+--- params
+{"ref": {"table": "Post", "id": "first"}}
+--- changed 1
+--- after
+~ c1 {"data": {"table": "Post", "id": "first"}}
+--- ask
+update Comment set data = $ref, post = $ref where n = 1
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- changed 1
+--- after
+~ c1 {"data": {"table": "Post", "id": "@p1"}, "post": "@p1"}
+--- ask
+update Comment set data = $ref, post = $ref where n = 1
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+update Comment set n = $ref where n = 1
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch

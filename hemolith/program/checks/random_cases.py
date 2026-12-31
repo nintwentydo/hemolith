@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Asks the real server random requests over HTTP, and compares its answers with the reference in Python. The cases come from
+conformance/generate.py. Each seed has a server of its own.
+
+    python3 hemolith/program/checks/random_cases.py [--program HEMOLITH] [--straight CONFORM] [--seed 1] [--seeds 4] [--count 250]
+
+When an answer differs from the reference, the same request goes to `hemolith.conform`, which is the same engine without a server or
+files. If that says exactly the same, it isn't the server's doing, and it's only counted. The questions' own checks are for those.
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from questions import OVER_HTTP
+from real import WORKSPACE, build
+
+sys.path.insert(0, str(WORKSPACE))
+from conformance import generate  # noqa: E402
+from conformance.reference import text as t  # noqa: E402
+from conformance.targets import Program  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+
+
+class Server(Program):
+    """Making a database is slow on a busy disk, so a request that can only read leaves its database for the next one."""
+
+    loaded, two_way, said = None, {}, None
+
+    def ask(self, text, params):
+        self.said = super().ask(text, params)
+        return self.said
+
+    def open(self, schema, rows):
+        data = (schema, json.dumps(rows))
+        if self.process and data == self.loaded:
+            return None
+        self.loaded = None
+        refused = super().open(schema, rows)
+        self.loaded = None if refused else data
+        return refused
+
+    def dump(self):
+        self.left = in_order(super().dump(), self.two_way)
+        return self.left
+
+
+class OverHttp(generate.Checks):
+    straight = None  # the command for the engine without a server
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.program:
+            self.program = Server(self.against, self.program.timeout)
+            self.without = Server(self.straight, self.program.timeout)
+
+    def compare_program(self, case, asked):
+        trees = [tree for tree in (*case.tables, *case.request) if isinstance(tree, t.Create)]
+        self.program.two_way = {tree.table: (ends.a, ends.b) for tree in trees for ends in tree.ends if ends.both_ways}
+        self.without.two_way = self.program.two_way
+        asked.dump, self.program.said, self.program.left = in_order(asked.dump, self.program.two_way), None, None
+        try:
+            return super().compare_program(case, asked)
+        except generate.Different:
+            self.program.loaded = None
+            if self.is_the_same_without(case):
+                return "skipped because the engine says the same without a server"
+            raise
+        finally:
+            if not all(isinstance(s, t.Select) for s in case.request):
+                self.program.loaded = None
+
+
+    def is_the_same_without(self, case):
+        """Whether the server's last answer, and what it left in the tables, are what the engine gives by itself."""
+        self.without.loaded = None
+        if self.program.left is None or self.without.open(case.schema, case.rows):
+            return False
+        said, left = self.without.ask(case.text, case.params), self.without.dump()
+        codes = [(x.get("error") or {}).get("code") for x in (said, self.program.said)]
+        same = codes[0] == codes[1] if any(codes) else said == self.program.said
+        return same and generate.saved(left, case.floats) == generate.saved(self.program.left, case.floats)
+
+    def close(self):
+        super().close()
+        self.without.close()
+
+
+def in_order(dump, two_way):
+    """The server can't say which end of a two-way link was saved first, so both sides put the ends in the same order."""
+    def one(row, ends):
+        return row | dict(zip(ends, sorted((row[e] for e in ends), key=repr)))
+    return {name: [one(row, two_way[name]) for row in rows] if name in two_way else rows for name, rows in dump.items()}
+
+
+def ask_here(program, straight, seed, count):
+    """One seed, in this process."""
+    generate.Checks, OverHttp.straight = OverHttp, straight
+    target = shlex.join([sys.executable, str(HERE / "over_http.py"), "--program", program])
+    codes = json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text()) | OVER_HTTP
+    with tempfile.NamedTemporaryFile("w", suffix=".json", dir=os.environ.get("CHECK_FOLDER")) as f:
+        json.dump(codes, f)
+        f.flush()
+        return generate.main(["--against", target, "--seed", str(seed), "--count", str(count), "--codes", f.name, "--timeout", "120"])
+
+
+def main():
+    options = argparse.ArgumentParser()
+    options.add_argument("--program")
+    options.add_argument("--straight")
+    options.add_argument("--seed", type=int, default=1, help="the first seed")
+    options.add_argument("--seeds", type=int, default=4, help="how many seeds, all at once")
+    options.add_argument("--count", type=int, default=250, help="how many requests for each seed")
+    options.add_argument("--here", action="store_true", help=argparse.SUPPRESS)
+    given = options.parse_args()
+    if given.here:
+        return ask_here(given.program, given.straight, given.seed, given.count)
+    program, straight = str(Path(given.program or build()).resolve()), str(Path(given.straight or build(entry="hemolith.conform.main")).resolve())
+    asked, wrong = 0, 0
+    with tempfile.TemporaryDirectory(prefix="hemolith-random-", dir=os.environ.get("CHECK_FOLDER")) as folder, ThreadPoolExecutor(given.seeds) as pool:
+        def ask(seed):
+            return seed, subprocess.run([sys.executable, __file__, "--here", "--program", program, "--straight", straight, "--seed", str(seed), "--count", str(given.count)],
+                                        capture_output=True, text=True, env={**os.environ, "CHECK_FOLDER": folder})
+        for job in as_completed([pool.submit(ask, seed) for seed in range(given.seed, given.seed + given.seeds)]):
+            seed, ran = job.result()
+            print(f"--- seed {seed}\n{ran.stdout}{ran.stderr}", flush=True)
+            count = re.search(r"^(\d+) requests, ", ran.stdout, re.M)
+            asked += int(count[1]) if count else 0
+            wrong += ran.returncode != 0
+            if ran.returncode:
+                first = re.search(r"^# (.*)", ran.stdout, re.M)
+                print(f"PROBLEM  seed {seed}: {first[1] if first else 'it broke'}", flush=True)
+    print(f"{asked} requests from {given.seeds} seeds" + (f", and {wrong} seeds found something" if wrong else ", and no difference"))
+    return 1 if wrong or not asked else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -298,3 +298,250 @@ test "renaming and dropping tables counts every check it looks through" {
         }
     }
 }
+
+/// The structure that a request leaves behind, after `setup`.
+priv fn structure_after(setup: str, text: str) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.schema.Error } {
+    let store = store_with(setup)?
+    defer MemoryStore.release(move store)
+    let said = say(store, text, Params.new(), anything)
+    if !said.starts_with("changed") { dbg("$text: $said") }
+    assert said.starts_with("changed")
+    hemolith.schema.print(store.schema())?
+}
+
+test "a table that's made later in the request is the same as one that's made straight away" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let old = "create table Old (n int); insert into Old set n = 1"
+        let city = "create table City (name text unique, twin references City optional inverse twins)"
+        for first in [
+            "create table Road (a references Old, b references City inverse roads on delete cascade, from a to b)", "create table Road (a references City, b references City, between a and b inverse near)",
+            "create table Sign (city references City optional unique, other references Old | City inverse signs on delete restrict)", "create table Sign (one references City inverse firsts, two references City inverse seconds, check (one != two))",
+            "alter table Old add column city references City optional inverse olds",
+        ] {
+            let table: str = if first.contains("Road") { "Road" } else if first.contains("Sign") { "Sign" } else { "Old" }
+            let straight = structure_after(old, "$first; $city")?
+            for between in ["insert into Old set n = 2", "select count(*) as n from $table", "create table Else (n int); select n from Else", "delete from $table where true", "update Old set n = 3 where true; alter table Old add column m int optional; select m from Old"] {
+                let got = structure_after(old, "$first; $between; $city")?
+                if between.contains("Else") {
+                    assert got == structure_after(old, "$first; create table Else (n int); $city")?
+                } else if between.contains("alter") {
+                    assert got == structure_after(old, "$first; $city; $between")?
+                } else {
+                    assert got == straight
+                }
+            }
+        }
+        // Two tables that point at each other, with rows in between.
+        let said = both_say_afresh(old, "create table Cat (n int, dog references Dog optional inverse cats); insert into Cat set n = 1; create table Dog (n int, cat references Cat inverse dogs); insert into Dog set n = 2, cat = one(Cat); update Cat set dog = one(Dog) where true; select c.dog.n as d, c.dog.cat.n as c, count(dogs) as x, exists(dog.cats) as y from Cat as c", Params.new())?
+        assert said == "changed 3 d, c, x, y | 2, 1, 1, true"
+        // Two that are both still to come, made in the other order.
+        assert both_say_afresh(old, "create table Pin (what references B | A optional, n int); insert into Pin set n = 1; create table A (n int); select n from Pin where what is null; create table B (n int); insert into B set n = 5; update Pin set what = one(B) where true; select count(*) as n from Pin where what = one(B)", Params.new())? == "changed 3 n | 1"
+    }
+}
+
+test "a table can't be used before the statement that makes it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let pin = "create table Pin (city references City optional inverse pins, any references City | Person optional, n int)"
+        let city = "create table City (name text)"
+        for between in [
+            "select city.id as x from Pin", "select any.id as x from Pin", "select n from Pin where any.id is null", "select n from Pin where city = one(City)", "select n from Pin where exists(City)",
+            "create index on City (name)", "alter table City rename to Town", "alter table City add unique (name)", "alter table City drop column name with data", "drop table City with data",
+            "insert into City set name = 'x'", "update City set name = 'x' where true", "delete from City where true",
+        ] {
+            let said = code_for("$pin; select n from Pin; $between; $city")?
+            if !said.starts_with("unknown_table") { dbg("$between: $said") }
+            assert said.starts_with("unknown_table")
+            // Its name isn't given as a suggestion, but the words can say that it's still to come.
+            assert !said.contains("Choose from City")
+        }
+        for (text, wanted) in [
+            // Nothing makes it, or it's made with another name first.
+            ("$pin; select n from Pin", "unknown_table"), ("$pin; select n from Pin; create table Cty (name text)", "unknown_table"), ("$pin; select n from Pin; create table Cty (name text); alter table Cty add column city references City optional", "unknown_table"),
+            // Nothing but a new table can take the name first, whether or not a statement comes in between.
+            ("$pin; select n from Pin; alter table Chat rename to City", "table_taken"), ("$pin; alter table Chat rename to City", "table_taken"),
+            ("$pin; select n from Pin; alter table Chat rename to City; alter table City rename to Town; $city", "table_taken"), ("$pin; alter table Chat rename to City; alter table City rename to Town; $city", "table_taken"),
+            ("$pin; select n from Pin; create type City as enum ('a'); drop type City; $city", "table_taken"), ("$pin; create type City as enum ('a'); drop type City; $city", "table_taken"),
+            ("$pin; select n from Pin; create type City as enum ('a')", "table_taken"), ("$pin; create type City as enum ('a')", "table_taken"),
+            // An enum type had the name first.
+            ("create type City as enum ('a'); $pin; drop type City; $city", "unknown_table"), ("create type City as enum ('a'); $pin; select n from Pin; drop type City; $city", "unknown_table"),
+            ("create type City as enum ('a'); select count(*) as n from Chat; $pin; drop type City; $city", "unknown_table"),
+            ("$pin; select n from Pin; $city; $city", "table_taken"), ("$pin; select n from Pin; create table City (pins int)", "inverse_taken"),
+            // The rest of the request is refused, so there's no trace of either table.
+            ("$pin; insert into Pin set n = 1; $city; select n from Nowhere", "unknown_table"), ("$pin; insert into Pin set n = 1; $city; select 1 / (n - 1) as x from Pin", "divide_by_zero"),
+            ("$pin; insert into Pin set n = 1, city = '${uid(77).text()}'; $city", "missing_row"),
+            // Only a new field can wait for its table. A type change can't, whatever comes in between.
+            ("alter table Follow alter column whom type references Person | City; $city", "unknown_table"), ("alter table Follow alter column whom type references Person | City; select count(*) as n from Chat; $city", "unknown_table"),
+            // One that's there is the one that it means, even if another takes its name later.
+            ("create table Ask (chat references Chat optional, n int); select n from Ask; alter table Ask drop column chat with data; drop table Chat with data; create table Chat (n int)", "fine"),
+            // The first table that's made with the name is the one it means. This says so whether or not the name was free all along.
+            ("drop table Chat with data; create table Ask (chat references Chat optional, n int); insert into Ask set n = 1; create table Chat (n int)", "fine"),
+            ("alter table Chat rename to Old; create table Ask (chat references Chat optional, n int); insert into Ask set n = 1; create table Chat (n int)", "fine"),
+            ("$city; drop table City; $pin; insert into Pin set n = 1; $city", "fine"), ("$city; alter table City rename to Town; $pin; insert into Pin set n = 1; $city", "fine"),
+            // A field or a table that's gone again still named one that never comes.
+            ("$pin; alter table Pin drop column city, drop column any", "unknown_table"), ("$pin; alter table Pin drop column city, drop column any; insert into Pin set n = 1", "unknown_table"), ("$pin; drop table Pin", "unknown_table"),
+            ("$pin; alter table Pin drop column city, drop column any; insert into Pin set n = 1; $city", "fine"), ("$pin; alter table Pin drop column city, drop column any; $city", "fine"),
+            // A new field that waits for a table doesn't let another field's type change to it.
+            ("$pin; select n from Pin; alter table Follow alter column whom type references Person | City; select n from Pin; $city", "unknown_table"),
+            ("create table Ask (chat references Chat | City optional, n int); select n from Ask; alter table Ask alter column chat type references Chat | City | Person; $city", "unknown_table"),
+            // What a table has can't be dropped before there's a table.
+            ("$pin; select n from Pin; alter table City drop named by name; $city", "unknown_table"), ("$pin; select n from Pin; alter table City drop from a to b; $city", "unknown_table"),
+            // Neither can what it had under another name.
+            ("alter table Chat rename to Old; alter table Chat drop named by name", "unknown_table"), ("alter table Chat rename to Old; select who.name as x from Follow; alter table Chat drop named by name", "unknown_table"),
+            ("alter table Follow rename to Old; alter table Follow drop from whom to who", "unknown_table"), ("alter table Chat rename to Old, drop named by name", "bad_rule"),
+            ("alter table Chat rename to Old; create table Chat (n int, named by n); alter table Chat drop named by n", "fine"),
+            ("alter table Nowhere drop named by name", "unknown_table"), ("drop table Chat with data; alter table Chat drop named by title", "unknown_table"), ("drop table Chat with data; alter table Chat drop named by name", "unknown_table"),
+            // The name can go again before the end.
+            ("$pin; select n from Pin; $city; drop table Pin with data; drop table City with data", "fine"),
+        ] {
+            let said = code_for(text)?
+            if !said.starts_with(wanted) { dbg("$text: $said") }
+            assert said.starts_with(wanted)
+        }
+    }
+}
+
+test "a saved structure with a table that was never finished gives no answers" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); insert into T set n = 1")?
+        defer MemoryStore.release(move store)
+        // No request can save one like this, so it takes a mistake in a layer.
+        provide { Tables.InMemory(store) } {
+            let known = Structure.unknown()
+            Rows.structure(mut known)?
+            let made = hemolith.schema.apply(known.schema, [.ExpectTable("Stop")], 0)?
+            Changes.begin(known.id, Cutoff {})?
+            Changes.restructure(made.schema, made.steps, Cutoff {})?
+            Changes.finish(.None, Cutoff {})?
+        }
+        // Asking again doesn't get past it.
+        for text in ["select id from Stop", "select n from T", "insert into Stop set id = '${uid(1).text()}'", "create table Other (n int)", "create table Stop (n int)", "select n from T"] {
+            let said = say(store, text, Params.new(), anything)
+            if !said.starts_with("damaged ") { dbg("$text: $said") }
+            assert said.starts_with("damaged ") && said.contains("never finished")
+        }
+        // A server keeps what it knows from one request to the next.
+        let text = "select n from T"
+        let request = hemolith.query.parse(text)?
+        let params = Params.new()
+        let kept = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            for _ in 0..3 {
+                let .Err(e) = try read_request(Question { request, text, params, now: 0, limits: PLENTY }, mut kept, anything) else { assert false; return }
+                assert e.code() == "damaged"
+            }
+        }
+        let going = std.sync.Atomic.new(false)
+        assert write_stoppable(store, "insert into T set n = 2", test_key(1, 1), std.sync.Atomic.new(0u64), going, std.u64.MAX, std.u64.MAX) == "nobody knows: damaged"
+    }
+}
+
+/// A list of commands about three tables that keep being made, dropped and renamed, and now and then an enum type with a
+/// table's name. Most of the names are ones that suit the command, or nearly every list would be refused.
+priv fn any_commands(mut d: PlainDice) -> Vec<str> {
+    let names = ["A", "B", "C"]
+    let there: Vec<bool> = [false, false, false]
+    let is_type: Vec<bool> = [false, false, false]
+    let list: Vec<str> = []
+    for i in 0..3 + pick(mut d, 5) {
+        let (a, b, c) = (pick(mut d, 3), pick(mut d, 3), pick(mut d, 3))
+        let what: str = if b == c { "${names[b]} optional" } else { "${names[b]} | ${names[c]} optional" }
+        let own = names[a].clone()
+        if is_type[a] {
+            is_type[a] = false
+            list.push("drop type $own")
+            continue
+        }
+        if !there[a] && pick(mut d, 12) == 0 {
+            is_type[a] = true
+            list.push("create type $own as enum ('x')")
+            continue
+        }
+        if !there[a] && pick(mut d, 10) > 0 {
+            there[a] = true
+            list.push(if pick(mut d, 3) == 0 { "create table $own (x$i int)" } else { "create table $own (x$i int, to$i references $what)" })
+            continue
+        }
+        list.push(match pick(mut d, 5) {
+            0 | 1 => {
+                there[a] = false
+                "drop table $own"
+            },
+            2 => {
+                there[a] = false
+                there[b] = true
+                "alter table $own rename to ${names[b]}"
+            },
+            3 => "alter table $own add column also$i references $what",
+            _ => "alter table $own drop column to${pick(mut d, i + 1)}",
+        })
+    }
+    // Whatever was pointed at has to come some time.
+    for a in 0..3u64 { if is_type[a] { list.push("drop type ${names[a]}") } }
+    for a in 0..3u64 { if !there[a] && pick(mut d, 8) > 0 { list.push("create table ${names[a]} (last int)") } }
+    list
+}
+
+/// What a request leaves behind, or the code it's refused with. The tables are in order of name, because one that's
+/// expected gets its place early.
+priv fn left_by(text: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.schema.Error } {
+    let store = store_with("create table Old (n int)")?
+    defer MemoryStore.release(move store)
+    let said = say(store, text, Params.new(), anything)
+    if !said.starts_with("changed") { return .Err(said.split(" ")[0].clone()) }
+    let printed = hemolith.schema.print(store.schema())?
+    let tables: Vec<str> = [table.clone() for table in printed.split(";")]
+    tables.sort()
+    .Ok(std.text.join(tables, ";"))
+}
+
+test "a read between two commands never changes what they do" (seed: u64) {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let d = PlainDice { state: seed * 977 }
+        let (worked, refused) = (0u64, 0u64)
+        for _ in 0..400u64 {
+            let list = any_commands(mut d)
+            let apart: str = list[0].clone()
+            for i in 1..list.len() { apart.push(if pick(mut d, 2) == 0 { "; select n from Old; " } else { "; " }); apart.push(list[i]) }
+            match (left_by(std.text.join(list, "; "))?, left_by(apart)?) {
+                (.Ok(one), .Ok(two)) => {
+                    worked += 1
+                    if one != two { dbg("$apart
+$one
+$two") }
+                    assert one == two
+                },
+                (.Err(_), .Err(_)) => refused += 1,
+                // Together, a table can go before the last field that points at it does.
+                (.Ok(_), .Err(code)) => {
+                    if code != "table_in_use" { dbg("$apart: $code") }
+                    assert code == "table_in_use"
+                },
+                (.Err(code), .Ok(_)) => {
+                    dbg("$apart: only refused without the reads, with $code")
+                    assert false
+                },
+            }
+        }
+        if worked < 20 || refused < 20 { dbg("$worked worked, $refused refused") }
+        assert worked >= 20 && refused >= 20
+    }
+}
+
+test "changing a big structure is refused before it starts, and an ordinary one isn't" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int)")?
+        defer MemoryStore.release(move store)
+        // This many tables have been fine all along.
+        let tables: Vec<str> = ["create table A$i (a int)" for i in 0..9_000u64]
+        let (effort, _) = checking_effort(store, std.text.join(tables, ";"), Params.new())?
+        if effort >= MOST_EFFORT / 3 * 2 { dbg("9,000 tables count as $effort") }
+        assert effort >= 9_000 * 9_000 / 2 / NAMES_PER_EFFORT && effort < MOST_EFFORT / 3 * 2
+        assert say(store, std.text.join(tables, ";"), Params.new(), anything) == "changed 0 "
+        // With those there, as many again are too many.
+        let more: Vec<str> = ["create table B$i (a int)" for i in 0..9_000u64]
+        let said = say(store, std.text.join(more, ";"), Params.new(), anything)
+        assert said.starts_with("work_limit ") && said.contains("too much in this request to check")
+        assert say(store, "create table C (a references A7, b references D); insert into T set n = 1; create table D (n int)", Params.new(), anything) == "changed 1 "
+        assert store.schema().tables().len() == 9_003
+    }
+}
