@@ -155,6 +155,11 @@ class Translator:
 
     def param(self, name):
         value = self.params[name]
+        if isinstance(value, dict) and set(value) == {"table", "id"} and all(isinstance(v, str) for v in value.values()):
+            if value["table"] not in list(self.tables):
+                raise Disagree(f"The reference took {json.dumps(value)} for a row.")
+            code = self.text(f"{value['table']}/{self.an_id(value['id'])}")
+            return Sql(self.pick(code, f"({code})::text"), "table_and_id", raw=value, soft="named", tables=(value["table"],))
         return self.literal(value, soft="param")
 
     def become(self, a, b):
@@ -166,13 +171,8 @@ class Translator:
                 return self.number(a.raw)
         if a.soft == "uuid" and b.kind == "row":
             return self.typed_text(a.raw, b)
-        if a.kind == "json" and a.soft == "param" and b.kind in ("row", "id", "table_and_id"):
-            if not isinstance(a.raw, dict) or set(a.raw) != {"table", "id"} or a.raw["table"] not in list(self.tables):
-                raise Disagree(f"The reference took {json.dumps(a.raw)} for a row.")
-            table, id = a.raw["table"], self.an_id(a.raw["id"])
-            if b.kind == "row":
-                return Sql(self.text(id), "row", tables=(table,))
-            return Sql(self.text(f"{table}/{id}"), "table_and_id", tables=(table,))
+        if a.soft == "named" and b.kind == "row":
+            return Sql(self.text(self.an_id(a.raw["id"])), "row", tables=a.tables)
         if b.kind == "float" and a.kind in ("int", "decimal") and a.soft == "number":
             if a.raw is None:
                 return replace(a, code=self.pick(f"cast({a.code} as real)", f"({a.code})::float8"), kind="float")
@@ -461,6 +461,8 @@ class Translator:
             return Sql(self.pick("null", "null::boolean"), "boolean")
         if a.kind != b.kind and {a.kind, b.kind} not in ({"int", "decimal"}, {"id", "table_and_id"}):
             raise Disagree(f"The reference compared {a.kind} with {b.kind}.")
+        if a.soft == b.soft == "named":
+            raise Disagree("The reference compared two parameters that say a row, and neither says which kind it needs.")
         if a.tables and b.tables and not set(a.tables) & set(b.tables):
             raise Disagree(f"The reference compared a row of {a.tables} with one of {b.tables}.")
         self.exact_only(a)
