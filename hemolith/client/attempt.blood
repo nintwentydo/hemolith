@@ -346,7 +346,7 @@ priv fn cut(short: Short) -> Came {
         .Closed => Came { outcome: .Unsure, trouble: trouble("incomplete_answer", "The connection closed part way through the answer.") },
         .Late => Came { outcome: .Unsure, trouble: trouble("no_reply_in_time", "The rest of the answer didn't come in time.") },
         .Bad => bad_answer("What came back isn't a reply from Hemolith."),
-        .TooLong => Came { outcome: .Hopeless, trouble: trouble("answer_too_big", "The answer is bigger than most_answer_bytes allows. Use read_each, which can read an answer of any size.") },
+        .TooLong => Came { outcome: .Hopeless, trouble: trouble("over_most_answer_bytes", "The answer is bigger than most_answer_bytes allows. Use read_each, which can read an answer of any size.") },
     }
 }
 

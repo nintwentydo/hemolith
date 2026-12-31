@@ -1,0 +1,330 @@
+/// Waking another thread for a connection that nobody takes, without hiding that they were all asleep.
+namespace hemolith.server
+
+/// Something that has to be closed, as a connection has. Port 0 is any free one.
+priv fn listen_on(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, StartError } {
+    std.sys.Net.listen(check_settings(Settings { port })?, std.sys.ListenOptions {})?
+}
+
+/// Puts one of those in, and says whether there was room.
+priv fn put_one(waiting: std.sync.Channel<Option<std.os.Fd>>) -> bool needs { std.sys.Net } {
+    let made: Option<std.os.Fd> = try listen_on(0)
+    match move made { .Some(fd) => put(.Some(move fd), waiting), .None => false }
+}
+
+/// Whether nothing listens on this port any more.
+priv fn is_free(port: u16) -> bool needs { std.sys.Net } {
+    let made: Option<std.os.Fd> = try listen_on(port)
+    match move made { .Some(fd) => { std.sys.Net.close_quiet(move fd); true }, .None => false }
+}
+
+/// Says that this connection went in 30 ms ago, and any wake-up even longer ago. So help is due.
+priv fn make_late(mut line: Queue, now: u64) {
+    line.put.clear()
+    line.wakes = 0
+    line.woke = 0
+    line.put.push_back(.Some(now - 30 * MS))
+}
+
+priv fn lines_in(log: Log) -> str { log.waiting.with() { mut w => std.text.from_utf8_lossy(w.text.view_of()) } }
+
+test "one thread more is woken for a connection that waits, then one every 20 ms, and never more than there are" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live } {
+        let shared = shared_for(Settings { connections: 3 }, SERVING)
+        let waiting: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.new(line_length(3))
+        let line = Queue {}
+        // With nothing there, nobody is woken.
+        assert help(mut line, waiting, shared) { _ => .Some(true) } == LOOK_NS && waiting.len() == 0
+        assert put_one(waiting)
+        let now = std.sys.Clock.now()
+        // It has only just come.
+        line.put.push_back(.Some(now + 1_000 * MS))
+        assert help(mut line, waiting, shared) { _ => .Some(true) } > HELP_NS && waiting.len() == 1
+        make_late(mut line, now)
+        assert help(mut line, waiting, shared) { _ => .Some(true) } == HELP_NS && waiting.len() == 2 && line.wakes == 1
+        // The next one has to wait for its turn too.
+        line.woke = now + 1_000 * MS
+        assert help(mut line, waiting, shared) { _ => .Some(true) } > HELP_NS && waiting.len() == 2
+        for i in 2..6u64 {
+            line.woke = 0
+            assert help(mut line, waiting, shared) { _ => .Some(true) } == HELP_NS
+            assert line.wakes == std.num.min(i, 3) && waiting.len() == 1 + line.wakes && shared.helped.load(.Relaxed) == line.wakes
+        }
+        // Every connection that's allowed still fits, and not one thing more.
+        for _ in 0..2 { assert put_one(waiting) }
+        assert !put(.None, waiting)
+        // Both kinds are left at the end. A port that's free again shows that a connection was really closed.
+        let ports: Vec<u16> = []
+        let (connections, wakes) = (0u64, 0u64)
+        std.sync.Channel.close_drain(move waiting) { move next =>
+            if next is .Some(fd) { connections += 1; ports.push(std.sys.Net.local_port(fd) ?? 0) } else { wakes += 1 }
+            close_one(move next)
+        }
+        assert connections == 3 && wakes == 3
+        for port in ports { assert port > 0 && is_free(port) }
+        end_shared(move shared)
+    }
+}
+
+test "a connection waits 20 ms before another thread is woken, and the next one is woken 20 ms after that" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live } {
+        let shared = shared_for(Settings { connections: 9 }, SERVING)
+        number(shared.takers[0], 1, true)
+        let waiting: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.new(line_length(9))
+        let line = Queue {}
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        assert put_one(waiting)
+        line.put.push_back(.Some(std.sys.Clock.now()))
+        // All in ms: how much time passes, and how long looking at the threads takes. Then how many have been woken, and when
+        // to look again. After the look that takes 25 ms, the next one still gets its 20.
+        for (passes, look, woken, again) in [(0i64, 0i64, 0u64, 20u64), (19, 0, 0, 1), (1, 0, 1, 20), (19, 0, 1, 1), (1, 25, 2, 20), (0, 0, 2, 20), (19, 0, 2, 1), (1, 0, 3, 20)] {
+            std.sys.Clock.Test.advance(std.time.millis(passes))
+            let rest = help(mut line, waiting, shared) { _ => std.sys.Clock.Test.advance(std.time.millis(look)); .Some(true) }
+            std.test.assert_eq("threads woken, then ms until the next look", (waiting.len() - 1, rest), (woken, again * MS))
+        }
+        std.sync.Channel.close_drain(move waiting) { move next => close_one(move next) }
+        end_shared(move shared)
+    }
+}
+
+test "what has been taken is forgotten from the front, and a wake-up isn't a connection that waits" {
+    let line = Queue { wakes: 2 }
+    for at in [Option<u64>.None, .Some(5), .None, .Some(7)] { line.put.push_back(at) }
+    assert oldest_in(line) == .Some(5)
+    forget_taken(mut line, 4)
+    assert line.put.len() == 4 && line.wakes == 2
+    forget_taken(mut line, 2)
+    assert oldest_in(line) == .Some(7) && line.wakes == 1
+    forget_taken(mut line, 0)
+    assert oldest_in(line).is_none() && line.wakes == 0
+}
+
+test "they only count as asleep if every thread that waits is" {
+    let takers = [new_taker() for _ in 0..4]
+    for i in 0..4u64 { number(takers[i], i + 1, i != 3) }
+    // Thread 4 has a connection already, so nobody asks about it.
+    let cases: [([Option<bool>; 4], Seen); 5] = [
+        ([.Some(false), .Some(false), .Some(false), .Some(true)], .Asleep { threads: 3 }),
+        ([.Some(false), .Some(false), .Some(true), .Some(false)], .Coming),
+        ([.Some(false), .None, .Some(false), .Some(false)], .Unsure { threads: 3 }),
+        ([.None, .None, .Some(true), .Some(false)], .Coming),
+        ([.None, .None, .None, .None], .Unsure { threads: 3 }),
+    ]
+    for (states, want) in cases { assert look_at_takers(takers) { thread => states[thread - 1] } == want }
+    for i in 0..4u64 { number(takers[i], i + 1, false) }
+    assert look_at_takers(takers) { _ => .Some(false) } == .Coming
+}
+
+priv fn number(t: Taker, thread: u64, waits: bool) { t.thread.store(thread, .Release); t.waiting.store(waits, .Release) }
+
+test "all of them asleep is counted every time, and nothing else is" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live } {
+        // Whether the thread is awake, whether something is taken during the look, then what's counted.
+        for (awake, taken, asleep, unsure) in [(Option<bool>.Some(false), false, 3u64, 0u64), (.None, false, 0, 3), (.Some(true), false, 0, 0), (.Some(false), true, 0, 0)] {
+            let shared = shared_for(Settings { connections: 9 }, SERVING)
+            number(shared.takers[0], 1, true)
+            let waiting: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.new(line_length(9))
+            let line = Queue {}
+            for _ in 0..3 {
+                while waiting.len() < 1 { assert put_one(waiting) }
+                let left = waiting.len()
+                make_late(mut line, std.sys.Clock.now())
+                for _ in 1..left { line.put.push_back(.None); line.wakes += 1 }
+                let _ = help(mut line, waiting, shared) { _ =>
+                    // Another thread is only woken after this.
+                    assert waiting.len() == left
+                    if taken && waiting.try_recv() is .Ok(next) { close_one(move next) }
+                    awake
+                }
+            }
+            std.test.assert_eq("asleep, with $awake and $taken", shared.asleep.load(.Relaxed), asleep)
+            std.test.assert_eq("unsure, with $awake and $taken", shared.unsure.load(.Relaxed), unsure)
+            assert shared.helped.load(.Relaxed) == 3
+            let logged = lines_in(shared.log)
+            assert logged.contains("That shouldn't happen, even on a busy machine.") == (asleep > 0) && logged.contains("doesn't say whether") == (unsure > 0)
+            std.sync.Channel.close_drain(move waiting) { move next => close_one(move next) }
+            end_shared(move shared)
+        }
+    }
+}
+
+test "all of them asleep is logged once a second at most, with how often it has happened" {
+    let shared = shared_for(Settings {}, SERVING)
+    let line = Queue {}
+    // When it's seen, in ms, and how many lines there are after that.
+    for (at, lines) in [(5_000u64, 1u64), (5_001, 1), (5_999, 1), (6_000, 2), (6_500, 2), (90_000, 3)] {
+        say_seen(mut line, .Asleep { threads: 200 }, at * MS, 21 * MS, shared)
+        assert lines_in(shared.log).split("\n").len() - 1 == lines
+    }
+    let logged = lines_in(shared.log)
+    assert logged.starts_with("A connection has waited 21 ms, and each of the 200 threads that could take it was asleep when the server looked.")
+    assert logged.contains("Times this has happened: 1.\n") && logged.contains("Times this has happened: 4.\n") && logged.ends_with("Times this has happened: 6.\n")
+    end_shared(move shared)
+}
+
+test "a thread that finds a wake-up waits again, and Linux says when it's asleep" {
+    if !std.os.linux() { return }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Net.Live, std.sys.SystemFs } {
+        let waiting: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.new(4)
+        let me = new_taker()
+        let got = std.sync.Atomic.new(0u64)
+        scope {
+            let taker = fork {
+                begin_taking(me)
+                while next_connection(waiting, me) is .Some(fd) { std.sys.Net.close_quiet(move fd); let _ = got.fetch_add(1, .AcqRel) }
+            }
+            assert wait_until_asleep(me)
+            for _ in 0..3 { assert put(.None, waiting) }
+            assert soon() { => waiting.len() == 0 }
+            assert wait_until_asleep(me)
+            assert got.load(.Acquire) == 0
+            assert put(.None, waiting) && put_one(waiting)
+            assert soon() { => got.load(.Acquire) == 1 }
+            assert wait_until_asleep(me)
+            std.sync.Channel.close(waiting)
+            std.tasks.Task.join_ok(move taker)
+        }
+        assert got.load(.Acquire) == 1 && if_waiting(me).is_none()
+        // This one is awake, or it couldn't ask.
+        begin_taking(me)
+        assert is_awake(me.thread.load(.Acquire)) == .Some(true)
+        assert is_awake(0).is_none() && is_awake(std.u64.MAX).is_none()
+        std.sync.Channel.close_drain(move waiting) { move next => close_one(move next) }
+    }
+}
+
+priv fn wait_until_asleep(t: Taker) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    soon() { => if if_waiting(t) is .Some(thread) { is_awake(thread) == .Some(false) } else { false } }
+}
+
+/// Whether this comes true within 20 seconds.
+priv fn soon(is_true: || -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..20_000 {
+        if is_true() { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "a thread's number and state are read right, whatever it's called" {
+    for (about, number, state) in [("12 (stand_in) S 1 2 3", 12u64, Option<u8>.Some('S')), ("7 (a) R (b) D 1", 7, .Some('D')), ("7 ()) R", 7, .Some('R')), ("7 (a)", 7, .None), ("7 (a) ", 7, .None), ("", 0, .None), ("x", 0, .None)] {
+        assert number_in(std.bytes.of_str(about).view_of()) == number && state_in(std.bytes.of_str(about).view_of()) == state
+    }
+}
+
+// --- Every order of events ------------------------------------------------------------------------------
+//
+// One connection goes in, and two threads may come for it, take it and wait again. The accepting thread looks at one
+// after the other, then at whether anything was taken, and only then wakes another one. This is a model of `help`,
+// `look_at_takers` and `next_connection`. Whatever the threads were doing at the start is tried too.
+//
+// The channel is one step here. It really has a lock, and a thread that was woken can sleep on that. The model
+// doesn't show it.
+
+@derive(Copy, Eq, Show, Ord, Hash)
+priv enum HelpSlip {
+    None,
+    /// It doesn't look at whether anything was taken meanwhile.
+    NoLastLook,
+    /// It wakes another thread before it looks.
+    WakesFirst,
+}
+
+/// What a thread that takes connections is doing.
+@derive(Copy, Eq, Ord, Hash)
+priv enum Doing { Away, Comes, Sleeps, Woken }
+
+@derive(Copy, Eq, Ord, Hash)
+struct Hall {
+    threads: [Doing; 2],
+    connection: bool,
+    wakes: u8,
+    /// The accepting thread's next step: 0 puts the connection in, 1 and 2 look at a thread, 3 looks at what was taken,
+    /// 4 wakes another thread, and 5 is the end.
+    step: u8,
+    taken: bool,
+    waiting: u8,
+    awake: bool,
+    /// Whether it said that they were all asleep.
+    said: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum HelpMove { First, Second, Accepts, Rest }
+
+/// `lost` is whether waking a thread for the connection fails.
+@derive(Copy)
+struct Helping { slip: HelpSlip, lost: bool }
+
+priv fn Hall.wake_one(s: Hall) -> Hall {
+    let n = s
+    for i in 0..2u64 { if s.threads[i] == .Sleeps { n.threads[i] = .Woken; return n } }
+    n
+}
+
+/// A thread's next step. One that's asleep can't take any.
+priv fn Hall.goes(s: Hall, i: u64) -> Option<Hall> {
+    let n = s
+    match s.threads[i] {
+        .Away => n.threads[i] = .Comes,
+        .Sleeps => return .None,
+        // The connection is always in front. After a wake-up it looks again.
+        .Comes | .Woken => {
+            if s.connection { n.connection = false; n.taken = true; n.threads[i] = .Away }
+            else if s.wakes > 0 { n.wakes -= 1; n.taken = true; n.threads[i] = .Comes }
+            else { n.threads[i] = .Sleeps }
+        },
+    }
+    .Some(n)
+}
+
+fn Helping.accepts(m: Helping, s: Hall) -> Option<Hall> {
+    let n = s
+    n.step += 1
+    let does = if m.slip != .WakesFirst || s.step == 0 || s.step == 5 { s.step } else if s.step == 1 { 4 } else { s.step - 1 }
+    match does {
+        0 => { n.connection = true; if !m.lost { n = n.wake_one() } },
+        1 | 2 => { let t = s.threads[(does - 1).to_u64()]; if t != .Away { n.waiting += 1; n.awake = s.awake || t != .Sleeps } },
+        3 => n.said = s.waiting > 0 && !s.awake && (!s.taken || m.slip == .NoLastLook),
+        4 => { n.wakes += 1; n = n.wake_one() },
+        _ => return .None,
+    }
+    .Some(n)
+}
+
+impl verify.Model<Hall, HelpMove> for Helping {
+    fn init(_m: Self, mut out: Vec<Hall>) {
+        for a in [Doing.Away, .Comes, .Sleeps] { for b in [Doing.Away, .Comes, .Sleeps] {
+            out.push(Hall { threads: [a, b], connection: false, wakes: 0, step: 0, taken: false, waiting: 0, awake: false, said: false })
+        } }
+    }
+    fn actions(m: Self, s: Hall, mut out: Vec<HelpMove>) { for a in [HelpMove.First, .Second, .Accepts, .Rest] { if m.step(s, a) is .Some(_) { out.push(a) } } }
+    fn step(m: Self, s: Hall, a: HelpMove) -> Option<Hall> {
+        match a { .First => s.goes(0), .Second => s.goes(1), .Accepts => m.accepts(s), .Rest => if s.step == 5 { .Some(s) } else { .None } }
+    }
+    fn check(m: Self, s: Hall, mut broken: Vec<verify.FailureId>) {
+        if s.said { broken.push(verify.FailureId.invariant("look", verify.FailureKind.Custom(if m.lost { "a lost wake-up was seen" } else { "one was on its way" }))) }
+        // With every wake-up there, a connection never waits for threads that are all asleep.
+        if !m.lost && s.connection && s.threads[0] == .Sleeps && s.threads[1] == .Sleeps { broken.push(verify.FailureId.invariant("wait", verify.FailureKind.Custom("nobody comes"))) }
+    }
+}
+
+priv fn every_order_of_help(slip: HelpSlip, lost: bool) -> verify.Proof<HelpMove> {
+    let spec = verify.spec<Helping, Hall, HelpMove>(Helping { slip, lost })
+    spec.try_explore(.{ name: "help", max_states: .Some(200_000), deadlock: true }).verdict
+}
+
+test "in any order of events, it doesn't say they're all asleep while one is on its way" {
+    let proof = every_order_of_help(.None, false)
+    assert proof is .Proved { stats: .Graph { states, .. } } && states > 100
+    verify.assert_all_break([
+        verify.breaks("no last look", every_order_of_help(.NoLastLook, false), op: Option.Some("look"), kind: Option.Some(verify.FailureKind.Custom("one was on its way"))),
+    ])
+}
+
+test "a wake-up that got lost is seen, but not if another thread is woken before the look" {
+    verify.assert_all_break([
+        verify.breaks("a lost wake-up", every_order_of_help(.None, true), op: Option.Some("look"), kind: Option.Some(verify.FailureKind.Custom("a lost wake-up was seen"))),
+    ])
+    assert every_order_of_help(.WakesFirst, true) is .Proved { .. }
+}

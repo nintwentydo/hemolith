@@ -254,7 +254,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | Action | Fields it needs | Fields it can have | What comes back | If you send it again |
 | --- | --- | --- | --- | --- |
 | `create_user` | `user` | `kind`, `roles`, `password` | `password`, unless you sent one | `name_taken` |
-| `replace_password` | `user` | `password` | `password`, unless you sent one | Yours again, or another new one. The last one works. For your own password, see [below](#your-own-password). |
+| `replace_password` | `user` | `password` | `password`, unless you sent one | Yours again, or another new one. If the first request can still arrive later, its password wins. For your own password, see [below](#your-own-password). |
 | `remove_user` | `user` | | `removed`: the user's name, and those of everyone a manager made, who go with it | `unknown_user` |
 | `give_role` | `user`, `role` | | | the same |
 | `take_role` | `user`, `role` | | | the same |
@@ -362,10 +362,11 @@ If you don't hear back:
 
 ## Error codes
 
-These come from the server itself and from reading the request, and a few are shared by all of Hemolith. Running a query has codes of its own, such as `unknown_field`.
+These come from the server itself, from reading the request and from opening or saving a database, and a few are shared by all of Hemolith. Running a query has codes of its own, such as `unknown_field`.
 
 - **soon**: wait a second, or as long as `Retry-After` says, and send it again. Only these have that header.
 - **fix it**: the same request would be refused again.
+- **same ID**: nobody knows whether the write happened. If it had a `write_id`, send it again with the same one, and you'll find out. If it had none, look at the data first. All of these have `maybe_done`.
 - **look first**: the write may have happened, and sending it again won't tell you. Look at the data before you do anything. All of these have `maybe_done`, apart from `write_id_reused`: that request surely changed nothing, but the write that had the ID first may have happened.
 
 **The marks in the error always count for more than this table.** Any code can come as a 500 with `maybe_done`, if a failure struck while a write was being saved.
@@ -445,9 +446,14 @@ These come from the server itself and from reading the request, and a few are sh
 | 422 | `answer_too_big` | The part of the answer that has to go out at once takes more memory than there is for all answers. Select less in each row. | fix it |
 | 422 | `reply_too_big` | The answer to a write with a `write_id` is over 1 MB. | fix it |
 | 431 | `head_too_big` | The headers are over 16 KB, or there are more than 64. | fix it |
+| 500 | `maybe_saved` | The disk failed while the write was being saved. | same ID |
+| 500 | `database_stopped` | The database stopped because its disk failed, and an earlier try of this write may have been saved before that. | same ID |
+| 500 | `not_kept` | The write was refused, and the refusal couldn't be saved. An earlier try may have worked. | same ID |
 | 500 | `damaged_reply` | The write came before, but its saved answer is damaged. | look first |
 | 500 | `saved_without_answer` | **The write happened,** but the server couldn't write its answer. That's a mistake in Hemolith. | look first |
 | 501 | `not_supported` | The server doesn't know the method or the transfer encoding. | fix it |
+| 503 | `database_unavailable` | The database is being opened. If there's no `Retry-After`, it can't be opened until someone looks at the server. | soon |
+| 503 | `lost_request` | The server lost track of the request. That's a mistake in Hemolith. | fix it |
 | 503 | `broken_answer` | The server couldn't write the answer. That's a mistake in Hemolith. | fix it |
 | 503 | `too_many_connections` | Every connection is in use. | soon |
 | 503 | `too_many_bodies` | There's no room to read another request yet. | soon |

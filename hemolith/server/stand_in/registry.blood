@@ -125,9 +125,35 @@ priv fn next_fate(kept: std.sync.Shared<Kept>) -> u8 needs { std.sys.Clock } {
     how
 }
 
-/// A check can make a file when it can't send anything any more, because the server is stopping.
+/// Has the next call of each of these places hang.
+priv fn hang_next(kept: std.sync.Shared<Kept>, words: Vec<str>) {
+    let places = [w.clone() for w in words.view_of()[1..]]
+    kept.with() { k => k.hangs.with() { mut h => h = places.clone() } }
+}
+
+/// Hangs if a check asked for that, like something that waits for a lock.
+priv fn hang_if_told(kept: std.sync.Shared<Kept>, place: str) needs { std.sys.Fs, std.sys.Clock } {
+    let told = kept.with() { k => k.hangs.with() { mut h =>
+        let before = h.len()
+        h.retain { p => p != place }
+        h.len() < before
+    } }
+    if !told { return }
+    let path = kept.with() { k => "${k.users_path}.$place" }
+    std.sys.Fs.write("$path.hangs", []) catch { std.sys.IoError { .. } => return }
+    wait_for_file("$path.go")
+}
+
+/// Like a lock on the users that someone holds: every look at them waits, and not only the next one.
+priv fn wait_for_lock(kept: std.sync.Shared<Kept>) needs { std.sys.Fs, std.sys.Clock } {
+    let is_held = kept.with() { k => k.hangs.with() { mut h => h.contains("users_lock") } }
+    if is_held { wait_for_file(kept.with() { k => "${k.users_path}.users_lock.go" }) }
+}
+
+/// A check can make a file when it can't send anything any more, because the server is stopping. This waits for two
+/// minutes at most.
 priv fn wait_for_file(path: str) needs { std.sys.Fs, std.sys.Clock } {
-    for _ in 0..6_000 {
+    for _ in 0..24_000 {
         if std.sys.Fs.exists(path) ?? false { return }
         std.sys.Clock.sleep(std.time.millis(5))
     }
@@ -142,8 +168,13 @@ priv fn take_letter(mut fates: str) -> u8 {
 }
 
 priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs { std.sys.Clock, std.sys.Fs } {
-    fn with_users(look: |hemolith.server.Users| -> ()) { kept.with() { k => look(k.users) } }
+    fn with_users(look: |hemolith.server.Users| -> ()) {
+        hang_if_told(kept, "with_users")
+        wait_for_lock(kept)
+        kept.with() { k => look(k.users) }
+    }
     fn save_users(state: [u8]) fails { hemolith.wire.Error } {
+        hang_if_told(kept, "save_users")
         let path = kept.with() { k => k.users_path.clone() }
         save_file(kept, path, state)?
     }
