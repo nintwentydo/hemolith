@@ -626,6 +626,104 @@ def gone_holds_nothing(server, ann):
                     s.close()
 
 
+def ask_echo(ann, n, *extra):
+    return post(ann, b'{"database":"shop","query":"echo","parameters":{"n":%d}}' % n, *extra)
+
+
+def take_answers(s, buffer, count):
+    """The next answers on a connection, as the numbers they echo, and what's left over. It never reads past what's there."""
+    found = []
+    while len(found) < count:
+        while b"\r\n\r\n" not in buffer or len(buffer) < (size := buffer.index(b"\r\n\r\n") + 4 + int(re.search(rb"Content-Length: (\d+)", buffer)[1])):
+            piece = s.recv(65536)
+            expect(piece, f"the server closed after {found}, with {count} asked for")
+            buffer += piece
+        ((status, _, body),) = answers_in(buffer[:size])
+        expect(status == 200, f"got {status} {body[:200]}")
+        ((value,),) = json.loads(body)["rows"]
+        found.append(int(value))
+        buffer = buffer[size:]
+    return found, buffer
+
+
+def sent_early(server, ann):
+    """Requests that arrive before the last one is answered, and requests in pieces. Each gets its own answer, in order. None waits for
+    the server's next look at whether it's stopping, which is every 500 ms."""
+    s, rest, n = connect(server.port), b"", 0
+
+    def in_time(what, pieces, count, first):
+        """Sends the pieces and reads the answers. The machine can be slow once, so this looks at the best of three."""
+        nonlocal rest
+        best = 9.0
+        for _ in range(3):
+            started = time.monotonic()
+            for piece in pieces:
+                s.sendall(piece)
+                if len(pieces) > 1:
+                    time.sleep(0.001)
+            got, rest = take_answers(s, rest, count)
+            expect(got == list(range(first, first + count)) and rest == b"", f"{what} got {got} and then {rest[:100]!r}, not {count} from {first}")
+            best = min(best, took_since(started))
+            if best < 0.4:
+                return
+        raise Wrong(f"{what} took {best:.2f} s at best")
+
+    for count in (1, 2, 3, 2, 1, 3, 20):
+        in_time(f"{count} in one packet", [b"".join(ask_echo(ann, n + i) for i in range(count))], count, n)
+        n += count
+    both = ask_echo(ann, 0) + ask_echo(ann, 1)
+    for at in range(1, len(both)):
+        in_time(f"two requests, cut after {at} bytes", [both[:at], both[at:]], 2, 0)
+    # Each packet has the end of one request and the start of the next.
+    whole = [ask_echo(ann, i) for i in range(12)]
+    for cut in (1, 60, 150, len(whole[0]) - 1):
+        in_time(f"the end of one with {cut} bytes of the next", [whole[0][:cut], *(a[cut:] + b[:cut] for a, b in zip(whole, whole[1:])), whole[-1][cut:]], len(whole), 0)
+    # The next one comes while the server is still busy with this one, so it waits in the socket and not in the server.
+    for cut in (1, 60, len(whole[0])):
+        s.sendall(post(ann, b'{"database":"shop","query":"wait 100"}'))
+        time.sleep(0.03)
+        s.sendall(whole[7][:cut])
+        time.sleep(0.03)
+        s.sendall(whole[7][cut:])
+        buffer = b""
+        while buffer.count(b'"complete":true') < 2:
+            piece = s.recv(65536)
+            expect(piece, "the server closed instead of answering what came early")
+            buffer += piece
+        rows = [json.loads(body)["rows"] for _, _, body in answers_in(buffer)]
+        expect(rows == [[["yes"]], [[7]]], f"what came early got {rows}")
+    s.close()
+
+
+def early_and_stopping(server, ann):
+    """What has arrived when the server begins to stop is treated the same, however it's waiting for the next request.
+
+    A connection that has nothing to do gets an answer to a request that was there before the signal: a good one, or that the server is
+    stopping. After an answer that's sent while it stops, the connection closes, and a request that came early isn't run."""
+    waiting = [connect(server.port, 10) for _ in range(12)]
+    busy = [connect(server.port, 10) for _ in range(12)]
+    for i, s in enumerate(waiting + busy):
+        s.sendall(ask_echo(ann, i))
+        take_answers(s, b"", 1)
+    for i, s in enumerate(busy):
+        # Three in one packet, or the later ones on their own, or half of the next.
+        next_one = [ask_echo(ann, 1) * 2, ask_echo(ann, 1), ask_echo(ann, 1)[:80]][i % 3]
+        s.sendall(post(ann, b'{"database":"shop","query":"wait 700"}') + next_one)
+    wait_until_held(server, "running", len(busy))
+    for i, s in enumerate(waiting):
+        s.sendall(ask_echo(ann, i) * (1 + i % 3))
+    code, took = server.stop()
+    for i, s in enumerate(waiting):
+        got = [(status, code_of(body)) for status, _, body in answers_in(read_all(s)[0])]
+        expect(got and all(g in ((200, "ok"), (503, "stopping")) for g in got), f"a connection that was waiting got {got}")
+        s.close()
+    for s in busy:
+        got = [(status, json.loads(body).get("rows")) for status, _, body in answers_in(read_all(s)[0])]
+        expect(got == [(200, [["yes"]])], f"a connection that was busy got {got}")
+        s.close()
+    expect(code == 0 and took < 5, f"exit {code} after {took:.1f} s")
+
+
 def in_chunks(body, size):
     """A body in chunks of up to this many bytes."""
     return b"".join(b"%x\r\n%s\r\n" % (len(body[i:i + size]), body[i:i + size]) for i in range(0, len(body), size)) + b"0\r\n\r\n"
@@ -1110,6 +1208,39 @@ def idle_ends(server, ann):
     got, end = read_all(s)
     took = time.monotonic() - started
     expect(got == b"" and end == "closed" and 2 < took < 4.5, f"got {got!r}, {end} after {took:.1f} s")
+
+
+def idle_after_an_answer(server, ann):
+    """After an answer the limit is the same, and a client that goes while it's idle doesn't keep its place."""
+    s = connect(server.port)
+    s.sendall(ask_echo(ann, 5))
+    take_answers(s, b"", 1)
+    started = time.monotonic()
+    got, end = read_all(s)
+    took = time.monotonic() - started
+    expect(got == b"" and end == "closed" and 2 < took < 4.5, f"got {got!r}, {end} after {took:.1f} s")
+    # The limit starts again with each answer.
+    s, started = connect(server.port), time.monotonic()
+    for n in range(4):
+        s.sendall(ask_echo(ann, n))
+        take_answers(s, b"", 1)
+        time.sleep(1.2)
+    expect(time.monotonic() - started > 4, "that was too quick to show anything")
+    s.close()
+    for leave in (lambda s: s.close(), reset, lambda s: s.shutdown(socket.SHUT_WR)):
+        gone = [connect(server.port) for _ in range(10)]
+        for s in gone:
+            s.sendall(ask_echo(ann, 1))
+            take_answers(s, b"", 1)
+        started = time.monotonic()
+        for s in gone:
+            leave(s)
+        while server.held()["connections"]:
+            # Far less than the 2.5 seconds that they may sit there.
+            expect(took_since(started) < 1.5, f"{server.held()['connections']} connections are still there after their clients left")
+            time.sleep(0.01)
+        for s in gone:
+            s.close()
 
 
 def healthy(server):
@@ -1608,12 +1739,15 @@ SLOW_ATTACKS = [
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
     ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
+    ("requests sent early", sent_early, {"idle_time_ms": 60_000}, 0),
+    ("sent early while it stops", early_and_stopping, {"idle_time_ms": 60_000}, 1),
     ("the biggest body in chunks", biggest_body_in_chunks, {}, 0),
     ("says when it closes", says_when_it_closes, {"first_piece_bytes": 1024, "piece_bytes": 1024, "idle_time_ms": 60_000}, 0),
     ("waiting for a turn ends in time", waiting_ends, {}, 0),
     ("a failure part way", failing_part_way, {}, 0),
     ("random changes to good requests", random_bytes, {}, 0),
     ("an idle connection", idle_ends, {}, 0),
+    ("idle after an answer", idle_after_an_answer, {}, 0),
     ("too many connections", too_many_connections, {"connections": 20}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
     ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),
