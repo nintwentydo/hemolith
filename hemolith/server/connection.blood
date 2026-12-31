@@ -260,6 +260,7 @@ priv fn read_body<T>(fd: std.os.Fd, mut c: Conn, length: u64, mut room: Room, un
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
     hold_body(mut room, length, shared)?
     while c.rx.len() < length { more_body(fd, mut c, until, shared)? }
+    hold_names(mut room, part(c.rx.view_of(), 0, length), shared)?
     let request = parse(part(c.rx.view_of(), 0, length))
     c.rx.consume(length)
     shrink(mut c)
@@ -286,5 +287,6 @@ priv fn read_chunks<T>(fd: std.os.Fd, mut c: Conn, path: Path, mut room: Room, u
         more_body(fd, mut c, until, shared)?
     }
     shrink(mut c)
+    hold_names(mut room, body.view_of(), shared)?
     parse(body.view_of())
 }

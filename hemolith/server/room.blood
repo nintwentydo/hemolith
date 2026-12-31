@@ -111,8 +111,36 @@ priv fn body_cost(bytes: u64) -> u64 {
 priv const PARAMETER_COST: u64 = 160
 
 /// Makes room for a body of `bytes`. It doesn't wait, because bodies are given up slowly.
-priv fn hold_body(mut room: Room, bytes: u64, shared: Shared) fails { Stopped } {
-    let cost = body_cost(bytes)
+priv fn hold_body(mut room: Room, bytes: u64, shared: Shared) fails { Stopped } { hold_cost(mut room, body_cost(bytes), shared)? }
+
+/// Up to this long, a body can't have more names than [[body_cost]] has counted as parameters.
+priv const FEW_NAMES_BYTES: u64 = 65_536
+/// What a name in JSON takes while the server looks for one that's there twice. It's 24 bytes in a list, which takes three times that
+/// while it moves to a bigger place.
+priv const NAME_COST: u64 = 72
+
+/// Makes room for the names in a body that's here, before anything reads them.
+///
+/// If they'd take more than there is for all bodies, this takes all of it. So such a body gets in once it's the only one.
+priv fn hold_names(mut room: Room, body: [u8], shared: Shared) fails { Stopped } {
+    if body.len() <= FEW_NAMES_BYTES { return }
+    let cost = body_cost(body.len()).saturating_add(names_cost(body))
+    hold_cost(mut room, std.num.min(cost, shared.settings.max_bodies_bytes), shared)?
+}
+
+/// What a long name with a `\` in it takes on top of the rest. It's written out without that, in up to 3 MB for a moment. A body as long
+/// as one JSON value can be has all but this much counted already, and a longer one all of it.
+priv const WRITTEN_OUT_COST: u64 = 524_288
+
+/// The most memory that the names in this take on top of [[body_cost]]. Every name has a `:` after it, so there are never more names than
+/// that. One JSON value is read at a time, so it's never more than one of those can have. The shortest name takes 6 bytes, like `"a":1,`.
+priv fn names_cost(body: [u8]) -> u64 {
+    let names = std.num.min(std.bytes.count_byte(body, ':').saturating_sub(hemolith.wire.MAX_PARAMETERS), hemolith.value.MAX_VALUE_BYTES / 6)
+    let has_escape = std.bytes.find_byte(body, 0, body.len(), '\\') < body.len()
+    names * NAME_COST + (if has_escape { WRITTEN_OUT_COST } else { 0 })
+}
+
+priv fn hold_cost(mut room: Room, cost: u64, shared: Shared) fails { Stopped } {
     if cost <= room.bodies { return }
     if !shared.free.bodies.try_acquire(cost - room.bodies) {
         fail refuse(503, .Busy, "too_many_bodies", "There's no room to read this request beside the others that are being read now. Try again soon.")

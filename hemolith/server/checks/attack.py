@@ -12,6 +12,7 @@ Without --program it builds the stand-in first.
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import random
@@ -1275,6 +1276,40 @@ def too_many_bodies(server, ann):
     expect(server.client().value("who", {"a": "x" * 900_000}) == "ann", "the room wasn't given back")
 
 
+def names_need_room(server, ann):
+    """JSON with very many names takes far more memory than its own length, so the server makes room for that before it reads them.
+    One that needs all the room there is gets in once it's alone."""
+    names = 70_000
+    many = {"j": {"json": {str(i): 1 for i in range(names)}}}
+    plain = {"a": "x" * len(json.dumps(many))}
+    for chunked in (False, True):
+        for parameters, has_names in ((plain, False), (many, True)):
+            body = query("wait 1500", parameters=parameters)
+            s = connect(server.port, 20)
+            s.sendall(post(ann, b"", b"Transfer-Encoding: chunked", length=False) + in_chunks(body, 65_536) if chunked else post(ann, body))
+            wait_until_held(server, "running")
+            held = server.held()["bodies"]
+            # 24 bytes for each, and twice that again while the list of them moves.
+            least = 3 * len(body) + (names - 10_000) * 72
+            expect((held >= least) == has_names, f"{len(body)} bytes with{'' if has_names else 'out'} {names} names hold {held}, chunked: {chunked}")
+            expect(s.recv(100).startswith(b"HTTP/1.1 200 "), "it didn't work")
+            s.close()
+            all_room_is_free(server)
+    # With only just enough room for the biggest body without names.
+    with Server(server.program, max_bodies_bytes=6 * MB, max_body_bytes=MB, max_structure_body_bytes=MB, max_manage_body_bytes=MB) as small:
+        login = basic("ann", small.passwords["ann"]).encode()
+        expect(small.client().value("who", many) == "ann", "a body with many names never gets in")
+        other = connect(small.port)
+        other.sendall(post(login, b"", b"Content-Length: 100", length=False) + b" ")
+        wait_until_held(small, "bodies")
+        try:
+            small.client().value("who", many)
+            expect(False, "a body with many names got in beside another one, and there's no room for both")
+        except Refused as e:
+            expect((e.status, e.code) == (503, "too_many_bodies"), f"got {e.status} {e.code}")
+        other.close()
+
+
 def v7():
     now = int(time.time() * 1000)
     return f"{now >> 16:08x}-{now & 0xffff:04x}-7{random.randrange(1 << 12):03x}-8{random.randrange(1 << 12):03x}-{random.randrange(1 << 48):012x}"
@@ -1387,6 +1422,24 @@ def bodies_cost_what_is_counted(server, ann):
         expect(set(codes) <= {"ok", "too_many_bodies"} and codes.count("ok") >= 3, f"{name}: got {codes}")
         expect(most <= counted, f"{name}: used {most / MB:.1f} MB, and only {counted / MB:.1f} MB was counted")
         print(f"      {codes.count('ok')} of 8 bodies with {name} were let in, counted as {counted / MB:.0f} MB, and used {most / MB:.0f} MB")
+    # What names in JSON take is only there for a moment, so this goes by the most that a new server had.
+    many = ["".join(name) for name in itertools.islice(itertools.product("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", repeat=3), 131_000)]
+    for name, names in {"131,000 names": many, "one long name that's written out": ["\n" + "x" * (MB - 100)]}.items():
+        value = json.dumps(dict.fromkeys(names, 1), separators=(",", ":")).encode()
+        body = query("wait 700", parameters={"a": {"json": "here"}}).replace(b'"here"', value)
+        with Server(server.program) as fresh:
+            c = fresh.client(timeout=30)
+            c.value("who")
+            before, got = fresh.memory_now(), []
+            # From here on, the most is what it has now.
+            Path(f"/proc/{fresh.process.pid}/clear_refs").write_text("5")
+            t = threading.Thread(target=lambda: got.append(c.send(body)))
+            t.start()
+            counted = wait_until_held(fresh, "running")["bodies"]
+            t.join()
+            used = fresh.memory("VmHWM") - before
+            expect(code_of(got[0][1]) == "ok" and MB < used <= counted, f"JSON with {name}: got {got[0][0]}, used {used / MB:.1f} MB, and {counted / MB:.1f} MB was counted")
+            print(f"      JSON with {name} was counted as {counted / MB:.1f} MB, and used {used / MB:.1f} MB")
 
 
 def leaving_gives_memory_back(server, ann):
@@ -2633,6 +2686,7 @@ SLOW_ATTACKS = [
     ("too many connections", too_many_connections, {"connections": 20, "idle_time_ms": 60_000}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
     ("too many requests to one database", one_database_has_most, {"running": 4, "turn_wait_ms": 300}, 0),
+    ("names need room", names_need_room, {}, 0),
     ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),
     ("more memory than there is", more_memory_than_there_is, {**MEMORY, "query_reading_bytes": 32 * MB, "max_reading_bytes": 128 * MB, "structure_reading_bytes": 16 * MB}, 0),
     ("two structures at once", two_structures_at_once, {**MEMORY, "structure_reading_bytes": 16 * MB, "max_body_bytes": MB, "turn_wait_ms": 200}, 0),
