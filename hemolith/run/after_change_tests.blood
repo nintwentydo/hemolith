@@ -37,7 +37,7 @@ test "shortcuts: a change that leaves every row in place keeps the ones after it
             ("update Post set author = $quiet where author = $quiet", 1),
             // Nothing points at any of these by the time it goes. The second deletes two people, and one of them points at the other.
             ("insert into Person set id = NEW, name = NEW; delete from Person where id = NEW", 0),
-            ("insert into Person set id = NEW, name = NEW, boss = NEW; insert into Person set name = 'x', boss = NEW; delete from Person where id = NEW or name = 'x'", 3),
+            ("insert into Person set id = NEW, name = NEW; insert into Person set name = 'x', boss = NEW; update Person set boss = NEW where id = NEW; delete from Person where id = NEW or name = 'x'", 3),
             ("insert into Person set id = NEW, name = NEW; insert into Post set author = NEW, at = 250; delete from Post where author = NEW; delete from Person where id = NEW", 3),
             // Nothing can point at a post, so no link can be left behind.
             ("insert into Post set id = NEW, at = 1; delete from Post where id = NEW", 0),
@@ -437,9 +437,12 @@ test "shortcuts: a row that something points at is only looked for if that can h
         assert rows_looked_for("${posts_by(ada, 5)}; $look; ${posts_by(ada, 1).replace(crowd_id(500), crowd_id(600))}", .Both)? == 5
         // A walk looks up each row that it goes through, unless they're all there.
         assert rows_looked_for("${posts_by(ada, 5)}; select count(*) as n from paths(Link, 2) where start.name = 'p3'", .Both)? >= 5
-        // Once the shortcuts have ended, there's nothing left to find out. The first step looks for a town.
+        // A delete looks for itself, and nothing points at this one. So there's still something to find out, and only the first step looks for a town.
         let gone = "insert into Person set id = ${crowd_id(700)}, name = 'x', town = ${crowd_id(1)}, n = 1; delete from Person where id = ${crowd_id(700)}"
-        assert rows_looked_for("$gone; update Post set author = author where true; $look", .Both)? == 1
+        assert rows_looked_for("$gone; ${posts_by(ada, 5)}; $look", .Both)? == 1 + 5
+        // Once the shortcuts have ended, there isn't. The first two steps look for a town and an author.
+        let left = gone.replace("; delete", "; insert into Post set id = ${crowd_id(650)}, author = ${crowd_id(700)}, at = 9, score = 1, body = 'x'; delete")
+        assert rows_looked_for("$left; delete from Post where id = ${crowd_id(650)}; update Post set author = author where true; $look", .Both)? == 2
         // Going the plain way, a step after a change looks at everything anyway.
         assert rows_looked_for("${posts_by(ada, 5)}; $look", .OnlyPlainly)? == 0
         // An update that points every row at the same one looks for it once.

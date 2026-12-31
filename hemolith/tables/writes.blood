@@ -373,7 +373,10 @@ fn delete_rows(m: Here, plan: Plan, mut d: Desk, table: u32, numbers: [u64], mos
 /// A change to the structure can change the delete rules, so after one [[check_references]] looks at every row again.
 priv fn note_users(m: Here, plan: Plan, mut d: Desk, doomed: std.SecureMap<RowKey, ()>, cutoff: hemolith.run.Cutoff, mut pointed_from: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     let lost: Vec<u32> = []
-    for row in doomed.keys_view() { if !lost.contains(row.table) { lost.push(row.table) } }
+    for row in doomed.keys_view() {
+        cutoff.check()?
+        if !lost.contains(row.table) { lost.push(row.table) }
+    }
     for table in lost {
         let at = table_for(plan, table)?
         for i in plan.tables[at].users {
