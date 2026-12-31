@@ -84,6 +84,7 @@ class Shapes:
         indexes += [t.CreateIndex(0, 0, None, 0, table, 0, (field,), text=True) for table, field in (("Post", "body"), ("Person", "name"))]
         self.at_missing = "at int optional" in tables[2]
         self.body_missing = "body text optional" in tables[2]
+        self.body = "" if self.body_missing else ", body = 'cat'"      # what a new post has to have
         size = self.pick(0, 1, 2, 4, 7, 12, 12, 20)
         n = 0
 
@@ -428,7 +429,7 @@ class Shapes:
             return f"insert into Person set id = '{id}', name = {self.pick(repr('ann'), repr('p3'), repr('new'))}, n = {self.pick(1, 2, 3)}{boss}"
 
         def add_post():
-            return f"insert into Post set id = '{fresh()}', author = {who()}, at = {self.pick(1, 2, 3, 99)}, kind = 'x'{self.pick('', f', about = {who()}')}"
+            return f"insert into Post set id = '{fresh()}', author = {who()}, at = {self.pick(1, 2, 3, 99)}, kind = 'x'{self.body}{self.pick('', f', about = {who()}')}"
 
         def delete_person():
             id = self.pick(*(self.people or new), *sorted(added))      # Python orders a set differently each time it runs.
@@ -496,7 +497,7 @@ class Shapes:
             return [f"update Person set name = {self.pick(repr('ann'), repr('p3'))} where {self.pick('true', self.simple('n'))}"], back
 
         def not_yet():
-            ways = [f"insert into Post set id = '{fresh()}', author = '{late}', at = {self.pick(1, 99)}, kind = 'x'", f"update Post set {self.pick('author', 'about')} = '{late}' where {self.simple('at')}",
+            ways = [f"insert into Post set id = '{fresh()}', author = '{late}', at = {self.pick(1, 99)}, kind = 'x'{self.body}", f"update Post set {self.pick('author', 'about')} = '{late}' where {self.simple('at')}",
                     f"update Person set boss = '{late}' where {self.pick('true', self.simple('n'))}", f"update Link set {self.pick('a', 'b', 'by')} = '{late}' where {self.simple('w')}",
                     f"insert into Link set id = '{fresh()}', a = {someone()}, b = '{late}', w = 1"]
             mend = [f"insert into Person set id = '{late}', name = 'late', n = 1, boss = {self.pick('null', someone())}"]
@@ -517,7 +518,7 @@ class Shapes:
             own = let_go(id)
             if self.chance(0.2):
                 own.pop(self.rng.randrange(len(own)))
-            again = self.pick("", "", f"update Post set {self.pick('author', 'about')} = {id} where {self.simple('at')}", f"insert into Post set id = '{fresh()}', author = {id}, at = 5, kind = 'x'")
+            again = self.pick("", "", f"update Post set {self.pick('author', 'about')} = {id} where {self.simple('at')}", f"insert into Post set id = '{fresh()}', author = {id}, at = 5, kind = 'x'{self.body}")
             return ["; ".join(own + [f"delete from Person where id = {id}"])] + [again] * bool(again), let_go(id) if again or self.chance(0.5) else []
         broken, mend = [], []
         for make in self.rng.sample([lambda: twice("Link", f"update Link set {self.pick('a', 'b')} = {someone()} where {self.pick('true', self.simple('w'))}"), same_pair, same_name, not_yet, gone, gone_quietly, gone_quietly,
@@ -574,7 +575,7 @@ class Shapes:
             ways += [f"exists({self.linked('')})", f"name = {self.pick(repr('ann'), repr('bob'), repr('p2'))}"]
         steps = [f"delete from {table} where {self.rng.choice(ways)}"]
         if self.chance(0.04):
-            steps.append(f"insert into Person set id = {gone}, name = 'again'" if table == "Person" else f"insert into Post set id = {gone}, author = {self.id_of('Person')}, at = 1, kind = 'x'")
+            steps.append(f"insert into Person set id = {gone}, name = 'again'" if table == "Person" else f"insert into Post set id = {gone}, author = {self.id_of('Person')}, at = 1, kind = 'x'{self.body}")
 
         def follow(name, to):
             where = f"{to} = {gone}"
