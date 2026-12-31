@@ -828,9 +828,12 @@ def main():
             for mistake, only in CAUGHT_BY.items():
                 failures, _, _ = check(stand_in, [*STUB, "--mistake", mistake], folder, only)
                 # Only the driver has the mistake, so the client in typed.py has to come out clean.
-                good = failures and not any(f.startswith("Python") for f in failures)
+                wrong = [f for f in failures if f.startswith("Python")]
+                good = failures and not wrong
                 missed += not good
                 print(f"{'✓' if good else '✗'} {mistake}: {len(failures)} failures, such as {failures[0][:160] if failures else 'none'}", flush=True)
+                for f in wrong[:5]:
+                    print(f"    The client without the mistake failed too: {f[:400]}", flush=True)
             return 1 if missed else 0
         failures, count, unclear = check(stand_in, command, folder, options.only, options.seed)
     print("Checked: " + ", ".join(f"{n:,} {what}" for what, n in count.items()))
