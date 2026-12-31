@@ -155,8 +155,8 @@ priv fn may(asked: Asked, need: hemolith.run.Need) -> bool {
 
 /// Fails if the client has gone, and for no other reason.
 ///
-/// If the time is up or the server is stopping, `run` finds out for itself. **What it says then counts for more,** because it knows whether an
-/// earlier copy of a write could have been saved. From here it would sound as if nothing had been.
+/// If the time is up, `run` finds out for itself. **What it says then counts for more,** because it knows whether an earlier copy of a write
+/// could have been saved. From here it would sound as if nothing had been. If the server is stopping, the next `send` says so again.
 priv fn give_up_if_nobody_waits(mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
     if send(mut answer) is .Some(why) { if why.code == "client_left" { fail why } }
 }
