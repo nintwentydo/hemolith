@@ -1,8 +1,9 @@
-/// Turns: that one can be lost at any point and leave nothing behind, and that the request only pays for what the plain way did.
+/// Turns: that one can be lost at any point and leave nothing behind, and that no shortcut ever gets a request refused.
 namespace hemolith.run
 
 /// One person wrote 24 posts, each with a lower score than the one before, so keeping the lowest few takes sorting them out more than once.
-/// Some of the text is long enough to cost work by itself.
+/// Some of the text is long enough to cost work by itself. The first five people have the same last ten bits in their IDs as the towns, so a turn that
+/// follows one of those pushes the other out of [[Followed]].
 priv const TURNS_SETUP: str = "
     create table Town (name text unique, note text);
     create table Person (name text unique, town references Town inverse people, n int);
@@ -13,35 +14,19 @@ priv const TURNS_SETUP: str = "
 priv fn turns_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
     let parts: Vec<str> = [TURNS_SETUP.clone()]
     for i in 0..5u64 { parts.push("insert into Town set id = ${crowd_id(1 + i)}, name = 't$i', note = '${"$i".repeat(if i == 2 { 3_000 } else { 5 })}'") }
-    for i in 0..15u64 { parts.push("insert into Person set id = ${crowd_id(10 + i)}, name = 'p$i', town = ${crowd_id(1 + i % 5)}, n = $i") }
+    for i in 0..15u64 { parts.push("insert into Person set id = ${turns_person(i)}, name = 'p$i', town = ${crowd_id(1 + i % 5)}, n = $i") }
     for i in 0..60u64 {
         let author = if i % 5 < 2 { 3 } else { i % 15 }
-        parts.push("insert into Post set id = ${crowd_id(100 + i)}, author = ${crowd_id(10 + author)}, at = ${i * 7 % 60}, score = ${60 - i}, body = '${"${i % 10}".repeat(if i % 4 == 0 { 1_500 } else { 3 })}'")
+        parts.push("insert into Post set id = ${crowd_id(100 + i)}, author = ${turns_person(author)}, at = ${i * 7 % 60}, score = ${60 - i}, body = '${"${i % 10}".repeat(if i % 4 == 0 { 1_500 } else { 3 })}'")
     }
-    for i in 0..20u64 { parts.push("insert into Link set a = ${crowd_id(10 + i % 15)}, b = ${crowd_id(10 + i * 3 % 14)}") }
+    for i in 0..20u64 { parts.push("insert into Link set a = ${turns_person(i % 15)}, b = ${turns_person(i * 3 % 14)}") }
     store_with(std.text.join(parts, "; "))?
 }
 
-/// What came of a request: the answer, the work that the request paid for, and what shortcuts did besides. `one_choice` is whether only the
-/// statement's own loop has a choice, and the ones it can start from.
-priv struct Went { priv said: str, priv paid: u64, priv aside: u64, priv one_choice: bool }
+priv fn turns_person(i: u64) -> str { crowd_id(PLACES + 1 + i) }
 
-priv fn has_one_choice(ready: Ready) -> bool {
-    let p: view Plan = ready.plan
-    let .Read(step) = ready.steps[0] else { return false }
-    let choices: u64 = 0
-    for i in 0..p.loops.len() { if p.loops[i].way is .Lead(_) | .Each(_) { choices += 1 } }
-    let n = step.body
-    while true {
-        match p.loops[n.to_u64()].way {
-            .Lead(x) => n = x.from,
-            .Each(x) => n = x.from,
-            _ => break,
-        }
-        choices -= 1
-    }
-    choices == 0
-}
+/// What came of a request's first run, and the work it took. If it ran short, that isn't what the request says in the end. See [[ran_short]].
+priv struct Went { priv said: str, priv paid: u64 }
 
 /// Runs a request that only reads.
 priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> Went needs { std.sys.Clock, std.sys.Random } fails { Error } {
@@ -56,13 +41,12 @@ priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed
             .Ok(answer) => answer_text(answer),
             .Err(_) => if r.problem is .Some(why) { why.code() } else { "refused, and nothing says why" },
         }
-        assert !r.in_turn && r.aside == 0
-        Went { said, paid: limits.work - r.work_left, aside: limits.work - r.spare, one_choice: has_one_choice(ready) }
+        Went { said, paid: limits.work - r.work_left }
     }
 }
 
 /// Every one of these has at least one loop with a choice.
-priv const LOSING: [str; 16] = [
+priv const LOSING: [str; 17] = [
     // Two lists of the same row, where the second has to start over. The first has to stay as it was.
     "select name, list(body from Post where author = s order by at limit 2) as a, list(body from Post where author.name = 'p3' and at >= s.n order by score limit 1) as b from Person as s where n < 5 order by name",
     "select name, list(body, at from Post where author.town.name = s.name order by score limit 2 offset 1) as a, list(distinct body from Post where author.town.name = s.name order by body) as b from Town as s order by name",
@@ -76,6 +60,7 @@ priv const LOSING: [str; 16] = [
     // Small tables that are the same for every row, so they're only worked out once. One has a choice of its own.
     "select at, list(body from Post where author.name = 'p3' order by score limit 1) as same, one(Town where name = 't2').note as note from Post where author.town.name = 't1' order by at limit 4",
     "select at from Post where author.town.name = 't1' and body < one(Town where name = 't2').note and score < max(score from Post where author.name = 'p4') order by at",
+    "select at from Post where author.town.name = 't1' and body < max(body from Post where author.name = 'p4') order by at",
     // One inside another.
     "select name from Town as t where exists(people as p where exists(Post where author.name = p.name and score > 20 and author.town.name = t.name)) order by name",
     "select name, count(Post where author.town.name = t.name and exists(Post as other where other.author.name = 'p3' and other.at = score)) as n from Town as t order by name",
@@ -109,7 +94,7 @@ test "shortcuts: a turn can be lost after any amount of work, and nothing's diff
                     let now = went(store, watch, text, allowed, PLENTY)?
                     if now.said != whole.said { dbg("$text, cut off at $work, $allowed: ${now.said}, not ${whole.said}") }
                     assert now.said == whole.said
-                    if now.aside > 0 { lost += 1 }
+                    if now.paid != (if allowed is .LeadCutAt(_) { led.paid } else { whole.paid }) { lost += 1 }
                 }
                 work += 1 + work / 100
             }
@@ -148,41 +133,158 @@ test "shortcuts: a change can start over at any point, and still happens once" {
     }
 }
 
-/// So nothing that a shortcut did can get a request refused. It's never charged more than the plain way alone, all that both ways did never comes
-/// to more than twice its limit, and it needs no more memory.
-test "shortcuts: a request pays for what the plain way did, and never for more" {
+/// What a shortcut tries takes work and memory, and can push out rows that the plain way would have had. Even so, a limit that's only just enough for
+/// the plain way alone has to be enough. And a request never does more than about twice its limit.
+test "shortcuts: a limit that's enough without them is enough with them" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = turns_store()?
         defer MemoryStore.release(move store)
         let watch = new_watch()
         defer end_watch(move watch)
-        let (cheaper, dearer, alone): (u64, u64, u64) = (0, 0, 0)
+        // How many had to start over for each limit, and how many the other table is cheaper for.
+        let (work_again, memory_again, cheaper): (u64, u64, u64) = (0, 0, 0)
         for text in LOSING {
             let plain = went(store, watch, text, .OnlyPlainly, PLENTY)?
-            let led = went(store, watch, text, .OnlyByLead, PLENTY)?
-            if led.paid < plain.paid { cheaper += 1 } else { dearer += 1 }
-            for limit in [plain.paid, plain.paid + 1, plain.paid * 3 / 2, plain.paid * 2, plain.paid * 4, plain.paid * 10, 1_000_000] {
-                let before = rows_seen(watch)
-                let both = went(store, watch, text, .Both, Limits { work: limit, ..PLENTY })?
-                let read = rows_seen(watch) - before
-                if both.said != plain.said || both.paid > plain.paid { dbg("$text with $limit: ${both.said}, and paid ${both.paid}, not ${plain.paid}") }
-                // The last few rows of each turn are read before they're paid for.
-                if read > (both.paid + both.aside) * 5 / 4 + 600 { dbg("$text with $limit read $read rows, and only ${both.paid} and ${both.aside} are counted") }
-                assert both.said == plain.said && both.paid <= plain.paid && both.aside <= limit
-                assert read <= (both.paid + both.aside) * 5 / 4 + 600
+            let paid = plain.paid
+            let led = went(store, watch, text, .OnlyByLead, PLENTY)?.paid
+            if led < paid { cheaper += 1 }
+            for work in [paid, paid + 1, paid * 5 / 4, paid * 3 / 2, paid * 2, paid * 4, paid * 10, 1_000_000] {
+                let limits = Limits { work, ..PLENTY }
+                for allowed in [Allowed.Both, .LeadCutAt(work / 3), .LeadCutAt(work - 1), .LeadCutAt(work), .PlainCutAt(work / 2)] {
+                    let (said, read) = going(store, watch, text, allowed, limits)
+                    if said != plain.said || read > work * 5 / 2 + 600 { dbg("$text with $work, $allowed, read $read rows: $said, not ${plain.said}") }
+                    // The last few rows of each turn are read before they're paid for.
+                    assert said == plain.said && read <= work * 5 / 2 + 600
+                    if went(store, watch, text, allowed, limits)?.said == "work_limit" { work_again += 1 }
+                }
             }
-            // The same goes for memory once a turn is lost. A loop that a shortcut won keeps its buffers for the next row, and those do count.
-            if !plain.one_choice { continue }
-            alone += 1
+            // With less than that, it's refused or it says the same.
+            for work in [paid - 1, paid * 3 / 4, paid / 2, paid / 8, 0] {
+                let (said, read) = going(store, watch, text, .Both, Limits { work, ..PLENTY })
+                if said != plain.said && said != "work_limit" { dbg("$text with $work: $said, not ${plain.said}") }
+                assert (said == plain.said || said == "work_limit") && read <= work * 5 / 2 + 600
+            }
             let memory = enough_plainly(store, watch, text, 64_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
-            for allowed in [Allowed.Both, .LeadCutAt(led.paid / 3), .LeadCutAt(led.paid * 2 / 3), .LeadCutAt(led.paid * 9 / 10)] {
-                let now = went(store, watch, text, allowed, Limits { memory, ..PLENTY })?
-                if now.said != plain.said { dbg("$text with $memory bytes, $allowed: ${now.said}, not ${plain.said}") }
-                assert now.said == plain.said
+            for limits in [Limits { memory, ..PLENTY }, Limits { memory: memory * 5 / 4, ..PLENTY }] {
+                for allowed in [Allowed.Both, .LeadCutAt(led / 3), .LeadCutAt(led * 2 / 3), .LeadCutAt(led * 9 / 10), .LeadCutAt(led - 1), .LeadCutAt(led), .PlainCutAt(paid / 2), .PlainCutAt(paid - 1)] {
+                    let (said, _) = going(store, watch, text, allowed, limits)
+                    if said != plain.said { dbg("$text with ${limits.memory} bytes, $allowed: $said, not ${plain.said}") }
+                    assert said == plain.said
+                    if went(store, watch, text, allowed, limits)?.said == "memory_limit" { memory_again += 1 }
+                }
             }
         }
         // Otherwise this proves nothing.
-        if cheaper < 4 || dearer < 2 || alone < 6 { dbg("$cheaper are cheaper from the other table and $dearer aren't. $alone have one choice.") }
-        assert cheaper >= 4 && dearer >= 2 && alone >= 6
+        if work_again < 50 || memory_again < 3 || cheaper < 4 { dbg("$work_again ran out of work first, and $memory_again ran out of memory. The other table is cheaper for $cheaper.") }
+        assert work_again >= 50 && memory_again >= 3 && cheaper >= 4
+    }
+}
+
+/// How a change goes in a database of its own, and every row that's saved afterwards.
+priv fn changed_with(text: str, allowed: Allowed, work: u64) -> (str, u64) needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = turns_store()?
+    defer MemoryStore.release(move store)
+    let watch = new_watch()
+    defer end_watch(move watch)
+    let said = refused_code(try change_in(store, watch, text, allowed, work))
+    ("$said ${saved_rows(store, ["Post", "Link"])?}", calls_of(watch, .Begin))
+}
+
+priv fn change_in(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, work: u64) -> Done needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = check(request, text, known, Params.new(), 0, anything)?
+        ready.allowed = allowed
+        change(ready, Limits { work, ..PLENTY }) { move done => .Some(move done) }?
+    }
+}
+
+/// Sends one write twice with the same ID, and gives both replies. The first way it tries is cut off after `cut`.
+priv fn send_twice(store: MemoryStore, watch: TablesWatch, text: str, cut: u64, limits: [u64]) -> Vec<str> needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    let said: Vec<str> = []
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = check(request, text, known, Params.new(), 0, anything)?
+        ready.allowed = .LeadCutAt(cut)
+        for work in limits {
+            let bytes = change_once(ready, Limits { work, ..PLENTY }, .None, test_key(1, 1)) { result => std.bytes.of_str(refused_code(result)) }?
+            said.push(std.text.from_utf8_lossy(bytes))
+        }
+    }
+    said
+}
+
+/// The least work that's enough for a change that goes the plain way.
+priv fn enough_to_change(text: str) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let (low, high) = (0u64, 4_096u64)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if changed_with(text, .OnlyPlainly, middle)?.0.starts_with("work_limit") { low = middle } else { high = middle }
+    }
+    high
+}
+
+/// The first run can have changed some rows by the time it runs short. All of that has to be undone before the second one.
+test "shortcuts: a change that runs short starts over, and still happens once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let again: u64 = 0
+        for text in [
+            "update Post set score = score + 1 where author.town.name = 't3'",
+            "update Post set score = score + 1 where author.name >= 'p'; delete from Post where at > 30",
+            "delete from Post where author.town.name = 't3'; insert into Post set id = ${crowd_id(999)}, author = ${turns_person(2)}, at = 99, score = 1, body = 'new'",
+        ] {
+            let work = enough_to_change(text)?
+            let (whole, once) = changed_with(text, .OnlyPlainly, work)?
+            let (short, _) = changed_with(text, .OnlyPlainly, work - 1)?
+            if once != 1 || !whole.starts_with("changed ") || !short.starts_with("work_limit ") { dbg("$text with $work started $once times: $whole, and with one less $short") }
+            assert once == 1 && whole.starts_with("changed ") && short.starts_with("work_limit ")
+            for allowed in [Allowed.Both, .LeadCutAt(5), .LeadCutAt(work / 2), .LeadCutAt(work - 1), .PlainCutAt(work / 3)] {
+                let (now, times) = changed_with(text, allowed, work)?
+                if now != whole { dbg("$text with $work, $allowed, $times times: $now, not $whole") }
+                assert now == whole && times <= 2
+                if times == 2 { again += 1 }
+                // When it's refused after all, nothing has changed.
+                let (less, _) = changed_with(text, allowed, work / 4)?
+                if less != whole && less != short { dbg("$text with ${work / 4}, $allowed: $less, not $short") }
+                assert less == whole || less == short
+            }
+        }
+        if again < 6 { dbg("Only $again of them started over") }
+        assert again >= 6
+    }
+}
+
+/// The same for a write that has an ID. Whatever it says in the end is what goes on record, and not what the first run said.
+test "shortcuts: a write with an ID that runs short starts over before its reply is kept" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The other table leads to every post, so it's a waste of work.
+        let text = "update Post set score = score + 1 where author.name >= 'p'; delete from Post where at > 30"
+        let work = enough_to_change(text)?
+        let (whole, _) = changed_with(text, .OnlyPlainly, work)?
+        let again: u64 = 0
+        for cut in [5u64, work / 8, work / 4, work / 2, work - 1] {
+            for limit in [work, work - 1] {
+                let store = turns_store()?
+                defer MemoryStore.release(move store)
+                let before = saved_rows(store, ["Post", "Link"])?
+                let watch = new_watch()
+                defer end_watch(move watch)
+                let said = send_twice(store, watch, text, cut, [limit, 1_000_000])?
+                let after = saved_rows(store, ["Post", "Link"])?
+                if said[0] == "work_limit" { assert limit < work && after == before } else { assert "${said[0]} $after" == whole }
+                // The second copy of it gets the same reply, though its limit would have been enough.
+                assert said[1] == said[0]
+                // Once for each copy, and once more if the first one started over.
+                let starts = calls_of(watch, .Begin)
+                assert starts == 2 || starts == 3
+                if starts == 3 { again += 1 }
+            }
+        }
+        if again < 4 { dbg("Only $again of them started over") }
+        assert again >= 4
     }
 }
