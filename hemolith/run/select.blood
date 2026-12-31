@@ -251,8 +251,8 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
         if !s.group.is_empty() {
             row.clear()
             let found: (u64, bool) = (0, false)
+            let before = mark(r)
             if picked && picks.has_group { found = place_picked(mut r, mut seen, mut picks, mut row)? } else {
-                let before = mark(r)
                 if (try loose_all(p, mut r, s.group, mut row)) is .Err(_) {
                     why = .Some(hold_back(mut r, before)?)
                     continue
