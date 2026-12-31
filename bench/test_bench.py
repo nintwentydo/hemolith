@@ -609,6 +609,36 @@ class Failures(unittest.TestCase):
         self.assertEqual(glob.glob(os.path.join(self.dir, "small", "failed-*")), [])
         self.assertNotIn("FAILED", self.said.getvalue())
 
+    def test_being_told_to_stop_twice_at_once_still_stops_once(self):
+        # systemd tells the whole group and `timeout` passes it on, so the second can come in the middle of the first, or of the clearing up
+        program = """if True:
+            import os, signal, threading, time
+            import bench
+
+            class Flag(threading.Event):
+                def set(self):
+                    with self._cond:  # where a second signal has to wait for ever
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        time.sleep(0.01)
+                        self._flag = True
+
+            bench.STOPPING = Flag()
+            signal.signal(signal.SIGTERM, bench.told_to_stop)
+            try:
+                try:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    time.sleep(10)
+                finally:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    time.sleep(0.01)
+                    print("cleared up")
+            except bench.Stopped as e:
+                print(e, bench.STOPPING.is_set())
+            os.execvp("sh", ["sh", "-c", "kill -TERM $$; echo a command that ignores it"])
+            """
+        got = subprocess.run([sys.executable, "-u", "-c", program], cwd=os.path.dirname(os.path.abspath(bench.__file__)), capture_output=True, text=True, timeout=20)
+        self.assertEqual(got.stdout, "cleared up\ntold to stop by SIGTERM True\n", got.stderr)
+
     def test_a_database_that_is_not_loaded_is_not_tried(self):
         b = self.bench()
         b.mark("load", b.spec["databases"][1])

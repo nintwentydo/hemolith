@@ -66,6 +66,15 @@ class Stopped(BaseException):
     """Somebody told this run to stop. It isn't a failure of any database, so nothing may take it for one."""
 
 
+def told_to_stop(number, _):
+    """Stop once, however often we're told. systemd and `timeout` can both tell us at the same moment.
+
+    A second signal in the middle of this would wait for ever for the lock inside STOPPING, and later it would cut off the clearing up."""
+    signal.signal(number, lambda *_: None)  # and not SIG_IGN, because every command we start would ignore it too
+    STOPPING.set()
+    raise Stopped(f"told to stop by {signal.Signals(number).name}")  # so containers are stopped on the way out
+
+
 class Trouble(SystemExit):
     """A step failed. `kind` says how, in words that go in the results."""
 
@@ -2537,10 +2546,6 @@ def main():
     p.add_argument("--workers", type=int, default=8, help="processes the oracle may use")
     p.add_argument("--again", action="store_true", help="repeat a step that's already done")
     a = p.parse_args()
-
-    def told_to_stop(number, _):
-        STOPPING.set()
-        raise Stopped(f"told to stop by {signal.Signals(number).name}")  # so containers are stopped on the way out
 
     signal.signal(signal.SIGTERM, told_to_stop)
     if a.step == "compare":
