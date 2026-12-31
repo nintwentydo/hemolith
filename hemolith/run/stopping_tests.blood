@@ -210,7 +210,7 @@ priv fn check_stoppable(known: view Structure, request: hemolith.query.Request, 
 }
 
 /// Sends a write with an ID that's stopped at one tick and out of time at another.
-priv fn write_stoppable(store: MemoryStore, text: str, key: WriteKey, ticks: view std.sync.Atomic<u64>, stop: view std.sync.Atomic<bool>, stop_at: u64, until: u64) -> str needs { std.sys.Clock, std.sys.Random } {
+priv fn write_stoppable(store: MemoryStore, text: str, key: WriteKey, ticks: view std.sync.Atomic<u64>, stop: view std.sync.Atomic<bool>, stop_at: u64, until: u64) -> str needs { std.sys.Random } {
     let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
     let known = Structure.unknown()
     let q = Question { request, text, params: Params.new(), now: 0, limits: Limits { until: .Some(until), ..PLENTY }, stop: .Some(stop) }
