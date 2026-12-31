@@ -1032,6 +1032,47 @@ def few_files(server, ann):
             time.sleep(0.05)
 
 
+def files_for_every_connection(server, ann):
+    """Every connection takes a file, and so does everything that watches it. Either there's room for all of them, or the
+    server says so and doesn't start. These connections never log in, and most of them never send anything."""
+    most, limit = 300, 870
+    try:
+        small = Server(server.program, before=["prlimit", f"--nofile={limit}"], connections=most).__enter__()
+    except SystemExit as e:
+        expect("open files" in str(e), f"it said {e}")
+        return
+    try:
+        held = [connect(small.port) for _ in range(most)]
+        time.sleep(1)
+        used = len(os.listdir(f"/proc/{small.process.pid}/fd"))
+        for s in held:
+            send(s, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        up, until = 0, time.monotonic() + 8
+        for s in held:
+            s.settimeout(max(0.01, until - time.monotonic()))
+            try:
+                up += s.recv(4096).startswith(b"HTTP/1.1 200 ")
+            except OSError:
+                pass
+            s.close()
+        expect(up == most, f"it started with room for {limit} open files and {most} connections, had {used} open, and {most - up} connections got no answer")
+    finally:
+        small.__exit__()
+
+
+def table_stays_as_long(server, ann):
+    """Linux makes its table of open files longer when it's full, and that can stop accepting for seconds. So start-up has to
+    make it long enough for every connection."""
+    with Server(server.program, connections=350) as full:
+        room = full.longest_file_table()
+        held = [connect(full.port) for _ in range(350)]
+        time.sleep(1.5)
+        after = full.longest_file_table()
+        for s in held:
+            s.close()
+    expect(after == room, f"room for {room} open files became {after} with 350 connections that sent nothing")
+
+
 def says_it_has_no_files(server, ann):
     """With no open files left, the log says why nobody can connect, but not once for each connection. It's
     also in there once they can again."""
@@ -1444,6 +1485,8 @@ SLOW_ATTACKS = [
     ("bodies cost what is counted", bodies_cost_what_is_counted, {"max_structure_body_bytes": 8 * MB, "max_bodies_bytes": 80 * MB, "request_time_ms": 20_000}, 0),
     ("every way out gives memory back", leaving_gives_memory_back, {**MEMORY, "structure_reading_bytes": 16 * MB}, 0),
     ("too many open files", few_files, {}, 0),
+    ("files for every connection", files_for_every_connection, {}, 0),
+    ("the table of open files stays as long", table_stays_as_long, {}, 0),
     ("no open files left", says_it_has_no_files, {}, 0),
     ("every file is closed again", files_are_closed, {"piped": True, "idle_time_ms": 60_000}, 0),
     ("every thread starts first", every_thread_starts_first, {"before": ["taskset", "-c", "2,3"]}, 0),

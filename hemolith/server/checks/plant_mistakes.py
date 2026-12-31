@@ -262,7 +262,7 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
     ("trouble that comes and goes fills the log", S + "upkeep.blood",
      " || now.saturating_sub(t.failed_at) < t.calm_ns", "", ("blood", "hemolith/server/upkeep_tests.blood")),
     ("a connection's files aren't all counted", S + "server.blood",
-     "let wanted = 3 * settings", "let wanted = 2 * settings", attack("too many open files")),
+     "let wanted = 3 * settings", "let wanted = 2 * settings", attack("the table of open files stays as long")),
     # Stopping
     # Who may do what, looked at once
     ("a dropped table's permissions still count", A,
