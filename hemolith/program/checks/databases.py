@@ -293,19 +293,23 @@ def names_used_again(program):
             t.start()
         started, g = time.monotonic(), 0
         # On a disk that's very busy, one database can take several seconds.
-        while time.monotonic() < started + 15 or (g < 10 and time.monotonic() < started + 150):
-            g += 1
-            admin.manage("create_database", database="shop")
-            admin.ask("create table Order (number int)", database="shop")
-            admin.ask("insert into Order set number = $g", {"g": g}, database="shop")
-            if g % 2 == 0:
-                admin.manage("grant", role="reader", permissions=[{"allow": "read", "database": "shop", "table": "Order"}])
-            time.sleep(0.02)
-            check(admin.value("select number from Order", database="shop") == g, f"database {g} has something else in it")
-            admin.manage("remove_database", database="shop")
-        done.set()
-        for t in threads:
-            t.join(30)
+        try:
+            while time.monotonic() < started + 15 or (g < 10 and time.monotonic() < started + 150):
+                g += 1
+                admin.manage("create_database", database="shop")
+                admin.ask("create table Order (number int)", database="shop")
+                admin.ask("insert into Order set number = $g", {"g": g}, database="shop")
+                if g % 2 == 0:
+                    admin.manage("grant", role="reader", permissions=[{"allow": "read", "database": "shop", "table": "Order"}])
+                time.sleep(0.02)
+                check(admin.value("select number from Order", database="shop") == g, f"database {g} has something else in it")
+                admin.manage("remove_database", database="shop")
+        except Refused as e:
+            check(False, f"the admin was refused something in database {g}: {e}")
+        finally:
+            done.set()
+            for t in threads:
+                t.join(30)
         print(f"  {g} databases had the same name, one after the other. {dict(sorted(counts.items(), key=str))}")
         check(len(seen) >= 3, f"cat only ever read {seen}, so this tested nothing")
         cat.close()
@@ -433,8 +437,11 @@ def stuck_log(program):
                 break
             time.sleep(0.2)
         started = time.monotonic()
-        check(server.stop() == 0, "it didn't stop cleanly")
-        check(time.monotonic() - started < 15, "stopping waited for the log")
+        try:
+            check(server.stop() == 0, "it didn't stop cleanly")
+            check(time.monotonic() - started < 15, "stopping waited for the log")
+        except subprocess.TimeoutExpired:
+            check(False, "it doesn't stop while nobody reads its log")
         os.close(server.pipe)
 
 
