@@ -580,9 +580,9 @@ class Bench:
         by = kept.get("read_by") or [((kept.get("result") or {}).get("program") or {}).get("id")]
         if made["id"] in by:
             return True
-        say(f"{self.size}, {db['name']}: another build of the server loaded this, so we ask this one a question about it")
+        say(f"{self.size}, {db['name']}: another build of the server loaded this, so this one has to answer a question and add up every row")
         try:
-            why = self.one_question(db)
+            why = self.whats_different(db)
         except (Exception, SystemExit) as e:
             # A server that refuses another format may not start at all. One that can't start with nothing in it either is broken, and could load nothing.
             t, broken = trouble_of(e), self.why_not_even_empty(db)
@@ -590,6 +590,8 @@ class Bench:
                 say(f"{self.size}, {db['name']}: this server doesn't work here at all, so what's loaded stays as it is. With nothing in it, it {broken.kind}. {broken.why}")
                 return True
             why = f"it {t.kind}. {t.why}. With nothing in it, it does start"
+        else:
+            say(f"{self.size}, {db['name']}: " + ("something differs" if why else "every table has the same rows and the same sums"))
         if why:
             say(f"{self.size}, {db['name']}: this server can't use what's loaded, so it has to be loaded again: {why}")
             return False
@@ -610,17 +612,19 @@ class Bench:
         finally:
             self.remove(data)
 
-    def one_question(self, db):
-        """Ask the shortest question we have an answer for. Returns what's wrong with the answer, if anything is."""
+    def whats_different(self, db):
+        """Ask the shortest question we have an answer for, then count and add up everything. Returns what's wrong, if anything is."""
         data, out = self.fresh(db, f"check-{os.getpid()}"), os.path.join(self.home, db["name"], f"out-{os.getpid()}")
         try:
-            with self.server(db, data, self.args.quiet_cores):
+            with self.server(db, data, self.args.work_cores):
                 asked = self.within(db, "ask", self.driver_command(db, "ask", "-out", out, "-clients", "1", "-workloads", "products_by_category", data=data),
                                     stderr=subprocess.PIPE)
+                if asked.returncode == 0:
+                    return self.wrong_rows(json.loads(self.drive(db, "totals", data=data, cores=self.args.work_cores)))
         finally:
             self.remove(data)
             self.remove(out)
-        return None if asked.returncode == 0 else (asked.stdout.strip().splitlines() + asked.stderr.strip().splitlines() or ["it said nothing"])[0].strip()[:300]
+        return (asked.stdout.strip().splitlines() + asked.stderr.strip().splitlines() or ["it said nothing"])[0].strip()[:300]
 
     def load_one(self, db):
         began = time.time()
@@ -638,16 +642,20 @@ class Bench:
             with self.server_for_loading(db, data):
                 said = self.drive(db, "load", "-csv", self.csv, "-disk", self.disk, cores=self.args.work_cores)
                 got = json.loads(self.drive(db, "totals", cores=self.args.work_cores))
-        want = read_json(os.path.join(self.pool, "totals.json"))
-        if got != want:
-            off = {k: got.get(k, 0) - want.get(k, 0) for k in sorted({*got, *want}) if got.get(k, 0) != want.get(k, 0)}
-            raise Trouble("has the wrong rows", f"totals after loading are off by {off}")
+        if wrong := self.wrong_rows(got):
+            raise Trouble("has the wrong rows", wrong)
         size = folder_size(data)
         logs = sum(folder_size(found) for p in db.get("log_dirs") or [] for found in glob.glob(os.path.join(glob.escape(data), p)))
         took = time.time() - began
         say(f"{db['name']}: loaded in {took:.0f} s, {size / 1e9:.2f} GB, of which {logs / 1e9:.2f} GB is its log. Totals agree with the CSV")
         found = json.loads(said) if (said or "").strip() else {}  # some say when the server stopped answering for a while
         self.mark("load", db, result={"seconds": round(took), "bytes": size, "log_bytes": logs, "totals": got, "program": self.program_made(db)} | found)
+
+    def wrong_rows(self, got):
+        """What's off, if every table's rows and sums aren't exactly what the CSV files say."""
+        want = read_json(os.path.join(self.pool, "totals.json"))
+        off = {k: got.get(k, 0) - want.get(k, 0) for k in sorted({*got, *want}) if got.get(k, 0) != want.get(k, 0)}
+        return f"totals are off by {off}" if off else None
 
     def prepare(self, db, data):
         """What a new folder needs before its server can start. Loading isn't timed, so it may use more memory and cores than the measurements do."""
@@ -932,6 +940,8 @@ class Bench:
                     continue
                 self.failed("time", r.db, r.trouble, r.workloads[0])
                 bad.add(name)
+            if getattr(self.args, "page_often", False):  # timing takes hours, and what's done has to be of use whenever it's stopped
+                self.report()
 
         for n, turn in enumerate(turns, 1):
             say(f"{self.size}: turn {n} of {len(turns)}: " + "; ".join(f"{db['name']}: {', '.join(ws)}" for db, ws in turn))
@@ -1239,10 +1249,13 @@ def do_all(args, sizes, timing=True):
             beat.now = f"part {n} of {len(plan)}: {size}, {step}"
             say(f"=== {beat.now}")
             # The stand-ins answer from memory, so the size makes no difference to them.
-            mine = argparse.Namespace(**vars(args) | {"db": args.db if step != "time" or size == sizes[0] else real_databases(args)})
+            mine = argparse.Namespace(**vars(args) | {"page_often": True, "db": args.db if step != "time" or size == sizes[0] else real_databases(args)})
             bench = Bench(argparse.Namespace(**vars(mine) | {"size": size}))
             try:
                 do(mine, step, size, bool(args.db or args.workloads) if step == "time" else None)
+            except Stopped:
+                do(args, "report", sizes[0])
+                raise
             except (Exception, SystemExit) as e:
                 if not isinstance(e, SomeFailed):  # those are written down already, one for each database
                     bench.failed(step, None, e)

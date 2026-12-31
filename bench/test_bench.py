@@ -619,31 +619,31 @@ class Failures(unittest.TestCase):
         b.load_one = lambda db: loaded.append(db["name"]) or b.mark("load", db, result={"program": {"id": "new"}})
 
         def answer(what):
-            def one_question(db):
+            def whats_different(db):
                 asked.append(db["name"])
                 if isinstance(what, BaseException):
                     raise what
                 return what
-            return one_question
+            return whats_different
 
         b.mark("load", db, result={"program": {"id": "old"}})
-        b.one_question = answer(bench.Trouble("never started", "exit code 1"))
+        b.whats_different = answer(bench.Trouble("never started", "exit code 1"))
         b.why_not_even_empty = lambda db: bench.Trouble("never started", "exit code 2")  # it can't load anything either, so don't lose what's there
         b.load()
         self.assertEqual((loaded, asked), ([], ["a"]))
-        b.one_question = answer(None)
+        b.whats_different = answer(None)
         b.load()
         self.assertEqual((loaded, asked), ([], ["a", "a"]))
         b.load()
         self.assertEqual(asked, ["a", "a"])  # it could read them, and that's been noted
         b.mark("load", db, result={"program": {"id": "old"}})
-        b.one_question = answer("other_format_version")
+        b.whats_different = answer("other_format_version")
         b.load()
         self.assertEqual((loaded, asked), (["a"], ["a"] * 3))
         b.load()
         self.assertEqual((loaded, asked), (["a"], ["a"] * 3))
         b.mark("load", db, result={"program": {"id": "old"}})
-        b.one_question = answer(bench.Trouble("never started", "this file is in format 1"))  # it won't start with these files, but it does with none
+        b.whats_different = answer(bench.Trouble("never started", "this file is in format 1"))  # it won't start with these files, but it does with none
         b.why_not_even_empty = lambda db: None
         b.load()
         self.assertEqual((loaded, asked), (["a"] * 2, ["a"] * 4))
@@ -750,6 +750,36 @@ class Failures(unittest.TestCase):
         self.assertEqual(state["failed"], ["small, gen", "large, check"])
         self.assertTrue(state["finished"])
         self.assertEqual(self.failure("gen")["why"], "OSError: no space left")
+
+    def test_the_page_is_up_to_date_whenever_a_run_is_stopped(self):
+        b, pages = self.loaded(self.bench(no_lock=True, db="a,b", page_often=True)), []
+        self.runs(b, {})
+        turns = len(b.turns(b.databases()))
+        b.report = lambda: pages.append(len(glob.glob(os.path.join(self.dir, "small", "time-*.json"))))
+        b.time()
+        self.assertGreater(turns, 1)
+        self.assertEqual(len(pages), turns)
+        self.assertEqual(pages, sorted(set(pages)))  # each one had something new to show
+
+        done = []
+
+        def do(args, step, size, part=None):
+            done.append(step)
+            if step == "check":
+                raise bench.Stopped("told to stop")
+
+        with unittest.mock.patch.object(bench, "do", do), unittest.mock.patch.object(bench, "estimate", lambda *_: ""), \
+                unittest.mock.patch.object(bench, "room_on_disk", lambda *_: ""), unittest.mock.patch.object(bench.Bench, "spec", b.spec):
+            self.assertRaises(bench.Stopped, bench.do_all, b.args, ["small"])
+        self.assertEqual(done[-2:], ["check", "report"])
+        self.assertIsNone(bench.read_json(os.path.join(self.dir, "all.json"))["finished"])
+
+    def test_rows_that_are_off_are_named(self):
+        b = self.bench()
+        os.makedirs(b.pool, exist_ok=True)
+        bench.write_json(os.path.join(b.pool, "totals.json"), {"orders": 5, "likes": 7, "posts": 2})
+        self.assertIsNone(b.wrong_rows({"orders": 5, "likes": 7, "posts": 2}))
+        self.assertEqual(b.wrong_rows({"orders": 4, "likes": 7}), "totals are off by {'orders': -1, 'posts': -2}")
 
     def test_preparing_is_everything_but_timing(self):
         def steps(timing):

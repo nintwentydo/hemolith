@@ -33,7 +33,8 @@ skipped, so an interrupted run picks up where it stopped. A step runs again if s
 the preset or Hemolith's server, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
 
 **A new Hemolith server doesn't load its data again.** It's checked and timed again, but with the files that an older one loaded, and the results say
-which build that was. `load` asks a new server one question first. If it can't use the files, because their format has changed, they're loaded again.
+which build that was. `load` first has a new server answer a question, and count and add up every row. If it can't use the files, because their
+format has changed, or a sum is off, they're loaded again.
 A server that doesn't start even with nothing in it is broken, so then the files stay.
 
 **To see that everything works,** `all --size tiny --preset try` does every step in minutes. Its page starts by saying that nobody should
