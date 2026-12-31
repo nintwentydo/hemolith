@@ -184,6 +184,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     }
     let again: Vec<u32> = []
     let unsaid: Vec<Unsaid> = []
+    let renames = [i for i in 0..a.changes.len() if a.changes[i] is .RenameTable { .. } | .RenameField { .. }]
     for i in 0..steps.len() {
         let step: view hemolith.schema.Step = steps[i]
         might_name(mut c, step.table)
@@ -195,7 +196,10 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
             },
             .LosesData => {
                 if step.change < a.agreed.len() && !a.agreed[step.change] {
-                    unsaid.push(Unsaid { table: step.table, what: lost_thing(a.changes[step.change]), at: a.places[step.change] })
+                    let fields = if q.everything.table(step.table) is .Some(was) { was.fields.len() } else { 0 }
+                    take_effort(mut c, renames.len() + fields / NAMES_PER_EFFORT, a.places[step.change])?
+                    let field = saved_field(q.everything, a, renames, step.change, step.table)
+                    unsaid.push(Unsaid { table: step.table, field, what: lost_thing(a.changes[step.change]), at: a.places[step.change] })
                 }
             },
             .BuildIndex { .. } | .BuildUnique { .. } | .NeedsNoRows | .Rewrite { .. } => {},
@@ -330,6 +334,25 @@ priv fn lost_thing(change: hemolith.schema.Change) -> str {
         .DropField { table, field } => "what's in $table.$field",
         _ => "data",
     }
+}
+
+/// The field that a change drops, as it is before any of the changes. `.None` if it drops a whole table. `renames` says
+/// which changes give a table or a field another name.
+priv fn saved_field(s: hemolith.schema.Schema, a: Asking, renames: [u64], change: u64, table: u32) -> Option<SavedField> {
+    let .DropField { table: owner, field } = a.changes[change] else { return .None }
+    let (t, f): (str, str) = (owner.clone(), field.clone())
+    for i in 0..renames.len() {
+        let at = renames[renames.len() - 1 - i]
+        if at >= change { continue }
+        match a.changes[at] {
+            .RenameTable { table: from, to } if to == t => t = from.clone(),
+            .RenameField { table: from, field: name, to } if from == t && to == f => f = name.clone(),
+            _ => {},
+        }
+    }
+    let was = s.table(table)?
+    let saved = was.field_named(f)?
+    .Some(SavedField { slot: saved.slot, older_have: !saved.before.is_missing() })
 }
 
 priv fn add(mut a: Asking, move change: hemolith.schema.Change, at: hemolith.query.Span) {

@@ -122,7 +122,7 @@ def main():
     source = "".join(p.read_text() for p in (WORKSPACE / "hemolith/client").glob("*.blood") if not p.name.endswith("_tests.blood"))
     table = re.search(r"### Codes\n.*?((?:^\|[^\n]*\n)+)", PAGE, re.S | re.M)[1]
     named = set(re.findall(r"^\| `(\w+)`", table, re.M))
-    used = set(re.findall(r'(?:refuse|trouble)\("(\w+)"', source)) | {"bad_answer"}
+    used = set(re.findall(r'(?:refuse\(|trouble\(|Error\.new\(\.BadRequest, |UNKNOWN_REFUSAL: str = )"(\w+)"', source)) | {"bad_answer"}
     if named != used:
         problems.append(f"only one of the page and the code has these codes: {sorted(named ^ used)}")
     servers = set(re.findall(r"^\| \d+ \| `(\w+)`", (WORKSPACE / "hemolith/wire/README.md").read_text(), re.M))
