@@ -26,6 +26,7 @@ FOR_READING = """    // It sees everything through its own write.
 """
 COVER_KEPT = "    if !d.common.is_empty() { if d.common[0].maker.newest() is .Some(id) { cover_id(m, mut d, id)? } }\n"
 TOO_FAR_AHEAD = "    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }\n"
+BLAME = "    job.blame.lookup(why)\n"
 CLOSED = """    w.earlier.append_copy(w.changed.keys())
     w.changed.clear()
 """
@@ -40,7 +41,7 @@ MISTAKES = [
     ("settle doesn't wait", SAVING, (LAYER, "fail refused(\"must_undo\", 0) }; settle_all(here, mut d[0])? }", "fail refused(\"must_undo\", 0) } }")),
     ("a changed structure is reported before it's safe", SAVING, (LAYER, BEGIN_WAITS, "            d.unsure.push_linear(w.give_up(m.s.inner, ()))\n            fail why\n")),
     ("a changed structure is reported even if it's lost", SAVING, (LAYER, BEGIN_WAITS, "            wait_quietly(m.s.inner, w.give_up(m.s.inner, ()))\n            fail why\n")),
-    ("a save that worked is reported as an error if something it waited for failed", SAVING, (FINISH, "    forget_waits(m, mut d)\n}", "    d.is_unsettled = true\n    settle_all(m, mut d)?\n}")),
+    ("a save that worked is reported as an error if something it waited for failed", SAVING, (FINISH, "    forget_waits(m, mut d)\n    //", "    d.is_unsettled = true\n    settle_all(m, mut d)?\n    //")),
     ("what writes share comes back after the next one has begun", SAVING,
      (FINISH, "    give_common(m, mut d)\n    let done = try w.finish(m.s.inner, now, record, room)\n", "    let done = try w.finish(m.s.inner, now, record, room)\n    give_common(m, mut d)\n")),
 
@@ -161,9 +162,20 @@ MISTAKES = [
     ("a structure that was undone leaves its number for the next one", ROWS, (STRUCTURE, "std.num.max(d.common[0].structures, plan.number) + 1", "plan.number + 1")),
     ("a structure number from another opening is fine", ROWS, (LAYER, "    if structure.opened != m.s.db.opened || structure.number != number {", "    if structure.number != number {")),
     ("a request can go on with an old structure", ROWS, (LAYER, "    if structure.opened != m.s.db.opened || structure.number != number {", "    if structure.opened != m.s.db.opened {")),
-    ("a dropped index leaves its tree", ROWS, (STRUCTURE, "    let trees = [old.indexes[i].tree for i in unmatched(old, new)]\n", "    let trees: Vec<u64> = []\n")),
+    ("a dropped index leaves its tree", ROWS, (STRUCTURE, "    let drop = [old.indexes[i].tree for i in unmatched(old, new) if !kept.contains(old.indexes[i].tree)]\n", "    let drop: Vec<u64> = []\n")),
     ("a dropped table leaves its used IDs", ROWS, (STRUCTURE, "for tree in [rows_tree(t.number), ids_tree(t.number), used_tree(t.number)]", "for tree in [rows_tree(t.number), ids_tree(t.number)]")),
-    ("a change that needs every row goes ahead", ROWS, (STRUCTURE, "        if rows > 0 { fail refused(\"change_needs_every_row\", number.to_u64()) }\n", "        let _ = rows\n")),
+    ("the first step that asks for anything is to blame", ROWS,
+     ("rebuild.blood", BLAME, "    if !job.blame.contains(why) { return .None }\n    let lowest: Option<u64> = .None\n"
+      "    for x in job.blame.keys_view() { let step = job.blame.lookup(x); if lowest is .None || (step ?? 0) < (lowest ?? 0) { lowest = step } }\n    lowest\n")),
+    ("everything that's wrong with a field is counted together", ROWS,
+     ("rebuild.blood", "let key = (slot, steps[i].change)", "let key = (slot, steps[i].change * 0)")),
+    ("any change that took a choice is to blame for every choice", ROWS,
+     ("rebuild.blood", BLAME, "    if !(v is .Enum(_)) { return job.blame.lookup(why) }\n"
+      "    for x in job.blame.keys_view() { if x is .Choice { slot: own, .. } && own == slot { return job.blame.lookup(x) } }\n    .None\n")),
+    ("any change that took a table is to blame for every table", ROWS,
+     ("rebuild.blood", BLAME, "    if !(v is .Reference(_)) { return job.blame.lookup(why) }\n"
+      "    for x in job.blame.keys_view() { if x is .Target { slot: own, .. } && own == slot { return job.blame.lookup(x) } }\n    .None\n")),
+    ("rows aren't gone through for a new structure", ROWS, (STRUCTURE, "    let is_slow = rebuild(mut w, s, old, new, steps, sorting, cutoff)?\n", "    let is_slow = false\n    let _ = (sorting.bytes, cutoff.until)\n")),
     ("a change that needs an empty table goes ahead", ROWS, (STRUCTURE, "        if rows > 0 { fail .NotEmpty { step: i } }\n", "        let _ = rows\n")),
     ("nobody notices that a table's ends changed", ROWS, (STRUCTURE, "Points { on_delete: y.on_delete, ..x } == y", "x.several == y.several")),
 

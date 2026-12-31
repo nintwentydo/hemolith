@@ -148,6 +148,9 @@ priv fn read_failed(mut r: Runner, e: ReadError) -> Stop {
 
 @cold
 priv fn storage_error(e: ReadError) -> Error {
+    if e.code == "disk_full" {
+        return refusal(.Storage(e.code.clone()), .None, "The disk is full, so nothing was changed. You can still delete rows, or drop a table or an index, in a request that doesn't add anything.")
+    }
     let more = if e.detail.is_empty() { "" } else { " ${e.detail}" }
     refusal(.Storage(e.code.clone()), .None, "The storage couldn't do it: ${e.code} at ${e.at}.$more")
 }

@@ -21,6 +21,8 @@ ON_PURPOSE = {
     "write_id_reused", "write_expired", "bad_write_id",
     # Nothing stops a question.
     "stopped",
+    # A limit on work that only Hemolith has. A client gets `work_limit` for it.
+    "too_much_work",
     # Logins. The questions run as someone who can do everything.
     "missing_permission",
     # Something's broken, or the caller did the steps in the wrong order.

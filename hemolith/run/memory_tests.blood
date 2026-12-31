@@ -366,10 +366,10 @@ test "every kind of work on saved rows" {
         assert rows_text(store, "T")? == ["1 size=tiny price=3 to=1 stock=7", "2 size=l price=- to=- stock=7"]
         let refusals: Vec<(hemolith.schema.Change, str)> = [
             (.AddField { table: "T", field: hemolith.schema.NewField { name: "must", kind: .Int } }, "NotEmpty 0"),
-            (.SetOptional { table: "T", field: "price", optional: false }, "DoesNotFit 2"),
-            (.SetType { table: "T", field: "to", kind: .Reference(["U"]) }, "DoesNotFit 1"),
-            (.DropChoice { of: .On { table: "T", field: "size" }, choice: "l" }, "DoesNotFit 2"),
-            (.AddUnique { table: "T", unique: hemolith.schema.NewUnique { fields: ["stock"] } }, "UniqueClash 1 2"),
+            (.SetOptional { table: "T", field: "price", optional: false }, "DoesNotFit 1: 2"),
+            (.SetType { table: "T", field: "to", kind: .Reference(["U"]) }, "DoesNotFit 1: 1"),
+            (.DropChoice { of: .On { table: "T", field: "size" }, choice: "l" }, "DoesNotFit 1: 2"),
+            (.AddUnique { table: "T", unique: hemolith.schema.NewUnique { fields: ["stock"] } }, "SavedRowsClash 1: 2 repeats 1"),
         ]
         for i in 0..refusals.len() { assert refusal_of(store, refusals[i].0)? == refusals[i].1 }
         assert rows_text(store, "T")? == ["1 size=tiny price=3 to=1 stock=7", "2 size=l price=- to=- stock=7"]
@@ -392,8 +392,8 @@ priv fn refusal_of(store: MemoryStore, change: hemolith.schema.Change) -> str ne
     match (try set_up(store, applied)) {
         .Ok(_) => "it worked",
         .Err(.NotEmpty { step }) => "NotEmpty $step",
-        .Err(.DoesNotFit { id, .. }) => "DoesNotFit ${id.lo & 0xff}",
-        .Err(.UniqueClash { ids, .. }) => "UniqueClash ${ids.0.lo & 0xff} ${ids.1.lo & 0xff}",
+        .Err(.DoesNotFit { rows, .. }) => "DoesNotFit ${rows.count}: ${std.text.join(["${id.lo & 0xff}" for id in rows.first], " ")}",
+        .Err(.SavedRowsClash { count, first, .. }) => "SavedRowsClash $count: ${std.text.join(["${c.repeat.lo & 0xff} repeats ${c.lowest.lo & 0xff}" for c in first], " ")}",
         .Err(e) => "$e",
     }
 }
