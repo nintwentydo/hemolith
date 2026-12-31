@@ -130,7 +130,11 @@ func run(command string, args []string) error {
 	case "wait":
 		var err error
 		for end := time.Now().Add(time.Duration(*seconds) * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
-			if _, err = d.Settings(ctx); err == nil {
+			// A server that hangs can take the connection and then say nothing.
+			probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, err = d.Settings(probe)
+			cancel()
+			if err == nil {
 				return nil
 			}
 		}
@@ -423,11 +427,14 @@ func askEverything(ctx context.Context, d DB, pool, out, only string, clients in
 	wrongTotal := 0
 	want := func(w string) bool { return only == "" || strings.Contains(","+only+",", ","+w+",") }
 	report := func(w string, n, wrong int, first string, took time.Duration, err error) error {
+		wrongTotal += wrong // also when a later question failed: a wrong answer says something about the whole database
 		if err != nil {
+			if wrong > 0 {
+				fmt.Printf("  %-22s %d wrong before it failed %s\n", w, wrong, first)
+			}
 			return fmt.Errorf("%s: %w", w, err)
 		}
 		fmt.Printf("  %-22s %6d asked, %d wrong, %.1f s %s\n", w, n, wrong, took.Seconds(), first)
-		wrongTotal += wrong
 		return nil
 	}
 	type step struct {
@@ -599,12 +606,12 @@ func askPool[R interface{ question(string) []any }](cs []Client, rows []R, out, 
 				for j := int(next.Add(1)) - 1; j < len(block); j = int(next.Add(1)) - 1 {
 					a, bad, err := ask(c, block[j])
 					heard.came()
-					if err != nil || bad != "" {
+					if err != nil || bad != "" { // with an error there's no answer that could be wrong
 						mu.Lock()
 						if err != nil && firstErr == nil {
 							firstErr = fmt.Errorf("question %d: %w", from+j+1, err)
 						}
-						if bad != "" {
+						if err == nil && bad != "" {
 							if wrong++; first == "" {
 								first = bad
 							}
@@ -621,7 +628,7 @@ func askPool[R interface{ question(string) []any }](cs []Client, rows []R, out, 
 		}
 		wg.Wait()
 		if firstErr != nil {
-			return fail(firstErr)
+			return 0, wrong, first, 0, firstErr
 		}
 		for _, l := range lines {
 			file.Write(l) // Flush reports any error

@@ -14,7 +14,6 @@ import contextlib
 import glob
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -120,9 +119,18 @@ def command_for(kind, args, number, healthy=False):
     return [sys.executable, os.path.abspath(__file__), "--one", "none" if healthy else kind, "--work", args.work, "--", *c]
 
 
-def containers(port_shift):
-    names = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True).stdout.split()
-    return [n for n in names if re.search(rf"-{port_shift}(-|$)", n)]
+def containers(home):
+    """Every container that uses this folder. Each one that a run starts does, and not all of their names say whose they are."""
+    for _ in range(10):
+        ids = subprocess.run(["docker", "ps", "-aq"], capture_output=True, text=True, check=True).stdout.split()
+        looked = subprocess.run(["docker", "inspect", "-f", "{{.Name}}{{range .Mounts}}\t{{.Source}}{{end}}", *ids], capture_output=True, text=True) if ids else None
+        if looked is None:
+            return []
+        if looked.returncode == 0:
+            found = [line.split("\t") for line in looked.stdout.splitlines()]
+            return [name.lstrip("/") for name, *mounts in found if any((m + os.sep).startswith(home + os.sep) for m in mounts)]
+        time.sleep(0.2)  # somebody else's was removed in between
+    raise SystemExit(f"Docker couldn't say what's there, so this shows nothing: {looked.stderr[-300:]}")
 
 
 def programs(home):
@@ -164,7 +172,7 @@ def look(kind, args, number):
     step, workload, words = KINDS[kind]
 
     def nothing_left(when):
-        for what, left in (("containers", containers(args.port_shift + 100 * number)), ("programs", programs(home))):
+        for what, left in (("containers", containers(home)), ("programs", programs(home))):
             expect(not left, f"left these {what} {when}: {[x[:200] for x in left]}")
 
     for program, wait in EARLY if kind == "told-while-starting" else ():
@@ -263,6 +271,7 @@ def main():
         except bench.Stopped:
             sys.exit(1)
         return
+    a.work = os.path.realpath(a.work)  # what's left behind is found by this path
     bench.Bench.spec_workloads = json.loads(bench.capture([os.path.join(a.base, "bin", "driver"), "spec"]))["workloads"]
     os.makedirs(a.work, exist_ok=True)
     room, failed = threading.Semaphore(a.at_once), []
