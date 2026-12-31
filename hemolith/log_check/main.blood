@@ -9,6 +9,9 @@ priv const PAGE: u64 = 4096
 /// The database that the log belongs to: the bytes from 1 to 16, in order.
 priv const DATABASE: std.Uuid = std.Uuid { hi: 0x0102_0304_0506_0708, lo: 0x090a_0b0c_0d0e_0f10 }
 
+/// A block has 88 bytes of its own, and a record 20.
+priv const FILLS_A_BLOCK: u64 = 4096 - 88 - 20
+
 priv fn stir(n: u64) -> u64 {
     let x = (n % 2147483647 * 48271 + 11) % 2147483647
     (x * 48271 + 11) % 2147483647
@@ -18,7 +21,7 @@ priv fn stir(n: u64) -> u64 {
 priv fn made_up(run: u64, number: u64) -> (i64, std.bytes.Bytes) {
     let pick = stir(run * 1000003 + number)
     let size = if pick % 400 == 0 { 1_000_000 + stir(pick) % 3_000_000 } else {
-        match pick % 16 { 0 => 1, 1 => 3996, 2 => 3997, 3 => 1 + pick % 60_000, _ => 1 + pick % 600 }
+        match pick % 16 { 0 => 1, 1 => FILLS_A_BLOCK, 2 => FILLS_A_BLOCK + 1, 3 => 1 + pick % 60_000, _ => 1 + pick % 600 }
     }
     let unit = Vec.with_capacity<u8>(251)
     for i in 0u64..251 { unit.push(((pick + i * (pick / 256 % 256) + i * i) % 256).to_u8()) }

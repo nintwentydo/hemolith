@@ -268,6 +268,63 @@ test "folders: once a removal has got as far as the data file, a log that was us
     } }
 }
 
+/// A file that's there, on a part of the disk that can't be read any more. `at` is where it's open, or -1.
+priv layer BadSector(name: str, at: std.sync.Atomic<i64>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let file = std.sys.Fs.open(path, how)?
+        let number = file.borrow().raw_fd().to_i64()
+        if path == name { at.store(number, .Relaxed) } else if at.load(.Relaxed) == number { at.store(-1, .Relaxed) }
+        file
+    }
+    fn read_at(fd: std.os.Fd, from: u64, n: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if fd.borrow().raw_fd().to_i64() == at.load(.Relaxed) { fail std.sys.io(.Other { code: std.os.EIO }, "read") }
+        std.sys.Fs.read_at(fd, from, n, mut into)?
+    }
+    ..
+}
+
+/// What's wrong with a log.
+@derive(Copy, Eq, Show)
+priv enum Wrong { Byte(u64), CutTo(u64), Denied, Unreadable }
+
+// So "nothing in it" means that no byte says otherwise. As soon as there's one, only this database's ID lets the server delete it.
+test "folders: a log that can't say whose it is stays, unless there's nothing in it at all" {
+    // The first record starts at byte 88. Before that are the checksum, "HLOG" and the ID, from byte 64 on. The second one is whether a log
+    // of this database can still say that it is.
+    let cases: Vec<(Wrong, bool)> = [
+        (.Byte(0), true), (.Byte(4), false), (.Byte(64), false), (.Byte(79), false), (.Byte(88), true), (.Byte(89), true),
+        (.CutTo(1), false), (.CutTo(60), false), (.CutTo(87), false), (.CutTo(88), true), (.CutTo(100), true), (.CutTo(5000), true),
+        (.Denied, false), (.Unreadable, false),
+    ]
+    let path = "/server/databases/1/log1"
+    for (wrong, can_say) in cases { for is_own in [false, true] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, NewEachTime(std.sync.Atomic.new(0u64)) } {
+            let _ = never_finished("/server", .AllFiles, [])?
+            let log = std.sys.Fs.read("/server/users/log1")?
+            assert log.len() > 8192 && log[0] != 0
+            if is_own { let data = std.sys.Fs.read("/server/databases/1/data")?; for i in 0u64..16 { log[64 + i] = data[16 + i] } }
+            if wrong is .Byte(i) { log[i] ^= 0xFF }
+            if wrong is .CutTo(n) { log.truncate(n) }
+            std.sys.Fs.write(path, log)?
+            match wrong {
+                .Denied => provide { Private(path) } { clear_up("/server")? },
+                .Unreadable => provide { BadSector(path, std.sync.Atomic.new(-1i64)) } { clear_up("/server")? },
+                _ => clear_up("/server")?,
+            }
+            let stays = !(is_own && can_say)
+            if std.sys.Fs.exists(path)? != stays { let _ = dbg((wrong, is_own)); assert false }
+            if stays { let same = std.sys.Fs.read(path)? == log; assert same } else { assert folders_in("/server")?.is_empty() }
+        }
+    } }
+}
+
+/// Starts the server, which then deletes what it can.
+priv fn clear_up(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
+    let e = open(folder, small())?
+    defer e.close()
+    e.finish_removals()
+}
+
 test "folders: a file that only starts with nothing isn't taken for the server's" {
     for blank in [512u64, 4096, 1 << 20, (1 << 20) + 5] {
         provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {

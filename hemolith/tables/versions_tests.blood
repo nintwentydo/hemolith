@@ -7,6 +7,45 @@ test "versions: how a structure, a record and the settings are saved goes with t
     assert (hemolith.pages.FORMAT, hemolith.schema.FORMAT, FORMAT, VERSION) == (3, 2, 1, 1)
 }
 
+/// The number of the last opening, which the store keeps among its own bytes in the newest root.
+priv fn opening_in_root(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, hemolith.pages.Error } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let slots = hemolith.pages.read_slots(file, hemolith.pages.Layout { gap: 1 })?
+    let .Some(newest) = hemolith.pages.newest_slot(slots) else { return 0 }
+    let .Valid { root } = slots[newest] else { return 0 }
+    std.bytes.load_u64_le(root.extra, 20)
+}
+
+/// Gives these 8 bytes over and over, as if this were another program each time it has others.
+priv layer Always(eight: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = []
+        while out.len() < n { out.push_u64_le(eight) }
+        out.truncate(n)
+        out
+    }
+}
+
+/// Two copies of a database can only be told apart by this, and whoever opens one can forget to give it. So it has to be random then, and not
+/// only another one than this program had before.
+test "versions: an opening that got no number has a random one" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed } {
+        provide { std.sys.Random.Fixed } { create("/db", small())? }
+        let seen: Vec<u64> = []
+        for eight in [0u64, 0, 0x5555_5555_5555_5555, 0xAAAA_AAAA_AAAA_AAAA] {
+            provide { Always(eight) } { open("/db", small())?.close() }
+            let n = opening_in_root("/db/data")?
+            assert (n ^ eight) >> 40 == 0 && !seen.contains(n)
+            seen.push(n)
+        }
+        let given = small()
+        given.store.log.opening = .Some(7)
+        provide { Always(1) } { open("/db", given)?.close() }
+        assert opening_in_root("/db/data")? == 7
+    }
+}
+
 /// What a version can have saved in another way.
 @derive(Copy, Eq, Show)
 priv enum SavedPart { Settings, Structure, LogRecord }

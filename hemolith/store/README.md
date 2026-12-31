@@ -100,7 +100,7 @@ Opening makes each change in the log again in a write of its own, as it was the 
 | A structure change leaves a mark in the log | It isn't in the log itself, so an older root would bring the database back without it. If both copies of its root are damaged, the mark makes opening refuse |
 | The root has the sizes of both log files | The log can't tell when the end of a file is missing |
 | The root has the number of a save that was certainly on the disk: the first after each tidy-up, and the last when the database is closed | If a log file has been wiped, what's left looks just like a new one. This way, opening knows that something's gone |
-| Each opening has a random number, in the root and in every block of the log | Two copies of a database have the same ID, and their logs can fit each other. This way, opening knows that they're mixed up |
+| Each opening has a random number, in the root and in every block of the log | Two copies of a database have the same ID, and their logs can fit each other. This way, opening knows that they're mixed up. Whoever opens a store has to give it, in `options.log.opening` |
 | A load makes sure of its room before it takes any, and nobody else can count on that room | A tidy-up that's running needs a few pages as well, and two loads in one write mustn't share the last ones |
 
 ### Which slot a root goes in
@@ -219,4 +219,5 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 - **If the program is killed, and then the log is wiped from some save right to its end, that looks just like a power cut.** Opening doesn't notice that those saves are gone. The note that `upkeep` leaves doesn't help, because it goes too. It does help when only the last save is damaged and the rest is left. After a clean stop, opening notices both. Closing this gap would take one more flush of the data file each time things go quiet.
 - **The same goes for an older copy of only `log0` and `log1`,** if the program was killed, and the copy is from after the last tidy-up and the last opening. An older one is noticed, and so is any after a clean stop. So copy the whole folder or nothing.
 - **It can't tell if `data` itself is pieced together from two copies,** as when somebody copies it while a server uses it. Each page says whether it's damaged, and not which copy it's from.
+- **Nor can it tell the logs of two copies apart if a whole computer was copied while the server ran,** memory and all, as a virtual machine can be. Both have the same numbers for their openings until each server has started again.
 - The data file never gets shorter.

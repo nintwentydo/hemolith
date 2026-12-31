@@ -146,8 +146,11 @@ test "memory: what was in it leaves no trace in the files" {
     let files: Vec<Vec<Vec<u8>>> = []
     for rubbish in [false, true] {
         provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
-            create("/db", small())?
-            let db = open<Error>("/db", small(), again)?
+            let options = small()
+            // Otherwise each opening writes a number of its own in the files.
+            options.log.opening = .Some(7)
+            create("/db", options)?
+            let db = open<Error>("/db", options, again)?
             defer db.close()
             let s = db.open_session()?
             defer s.close()

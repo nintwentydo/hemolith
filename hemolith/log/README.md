@@ -47,7 +47,8 @@ log.close()
 `log0` or `log1` there, and says whose it is.
 
 **Give `options.opening` a new random number each time.** Two copies of a database have the same ID, and that number is what tells their
-logs apart. It goes in the mark and in every block. If they differ, `open` refuses, and it never takes that for the end of the log.
+logs apart. It goes in the mark and in every block. If they differ, `open` refuses, and it never takes that for the end of the log. Without
+one, it only differs from every other that this program has made. So two programs that each opened a copy could have logs that fit each other.
 
 `write_root` stands for the store's own code, and it has to do two things before it returns:
 

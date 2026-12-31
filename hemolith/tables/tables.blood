@@ -199,11 +199,22 @@ priv fn open_store(folder: str, options: Options) -> hemolith.store.Store needs 
     }
 }
 
+/// With a number for this opening, unless the caller gave one. Without it, two programs that each opened a copy of the same database could
+/// have logs that fit each other. See [[hemolith.log.Options.opening]].
+priv fn numbered(options: Options) -> Options needs { std.sys.Random } fails { Error } {
+    let o = options.clone()
+    if o.store.log.opening is .Some(_) { return o }
+    let b = std.sys.Random.bytes(8) catch { _ => fail Error.NoRandomness }
+    // A test's random numbers can be fixed, and even then every opening needs one of its own.
+    o.store.log.opening = .Some(std.bytes.load_u64_le(b, 0) ^ std.sync.next_unique_id())
+    o
+}
+
 /// Opens the database in `folder`. Everything that was ever said to be saved is there.
 pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     let map_key = std.crypto.SipKey.random() catch { _ => fail Error.NoRandomness }
     let opened = std.Uuid.v4() catch { _ => fail Error.NoRandomness }
-    let store = open_store(folder, options)?
+    let store = open_store(folder, numbered(options)?)?
     errdefer store.close()
     let known = read_known(store)?
     let maker = Maker.starting_after(known.ids) catch { e => fail read_error(e) }
