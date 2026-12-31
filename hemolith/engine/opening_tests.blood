@@ -1,0 +1,50 @@
+/// What a disk that fails for a moment does to opening a database.
+namespace hemolith.engine
+
+/// Files in memory, with one read that fails the way a loose cable does. The first read is 1.
+priv layer OneBadRead(count: std.sync.Atomic<u64>, fails_at: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if count.fetch_add(1, .Relaxed) + 1 == fails_at { fail std.sys.io(.Other { code: 5 }, "read") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+/// Opens and closes a database. Gives the error if it can't be opened.
+priv fn open_once(options: hemolith.tables.Options) -> Option<hemolith.tables.Error> needs { std.sys.Fs, std.sys.Random } {
+    match move (try hemolith.tables.open("/db", options)) {
+        .Ok(db) => { db.close(); .None },
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn open_with_bad_read(options: hemolith.tables.Options, count: std.sync.Atomic<u64>, fails_at: u64) -> Option<hemolith.tables.Error> needs { std.sys.Fs, std.sys.Random } {
+    provide { OneBadRead(count, fails_at) } { open_once(options) }
+}
+
+test "opening: a read that fails once is always worth another try" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let options = hemolith.tables.Options { store: hemolith.store.Options {
+            cache_bytes: 4_194_304, sessions: 8, write_bytes: 2_097_152, step: 65_536, kept_back: 32_768, log_limit: 262_144,
+            log: hemolith.log.Options { first_size: 65_536, step: 32_768, kept_back: 8192, pending_limit: 65_536 },
+        } }
+        hemolith.tables.create("/db", options)?
+        let given_up: Vec<str> = []
+        for n in 1u64..200 {
+            let count = std.sync.Atomic.new(0u64)
+            let why = open_with_bad_read(options, count, n)
+            if why is .Some(e) { if !can_pass(e) { given_up.push("read $n: $e") } }
+            // Nothing is wrong with the files, so the next try always works.
+            assert open_once(options) == .None
+            if count.load(.Relaxed) < n { break }
+        }
+        if !given_up.is_empty() { let _ = dbg(std.text.join(given_up, "; ")) }
+        assert given_up.is_empty()
+    }
+}
+
+/// The server's own small database goes by this one.
+test "opening: a page that the disk wouldn't read is worth another try" {
+    assert can_store_pass(hemolith.store.Error.Disk { kind: .Other { code: 5 } })
+    assert can_store_pass(hemolith.store.Error.Page { error: hemolith.pages.Error.Disk { page: 1, kind: .Other { code: 5 } } })
+}
