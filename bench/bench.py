@@ -71,6 +71,10 @@ class Trouble(SystemExit):
         self.kind, self.why = kind, why
 
 
+class CantAddUp(Trouble):
+    """A server answers questions about its data, but couldn't add up all of it."""
+
+
 class SomeFailed(SystemExit):
     """One or more databases failed a step. Each has been written down already, and the others are done."""
 
@@ -583,6 +587,11 @@ class Bench:
         say(f"{self.size}, {db['name']}: another build of the server loaded this, so this one has to answer a question and add up every row")
         try:
             why = self.whats_different(db)
+        except CantAddUp as e:
+            # Loading it again would end with the same sums. So this goes on the page, and checking every answer comes next.
+            say(f"{self.size}, {db['name']}: this server can use what's loaded, but it couldn't add up every row. {e.why}")
+            write_json(self.done("load", db["name"]), kept | {"result": (kept.get("result") or {}) | {"not_added_up": self.without_paths(e.why)}})
+            return True
         except (Exception, SystemExit) as e:
             # A server that refuses another format may not start at all. One that can't start with nothing in it either is broken, and could load nothing.
             t, broken = trouble_of(e), self.why_not_even_empty(db)
@@ -595,7 +604,8 @@ class Bench:
         if why:
             say(f"{self.size}, {db['name']}: this server can't use what's loaded, so it has to be loaded again: {why}")
             return False
-        write_json(self.done("load", db["name"]), kept | {"read_by": [*filter(None, by), made["id"]]})
+        result = {k: v for k, v in (kept.get("result") or {}).items() if k != "not_added_up"}
+        write_json(self.done("load", db["name"]), kept | {"read_by": [*filter(None, by), made["id"]], "result": result | {"added_up_by": made}})
         return True
 
     def why_not_even_empty(self, db):
@@ -620,7 +630,11 @@ class Bench:
                 asked = self.within(db, "ask", self.driver_command(db, "ask", "-out", out, "-clients", "1", "-workloads", "products_by_category", data=data),
                                     stderr=subprocess.PIPE)
                 if asked.returncode == 0:
-                    return self.wrong_rows(json.loads(self.drive(db, "totals", data=data, cores=self.args.work_cores)))
+                    try:
+                        return self.wrong_rows(json.loads(self.drive(db, "totals", data=data, cores=self.args.work_cores)))
+                    except (Exception, SystemExit) as e:
+                        t = trouble_of(e)
+                        raise CantAddUp(t.kind, f"It {t.kind}. {t.why}") from e
         finally:
             self.remove(data)
             self.remove(out)
@@ -2033,7 +2047,10 @@ def render(folder, spec, now):
         if loads:
             out += ["| Loaded size | GB | of which log | Load time |", "| --- | ---: | ---: | ---: |"]
             out += [f"| {n} | {v['bytes'] / 1e9:.2f} | {v['log_bytes'] / 1e9:.2f} | {v['seconds']} s |" for n, v in loads.items()] + [""]
-            out += [f"{n} was loaded by {program_words(v['program'])}." for n, v in loads.items() if v.get("program")] + [""]
+            out += [f"{n} was loaded by {program_words(v['program'])}."
+                    + (f" {program_words(v['added_up_by']).capitalize()} added up every row again, and got the same." if v.get("added_up_by") else "")
+                    + (f" **A later build couldn't add up every row:** {v['not_added_up']}" if v.get("not_added_up") else "")
+                    for n, v in loads.items() if v.get("program")] + [""]
         raw_checks = {os.path.basename(p)[6:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "check-*.json")))}
         checks = {n: c["answers_checked"] for n, c in raw_checks.items()}
         if checks:

@@ -671,6 +671,17 @@ class Failures(unittest.TestCase):
         b.why_not_even_empty = lambda db: None
         b.load()
         self.assertEqual((loaded, asked), (["a"] * 2, ["a"] * 4))
+        # One that answers, but can't add everything up, couldn't do it after loading again either.
+        b.mark("load", db, result={"program": {"id": "old", "commit": "c" * 40}, "seconds": 5, "bytes": 1, "log_bytes": 0})
+        b.whats_different = answer(bench.CantAddUp("failed", "It failed. exit code 1"))
+        b.load()
+        self.assertEqual(loaded, ["a"] * 2)
+        found = bench.read_json(os.path.join(self.dir, "small", "load-a.json"))
+        self.assertEqual((found["not_added_up"], found["seconds"]), ("It failed. exit code 1", 5))
+        b.whats_different = answer(None)  # it isn't settled, so the next run tries again
+        b.load()
+        found = bench.read_json(os.path.join(self.dir, "small", "load-a.json"))
+        self.assertEqual((loaded, "not_added_up" in found, found["added_up_by"]["id"]), (["a"] * 2, False, "new"))
 
     def test_a_whole_run_has_its_folder_to_itself(self):
         one = bench.claim(self.dir, False)
@@ -884,6 +895,13 @@ class Page(unittest.TestCase):
     def page(self):
         now = {db: {"image": "i", "loading": "l", "settings": "s", "client": "c"} for db in "ab"}
         return bench.render(self.dir, self.spec, now)
+
+    def test_the_page_says_who_added_up_the_rows(self):
+        loaded = {"seconds": 9, "bytes": 1, "log_bytes": 0, "program": self.program("a", "one")}
+        bench.write_json(self.path("small", "load-a.json"), loaded | {"added_up_by": self.program("a", "two") | {"commit": "d" * 40}})
+        self.assertIn("a was loaded by commit cccccccccccc (file one). Commit dddddddddddd (file two) added up every row again, and got the same.", self.page())
+        bench.write_json(self.path("small", "load-a.json"), loaded | {"not_added_up": "It failed. exit code 1"})
+        self.assertIn("**A later build couldn't add up every row:** It failed. exit code 1", self.page())
 
     def test_stops_are_on_the_page(self):
         self.assertNotIn("Stops:", self.page())
