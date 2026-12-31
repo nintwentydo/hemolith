@@ -21,6 +21,7 @@ Blood is new and unstable, and we know that. Do the best work possible with it, 
 - Hemolith is a database for anyone. If only one app needs something, it goes in that app.
 - Access is plain users and roles. Hemolith controls what a login can do. Which person can see which row is up to the app.
 - It's built for everyday app reads and writes and for following links. Analytical queries should work, but we don't tune for them.
+- Leave the front `README.md` alone unless George asks for a change to it. Anything new about using Hemolith goes in `docs/`.
 
 ## Communication and conduct
 Write in plain language (ISO 24495-1:2023). Main point first, short sentences, familiar words, easy-to-find structure, technical choices explained concretely, and no detail George doesn't need. Use Australian spelling.

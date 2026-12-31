@@ -1,8 +1,8 @@
 # These are about how conformance_target.py sends {"table": …, "id": …}, so they're here and not in conformance/.
-# Where a row fits, it means that row. Anywhere else it's JSON that happens to have those two names.
+# Set into a JSON field, it's only JSON. Everywhere else it means that row.
 
 === The same object is a row in one field and JSON in another
-why: about names a post or a photo, so $what is the photo h1 there. kept holds JSON, so $what stays JSON there. Pin 2 then has the photo, and pin 1 still has the post.
+why: about names a post or a photo, so $what is the photo h1 there. kept holds JSON, so $what stays JSON there. Pin 2 then has the photo, and pin 1 still has the post, until the last request puts $what in both of its fields at once.
 --- schema
 create table Post (title text);
 create table Photo (title text);
@@ -38,11 +38,18 @@ select n from Pin where about = $what or not (n < 5 and $what != about.id) order
 --- ask
 select n, $what as said from Pin order by n
 --- params
-{"what": {"id": "x", "table": "Photo"}}
+{"what": {"id": "@h1", "table": "Photo"}}
 --- answer
-{"n": "int", "said": "json"}
-[1, {"id": "x", "table": "Photo"}]
-[2, {"id": "x", "table": "Photo"}]
+{"n": "int", "said": "table_and_id"}
+[1, {"table": "Photo", "id": "@h1"}]
+[2, {"table": "Photo", "id": "@h1"}]
+--- ask
+update Pin set about = $what, kept = $what where n = 1
+--- params
+{"what": {"table": "Photo", "id": "@h1"}}
+--- changed 1
+--- after
+~ i1 {"about": {"table": "Photo", "id": "@h1"}, "kept": {"table": "Photo", "id": "@h1"}}
 
 === A row and JSON can go in with one request
 why: Both parameters are the same object. The first goes into a reference, and the second into JSON.

@@ -681,6 +681,95 @@ def read_answer(text):
     return Whole(answer.columns, rows if answer.columns is not None else None, answer.changed)
 
 
+# --- Users, roles and databases ------------------------------------------------------------------------
+
+
+# What comes back from each action, apart from `complete`. A password only does if none was sent.
+GIVES = {
+    "create_user": "password", "replace_password": "password", "remove_user": "removed", "give_role": None, "take_role": None,
+    "allow_handing_out": None, "stop_handing_out": "taken_from", "create_role": None, "remove_role": None, "grant": None,
+    "revoke": "still_allowed_by", "create_database": None, "remove_database": None,
+    "list_users": "users", "list_roles": "roles", "list_databases": "databases",
+}
+WIRE = Path(__file__).resolve().parents[2] / "wire" / "README.md"
+# The page has a table of every code. Any other one could be anything, even a password that was sent back.
+CODES = set(re.findall(r"^\| [45]\d\d \| `([a-z0-9_]+)` \|", WIRE.read_text(), re.M))
+# These go away by themselves.
+SOON = set(re.findall(r"^\| [45]\d\d \| `([a-z0-9_]+)` \|.*\| soon \|$", WIRE.read_text(), re.M))
+# With these, sending it again tells nothing, so nobody knows. The page marks them "look first".
+LOOK_FIRST = set(re.findall(r"^\| [45]\d\d \| `([a-z0-9_]+)` \|.*\| look first \|$", WIRE.read_text(), re.M))
+
+
+def is_name(value):
+    return isinstance(value, str) and 1 <= len(value.encode()) <= 128
+
+
+def are_names(value):
+    return isinstance(value, list) and all(map(is_name, value)) and len(set(value)) == len(value)
+
+
+def is_permission(value):
+    if not isinstance(value, dict) or not isinstance(value.get("allow"), str):
+        return False
+    parts, allows = set(value) - {"allow"}, value["allow"]
+    good = {"structure": [{"database"}], "export": [{"database"}, {"all_databases"}]}.get(allows, [{"database", "table"}, {"database", "all_tables"}])
+    return (allows in ("read", "add", "change", "delete", "structure", "export") and parts in good
+            and all(value[p] is True if p.startswith("all_") else is_name(value[p]) for p in parts))
+
+
+def is_user(value):
+    if not isinstance(value, dict) or not set(value) <= {"name", "kind", "roles", "hands_out", "made_by"}:
+        return False
+    return (is_name(value.get("name")) and value.get("kind") in ("ordinary", "manager", "admin") and are_names(value.get("roles"))
+            and ("hands_out" in value) == (value["kind"] == "manager") and are_names(value.get("hands_out", [])) and is_name(value.get("made_by", "x")))
+
+
+def is_role(value):
+    return isinstance(value, dict) and set(value) <= {"name", "permissions"} and is_name(value.get("name")) and is_permissions(value.get("permissions", []))
+
+
+def is_permissions(value):
+    return isinstance(value, list) and all(map(is_permission, value))
+
+
+def fits(field, value, asked):
+    """Whether this can be what came back from that request."""
+    if field == "password":
+        return isinstance(value, str) and re.fullmatch("[!-~]{20,1024}", value) is not None
+    if field == "removed":
+        return are_names(value) and asked["user"] in value
+    if field == "still_allowed_by":
+        return is_permissions(value)
+    if field in ("users", "roles"):
+        return isinstance(value, list) and all(map(is_user if field == "users" else is_role, value)) and are_names([v["name"] for v in value])
+    return are_names(value)     # taken_from and databases
+
+
+class Managed:
+    """What came back from /manage. Nothing in it is repeated in an error, because it could be a password."""
+
+    columns, changed = [], 0        # It's never the answer to a query.
+
+    def __init__(self, pieces, asked, any_password=False):
+        scanner, self.found, whole = Scanner(pieces), {}, False
+        wanted = None if "password" in asked and GIVES[asked["action"]] == "password" else GIVES[asked["action"]]
+        for name in scanner.members():
+            if whole:
+                raise Bad("something comes after complete")
+            if name == "complete":
+                scanner.word("true")
+                whole = True
+            elif name in GIVES.values() or name == "error":
+                self.found[name] = json.loads(scanner.skip())
+            else:
+                scanner.skip()      # A later version may say more.
+        scanner.end()
+        if not whole:
+            raise Bad("it never says that it's complete")
+        if list(self.found) != ([wanted] if wanted else []) or wanted and not fits(wanted, self.found[wanted], asked) and not (wanted == "password" and any_password):
+            raise Bad("it's the answer to something else")
+
+
 # --- HTTP --------------------------------------------------------------------------------------------
 
 
@@ -834,6 +923,7 @@ class Typed(small.Client):
     checks_change = True
     listens_as_it_sends = True
     watches_time = True
+    trusts_500 = any_password = keeps_for_changes = False
 
     def __init__(self, port, name, password, timeout=15, host="127.0.0.1", database="shop"):
         super().__init__(port, name, password, timeout)
@@ -849,6 +939,12 @@ class Typed(small.Client):
         with self.start(body, path, until, writes) as answer:
             rows = list(answer)
         return Whole(answer.columns, rows if answer.columns is not None else None, answer.changed)
+
+    def manage(self, action, **fields):
+        """What came back from /manage, without its `complete`. A change is only ever sent once.
+
+        After Unsure, nobody knows whether a change happened, and there's nothing to ask about it with. Look at the lists."""
+        return Managing(self, {"action": action, **fields}, time.monotonic() + self.timeout).answer.found
 
     def open(self, query, parameters=None, **more):
         """An answer to go through a row at a time. The rows count for nothing unless the loop ends by itself."""
@@ -928,11 +1024,14 @@ class Reading:
         if status != 200:
             raise self.refusal(status, headers, text)
         try:
-            answer = Answer(text, self.client.checks_http_end)
+            answer = self.read(text)
         except RowsThenError as e:
             raise Refused(status, e.error) from None
         self.columns = answer.columns
         return answer
+
+    def read(self, text):
+        return Answer(text, self.client.checks_http_end)
 
     def refusal(self, status, headers, text):
         scanner = Scanner(text)
@@ -977,6 +1076,38 @@ class Reading:
     def __exit__(self, *_):
         if not self.clean:
             self.connection.close()
+
+
+MAYBE = "The change may or may not have happened, and only the lists can tell"
+
+
+class Managing(Reading):
+    """One try at a request to manage something. A change can't be asked about afterwards, so it's stricter than a write."""
+
+    def __init__(self, client, asked, until):
+        self.asked, self.is_list = asked, asked["action"].startswith("list_")
+        if not self.is_list and client.open_now is not None and not client.keeps_for_changes:
+            # The server may be closing it just now, and then nobody would know whether it had the change.
+            client.open_now.close()
+            client.open_now = None
+        try:
+            super().__init__(client, json.dumps(asked).encode(), "/manage", until, writes=not self.is_list)
+            self.finish()
+        except (Unsure, Bad) as e:
+            # The words could have part of the reply in them.
+            raise Unsure(e.code if isinstance(e, Unsure) else unsure(e).code, "The reply can't be used, or didn't come" if self.is_list else MAYBE) from None
+
+    def read(self, text):
+        return Managed(text, self.asked, self.client.any_password)
+
+    def refusal(self, status, headers, text):
+        """None of the server's own words. They could have the password in them that was sent, or part of it."""
+        said = super().refusal(status, headers, text)
+        code = said.code if said.code in CODES else "unknown_refusal"
+        marks = {mark: said.error.get(mark) for mark in ("settled", "maybe_done")}
+        if not self.is_list and (marks["maybe_done"] is not False or status == 500 or code in LOOK_FIRST) and not self.client.trusts_500:
+            return Unsure(code, MAYBE)
+        return Refused(status, {"code": code, "message": f"The server refused this: {code}", **marks}, said.retry_after)
 
 
 def unsure(bad):

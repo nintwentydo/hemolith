@@ -53,6 +53,51 @@ def compare_pairs(run):
     return plain
 
 
+def watched(run, command):
+    """Counts how often the target was killed before it could remove its database. It can do that before a failed dump."""
+    class Watched(run.Program):
+        killed, dumping = 0, False
+
+        def dump(self):
+            self.dumping = True
+            try:
+                return super().dump()
+            finally:
+                self.dumping = False
+
+        def fail(self, why):
+            self.killed += not self.dumping
+            super().fail(why)
+
+    return Watched(command, 30)
+
+
+def only_its_own():
+    """Whether conformance_target.py only removes a database that it made, or may have made."""
+    import typed
+    from conformance_target import make_empty_database
+
+    class Client:
+        database = ""
+
+        def __init__(self, ends):
+            self.ends = ends
+
+        def manage(self, action, database):
+            raise self.ends
+
+    for ends, may_be_there in ((typed.Refused(409, {"code": "name_taken", "message": "", "settled": False, "maybe_done": False}), False),
+                               (typed.NotRun("no_connection", ""), False), (typed.Unsure("lost_connection", ""), True)):
+        made = []
+        try:
+            make_empty_database(Client(ends), made)
+        except type(ends):
+            if bool(made) == may_be_there:
+                continue
+        return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--conformance", metavar="FOLDER", default=os.environ.get("CONFORMANCE", str(HERE.parents[2])))
@@ -72,6 +117,10 @@ def main():
     if problems or not ours or not theirs:
         raise SystemExit(f"The questions can't be read: {problems[:3]}")
 
+    if not only_its_own():
+        print("conformance_target.py would remove a database that it never made, or leave one that it may have made.")
+        return 1
+
     def over_http(questions, mistake=""):
         with tempfile.TemporaryDirectory(prefix="hemolith-conformance-") as scratch:
             password = Path(scratch) / "password"
@@ -81,12 +130,15 @@ def main():
             try:
                 port = int(server.stdout.readline())
                 command = f"{sys.executable} {HERE / 'conformance_target.py'} 127.0.0.1:{port} ann {password}"
-                results = run.ask_all(questions, run.Program(command, 30))
+                target = watched(run, command)
+                results = run.ask_all(questions, target)
             finally:
                 server.stdin.close()
-                made = server.stdout.read()
+                made, left = map(int, server.stdout.read().split())
                 server.wait(60)
-            return results, int(made)
+            if left > target.killed:
+                raise SystemExit(f"conformance_target.py left {left} databases behind, and it was only killed {target.killed} times.")
+            return results, made
 
     def count(results):
         good = sum(outcome == "passed" for _, outcome, _ in results)
