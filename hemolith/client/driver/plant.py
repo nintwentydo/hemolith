@@ -353,7 +353,8 @@ MISTAKES = [
      "    let watching = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch { _ => return NO_ANSWER }\n"
      "    defer { std.sys.Signals.close(move watching) ?? () }\n    let p = new_printer(o.format, false, source)\n", tool("ctrl c anywhere else")),
     ("a stopped write waits for the server", C + "stop.blood",
-     "std.sys.Process.exit(say_stopped(ask, o, source))", "let _ = say_stopped(ask, o, source)", tool("a stopped write ends at once")),
+     "{ std.sys.Process.exit(match what { .Write { ask, connection, .. } => say_stopped(ask, connection, source), .Change(e) => say_change_stopped(e) }) }",
+     "{ let _ = match what { .Write { ask, connection, .. } => say_stopped(ask, connection, source), .Change(e) => say_change_stopped(e) } }", tool("a stopped write ends at once")),
     ("nobody looks at the signals if there's only one thread", C + "stop.blood",
      "if !has_second_thread() {", "if false {", tool("ctrl c works with few threads")),
     ("an answer that came isn't taken into account", C + "run.blood",

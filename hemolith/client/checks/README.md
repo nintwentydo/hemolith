@@ -1,6 +1,6 @@
 # Checks for the Blood client
 
-These try to make `hemolith.client` lie about what happened to a write, or give a wrong answer. They're written in Python and share no code with Hemolith, so a mistake in both the server and the client can't hide.
+These try to make `hemolith.client` lie about what happened to a write or a change, or give a wrong answer. They're written in Python and share no code with Hemolith, so a mistake in both the server and the client can't hide.
 
 They need Python 3.13, `blood` and Linux, and nothing else. Run them from this folder.
 
@@ -9,6 +9,7 @@ They need Python 3.13, `blood` and Linux, and nothing else. Run them from this f
 ```sh
 python3 histories.py
 python3 same_answers.py
+python3 managing.py
 ```
 
 Each builds the stand-in and the Blood driver, which takes about a minute, and ends with the number of failures. To build only once, use `--stand-in PROGRAM` and `--driver PROGRAM`.
@@ -17,6 +18,7 @@ Each builds the stand-in and the Blood driver, which takes about a minute, and e
 | --- | --- | --- |
 | `histories.py` | A write never happens twice, and the client never says that a write failed when it may have worked. | 7 minutes |
 | `same_answers.py` | Every value comes back exactly as it was sent, and the Blood and Python clients agree. It also sends replies that are wrong, that never end, or that come too early. | 2 minutes |
+| `managing.py` | The same as `histories.py`, for users, roles and databases. No change goes out twice, what the client says matches the server's own lists, and no password shows up in an error. | 2 minutes |
 | `conformance_check.py` | The questions in `conformance/` give the same results over HTTP as without it. | 2 minutes |
 | `readme.py` | The examples on this page work. | 2 minutes |
 | `speed.py` | How much time each client adds. It checks nothing. | 1 minute |
@@ -28,6 +30,7 @@ Each builds the stand-in and the Blood driver, which takes about a minute, and e
 ```sh
 python3 histories.py --mistakes
 python3 same_answers.py --mistakes
+python3 managing.py --mistakes
 ```
 
 The first takes about 20 minutes, because it plants every mistake one at a time. Try one yourself instead. This one takes a `busy` on the second try as the answer for the first. The check should notice, and list the rules that it broke:
@@ -58,11 +61,35 @@ python3 histories.py --only histories --seed 18 --histories 50
 
 A reply that doesn't say which request it's for could be an old one. So for a write it never counts, whatever it says, and the client has to ask again.
 
+## How `managing.py` works
+
+A change to users, roles or databases has no ID, so nobody can ask about it afterwards. That's why its rules are stricter:
+
+| The client said | What has to be true |
+| --- | --- |
+| worked | It happened once, and what came back is what the server said |
+| refused, or no answer | It didn't happen |
+| unknown | It went out once, and the error says that it may have happened |
+
+After each change it asks the server for its lists, past the proxy, and compares. It cuts every kind of change and list after every byte. It also makes the stand-in's disk fail, and sends passwords back in every part of an error.
+
+In a random history, up to four users make changes at the same moment. `hemolith/access/checks/expected.py` has the rules in Python. After each round, some order of the changes has to explain what every user was told, what the lists say and which passwords work. A whole run fails if a kind of change, or a refusal that matters, came up fewer than five times. To run one history again:
+
+```sh
+python3 managing.py --only "history 7" --seed 7 --histories 1
+```
+
+Run it on a private network if the machine is shared, because it opens many connections:
+
+```sh
+unshare --map-root-user --net sh -c 'ip link set lo up && exec python3 managing.py'
+```
+
 ## Asking `conformance/` questions of a server
 
-`conformance_target.py` is a program that `conformance/run.py --target` can start. It needs a way to make an empty database, which the server doesn't have yet. `make_empty_database` in that file is the one place to change.
+`conformance_target.py` is a program that `conformance/run.py --target` can start. The user it logs in as has to be an admin. It makes a new database for each question, and removes the one before it. If `run.py` has to kill it, because a reply was late or can't be read, the last one stays behind. Its name starts with `conformance_`.
 
-Until then, `conformance_server.py` stands in for the server, with the reference evaluator behind it:
+Hemolith can't answer real queries over HTTP yet. Until then, `conformance_server.py` stands in for the server, with the reference evaluator behind it:
 
 ```sh
 python3 conformance_check.py

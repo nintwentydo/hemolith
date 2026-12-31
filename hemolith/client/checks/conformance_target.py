@@ -4,7 +4,8 @@
     python3 conformance/run.py --target "python3 hemolith/client/checks/conformance_target.py HOST:PORT USER PASSWORD_FILE"
 
 It reads `open`, `ask` and `dump` lines, as conformance/format.md describes, and sends what they need with the client
-in typed.py. It uses conformance's parser to learn which tables and fields there are, and nothing else from there.
+in typed.py. The user has to be an admin, because each `open` gets a database of its own, and the one before it is
+removed. It uses conformance's parser to learn which tables and fields there are, and nothing else from there.
 Set CONFORMANCE to the folder that holds conformance/ if it isn't the top of this repo.
 
 Values go on to the runner in the server's own digits, because writing one again could tidy up a mistake.
@@ -17,11 +18,14 @@ Three things can't be seen from outside:
 - Which tables there are. It asks about each one that a request tried to make, even if the request was refused.
 """
 
+import contextlib
 import dataclasses
 import json
 import os
 import re
+import secrets
 import sys
+import time
 from pathlib import Path
 
 import typed
@@ -40,14 +44,37 @@ class WrongAnswer(Exception):
     """The server answered, and the answer can't be right whatever the question was."""
 
 
-def make_empty_database(client, number):
-    """STILL NEEDED FROM THE SERVER: a way to make a new, empty database, and to delete it again.
+def make_empty_database(client, made):
+    """Makes a new, empty database for the client to use, and removes the ones that are left in `made`.
 
-    conformance_server.py makes one when it first hears its name, so for now a new name is all this takes. Hemolith
-    has nothing for it yet. When it does, this is the only place to change: ask for the database here, and delete
-    the one before it, or a run leaves about a thousand behind. The user needs the right to do both.
+    The user has to be an admin. Each name is new, because nobody can be sure that an old one is free again.
     """
-    client.database = f"conformance_{os.getpid()}_{number}"
+    remove_databases(client, made)
+    name = f"conformance_{os.getpid()}_{secrets.token_hex(6)}"
+    made.append(name)       # First, because it may be there even if no answer comes.
+    manage(client, "create_database", database=name)
+    client.database = name
+
+
+def remove_databases(client, made):
+    while made:
+        try:
+            manage(client, "remove_database", database=made[-1])
+        except typed.Refused as e:
+            if e.code != "unknown_database":
+                raise
+        made.pop()
+
+
+def manage(client, action, **fields):
+    """Sends a change again only if the server was busy, and surely did nothing."""
+    for left in reversed(range(5)):
+        try:
+            return client.manage(action, **fields)
+        except typed.Refused as e:
+            if e.status != 503 or not left:
+                raise
+            time.sleep(e.retry_after or 1)
 
 
 def sent(raw, is_row=False):
@@ -96,7 +123,7 @@ def params_in(tree, tables):
 
 class Target:
     def __init__(self, client):
-        self.client, self.opened, self.tables, self.pairs, self.tried = client, 0, {}, {}, set()
+        self.client, self.made, self.tables, self.pairs, self.tried = client, [], {}, {}, set()
 
     def answer(self, line):
         parts = typed.members_of(line, halves=True)     # Half of a character is for the server to refuse.
@@ -108,7 +135,13 @@ class Target:
                 text = json.loads(parts["ask"])
                 rows = self.rows_among(text, params)
                 return self.ask(text, {name: sent(raw, name in rows) for name, raw in params.items()})
-            return self.dump()
+            try:
+                return self.dump()
+            except Exception:
+                # run.py kills this program if it can't give a dump, so the database has to go now.
+                with contextlib.suppress(typed.Refused, typed.NotRun, typed.Unsure):
+                    remove_databases(self.client, self.made)
+                raise
         except typed.Refused as e:
             return self.refusal(e)
         except NotOverHttp as e:
@@ -195,8 +228,7 @@ class Target:
         return {name for name, is_row in uses if is_row}
 
     def open(self, given):
-        self.opened += 1
-        make_empty_database(self.client, self.opened)
+        make_empty_database(self.client, self.made)
         self.tables, self.pairs, self.tried = {}, {}, set()
         schema, rows = json.loads(given.get("schema", '""')), typed.members_of(given.get("rows", "{}"))
         if schema.strip():
@@ -346,6 +378,7 @@ def main():
     sys.setrecursionlimit(20_000)       # Requests can nest 128 levels, and conformance's parser calls itself a lot.
     for line in sys.stdin:
         print(target.answer(line), flush=True)
+    remove_databases(target.client, target.made)
 
 
 if __name__ == "__main__":

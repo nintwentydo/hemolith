@@ -35,7 +35,7 @@ priv fn text_column(name: str) -> hemolith.wire.Column { hemolith.wire.Column { 
 
 priv fn text(value: str) -> hemolith.wire.Cell { .Value(.Text(value.clone())) }
 
-priv fn maybe(value: Option<str>) -> hemolith.wire.Cell { match value { .Some(value) => text(value), .None => .Value(.Missing) } }
+priv fn maybe(value: Option<str>) -> hemolith.wire.Cell { match value { .Some(found) => text(found), .None => .Value(.Missing) } }
 
 priv fn names(list: Vec<str>) -> hemolith.wire.Cell { .List([text(name) for name in list]) }
 

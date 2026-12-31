@@ -53,6 +53,25 @@ def compare_pairs(run):
     return plain
 
 
+def watched(run, command):
+    """Counts how often the target was killed before it could remove its database. It can do that before a failed dump."""
+    class Watched(run.Program):
+        killed, dumping = 0, False
+
+        def dump(self):
+            self.dumping = True
+            try:
+                return super().dump()
+            finally:
+                self.dumping = False
+
+        def fail(self, why):
+            self.killed += not self.dumping
+            super().fail(why)
+
+    return Watched(command, 30)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--conformance", metavar="FOLDER", default=os.environ.get("CONFORMANCE", str(HERE.parents[2])))
@@ -81,12 +100,15 @@ def main():
             try:
                 port = int(server.stdout.readline())
                 command = f"{sys.executable} {HERE / 'conformance_target.py'} 127.0.0.1:{port} ann {password}"
-                results = run.ask_all(questions, run.Program(command, 30))
+                target = watched(run, command)
+                results = run.ask_all(questions, target)
             finally:
                 server.stdin.close()
-                made = server.stdout.read()
+                made, left = map(int, server.stdout.read().split())
                 server.wait(60)
-            return results, int(made)
+            if left > target.killed:
+                raise SystemExit(f"conformance_target.py left {left} databases behind, and it was only killed {target.killed} times.")
+            return results, made
 
     def count(results):
         good = sum(outcome == "passed" for _, outcome, _ in results)
