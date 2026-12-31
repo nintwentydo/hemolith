@@ -62,9 +62,9 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 
 **Use ext4 or XFS.** On those we tested what's left after a disk has failed to save something. On any other file system, such as btrfs or ZFS, Hemolith refuses to make a database. If the disk fails to save something there, a database could be lost the next time it's opened.
 
-To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning. Keep backups.
+To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning. Keep backups. **On such a disk, one error while something is being written keeps the database shut until you start the server again,** as below. That's also so when the disk is full and the data file has to grow.
 
-**If the disk fails on a file system like that, the server leaves the database shut.** On ext4 and XFS it opens it again by itself. Here, requests to it get `database_unavailable`, and the log says which folder it is. If there are too many for one line, stop the server: its last line names every one. The other databases go on. Then do this, in this order:
+**If the disk fails to save something on a file system like that, the server leaves the database shut.** On ext4 and XFS it opens it again by itself. Here, Linux may say with the next write that it lost an earlier one, or show something that it never saved. So requests to it get `database_unavailable`, and the log says which folder it is. If there are too many for one line, stop the server: its last line names every one. The other databases go on. Then do this, in this order:
 
 1. **Copy that folder to another disk,** with `cp -aL FOLDER COPY && sync`. With `-L` you also get a file that's really on another disk, with only a link in the folder. The server can go on running, because it doesn't touch that folder any more. Linux may still have changes in memory that never got to the disk. The copy saves what's left of those, and the next step takes them away.
 2. **Restart the computer if you can.** If you only restart the server, Linux still shows what it never saved, and opening the database on top of that is what can lose it.
@@ -92,7 +92,7 @@ Each connection and each database needs a few open files, and Linux limits how m
 
 A new database takes about 50 MB, even when it's empty. Most of that is two log files and a data file, which start at 16 MB each. They all grow in steps of 16 MB when they need to.
 
-When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
+When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. (On a disk that isn't ext4 or XFS, the database [may shut](#which-disks) instead.) If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
 
 Make room on the disk then. A little space is kept back for requests that only delete rows or drop things. So a small one may still work, but a big one can be refused as well.
 

@@ -201,3 +201,46 @@ test "disks: no room to write an empty lock file again is fine anywhere, but a f
         }
     }
 }
+
+/// A disk with no room for the data file to grow. The log can still grow.
+priv layer NoRoomToGrow(is_full: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if is_full.load(.Relaxed) && at + bytes.len > std.sys.Fs.size(fd)? && std.bytes.load_u32_le(std.sys.Fs.read_exact_at(fd, 0, 8)?, 4) != hemolith.log.MAGIC { fail out_of_room(false, "write") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// Fills a database on a disk that gets full. Gives what the first write heard that wasn't saved.
+priv fn until_full(kind: u64, is_full: std.sync.Atomic<bool>) -> Error needs { std.sys.Fs, hemolith.direct.Disk } fails { Error, hemolith.pages.Error, std.sys.IoError } {
+    provide { Kind(kind, .Some(true), true), NoRoomToGrow(is_full) } {
+        create("/db", Options { allow_unproven_disk: true, ..small() })?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        save(s, 1, "first", "saved")?
+        is_full.store(true, .Relaxed)
+        let n: u64 = 0
+        loop {
+            assert n < 10_000
+            let done = try save(s, 1, "$n", "x".repeat(1000))
+            if done is .Err(why) {
+                // Only where that was tested can it be sure that nothing else was lost.
+                assert db.core.is_stopped() == (kind == BTRFS)
+                let there: Option<Option<str>> = try value_of(s, 1, "first")
+                assert there == (if kind == BTRFS { Option<Option<str>>.None } else { .Some(.Some("saved")) })
+                return why
+            }
+            n += 1
+        }
+    }
+}
+
+/// `man 2 write` says that the error can be about an earlier write, and NFS does that when it runs out of room.
+test "disks: a full disk ends the store where nobody tested what it says, and only refuses elsewhere" {
+    for kind in [hemolith.direct.EXT4, BTRFS] {
+        let why = provide { std.sys.MemFs, hemolith.direct.Disk.Plain } { until_full(kind, std.sync.Atomic.new(false))? }
+        assert why == (if kind == BTRFS { Error.Stopped } else { .DiskFull })
+    }
+}

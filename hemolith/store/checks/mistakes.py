@@ -282,6 +282,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("opening doesn't flush the data file first", 'roots.py', '', [(OPEN, '    std.sys.Fs.sync(data, .Stable) catch { e => why = .Some(why ?? Error.Disk { kind: e.kind }) }\n', '')]),
     ("opening doesn't change anything before it flushes", 'roots.py', '', [(OPEN, 'let wrote = try std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK))\n', 'let wrote: Result<u64, std.sys.IoError> = .Ok(0)\n')]),
     ("opening doesn't make sure of the data file's name", 'odd: a database that', '', [(OPEN, '    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => why = .Some(why ?? disk_error(e)) }\n', '')]),
+    ("goes on after a disk that nobody tested says that it's full", 'disks: a full disk', '', [(TIDY, 'if is_full(e.kind) && s.warning.is_some() {', 'if false && s.warning.is_some() {')]),
     ("nobody notices that an empty lock file couldn't be flushed", 'disks: no room', '', [(OPEN, 'if !(is_proven && was_empty && ', 'if !(was_empty && ')]),
     ("a lock file that lost its bytes keeps a full disk's database shut", 'full: a lock file', '', [(OPEN, 'if !(was_empty && is_full(e.kind)) {', 'if !(was_empty && !was_empty && is_full(e.kind)) {')]),
     ("keeps the pages of every root that it finds", "full: a root that the log doesn", '', [

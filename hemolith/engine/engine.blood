@@ -138,9 +138,9 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
     if !is_there("${own_folder(folder)}/data")? { if is_beheaded(folder)? { fail Error.UsersGone }; fail Error.NotSetUp }
     let lock = lock_folder(folder)?
     errdefer std.sys.Fs.close_quiet(move lock)
-    let failed = std.sync.Atomic.new(false)
-    let own = open_first(folder, options, failed) catch { why => {
-        if !failed.load(.Relaxed) || hemolith.store.is_on_proven_disk(own_folder(folder)) { fail why }
+    let saves = Saves.new()
+    let own = open_first(folder, options, saves) catch { why => {
+        if !saves.have_failed() || hemolith.store.is_on_proven_disk(own_folder(folder)) { fail why }
         // Nobody else is going to say it, because the program ends now.
         fail Error.HasToBeCopied { why: "$why" }
     } }
@@ -254,7 +254,7 @@ fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { s
         Vec.drain_with(move taken) { move o => o.close() }
         let now = std.sys.Clock.now()
         e.own_tries.with { mut t => t.next = .Some(t.tries.stopped(now)); t.is_down = true }
-        if e.own_disk.is_some() { e.leave_own_shut(stays_shut("its disk failed", "users")) } else { e.note("The server's own small database stopped, because its disk failed. It'll be opened again.") }
+        if e.own_disk.is_some() { e.leave_own_shut(stays_shut(DISK_FAILED, "users")) } else { e.note("The server's own small database stopped, because its disk failed. It'll be opened again.") }
         fail Error.MaybeSaved
     }
     let old = e.own.with { mut o => std.mem.replace(mut o, move taken) }
@@ -474,8 +474,8 @@ fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, 
     }
     // It exists now. But nobody may save a row in it before its folder says so too. Otherwise an older list could still have it deleted.
     let folder = e.database_folder(number)
-    let failed = std.sync.Atomic.new(false)
-    let marked = mark_ready(folder, id, failed)
+    let saves = Saves.new()
+    let marked = mark_ready(folder, id, saves)
     let place = Place.new(number, name)
     if marked is .Ok(true) {
         place.health = .Fine
@@ -484,7 +484,7 @@ fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, 
     } else {
         // A keeper tries this again, and says what's wrong if it can't be done. But where nobody tested what's left now, nobody may.
         close_opened(move opened)
-        if failed.load(.Relaxed) && !hemolith.store.is_on_proven_disk(folder) { place.leave_shut("its disk failed", true) }
+        if saves.have_failed() && !hemolith.store.is_on_proven_disk(folder) { place.leave_shut(DISK_FAILED, true) }
     }
     e.places.all.with { mut all => all.push_linear(move place) }
     e.has_more.store(true, .Release)

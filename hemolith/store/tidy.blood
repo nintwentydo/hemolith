@@ -96,6 +96,9 @@ fn Core.make_room(s: Core, top: u64, spare: u64) needs { std.sys.Fs } fails { Er
             s.with_desk { mut d => d.room = to; d.unflushed += to - have }
             return
         }
+        // Where nobody tested it, Linux may be telling about pages that were written before this, and nothing can build on those then. The
+        // log doesn't need this, because everything in it is flushed before it grows.
+        if is_full(e.kind) && s.warning.is_some() { s.stop(); fail Error.DiskFull }
         // Give back what this took, so that the log can have it. Nobody has used anything past the old end.
         let cut = try std.sys.Fs.truncate(s.data, have * hemolith.pages.PAGE)
         if !is_full(e.kind) || cut.is_err() { s.stop(); fail Error.Stopped }

@@ -98,7 +98,7 @@ MISTAKES = [
      [("hemolith/engine/keep.blood", "            e.leave_unfinished(number)\n            if is_proven {", "            if is_proven {")],
      ("databases.py", "--only", "failed_at_the_stop"), "its disk failed a while before the stop, it ended with 0"),
     ("the last line says that all is well when nobody could look, on a file system that wasn't tested",
-     [("hemolith/program/program.blood", "    let advice = shared.with { e => e.if_it_cant_close() }\n", "    let advice = \"Everything that was answered as saved is saved.\"\n")],
+     [("hemolith/program/program.blood", " or is very slow. $advice\")", " or is very slow. Everything that was answered as saved is saved.\")")],
      hanging("closing_untested"), "the log doesn't say 'First copy"),
     ("a request goes to whichever database has the name by then",
      [("hemolith/engine/layer.blood", "            if !is_same {", "            if false && !is_same {")],

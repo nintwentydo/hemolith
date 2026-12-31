@@ -141,6 +141,9 @@ fn Place.leave_shut(mut p: Place, why: str, has_to_be_copied: bool) {
     p.next_look = 0
 }
 
+/// Why it has to be copied. Where nobody has tested it, a disk that's full can do the same as one that's broken.
+const DISK_FAILED: str = "its disk failed, or it's full"
+
 /// Why a database isn't opened again after its disk failed, and what to do about it. That's for a disk where nobody has tested what's left
 /// after a failed flush. Linux can show changes there that never reached the disk, and opening the database would build on those. `folder` is
 /// in the server's own.
