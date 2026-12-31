@@ -61,6 +61,7 @@
 /// | `runs` | how many queries have run so far, with this one |
 /// | `place MS` | waits, then says which place it ran in |
 /// | `places` | how often two queries had the same place at once, and the highest place so far |
+/// | `hang PLACE …` | The next call of each of these hangs until there's a file USERS_FILE.PLACE.go, for two minutes at most: `log_in`, `allowed`, `run`, `save_users`, `with_users` or `upkeep`. Once it does, there's a file USERS_FILE.PLACE.hangs. With `users_lock` every look at the users hangs, and there's no such file. |
 /// | `upkeep` | how many times upkeep has been called |
 /// | `upkeep MS MESSAGE` | the same, and from now on it takes MS, and fails with MESSAGE if there is one |
 ///
@@ -104,6 +105,7 @@ priv fn start()
     let kept = std.sync.Shared.new(Kept {
         settings: settings.clone(), users: hemolith.server.Users.new(move users), users_path: path.clone(), runs: std.sync.Atomic.new(0u64),
         registry: std.sync.Mutex.new(move registry), fates: std.sync.Mutex.new(""), files: std.sync.Mutex.new(Files {}), hold: std.sync.Mutex.new(Hold {}),
+        hangs: std.sync.Mutex.new([]),
         places: [std.sync.Atomic.new(0u64) for _ in 0..settings.running], clashes: std.sync.Atomic.new(0u64), highest: std.sync.Atomic.new(0u64),
         ended: std.sync.Atomic.new(0u64), upkeep: Upkeep { how: std.sync.Mutex.new((0u64, "")) },
         book: std.sync.Mutex.new(Book { path: "$path.saves", totals: Map.new<u32, u64>(), replies: Map.new<std.Uuid, SavedReply>() }), names: std.sync.Mutex.new([]),
@@ -114,7 +116,7 @@ priv fn start()
     let saw = kept.with() { k => "calls=${k.upkeep.calls.load(.Acquire)} wrong=${k.upkeep.wrong.load(.Acquire)} missed=${k.ended.load(.Acquire) - k.upkeep.seen.load(.Acquire)} runs=${k.runs.load(.Acquire)}\n" }
     let noted = try add_line("$path.upkeep", saw)
     std.sync.Shared.release_with(move kept) { move k =>
-        let Kept { users, names, book, upkeep, registry, fates, files, hold, .. } = move k
+        let Kept { users, names, book, upkeep, registry, fates, files, hold, hangs, .. } = move k
         let Upkeep { how, .. } = move upkeep
         let _ = std.sync.Mutex.into_inner(move how)
         hemolith.server.Users.release(move users)
@@ -122,6 +124,7 @@ priv fn start()
         let _ = std.sync.Mutex.into_inner(move fates)
         let _ = std.sync.Mutex.into_inner(move files)
         let _ = std.sync.Mutex.into_inner(move hold)
+        let _ = std.sync.Mutex.into_inner(move hangs)
         let _ = std.sync.Mutex.into_inner(move book)
         let _ = std.sync.Mutex.into_inner(move names)
     }
@@ -203,6 +206,8 @@ priv struct Kept {
     priv fates: std.sync.Mutex<str>,
     priv files: std.sync.Mutex<Files>,
     priv hold: std.sync.Mutex<Hold>,
+    /// Calls that hang the next time they're made.
+    priv hangs: std.sync.Mutex<Vec<str>>,
     priv runs: std.sync.Atomic<u64>,
     priv book: std.sync.Mutex<Book>,
     /// 1 for each place that a query has now.
@@ -244,18 +249,21 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
     hemolith.server.Database needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn has_admin() -> bool { kept.with() { k => k.users.has_admin() } }
     fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
+        hang_if_told(kept, "log_in")
         let tried = kept.with() { k => try k.users.log_in(name, password) }
         let login = tried?
         kept.with() { k => k.names.with() { mut known => if name_of(known, login).is_empty() { known.push((login, name.clone())) } } }
         login
     }
     fn allowed(by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> {
+        hang_if_told(kept, "allowed")
         let .Some((number, tables)) = kept.with() { k => k.registry.with() { mut r => find_database(r, database) } } else { return .None }
         .Some(kept.with() { k => k.users.allowed(by, number, { table: u32 => tables.contains(table) }) })
     }
     fn run(work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
            send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
         let place = work.place
+        hang_if_told(kept, "run")
         kept.with() { k => take_place(k, place) }
         let done = try answer_query(kept, work, mut answer, send)
         kept.with() { k => leave_place(k, place) }
@@ -264,6 +272,7 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
     fn upkeep() fails { hemolith.server.UpkeepError } {
         let (ms, message) = kept.with() { k => begin_upkeep(k) }
         std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        hang_if_told(kept, "upkeep")
         kept.with() { k => k.upkeep.inside.fetch_sub(1, .AcqRel) }
         if !message.is_empty() { fail hemolith.server.UpkeepError { message } }
     }
@@ -434,6 +443,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     }
     else if first == "place" { pause(number(words, 1)?, mut answer, send)?; one_text(mut answer, "place", "${work.place}")? }
     else if first == "places" { one_text(mut answer, "places", kept.with() { k => "${k.clashes.load(.Acquire)} ${k.highest.load(.Acquire)}" })? }
+    else if first == "hang" { hang_next(kept, words); one_text(mut answer, "done", "yes")? }
     else if first == "upkeep" { one_text(mut answer, "calls", ask_upkeep(kept, words)?)? }
     else if first == "runs" {
         answer.columns([hemolith.wire.Column { name: "runs", kind: .Int }])?

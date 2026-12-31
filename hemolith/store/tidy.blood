@@ -7,6 +7,9 @@ namespace hemolith.store
 /// The most pages to write in one go.
 priv const JOINED: u64 = 128
 
+/// How many pages to write between two flushes.
+fn Core.burst_pages(s: Core) -> u64 { std.num.max(s.options.burst / hemolith.pages.PAGE, 1) }
+
 /// How many pages to gather and write in one go.
 fn Core.batch(s: Core) -> u64 { std.num.clamp(s.options.burst / hemolith.pages.PAGE, 1, JOINED) }
 
@@ -20,11 +23,13 @@ priv const TRY_EVERY: u64 = 100
 priv fn Core.flush(s: Core) needs { std.sys.Fs } fails { Error } {
     // Whoever flushed last may have lost some of this caller's pages.
     if s.is_stopped() { fail Error.Stopped }
+    // Pages are only counted once they've been written, so this flush covers all of these.
+    s.with_desk { mut d => d.unflushed = 0 }
     std.sys.Fs.sync(s.data, .Stable) catch { e => { s.stop(); fail Error.Disk { kind: e.kind } } }
 }
 
-/// Flushes the data file now and then, so that the disk never has much to do at once. The caller has the file's turn, and has just
-/// written this many pages.
+/// Flushes the data file now and then, so that the disk never has much to do at once. `pages` is how many the caller has just written, and
+/// then it has the file's turn. With 0, it only flushes if somebody else has left a burst's worth.
 fn Core.keep_pace(s: Core, pages: u64) needs { std.sys.Fs } fails { Error } {
     let due = s.with_desk { mut d =>
         d.unflushed += pages
@@ -88,7 +93,11 @@ fn Core.make_room(s: Core, top: u64, spare: u64) needs { std.sys.Fs } fails { Er
     for to in [have + (want - have + step - 1) / step * step, want] {
         if to >= full { continue }
         if s.is_stopped() { fail Error.Stopped }
-        let .Err(e) = (try write_zeros(s.data, have, to)) else { s.with_desk { mut d => d.room = to }; return }
+        let .Err(e) = (try write_zeros(s.data, have, to)) else {
+            // The next flush has to write these zeros too, whoever it's for. `upkeep` sees to it that it's seldom a write that waits for them.
+            s.with_desk { mut d => d.room = to; d.unflushed += to - have }
+            return
+        }
         // Give back what this took, so that the log can have it. Nobody has used anything past the old end.
         let cut = try std.sys.Fs.truncate(s.data, have * hemolith.pages.PAGE)
         if !is_full(e.kind) || cut.is_err() { s.stop(); fail Error.Stopped }
@@ -108,16 +117,29 @@ priv fn write_zeros(data: std.os.Fd, from: u64, to: u64) needs { std.sys.Fs } fa
     }
 }
 
-/// Writes every page that's only in memory to the data file, so that memory can be used for something else. This is safe at any
-/// time, because no root points to any of them yet.
-fn Session.write_out(s: Session) needs { std.sys.Fs } fails { Error } {
-    s.store.file_turn.acquire(1)
+/// Makes a little room in memory, for a write that has the turn and found it full of pages that aren't in the file yet. Writing those is
+/// safe at any time, because no root points to any of them.
+///
+/// Everyone else is waiting, so this writes one burst and no more. If a tidy-up is running, its next batch makes room, so this only waits a
+/// moment. The caller asks again until there's room, so it can't miss the end of the tidy-up, or the store stopping.
+///
+/// False if there was nothing to write, so asking again won't help.
+fn Session.squeeze(s: Session) -> bool needs { std.sys.Fs } fails { Error } {
+    if s.store.is_stopped() { fail Error.Stopped }
+    if !s.store.file_turn.try_acquire(1) { let _ = s.store.never.acquire_timeout(1, std.time.millis(1)); return true }
     defer s.store.file_turn.release(1)
-    let _ = s.write_waiting()?
+    s.write_some(s.store.burst_pages())? > 0
 }
 
-/// `write_out`, for whoever has the file's turn already. Says how many pages it wrote.
+/// Writes every page that's waiting, for whoever has the file's turn already. Says how many it wrote.
 fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error } {
+    let written = s.write_some(std.u64.MAX)?
+    s.store.with_desk { mut d => d.pace.is_out = true }
+    written
+}
+
+/// `write_waiting`, for `most` pages at most.
+priv fn Session.write_some(s: Session, most: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     if s.store.is_stopped() { fail Error.Stopped }
     let waiting = s.store.with_desk { mut d =>
         // Some may have been replaced since, once nobody was reading them any more.
@@ -126,9 +148,10 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
         d.unwritten.values()
     }
     waiting.sort_by { a, b => a.at.page.cmp(b.at.page) }
+    if waiting.len() > most { waiting.truncate(most) }
     let reader = s.reader()
-    let most = s.store.batch()
-    let bytes = Vec.with_capacity<u8>(most * hemolith.pages.PAGE)
+    let batch = s.store.batch()
+    let bytes = Vec.with_capacity<u8>(batch * hemolith.pages.PAGE)
     let from: u64 = 0
     while from < waiting.len() {
         // Somebody else's flush may have failed since the last batch.
@@ -136,7 +159,7 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
         bytes.clear()
         let first = waiting[from].at.page.to_u64()
         let to = from
-        while to < waiting.len() && to - from < most && waiting[to].at.page.to_u64() == first + to - from {
+        while to < waiting.len() && to - from < batch && waiting[to].at.page.to_u64() == first + to - from {
             let page = waiting[to].at
             // Nobody can forget the page while this has the desk. If it was freed a moment ago, it doesn't matter what's in its place.
             let found = s.store.with_desk { mut d =>
@@ -152,6 +175,7 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
         let _ = std.sys.Fs.write_at(s.store.data, first * hemolith.pages.PAGE, bytes) catch { _ => { s.store.stop(); fail Error.Stopped } }
         s.store.with_desk { mut d =>
             d.written += to - from
+            d.pace.done += to - from
             for w in waiting.view_of()[from..to] {
                 // If the page has been used again since, what's waiting now is something newer.
                 if s.store.cache.written(w.ticket) { let _ = d.unwritten.remove(w.at.page) }
@@ -171,8 +195,17 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
 /// If the disk was full and isn't any more, writes can use it again after this.
 pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { fail Error.Stopped }
+    // Most of what's in the log is flushed here, while others can still write.
+    s.wait_for(s.store.with_desk({ mut d => d.newest.logged }))?
     s.store.turn.acquire(1)
-    let started = try start_tidy(s, log)
+    // Everybody waits for whoever has the turn, so nobody may wait for a tidy-up while they have it.
+    while !s.store.file_turn.try_acquire(1) {
+        s.store.turn.release(1)
+        s.store.file_turn.acquire(1)
+        s.store.file_turn.release(1)
+        s.store.turn.acquire(1)
+    }
+    let started = try begin_tidy(s, log)
     s.store.turn.release(1)
     let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
     let .Some(t) = move begun else { s.look_for_room(); return }
@@ -200,8 +233,13 @@ priv fn switch_log(store: Core, log: hemolith.log.Log) -> hemolith.log.Switch ne
 
 /// Picks the state to save, while no write can start. If there's something to do, the caller then has the file's turn.
 priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { std.sys.Fs } fails { Error } {
+    s.store.file_turn.acquire(1)
+    begin_tidy(s, log)?
+}
+
+/// `start_tidy`, for whoever has the file's turn already. This gives it back if there's nothing to do, or if it fails.
+priv fn begin_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { std.sys.Fs } fails { Error } {
     let store = s.store
-    store.file_turn.acquire(1)
     errdefer store.file_turn.release(1)
     let (state, saved) = store.with_desk { mut d => let_go(store, mut d); (d.newest, d.saved.number) }
     if store.is_stopped() { fail Error.Stopped }
@@ -210,6 +248,7 @@ priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
     s.wait_for(state.logged)?
     let switched = switch_log(store, log)?
     let changes = store.with_desk { mut d =>
+        d.pace = Pace { is_running: true, work: d.unwritten.len(), done: 0, is_out: false, from: store.first_line(), ..d.pace }
         let _ = d.space.hold(state.number)
         d.space.map_changes()
     }
@@ -220,9 +259,12 @@ priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
 priv fn finish_tidy(s: Session, log: hemolith.log.Log, move t: Tidy) needs { std.sys.Fs } fails { Error } {
     let store = s.store
     defer store.file_turn.release(1)
+    defer store.with_desk { mut d => d.pace.is_running = false }
     let Tidy { switched, state, changes, log_sizes } = move t
     let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes)? }
     if done.is_none() { store.stop(); fail Error.Stopped }
+    // Only one that worked makes room, so only that starts the second again.
+    store.with_desk { mut d => d.pace.idle = 0 }
     leave_note(store, log)?
 }
 
@@ -308,22 +350,141 @@ priv fn write_map(store: Core, map: hemolith.pages.Root, changes: hemolith.pages
 ///
 /// Once a second it also lets writes try a disk that was full again.
 ///
-/// If it's never called, writes do the tidy-ups themselves, but nothing leaves notes in between.
+/// If it's never called, writes do the tidy-ups themselves, but nothing leaves notes in between. The same goes if it's called and then
+/// isn't any more, once a write has waited a second for it.
 pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { return }
     let (stopped, looks) = s.store.shown.with { mut v => v.looks = v.looks.wrapping_add(1); (v.stopped, v.looks) }
     if stopped { fail Error.Stopped }
+    s.store.with_desk { mut d => d.pace.is_overdue = false }
     if looks % LOOK_EVERY == 0 { s.look_for_room() }
-    if log.used() >= s.store.options.log_limit { s.tidy()?; return }
+    // A file that grew has zeros to flush. A save sometimes has to flush the data file, and it shouldn't have to wait for a lot of those. A
+    // little isn't worth a flush of its own.
+    if s.store.with_desk({ mut d => d.unflushed }) >= 2 * s.store.burst_pages() { s.store.keep_pace(0)? }
+    // If the next one is due straight after, writers may be short of room already.
+    let tidied: u64 = 0
+    while tidied < MOST_TIDIES && s.is_due(log) { s.tidy()?; tidied += 1 }
+    if tidied > 0 { return }
     leave_note(s.store, log)?
 }
 
-/// After a write. Does a tidy-up if one is due and nobody else is going to. If someone is but can't keep up, this writer has to
-/// wait for them or do it, and so does everyone behind it. That keeps the log from growing for ever.
+/// How many tidy-ups one call to `upkeep` does at most.
+priv const MOST_TIDIES: u64 = 8
+
+/// Whether it's time for a tidy-up. Either the log has reached its limit, or pages that aren't in the file yet take up three quarters of
+/// the memory that they can have.
+priv fn Session.is_due(s: Session, log: hemolith.log.Log) -> bool {
+    log.used() >= s.store.options.log_limit || s.store.with_desk({ mut d => d.unwritten.len() }) >= std.num.max(s.store.most_unwritten * 3 / 4, 1)
+}
+
+/// After a write. Does a tidy-up if one is due, nobody is at it, and nobody else is going to.
 fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { return }
-    let limit = s.store.options.log_limit
-    if log.used() >= (if s.store.shown.with({ mut v => v.looks > 0 }) { limit.saturating_mul(2) } else { limit }) { s.tidy()? }
+    if !s.has_to_tidy(log) { return }
+    s.store.turn.acquire(1)
+    // Someone may have done it meanwhile, or be at it now.
+    if !s.has_to_tidy(log) || !s.store.file_turn.try_acquire(1) { s.store.turn.release(1); return }
+    let started = try begin_tidy(s, log)
+    s.store.turn.release(1)
+    let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+    let .Some(t) = move begun else { return }
+    finish_tidy(s, log, move t)?
+}
+
+priv fn Session.has_to_tidy(s: Session, log: hemolith.log.Log) -> bool {
+    s.is_due(log) && (s.store.shown.with({ mut v => v.looks == 0 }) || s.store.with_desk({ mut d => d.pace.is_overdue || d.pace.idle >= OVERDUE }))
+}
+
+/// With a very small limit, one ordinary record would be far more than all of it. So writes keep in step with at least this much.
+priv const LEAST_LIMIT: u64 = 65_536
+/// Once a session has been held back for this long, it doesn't get any more room than it has.
+priv const PATIENCE: u64 = 1_000_000_000
+
+/// The limit that writes keep in step with.
+fn Core.step_limit(s: Core) -> u64 { std.num.max(s.options.log_limit, LEAST_LIMIT) }
+
+/// What the last flushes of a tidy-up count for, in pages. It isn't over with its last page, so they count as two bursts.
+fn Core.end_pages(s: Core) -> u64 { 2 * s.burst_pages() }
+
+/// Where the line starts when a tidy-up begins. Half a limit is always free.
+fn Core.first_line(s: Core) -> Line { Line { done: 0, used: s.step_limit() / 2 } }
+
+/// How much of the log can be used before a new write has to wait, while a tidy-up runs.
+///
+/// It's a straight line. It starts at `from`, and gets to one and three quarters of the limit when `done` gets to `whole`. The model of the
+/// pace uses this very function, with a limit of 4. So the limit has to be a multiple of 4 there.
+fn room_in_step(limit: u64, from: Line, done: u64, whole: u64) -> u64 {
+    let top = std.num.max(limit / 4 * 7, from.used)
+    if done >= whole { return top }
+    let start = std.num.min(from.done, done)
+    from.used + (top - from.used) * ((done - start) * 1024 / (whole - start)) / 1024
+}
+
+/// How much more a session can use once it has been held back for a while, up to a quarter of the limit. `patience` goes up to 1024.
+fn last_quarter(limit: u64, patience: u64) -> u64 { limit / 4 * patience / 1024 }
+
+/// The line after a record went in the log.
+///
+/// Nobody knows how large a record will be when its write starts, so one can go far past the line. If the line stayed where it was, everyone
+/// else might wait for most of the tidy-up. So it moves up, until the log is only half a limit past it. **It never moves up to the log itself.**
+/// Then one large record after another could get in, and nobody would be held back.
+fn line_after(limit: u64, from: Line, used: u64, done: u64, whole: u64) -> Line {
+    if done < whole && used > room_in_step(limit, from, done, whole) + limit / 2 { Line { done, used: used - limit / 2 } } else { from }
+}
+
+/// How much of the tidy-up is done, and how much there is, with its last flushes. Once every page is written it counts as all done, or the
+/// line would never get to its end, and a log that's past it would hold up everyone until the tidy-up is over.
+fn Pace.steps(p: Pace, end: u64) -> (u64, u64) {
+    let whole = p.work + end
+    (if p.is_out { whole } else { std.num.min(p.done, p.work) }, whole)
+}
+
+/// After a record went in the log. The caller has the turn, so this is still the file that the record is in.
+fn Core.keep_in_step(s: Core, used: u64) {
+    let (limit, end) = (s.step_limit(), s.end_pages())
+    s.with_desk { mut d =>
+        if d.pace.is_running {
+            let (done, whole) = d.pace.steps(end)
+            let next = line_after(limit, d.pace.from, used, done, whole)
+            d.pace.from = next
+        }
+    }
+}
+
+/// Whether the data file is so far behind that a write should wait before it starts.
+///
+/// **The log:** its other file can't be used again until the tidy-up ends. So while one is running, the log may only grow in step with it.
+/// With a third of the work done, a third of the room can be used, on top of half a limit that's always free. So after a small write, the
+/// next one only waits for a few pages.
+///
+/// **A large record takes the room of many small ones, so everyone waits longer after it.** By the time the last page is written, the
+/// log has room again for anyone who has waited for a second, unless it's over twice its limit. Then everyone waits until the tidy-up ends.
+/// Nobody knows how large a record is until it's there, so a single one can be enough for that.
+///
+/// **Memory:** there's more room after each batch of pages, so writes only have to stop short of the end.
+///
+/// **If no tidy-up is running, nobody waits unless one is due.** Otherwise nobody would start one. So both limits here have to be above
+/// those in `is_due`, however small they are.
+///
+/// **Once writes do the tidy-ups themselves, nobody waits for one to start.** Only a write that ends starts one, so if everyone waited, nobody
+/// would. While it runs, they keep in step with it as always.
+///
+/// **Waiting helps, but it's no promise.** The last quarter of a limit is only for sessions that have been held back. The longer that was,
+/// the more of it they can use, up to all of it after a second. But there's no queue. Whenever there's room, as after each switch, whoever
+/// comes first can take all of it. So with enough other writers, one session can be unlucky for as long as they keep coming.
+fn Session.is_behind(s: Session) -> bool {
+    let .Some(log) = s.log else { return false }
+    let used = log.used()
+    let limit = s.store.step_limit()
+    let patience = std.num.min(s.waited.load(.Relaxed), PATIENCE) / (PATIENCE / 1024)
+    s.store.with_desk { mut d =>
+        let p = d.pace
+        let nobody_comes = (p.idle >= OVERDUE || p.is_overdue) && !p.is_running
+        let (done, whole) = p.steps(s.store.end_pages())
+        let room = if p.is_running { room_in_step(limit, p.from, done, whole) } else { limit / 4 * 7 }
+        let is_behind = used > room + last_quarter(limit, patience) || d.unwritten.len() > s.store.most_unwritten * 15 / 16 + s.store.most_unwritten * patience / 1024 / 32
+        is_behind && !nobody_comes
+    }
 }
 
 /// Puts a second copy of the newest root in another slot.

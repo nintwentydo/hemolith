@@ -13,7 +13,7 @@
 namespace hemolith.server
 
 /// The one thing that the server asks of the C library itself, because Blood has no way to do it. [[get_ready]] needs it. So
-/// `provide` it in `main`, and allow it in the manifest with `allow_ffi: true`. [[get_ready]] needs it too.
+/// `provide` it in `main`, and allow it in the manifest with `allow_ffi: true`.
 ///
 /// **Nothing else should call it.** The C library doesn't expect its limits to change once a program has several threads.
 pub extern service Malloc {
