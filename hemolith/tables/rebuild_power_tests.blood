@@ -167,6 +167,15 @@ priv fn cut_it(r: Request, at: u64) -> Heard needs { std.sys.Fs, std.sys.Random,
     send_it(db, r)
 }
 
+/// How many writes and flushes there are in opening the database when there's nothing in the log to do again.
+priv fn writes_to_open() -> u64 needs { std.sys.Fs, std.sys.Random, Disk } fails { Wrong } {
+    before_it()?
+    Disk.set_trouble(Trouble {})
+    let db = ok(try open("/db", small()))?
+    defer db.close()
+    Disk.done().edges
+}
+
 /// What's there has to be what the app heard. Whatever was lost has to work when it's sent again.
 priv fn settle_it(q: Smooth, heard: Heard) -> bool needs { std.sys.Fs, std.sys.Random } fails { Wrong } {
     let there = state_here()?
@@ -363,8 +372,9 @@ test "rebuild power: a table that rows point at before it's made is all there af
             if done is .Err(w) { say_wrong("write or flush $at of ${q.again} in opening", w.why) }
         }
         // Half of a change already failed in [[settle_it]], which knows two states and compares every tree with them. This only makes sure
-        // that there was something to cut.
-        let _ = dbg("${q.edges} in the request, a yes from ${q.told} on, ${q.again} in opening, and it was there $there times")
-        assert q.told < q.edges && q.again > 10 && there > 0
+        // that there was something to cut, and that opening did the change again. An opening with nothing to do writes less.
+        let idle = provide { DiskState, DiskFs, Drawn(1) } { writes_to_open()? }
+        let _ = dbg("${q.edges} in the request, a yes from ${q.told} on, ${q.again} in opening ($idle with nothing to do), and it was there $there times")
+        assert q.told < q.edges && q.again > idle && there > 0
     }
 }
