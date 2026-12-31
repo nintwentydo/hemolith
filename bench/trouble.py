@@ -40,12 +40,17 @@ KINDS = {
 }
 
 
-def soon(seconds, *command):
-    """Do something to a container a little later, while it's busy."""
+def soon(seconds, what, container):
+    """Do something to a container a little later, while it's busy. A frozen one gets a STOP for each of its processes. `docker pause` won't do,
+    because Docker wakes a paused container when it gets a signal, and the runner sends one to ask a late server what it's doing."""
     def go():
         time.sleep(seconds)
-        print("TROUBLE:", *command, flush=True)
-        subprocess.run(command, stdout=subprocess.DEVNULL)
+        print("TROUBLE:", what, container, flush=True)
+        if what == "kill":
+            subprocess.run(["docker", "kill", "-s", "KILL", container], stdout=subprocess.DEVNULL)
+            return
+        for pid in bench.text_of(os.path.join(bench.cgroup_of(container), "cgroup.procs")).split():
+            os.kill(int(pid), signal.SIGSTOP)
 
     threading.Thread(target=go, daemon=True).start()
 
@@ -55,13 +60,13 @@ def make(kind, args):
     B, R = bench.Bench, bench.Run
     bench.START_SECONDS, bench.QUIET_SECONDS = 8, 12  # so that waiting for a server that hangs doesn't take all day
     step, _, _ = KINDS[kind]
-    action = ["docker", "kill", "-s", "KILL"] if kind.startswith("dies") else ["docker", "pause"]
+    action = "kill" if kind.startswith("dies") else "freeze"
     if kind.startswith(("dies", "hangs")) and step == "check":
         within = B.within
 
         def trouble_while_asking(self, db, command, c, **kw):
             if db["name"] == VICTIM and command == "ask":
-                soon(0.3, *action, self.container(db))
+                soon(0.3, action, self.container(db))
             return within(self, db, command, c, **kw)
 
         B.within = trouble_while_asking
@@ -70,7 +75,7 @@ def make(kind, args):
 
         def trouble_while_timing(self, *a):
             if self.db["name"] == VICTIM and self.workloads == [WORKLOAD]:
-                soon(0.5, *action, self.server.name)
+                soon(0.5, action, self.server.name)
             return measure(self, *a)
 
         def by_itself(self, dbs=None, turns=B.turns):  # so that nothing else is lost with this workload's server
