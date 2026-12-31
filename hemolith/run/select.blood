@@ -249,23 +249,29 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
         count = 1
     }
     let seen = new_seen()
+    let picks = new_picks(p, r, s)
     let why: Option<Error> = .None
     let row: Vec<Cell> = []
     start(p, mut r, s.body)?
     if end_counted(p, r, s) is .Some(part) { if tally_routes(p, mut r, s, part)? is .Some(groups) { return groups } }
     while next(p, mut r, s.body)? {
         if why.is_some() { continue }
+        let picked = pick_out(p, r, mut picks)
+        if picked { r.picking.picked += 1 } else { r.picking.others += 1 }
         let group: u64 = 0
         if !s.group.is_empty() {
-            let before = mark(r)
             row.clear()
-            if (try loose_all(p, mut r, s.group, mut row)) is .Err(_) {
-                why = .Some(hold_back(mut r, before)?)
-                continue
+            let found: (u64, bool) = (0, false)
+            let before = mark(r)
+            if picked && picks.has_group { found = place_picked(mut r, mut seen, mut picks, mut row)? } else {
+                if (try loose_all(p, mut r, s.group, mut row)) is .Err(_) {
+                    why = .Some(hold_back(mut r, before)?)
+                    continue
+                }
+                found = place_cells(p, mut r, mut seen, row)?
             }
-            let (number, is_new) = place_cells(p, mut r, mut seen, row)?
-            group = number
-            if is_new {
+            group = found.0
+            if found.1 {
                 for i in 0..row.len() {
                     let kept = keep(p, mut r, row[i], .Keys)?
                     r.keys.items.push(kept)
@@ -276,6 +282,10 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
             release(mut r, before)
         }
         if r.total_width == 0 { continue }
+        if picked {
+            add_picked(p, mut r, group * r.total_width, s, picks)?
+            continue
+        }
         // Taken out while they're added to, because working out a value uses the runner.
         let adders = std.mem.replace(mut r.adders, [])
         let result = try add_to_group(p, mut r, mut adders, group * r.total_width, s)
@@ -303,5 +313,25 @@ priv fn add_to_group(p: Plan, mut r: Runner, mut adders: Vec<Adder>, first: u64,
     for t in s.first_total..s.end_total {
         add_value(mut adders[at], p, mut r, p.totals[t.to_u64()].value)?
         at += 1
+    }
+}
+
+/// [[add_to_group]] for a row that's been picked. Totals that have to be worked out still are.
+@inline
+priv fn add_picked(p: Plan, mut r: Runner, first: u64, s: ReadStep, picks: Picks) needs { Rows, std.sys.Clock } fails { Stop } {
+    pay_for_bytes(mut r, r.total_width * BYTES_PER_PART)?
+    for i in 0..r.total_width {
+        let at = first + i
+        // Only something that's worked out can spoil a total, so one that's picked is always fine.
+        let cell: Option<Cell> = if picks.totals[i] != NOTHING { .Some(use_pick(mut r, picks, picks.totals[i])?) } else { .None }
+        if cell is .Some(x) { if add_short(mut r.adders[at], x) { continue } }
+        // Taken out while they're added to, because this uses the runner.
+        let adders = std.mem.replace(mut r.adders, [])
+        let result = match cell {
+            .Some(x) => try add_long(mut adders[at], p, mut r, x),
+            .None => try add_value(mut adders[at], p, mut r, p.totals[s.first_total.to_u64() + i].value),
+        }
+        r.adders = move adders
+        result?
     }
 }
