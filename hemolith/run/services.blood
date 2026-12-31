@@ -20,9 +20,10 @@ pub struct RowAt { pub table: u32, pub number: u64 }
 /// The caller then reads single fields straight out of the batch with `value.Row`, without another
 /// copy, and uses the same batch again for the next call.
 ///
-/// **Batches.** A layer adds items while `has_room()` is true, then stops. It always adds at least one
-/// if there is one, so a row that's bigger than the batch still gets through. Ops that return a bool
-/// say whether there are more. That can only be true if the call added something.
+/// **Batches.** A layer adds items while `has_room()` is true, then stops. If it copies whole pages of
+/// rows, it only has to look after each page, but it never adds more items than `room()`. It always adds
+/// at least one if there is one, so a row that's bigger than the batch still gets through. Ops that
+/// return a bool say whether there are more. That can only be true if the call added something.
 ///
 /// **Numbers.** `table` and `index` are the numbers in the schema. A unique rule and a reference field
 /// each have an index too: `Unique.number` and `Field.index`. The caller only asks for ones that exist.
