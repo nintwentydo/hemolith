@@ -449,6 +449,8 @@ MISTAKES = [
     ("a start goes round again once it has the new structure", "tables.blood",
      "        .Ok(.Some(plan)) => std.sync.Shared.release(std.mem.replace(mut s.plan, move plan)),\n",
      "        .Ok(.Some(plan)) => {\n            snapshot.close()\n            std.sync.Shared.release(std.mem.replace(mut s.plan, move plan))\n            return s.start()?\n        },\n"),
+    ("a start goes round again if it had to work out the new structure", "tables.blood",
+     "    .Some(share_plan(db, newer))\n}\n", "    std.sync.Shared.release(share_plan(db, newer))\n    newer_plan(db, n, known)?\n}\n"),
     ("a start drops the new structure and goes on with the one it knew", "tables.blood",
      "std.sync.Shared.release(std.mem.replace(mut s.plan, move plan))", "std.sync.Shared.release(move plan)"),
     ("a request that's running goes by the newest structure", "layer.blood",
