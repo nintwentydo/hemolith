@@ -19,6 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
+from ending import run_with_limit
 FILES = "apply.blood", "steps.blood"
 
 
@@ -69,16 +71,13 @@ def main():
             try:
                 if text:
                     path.write_text(text)
-                # If Python kills `blood`, its test program runs on. `timeout` asks `blood` to end, and then both do.
-                ran = subprocess.run(["timeout", "--foreground", "-k", "30", "300", "blood", "--db", str(copy / "cache"), "--json", "test", "hemolith/schema", "-k", "count"], cwd=copy, capture_output=True, text=True)
-                if ran.returncode == 124:
-                    return "no result: it took more than 300 s"
+                ran = run_with_limit(["blood", "--db", str(copy / "cache"), "--json", "test", "hemolith/schema", "-k", "count"], 300, cwd=copy)
                 said = json.loads(ran.stdout)
                 if said["refused"] or not said["choices"]:
                     return "didn't build"
                 stops = [choice["observation"]["stop"] for choice in said["choices"]]
                 return "noticed" if "Failed" in stops else "NOT NOTICED" if all(stop == "Complete" for stop in stops) else f"no result: {stops}"
-            except (ValueError, KeyError) as error:
+            except (ValueError, KeyError, subprocess.TimeoutExpired) as error:
                 return f"no result: {error!r}"[:300]
             finally:
                 path.write_text(right)

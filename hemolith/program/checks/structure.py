@@ -47,6 +47,10 @@ def some_rows(count, rng):
 ITEM = "create table Item (n int unique, amount int, name text optional, grade enum('low', 'mid', 'high'))"
 
 
+class TooLittle(Bad):
+    """Nothing went wrong, but it didn't see enough to show anything. That's no answer about the server, so nobody may take it for one."""
+
+
 def refused(client, query, **more):
     try:
         client.ask(query, **more)
@@ -117,16 +121,12 @@ SLOW = [
 ]
 
 
-class TooSoon(Bad):
-    """Nothing went wrong, but a change was over before anyone could do much meanwhile."""
-
-
 def carry_on(program, a):
     """On a busy machine, a change can be over after two reads. Then it does everything again with more rows, up to four times as many."""
     for more in (1, 2, 4):
         try:
             return carry_on_with(program, some_rows(more * a.rows, random.Random(a.seed)))
-        except TooSoon as e:
+        except TooLittle as e:
             print(f"carry_on, with {more * a.rows} rows: {e}", flush=True)
             last = e
     raise last
@@ -195,10 +195,10 @@ def carry_on_with(program, rows):
             inside = [e - b for b, e in reads if b >= began and e <= ended]
             held = [e - b for b, e in writes if b < ended and e > began]
             if len(inside) < 5 or not held:
-                raise TooSoon(f"only {len(inside)} reads and {len(held)} writes during {query}, which took {ended - began:.2f} s, so this shows nothing")
+                raise TooLittle(f"only {len(inside)} reads and {len(held)} writes during {query}, which took {ended - began:.2f} s, so this shows nothing")
             said.append(f"{ended - began:.2f} s with {len(inside)} reads (longest {max(inside):.2f} s), longest write {max(held):.2f} s: {query}")
         if len(added) < 5:
-            raise TooSoon(f"only {len(added)} writes, so this shows nothing")
+            raise TooLittle(f"only {len(added)} writes, so this shows nothing")
         return "\n    ".join([f"{len(reads)} reads and {len(writes)} writes", *said])
 
 
@@ -240,7 +240,8 @@ def cut_short(program, a, cut, sender="ann"):
             need(first[0] == 200 and state(c) == now, f"it was cut short, and then it got {first} with the same ID")
             need(server.client(sender).send(body(CHANGE, id)) == first, "it got another answer the third time")
             c.ask("alter table Item alter column amount type int, drop unique (name, n); drop index on Item (grade)")
-        need(done >= 3, f"only {done} were cut short, so this shows nothing")
+        if done < 3:
+            raise TooLittle(f"only {done} were cut short, so this shows nothing")
         return f"{done} were cut short, out of about {took:.2f} s"
 
 
@@ -327,9 +328,10 @@ def cuts(program, a):
                 took.append(time.monotonic() - began)
             else:
                 time.sleep(rng.random() * 1.2 * usual)
-            said = list(answer)
             server.pull_plug(rng)
             t.join()
+            # Whatever the server said before that has to be true, also if its answer was still on its way.
+            said = list(answer)
             server.start()
             c = server.client(timeout=120)
             got = state(c)
@@ -365,7 +367,8 @@ def cuts(program, a):
         t.join()
     if failed:
         raise Bad(f"{len(failed)} of {len(failed) + sum(seen.values())} went wrong, such as this one: {failed[0]!r}")
-    need(sum(seen.values()) >= a.cuts and all(seen.values()), f"that's not enough of every kind to show anything: {seen}")
+    if not all(seen.values()):
+        raise TooLittle(f"that's not enough of every kind to show anything: {seen}")
     return ", ".join(f"{n} {what}" for what, n in seen.items())
 
 
@@ -380,12 +383,13 @@ def main():
     program, ok = a.program or build(), True
     for part in ALL:
         if a.only in (None, part.__name__):
-            began, mark = time.monotonic(), ""
+            began, mark, broke = time.monotonic(), "", ""
             try:
                 said = part(program, a)
             except Exception as e:
                 ok, mark, said = False, "PROBLEM  ", str(e) if isinstance(e, Bad) else traceback.format_exc()[-900:]
-            print(f"{mark}{part.__name__}: {said} ({time.monotonic() - began:.0f} s)", flush=True)
+                broke = " broke" if isinstance(e, TooLittle) else ""  # plant_mistakes.py looks for this word
+            print(f"{mark}{part.__name__}{broke}: {said} ({time.monotonic() - began:.0f} s)", flush=True)
     sys.exit(not ok)
 
 

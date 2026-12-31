@@ -280,16 +280,17 @@ class Hanging:
 def fill(h):
     """Sends writes to two databases on the disk that hangs, until no more of them get a turn. Some run out of time before they get as far
     as the disk, most of all on a busy machine. Then their turns are free again, and a third database could get by on one of those."""
-    writes, held = {name: h.crowd(name, CROWD) for name in ("one", "two")}, 0
+    writes, held = {name: h.crowd(name, CROWD) for name in ("one", "two")}, []
     for again in range(1, 11):
         time.sleep(LIMIT + 1)
-        before, held = held, h.still_waiting()
-        if held == before:
+        held.append(h.still_waiting())
+        # A whole crowd can run out of time by chance. So two in a row have to change nothing.
+        if held[-3:] == 3 * held[-1:]:
             return writes["one"] + writes["two"]
         for name, sent in writes.items():
             last = {id(w.client): w for w in sent}
             writes[name] = sent + h.crowd(name, [w.client for w in last.values() if w.code], first=again * 1000)
-    raise Bad(f"{h.name}: after ten crowds, more writes still get a turn, and {held} have one. So this shows nothing")
+    raise Bad(f"{h.name}: after ten crowds, more writes still get a turn. After each, this many had one: {held}. So this shows nothing")
 
 
 def crowds(h):

@@ -129,7 +129,9 @@ MISTAKES = [
     ("a folder that's a mix of two databases is used and deleted", E + "folders.blood",
      "        if found.is_some() || !is_plain_file(", "        if !is_plain_file(", FOLDERS),
     ("a removed database takes another one's data file with it", E + "folders.blood",
-     "        if is_there(\"$folder/$main\")? && !is_likely_own(", "        if false && !is_likely_own(", ("old_list.py", "--only", "mixed up")),
+     # It looks at the ID before it touches anything, and again before it deletes the file.
+     ("        if is_there(\"$folder/$main\")? && !is_likely_own(", "            if is_likely_own(folder, name, d.id)? {"),
+     ("        if false && !is_likely_own(", "            if name == main || is_likely_own(folder, name, d.id)? {"), ("old_list.py", "--only", "mixed up")),
     ("someone's logs go because their data file isn't this database's", E + "folders.blood",
      # The logs have a rule of their own too, for when there's no data file any more.
      ("        if is_there(\"$folder/$main\")? && !is_likely_own(", "            if name.starts_with(\"log\") && !is_surely_own(folder, main, d.id)? { continue }\n"), ("        if false && !is_likely_own(", ""), FOLDERS),

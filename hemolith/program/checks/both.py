@@ -1597,7 +1597,9 @@ def moments(steps, every, seed):
 def missing(kind, split, counts):
     """What should have happened by now, and hasn't."""
     wanted = [what.replace("DISK", name) for what in MUST[kind] for name in (SPLITS[split]["names"] if "DISK" in what else ("",))]
-    return [what for what in wanted if not any(k and seen.startswith(what) for seen, k in counts.items())]
+    # What was counted can say more than that, and one of these can start like another. The longest that fits is the one that happened.
+    happened = {max((what for what in wanted if seen.startswith(what)), key=len, default=None) for seen, k in counts.items() if k}
+    return [what for what in wanted if what not in happened]
 
 
 @contextlib.contextmanager
