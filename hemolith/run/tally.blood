@@ -134,6 +134,7 @@ priv fn take_groups(mut r: Runner, t: Tally, table: u32, left_out: Vec<EndTest>)
         r.counts.push(t.found[i].count)
         groups += 1
     }
+    check_time(mut r, t.found.len() % ROWS_PER_LOOK)?
     // From here on, [[bytes_held]] sees them.
     let_go(mut r, bytes)
     groups

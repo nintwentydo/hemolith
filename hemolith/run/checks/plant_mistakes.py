@@ -221,6 +221,8 @@ MISTAKES = [
      "        if (i + 1) % ROWS_PER_LOOK == 0 { cutoff.check()? }\n", ""),
     ("nothing can stop groups from being taken out of a tally", "tally.blood",
      "        if (i + 1) % ROWS_PER_LOOK == 0 { check_time(mut r, ROWS_PER_LOOK)? }\n", ""),
+    ("a few groups at a time never bring the next look at the clock closer", "tally.blood",
+     "    check_time(mut r, t.found.len() % ROWS_PER_LOOK)?\n", ""),
     ("groups are made before anyone asks if there's room", "tally.blood",
      "    hold_other(mut r, bytes)?\n", "    r.other_bytes += bytes\n"),
     ("any total is taken for a number of rows", "tally.blood",
