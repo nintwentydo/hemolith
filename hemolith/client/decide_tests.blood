@@ -213,7 +213,7 @@ test "an answer is only complete if it's whole, says so, and has no error in it"
     let start = r#"{"columns":[{"name":"t","type":"money(2)"}],"rows":[]"#
     for end in [r#","changed":0,"complete":true}"#, ",\"complete\":true}\n"] { assert says_complete(std.bytes.of_str("$start$end")) }
     for end in ["", "}", r#","complete":false}"#, r#","complete":1}"#, r#","complete":true"#, r#","complete":true}x"#, r#","complete":true}{}"#,
-                r#","error":{},"complete":true}"#, r#","complete":true,"error":null}"#, r#","rows":[,"complete":true}"#] {
+                r#","error":{},"complete":true}"#, r#","complete":true,"error":null}"#, r#","complete":true,"next":1}"#, r#","complete":true,"complete":false}"#, r#","more":{"complete":true}}"#, r#","rows":[,"complete":true}"#] {
         assert !says_complete(std.bytes.of_str("$start$end"))
     }
 }

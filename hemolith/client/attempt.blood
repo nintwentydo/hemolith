@@ -43,14 +43,18 @@ priv fn try_whole(c: Client, work: Work, id: str, until: u64, mut answer: Option
     }
 }
 
-/// Whether a body is one whole piece of JSON that says it's complete, and has no error in it. `hemolith.wire` stops at a
-/// type that it doesn't know, so it hasn't looked at the end.
+/// Whether a body is one whole piece of JSON that ends by saying it's complete, and has no error in it. `hemolith.wire`
+/// stops at a type that it doesn't know, so it hasn't looked at the end.
 priv fn says_complete(body: [u8]) -> bool {
-    let whole = std.json.Cursor.new(body)
     let said = try {
-        let rest = whole
-        rest.skip_value()?
-        rest.at_end() && whole.field("complete")?.as_bool()? && whole.get_field("error")?.is_none()
+        let rest = std.json.Cursor.new(body)
+        let (complete, failed) = (false, false)
+        while rest.next_field()? is .Some(f) {
+            failed = failed || f.key_raw == b"error"
+            // Only the last one counts, because nothing comes after the real one.
+            complete = f.key_raw == b"complete" && f.value.as_bool()?
+        }
+        complete && !failed && rest.at_end()
     }
     said is .Ok(true)
 }
@@ -317,8 +321,8 @@ priv fn refused(status: u16, move e: hemolith.wire.Error, retry_after_ms: Option
     Came {
         outcome: heard(status, e),
         trouble: trouble("", ""), was_full: status == 503 && e.code == FULL,
-        // Exactly what the server sends then. The code alone, with marks that say something else, isn't believed.
-        happened: status == 500 && e.code == "saved_without_answer" && e.maybe_done() && !e.settled(),
+        // The code is only for this. With another status, or a mark that says it surely didn't happen, it isn't believed.
+        happened: status == 500 && e.code == "saved_without_answer" && e.maybe_done(),
         refusal: .Some(e), retry_after_ms: if status == 503 { retry_after_ms } else { .None },
     }
 }
