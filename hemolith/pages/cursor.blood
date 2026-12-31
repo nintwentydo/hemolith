@@ -139,7 +139,8 @@ pub fn Write.part<S: PageReader + std.Copy>(w: Write<S>, tree: u64, from: [u8], 
 /// are more after them.
 ///
 /// It stops at `most` entries, or at the first page that makes `into` at least `full` bytes long. But if there are any entries, it always
-/// gives one. `into` can end up a page longer than `full`, and no more. To carry on, ask again from the last key with a zero byte added.
+/// gives one. `into` can end up a page longer than `full`, or than it was if that's already more, but no longer. To carry on, ask again
+/// from the last key with a zero byte added.
 ///
 /// It mostly copies whole pages, so `into` also gets what's between the values. They aren't always in the order of their keys, and there can
 /// be other bytes after the last one.

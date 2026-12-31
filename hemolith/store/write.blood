@@ -190,6 +190,7 @@ pub fn Write.part(mut w: Write, s: Session, tree: u64, from: [u8], to: Option<[u
 
 /// `Tree.part_onto`, seeing what this write has changed.
 pub fn Write.part_onto(mut w: Write, s: Session, tree: u64, from: [u8], limit: u64, full: u64, mut into: Vec<u8>, mut out: hemolith.pages.Places) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    out.clear()
     check_reader(w, s)?
     let reader = s.reader()
     let Write { store, inner, base, most } = move w

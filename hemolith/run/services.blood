@@ -404,8 +404,8 @@ pub fn RowBatch.end_row(mut b: RowBatch, number: u64, id: std.Uuid) {
 /// Adds a row that's in `bytes` already, `len` of them from `start` on, and leaves it there. So a layer can add a whole page to `bytes`,
 /// and then each row where it lies in it, in any order.
 ///
-/// Add everything to `bytes` before the first of them. [[RowBatch.start_row]] and [[RowBatch.add]] drop what's after the rows so far, and
-/// that could be the ones still to come.
+/// Add everything to `bytes` before the first of them. [[RowBatch.start_row]], [[RowBatch.add]] and [[RowBatch.add_absent]] drop what's
+/// after the rows so far, and that could be the ones still to come.
 @inline
 pub fn RowBatch.add_lying(mut b: RowBatch, number: u64, id: std.Uuid, start: u64, len: u64) {
     let end = start + len

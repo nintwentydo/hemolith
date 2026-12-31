@@ -173,7 +173,7 @@ test "ordinary: parts, lists of trees and values added to the end agree in a sna
 }
 
 test "ordinary: values read onto a buffer agree in a snapshot and a write" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -206,6 +206,31 @@ test "ordinary: values read onto a buffer agree in a snapshot and a write" {
         }
         w.give_up(s, ()).wait(s)?
         assert went.is_ok() && more == .Ok(true) && seen == ["new", "key-one1!", "key-one3!"] && rest == .Ok(false) && long == .Ok(30_000) && into[0] == 7
+    }
+}
+
+test "ordinary: values read onto a buffer are forgotten when a write refuses the next read" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        create("/db", small())?
+        create("/other", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let other = open<Error>("/other", small(), again)?
+        defer other.close()
+        let s = db.open_session()?
+        defer s.close()
+        let stranger = other.open_session()?
+        defer stranger.close()
+        save(s, 7, "a", "one")?
+        let into: Vec<u8> = [7]
+        let got = hemolith.pages.Places.new()
+        let w = s.begin()?
+        let first = try w.part_onto(s, 7, [], 1, 1000, mut into, mut got)
+        let (had, held) = (got.len(), into.clone())
+        let second = try w.part_onto(stranger, 7, [], 1, 1000, mut into, mut got)
+        w.give_up(s, ()).wait(s)?
+        assert first == .Ok(false) && had == 1
+        assert second == .Err(hemolith.pages.Error.WriteStopped) && got.len() == 0 && into == held
     }
 }
 
