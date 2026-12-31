@@ -19,15 +19,27 @@ from .to_sql import Disagree, Scope, Skip, Sql, Translator, shape as bare, trans
 MOST_DECIMAL = 2**96 - 1
 WORDS = "Hemolith refuses it for its words, and Postgres has other rules for those"
 NOTHING_THERE = "Postgres has nothing like it, and it changes no rows"
+SEVERAL_TABLES = "Postgres has no reference to several tables, so nothing there follows its delete rule"
+# How Postgres words each reason to refuse a row, by our code for it. Any other error means that changes_sql.py sent something wrong.
+SAYS = {"unique_clash": ("duplicate key value violates unique constraint", "could not create unique index"),
+        "check_failed": ("violates check constraint",), "needs_value": ("violates not-null constraint",),
+        "missing_row": ("insert or update on table",), "delete_blocked": ("update or delete on table",),
+        "bad_value": ("violates check constraint", "invalid input syntax for type", "out of range", "numeric field overflow")}
 # What Postgres can't be asked about, because it keeps no names for them.
 ABSENT = {"set inverse", "drop inverse", "add named by", "drop named by"}
 
 
 class Refusal(Exception):
-    """Postgres says the rows don't suit a change."""
-    def __init__(self, code, misfits=None):
-        super().__init__(code)
-        self.code, self.misfits = code, misfits
+    """Postgres says the rows don't suit a change. `codes` are the ones of ours that say the same."""
+    def __init__(self, *codes, misfits=None):
+        super().__init__(" or ".join(codes))
+        self.codes, self.misfits = codes, misfits
+
+
+def refusal(error):
+    """What Postgres refused a row for. If it isn't about a row, the error goes on as it is, and nobody takes it for an answer."""
+    codes = [code for code, said in SAYS.items() if any(part in str(error) for part in said)]
+    return Refusal(*codes) if codes else error
 
 
 class Waits(Exception):
@@ -152,9 +164,11 @@ class Side:
             self.settle(shape)
         except Refusal as found:
             self.leave()
-            if one.code is None or found.misfits != one.misfits or found.misfits and found.code != one.code or found.code in ("loses_data", "not_empty") and found.code != one.code:
-                raise generate.Different(f"Postgres says {found.code} {found.misfits or ''}, and the reference says {one.code or 'it works'} {one.misfits or ''}") from None
-            return Outcome()
+            if one.code in found.codes and found.misfits == one.misfits:
+                return Outcome()
+            if one.code in SAYS and {*found.codes} <= {*SAYS} and not one.misfits and not found.misfits:
+                raise Skip("a row can be refused for two reasons, and Postgres gives the other one") from None
+            raise generate.Different(f"Postgres says {found} {found.misfits or ''}, and the reference says {one.code or 'it works'} {one.misfits or ''}") from None
         except BaseException:
             self.leave()
             raise
@@ -184,7 +198,7 @@ class Side:
                 for table in shape.tables.values():
                     self.add_uniques(table)
         except SqlError as error:
-            raise Refusal(str(error)) from None
+            raise refusal(error) from None
 
     def compare_rows(self, shape, dump):
         found = {}
@@ -246,7 +260,7 @@ class Side:
                 self.patch(shape, before, after.dump)
         except SqlError as error:
             if after.code:
-                raise Refusal(str(error)) from None
+                raise refusal(error) from None
             if "duplicate key" in str(error):       # A pair that goes both ways is a unique index there, and that never waits.
                 raise Waits from None
             raise
@@ -440,6 +454,8 @@ class Side:
         except SqlError as error:
             if "duplicate key" in str(error):
                 raise Waits from None
+            if "violates foreign key constraint" not in str(error):
+                raise
             raise Skip("Postgres looks at links before it changes a table, and Hemolith can wait") from None
         steps = [shape]
         for change in changes:
@@ -453,6 +469,9 @@ class Side:
         for i, change in enumerate(changes, 1):
             if not self.carry_out(steps[i - 1], steps[i], change, i, notes):
                 self.absent[place + i - 1] = NOTHING_THERE
+        for (number, f), places in notes.deletes.items():
+            if any(table.made == number and len(table.fields[f][1]) > 1 for table in last.tables.values()):
+                self.absent |= {place + i - 1: SEVERAL_TABLES for i in places}
         tables = [table for table in last.tables.values() if table.made in touched]
         self.look(last, tables, notes)
         with self.together():
@@ -490,7 +509,6 @@ class Side:
         """One change to the columns and the values in them. Gives False if there was nothing to do. Rules wait until the end."""
         if isinstance(change, t.Create):
             self.create(after, after.tables[change.table])
-            notes.start(after.tables[change.table], 0)
             return True
         if isinstance(change, s.DropTable):
             for table in after.tables.values():
@@ -507,9 +525,10 @@ class Side:
             return isinstance(change, (t.CreateIndex, s.DropIndex))
         e, table = change.edits[0], before.tables[change.table]
         new = after.tables[e.to if e.what == "rename to" else change.table]
-        key = table.made, e.name
-        for names in table.uniques:
-            notes.rules.setdefault((table.made, names), 0)
+        key, ages = (table.made, e.name), notes.ages.setdefault(table.made, [0] * len(table.uniques))
+
+        def build_again(touched):
+            ages[:] = [i if touched(names) else age for names, age in zip(table.uniques, ages, strict=True)]
         match e.what:
             case "add column":
                 f = e.value.name
@@ -518,7 +537,7 @@ class Side:
                 notes.added[table.made, f] = i
                 notes.checks += [(table.made, bare(check)) for check, _ in e.value.checks]
                 if e.value.unique:
-                    notes.rules[table.made, (f,)] = i
+                    ages.append(i)
             case "drop column":
                 for c, _ in columns_of(e.name, table.fields[e.name]):
                     self.alter(table, f"drop column {quoted(c)}")
@@ -531,21 +550,29 @@ class Side:
                 notes.rename(table.made, e.name, e.to)
             case "type":
                 self.convert(after, table, new, e.name, i, notes)
-                if self.written_again(table, new, e.name):      # Otherwise no value changes, so no rule has to look again.
+                if self.written_again(table, new, e.name):      # Otherwise no value changes, so no unique rule has to look again.
                     notes.checks += [(table.made, bare(check)) for check in table.checks if e.name in self.words(check)]
-                    notes.build_again(table.made, lambda names: e.name in names, i)
+                    build_again(lambda names: e.name in names)
+                elif table.fields[e.name][0] == "enum" and set(table.fields[e.name][1]) - set(new.fields[e.name][1]):
+                    self.ask_between(table, e.name, notes)
             case "set default":
                 self.set_default(after, new, e.name)
             case "drop default":
                 self.alter(table, f"alter column {quoted(columns_of(e.name, table.fields[e.name])[0][0])} drop default")
             case "drop optional" if e.name in table.optional:
                 notes.required[key] = i
+            case "set on delete":
+                notes.deletes.setdefault(key, []).append(i)
             case "add value" | "rename value" | "drop value":
                 self.choices(table, new, e.name, e, i, notes)
             case "add unique":
-                notes.rules[table.made, e.names] = i
+                ages.append(i)
+            case "drop unique":
+                del ages[next(n for n, names in enumerate(table.uniques) if sorted(names) == sorted(e.names))]
             case "add check":
                 notes.checks.append((table.made, bare(e.value)))
+            case "drop constraint" if (rule := table.names[e.name])[0] in table.uniques:
+                del ages[[n for n, names in enumerate(table.uniques) if names == rule[0]][rule[1]]]     # A list can have the same one twice.
             case "drop check" | "drop constraint":
                 rule = table.made, bare(e.value) if e.value else table.names[e.name][0]
                 if rule in notes.checks:        # Another one that says the same still has to be asked.
@@ -553,7 +580,7 @@ class Side:
                 if rule[1] not in map(bare, new.checks):
                     notes.checks = [found for found in notes.checks if found != rule]
             case "add ends" | "drop ends" if e.value.both_ways:
-                notes.build_again(table.made, lambda names: {e.value.a, e.value.b} <= set(names), i)
+                build_again(lambda names: {e.value.a, e.value.b} <= set(names))
         if e.what in ("add ends", "drop ends"):
             return any(self.pair(x, names) for x in (table, new) for names in x.uniques)
         return e.what not in ABSENT
@@ -590,6 +617,8 @@ class Side:
 
     def choices(self, table, new, f, e, i, notes):
         word, column = self.engine.literal, quoted(f)
+        if e.what != "add value":
+            self.ask_between(table, f, notes)
         value = f"case when {column} = {word(e.choice)} then {word(e.to)} else {column} end" if e.what == "rename value" else column
         fits = f"{column} <> {word(e.choice)}" if e.what == "drop value" else "true"
         self.alter(table, f"alter column {column} drop default")
@@ -639,6 +668,13 @@ class Side:
             del lost[row]
             self.send(f"update {name} set {now} = '{target}'{f", {column} = '{x}'" if len(after) > 1 else ''} where id = '{row}'")
 
+    def ask_between(self, table, f, notes):
+        """A choice of f has gone or has another name. So a check that compares f with another enum can have another answer, unless both
+        use the same type and change together."""
+        own = table.enums.get(f)
+        others = {x for x, (word, _) in table.fields.items() if x != f and word == "enum" and (own is None or table.enums.get(x) != own)}
+        notes.checks += [(table.made, bare(check)) for check in table.checks if f in self.words(check) and others & set(self.words(check))]
+
     @staticmethod
     def words(check):
         """Every word in a check, apart from the quoted text. `date '2020-01-01'` has the word `date`, which could be a field too."""
@@ -675,8 +711,8 @@ class Side:
                 wrong += [(notes.required[table.made, f], n, lost)] if lost else []
             if wrong:
                 self.refuse("does_not_fit", table, min(wrong)[-1])
-        rules = [(i, list(made).index(number), made[number].uniques.index(names), made[number], names)
-                 for (number, names), i in notes.rules.items() if i and number in made and names in made[number].uniques]
+        rules = [(age, at, n, table, names) for at, (number, table) in enumerate(made.items()) if number in notes.ages
+                 for n, (names, age) in enumerate(zip(table.uniques, notes.ages[number], strict=True)) if age]
         for *_, table, names in sorted(rules, key=lambda rule: rule[:3]):
             self.look_unique(table, names)
         asked = {}
@@ -716,7 +752,7 @@ class Side:
     @staticmethod
     def refuse(code, table, found):
         found = sorted(found)
-        raise Refusal(code, {"table": table.name, "count": len(found), "pairs" if isinstance(found[0], list) else "first": found[:10]})
+        raise Refusal(code, misfits={"table": table.name, "count": len(found), "pairs" if isinstance(found[0], list) else "first": found[:10]})
 
 
 class Notes:
@@ -725,15 +761,12 @@ class Notes:
     def __init__(self):
         self.added, self.required = {}, {}      # field to the change that did it
         self.unfits = {}        # field to the rows it lost a value in, each with the change that took it, and what a link pointed at
-        self.rules = {}         # unique rule to the change that made it, or 0 if it was there
+        self.deletes = {}       # reference to the changes that set its delete rule
+        self.ages = {}          # table's number to the change that made each of its unique rules, or 0 for one that was there
         self.checks = []        # (table's number, a check)
 
-    def start(self, table, i):
-        for names in table.uniques:
-            self.rules[table.made, names] = i
-
     def parts(self):
-        return self.added, self.required, self.unfits
+        return self.added, self.required, self.unfits, self.deletes
 
     def forget(self, key):
         for part in self.parts():
@@ -743,9 +776,3 @@ class Notes:
         for part in self.parts():
             if (made, old) in part:
                 part[made, new] = part.pop((made, old))
-        self.rules = {(number, tuple(new if f == old and number == made else f for f in names)): i for (number, names), i in self.rules.items()}
-
-    def build_again(self, made, touched, i):
-        for number, names in self.rules:
-            if number == made and touched(names):
-                self.rules[number, names] = i

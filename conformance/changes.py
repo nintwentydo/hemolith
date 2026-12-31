@@ -158,8 +158,8 @@ class Checks(generate.Checks):
         return outcomes
 
     def compare_reply(self, asked, got, ends_in_change):
-        """One request's reply. If the last statement changes the structure, there's only one right reason for its rows to be
-        refused. Two mistakes in the words of a request can still come in any order."""
+        """One request's reply. If a list of changes is refused because of its rows, there's only one right reason, whatever comes after
+        it. Two mistakes in the words of a request can come in any order, and so can two reasons to refuse one row."""
         shown = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
         code = str(error.get("code")) if "error" in got else None
@@ -178,9 +178,11 @@ class Checks(generate.Checks):
                     raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {shown}")
                 if error.get("misfits") != asked.misfits:
                     raise Different(f"The rows that don't fit should be {json.dumps(asked.misfits)}, and the program gives {shown}")
+                if code != asked.code and len(meanings) > 1:
+                    self.codes.needed[code, asked.code] += 1
                 return Outcome()
             words = asked.code in STATIC and set(meanings) & STATIC
-            rows = not ends_in_change and asked.code not in STATIC and set(meanings) - STATIC
+            rows = not ends_in_change and not by_rows(asked.code, asked.misfits) and asked.code not in STATIC and set(meanings) - STATIC
             if not words and not rows or rows == {"delete_blocked"} and not blockers_fit(error.get("blockers")):
                 raise Different(f"The reference gives {asked.code}, and the program gives {shown}")
             return Outcome(other=(asked.code, code))
@@ -199,6 +201,8 @@ def can_come_right(change, code):
     end, and so is what its checks say."""
     what = change.edits[0].what if isinstance(change, s.Alter) else change.edit.what if isinstance(change, s.AlterType) else type(change).__name__
     made = "Create", "add column", "type"
+    if what in ("add check", "add column", "Create") and code in ("many_rows", "whole_row", "same_both_sides"):
+        return True         # Only a check can give these, and a later change might drop it.
     return what in {"table_in_use": ("DropTable",), "type_in_use": ("DropType",), "unknown_table": made,
                     "bad_rule": (*made, "drop column", "drop value", "add unique", "add check", "CreateIndex"),
                     "bad_ends": (*made, "add ends", "set optional"), "one_end_unique": (*made, "add ends", "add unique"),
@@ -387,6 +391,8 @@ def main(args=None):
     print(tally.show())
     if checks.side:
         print("\nReads after a change: " + ", ".join(f"{count} {what}" for what, count in checks.side.reads.most_common()))
+    if codes.report():
+        print("\n" + codes.report())
     missing = tally.missing(options.against == "postgres") if options.case is None and not found else []
     if missing and options.count >= ENOUGH:
         print("\nThis proves too little, because:\n" + "\n".join(f"  {why}" for why in missing))
