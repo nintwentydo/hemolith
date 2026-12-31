@@ -559,7 +559,42 @@ class Bench:
         return folder
 
     def load(self):
+        for db in self.databases(only_real=True):
+            if not self.can_still_read(db):
+                os.unlink(self.done("load", db["name"]))
         self.for_each("load", self.databases(only_real=True), self.load_one)
+
+    def can_still_read(self, db):
+        """Can this build of the server use the files that another build loaded? Loading takes hours, so it only happens again if it has to."""
+        kept, made = self.marker("load", db["name"]), self.program_made(db)
+        if not made or self.args.again or self.changed("load", db) != []:
+            return True  # there's nothing to try, or it's loaded again anyway
+        by = kept.get("read_by") or [((kept.get("result") or {}).get("program") or {}).get("id")]
+        if made["id"] in by:
+            return True
+        say(f"{self.size}, {db['name']}: another build of the server loaded this, so we ask this one a question about it")
+        try:
+            why = self.one_question(db)
+        except (Exception, SystemExit) as e:
+            say(f"{self.size}, {db['name']}: this server doesn't work here at all, so what's loaded stays as it is. It {trouble_of(e).kind}. {trouble_of(e).why}")
+            return True
+        if why:
+            say(f"{self.size}, {db['name']}: this server can't use what's loaded, so it has to be loaded again: {why}")
+            return False
+        write_json(self.done("load", db["name"]), kept | {"read_by": [*filter(None, by), made["id"]]})
+        return True
+
+    def one_question(self, db):
+        """Ask the shortest question we have an answer for. Returns what's wrong with the answer, if anything is."""
+        data, out = self.fresh(db, f"check-{os.getpid()}"), os.path.join(self.home, db["name"], f"out-{os.getpid()}")
+        try:
+            with self.server(db, data, self.args.quiet_cores):
+                asked = self.within(db, "ask", self.driver_command(db, "ask", "-out", out, "-clients", "1", "-workloads", "products_by_category", data=data),
+                                    stderr=subprocess.PIPE)
+        finally:
+            self.remove(data)
+            self.remove(out)
+        return None if asked.returncode == 0 else (asked.stdout.strip().splitlines() + asked.stderr.strip().splitlines() or ["it said nothing"])[0].strip()[:300]
 
     def load_one(self, db):
         began = time.time()

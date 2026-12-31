@@ -32,7 +32,7 @@ the preset or Hemolith's server, and it says what changed. It doesn't notice cha
 **A new Hemolith server doesn't load its data again.** It's checked and timed again, but with the files that an older one loaded, and the results say
 which build that was. If the files' format has changed, the new server refuses them, and `load --db hemolith --again` is what's needed.
 
-**To see that everything works,** `all --size tiny --preset try --no-lock` does every step in minutes. Its page starts by saying that nobody should
+**To see that everything works,** `all --size tiny --preset try` does every step in minutes. Its page starts by saying that nobody should
 use its figures.
 
 ### A run that nobody watches
@@ -63,7 +63,7 @@ doesn't start three times in a row isn't tried again on that size.
 `trouble.py` proves all this. It makes a real server die, hang, never start and give a wrong answer, cuts a whole run off, and looks at the results:
 
 ```sh
-python3 bench/bench.py all --size tiny --preset try --no-lock --work WORK --data DATA    # something to start from
+python3 bench/bench.py all --size tiny --preset try --work WORK --data DATA    # something to start from
 python3 bench/trouble.py --base WORK --data DATA --work FOLDER
 ```
 

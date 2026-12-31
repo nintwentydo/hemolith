@@ -71,10 +71,13 @@ def make(kind, args):
                 soon(0.5, *action, self.server.name)
             return measure(self, *a)
 
-        def one_each(self, dbs=None, turns=B.turns):  # so that the workload has a server to itself
-            return [[(db, [w])] for turn in turns(self, dbs) for db, ws in turn for w in ws]
+        def by_itself(self, dbs=None, turns=B.turns):  # so that nothing else is lost with this workload's server
+            planned = turns(self, dbs)
+            alone = [[(db, [WORKLOAD])] for turn in planned for db, ws in turn if db["name"] == VICTIM and WORKLOAD in ws]
+            rest = [[(db, [w for w in ws if db["name"] != VICTIM or w != WORKLOAD]) for db, ws in turn] for turn in planned]
+            return alone + [turn for turn in ([(db, ws) for db, ws in turn if ws] for turn in rest) if turn]
 
-        R.measure, B.turns = trouble_while_timing, one_each
+        R.measure, B.turns = trouble_while_timing, by_itself
     elif kind in ("ends-at-once", "never-listens"):
         docker_args = B.docker_args
         script = os.path.join(args.work, kind + ".sh")
@@ -99,10 +102,10 @@ def make(kind, args):
 
 def command_for(kind, args, number, healthy=False):
     home = os.path.join(args.work, kind)
-    c = ["all", "--preset", "try", "--size", "tiny", "--db", f"{OTHER},{VICTIM}", "--clients", "1,8", "--no-lock", "--work", os.path.join(home, "work"),
+    c = ["all", "--preset", "try", "--size", "tiny", "--db", f"{OTHER},{VICTIM}", "--clients", "1,8", "--lock", args.lock, "--work", os.path.join(home, "work"),
          "--data", args.data, "--results", os.path.join(home, "results"), "--port-shift", str(args.port_shift + 100 * number),
          "--work-cores", args.cores, "--quiet-sets", args.quiet_sets, "--server-cores", args.server_cores, "--client-cores", args.client_cores,
-         "--quiet-cores", args.server_cores, "--quiet-client-cores", args.client_cores, "--program", os.path.join(args.base, "bin", VICTIM)]
+         "--quiet-cores", args.quiet_sets.split("/")[0].split(":")[0], "--quiet-client-cores", args.quiet_sets.split("/")[0].split(":")[1], "--program", os.path.join(args.base, "bin", VICTIM)]
     return [sys.executable, os.path.abspath(__file__), "--one", "none" if healthy else kind, "--work", args.work, "--", *c]
 
 
@@ -194,8 +197,9 @@ def main():
     p.add_argument("--port-shift", type=int, default=4000)
     p.add_argument("--cores", default="0-23")
     p.add_argument("--quiet-sets", default="0-3:4-7/8-11:12-15/16-19:20-23")
-    p.add_argument("--server-cores", default="0-3")
-    p.add_argument("--client-cores", default="4-7")
+    p.add_argument("--server-cores", default="24-27")
+    p.add_argument("--client-cores", default="28-31")
+    p.add_argument("--lock", default="/mnt/data/databases/.timing.lock", help="nothing here is a real timing, but it uses the timing cores, so it waits its turn")
     p.add_argument("--one", help=argparse.SUPPRESS)  # how it starts itself again, with one kind of trouble
     p.add_argument("rest", nargs="*")
     a = p.parse_args()

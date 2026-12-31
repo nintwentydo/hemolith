@@ -603,6 +603,37 @@ class Failures(unittest.TestCase):
         self.assertTrue(b.skip("check", db))
         self.assertFalse(os.path.exists(b.failure_path("check", db)))
 
+    def test_what_another_build_loaded_is_only_loaded_again_if_it_has_to_be(self):
+        b = self.bench(db="a")
+        db = b.spec["databases"][0]
+        b.program_made = lambda db: {"id": "new"}
+        loaded, asked = [], []
+        b.load_one = lambda db: loaded.append(db["name"]) or b.mark("load", db, result={"program": {"id": "new"}})
+
+        def answer(what):
+            def one_question(db):
+                asked.append(db["name"])
+                if isinstance(what, BaseException):
+                    raise what
+                return what
+            return one_question
+
+        b.mark("load", db, result={"program": {"id": "old"}})
+        b.one_question = answer(bench.Trouble("never started", "exit code 1"))  # it can't load anything either, so don't lose what's there
+        b.load()
+        self.assertEqual((loaded, asked), ([], ["a"]))
+        b.one_question = answer(None)
+        b.load()
+        self.assertEqual((loaded, asked), ([], ["a", "a"]))
+        b.load()
+        self.assertEqual(asked, ["a", "a"])  # it could read them, and that's been noted
+        b.mark("load", db, result={"program": {"id": "old"}})
+        b.one_question = answer("other_format_version")
+        b.load()
+        self.assertEqual((loaded, asked), (["a"], ["a"] * 3))
+        b.load()
+        self.assertEqual((loaded, asked), (["a"], ["a"] * 3))
+
     def runs(self, b, fails):
         """Stand in for the servers. `fails` says which (database, workload) fail, and how."""
         tried = []
