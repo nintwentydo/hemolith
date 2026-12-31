@@ -65,6 +65,28 @@ test "the kinds of file system that we know have their names, and others have th
     provide { std.os.Libc, Disk.Linux } { assert Disk.about("/proc", "version")?.kind == 0x9FA0 && Disk.about("/proc", "version")?.reads_directly != .Some(true) }
 }
 
+/// People move a file to another disk and leave a link. Linux can also mount another file there. Then the folder says nothing about it.
+test "a file is asked about where it really is, and not where its name is" {
+    provide { std.sys.Host, std.os.Libc, Disk.Linux } {
+        let dir = std.test.TempDir.new_in("/var/tmp", "hemolith-direct-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/file", marked(BLOCK))?
+        std.sys.Fs.symlink("/proc/version", "${dir.path()}/far")?
+        std.sys.Fs.symlink("file", "${dir.path()}/near")?
+        std.sys.Fs.symlink("/proc/no such file", "${dir.path()}/nowhere")?
+        let here = Disk.about(dir.path(), "file")?
+        assert here.kind != 0x9FA0
+        assert Disk.about(dir.path(), "far")?.kind == 0x9FA0
+        assert Disk.about(dir.path(), "near")? == here
+        // This one will be made in the folder.
+        assert Disk.about(dir.path(), "not there yet")?.kind == here.kind
+        assert (try Disk.about(dir.path(), "nowhere")).is_err()
+        // Nobody has to be allowed to read it.
+        std.os.close(std.os.open_bytes("${dir.path()}/locked", std.os.O_CREAT | std.os.O_WRONLY, 0)?)?
+        assert Disk.about(dir.path(), "locked")?.kind == here.kind
+    }
+}
+
 test "since 6.1, Linux says whether ext4 and XFS can do it" {
     provide { std.sys.Host, std.os.Libc, Disk.Linux } {
         let version = std.sys.Fs.read_text("/proc/sys/kernel/osrelease")?.split(".")

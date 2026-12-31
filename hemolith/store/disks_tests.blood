@@ -80,46 +80,24 @@ test "disks: one that nobody can say anything about wasn't tested either" {
     }
 }
 
-/// Two disks. What's in `/far` is on another kind of file system.
-priv layer TwoDisks: hemolith.direct.Disk needs { hemolith.direct.Disk } {
+/// One file is on another disk, because it's a link or because somebody mounted it there. Linux may not be able to say which kind.
+priv layer OneElsewhere(which: str, kind: Option<u64>): hemolith.direct.Disk needs { hemolith.direct.Disk } {
     fn about(folder: str, name: str) -> hemolith.direct.About fails { std.sys.IoError } {
-        let _ = name
-        hemolith.direct.About { kind: if folder == "/far" { BTRFS } else { hemolith.direct.XFS }, reads_directly: .None }
+        if name != which { return hemolith.direct.About { kind: hemolith.direct.XFS, reads_directly: .None } }
+        hemolith.direct.About { kind: kind ?? { fail std.sys.io(.NotFound, "$folder/$name") }, reads_directly: .None }
     }
     ..
 }
 
-/// People move part of a database to another disk, and leave a link.
-test "disks: each file that's a link is on the disk that the link leads to" {
-    for name in ["data", "log0", "log1"] {
-        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, TwoDisks } {
+/// People move part of a database to another disk.
+test "disks: each of a database's files counts" {
+    for (which, kind, is_proven) in [("data", Option<u64>.Some(BTRFS), false), ("log0", .Some(BTRFS), false), ("log1", .Some(BTRFS), false), ("data", .None, false), ("log1", .None, false), ("log1", .Some(hemolith.direct.EXT4), true)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, OneElsewhere(which, kind) } {
             create("/db", small())?
-            std.sys.Fs.make_dir_all("/far")?
-            assert is_on_proven_disk("/db")
-            std.sys.Fs.rename("/db/$name", "/far/$name")?
-            std.sys.Fs.symlink("/far/$name", "/db/$name")?
-            assert !is_on_proven_disk("/db")
+            assert is_on_proven_disk("/db") == is_proven
             let db = open<Error>("/db", small(), again)?
             defer db.close()
-            assert db.warning() == .Some(warned(BTRFS, true))
-        }
-    }
-}
-
-/// Linux lets a name have any bytes, and Blood can't say where such a link leads. It still opens it.
-priv layer CantRead(link: str): std.sys.Fs needs { std.sys.Fs } {
-    fn resolve(path: str) -> str fails { std.sys.IoError } { if path == link { fail std.sys.io(.Invalid, path) }; std.sys.Fs.resolve(path)? }
-    ..
-}
-
-test "disks: a link that leads nobody knows where isn't on a disk that was tested" {
-    for name in ["data", "log0", "log1"] {
-        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, CantRead("/db/$name") } {
-            create("/db", small())?
-            assert !is_on_proven_disk("/db")
-            let db = open<Error>("/db", small(), again)?
-            defer db.close()
-            assert db.warning() == .Some(warned(0, true))
+            assert db.warning() == (if is_proven { Option<str>.None } else { .Some(warned(kind ?? 0, true)) })
         }
     }
 }
