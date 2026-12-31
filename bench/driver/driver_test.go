@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -541,6 +543,45 @@ func TestOnlyWholeRepeatsCount(t *testing.T) {
 			if r.Seconds < 0.04 {
 				t.Errorf("a repeat of %v s counts", r.Seconds)
 			}
+		}
+	}
+}
+
+func TestHemolithAsksForTheFeedInTheWayItSays(t *testing.T) {
+	var asked string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q hemolithRequest
+		if r.URL.Path == "/health" || json.NewDecoder(r.Body).Decode(&q) != nil {
+			return
+		}
+		row := fmt.Sprintf(`["%s", 9, "%s", "Ann", "Hi", 2]`, hemolithID(5), hemolithID(7))
+		if asked = "one request"; strings.Contains(q.Query, "from paths(") {
+			asked = "the client picks"
+			row = fmt.Sprintf(`["%s", "Ann", [["%s", 9, "Hi", 2]]]`, hemolithID(7), hemolithID(5))
+		}
+		fmt.Fprintf(w, `{"rows": [%s], "complete": true}`, row)
+	}))
+	defer server.Close()
+	defer func(old string) { hemolithPort = old }(hemolithPort)
+	hemolithPort = server.URL[strings.LastIndex(server.URL, ":")+1:]
+	for way, want := range map[string]string{"": "one request", "plain": "one request", "client": "the client picks", "quickly": ""} {
+		db, err := openHemolith(t.Context(), Config{Settings: "../settings", Options: map[string]string{"feed": way}})
+		if want == "" {
+			if err == nil {
+				t.Errorf("feed=%s was taken", way)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _ := db.Client(t.Context())
+		got, err := c.FriendFeed(t.Context(), 1)
+		if right := (FeedItem{Post: 5, CreatedAt: 9, Author: 7, AuthorName: "Ann", Text: "Hi", Likes: 2}); err != nil || len(got) != 1 || got[0] != right || asked != want {
+			t.Errorf("with feed=%q, %s: %+v, %v", way, asked, got, err)
+		}
+		if says, err := db.Settings(t.Context()); err != nil || !strings.HasPrefix(says["friend_feed"], want) {
+			t.Errorf("with feed=%q the results say %q, %v", way, says["friend_feed"], err)
 		}
 	}
 }
