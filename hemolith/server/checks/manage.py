@@ -653,10 +653,14 @@ def nothing_works_after(server):
     print(f"      {tries} requests beside 24 changes")
 
 
+def to_manage(name, password, body, path="/manage"):
+    return f"POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic(name, password)}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+
+
 def raw(server, name, password, body, path="/manage", more=b""):
     """A connection with one request on it that has been sent whole, and anything after it."""
     s = socket.create_connection(server.address, 30)
-    s.sendall(f"POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic(name, password)}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body + more)
+    s.sendall(to_manage(name, password, body, path) + more)
     return s
 
 
@@ -861,11 +865,12 @@ def slow_query_with_an_old_password(server):
 
 
 def query_waits_with_an_old_password(server):
-    """The same, for a query that waits for memory or for its turn when the password is replaced. One that's running by then goes on."""
+    """The same, for a query that waits for memory or for its turn when the password is replaced. One that's running by then goes on.
+    If the client has left as well, the log says that, and nothing is saved."""
     root = server.client()
     root.manage("create_role", role="r")
     root.manage("grant", role="r", permissions=[permission("add:1"), permission("read:1")])
-    for how, code in (("replace_password", "bad_login"), ("remove_user", "bad_login"), (None, None)):
+    for how, code, leaves in (("replace_password", "bad_login", False), ("remove_user", "bad_login", False), (None, None, False), ("replace_password", "client_left", True), (None, "client_left", True)):
         old = root.manage("create_user", user="app", roles=["r"])["password"]
         got = []
         holder = threading.Thread(target=lambda: got.append(server.log_in("app", old).value("read 1500 " + "x" * 5_000)))
@@ -882,11 +887,20 @@ def query_waits_with_an_old_password(server):
             time.sleep(0.2)
             if how:
                 root.manage(how, user="app")
+            before = [server.log().count(f" code={c} ") for c in ("client_left", "bad_login")]
+            if leaves:
+                s.close()
             expect(holder.is_alive() and not got, "it was over too soon to say anything")
-            status, _, said = one_answer(s)
+            status, _, said = (None, None, None) if leaves else one_answer(s)
         holder.join()
         expect(got and got[0].startswith("query "), f"the one that was running already got {got}")
-        if code:
+        if leaves:
+            until = time.monotonic() + 10
+            while (after := [server.log().count(f" code={c} ") for c in ("client_left", "bad_login")]) == before:
+                expect(time.monotonic() < until, "the log never said what became of the one that left")
+                time.sleep(0.01)
+            expect(after == [before[0] + 1, before[1]], f"after {how} and leaving, the log went from {before} to {after} for client_left and bad_login")
+        elif code:
             expect(status == 401 and json.loads(said)["error"]["code"] == code, f"after {how} the one that waited got {status} {said}")
         else:
             expect(status == 200, f"with nothing replaced, the one that waited got {status} {said}")
@@ -1888,16 +1902,41 @@ def many_users(server):
 
 MB = 1 << 20
 ONE_AT_A_TIME = {"reading_bytes_per_byte": 4096, "query_reading_bytes": 16 * MB, "structure_reading_bytes": 16 * MB, "max_reading_bytes": 16 * MB, "small_reading_bytes": MB, "turn_wait_ms": 5000}
+def lists_for_nobody(server):
+    """The log mustn't say that something was saved when a client left before it got a list. The server is held still while the client
+    sends and goes, so it surely finds the request, and nobody to answer."""
+    for action, more in (("list_users", {}), ("list_roles", {}), ("list_databases", {}), ("create_role", {"role": "for nobody"})):
+        with socket.create_connection(server.address, 30) as s:
+            # After an answer, the connection's thread waits for the next request.
+            s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            expect(s.recv(65536).startswith(b"HTTP/1.1 200 "), "there's no answer to /health")
+            server.process.send_signal(signal.SIGSTOP)
+            try:
+                os.waitpid(server.process.pid, os.WUNTRACED)
+                s.sendall(to_manage("root", server.passwords["root"], json.dumps({"action": action, **more}).encode()))
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                s.close()
+            finally:
+                server.process.send_signal(signal.SIGCONT)
+        until = time.monotonic() + 10
+        while not (found := re.findall(rf" code=(\S+) .* action={action}\b", server.log())):
+            expect(time.monotonic() < until, f"the log has no {action}")
+            time.sleep(0.01)
+        # The server looks for the client before it begins on a change, so that one isn't made either.
+        expect(found == ["client_left"], f"for {action}, the log says {found}")
+    expect(server.client().manage("list_roles") == {"roles": []}, "a role was made for nobody")
+
+
 PATIENT = {"turn_wait_ms": 20_000}
 CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
     (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (unsure_databases, ["root"], {}), (unsure_settles_itself, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
-    (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (slow_query_with_an_old_password, ["root"], {}), (query_waits_with_an_old_password, ["root"], ONE_AT_A_TIME), (waiting_with_an_old_password, ["root"], PATIENT), (lists_with_an_old_password, ["root"], PATIENT), (in_pieces, ["root"], {}), (a_clean_end, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (own_password_and_no_answer, ["root"], PATIENT), (given_up, ["root"], PATIENT), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
+    (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (slow_query_with_an_old_password, ["root"], {}), (query_waits_with_an_old_password, ["root"], ONE_AT_A_TIME), (waiting_with_an_old_password, ["root"], PATIENT), (lists_with_an_old_password, ["root"], PATIENT), (in_pieces, ["root"], {}), (a_clean_end, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (own_password_and_no_answer, ["root"], PATIENT), (given_up, ["root"], PATIENT), (lists_for_nobody, ["root"], {}), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
     (databases_come_and_go, ["root"], {}), (sent_with_it, ["root"], PATIENT), (stopping_slowly, ["root"], PATIENT), (files_come_first, ["root"], PATIENT), (files_for_nobody, ["root"], {"running": 1, **PATIENT}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (a_database_goes_during_a_list, ["root"], PATIENT), (a_list_is_from_one_moment, ["root"], PATIENT), (a_list_that_keeps_changing, ["root"], {"turn_wait_ms": 50}), (asked_before_they_left, ["root"], PATIENT), (lists_beside_changes, ["root"], PATIENT), (passwords_stay_secret, ["root"], {}),
     (odd_names, ["root"], {}), (nothing_stops_it, ["root"], {}), (from_a_web_page, ["root"], {}), (many_users, ["root"], PATIENT),
 ]
 
 # These need the stand-in's bad or slow disk, its slow queries, or its log.
-STAND_IN_ONLY = [query_waits_with_an_old_password, own_password_and_no_answer, a_database_goes_during_a_list, a_list_is_from_one_moment, a_list_that_keeps_changing, asked_before_they_left, saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running, stopping_slowly, sent_with_it]
+STAND_IN_ONLY = [query_waits_with_an_old_password, own_password_and_no_answer, a_database_goes_during_a_list, a_list_is_from_one_moment, a_list_that_keeps_changing, asked_before_they_left, saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, lists_for_nobody, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running, stopping_slowly, sent_with_it]
 
 
 def check_given(a, chosen):

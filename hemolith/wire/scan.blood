@@ -143,11 +143,11 @@ priv fn take_text(mut s: Scan) -> str fails { Trouble } {
     let first = peek(mut s)?
     let start = s.at
     if first != '"' { skip_other(mut s)?; fail wrong(start) }
-    // Nearly all text is ASCII without escapes, so the first byte that isn't is its closing quote.
-    let end = std.json.stop_at(s.src, start + 1)
-    if end < s.src.len() && s.src[end] == '"' {
-        s.at = end + 1
-        return std.text.from_utf8_slice(s.src[start + 1..end]) catch { std.Malformed { .. } => fail Trouble { at: start, kind: .NotUtf8 } }
+    // Finds the end and undoes the escapes in one go. If anything is wrong with the string, what follows says what and where.
+    let once = std.json.Pull.with_surrogates(s.src[start..], .Reject)
+    if (try once.read_str()) is .Ok(text) {
+        s.at = start + once.offset()
+        return text
     }
     decode_text(take_raw(mut s)?) catch { Trouble { at, kind } => fail Trouble { at: start + at, kind } }
 }

@@ -43,6 +43,9 @@ def structure(words):
     return ("structure.py", "--only", words, "--rows", "20000", "--cuts", "24")
 
 
+# Tries the comparison of two builds itself, so it needs no program.
+SAME, TRY_SAME = P + "checks/same_answers.py", ("try_same_answers.py",)
+
 # Blood's own tests, for what can't be brought about from outside.
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
 TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
@@ -215,7 +218,20 @@ MISTAKES = [
     ("a write that ran out of time can never be sent again", "hemolith/run/run.blood",
      "if e.kind is .Storage(_) | .TimeLimit | .Stopped {", "if e.kind is .Storage(_) | .Stopped {", ("again.py",)),
     ("a write that ran out of time still happens", "hemolith/run/run.blood",
-     "                give_up(true)?\n                fail e\n", "                save(ready, .None, Cutoff {})?\n                fail e\n", ("again.py",)),
+     "                give_up(true)?\n                fail e\n", "                save(ready, std.Map.new(), .None, Cutoff {})?\n                fail e\n", ("again.py",)),
+    ("a write with an ID says that it only reads", E + "answer.blood",
+     "        if asked.work.once is .Some(once) { return write_once(", "        answer.set_only_reads()\n        if asked.work.once is .Some(once) { return write_once(",
+     ("leaving.py", "--clients", "16")),
+    ("nobody looks whether the client is there before a read that waited", "hemolith/server/run.blood",
+     "next_look: started + CLIENT_LOOK_NS,", "next_look: std.sys.Clock.now() + CLIENT_LOOK_NS,", ("leaving.py", "--clients", "16")),
+    ("a read runs before anyone looks for its client", E + "answer.blood",
+     "        give_up_if_nobody_waits(mut answer, send)?\n        let found = ", "        let found = ", ("leaving.py", "--clients", "16")),
+    ("a write with an ID keeps its refusal before anyone looks for its client", E + "answer.blood",
+     "    give_up_if_nobody_waits(mut answer, send)?\n    let bytes = match asked.request {", "    let bytes = match asked.request {", ("leaving.py", "--clients", "16")),
+    ("a copy of a saved write hears that nothing was changed", E + "answer.blood",
+     "{ if why.code == \"client_left\" { fail why } }", "{ fail why }", ("again.py",)),
+    ("the log says that a read was saved", "hemolith/server/run.blood",
+     "    if answer.only_reads() { \"client_left\" }", "    if false { \"client_left\" }", ("leaving.py", "--clients", "16")),
     ("nobody hears that a database can't be opened", E + "keep.blood",
      "            if all[i].health is .Waiting(why) | .Broken(why) {\n", "            if all[i].health is .Waiting(why) {\n", databases("damaged")),
     ("a date that says it is one goes in as text", E + "words.blood",
@@ -296,6 +312,24 @@ MISTAKES = [
      ("blood", "test", "hemolith/engine", "-k", "disks:")),
     ("the server opens a data file from another database", E + "place.blood", "hemolith.store.Options { id: .Some(id), ..o.store.clone() }", "o.store.clone()",
      ("blood", "test", "hemolith/engine", "-k", "opening: a data file")),
+    ("a write with an ID goes on starting again after its client has left", E + "answer.blood",
+     "    give_up_if_nobody_waits(mut answer, send)?\n    let bytes = ", "    let bytes = ", ("blood", "test", "hemolith/engine", "-k", "starting again:")),
+    ("two builds may answer with different passwords anywhere", SAME,
+     "if head.startswith(b\"HTTP/1.1 200 \") and NEW_PASSWORD.fullmatch(body) and wants_a_password(sent):\n            body = FRESH\n",
+     "if True:\n            body = re.sub(rb'\"password\":\"\\w{32}\"', FRESH, body)\n", TRY_SAME),
+    ("two builds may answer with different passwords when the request brought one", SAME, " and \"password\" not in asked\n", "\n", TRY_SAME),
+    ("a row with a busy code in it may differ between two builds", SAME,
+     "if (own_code(*a) in BY_CHANCE) == (own_code(*b) in BY_CHANCE):", "if not any(code.encode() in a[1] + b[1] for code in BY_CHANCE):", TRY_SAME),
+    ("two builds may say different things when both ran out of time", SAME,
+     "if (own_code(*a) in BY_CHANCE) == (own_code(*b) in BY_CHANCE):", "if not {own_code(*a), own_code(*b)} & BY_CHANCE:", TRY_SAME),
+    ("everything after a busy reply may differ between two builds", SAME, "                if b\"\\r\\nConnection: close\\r\\n\" in a[0] + b[0]:\n", "                if True:\n", TRY_SAME),
+    ("any ID may differ between two builds", SAME, "if m[0] in self.asked_with or not is_new_id(m[0]):", "if False:", TRY_SAME),
+    ("two builds may give the same ID and later different ones", SAME, "            for x, y in zip(old_ids, new_ids, strict=True):\n",
+     "            for x, y in zip(old_ids, new_ids, strict=True):\n                if x == y: continue\n", TRY_SAME),
+    ("two builds agree although the program for the questions stopped", SAME, "        if line.startswith(NO_ANSWER):\n", "        if False:\n", TRY_SAME),
+    ("two builds agree although most questions weren't asked", SAME, "    elif (asked := sum(int(n or 0) for n in ended.groups())) != there:\n", "    elif (asked := there) != there:\n", TRY_SAME),
+    ("two builds agree although not every step was compared", SAME, "        if counts[what] != wanted:\n", "        if counts[what] > wanted:\n", TRY_SAME),
+    ("two builds are only asked until an answer is wrong", SAME, "        if not wrong:\n            try:\n", "        if wrong:\n            break\n        else:\n            try:\n", TRY_SAME),
     ("a long line about folders that stay is cut off", E + "keep.blood",
      "if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }", "if false { break }", TELLING),
     ("what happened is forgotten if it didn't fit", E + "keep.blood",
@@ -360,6 +394,10 @@ MISTAKES = [
 ]
 
 
+def needs_program(check):
+    return check[0] != "blood" and check != TRY_SAME
+
+
 def copy_workspace(source, folder):
     folder.mkdir()
     for f in ("workspace.blood", "package.lock"):
@@ -402,7 +440,7 @@ def plant(source, base, number, mistake, without):
                 return f"this code is there {code.count(right)} times: {right.strip()}", ""
             (folder / name).write_text(code.replace(right, wrong))
         try:
-            program = None if check[0] == "blood" else build(folder, folder)
+            program = build(folder, folder) if needs_program(check) else "none"
         except SystemExit as e:
             return str(e)[-1500:], ""
         try:
@@ -427,7 +465,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hemolith-mistakes-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(given.at_once) as pool:
         # Everything goes by this copy, checks included. So it doesn't matter if someone edits the files meanwhile.
         source = copy_workspace(WORKSPACE, Path(base) / "as-it-is")
-        program = build(source, source) if any(c[0] != "blood" for c in checks) else None
+        program = build(source, source) if any(map(needs_program, checks)) else "none"
         without = {c: pool.submit(lambda c=c: run(source, program, c)[0]) for c in checks}
         tried = {pool.submit(plant, source, Path(base), number, m, without): m for number, m in enumerate(chosen)}
         for each in as_completed(tried):
