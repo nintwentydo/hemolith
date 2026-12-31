@@ -593,7 +593,7 @@ def room_for_files(program):
         check(each == 4, "place.blood says that it's 4")
         for there in rooms:
             # 40 for everything else, and 72 for the connections that wait to hear that there's no room.
-            need = 2 * connections + 40 + 72 + int(each) * (there + new)
+            need = 3 * connections + 40 + 72 + int(each) * (there + new)
             check(rooms[there] >= need, f"with {there} databases there's room for {rooms[there]} files, and it can need {need}")
 
 
