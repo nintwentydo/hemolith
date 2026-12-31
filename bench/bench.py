@@ -126,12 +126,15 @@ def now():
 MOST_SECONDS = {"docker": 900, "sync": 600, "everything else": 3600}
 
 
+STARTING = threading.Lock()  # so that clearing up can wait for whatever is just being started
+
+
 def begin(command, **kw):
-    """Start a program. A thread that goes on after we've been told to stop doesn't get to keep one, because nobody would be left to end it."""
-    p = subprocess.Popen(command, text=True, **kw)
-    if STOPPING.is_set() and threading.current_thread() is not threading.main_thread():  # the main thread still has to clear up
-        p.kill()
-    return p
+    """Start a program. A thread that goes on after we've been told to stop doesn't get one, because nobody would be left to end it."""
+    with STARTING:
+        if STOPPING.is_set() and threading.current_thread() is not threading.main_thread():  # that one still has to clear up
+            raise Stopped("told to stop, so nothing new is started")
+        return subprocess.Popen(command, text=True, **kw)
 
 
 def run(command, check=True, capture_output=False, **kw):
@@ -1554,17 +1557,35 @@ def room_on_disk(args, sizes):
     return f"this could need {need:.0f} GB more on the disk, and {free:.0f} GB is free"
 
 
-def end_children():
-    """Stop every program that we started and that's still going. One that lost its server would keep the processors busy for minutes."""
+def children():
+    """The programs that we started and that are still going, with their commands."""
+    found = {}
     for path in glob.glob("/proc/self/task/*/children"):  # Linux lists them for each thread
         with contextlib.suppress(OSError):  # that thread has ended
             for child in text_of(path).split():
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(int(child), signal.SIGKILL)
+                with contextlib.suppress(OSError):  # and that program
+                    found[int(child)] = text_of(f"/proc/{child}/cmdline").split("\0")
+    return found
+
+
+def end_children():
+    """Stop every program that we started. A client that lost its server would keep the processors busy for minutes."""
+    for child, command in children().items():
+        name = command[command.index("--name") + 1] if command[:2] == ["docker", "run"] else None
+        end = time.time() + 60
+        # Docker goes on making a container when nobody waits for it any more, and it would turn up after we've looked for ours.
+        while name and child in children() and time.time() < end and not capture(["docker", "ps", "-aq", "--filter", f"name=^{name}$"], check=False).strip():
+            time.sleep(0.2)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child, signal.SIGKILL)
+        if name:
+            remove_containers(name)
 
 
 def clean_up():
     """Leave no program and no container of ours behind, however this ends."""
+    with STARTING:  # whatever a thread was just starting is there now, and nothing more comes
+        pass
     end_children()
     left = capture(["docker", "ps", "-aq", "--filter", f"label=baselines.run={os.getpid()}"], check=False).split()
     if left:

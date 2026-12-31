@@ -213,6 +213,9 @@ def page(spec, before, after, loads, failures, skipped, rehearsal=False):
         out += table(["", "before", "now"], [["seconds to load", *(x["seconds"] for x in loads)], ["MB on disk", *(round(x["bytes"] / 1e6) for x in loads)],
                                              ["stops of a second or more", *(len(x.get("stops") or []) for x in loads)],
                                              ["seconds to start again", *(x.get("start_seconds", "–") for x in loads)]])
+    hemolith = next(d for d in spec["databases"] if d["name"] == NEW)
+    out += ["", "**What to know about Hemolith's figures:**", "", *(f"- `{w}` is left out, because {why}." for w, why in (hemolith.get("cannot") or {}).items()),
+            *(f"- {note}" for note in hemolith.get("notes") or [])]
     notes = {}
     for (db, w, n), m in new.items():
         if isinstance(m, dict) and m["notes"]:

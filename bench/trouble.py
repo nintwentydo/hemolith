@@ -40,7 +40,8 @@ KINDS = {
     "told-to-stop": (None, None, None),
     "told-while-starting": (None, None, None),
 }
-EARLY = [0, 0.3, 0.6, 1, 1.5, 2, 3, 5]  # seconds into the first turn. Its servers and clients are being started by threads of their own then
+# When to stop a run that's still getting its first servers ready, in threads of their own: so many seconds after it has started a program like this.
+EARLY = [("cp", 0), ("docker run", 0), ("docker run", 0.3), ("driver wait", 0), ("driver settings", 0), ("driver time", 0), ("driver time", 1)]
 
 
 def soon(seconds, what, container):
@@ -112,7 +113,7 @@ def make(kind, args):
 
 def command_for(kind, args, number, healthy=False):
     home = os.path.join(args.work, kind)
-    c = ["all", "--preset", "try", "--size", "tiny", "--db", f"{OTHER},{VICTIM}", "--clients", "1,8", "--lock", args.lock, "--work", os.path.join(home, "work"),
+    c = ["all", "--preset", "try", "--size", "tiny", "--db", f"{OTHER},{VICTIM}" + (",sqlite" if kind == "told-while-starting" else ""), "--clients", "1,8", "--lock", args.lock, "--work", os.path.join(home, "work"),
          "--data", args.data, "--results", os.path.join(home, "results"), "--port-shift", str(args.port_shift + 100 * number),
          "--work-cores", args.cores, "--quiet-sets", args.quiet_sets, "--server-cores", args.server_cores, "--client-cores", args.client_cores,
          "--quiet-cores", args.quiet_sets.split("/")[0].split(":")[0], "--quiet-client-cores", args.quiet_sets.split("/")[0].split(":")[1], "--program", os.path.join(args.base, "bin", VICTIM)]
@@ -125,13 +126,13 @@ def containers(port_shift):
 
 
 def programs(home):
-    """Whatever still runs with this folder in its command."""
+    """Whatever still runs with this folder in its command. A `sync` doesn't count: it's told to end, and can't until the disk is done."""
     found = []
     for path in glob.glob("/proc/[0-9]*/cmdline"):
         with contextlib.suppress(OSError):  # it has ended
             words = bench.text_of(path).split("\0")
-            if any(w.startswith(home + os.sep) for w in words):
-                found.append(" ".join(words)[:200])
+            if any(w.startswith(home + os.sep) for w in words) and words[0] != "sync":
+                found.append(" ".join(words))
     return found
 
 
@@ -145,7 +146,7 @@ def look(kind, args, number):
     shutil.rmtree(home, ignore_errors=True)
     os.makedirs(home)
     subprocess.run(["cp", "-a", "--reflink=auto", args.base, os.path.join(home, "work")], check=True)
-    for step in ("check", "safety"):  # these have to run again here
+    for step in ("check", "safety") if kind != "told-while-starting" else ():  # these have to run again here
         for db in (OTHER, VICTIM):
             path = os.path.join(home, "work", "tiny", "done", f"{step}-{db}")
             if os.path.exists(path):
@@ -161,17 +162,23 @@ def look(kind, args, number):
 
     results = os.path.join(home, "results")
     step, workload, words = KINDS[kind]
-    nothing_left = lambda when: (expect(not containers(args.port_shift + 100 * number), f"left these containers {when}: {containers(args.port_shift + 100 * number)}"),
-                                 expect(not programs(home), f"left these programs {when}: {programs(home)}"))
-    for wait in EARLY if kind == "told-while-starting" else ():
+
+    def nothing_left(when):
+        for what, left in (("containers", containers(args.port_shift + 100 * number)), ("programs", programs(home))):
+            expect(not left, f"left these {what} {when}: {[x[:200] for x in left]}")
+
+    for program, wait in EARLY if kind == "told-while-starting" else ():
+        when = f"when it was told to stop {wait} s after its first `{program}`"
         seen = os.path.getsize(log.name)
         p = all_of_it(False)
         while p.poll() is None and "tiny: turn 1 of" not in bench.text_of(log.name)[seen:]:
             time.sleep(0.05)
+        while p.poll() is None and not any(f"{program} " in x for x in programs(home)):
+            time.sleep(0.01)
         time.sleep(wait)
         p.send_signal(signal.SIGTERM)
-        expect(p.wait() == 1, f"ended with {p.returncode} when it was told to stop after {wait} s, and not 1")
-        nothing_left(f"when it was told to stop after {wait} s")
+        expect(p.wait() == 1, f"ended with {p.returncode} {when}, and not 1")
+        nothing_left(when)
     if kind == "told-while-starting":
         log.close()
         return bad

@@ -676,17 +676,44 @@ class Failures(unittest.TestCase):
 
     def test_a_thread_gets_no_program_once_we_have_been_told_to_stop(self):
         # By then the clearing up may have been and gone. The main thread still needs `docker` to do it
-        def job():
-            began.append(bench.begin(["sleep", "60"]))
-
         bench.STOPPING.set()
         self.addCleanup(bench.STOPPING.clear)
         began = []
-        thread = threading.Thread(target=job)
-        thread.start()
-        thread.join()
-        self.assertEqual(began[0].wait(5), -9)
+        with self.assertRaises(bench.Stopped):
+            bench.at_once([lambda: began.append(bench.begin(["sleep", "60"]))])
+        self.assertEqual(began, [])
         self.assertEqual(bench.capture(["echo", "still works"]), "still works\n")
+
+    def test_a_container_that_docker_is_still_making_is_waited_for(self):
+        # A stand-in for `docker`: `run` takes a moment and then goes on for ever, and `ps` knows a container only once it has been made
+        folder = os.path.join(self.dir, "bin")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "docker"), "w") as f:
+            f.write(f"""#!{sys.executable}
+import os, sys, time
+made = {os.path.join(self.dir, "made")!r}
+if sys.argv[1] == "run":
+    if os.fork() == 0:  # Docker's own service, which nobody can stop
+        os.setsid()
+        time.sleep(1)
+        open(made, "w").close()
+        os._exit(0)
+    time.sleep(60)
+elif sys.argv[1] == "ps" and os.path.exists(made) and "name=" in sys.argv[-1]:  # not every container of ours has our label
+    print("abc")
+elif sys.argv[1] == "rm":
+    os.unlink(made)
+""")
+        os.chmod(os.path.join(folder, "docker"), 0o755)
+        # The runner sees the command itself, as it would for the real one
+        with unittest.mock.patch.dict(os.environ, {"PATH": folder + os.pathsep + os.environ["PATH"]}), \
+                unittest.mock.patch.object(bench, "children", lambda real=bench.children: {k: ["docker", *v[2:]] if v[1:2] == [os.path.join(folder, "docker")] else v for k, v in real().items()}):
+            p = bench.begin(["docker", "run", "--name", "x"])
+            time.sleep(0.3)
+            bench.clean_up()
+            self.assertEqual(p.wait(5), -9)
+        time.sleep(1.2)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "made")))
 
     def test_a_database_that_is_not_loaded_is_not_tried(self):
         b = self.bench()
@@ -1479,7 +1506,8 @@ class Again(unittest.TestCase):
     """Timing one commit again, beside the saved figures of an earlier run."""
 
     names = ["hemolith", "neo4j", "postgres", "sqlite"]
-    spec = {"databases": [{"name": n, "label": n, "is_database": True, "cannot": {"filtered_route": "not yet"} if n == "hemolith" else {}} for n in names],
+    spec = {"databases": [{"name": n, "label": n, "is_database": True, "cannot": {"filtered_route": "it can't yet"} if n == "hemolith" else {},
+                           "notes": ["The client does the last step of `friend_feed`."] if n == "hemolith" else []} for n in names],
             "workloads": ["order_by_id", "customer_by_email", "customer_orders", "insert_order", "place_order", "update_order", "delete_order", "mixed",
                           "products_by_category", "friends_of_friends", "reachable_3", "shortest_route", "filtered_route", "friend_feed"],
             "writes": ["insert_order", "place_order", "update_order", "delete_order", "mixed"]}
@@ -1520,6 +1548,7 @@ class Again(unittest.TestCase):
             text, good = self.page([self.saved("hemolith", workload, 100)], [self.saved("hemolith", workload, new)])
             self.assertEqual(self.row(text, workload)[1:5], ["100", rate_of(new), f"{new - 100:+d}%", word])
             self.assertTrue(good)
+            self.assertIn("- `filtered_route` is left out, because it can't yet.\n- The client does the last step of `friend_feed`.\n", text)
 
     def test_a_void_figure_is_never_compared(self):
         for before, after in (({}, {"notes": "void: 3 wrong answers", "wrong": 3}), ({"notes": "void: 3 wrong answers", "wrong": 3}, {})):
@@ -1528,6 +1557,11 @@ class Again(unittest.TestCase):
             self.assertEqual(self.row(text, "order_by_id")[3:5], ["–", ""])
             self.assertIn("0 are faster and 0 are slower", text)
         self.assertFalse(self.page([self.saved("hemolith", "order_by_id", 100)], [self.saved("hemolith", "order_by_id", 900, notes="void: 3 wrong answers", wrong=3)])[1])
+
+    def test_a_figure_with_other_options_is_not_taken_for_the_usual_one(self):
+        other = self.saved("hemolith", "order_by_id", 900) | {"options": ["log_mb=64"]}
+        text, _ = self.page([self.saved("hemolith", "order_by_id", 100), other], [self.saved("hemolith", "order_by_id", 100)])
+        self.assertEqual(self.row(text, "order_by_id")[1:4], ["100", "100", "+0%"])
 
     def test_it_says_when_the_machine_has_changed(self):
         before = [self.saved("hemolith", "order_by_id", 100), self.saved("postgres", "order_by_id", 100)]
@@ -1567,6 +1601,9 @@ class Again(unittest.TestCase):
             self.assertEqual(sorted([(db["name"], w) for t in timed for db, ws in t for w in ws] + skipped),
                              sorted((db["name"], w) for _, t in again.plan(benches) for db, ws in t for w in ws))
             self.assertEqual(len(again.measure(benches, time.time())), 16)
+            timed.clear()
+            again.measure(benches, time.time() + first - 5)
+            self.assertNotIn(again.plan(benches)[0][1], timed)
 
 
 def rate_of(v):
