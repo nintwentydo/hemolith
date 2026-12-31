@@ -270,6 +270,8 @@ priv struct Came {
     priv was_stale: bool = false,
     /// Whether the server had no connection to spare.
     priv was_full: bool = false,
+    /// Whether this reply proves that the server did the request, though there's no answer to give.
+    priv happened: bool = false,
 }
 
 /// While a server is full, the longest wait is this many times `longest_wait_ms`.
@@ -326,15 +328,17 @@ priv fn random_number() -> u64 needs { std.sys.Random } {
 }
 
 priv fn final_error(ending: Ending, move came: Came, work: Work, tries: u64) -> Error {
+    let happened = came.happened && ending is .Unknown && work.sort == .Write
     let Came { trouble, refusal, .. } = move came
     let (code, said) = match refusal { .Some(e) => (e.code.clone(), e.message.clone()), .None => (trouble.code.clone(), trouble.message.clone()) }
-    let message = if !(ending is .Unknown) { said } else if work.sort == .Change { unknown_change(said) } else { unknown_message(code, said, work.write_id, refusal.is_some()) }
+    let message = if !(ending is .Unknown) { said } else if work.sort == .Change { unknown_change(said) } else { unknown_message(code, said, work.write_id, happened) }
     if tries > 1 { message.push(" It was tried $tries times.") }
-    Error { ending, code, message, refusal, write_id: work.write_id, tries }
+    Error { ending, code, message, refusal, write_id: work.write_id, happened, tries }
 }
 
-priv fn unknown_message(code: str, said: str, write_id: Option<std.Uuid>, by_server: bool) -> str {
-    if surely_happened(code, by_server) { return "This write happened. $said" }
+priv fn unknown_message(code: str, said: str, write_id: Option<std.Uuid>, happened: bool) -> str {
+    // This comes first, because someone who only reads the start could make the change twice.
+    if happened { return "This write happened. $said" }
     // The server did nothing with this one. It's whatever had the ID first that may have happened, and its words say so.
     if code == "write_id_reused" { return said.clone() }
     let start = "This write may or may not have happened. $said"

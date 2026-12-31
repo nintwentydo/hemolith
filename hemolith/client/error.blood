@@ -15,6 +15,9 @@ pub struct Error {
     pub refusal: Option<hemolith.wire.Error> = .None,
     /// The ID of the write. For a write it's always there when `ending` is `Unknown`. [[Client.manage]] has none.
     pub write_id: Option<std.Uuid> = .None,
+    /// Whether the write surely happened, and only its answer is missing. Don't send it again as a new write. `ending` is
+    /// still `Unknown`. If this is false, it says nothing: go by `ending`.
+    pub happened: bool = false,
     /// How many times the request was tried. 0 means that nothing was sent.
     pub tries: u64 = 0,
     /// How many rows [[Client.read_each]] had already given the app. **They count for nothing.**
@@ -30,9 +33,7 @@ pub enum Ending {
     NoAnswer,
     /// **A write or a change may or may not have happened.** To find out about a write, send exactly the same one again
     /// with the same `write_id`, within a day. It still only happens once. A change to users, roles or databases has no
-    /// ID, so look at the lists.
-    ///
-    /// With the code `saved_without_answer` or `unknown_column_type`, a write surely happened, and only its answer is missing.
+    /// ID, so look at the lists. If the error's `happened` is true, the write surely did.
     Unknown,
 }
 
