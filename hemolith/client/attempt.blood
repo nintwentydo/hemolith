@@ -31,6 +31,9 @@ priv fn try_whole(c: Client, work: Work, id: str, until: u64, mut answer: Option
     exchange(c, work, id, until) { fd, mut line, mut body, reply_until =>
         let held = std.bytes.Bytes.with_capacity(4096)
         let ended = try read_all(fd, mut line, mut body, mut held, c.settings.most_answer_bytes, reply_until)
+        // An answer that was cut may end with an error, so that one is still read. These two only stopped here,
+        // and reading them could take far more time and memory than they did to arrive.
+        if ended is .Err(short) && short is .Late | .TooLong { return cut(short) }
         let read = try hemolith.wire.read_answer(held.view_of())
         if ended.is_ok() && read is .Err(.NotValid { .. }) && unknown_type(held.view_of()) is .Some(name) { return cant_read(name) }
         judge_answer(ended, move read, work.write_id.is_some(), mut answer)
