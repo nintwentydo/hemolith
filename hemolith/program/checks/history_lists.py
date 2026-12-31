@@ -23,12 +23,12 @@ import copy
 import json
 import threading
 
-from history_order import AFTER, MISSED, NO_ORDER, SAW, WRONG, Order
+from history_order import AFTER, MISSED, NO_ORDER, SAW, WRONG, Order, pad_of
 
 STRUCTURE = """
 create table List (k int unique, gone int, came int);
 create table Link (value int, origin references List inverse departures, destination references List inverse arrivals,
-  gone_at int, came_at int, cost int, pack int, from origin to destination);
+  gone_at int, came_at int, cost int, pack int, pad text, from origin to destination);
 create index on Link (pack);
 create table Name (name int unique, value int)
 """
@@ -64,7 +64,7 @@ def append(i, a, b):
         else:
             places.append(f"count(Link where pack = $p{i} and {end}.k = {name}) + 1")
     return [*before, f"insert into Link set value = $v{i}, origin = one(List where k = $a{i}), destination = one(List where k = $b{i}), "
-                     f"gone_at = {places[0]}, came_at = {places[1]}, cost = $c{i}, pack = $p{i}"]
+                     f"gone_at = {places[0]}, came_at = {places[1]}, cost = $c{i}, pack = $p{i}, pad = $t{i}"]
 
 
 def write_query(wants, _unit):
@@ -77,7 +77,7 @@ def write_query(wants, _unit):
         statements.append("insert into Name set name = $name, value = $holder")
     for i, (value, a, b, cost) in enumerate(wants.get("links", ())):
         statements += append(i, a, b)
-        given.update({f"v{i}": value, f"a{i}": a, f"b{i}": b, f"c{i}": cost, f"p{i}": a // 10})
+        given.update({f"v{i}": value, f"a{i}": a, f"b{i}": b, f"c{i}": cost, f"p{i}": a // 10, f"t{i}": pad_of(value)})
     read = wants["read"]
     if "lists" in read:
         columns = f"k, gone, came, {ENDS}"
@@ -89,7 +89,7 @@ def write_query(wants, _unit):
     elif "group" in read:
         given.update(lo=read["group"] * 10, hi=read["group"] * 10 + 10, **({} if read["table"] else {"pack": read["group"]}))
         where = BY_TABLE if read["table"] else BY_INDEX
-        beside = f"sum(cost from {where}) as total, list(value, origin.k, destination.k, gone_at, came_at, cost from {where} order by value) as links, {LISTS}"
+        beside = f"sum(cost from {where}) as total, list(value, origin.k, destination.k, gone_at, came_at, cost{', pad' * read.get('pads', False)} from {where} order by value) as links, {LISTS}"
         if read["walk"] is None:
             statements.append(f"select {beside} from List where k = $from")
         elif read["walk"] == "reachable":
@@ -146,6 +146,9 @@ class Lists:
             group = rng.choice(self.busy)
             # A client sometimes looks at a list that nobody writes to any more, because old entries can go missing too.
             old = rng.choice(self.made)
+            if kind < 0.02 and self.walks:
+                # The big rows are read from groups that nobody writes to any more, because those are the likeliest to have left the cache.
+                return {"read": {"group": old, "walk": None, "from": old * 10 + self.members[0], "table": False, "pads": True}}
             if kind < 0.15 and self.walks:
                 walk = rng.choice((1, "reachable", None) if self.links[group] > 24 else (1, 2, 2, "reachable", None))
                 return {"read": {"group": group, "walk": walk, "from": group * 10 + rng.choice(self.members), "table": rng.random() < 0.1}}
@@ -185,7 +188,7 @@ class Lists:
     def last_reads(self):
         """Everything that's there, for the end."""
         with self.lock:
-            return [{"read": {"group": g, "walk": None, "from": g * 10 + self.members[0], "table": True}} for g in sorted(self.made)] + [{"read": {"every_name": True}}, {"read": {"count": True}}]
+            return [{"read": {"group": g, "walk": None, "from": g * 10 + self.members[0], "table": True, "pads": self.walks}} for g in sorted(self.made)] + [{"read": {"every_name": True}}, {"read": {"count": True}}]
 
     @staticmethod
     def is_write(wants):
@@ -264,7 +267,11 @@ class Reads:
         if any(row[-3:] != rows[0][-3:] for row in rows):
             self.wrong(unit, "one answer doesn't agree with itself", "Every row says the same about the whole table, and they aren't the same.")
         ends = collections.defaultdict(list)
-        for value, a, b, gone_at, came_at, cost in links:
+        if read.get("pads"):
+            for value, *_, pad in links:
+                if pad != pad_of(value):
+                    self.wrong(unit, "a big row isn't as it was sent", f"{value} came with {len(pad or '')} bytes, {json.dumps(pad)[:100]}, and {len(pad_of(value))} were sent.")
+        for value, a, b, gone_at, came_at, cost, *_ in links:
             ends[a, "gone"].append([value, gone_at, cost])
             ends[b, "came"].append([value, came_at, cost])
         for k, gone, came, d, a in lists:

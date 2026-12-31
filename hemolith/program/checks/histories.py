@@ -2,7 +2,7 @@
 """Acts like many clients at once, writes down everything they send and hear, and works out whether any order of transactions fits it.
 
     python3 hemolith/program/checks/histories.py [--program HEMOLITH] [--only lists|ledger] [--seconds 35] [--clients 16] [--seed N]
-                                                 [--kills N] [--plug] [--rounds N] [--keep]
+                                                 [--kills N] [--plug] [--log-mb 1] [--cache-mb 8] [--rounds N] [--keep]
     python3 hemolith/program/checks/histories.py check FILE
     python3 hemolith/program/checks/histories.py postgres [--level LEVEL] [--seconds 8]
 
@@ -14,6 +14,9 @@ say what the clients do and what's compared.
 About half the writes have a write ID. Some of those are sent twice at the same moment, or again after hanging up, after a whole answer or
 after a restart, or have their ID used for something else. Meanwhile the server is killed with SIGKILL, also while it's starting, and
 sometimes stopped with SIGTERM. With --plug, a kill also takes any part of what wasn't flushed.
+
+The server gets a small log and a small cache, so that it tidies up again and again beside the clients, and some rows are big, so that pages
+have to come back from the disk. The output says how often the log went on to its other file, going by when the two files changed.
 
 A run that has a problem keeps its history, and prints where it is. `check` looks at one again, and needs no server for it. `postgres`
 does workload 1 in Postgres, where the check has to find faults at the weaker levels and none at `serializable`.
@@ -46,6 +49,8 @@ GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OS
 INSIDE = "HEMOLITH_HISTORIES_INSIDE"
 # How a write with an ID is sent, and how often.
 PLAYS = {"once": 30, "twice at once": 15, "hang up": 15, "again": 12, "again later": 13, "something else at once": 7, "something else after": 8}
+# How often a tidy-up started while the clients were busy, as far as anyone outside can tell.
+MOVES = "times the log went on to its other file"
 PATIENCE = 90  # seconds for one answer. This machine's disk has stalled for half a minute.
 
 
@@ -85,12 +90,22 @@ class Place:
 
     def __init__(self, server, recorder):
         self.server, self.recorder, self.up, self.over, self.is_lost = server, recorder, threading.Event(), threading.Event(), False
+        self.logs, self.log_now, self.moves = [], None, 0  # the database's two log files, the one it wrote last, and how often that changed
 
     def lose(self):
         """Ends every client. What they've heard so far is still checked."""
         self.is_lost = True
         self.over.set()
         self.up.set()
+
+    def watch_the_log(self):
+        """Counts how often the server goes on to its other log file, which is how a tidy-up starts. It can't go on again before that one
+        has finished. Nothing else writes to the file it left, so whichever changed last is the one in use."""
+        first, second = (os.stat(log).st_mtime_ns for log in self.logs)
+        if first != second:
+            now = first < second
+            self.moves += self.log_now not in (None, now)
+            self.log_now = now
 
     def began(self):
         self.server.begin()
@@ -104,6 +119,9 @@ class Place:
                 raise RuntimeError(f"The server didn't start:\n{self.server.log()[-2000:]}")
             time.sleep(0.005)
         self.recorder.write(what="server", did="up", server=self.server.starts, at=time.monotonic_ns())
+        # Opening a database tidies up as well, and that isn't what's counted here.
+        self.logs, self.log_now, self.moves = sorted(self.server.data.glob("databases/*/log[01]")), None, 0
+        self.watch_the_log()
         self.up.set()
 
     def end(self, how, rng):
@@ -116,7 +134,7 @@ class Place:
             self.server.pull_plug(rng)
         else:
             self.server.stop(signal.SIGKILL)
-        self.recorder.write(what="server", did="ended", how=how, server=self.server.starts, at=time.monotonic_ns())
+        self.recorder.write(what="server", did="ended", how=how, server=self.server.starts, at=time.monotonic_ns(), moves=self.moves, data=sum(f.stat().st_size for f in self.server.data.glob("databases/*/data")))
         if how == "stopped" and (code != 0 or not self.server.log().endswith("Stopped\n")):
             self.recorder.problem(f"SIGTERM ended the server with {code}: {self.server.log()[-300:]}")
         for line in self.server.odd_lines():
@@ -306,9 +324,9 @@ def record(program, name, path, given, seed):
     make, module = WORKLOADS[name]
     rng = random.Random(f"{seed}/{name}")
     kills = given.kills if given.kills is not None else round(given.seconds / 3.5)
-    recorder = Recorder(path, workload=name, seed=seed, seconds=given.seconds, clients=given.clients, kills=kills, plug=given.plug)
+    recorder = Recorder(path, workload=name, seed=seed, seconds=given.seconds, clients=given.clients, kills=kills, plug=given.plug, log_mb=given.log_mb, cache_mb=given.cache_mb)
     try:
-        with set_up(program, given.plug) as server:
+        with set_up(program, given) as server:
             place, workload = Place(server, recorder), make()
             place.start()
             client = server.client(timeout=PATIENCE)
@@ -346,10 +364,10 @@ def record(program, name, path, given, seed):
         recorder.close()
 
 
-def set_up(program, plug):
+def set_up(program, given):
     for tries in range(4):
         try:
-            return Real(program, plug=plug)
+            return Real(program, plug=given.plug, log_mb=given.log_mb, cache_mb=given.cache_mb)
         except subprocess.TimeoutExpired:  # The disk stalls now and then, and this has only a minute.
             print("  setting up took more than a minute, so it's trying again", flush=True)
     raise SystemExit("Setting up a server took more than a minute, four times.")
@@ -365,6 +383,7 @@ def break_now_and_then(place, recorder, rng, given, kills):
             recorder.write(what="server", did="ended", how="lost", server=server.starts, at=time.monotonic_ns())
             recorder.problem(f"The server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
             return place.lose()
+        place.watch_the_log()
         if not moments or time.monotonic() < moments[0]:
             continue
         moments.pop(0)
@@ -391,6 +410,8 @@ def judge(history):
                 break
     module.check(history, units, found)
     count_units(units, history, found)
+    found.counts[MOVES] = sum(line.get("moves", 0) for line in history.servers)
+    found.counts["MB in the data file"] = max((line.get("data", 0) for line in history.servers), default=0) >> 20
     return found
 
 
@@ -399,7 +420,10 @@ def enough(settings, found, needs):
     part = min(1, settings["seconds"] / 20)
     if settings.get("kills"):
         needs = {**needs, "ends": min(settings["kills"], 3)}
-        found.counts["ends"] = sum(n for k, n in found.counts.items() if k.startswith("servers that were ")) - 2
+        found.counts["ends"] = max(0, sum(n for k, n in found.counts.items() if k.startswith("servers that were ")) - 2)
+    # A server that's ended every half second doesn't live long enough to fill its log.
+    if "log_mb" in settings and settings["seconds"] >= 2 * settings["kills"]:
+        needs = {**needs, MOVES: 3}
     for what, least in needs.items():
         least = least if what == "ends" else max(1, round(least * part))
         if found.counts[what] < least:
@@ -442,7 +466,7 @@ def run(given, seed):
     """Records each workload in a process of its own, checks it, and gives back whether all was well."""
     names = [given.only] if given.only else list(WORKLOADS)
     if len(names) > 1:
-        words = [sys.executable, __file__, "--program", given.program, "--seconds", str(given.seconds), "--clients", str(given.clients), "--seed", str(seed)]
+        words = [sys.executable, __file__, "--program", given.program, "--seconds", str(given.seconds), "--clients", str(given.clients), "--seed", str(seed), "--log-mb", str(given.log_mb), "--cache-mb", str(given.cache_mb)]
         words += [*(["--kills", str(given.kills)] if given.kills is not None else []), *["--plug"] * given.plug, *["--keep"] * given.keep]
         parts = [subprocess.Popen([*words, "--only", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for name in names]
         good = True
@@ -478,6 +502,8 @@ def main():
     options.add_argument("--seed", type=int)
     options.add_argument("--kills", type=int, help="how many times the server is ended. About one every 3.5 seconds unless you say.")
     options.add_argument("--plug", action="store_true", help="a kill also takes what wasn't flushed")
+    options.add_argument("--log-mb", type=int, default=1, help="how big the log gets before the server tidies up. 1, so that it often does.")
+    options.add_argument("--cache-mb", type=int, default=8, help="the memory for busy pages. 8 is about as little as works.")
     options.add_argument("--rounds", type=int, default=1, help="do it this many times, each with the next seed")
     options.add_argument("--keep", action="store_true", help="keep the history even if nothing is wrong")
     given = options.parse_args()

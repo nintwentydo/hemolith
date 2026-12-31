@@ -29,6 +29,7 @@ TOO_LITTLE = "too little"  # The run didn't stress what it's meant to.
 
 # All that a server says about one try when it's well, and somebody ends it now and then. Any other error is news.
 HEALTHY = {"stopping"}
+PADS = (0, 0, 500, 2500, 7000)  # bytes
 # Errors about one try, which say nothing about the write.
 SOON = {"stopping", "too_busy", "too_many_connections", "too_many_bodies", "out_of_time", "cancelled", "database_unavailable", "structure_changed"}
 WHOLE = '"complete":true}'
@@ -103,6 +104,11 @@ class Unit:
 
     def __repr__(self):
         return f"unit {self.number}"
+
+
+def pad_of(number, times=1):
+    """The text that goes in a row beside a number, so that anyone can tell which row it's from. Some rows are far bigger than others."""
+    return f"{number}." * (PADS[number % len(PADS)] * times // len(f"{number}."))
 
 
 class History:

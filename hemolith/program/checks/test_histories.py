@@ -27,7 +27,7 @@ sys.dont_write_bytecode = True
 import histories
 import history_ledger
 import history_lists
-from history_order import NO_ORDER, NOT_IN_TIME, TOO_LITTLE, WRONG, History, circular
+from history_order import NO_ORDER, NOT_IN_TIME, TOO_LITTLE, WRONG, History, circular, pad_of
 
 S = 1_000_000_000
 TRIES = 20
@@ -471,6 +471,13 @@ class HandWrittenLedger(unittest.TestCase):
         self.expect("no", [1], swap, (["drop extra"], ["n"], 3, 4, refusal("field_taken")))
         self.expect("late", [1], (add, ["n"], 1, 2, None), ([], ["tables", True], 3, 4, [[1, [], [], [], [], []]]), ([], ["tables", True], 5, 6, refusal("unknown_field")))
 
+    def test_a_read_of_a_field_that_is_not_there(self):
+        # With no parents, nothing in the rows shows that the field was read.
+        parent, swap = (self.PARENT, ["n"], 1, 2, [[1]]), (["swap"], ["n"], 1, 2, [[1]])
+        for first, parents in ((parent, [[1, 5, 6, 3]]), (parent, [[1, 5, 6, None]]), (swap, [])):
+            with self.subTest(parents=parents):
+                self.expect("no", [1], first, ([], ["tables", True], 3, 4, [[1, parents, [], [], [], []]]), kinds=["a read went ahead that had to be refused"])
+
 
 # A pretend database.
 
@@ -519,7 +526,7 @@ class Pretend:
             costs = [cost for left, _ in lists.values() for _, _, cost in left]
             return whole([[len(costs), sum(costs)]])
         inside = [k for k in sorted(lists) if k // 10 == read["group"]]
-        links = sorted([value, k, b, place, 1 + [v for v, _, _ in lists[b][1]].index(value), cost] for k in inside for place, (value, b, cost) in enumerate(lists[k][0], 1))
+        links = sorted([value, k, b, place, 1 + [v for v, _, _ in lists[b][1]].index(value), cost, *([pad_of(value)] if read.get("pads") else [])] for k in inside for place, (value, b, cost) in enumerate(lists[k][0], 1))
         beside = [sum(link[5] for link in links), links, [row(k) for k in inside]]
         go = {None: lambda: [[]], 1: lambda: [[[x[0]], x[5], x[2]] for x in links if x[1] == read["from"]],
               2: lambda: [[[x[0], y[0]], x[5] + y[5], y[2]] for x in links for y in links if x[1] == read["from"] and y[1] == x[2] and x != y]}
@@ -553,6 +560,8 @@ class PretendLedger:
             n = len(state[1])
             if wants["read"] == ["ledger"]:
                 return whole([[n, [[i, u] for i, u in enumerate(state[1], 1)]]])
+            if wants["read"][0] == "pads":
+                return whole([[n, [[i, u, pad_of(u, history_ledger.BIG)] for i, u in enumerate(state[1], 1) if u % history_ledger.PARTS == wants["read"][1]]]])
             return whole(history_ledger.look(state[0], n, wants["read"]), changed)
         except history_ledger.No as no:
             return refusal(no.code)
@@ -741,7 +750,8 @@ class Model(unittest.TestCase):
                 self.assertEqual(code, mine, f"{seed}/{n}: {what} {words} on {ours}")
                 codes[code] += 1
                 read = shared.read(rng, False)
-                if read[0] == "tables" and read[1] and ours.default is None:
+                # The big rows aren't in the model. They're worked out from the order itself.
+                if read[0] == "pads" or read[0] == "tables" and read[1] and ours.default is None:
                     continue
                 self.assertEqual(history_ledger.look(ours, n, read), theirs.look(n, read), f"{seed}/{n}: {read} after {what} {words}")
                 looked += 1
@@ -1040,7 +1050,7 @@ class Damage:
                 _, links, lists = rows[0][-3:]
                 at = {link[0]: link for link in links}.get(value)
                 if at:
-                    links = [[v, x, y, p - (x == a and p > at[3]), q - (y == b and q > at[4]), c] for v, x, y, p, q, c in links if v != value]
+                    links = [[v, x, y, p - (x == a and p > at[3]), q - (y == b and q > at[4]), *more] for v, x, y, p, q, *more in links if v != value]
                     for row in lists:
                         self.take_out(row, value)
                     beside = [sum(link[5] for link in links), links, lists]
@@ -1165,6 +1175,20 @@ class Damage:
 
     # Both workloads.
 
+    def big_row_changed(self):
+        """A big row comes back as another one's, or with its end gone."""
+        def change(i, line):
+            read, answer = line["wants"].get("read", {}), json.loads(line["answer"])
+            rows = answer["rows"][0][1] if answer["rows"] and ("pads" in read) else []
+            could = [row for row in rows if row[-1]]
+            if could:
+                row = self.random.choice(could)
+                row[-1] = self.random.choice((pad_of(int(row[-1].split(".")[0]) + 5), row[-1][: self.random.randrange(len(row[-1]))]))
+                self.change(i, answer)
+                return True
+
+        self.pick(self.whole, change)
+
     def repeat_changed(self):
         later = {}
         for i, line in self.whole:
@@ -1175,8 +1199,8 @@ class Damage:
         self.change(i, answer)
 
 
-KINDS = {"lists": ("newest_entry_gone", "middle_entry_gone", "one_end_gone", "two_entries_swapped", "total_changed", "refused_value_seen", "saved_write_vanished", "name_freed", "repeat_changed"),
-         "ledger": ("two_tickets_swapped", "ticket_gone", "refused_write_in_the_ledger", "value_changed", "old_answer", "refusal_changed", "repeat_changed")}
+KINDS = {"lists": ("newest_entry_gone", "middle_entry_gone", "one_end_gone", "two_entries_swapped", "total_changed", "refused_value_seen", "saved_write_vanished", "name_freed", "big_row_changed", "repeat_changed"),
+         "ledger": ("two_tickets_swapped", "ticket_gone", "refused_write_in_the_ledger", "value_changed", "old_answer", "refusal_changed", "big_row_changed", "repeat_changed")}
 
 
 def load(source):

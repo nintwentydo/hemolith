@@ -20,11 +20,11 @@ import collections
 import json
 import threading
 
-from history_order import HEALTHY, NEVER, NO_ORDER, NOT_IN_TIME, WRONG
+from history_order import HEALTHY, NEVER, NO_ORDER, NOT_IN_TIME, WRONG, pad_of
 
 STRUCTURE = """
 create table Clock (n int);
-create table Ledger (n int, unit int);
+create table Ledger (n int, unit int, part int, pad text);
 create table Parent (name int unique, red int, blue int);
 create table Child (name int unique, size int, parent references Parent inverse children on delete cascade);
 create table Loose (name int unique, size int, parent references Parent inverse loose optional on delete set null);
@@ -33,7 +33,9 @@ create table Tie (value int, cost int, origin references Parent inverse departur
   destination references Parent inverse arrivals on delete cascade, from origin to destination);
 insert into Clock set n = 0
 """
-TICKET = "update Clock set n = n + 1 where true;\ninsert into Ledger set n = one(Clock).n, unit = $unit"
+TICKET = "update Clock set n = n + 1 where true;\ninsert into Ledger set n = one(Clock).n, unit = $unit, part = $part, pad = $pad"
+PARTS = 64  # The ledger's big rows are read a part at a time.
+BIG = 4  # They're this many times bigger than those of the lists, because there are far fewer of them.
 KIDS = {"Child": 8, "Loose": 5, "Strict": 3}  # Tables whose rows have a parent, and how many names each has.
 PARENTS = 6
 NEEDS = {"units that happened": 300, "units that overlapped an earlier one": 100, "repeats that got the first answer again": 20, "refused with unique_clash": 10, "refused with not_one": 10,
@@ -86,7 +88,7 @@ def write_query(wants, unit):
     statements, given = [], {}
     if wants.get("do"):
         statements.append(TICKET)
-        given["unit"] = unit
+        given.update(unit=unit, part=unit % PARTS, pad=pad_of(unit, BIG))
     for i, (what, *words) in enumerate(wants.get("do", ())):
         texts = []
         for j, word in enumerate(words):
@@ -105,6 +107,9 @@ def write_query(wants, unit):
         statements.append(f"select n, {ENDS} from Clock")
     elif read[0] == "ledger":
         statements.append("select n, list(n, unit from Ledger order by n) as ledger from Clock")
+    elif read[0] == "pads":
+        statements.append("select n, list(n, unit, pad from Ledger where part = $part order by n) as ledger from Clock")
+        given["part"] = read[1]
     else:
         _, steps, start = read
         what, where = ("hops", "reachable(Tie)") if steps == "reachable" else ("list(value from edges) as v, sum(cost from edges) as c", f"paths(Tie, {steps})")
@@ -267,7 +272,9 @@ def check_names(state, wants):
 
 
 def look(state, n, read):
-    """The rows that this read gives after ticket n. A walk's rows come in any order, so they're sorted here and in `same`."""
+    """The rows that this read gives after ticket n. Raises No if it would be refused. A walk's rows come in any order, so they're sorted
+    here and in `compare`."""
+    check_names(state, {"read": read})
     if read[0] == "n":
         return [[n]]
     ties = [[value, *tie] for value, tie in sorted(state.ties.items())]
@@ -329,6 +336,8 @@ class Ledger:
 
     def read(self, rng, is_write):
         kind = rng.random()
+        if not is_write and kind < 0.05:
+            return ["pads", rng.randrange(PARTS)]
         if is_write and kind < 0.4:
             return ["n"]
         if kind < 0.6:
@@ -350,7 +359,7 @@ class Ledger:
     def last_reads(self):
         """The ledger is last, so it has everything that any other read saw."""
         walks = [["walk", steps, name] for steps in (1, 2, "reachable") for name in range(1, PARENTS + 1)]
-        return [{"read": read} for read in (["tables", False], ["ends"], *walks, ["ledger"])]
+        return [{"read": read} for read in (["tables", False], ["ends"], *walks, *(["pads", part] for part in range(PARTS)), ["ledger"])]
 
     @staticmethod
     def is_write(wants):
@@ -452,7 +461,13 @@ class Replay:
         """Whether an answer is what the model gives after ticket n."""
         self.compared += 1
         answer = json.loads(unit.answer)
-        wanted = look(self.states[n], n, unit.wants["read"])
+        try:
+            if unit.wants["read"][0] == "pads":
+                wanted = [[n, [[i, u.number, pad_of(u.number, BIG)] for i, u in enumerate(self.order[1 : n + 1], 1) if u.number % PARTS == unit.wants["read"][1]]]]
+            else:
+                wanted = look(self.states[n], n, unit.wants["read"])
+        except No as no:
+            return self.wrong(NO_ORDER, "a read went ahead that had to be refused", f"After ticket {n} it had to get {no.code}.\n         {self.near(n)}", unit)
         got = sorted(answer["rows"]) if unit.wants["read"][0] == "walk" else answer["rows"]
         if got != wanted:
             self.wrong(NO_ORDER, "an answer doesn't match the state it's about", f"After ticket {n} it had to be {json.dumps(wanted)[:1500]}\n         {self.near(n)}", unit)
