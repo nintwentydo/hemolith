@@ -261,10 +261,6 @@ pub fn get_ready(settings: Settings) -> std.sys.SignalWatcher needs { std.sys.Po
     std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Usr1]) catch { e => fail cannot("watch for signals", e) }
 }
 
-/// Files the server can have open besides those of its connections: ones it's turning away, and what the
-/// database itself needs.
-priv const OTHER_FILES: u64 = 256
-
 /// Opens as many files as the server could ever need, then closes them all.
 ///
 /// Linux keeps a table of a program's open files, and makes it longer when it's full. With threads running,
@@ -273,7 +269,7 @@ priv const OTHER_FILES: u64 = 256
 /// gets shorter, so this makes it long enough before there's anyone to keep waiting.
 priv fn make_room_for_files(settings: Settings) needs { std.sys.Poll } fails { StartError } {
     // Each connection has the connection itself, and what watches it.
-    let wanted = 2 * settings.connections + OTHER_FILES
+    let wanted = 2 * settings.connections + settings.other_files
     let open: Vec<std.sys.Poller> = []
     let stopped: Option<std.sys.IoError> = .None
     while open.len() < wanted && stopped.is_none() {

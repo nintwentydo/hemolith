@@ -15,6 +15,9 @@ pub struct Settings {
     pub host_names: Vec<str> = []
     /// Connections at once. One more is told there's no room.
     pub connections: u64 = 200
+    /// Files that can be open at once besides the connections: the databases' own, and connections that are being turned away.
+    /// Whoever starts the server knows how many databases there are. See `get_ready`.
+    pub other_files: u64 = 256
     /// Requests running at once. Others wait up to `turn_wait_ms`.
     pub running: u64 = 64
     pub turn_wait_ms: u64 = 1_000
@@ -75,7 +78,7 @@ priv const LARGEST_BYTES: u64 = 1_099_511_627_776
 priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
     // The body limits come first, because others are worked out from them.
     let ranges: [(str, u64, u64, u64)] = [
-        ("connections", s.connections, 1, 10_000), ("running", s.running, 1, 10_000), ("turn_wait_ms", s.turn_wait_ms, 0, LONGEST_MS),
+        ("connections", s.connections, 1, 10_000), ("other_files", s.other_files, 1, 1_000_000), ("running", s.running, 1, 10_000), ("turn_wait_ms", s.turn_wait_ms, 0, LONGEST_MS),
         ("max_head_bytes", s.max_head_bytes, 256, 1_048_576), ("max_headers", s.max_headers, 4, 1_000),
         ("max_body_bytes", s.max_body_bytes, 1, 1_073_741_824), ("max_structure_body_bytes", s.max_structure_body_bytes, 1, 1_073_741_824),
         ("max_manage_body_bytes", s.max_manage_body_bytes, 1, 1_073_741_824),
