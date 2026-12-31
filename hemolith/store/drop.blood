@@ -171,6 +171,6 @@ priv fn do_part_again(s: Session, base: State, tree: u64, most: u64) -> hemolith
     let done = try w.drop_some(tree, most)
     let parked = w.put_down()
     if done is .Err(e) { s.drop_pages(move parked); fail page_error(e) }
-    // Two places that lead to one page only show here.
+    // Two places that lead to one page only show here. The first time, they may not have shown at all: see `check_replaced` in the pages.
     seal_bytes(s.store, s.reader(), move parked)?
 }

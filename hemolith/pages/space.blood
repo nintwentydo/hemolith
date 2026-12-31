@@ -213,6 +213,10 @@ priv fn keep_or_free(mut sp: Space, r: Replaced, before: u64) {
 /// The answer can't depend on which of the writes before it are published. When a database is opened, its log is done again one write at
 /// a time, and a write that was fine at first but is refused then would keep the database shut for good.
 ///
+/// It can still depend on which page numbers the writes before it got, and those can be others when the log is done again, because nobody
+/// reads an older state then. It takes two entries that lead to one long value on a single page, because `let_go_value` never reads that
+/// page. If another tree has the page by the time the second entry lets go of it, this can't tell.
+///
 /// It can't tell if the page belongs to another tree that this write didn't change, or if another entry has the same long value.
 /// Pages don't say whose they are.
 priv fn check_replaced(sp: Space, number: u64, replaced: [Replaced], loaded: Bits) fails { Error } {
@@ -224,11 +228,14 @@ priv fn check_replaced(sp: Space, number: u64, replaced: [Replaced], loaded: Bit
             // A write to the map, which has pages of its own.
             sp.map.has(n)
         } else {
-            (sp.live.has(n) || sp.coming.has(n) || loaded.has(n)) && !sp.leaving.has(n)
+            is_used(sp, n) || loaded.has(n)
         }
         if !ours || (i > 0 && pages[i - 1] == n) { fail damaged(n.to_u32()) }
     }
 }
+
+/// Whether the trees of the newest sealed write use a page. The map's pages don't count.
+priv fn is_used(sp: Space, n: u64) -> bool { (sp.live.has(n) || sp.coming.has(n)) && !sp.leaving.has(n) }
 
 /// From now on, writes start from this one. A write to the map changes no tree, so nothing starts from it.
 priv fn go_on_from(mut sp: Space, s: Sealed) {

@@ -749,6 +749,55 @@ test "drop: opening never leaves out a part that went well" {
     }
 }
 
+/// The dropped tree that goes next, damaged or not.
+priv fn next_dropped_tree(s: Session) -> Option<hemolith.pages.Dropped> needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
+    let n = s.read()?
+    defer n.close()
+    hemolith.pages.next_to_go(n.reader, n.state.names, [])?
+}
+
+/// The first time, a part like that is refused too, so this puts its record in the log by hand. Versions before this one could, and there's
+/// still a way: see `check_replaced` in the pages.
+test "drop: a part in the log that can't let go of its pages doesn't keep the database from opening" {
+    provide { std.sys.MemFs } {
+        let options = Options { log_limit: 1 << 40, ..tight() }
+        let tried: u64 = 0
+        for page in FIRST..FIRST + 200 {
+            provide { DriveState, DiskFs, DiskItself } {
+                with_big_tree(options)?
+                if !lead_twice(page, false) { continue }
+                tried += 1
+                let before: Option<hemolith.pages.Dropped> = .None
+                {
+                    let db = open<Error>("/db", options, big_step_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    s.upkeep()?
+                    save_step(s, 1)?
+                    before = next_dropped_tree(s)?
+                    let .Some(tree) = before else { assert false; return }
+                    let .Some(log) = s.log else { assert false; return }
+                    // All of the tree in one part, so both places are in it.
+                    let number = log.append_freeing(NO_TIME, part_record(tree.name, std.u64.MAX)) catch { e => fail log_error(e) }
+                    log.wait(number) catch { e => fail log_error(e) }
+                    Drive.set_faults(Faults { power: 1 })
+                }
+                Drive.cut(0)
+                Drive.set_faults(Faults {})
+                let db = open<Error>("/db", options, big_step_again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert step_now(s)? == 1
+                // It was left out, so all of the tree is still there.
+                assert next_dropped_tree(s)? == before
+            }
+        }
+        assert tried > 3
+    }
+}
+
 test "drop: a damaged tree keeps its own space and no other's" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let options = Options { log_limit: 1 << 40, ..tight() }

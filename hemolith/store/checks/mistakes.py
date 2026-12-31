@@ -49,7 +49,7 @@ LOOK_AHEAD = '    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.
 SQUEEZE_TURN = '    if !s.store.file_turn.try_acquire(1) { let _ = s.store.never.acquire_timeout(1, std.time.millis(1)); return true }\n    defer s.store.file_turn.release(1)\n'
 HELD_BACK_LOG = 'used > room + last_quarter(limit, patience)'
 HELD_BACK_MEMORY = 'd.unwritten.len() > s.store.most_unwritten * 15 / 16 + s.store.most_unwritten * patience / 1024 / 32'
-OURS = '        } else {\n            (sp.live.has(n) || sp.coming.has(n) || loaded.has(n)) && !sp.leaving.has(n)\n'
+OURS = '        } else {\n            is_used(sp, n) || loaded.has(n)\n'
 GOES_BY_SAFE = '        } else if number - 1 == sp.newest {\n            sp.live.has(n) || loaded.has(n)\n        } else {\n            sp.busy.has(n)\n'
 PUBLISHES, FORGETS = (f'pub fn Space.{name}(mut sp: Space, s: Sealed) {{\n' for name in ('publish', 'forget'))
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
@@ -416,6 +416,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("a delete can use a dropped tree's number", "drop: a tree's number", '', [(WRITE, '-> bool needs { std.sys.Fs } fails { Error } {\n    check_size(w, s)?\n    check_tree(tree)?\n', '-> bool needs { std.sys.Fs } fails { Error } {\n    check_size(w, s)?\n')]),
     ("a save does the work of an upkeep that's only late", 'drop: if upkeep is only late', '', [(WRITE, 'if s.never_kept() {', 'if s.nobody_keeps() {')]),
     ("damage that shows when a part gets its page numbers stops the database", 'drop: a dropped tree with two', '', [(DROP, '        Error.Page { error } => { s.set_aside(tree, error); return .Changed },\n', '')]),
+    ("damage that only shows when a part is done again keeps the database from opening", "drop: a part in the log that can't", '', [(DROP, '    seal_bytes(s.store, s.reader(), move parked)?\n}', '    seal_bytes(s.store, s.reader(), move parked) catch { _ => fail Error.Stopped }\n}')]),
     ("damage in a dropped tree holds up those from before it", 'drop: a damaged tree keeps', '', [(DROP, '        s.set_aside(tree, e)\n', '        s.set_aside(tree, e)\n        if !is_disk { break }\n')]),
     ("a tree waits because another one had its number", 'drop: a tree that went', '', [(PAGES_DROP, 'if !skip.contains(tree) {', 'if !skip.any({ t => t.name == name }) {')]),
     ("a tree that readers can't see yet waits for one that can't be read", 'drop: a page that the disk', '', [(DROP, 'if from <= number { if left_out', 'if from <= number || left_out { if left_out')]),

@@ -106,7 +106,7 @@ test "the files of a database that couldn't be made are left to one keeper" {
 }
 
 /// Whoever has the turn can be waiting for a disk that hangs.
-test "late: a new database whose turn doesn't come gives up in time, and leaves nothing behind" {
+test "late: a new database and the list of them give up in time if their turn doesn't come, and leave nothing behind" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let (e, _) = with_ann(Options { database: small_options() })?
         defer e.close()
@@ -115,9 +115,9 @@ test "late: a new database whose turn doesn't come gives up in time, and leaves 
         e.turn.acquire(1)
         let is_over = std.sync.Atomic.new(false)
         provide { std.tasks.PoolTasks } { scope {
-            // One that never gave up would get the turn after three seconds, and then the database would be made.
+            // One that never gave up would get the turn after ten seconds, and then it would go well.
             let other = fork {
-                for _ in 0..3_000 { if !is_over.load(.Acquire) { std.tasks.sleep(std.time.millis(1)) ?? {} } }
+                for _ in 0..10_000 { if !is_over.load(.Acquire) { std.tasks.sleep(std.time.millis(1)) ?? {} } }
                 e.turn.release(1)
             }
             for wait in [0u64, 20_000_000] {
@@ -128,8 +128,13 @@ test "late: a new database whose turn doesn't come gives up in time, and leaves 
                     assert told.kind == .Busy && told.code == "management_busy" && !told.maybe_done
                 }
             }
+            // Only a list that nobody is sure of needs the turn.
+            assert (try e.numbered()) is .Ok(_)
+            e.is_unsure.store(true, .Release)
+            assert (try e.numbered()) is .Err(.TurnTaken)
             is_over.store(true, .Release)
             other.join_ok()
+            assert e.numbered()?.is_empty() && !e.is_unsure.load(.Acquire)
         } }
         assert e.list.with({ mut l => l.next }) == next
         // Nor do those two count as still being made.

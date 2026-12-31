@@ -45,6 +45,7 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
 
     fn databases() -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
         let found = shared.with { e => try e.numbered() }
+        if found is .Err(.TurnTaken) { fail not_saved(.TurnTaken) }
         match move found {
             .Ok(all) => all,
             .Err(_) => fail hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed during an earlier change to the databases, and the server can't save there yet. This request did nothing."),
@@ -115,9 +116,12 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, hint: std.sync.Atomic<bool>
 }
 
 /// See `hemolith.server.Management.databases`.
+///
+/// If a disk failed while the list was being saved, somebody has to find out first which list is there. That takes the turn. If others have it
+/// for a second, this fails with `TurnTaken`, because they can be waiting for a disk that hangs.
 fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     if e.is_unsure.load(.Acquire) {
-        e.turn.acquire(1)
+        if !e.turn.acquire_timeout(1, std.time.seconds(1)) { fail Error.TurnTaken }
         defer e.turn.release(1)
         e.be_sure()?
     }

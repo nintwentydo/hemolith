@@ -1,9 +1,6 @@
 /// Writes that are sealed and wait to be published, one on top of another.
 namespace hemolith.pages
 
-/// Whether the next write's trees use a page, as far as the space knows.
-priv fn is_ours(sp: Space, n: u64) -> bool { (sp.live.has(n) || sp.coming.has(n)) && !sp.leaving.has(n) }
-
 /// The map is saved in between, as it is in a store. It has pages of its own, and none of them count.
 test "waiting: the space always knows which pages the newest sealed write uses, however many wait" (seed: u64) {
     provide { std.sys.MemFs } {
@@ -43,7 +40,7 @@ test "waiting: the space always knows which pages the newest sealed write uses, 
             }
             let used = Set.new<u64>()
             reach(OnShelf { shelf: toy.shelf, file }, names, mut used)?
-            for n in 0u64..toy.space.pages() { assert is_ours(toy.space, n) == used.contains(n) }
+            for n in 0u64..toy.space.pages() { assert is_used(toy.space, n) == used.contains(n) }
             if !waiting.is_empty() { continue }
             assert toy.space.coming.ones == 0 && toy.space.leaving.ones == 0
             no_problems(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []))
