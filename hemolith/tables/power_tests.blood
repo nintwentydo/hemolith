@@ -1040,7 +1040,7 @@ priv fn go_first(db: Database, changes_structure: bool, note: u64) -> Heard need
         try {
             begin_now()?
             let _ = put_row(m.schema(), "Person", 50, [("name", .Text("person 50")), ("note", .Text("n".repeat(note)))])?
-            let now = m.schema().to_owned()
+            let now = m.schema()
             if changes_structure { reshape(mut now, [new_table("Late", [text_field("x")], [], .None)])? }
             hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: key_at(MORNING, FIRST), reply: std.bytes.of_str("first") }), hemolith.run.Cutoff {})?
             Heard.Yes("first")

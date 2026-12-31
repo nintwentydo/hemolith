@@ -630,7 +630,8 @@ class Case:
         template, passwords, self.roles = kit.templates["young" if grows and split == "users | databases" else split]
         copy_files(template, self.root)
         self.disks = Disks(self.folder / "control", split)
-        self.server = Real(kit.program, there=(self.root, passwords), cache_mb=8, log_mb=log_mb)
+        # A tidy-up also comes when memory fills up. So for a log to grow, there has to be as much memory as that log can take.
+        self.server = Real(kit.program, there=(self.root, passwords), cache_mb=max(8, log_mb), log_mb=log_mb)
         self.is_young = len(self.roles) == 200
         self.server.env = kit.env(self.folder)
         self.server.folder = self.folder  # for what it says, which isn't on any of the disks
