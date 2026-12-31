@@ -14,7 +14,7 @@ namespace hemolith.run
 /// Every op of [[Rows]] and [[Changes]].
 @derive(Copy, Eq, Show)
 priv enum TablesOp {
-    Structure, Scan, Get, Find, NumberOf, Range, Links, Targets, Highest, TextEntry, TextEntries, TextRange,
+    Structure, Scan, Get, Find, InOrder, NumberOf, Range, Links, Targets, Highest, TextEntry, TextEntries, TextRange,
     Begin, Earlier, Insert, Update, Delete, Restructure, Finish, KeepRefusal, Undo, Settle,
 }
 
@@ -193,6 +193,13 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         let had = batch.len()
         Rows.find(table, ids, mut batch)?
         note_rows(watch, .Find, rows_here(batch, had))
+    }
+    fn in_order(table: u32, ids: IdRange, backwards: bool, mut batch: RowBatch) -> bool fails { ReadError } {
+        note_read(watch, .InOrder)?
+        let had = batch.len()
+        let more = Rows.in_order(table, ids, backwards, mut batch)?
+        note_rows(watch, .InOrder, rows_here(batch, had))
+        more
     }
     fn number_of(table: u32, id: std.Uuid) -> Option<u64> fails { ReadError } {
         note_read(watch, .NumberOf)?

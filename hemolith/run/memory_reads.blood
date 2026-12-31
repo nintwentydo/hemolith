@@ -62,6 +62,24 @@ priv fn mem_find(s: MemState, table: u32, ids: [std.Uuid], mut batch: RowBatch) 
     }
 }
 
+priv fn mem_in_order(s: MemState, table: u32, ids: IdRange, backwards: bool, mut batch: RowBatch) -> bool fails { ReadError } {
+    let t = mem_need_table(s, table)?
+    let e = s.tables[t].by_id
+    let low = mem_seek(e, mem_id_key(ids.from), 0)
+    let high = if ids.to is .Some(to) { mem_seek(e, mem_id_key(to), 0) } else { mem_end(e) }
+    let is_first = true
+    while mem_is_before(low, high) {
+        if !is_first && !batch.has_room() { return true }
+        let spot = if backwards { mem_before(e, high) } else { low }
+        let number = e.lists[spot.list][spot.at].number
+        let .Some(row) = mem_row(s.tables[t], number) else { fail mem_damaged(number) }
+        batch.add(number, row.id, row.bytes)
+        is_first = false
+        if backwards { high = spot } else { low = mem_after(e, spot) }
+    }
+    false
+}
+
 priv fn mem_number_of(s: MemState, table: u32, id: std.Uuid) -> Option<u64> fails { ReadError } {
     let t = mem_need_table(s, table)?
     mem_number(s.tables[t], id)

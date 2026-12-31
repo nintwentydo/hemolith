@@ -201,6 +201,15 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
+    fn in_order(table: u32, ids: hemolith.run.IdRange, backwards: bool, mut batch: hemolith.run.RowBatch) -> bool fails { hemolith.run.ReadError } {
+        let d = here.take_desk()
+        let own = std.mem.take(mut d[0].plan)
+        let done = here.with_plan(own) { plan => try { check_reading(is_ours, d[0])?; read_in_order(here, plan, mut d[0], table, ids, backwards, mut batch)? } }
+        d[0].plan = own
+        here.give_desk(move d)
+        done?
+    }
+
     fn number_of(table: u32, id: std.Uuid) -> Option<u64> fails { hemolith.run.ReadError } {
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)

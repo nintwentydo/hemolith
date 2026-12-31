@@ -1,0 +1,332 @@
+/// `order by id` with a limit: that it reads only the rows it needs, and says what it would by reading them all.
+namespace hemolith.run
+
+/// How many rows there are at first, and their IDs in the order they came: 10, 27, 44 and so on up to 49, all mixed up.
+priv const FIRST_COUNT: u64 = 40
+priv fn mixed(i: u64) -> u64 { 10 + i * 17 % FIRST_COUNT }
+
+/// `n` is always the same as the end of the ID. `k` is zero for ID 45 only, and `rare` is there for 20 and 40.
+priv fn mixed_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let parts: Vec<str> = ["create table Item (n int, k int, rare int optional, body text)"]
+    for i in 0..FIRST_COUNT { parts.push(insert_item(mixed(i))) }
+    store_with(std.text.join(parts, "; "))?
+}
+
+priv fn insert_item(n: u64) -> str {
+    let rare = if n == 20 || n == 40 { ", rare = 1" } else { "" }
+    "insert into Item set id = ${crowd_id(n)}, n = $n, k = ${if n == 45 { 0u64 } else { 1 }}, body = '${if n % 9 == 0 { "long ".repeat(400) } else { "b" }}'$rare"
+}
+
+/// The first `limit` of these after `offset`, as an answer says them.
+priv fn page_of(all: [u64], limit: u64, offset: u64) -> str {
+    let words: Vec<str> = ["n"]
+    for i in offset..std.num.min(offset.saturating_add(limit), all.len()) { words.push("${all[i]}") }
+    std.text.join(words, " | ")
+}
+
+test "shortcuts: a page in order of ID has the right rows, wherever it starts and ends" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = mixed_store()?
+        defer MemoryStore.release(move store)
+        let all: Vec<u64> = [i for i in 10..10 + FIRST_COUNT]
+        for down in [false, true] {
+            let way = if down { " desc" } else { "" }
+            if down { all.reverse() }
+            for limit in [0u64, 1, 2, 3, 15, 16, 17, 39, 40, 41, 300] {
+                for offset in [0u64, 1, 16, 39, 40, 50] {
+                    let said = all_say(store, "select n from Item order by id$way limit $limit offset $offset")
+                    if said != "changed 0 ${page_of(all, limit, offset)}" { dbg("$limit from $offset$way: $said") }
+                    assert said == "changed 0 ${page_of(all, limit, offset)}"
+                }
+            }
+            // The first batch has as many rows as are wanted. These drop some of them, so it takes a second and a third.
+            for limit in [1u64, 2, 3, 5, 16] {
+                for passed in 0..23u64 {
+                    let (op, edge) = if down { ("<=", 49 - passed) } else { (">=", 10 + passed) }
+                    assert all_say(store, "select n from Item where n $op $edge order by id$way limit $limit") == "changed 0 ${page_of(all[passed..], limit, 0)}"
+                }
+            }
+            // At an ID that's there, beside the first and the last, and at ones that no row has.
+            for at in [9u64, 10, 11, 30, 48, 49, 50] {
+                for (op, turned) in [(">", "<"), (">=", "<="), ("<", ">"), ("<=", ">=")] {
+                    let want = [n for n in all if match op { ">" => n > at, ">=" => n >= at, "<" => n < at, _ => n <= at }]
+                    for where_text in ["id $op ${crowd_id(at)}", "${crowd_id(at)} $turned id"] {
+                        let said = all_say(store, "select n from Item where $where_text order by id$way limit 5")
+                        if said != "changed 0 ${page_of(want, 5, 0)}" { dbg("$where_text$way: $said") }
+                        assert said == "changed 0 ${page_of(want, 5, 0)}"
+                    }
+                }
+                for to in [9u64, 11, 30, 31, 60] {
+                    let want = [n for n in all if n > at && n <= to]
+                    assert all_say(store, "select n from Item where id > ${crowd_id(at)} and id <= ${crowd_id(to)} order by id$way, body limit 4") == "changed 0 ${page_of(want, 4, 0)}"
+                }
+            }
+            let (lowest, highest) = ("'00000000-0000-7000-8000-000000000000'", "'ffffffff-ffff-7fff-bfff-ffffffffffff'")
+            for (where_text, is_all) in [("id >= $lowest", true), ("id > $lowest", true), ("id <= $highest", true), ("id < $highest", true), ("id < $lowest", false), ("id <= $lowest", false), ("id > $highest", false), ("id >= $highest", false)] {
+                assert all_say(store, "select n from Item where $where_text order by id$way limit 7") == "changed 0 ${page_of(all, if is_all { 7 } else { 0 }, 0)}"
+            }
+        }
+    }
+}
+
+test "shortcuts: a missing value on either side of an ID finds nothing, with or without an order" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = mixed_store()?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("none", .Missing)
+        params.set("low", .Text(uid(20).text()))
+        for (text, want) in [
+            ("select n from Item where id > $$none order by id limit 3", "changed 0 n"),
+            ("select n from Item where id <= $$none order by id desc limit 3", "changed 0 n"),
+            ("select n from Item where id > $$low and id < $$none order by id limit 3", "changed 0 n"),
+            ("select n from Item where id > $$low order by id limit 3", "changed 0 n | 21 | 22 | 23"),
+        ] { assert both_say(store, text, params) == want }
+        // The rows at the highest and the lowest ID there can be are found, and nothing goes round to the start.
+        assert say(store, "insert into Item set id = 'ffffffff-ffff-7fff-bfff-ffffffffffff', n = 99, k = 1, body = ''; insert into Item set id = '00000000-0000-7000-8000-000000000000', n = 1, k = 1, body = ''", params, anything).starts_with("changed 2")
+        for limit in 1..4u64 {
+            assert all_say(store, "select n from Item where id >= 'ffffffff-ffff-7fff-bfff-ffffffffffff' order by id limit $limit") == "changed 0 n | 99"
+            assert all_say(store, "select n from Item where id > 'ffffffff-ffff-7fff-bfff-ffffffffffff' order by id limit $limit") == "changed 0 n"
+            assert all_say(store, "select n from Item where id <= '00000000-0000-7000-8000-000000000000' order by id desc limit $limit") == "changed 0 n | 1"
+        }
+        assert all_say(store, "select n from Item where id > ${crowd_id(48)} order by id limit 9") == "changed 0 n | 49 | 99"
+    }
+}
+
+/// Rows come and go earlier in the same request, at the ends of what's read and in the middle of it.
+test "shortcuts: a page in order of ID sees what the request has just done" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup: Vec<str> = ["create table Item (n int, k int, rare int optional, body text)"]
+        for i in 0..FIRST_COUNT { setup.push(insert_item(mixed(i))) }
+        let all: Vec<u64> = [i for i in 10..10 + FIRST_COUNT]
+        for (change, gone, new) in [
+            ("delete from Item where id = ${crowd_id(10)}", [10u64].to_vec(), Vec.new<u64>()),
+            ("delete from Item where n >= 24 and n <= 27", [24, 25, 26, 27], []),
+            ("delete from Item where id = ${crowd_id(49)}; ${insert_item(60)}; ${insert_item(3)}", [49], [3, 60]),
+            // Rows on both sides of where one batch ends and the next begins.
+            ("delete from Item where n = 12 or n = 13 or n = 25 or n = 26 or n = 41 or n = 42; ${insert_item(5)}", [12, 13, 25, 26, 41, 42], [5]),
+            ("update Item set body = 'changed' where n = 10 or n = 26", [], []),
+            ("delete from Item where true", all.clone(), []),
+            ("delete from Item where true; ${insert_item(70)}; ${insert_item(2)}; ${insert_item(71)}; delete from Item where n = 71", all.clone(), [70, 2]),
+        ] {
+            let left = [n for n in all if !gone.contains(n)]
+            for n in new { left.push(n) }
+            left.sort()
+            for down in [false, true] {
+                if down { left.reverse() }
+                for limit in [1u64, 2, 3, 15, 16, 17, 100] {
+                    // The same rows twice: once from where they start, and once by dropping the ones before, which takes more than one batch.
+                    for (field, from) in [("id", 0u64), ("id", 13), ("n", 13), ("id", 45), ("n", 45), ("id", 25), ("n", 25)] {
+                        let edge = if field == "id" { crowd_id(from) } else { "$from" }
+                        let (where_text, want) = if from == 0 { ("", left.clone()) } else if down { (" where $field < $edge", [n for n in left if n < from]) } else { (" where $field > $edge", [n for n in left if n > from]) }
+                        let said = both_say_afresh(std.text.join(setup, "; "), "$change; select n from Item$where_text order by id${if down { " desc" } else { "" }} limit $limit", Params.new())?
+                        if !said.ends_with(" ${page_of(want, limit, 0)}") { dbg("$change, limit $limit from $from: $said") }
+                        assert said.ends_with(" ${page_of(want, limit, 0)}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "shortcuts: a row past the limit still refuses a request in order of ID" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = mixed_store()?
+        defer MemoryStore.release(move store)
+        // Only row 45 divides by zero, and none of these gets that far on its own.
+        for text in [
+            "select n, 1 / k as x from Item order by id limit 2",
+            "select n from Item order by id, 1 / k limit 2",
+            "select n from Item where 1 / k > 0 order by id limit 2",
+            "select n from Item where id > ${crowd_id(12)} and 1 / k > 0 order by id limit 2",
+            "select 1 / k as x from Item order by id limit 0",
+            "select n from Item order by id, 1 / k limit 0",
+            "select n from Item where 1 / k > 0 order by id limit 0",
+            "select list(1 / k from Item order by id limit 2) as l from Item limit 1",
+            "select list(n from Item order by id, 1 / k limit 2) as l from Item limit 1",
+            "select list(n from Item where 1 / k > 0 order by id limit 0) as l from Item limit 1",
+        ] {
+            let said = all_say(store, text)
+            if !said.starts_with("divide_by_zero") { dbg("$text: $said") }
+            assert said.starts_with("divide_by_zero")
+        }
+        // A filter on the ID that comes first drops that row before anything divides.
+        assert all_say(store, "select n from Item where id < ${crowd_id(45)} and 1 / k > 0 order by id limit 2") == "changed 0 n | 10 | 11"
+    }
+}
+
+test "shortcuts: a page in order of ID reads and pays for the rows it needs, and no more" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crowd_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        // There are 1,005 posts.
+        for (text, most) in [
+            ("select id from Post order by id limit 10", 10u64),
+            ("select id from Post order by id desc limit 10", 10),
+            ("select at from Post where id > ${crowd_id(1_800)} order by id limit 100", 100),
+            ("select at from Post where id < ${crowd_id(1_800)} order by id desc limit 100 offset 30", 130),
+            ("select at from Post where id > ${crowd_id(1_800)} and id < ${crowd_id(1_811)} and score = 77 order by id limit 100", 10),
+            ("select at from Post order by id, at, author.name limit 5", 5),
+            ("select at from Post where id > ${crowd_id(1_800)} order by id limit 0", 0),
+            ("select name, list(id from Post order by id desc limit 3) as l from Person order by id limit 4", 7),
+        ] {
+            let _ = all_say(store, text)
+            let rows = rows_looked_at(store, text)?
+            if rows > most { dbg("$text read $rows rows") }
+            assert rows <= most
+            let went = went(store, watch, text, .Both, PLENTY)?
+            // Comparing each row's ID with where the page begins costs a little too.
+            if went.paid < rows || went.paid > rows + rows / 8 + 3 { dbg("$text read $rows rows and paid ${went.paid}") }
+            assert went.paid >= rows && went.paid <= rows + rows / 8 + 3
+        }
+    }
+}
+
+/// How many rows a request reads in order of ID, even if it's refused after that.
+priv fn rows_by_id(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let watch = new_watch()
+    defer end_watch(move watch)
+    let _ = try send_watched(store, watch, text, PLENTY, anything)
+    rows_of(watch, .InOrder)
+}
+
+/// A text index leads to a few rows, and those are sorted. Going in order of ID would look for them one after the other.
+test "shortcuts: a search finds its rows by their words, and never in order of ID" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Owner (name text); create table Note (n int, body text, owner references Owner); create text index on Note (body)"]
+        for i in 1..=3u64 { parts.push("insert into Owner set id = ${crowd_id(i)}, name = 'o$i'") }
+        for i in 0..FIRST_COUNT { parts.push("insert into Note set id = ${crowd_id(mixed(i))}, n = ${mixed(i)}, body = '${if mixed(i) % 9 == 0 { "bird" } else { "cat" }}', owner = ${crowd_id(1 + mixed(i) % 3)}") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        // The birds were added in the order 27, 36, 18 and 45, and all of them are o1's.
+        let bird = "matches(body, 'bird')"
+        for (text, want, by_id) in [
+            ("select n from Note where $bird order by id limit 10", "n | 18 | 27 | 36 | 45", 0u64),
+            ("select n from Note where matches_all(body, 'bird') and n > 18 order by id desc limit 2 offset 1", "n | 36 | 27", 0),
+            ("select n from Note where id > ${crowd_id(20)} and $bird order by id limit 10", "n | 27 | 36 | 45", 0),
+            ("select n, score(body, 'bird') > 0 as s from Note where $bird order by id limit 1", "n, s | 18, true", 0),
+            ("select name, list(n from Note where $bird order by id limit 10) as l from Owner order by name", "name, l | 'o1', [18, 27, 36, 45] | 'o2', [18, 27, 36, 45] | 'o3', [18, 27, 36, 45]", 0),
+            ("select name, list(n from Note as x where matches(x.body, 'bird') and x.owner.name >= o.name order by x.id desc limit 1) as l from Owner as o order by name", "name, l | 'o1', [45] | 'o2', [] | 'o3', []", 0),
+            // No index leads to these, so the order of ID is the best there is.
+            ("select n, score(body, 'bird') > 0 as s from Note order by id limit 1", "n, s | 10, false", 1),
+            ("select n from Note where $bird or n = 10 order by id limit 1", "n | 10", 1),
+        ] {
+            let said = all_say(store, text)
+            let rows = rows_by_id(store, text)
+            if said != "changed 0 $want" || rows != by_id { dbg("$text read $rows rows by ID: $said") }
+            assert said == "changed 0 $want" && rows == by_id
+        }
+    }
+}
+
+/// A page that follows a reference can only stop early if every reference points at a row that's there. Otherwise a later row could refuse it.
+test "shortcuts: a page in order of ID stays quick after a change, unless a row could be missing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let gone = crowd_id(9)
+        for (change, repair, is_missing) in [
+            ("insert into Team set name = 'n'", "", false),
+            ("insert into Post set author = ${crowd_id(2)}, at = 0", "", false),
+            ("update Post set author = ${crowd_id(2)} where at = 1", "", false),
+            ("delete from Post where at = 2", "", false),
+            ("delete from Person where id = ${crowd_id(1)}", "; delete from Post where at = 1", true),
+            ("insert into Post set author = $gone, at = 0", "; insert into Person set id = $gone, name = 'late'", true),
+        ] {
+            for way in ["", " desc"] {
+                for (columns, follows) in [("at, author.name as who", true), ("at", false)] {
+                    let text = "$change; select $columns from Post order by id$way limit 1$repair"
+                    let store = store_with(left_setup())?
+                    defer MemoryStore.release(move store)
+                    let rows = rows_by_id(store, text)
+                    let said = both_say_afresh(left_setup(), text, Params.new())?
+                    if rows != (if is_missing && follows { 0u64 } else { 1 }) || said.starts_with("missing_row") != (is_missing && follows) { dbg("$text read $rows rows by ID: $said") }
+                    assert rows == if is_missing && follows { 0u64 } else { 1 }
+                    assert said.starts_with("missing_row") == (is_missing && follows)
+                }
+            }
+        }
+    }
+}
+
+/// Going through a whole table in order of ID takes longer than sorting it would, so a filter that hardly anything passes makes it give up.
+test "shortcuts: the order of ID is given up when a filter drops nearly everything, and never gets a request refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Post (a int, note text)"]
+        // The longest rows are next to each other in one order and far apart in the other, so the two ways need different amounts of memory.
+        for i in 0..1_500u64 { parts.push("insert into Post set id = ${crowd_id(100 + i * 7 % 1_500)}, a = ${i % 100}, note = '${if i % 1_500 < 12 { "x".repeat(6_000) } else { "y" }}'") }
+        let store = store_with("create table Post (a int, note text)")?
+        defer MemoryStore.release(move store)
+        assert say(store, std.text.join(parts[1..800].to_vec(), "; "), Params.new(), anything).starts_with("changed")
+        assert say(store, std.text.join(parts[800..].to_vec(), "; "), Params.new(), anything).starts_with("changed")
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let again: u64 = 0
+        // It gives up on a page that takes more than 1,024 rows by the look of it, and then the last batch was up to 256.
+        for (text, most) in [
+            ("select a from Post where a = 500 order by id limit 3", 64 + MOST_ROWS),
+            ("select a from Post where a = 500 order by id desc limit 3", 64 + MOST_ROWS),
+            ("select a from Post where a = 500 and id > ${crowd_id(110)} order by id limit 3", 64 + MOST_ROWS),
+            ("select note from Post where a = 5 order by id limit 9", GIVE_UP_LEAST + MOST_ROWS),
+            ("select a, note from Post where id >= ${crowd_id(100)} order by id limit 1500", 1_500),
+            ("select a from Post where a = 7 order by id limit 2", 64 + MOST_ROWS),
+        ] {
+            let (whole, plain_rows) = going(store, watch, text, .OnlyPlainly, PLENTY)
+            let (said, rows) = going(store, watch, text, .Both, PLENTY)
+            if said != whole || rows > plain_rows * 2 { dbg("$text read $rows rows, and $plain_rows plainly") }
+            assert said == whole && rows <= plain_rows * 2
+            let by_id = rows_by_id(store, text)
+            if by_id == 0 || by_id > most { dbg("$text read $by_id rows in order of ID") }
+            assert by_id > 0 && by_id <= most
+            let work = enough_plainly(store, watch, text, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })
+            assert work >= plain_rows
+            for limit in [work, work + 1, work * 3 / 2, work * 2] {
+                assert going(store, watch, text, .Both, Limits { work: limit, ..PLENTY }).0 == whole
+                if went(store, watch, text, .Both, Limits { work: limit, ..PLENTY })?.said == "work_limit" { again += 1 }
+            }
+            for less in [work / 2, work / 9, 1] {
+                let said = going(store, watch, text, .Both, Limits { work: less, ..PLENTY }).0
+                assert said == whole || said == "work_limit"
+            }
+            let memory = enough_plainly(store, watch, text, 64_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+            for limit in [memory, memory + 1, memory + 5_000] { assert going(store, watch, text, .Both, Limits { memory: limit, ..PLENTY }).0 == whole }
+        }
+        // Otherwise this proves nothing.
+        if again < 4 { dbg("Only $again of them started over") }
+        assert again >= 4
+    }
+}
+
+/// A login can name a row of a table that it can't read, because a reference can lead there. Whether that row is there can't show.
+test "shortcuts: a page in order of ID says nothing about a table that the login can't read" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table Pay (n int); create table Person (name text, badge references Pay optional)"
+        let parts: Vec<str> = [setup]
+        for i in 0..30u64 { parts.push("insert into Person set id = ${crowd_id(100 + i * 7 % 30)}, name = 'p$i'") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        assert say(store, "insert into Pay set id = ${crowd_id(5)}, n = 1; insert into Pay set id = ${crowd_id(110)}, n = 1; update Person set badge = ${crowd_id(110)} where name < 'p2'", Params.new(), anything).starts_with("changed")
+        let hidden = number_of_table(store.schema(), "Pay")
+        // The table itself is refused the same way as ever, whatever it's asked for.
+        let refused = say(store, "select n from Pay", Params.new(), { need => sees_all_but(hidden, need) })
+        assert !refused.starts_with("changed")
+        for end in [" order by n limit 2", " order by id limit 2", " order by id desc limit 2"] {
+            assert say(store, "select n from Pay$end", Params.new(), { need => sees_all_but(hidden, need) }) == refused
+        }
+        // Neither the answer nor the work says whether there's a row with the ID that these name.
+        let guess = crowd_id(5)
+        let texts: Vec<str> = [
+            "select name from Person where id > $guess order by id limit 4",
+            "select name from Person where not (badge = $guess) order by id desc limit 1",
+            "select name from Person where badge.id > $guess and id > $guess order by id limit 1",
+            "select name, badge.id from Person where badge = $guess order by id limit 2",
+        ]
+        let before = [ends_by_work(store, text, Params.new(), 60, { need => sees_all_but(hidden, need) }) for text in texts]
+        for i in 0..texts.len() {
+            if !before[i][0].starts_with("work_limit") || !before[i][59].starts_with("changed") { dbg("${texts[i]}: ${before[i][0]}, ${before[i][59]}") }
+            assert before[i][0].starts_with("work_limit") && before[i][59].starts_with("changed")
+        }
+        assert say(store, "delete from Pay where id = $guess; insert into Pay set id = ${crowd_id(6)}, n = 2", Params.new(), anything).starts_with("changed")
+        for i in 0..texts.len() { assert ends_by_work(store, texts[i], Params.new(), 60, { need => sees_all_but(hidden, need) }) == before[i] }
+    }
+}

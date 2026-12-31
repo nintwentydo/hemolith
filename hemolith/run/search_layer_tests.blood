@@ -34,6 +34,7 @@ priv layer OddTables(how: Oddity): Rows needs { Rows } {
     fn scan(table: u32, after: Option<u64>, mut batch: RowBatch) -> bool fails { ReadError } { Rows.scan(table, after, mut batch)? }
     fn get(table: u32, numbers: [u64], mut batch: RowBatch) fails { ReadError } { Rows.get(table, numbers, mut batch)? }
     fn find(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError } { Rows.find(table, ids, mut batch)? }
+    fn in_order(table: u32, ids: IdRange, backwards: bool, mut batch: RowBatch) -> bool fails { ReadError } { Rows.in_order(table, ids, backwards, mut batch)? }
     fn number_of(table: u32, id: std.Uuid) -> Option<u64> fails { ReadError } { Rows.number_of(table, id)? }
     fn range(index: u32, keys: KeyRange, backwards: bool, mut place: Place, mut batch: NumberBatch) -> bool fails { ReadError } { Rows.range(index, keys, backwards, mut place, mut batch)? }
     fn links(index: u32, target: RowAt, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } { Rows.links(index, target, after, mut batch)? }
@@ -181,6 +182,7 @@ priv layer NoIndexes: Rows {
     fn scan(_table: u32, _after: Option<u64>, mut _batch: RowBatch) -> bool fails { ReadError } { false }
     fn get(_table: u32, _numbers: [u64], mut _batch: RowBatch) fails { ReadError } { () }
     fn find(_table: u32, _ids: [std.Uuid], mut _batch: RowBatch) fails { ReadError } { () }
+    fn in_order(_table: u32, _ids: IdRange, _backwards: bool, mut _batch: RowBatch) -> bool fails { ReadError } { false }
     fn number_of(_table: u32, _id: std.Uuid) -> Option<u64> fails { ReadError } { .None }
     fn range(_index: u32, _keys: KeyRange, _backwards: bool, mut _place: Place, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
     fn links(_index: u32, _target: RowAt, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
