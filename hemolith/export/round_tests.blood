@@ -96,7 +96,8 @@ test "round trip: the longest line there can be" {
             // Text that takes six times as much room in JSON, and choices that take twice as much. A choice only takes one byte in a row.
             let fields = "t text"
             let values: Vec<hemolith.value.Value> = [.Text("\u{1}".repeat(1_048_576))]
-            for i in 0u64..4000 {
+            // With every field that a table can have, it's just over 8 MiB, so a limit of that size would be noticed.
+            for i in 0u64..4_095 {
                 fields.push(", e$i E")
                 values.push(.Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 0 }))
             }

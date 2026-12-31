@@ -27,13 +27,33 @@ priv fn check_all_files(folder: str) -> Manifest needs { std.sys.Fs } fails { Er
 ///
 /// `memory` is about how many bytes to sort in memory at once.
 pub fn load(folder: str, into: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let made: Vec<Made> = []
+    load_into(folder, into, options, memory, mut made)?
+}
+
+/// Loads, and adds the files that it makes to `made`, whether or not it works.
+fn load_into(folder: str, into: str, options: hemolith.tables.Options, memory: u64, mut made: Vec<Made>) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let m = check_all_files(folder)?
     let schema = schema_in(folder, m)?
-    let new = hemolith.tables.NewDatabase.create(into, options) catch { e => fail database_trouble(e) }
+    let before = database_files(into)
+    let created = try hemolith.tables.NewDatabase.create(into, options)
+    // A file that was there already is someone else's, whatever it's called.
+    for file in database_files(into) { if !before.any({ b => b.path == file.path }) { made.push(file.clone()) } }
+    let new = match move created { .Ok(new) => move new, .Err(e) => fail database_trouble(e) }
     let done = try fill(new, folder, m, schema, memory)
     new.close()
     done?
     m.summary()
+}
+
+/// The files in a folder that have a name that a database uses.
+priv fn database_files(folder: str) -> Vec<Made> needs { std.sys.Fs } {
+    let all: Vec<Made> = []
+    for name in hemolith.store.FILES {
+        let path = "$folder/$name"
+        if (try std.sys.Fs.stat(path)) is .Ok(there) { all.push(Made { path, id: there.file_id() }) }
+    }
+    all
 }
 
 /// The structure, once it's certain that `export.json` says the same about it.

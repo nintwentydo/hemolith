@@ -52,19 +52,16 @@ pub fn export(m: hemolith.tables.Moment, database: str, folder: str) -> Summary 
         fail trouble(.Exists, "", 0, "There's already something at $partial. If it's what was left when an export stopped, remove it and try again.")
     }
     let own = make_folder(partial)?
-    let rows = make_folder("$partial/$ROWS") catch { why => fail with_leftovers(why, own.take_back([])) }
+    let at = Place { folder: partial.clone(), mode: .Write, made: [own.clone()] }
     let done = try {
-        let made = write_folder(m, database, partial)?
+        at.made.push(make_folder("$partial/$ROWS")?)
+        let made = write_folder(m, database, mut at)?
         own.must_be_there()?
         // This can't replace a file, or a folder with anything in it.
         std.sys.Fs.rename(partial, folder) catch { e => fail disk_trouble("", e) }
         made
     }
-    if done is .Err(why) {
-        // If anything of that folder stays, so does the one around it, and that's the one to tell about.
-        let _ = rows.take_back([name_of(t) for t in m.schema().tables()])
-        fail with_leftovers(why, own.take_back([STRUCTURE, USED_IDS, USED_WRITE_IDS, MANIFEST]))
-    }
+    if done is .Err(why) { fail with_leftovers(why, take_back(at.made)) }
     // Everything's there from here on, so there's nothing to take back.
     keep_name(folder)?
     done?
@@ -72,11 +69,10 @@ pub fn export(m: hemolith.tables.Moment, database: str, folder: str) -> Summary 
 
 /// Flushes the name of something that's finished. If that fails, it's still whole, and only a power cut can lose it.
 fn keep_name(path: str) needs { std.sys.Fs } fails { Error } {
-    sync_folder(parent_of(path)) catch { e => fail trouble(e.kind, "", 0, "All of it is at $path, but a power cut could still take it away. ${e.why}") }
+    sync_folder(parent_of(path)) catch { e => fail not_safe_yet(path, e) }
 }
 
-/// What a table's file is called, inside the folder for rows.
-priv fn name_of(t: hemolith.schema.Table) -> str { file_of(t.number, t.name)[ROWS.len() + 1..].clone() }
+fn not_safe_yet(path: str, e: Error) -> Error { trouble(e.kind, "", 0, "All of it is at $path, but a power cut could still take it away. ${e.why}") }
 
 fn must_be_free(folder: str) needs { std.sys.Fs } fails { Error } {
     if (std.sys.Fs.exists(folder) catch { e => fail disk_trouble("", e) }) { fail trouble(.Exists, "", 0, "There's already something at $folder.") }
@@ -88,12 +84,12 @@ fn folder_trouble(folder: str, e: std.sys.IoError) -> Error {
     why
 }
 
-priv fn write_folder(m: hemolith.tables.Moment, database: str, partial: str) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn write_folder(m: hemolith.tables.Moment, database: str, mut at: Place) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let past = m.past() catch { e => fail database_trouble(e) }
     // The clock is read after the moment began, so everything that's in the export happened before this.
     let now = now_micros()
     let floor = later_floor(past.floor, now)
-    let made = write_files(m, partial, .Write, floor)?
+    let made = write_files(m, mut at, floor)?
     made.database = database.clone()
     made.taken = time_text(now)?
     made.id_limit = past.id_limit
@@ -103,14 +99,14 @@ priv fn write_folder(m: hemolith.tables.Moment, database: str, partial: str) -> 
     let bytes = made.to_bytes()
     if bytes.len() > MAX_MANIFEST { fail trouble(.Database, "", 0, "It has too many tables for an export.") }
     // The last one. Until it's there, nobody takes the rest for an export.
-    write_manifest(partial, bytes)?
-    sync_folder("$partial/$ROWS")?
-    sync_folder(partial)?
+    write_manifest(mut at, bytes)?
+    sync_folder("${at.folder}/$ROWS")?
+    sync_folder(at.folder)?
     made.summary()
 }
 
-priv fn write_manifest(folder: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
-    let o = open_out(folder, MANIFEST, .Write)?
+priv fn write_manifest(mut at: Place, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let o = open_out(mut at, MANIFEST)?
     o.waiting.push_bytes(bytes)
     let _ = o.finish()?
 }
@@ -139,36 +135,36 @@ fn later_floor(old: Option<std.Uuid>, micros: i64) -> std.Uuid {
     match old { .Some(id) if (id.hi, id.lo) > (last.hi, last.lo) => id, _ => last }
 }
 
-/// Writes every file but `export.json`, or compares them with the ones in `folder`. What it gives back still needs the name of the
+/// Writes every file but `export.json`, or compares them with the ones that are there. What it gives back still needs the name of the
 /// database, the time, and what the database knew about its row IDs.
-fn write_files(m: hemolith.tables.Moment, folder: str, mode: Mode, floor: std.Uuid) -> Manifest needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+fn write_files(m: hemolith.tables.Moment, mut at: Place, floor: std.Uuid) -> Manifest needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let schema = m.schema()
     let made = Manifest {
-        hemolith_export: FORMAT, about: ABOUT, database: "", taken: "", structure: Listed.of(STRUCTURE, write_structure(schema, folder, mode)?),
+        hemolith_export: FORMAT, about: ABOUT, database: "", taken: "", structure: Listed.of(STRUCTURE, write_structure(schema, mut at)?),
         enums: list_enums(schema), tables: [], next_number: schema.next_free(),
         used_ids: Listed.of(USED_IDS, Sums { lines: 0, bytes: 0, sha256: "" }), used_write_ids: Listed.of(USED_WRITE_IDS, Sums { lines: 0, bytes: 0, sha256: "" }),
         id_limit: 0, id_keys: [], write_id_floor: .Some(floor.text()),
     }
     for t in schema.tables() {
-        let sums = write_rows(m, schema, t, folder, mode)?
+        let sums = write_rows(m, schema, t, mut at)?
         made.tables.push(list_table(schema, t, sums))
     }
-    made.used_ids = Listed.of(USED_IDS, write_used_ids(m, schema, folder, mode)?)
-    made.used_write_ids = Listed.of(USED_WRITE_IDS, write_write_ids(m, floor, folder, mode)?)
+    made.used_ids = Listed.of(USED_IDS, write_used_ids(m, schema, mut at)?)
+    made.used_write_ids = Listed.of(USED_WRITE_IDS, write_write_ids(m, floor, mut at)?)
     made
 }
 
-priv fn write_structure(schema: hemolith.schema.Schema, folder: str, mode: Mode) -> Sums needs { std.sys.Fs } fails { Error } {
+priv fn write_structure(schema: hemolith.schema.Schema, mut at: Place) -> Sums needs { std.sys.Fs } fails { Error } {
     let text = structure_text(schema)?
-    let o = open_out(folder, STRUCTURE, mode)?
+    let o = open_out(mut at, STRUCTURE)?
     o.waiting.push_str(text)
     let sums = o.finish()?
     sums.lines = std.bytes.count_byte(std.bytes.of_str(text), '\n')
     sums
 }
 
-priv fn write_rows(m: hemolith.tables.Moment, schema: hemolith.schema.Schema, t: hemolith.schema.Table, folder: str, mode: Mode) -> Sums needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    let o = open_out(folder, file_of(t.number, t.name), mode)?
+priv fn write_rows(m: hemolith.tables.Moment, schema: hemolith.schema.Schema, t: hemolith.schema.Table, mut at: Place) -> Sums needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let o = open_out(mut at, file_of(t.number, t.name))?
     let done = provide { hemolith.tables.Tables.Stored(m) } { try add_rows(mut o, schema, t) }
     if done is .Err(e) { o.give_up(); fail e }
     o.finish()?
@@ -234,8 +230,8 @@ priv fn damaged_row(table: str, id: std.Uuid, why: str) -> Error { trouble(.Data
 
 /// The IDs that apps gave to rows that are gone, table by table. Without them, a database put back from the export would let an app use
 /// one of them again.
-priv fn write_used_ids(m: hemolith.tables.Moment, schema: hemolith.schema.Schema, folder: str, mode: Mode) -> Sums needs { std.sys.Fs } fails { Error } {
-    let o = open_out(folder, USED_IDS, mode)?
+priv fn write_used_ids(m: hemolith.tables.Moment, schema: hemolith.schema.Schema, mut at: Place) -> Sums needs { std.sys.Fs } fails { Error } {
+    let o = open_out(mut at, USED_IDS)?
     let done = try add_used_ids(mut o, m, schema)
     if done is .Err(e) { o.give_up(); fail e }
     o.finish()?
@@ -264,8 +260,8 @@ fn push_used_id(mut out: Vec<u8>, table: str, id: std.Uuid) {
 }
 
 /// The IDs of writes that are kept and are later than the floor. Those can only come from an app whose clock is ahead.
-priv fn write_write_ids(m: hemolith.tables.Moment, floor: std.Uuid, folder: str, mode: Mode) -> Sums needs { std.sys.Fs } fails { Error } {
-    let o = open_out(folder, USED_WRITE_IDS, mode)?
+priv fn write_write_ids(m: hemolith.tables.Moment, floor: std.Uuid, mut at: Place) -> Sums needs { std.sys.Fs } fails { Error } {
+    let o = open_out(mut at, USED_WRITE_IDS)?
     let done = try add_write_ids(mut o, m, floor)
     if done is .Err(e) { o.give_up(); fail e }
     o.finish()?

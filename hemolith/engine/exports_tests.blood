@@ -212,7 +212,7 @@ test "an export is read back from the disk before anyone hears that it's done" {
         e.create_database("shop")?
         tell_it(e, "shop", "create table T (n int); insert into T set n = 1")?
         provide { Forgetful() } {
-            assert (try e.export_database("shop", "/out")) is .Err(.Export { why }) && why.kind == .Damaged && why.file == "rows/1-T.jsonl"
+            assert (try e.export_database("shop", "/out")) is .Err(.Export { why }) && why.kind == .Damaged && why.file == "rows/1-T.jsonl" && why.why.contains("to /out. Don't use it.")
         }
         assert e.export_database("shop", "/fine")?.rows == 1
     }

@@ -7,20 +7,21 @@ priv const MOST_PROBLEMS: u64 = 1
 /// Loads an export into a throwaway database, checks that database against itself, and compares every line that it gives back with the
 /// one in the export. So an export that passes will load, and will give back every row, value and ID.
 ///
-/// The throwaway database goes in `work`, which can't be there yet and is removed at the end, with only the files that were made here. It takes about as much room as the real
-/// one, and only whoever runs this can read it.
+/// The throwaway database goes in `work`, which can't be there yet and is removed at the end, with only the files that were made here. It
+/// takes about as much room as the real one, and only whoever runs this can read it.
 pub fn full_check(folder: str, work: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     must_be_free(work)?
-    let own = make_folder(work)?
-    let done = try load_and_compare(folder, work, options, memory)
-    let left = own.take_back(hemolith.tables.file_names())
+    let made: Vec<Made> = []
+    made.push(make_folder(work)?)
+    let done = try load_and_compare(folder, work, options, memory, mut made)
+    let left = take_back(made)
     if done is .Err(why) { fail with_leftovers(why, left) }
     if left is .Some(what) { fail trouble(.Disk, "", 0, "There's nothing wrong with the export. But the throwaway database is in the way. $what") }
     done?
 }
 
-priv fn load_and_compare(folder: str, work: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    let _ = load(folder, work, options, memory)?
+priv fn load_and_compare(folder: str, work: str, options: hemolith.tables.Options, memory: u64, mut made: Vec<Made>) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = load_into(folder, work, options, memory, mut made)?
     let db = hemolith.tables.open(work, options) catch { e => fail database_trouble(e) }
     let done = try check_loaded(db, folder)
     db.close()
@@ -46,7 +47,8 @@ priv fn check_loaded(db: hemolith.tables.Database, folder: str) -> Summary needs
 /// gives to rows and indexes.
 pub fn compare(m: hemolith.tables.Moment, folder: str) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let there = open_manifest(folder)?
-    let made = write_files(m, folder, .Compare, floor_in(there)?)?
+    let at = Place { folder: folder.clone(), mode: .Compare, made: [] }
+    let made = write_files(m, mut at, floor_in(there)?)?
     made.about = there.about.clone()
     made.database = there.database.clone()
     made.taken = there.taken.clone()

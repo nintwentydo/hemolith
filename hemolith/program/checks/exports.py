@@ -659,7 +659,7 @@ def check_in_use(program, old, vault, people):
         new.is_mine = True
         theirs = new.folder / "theirs"
         theirs.write_text("keep this")
-        for i, names in enumerate((["notes.txt"], ["users/log0", "users/log1"], ["users/data.new"], ["users/data.new -> theirs", "users/log0"], ["databases/"], ["users/"], [".hidden"], ["export.json"])):
+        for i, names in enumerate((["notes.txt"], ["users/log0", "users/log1"], ["users/data.new"], ["users/data.new -> theirs", "users/log0"], ["databases/"], ["users/"], [".hidden"], ["export.json"], ["lock"])):
             folder = new.folder / f"used {i}"
             for name in names:
                 path = folder / name.split(" -> ")[0]
@@ -673,7 +673,7 @@ def check_in_use(program, old, vault, people):
             before = sorted((str(p.relative_to(folder)), p.is_symlink() or p.is_dir() or p.read_text()) for p in folder.rglob("*"))
             refused(new, "something in it already", "load", folder, "shop", vault)
             refused(new, "something in it already", "load-users", folder, people)
-            after = sorted((str(p.relative_to(folder)), p.is_symlink() or p.is_dir() or p.read_text()) for p in folder.rglob("*") if p.name != "lock")
+            after = sorted((str(p.relative_to(folder)), p.is_symlink() or p.is_dir() or p.read_text()) for p in folder.rglob("*") if p.name != "lock" or "lock" in names)
             check(after == before, f"a load changed a folder with {names} in it: {after}")
         check(theirs.read_text() == "keep this", "a load wrote through a link")
         # An empty folder is fine, and so is one that isn't there, with others above it that aren't either.

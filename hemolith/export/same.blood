@@ -43,7 +43,7 @@ priv fn all_declared(s: hemolith.schema.Schema) -> Vec<Declared> {
 }
 
 priv fn field_in_full(s: hemolith.schema.Schema, f: hemolith.schema.Field) -> str {
-    let kind = match f.kind { .Enum(number) => "enum ${declared_choices(s, number)}", other => "$other" }
+    let kind = match f.kind { .Enum(number) => "enum ${name_or_choices(s, number)}", other => "$other" }
     let default = match f.default {
         .None => "-",
         .Some(.Now) => "now",
@@ -51,6 +51,12 @@ priv fn field_in_full(s: hemolith.schema.Schema, f: hemolith.schema.Field) -> st
         .Some(.Value(v)) => "value $v",
     }
     "${f.name} $kind optional ${f.optional} default $default delete ${f.on_delete} inverse ${maybe(f.inverse)}"
+}
+
+/// A type with a name is told by itself. Many fields can share one, and it can have many choices.
+priv fn name_or_choices(s: hemolith.schema.Schema, number: u32) -> str {
+    if s.enum_type(number) is .Some(e) { if e.name is .Some(name) { return "type $name" } }
+    "of ${declared_choices(s, number)}"
 }
 
 priv fn declared_choices(s: hemolith.schema.Schema, number: u32) -> str {

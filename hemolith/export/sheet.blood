@@ -12,6 +12,14 @@ struct Sums { lines: u64, bytes: u64, sha256: str }
 @derive(Copy, Eq)
 enum Mode { Write, Compare }
 
+/// The folder that the files of an export go in, or that has them already.
+struct Place {
+    folder: str,
+    mode: Mode,
+    /// What was made here so far, in that order.
+    made: Vec<Made>,
+}
+
 /// A file that gets lines added to it. In [[Mode.Compare]] nothing is written, and it fails at the first line that isn't in the file.
 /// It ends with `finish` or `give_up`.
 linear struct Out {
@@ -28,7 +36,26 @@ linear struct Out {
     priv there: std.bytes.Bytes,
 }
 
-fn open_out(folder: str, file: str, mode: Mode) -> Out needs { std.sys.Fs } fails { Error } { open_out_at("$folder/$file", file, mode)? }
+fn open_out(mut at: Place, file: str) -> Out needs { std.sys.Fs } fails { Error } {
+    let path = "${at.folder}/$file"
+    match at.mode {
+        .Write => {
+            let (o, own) = new_out(path, file)?
+            at.made.push(own)
+            move o
+        },
+        .Compare => open_out_at(path, file, .Compare)?,
+    }
+}
+
+/// Makes a new file. If this fails, whatever's at the path isn't ours, or it's an empty file and the error says so.
+fn new_out(path: str, file: str) -> (Out, Made) needs { std.sys.Fs } fails { Error } {
+    let o = open_out_at(path, file, .Write)?
+    match (try std.sys.Fs.stat_fd(o.fd)) {
+        .Ok(there) => (move o, Made { path: path.clone(), id: there.file_id() }),
+        .Err(e) => { o.give_up(); fail with_leftovers(disk_trouble(file, e), .Some("There's an empty file at $path.")) },
+    }
+}
 
 /// `file` is what to call it.
 priv fn open_out_at(path: str, file: str, mode: Mode) -> Out needs { std.sys.Fs } fails { Error } {

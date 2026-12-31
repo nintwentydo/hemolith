@@ -123,19 +123,14 @@ pub fn write_people(p: People, file: str) needs { std.sys.Fs } fails { Error } {
     must_be_free(file)?
     let partial = "$file.partial"
     must_be_free(partial)?
-    // If this fails, whatever's there isn't ours to remove.
-    let o = open_out_at(partial, "", .Write)?
-    let own = match (try std.sys.Fs.stat_fd(o.fd)) {
-        .Ok(there) => Made { path: partial.clone(), id: there.file_id() },
-        .Err(e) => { o.give_up(); fail with_leftovers(disk_trouble("", e), .Some("There's an empty file at $partial.")) },
-    }
+    let (o, own) = new_out(partial, "")?
     o.waiting.push_bytes(p.to_bytes())
     let done = try {
         let _ = o.finish()?
         own.must_be_there()?
         publish(partial, file)?
     }
-    let left = own.take_back([])
+    let left = take_back([own])
     if done is .Err(why) { fail with_leftovers(why, left) }
     if left is .Some(what) { fail trouble(.Disk, "", 0, "All of it is at $file. But there's a second copy, and it has the same password hashes. $what") }
     keep_name(file)?
@@ -147,8 +142,17 @@ priv fn publish(partial: str, file: str) needs { std.sys.Fs } fails { Error } {
     let .Err(e) = named else { return }
     must_be_free(file)?
     if e.kind == .Exists { fail disk_trouble("", e) }
-    // Some disks can't give one file two names, such as a memory stick.
-    std.sys.Fs.rename(partial, file) catch { why => fail disk_trouble("", why) }
+    // Some disks can't give one file two names, such as a memory stick. A copy can't take the place of another file either, where a
+    // rename could. It keeps who can read it.
+    let _ = std.sys.Fs.copy_file_with(partial, file, std.sys.CopyOptions { overwrite: .FailIfExists }) catch { why => fail disk_trouble("", why) }
+    flush_file(file) catch { why => fail not_safe_yet(file, why) }
+}
+
+priv fn flush_file(path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = open_plain(path, "")?
+    let done = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail disk_trouble("", e) }
 }
 
 /// Reads them back, and refuses a file that's changed at all.

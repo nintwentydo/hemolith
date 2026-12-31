@@ -13,9 +13,16 @@ pub fn Engine.export_database(e: Engine, name: str, to: str) -> hemolith.export.
     let done = o.with { d => try export_now(d, name, to) }
     let_go(move o)
     let made = done?
-    let back = hemolith.export.quick_check(to) catch { why => fail Error.Export { why } }
+    let back = hemolith.export.quick_check(to) catch { why => fail not_read_back(to, why) }
     if back != made { fail Error.Export { why: hemolith.export.Error { kind: .Different, file: "", line: 0, why: "What's in $to isn't what was written there. Don't use it." } } }
     made
+}
+
+/// It's written and has its name, so someone could take it for a good one.
+priv fn not_read_back(to: str, why: hemolith.export.Error) -> Error {
+    let all = why.clone()
+    all.why = "${why.why} That's in what was just written to $to. Don't use it."
+    Error.Export { why: all }
 }
 
 priv fn export_now(o: Opened, name: str, to: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
@@ -204,7 +211,7 @@ pub fn Engine.export_users(e: Engine, to: str) -> PeopleCount needs { std.sys.Fs
     }
     hemolith.export.write_people(people, to) catch { why => fail Error.Export { why } }
     // What's on the disk has to be what was meant.
-    let back = hemolith.export.read_people(to) catch { why => fail Error.Export { why } }
+    let back = hemolith.export.read_people(to) catch { why => fail not_read_back(to, why) }
     let (_, lost) = to_everyone(back, names)?
     if !lost.is_empty() { fail bad_permission(lost[0].role) }
     PeopleCount { users: people.users.len(), roles: people.roles.len(), left_out }

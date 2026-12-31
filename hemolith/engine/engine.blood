@@ -106,6 +106,8 @@ pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys
     errdefer std.sys.Fs.close_quiet(move lock)
     let own = open_own(folder) catch { why => { if why is .NotSetUp { if is_beheaded(folder)? { fail Error.UsersGone } }; fail why } }
     errdefer own.close()
+    // `set_up` can have failed just before it did this, and then nobody would know what a power cut could take.
+    keep_folder(folder)?
     let state = match own.load(USERS)? {
         .Some(bytes) => hemolith.access.State.from_bytes(bytes) catch { e => fail Error.Users { why: e } },
         .None => hemolith.access.State.new() catch { e => fail Error.Users { why: e } },

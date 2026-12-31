@@ -15,12 +15,13 @@ priv layer Noting(): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "setting up: every folder that has a new one in it is flushed, however many are new" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for (folder, above) in [("/one", "/"), ("/a/two", "/a /"), ("/b/c//d/three/", "/b/c//d /b/c /b /"), ("four", "."), ("e/five", "e .")] {
             // An earlier try can have made the folders, and stopped before it flushed any of them.
-            for _ in 0u64..2 {
+            for n in 0u64..3 {
                 std.sys.Fs.write("/flushed", [])?
-                provide { Noting() } { set_up(folder)? }
+                // The last one is for a server that was only just made when it failed. It opens, so nobody sets it up again.
+                provide { Noting() } { if n < 2 { set_up(folder)? } else { open(folder, Options {})?.close() } }
                 let flushed = std.sys.Fs.read_text("/flushed")?.split("\n")
                 for each in above.split(" ") { if !flushed.contains(each) { let _ = dbg((folder.clone(), each.clone(), flushed.clone())); assert false } }
             }
