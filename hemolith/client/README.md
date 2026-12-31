@@ -198,7 +198,7 @@ if ended is .Err(e) && e.can_ask_again() {
 | `bad_answer` | What came back wasn't from Hemolith. It's often a proxy's own error page. |
 | `unknown_column_type` | The answer has a type of column that this version doesn't know. A newer one may. |
 | `wrong_reply` | The reply was to another request, or didn't say which one it was to. For a write, even a refusal like that isn't believed. |
-| `answer_too_big` | The answer is over `most_answer_bytes`. Use `read_each`. |
+| `over_most_answer_bytes` | The answer is over `most_answer_bytes`. Use `read_each`. |
 | `not_a_read` | `read` got something that doesn't only read. Nothing was sent. |
 | `bad_settings` | A setting is empty or out of range, or `total_ms` is too short for one try. |
 | `bad_address` | The address isn't an IP address or a host name. |

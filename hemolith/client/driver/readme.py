@@ -4,6 +4,7 @@
   - the whole program is built as it stands, and has to print what the page says
   - each shorter example becomes a function with a client called `db`, and has to print what follows it
   - the tables of settings and codes have to match the source
+  - the library's own codes can't be ones that the server has too
   - code that would print a password, or lose a client without closing it, has to be refused by Blood
 
 Usage: readme.py [--stand-in PATH]
@@ -124,6 +125,11 @@ def main():
     used = set(re.findall(r'(?:refuse|trouble)\("(\w+)"', source)) | {"bad_answer"}
     if named != used:
         problems.append(f"only one of the page and the code has these codes: {sorted(named ^ used)}")
+    servers = set(re.findall(r"^\| \d+ \| `(\w+)`", (WORKSPACE / "hemolith/wire/README.md").read_text(), re.M))
+    assert len(servers) > 50, "the server's page has another layout now"
+    # Someone who looks a code up has to find one meaning for it.
+    if named & servers:
+        problems.append(f"the server has these codes too, for something else: {sorted(named & servers)}")
     settings = re.search(r"pub struct Settings \{(.*?)\n\}", source, re.S)[1]
     starts = {name: value for name, value in re.findall(r"^    pub (\w+): [\w.]+(?: = (\S+))?", settings, re.M)}
     table = re.search(r"## Settings\n.*?((?:^\|[^\n]*\n)+)", PAGE, re.S | re.M)[1]

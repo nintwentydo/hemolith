@@ -271,7 +271,7 @@ def ends(outcome, code=None, tries=None):
 
 
 def over_the_limit(run):
-    assert [(got["outcome"], got["code"]) for got in run.said] == [("no_answer", "answer_too_big"), ("unknown", "answer_too_big")], f"it said {run.said}"
+    assert [(got["outcome"], got["code"]) for got in run.said] == [("no_answer", "over_most_answer_bytes"), ("unknown", "over_most_answer_bytes")], f"it said {run.said}"
 
 
 def both(*checks):
@@ -390,10 +390,10 @@ CASES = [
     ("JSON a million deep", Server(reply(b"[" * 1_000_000)), [read(), read("read_each")], [ONE], ends("no_answer", "bad_answer")),
     ("a row that never ends", Server(endless(CHUNKED, b"%x\r\n" % 65536 + (COLUMNS + b'[1,"').ljust(65536, b"a") + b"\r\n")), [read("read_each")], [ONE], ends("no_answer", "bad_answer")),
     ("columns that never end", Server(endless(CHUNKED, b'10000\r\n{"columns":['.ljust(65543, b" ") + b"\r\n")), [read("read_each")], [ONE], ends("no_answer", "bad_answer")),
-    ("an answer that never ends", Server(endless(CHUNKED, b"10000\r\n" + b" " * 65536 + b"\r\n")), [read()], [ONE, "most_answer_bytes=3000000"], ends("no_answer", "answer_too_big")),
+    ("an answer that never ends", Server(endless(CHUNKED, b"10000\r\n" + b" " * 65536 + b"\r\n")), [read()], [ONE, "most_answer_bytes=3000000"], ends("no_answer", "over_most_answer_bytes")),
     # Reading all of these rows would take a few hundred megabytes, and it's clear by then that they're no use.
     ("too many small rows", Server(endless(CHUNKED + b"%x\r\n" % len(FIRST_ROW) + FIRST_ROW + b"\r\n", b"10000\r\n" + b",[1]" * 16_384 + b"\r\n")), [read(), write()], [ONE, "most_answer_bytes=15000000"], over_the_limit),
-    ("an answer just over the limit", Server(in_two(b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: 3000001\r\n\r\n", ROWS + b" " * (3_000_001 - len(ROWS)), 2_999_000)), [read()], ["most_answer_bytes=3000000"], ends("no_answer", "answer_too_big", 1)),
+    ("an answer just over the limit", Server(in_two(b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: 3000001\r\n\r\n", ROWS + b" " * (3_000_001 - len(ROWS)), 2_999_000)), [read()], ["most_answer_bytes=3000000"], ends("no_answer", "over_most_answer_bytes", 1)),
     ("an error that never ends", Server(endless(CHUNKED.replace(b"200", b"400"), b"10000\r\n" + b" " * 65536 + b"\r\n")), [write()], [ONE], ends("unknown", "bad_answer")),
     ("bytes left after a reply", Server(reply(DONE + b"HTTP/1.1 200 OK\r\n", length=len(DONE))), [write(), write()], [ONE], both(ends("worked"), connections(2))),
     ("a late reply that nobody asked for", Server(then_nameless(200, NINE), OK), [write(), lambda run: SENT_LATE.wait(20), write()], [ONE], both(ends("worked"), changed(1), connections(2))),
