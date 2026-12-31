@@ -6,7 +6,9 @@
 namespace hemolith.run
 
 priv fn look_up_ones(p: Plan, mut r: Runner, ones: [u32]) needs { Rows, std.sys.Clock } fails { Stop } {
-    for i in 0..ones.len() { let _ = eval(p, mut r, ones[i])? }
+    for i in 0..ones.len() {
+        if p.nodes[ones[i].to_u64()].op is .Score { score, .. } { look_up_score(p, mut r, score)? } else { let _ = eval(p, mut r, ones[i])? }
+    }
 }
 
 /// Runs one read. The rows are left in the keeper, and the numbers of the ones wanted come back in order.

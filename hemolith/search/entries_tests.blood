@@ -53,6 +53,22 @@ test "a small edit to a long text changes few entries" {
     assert index_changes(9, .None, .None) == []
 }
 
+test "working out changes can be given up on, and it asks often" {
+    let old = count_words(std.text.join(["a$i" for i in 0u64..10_000], " "))
+    let new = count_words(std.text.join(["b$i" for i in 0u64..10_000], " "))
+    for (was, now) in [(true, false), (false, true), (true, true)] {
+        let looks: u64 = 0
+        let whole = index_changes_until(7, if was { .Some(old) } else { .None }, if now { .Some(new) } else { .None }, { => { looks += 1; false } })
+        assert whole == .Some(index_changes(7, if was { .Some(old) } else { .None }, if now { .Some(new) } else { .None }))
+        // Once every 2,048 words.
+        assert looks == (if was && now { 9 } else { 4 })
+        for stop_at in 1..looks + 1 {
+            let left = stop_at
+            assert index_changes_until(7, if was { .Some(old) } else { .None }, if now { .Some(new) } else { .None }, { => { left -= 1; left == 0 } }) is .None
+        }
+    }
+}
+
 test "a missing text has no entries, and an empty one has a length of 0" {
     let index = MemoryIndex.new()
     let empty = count_words("")

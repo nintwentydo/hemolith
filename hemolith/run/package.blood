@@ -1,12 +1,13 @@
 Package {
     name: "hemolith.run"
     caps: [.Clock]
-    test_caps: [.Scheduler]
+    test_caps: [.Fs, .Scheduler]
     deps: [
         Dep { name: "hemolith.value", caps: [] },
         Dep { name: "hemolith.schema", caps: [] },
         Dep { name: "hemolith.query", caps: [] },
         Dep { name: "hemolith.graph", caps: [] },
+        Dep { name: "hemolith.search", caps: [] },
         Dep { name: "decimal", source: .Blood, caps: [] },
     ]
 }

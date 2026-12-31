@@ -285,3 +285,19 @@ test "letters said to be settled never change" {
         assert composed(r.letters) == same
     }
 }
+
+test "a mark only joins its letter if nothing of the same kind is in the way" {
+    // The right answers are Python's, from `unicodedata.normalize("NFC", text)`.
+    let wrong: Vec<str> = []
+    for (text, right) in [
+        ("a\u{305}\u{301}", "a\u{305}\u{301}"), ("a\u{301}\u{305}", "\u{e1}\u{305}"), ("a\u{301}\u{301}", "\u{e1}\u{301}"),
+        ("a\u{301}\u{323}", "\u{1ea1}\u{301}"), ("o\u{302}\u{301}\u{323}", "\u{1ed9}\u{301}"), ("e\u{306}\u{327}", "\u{1e1d}"),
+        ("a\u{345}\u{301}", "\u{e1}\u{345}"), ("\u{301}a", "\u{301}a"), ("\u{1100}\u{1161}\u{301}\u{11a8}", "\u{ac00}\u{301}\u{11a8}"),
+        ("\u{1100}\u{301}\u{1161}", "\u{1100}\u{301}\u{1161}"), ("\u{b47}\u{b3c}\u{b3e}", "\u{b47}\u{b3c}\u{b3e}"), ("\u{b47}\u{b3e}", "\u{b4b}"),
+        ("\u{1025}\u{301}\u{102e}", "\u{1025}\u{301}\u{102e}"),
+    ] {
+        let got = composed(text)
+        if got != right { wrong.push("${std.enc.hex_str(text)} gave ${std.enc.hex_str(got)}, not ${std.enc.hex_str(right)}") }
+    }
+    assert wrong == []
+}

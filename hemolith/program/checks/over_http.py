@@ -15,6 +15,7 @@ Two things the server can't say:
 import argparse
 import collections
 import copy
+import dataclasses
 import json
 import queue
 import re
@@ -25,10 +26,26 @@ from pathlib import Path
 from real import WORKSPACE, Real, Refused, build
 
 sys.path.insert(0, str(WORKSPACE))
+from conformance import generate  # noqa: E402
 from conformance.reader import BadQuestion, add_tables  # noqa: E402
 from conformance.reference import text as t  # noqa: E402
+from conformance.reference.check import Checker  # noqa: E402
 from conformance.reference.errors import Refused as NotAllowed  # noqa: E402
 from conformance.reference.schema import Schema  # noqa: E402
+from conformance.reference.structure import is_change  # noqa: E402
+
+# What the server says to a request that would leave a text index, because it can't keep one yet. To any other request that's a wrong answer,
+# like any other code. `questions.py` says which questions they're in.
+NOT_YET = "no_text_indexes"
+MAKES_ONE = re.compile(r"\bcreate\s+text\s+index\b", re.I)
+
+
+class WithoutTextIndexes(generate.Maker):
+    """Random requests for this server. They still have vectors."""
+
+    def text_indexes(self, create):
+        return []
+
 
 READY = 3  # databases made ahead, because making one is slow on a busy disk
 
@@ -88,6 +105,8 @@ def typed(kind, value):
         return {"json": value}
     if kind == "float":
         return {"float": value}
+    if kind == "vector":
+        return json.dumps(value)
     if kind == "boolean":
         return value
     return {kind: value if isinstance(value, str) else str(value)}
@@ -113,17 +132,74 @@ class Target:
     def __init__(self, server):
         self.server, self.client, self.databases, self.name = server, server.client(timeout=60), Databases(server), None
 
-    def ask_server(self, text, parameters=None):
+    def ask_server(self, text, parameters=None, params=None):
+        """`params` are the parameters as the question has them, for the reference."""
         body = {"database": self.name, "query": text}
         if parameters:
             body["parameters"] = parameters
+        made = self.made_with_a_text_index(text, params or {})
+        before = self.dump() if made else None
         status, got = self.client.send(json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass"))
         answer = json.loads(got)
         if "error" in answer:
-            raise Refused(status, answer["error"])
+            e = Refused(status, answer["error"])
+            e.is_not_yet = bool(made) and status == 400 and e.code == NOT_YET and answer.keys() == {"error"}
+            if e.is_not_yet:
+                self.check_unchanged(before, made, text)
+            raise e
         if answer.pop("complete", None) is not True:
             raise ValueError(f"an answer without its end: {got[:300]}")
         return answer
+
+    # --- what the server can't do yet ---------------------------------------------------------------
+
+    def made_with_a_text_index(self, text, params):
+        """The fields that this request makes or puts a text index on, as (table, field, whether it has one), if one of its lists of changes
+        leaves a text index. It's empty if there was one already, if the lists drop theirs again, or if the reference refuses any part of it."""
+        def fields(schema):
+            return {(table.name, f, any(f == on for _, on in table.searched)) for table in schema.tables.values() for f in table.fields}
+
+        def has_one(schema):
+            return any(table.searched for table in schema.tables.values())
+        if not MAKES_ONE.search(text) or has_one(self.schema):
+            return set()
+        made, is_left = set(), False
+        try:
+            checker = Checker(self.schema.copy(), params, text)
+            for s in t.parse(text):
+                if not is_change(s):
+                    checker.changer.end_list()
+                    is_left = is_left or has_one(checker.schema)
+                checker.statement(s)
+                made |= fields(checker.schema)      # Each one, because a later statement can take it away again.
+            checker.request(())
+        except NotAllowed:
+            return set()
+        return made - fields(self.schema) if is_left or has_one(checker.schema) else set()
+
+    def check_unchanged(self, before, made, text):
+        """The runner asks nothing more of a question that the server can't do yet, so this looks at what the refusal left behind: the rows, and
+        each table, field and text index that the request would have made."""
+        asks = {}
+        for table, field, is_searched in sorted(made):
+            if table not in self.schema.tables:
+                asks[f"select id from {table}"] = "unknown_table"
+            elif field not in self.schema.tables[table].fields:
+                asks[f"select id from {table} where {field} is null"] = "unknown_field"
+            elif is_searched:
+                asks[f"select id from {table} where matches({field}, 'x')"] = "no_text_index"
+        for ask, code in asks.items():
+            try:
+                self.ask_server(ask)
+            except Refused as e:
+                if e.code == code:
+                    continue
+            raise ValueError(f"a request was refused, and what it made is there. This isn't refused with {code}: {ask}")
+
+        def in_order(dump):
+            return {name: sorted(rows, key=lambda row: row["id"]) for name, rows in dump["tables"].items()}
+        if in_order(self.dump()) != in_order(before):
+            raise ValueError(f"a request was refused, and the rows changed: {text[:300]}")
 
     # --- open -------------------------------------------------------------------------------------
 
@@ -175,7 +251,9 @@ class Target:
         params = params or {}
         rows = {name for name, value in params.items() if is_row(value)}
         json_ones = rows & self.set_into_json(text, params) if rows else ()
-        answer = self.ask_server(text, {name: {"json": value} if name in json_ones else untyped(value) for name, value in params.items()})
+        vectors = self.meet_a_vector(text) if any(isinstance(value, list) for value in params.values()) else ()
+        answer = self.ask_server(text, {name: {"json": value} if name in json_ones else json.dumps(value) if name in vectors and isinstance(value, list) else untyped(value)
+                                        for name, value in params.items()}, params)
         try:
             self.schema = add_tables(self.schema.copy(), text, changes=True)
         except BadQuestion:
@@ -187,18 +265,31 @@ class Target:
     def set_into_json(self, text, params):
         """The parameters that are only there to set JSON fields. An object with only a table and an ID is JSON there, and a row anywhere
         else. Over HTTP an app has to say which of the two it means, so this says it too."""
+        try:
+            found = collections.Counter(self.set_into("json", text, t.parse(text)))
+        except NotAllowed:
+            return set(params)  # It's refused before anyone asks what a parameter means.
+        return {name for name, n in found.items() if n == len(re.findall(rf"\${re.escape(name)}\b", text))}
+
+    def meet_a_vector(self, text):
+        """The parameters that are set into a vector, or measured from. A list goes there as text. Text is read as JSON if it meets a JSON
+        field, so one parameter can still do both."""
+        try:
+            statements = t.parse(text)
+        except NotAllowed:
+            return set()
+        return set(self.set_into("vector", text, statements)) | set(measured_from(statements))
+
+    def set_into(self, kind, text, statements):
+        """The parameter in each `set` that's for a field of this type."""
         schema = copy.deepcopy(self.schema)
         try:
             schema = add_tables(schema, text, changes=True)
         except BadQuestion:
             pass
-        try:
-            changes = [s for s in t.parse(text) if isinstance(s, (t.Insert, t.Update)) and s.table in schema.tables]
-        except NotAllowed:
-            return set(params)  # It's refused before anyone asks what a parameter means.
+        changes = [s for s in statements if isinstance(s, (t.Insert, t.Update)) and s.table in schema.tables]
         fields = [(schema.tables[s.table].fields.get(field), value) for s in changes for field, _, value in s.sets]
-        found = collections.Counter(value.name for field, value in fields if field and field.type.name == "json" and isinstance(value, t.Param))
-        return {name for name, n in found.items() if n == len(re.findall(rf"\${re.escape(name)}\b", text))}
+        return [value.name for field, value in fields if field and field.type.name == kind and isinstance(value, t.Param)]
 
     # --- dump -------------------------------------------------------------------------------------
 
@@ -211,7 +302,10 @@ class Target:
         plain = [f for f in table.fields if f not in several and f not in ends]
         # Every column needs a name of its own, and two references would both be called id.
         asked = [f"{f}.id as c{i}" if points_at(table.fields[f]) else f"{f} as c{i}" for i, f in enumerate(plain)]
-        found = {id: {"id": id, **dict(zip(plain, values))} for id, *values in self.ask_server(f"select {', '.join(['id', *asked])} from {name}")["rows"]}
+        given = self.ask_server(f"select {', '.join(['id', *asked])} from {name}")["rows"]
+        found = {id: {"id": id, **dict(zip(plain, values))} for id, *values in given}
+        if len(found) != len(given):
+            raise ValueError(f"{name} has two rows with one ID")
         for f in several:
             # A dot can't go through these, so this asks each table which of its rows are meant.
             for id, is_missing in self.ask_server(f"select id, {f} is null as m from {name}")["rows"]:
@@ -238,12 +332,28 @@ class Target:
         raise ValueError(f"{name}.{f} of {id} isn't missing, and no table has its row")
 
 
+def measured_from(tree):
+    """The parameters inside the brackets of every `distance`."""
+    if isinstance(tree, (list, tuple)):
+        parts = tree
+    elif dataclasses.is_dataclass(tree):
+        parts = [getattr(tree, field.name) for field in dataclasses.fields(tree)]
+        if isinstance(tree, t.Call) and tree.name == "distance":
+            yield from (arg.name for arg in tree.args if isinstance(arg, t.Param))
+    else:
+        return
+    for part in parts:
+        yield from measured_from(part)
+
+
 def points_at(field):
     return set(field.type.tables) if field.type.name == "row" else set()
 
 
 def refusal(e):
-    error = {"code": e.code, "message": e.error.get("message", "")}
+    # `not_built` is the runner's own word, so a server that says it is wrong.
+    code = "not_built" if getattr(e, "is_not_yet", False) else "not_built, says the server" if e.code == "not_built" else e.code
+    error = {"code": code, "message": e.error.get("message", "")}
     if "position" in e.error:
         error |= {"line": e.error["position"]["line"], "column": e.error["position"]["column"]}
     if "blockers" in e.error.get("details", {}):

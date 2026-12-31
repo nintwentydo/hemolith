@@ -731,6 +731,35 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "    if alone { check_end(mut s)?; return }\n", "    if alone { return }\n", answers("not an object")),
     ("a type can have two names", W + "types.blood",
      "        if at - first == 2 && s[first] == '0' { return .None }\n", "", BLOOD_WIRE),
+
+    # Vectors
+    ("a vector's type can have two names", W + "types.blood",
+     "if at == first || s[first] == '0' { return .None }", "if at == first { return .None }", BLOOD_WIRE),
+    ("a vector's type can have any length", W + "types.blood",
+     "length < 1 || length > hemolith.value.MAX_VECTOR.to_i64() || ", "length < 1 || ", BLOOD_WIRE),
+    ("a column can have vectors of no numbers", W + "types.blood",
+     "length > 0 && length.to_u64() <= hemolith.value.MAX_VECTOR,", "length.to_u64() <= hemolith.value.MAX_VECTOR,", BLOOD_WIRE),
+    ("a vector goes in any column", W + "types.blood",
+     "        (.Vector(_), .Vector) => true,\n", "        (_, .Vector) => true,\n", BLOOD_WIRE),
+    ("a vector is written whatever its length", W + "writer.blood",
+     "if numbers.len() != length.to_u64() {", "if false && numbers.len() != length.to_u64() {", BLOOD_WIRE),
+    ("a vector's numbers are written as 64-bit floats", W + "writer.blood",
+     "    hemolith.value.push_vector(mut text, numbers) catch { hemolith.value.Error { .. } => fail broken(\"a vector has something in it that isn't a number\") }\n",
+     "    for x in numbers {\n        text.push(if text.is_empty() { '[' } else { ',' })\n"
+     "        hemolith.value.push_float(mut text, x.to_f64()) catch { hemolith.value.Error { .. } => fail broken(\"a number\") }\n    }\n    text.push(']')\n",
+     answers("vectors")),
+    ("a reader refuses a vector of zeros", W + "answer.blood",
+     "read_vector(raw, length, .Dot)", "read_vector(raw, length, .Cosine)", BLOOD_WIRE),
+    ("a vector is sent as a list", W + "request.blood",
+     "            .Vector(_) => std.json.push_str(mut out, value_text(name, v)?),\n", "            .Vector(_) => out.push_str(value_text(name, v)?),\n", BLOOD_WIRE),
+    # Each of these still gives the right number to anyone who isn't careful.
+    ("a vector's numbers are text", W + "writer.blood",
+     "that isn't a number\") }\n    w.comma()\n    w.out.push_bytes(text)\n",
+     "that isn't a number\") }\n    w.comma()\n    w.out.push_str(std.text.from_utf8_lossy(text).replace(\"[\", \"[\\\"\").replace(\",\", \"\\\",\\\"\").replace(\"]\", \"\\\"]\"))\n", answers("vectors")),
+    ("a vector's numbers have zeros they don't need", W + "writer.blood",
+     "that isn't a number\") }\n    w.comma()\n    w.out.push_bytes(text)\n",
+     "that isn't a number\") }\n    w.comma()\n    let short = false\n"
+     "    for b in text {\n        if b == 'e' { short = true }\n        if b == ',' || b == ']' { if !short { w.out.push_str(\"000\") }; short = false }\n        w.out.push_byte(b)\n    }\n", answers("vectors")),
 ]
 
 

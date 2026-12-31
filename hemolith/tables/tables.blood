@@ -33,6 +33,9 @@
 /// | `check.blood` | the full check |
 /// | `past.blood` | what a database remembers about old IDs, for an export |
 /// | `load.blood` | filling a new database all at once, from an export |
+///
+/// **It can't have a text index yet.** `create text index` is refused with `no_text_indexes`, and changes nothing. Nothing here saves an index of
+/// words with its rows, so a search would miss some of them. Vectors are saved like any other value.
 namespace hemolith.tables
 
 pub struct Options {

@@ -85,8 +85,15 @@ def manage(client, action, **fields):
             time.sleep(e.retry_after or 1)
 
 
-def sent(raw, only_json):
-    """A parameter in conformance's form, as the server wants it. Both are JSON text, so no digit is lost."""
+def sent(raw, meets):
+    """A parameter in conformance's form, as the server wants it. Both are JSON text, so no digit is lost.
+
+    `meets` says which kinds of field it's for, as in `params_in`. It's None if the request can't be read, because then the server refuses it
+    before it looks at a parameter."""
+    # If a row goes somewhere else than JSON too, a row that's there works in both. And so does a list as text, if one of them is a vector.
+    only_json = meets is None or meets == {"json"}
+    if raw[0] == "[" and meets and "vector" in meets:
+        return json.dumps(raw)
     if could_be_a_row(raw) and not only_json:
         return raw
     is_float = raw[0] in "-0123456789" and re.search("[.eE]", raw)
@@ -105,12 +112,16 @@ def could_be_a_row(raw):
 
 
 def params_in(tree, tables):
-    """Each parameter in a request, with whether it's set into a JSON field there.
+    """Each parameter in a request, with what it meets there: "json" or "vector" if it's set into such a field, and "" for anything else.
+    `distance` only takes a vector.
 
     conformance has one form for a row and for JSON with the same two names. It's only JSON where it's set into a JSON
-    field, and a row everywhere else."""
+    field, and a row everywhere else. A list is a vector where it meets one, and JSON everywhere else."""
     if isinstance(tree, language.Param):
-        yield tree.name, False
+        yield tree.name, ""
+    elif isinstance(tree, language.Call) and tree.name == "distance":
+        for part in tree.args:
+            yield from [(part.name, "vector")] if isinstance(part, language.Param) else params_in(part, tables)
     elif isinstance(tree, (list, tuple)):
         for part in tree:
             yield from params_in(part, tables)
@@ -121,7 +132,7 @@ def params_in(tree, tables):
                 types = {f.name: f.type.name for f in tables[tree.table].fields.values()} if tree.table in tables else {}
                 for name, _, given in value:
                     if isinstance(given, language.Param):
-                        yield given.name, types.get(name) == "json"
+                        yield given.name, types.get(name) if types.get(name) in ("json", "vector") else ""
                     else:
                         yield from params_in(given, tables)
             else:
@@ -149,8 +160,8 @@ class Target:
             if "ask" in parts:
                 params = typed.members_of(parts["params"], halves=True) if parts.get("params", "null") != "null" else {}
                 text = json.loads(parts["ask"])
-                only_json = self.only_json(text) if params else ()
-                return self.ask(text, {name: sent(raw, only_json is None or name in only_json) for name, raw in params.items()})
+                meets = self.what_params_meet(text) if params else {}
+                return self.ask(text, {name: sent(raw, None if meets is None else meets.get(name, set())) for name, raw in params.items()})
             try:
                 return self.dump()
             except Exception:
@@ -248,15 +259,16 @@ class Target:
                 except CantParse:
                     pass        # No table can have this name.
 
-    def only_json(self, text):
-        """The parameters that only go into JSON fields. If one goes somewhere else too, a row that's there works in both.
-        None if the request can't be read, because then the server refuses it before it looks at them."""
+    def what_params_meet(self, text):
+        """What each parameter meets, or None if the request can't be read."""
         try:
             statements = language.parse(text)
         except CantParse:
             return None
-        uses = set(params_in(statements, self.after(text).tables))
-        return {name for name, _ in uses} - {name for name, is_json in uses if not is_json}
+        found = {}
+        for name, kind in params_in(statements, self.after(text).tables):
+            found.setdefault(name, set()).add(kind)
+        return found
 
     def open(self, given):
         make_empty_database(self.client, self.made)
@@ -312,6 +324,8 @@ class Target:
         if several(f):
             row = json.loads(raw)
             return f"one({row['table']} where id = {named(json.dumps(row['id']))})"
+        if f.type.name == "vector":
+            return named(json.dumps(raw))
         return named(f'{{"json":{raw}}}' if f.type.name == "json" else f'{{"float":{raw}}}' if f.type.name == "float" else raw)
 
     def two_ways(self, table):

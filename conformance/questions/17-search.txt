@@ -1,0 +1,1647 @@
+# Searching text. search.md has the rules, and nobody has confirmed them yet.
+#
+# Every score here is a sum that can be written out. With N rows and a word that's in n of them, the word's rarity is
+# ln(1 + (N - n + 0.5) / (n + 0.5)), which is ln((N + 1) / (n + 0.5)). A word that's in a text t times then gives
+# rarity * t * 2.2 / (t + 1.2 * length), and the length is 0.5 + 0.5 * L * N / W. A text of average length has a length
+# of 1, so a word that's in it once gives rarity * 2.2 / 2.2, which is the rarity itself.
+
+=== A code is found by its parts and all together
+why: SKU-1042 gives sku, 1042 and sku1042. Part 2 has a space, so it has no sku1042. Part 3 has nothing but sku1042. Part 4
+  shares only sku with part 1. No word is 104.
+reading: search-words search-any-word
+--- schema
+create table Part (n int unique, name text); create text index on Part (name)
+--- rows
+table Part n name
+p1 [1, "Bolt SKU-1042"]
+p2 [2, "Bolt SKU 1042"]
+p3 [3, "Nut sku1042"]
+p4 [4, "Nut SKU-1043"]
+--- ask
+select n from Part where matches(name, 'sku') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[4]
+--- ask
+select n from Part where matches(name, '1042') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Part where matches(name, 'Sku1042') order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+--- ask
+select n from Part where matches(name, 'SKU-1042') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[4]
+--- ask
+select n from Part where matches(name, '104') order by n
+--- answer
+{"n": "int"}
+
+=== Everything typed has to be there, but a code can be written either way
+why: SKU-1042 is there if a part has sku and 1042, or has sku1042. So parts 1, 2 and 3 have it. With a space it's two words
+  that both have to be there, and part 3 has neither. Part 3 isn't a bolt.
+reading: search-words search-any-word
+--- schema
+create table Part (n int unique, name text); create text index on Part (name)
+--- rows
+table Part n name
+p1 [1, "Bolt SKU-1042"]
+p2 [2, "Bolt SKU 1042"]
+p3 [3, "Nut sku1042"]
+p4 [4, "Nut SKU-1043"]
+--- ask
+select n from Part where matches_all(name, 'SKU-1042') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+--- ask
+select n from Part where matches_all(name, 'sku 1042') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Part where matches_all(name, 'bolt SKU-1042') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Part where matches_all(name, 'bolt nut') order by n
+--- answer
+{"n": "int"}
+
+=== A name with an apostrophe
+why: O'Brien gives o, brien and obrien, with either apostrophe. Person 4 has o and brien apart. The accent in person 6 isn't a
+  joiner, so that's o and brien apart as well. Person 5 has no o.
+reading: search-words search-any-word
+--- schema
+create table Person (n int unique, name text); create text index on Person (name)
+--- rows
+table Person n name
+p1 [1, "Kate O'Brien"]
+p2 [2, "Kate O\u2019Brien"]
+p3 [3, "Kate OBrien"]
+p4 [4, "Kate O Brien"]
+p5 [5, "Kate Brien"]
+p6 [6, "Kate O\u00b4Brien"]
+--- ask
+select n from Person where matches_all(name, 'O''Brien') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[4]
+[6]
+--- ask
+select n from Person where matches(name, 'obrien') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+--- ask
+select n from Person where matches_all(name, $name) order by n
+--- params
+{"name": "brien KATE"}
+--- answer
+{"n": "int"}
+[1]
+[2]
+[4]
+[5]
+[6]
+
+=== Only one joiner holds two runs together
+why: Notes 1, 4 and 5 are one chain or one run, so they have wellknown. Two joiners in a row end a chain, and so do a space and
+  a slash. All six but note 4 have well and known.
+reading: search-words
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "well-known"]
+b [2, "well--known"]
+c [3, "well - known"]
+d [4, "wellknown"]
+e [5, "well_known"]
+f [6, "well/known"]
+--- ask
+select n from Note where matches(body, 'wellknown') order by n
+--- answer
+{"n": "int"}
+[1]
+[4]
+[5]
+--- ask
+select n from Note where matches_all(body, 'well--known') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[5]
+[6]
+--- ask
+select n from Note where matches_all(body, 'well.known') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[4]
+[5]
+[6]
+
+=== Accents and capitals don't matter
+why: Every é here becomes e, whether it's one character or two, and ë becomes e. Cafés is another word.
+reading: search-words
+--- schema
+create table Place (n int unique, name text); create text index on Place (name)
+--- rows
+table Place n name
+a [1, "Caf\u00e9 Zo\u00eb"]
+b [2, "cafe zoe"]
+c [3, "CAFE\u0301"]
+d [4, "Caf\u00e9s"]
+--- ask
+select n from Place where matches(name, 'café') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+--- ask
+select n from Place where matches(name, $w) order by n
+--- params
+{"w": "ZOE\u0308 cafe\u0301"}
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+--- ask
+select n from Place where matches(name, 'ZOE') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+
+=== Straße and strasse are the same word
+why: ß, its capital, and ss all become ss, and the old long s becomes s. Street 4 has one s.
+reading: search-words
+--- schema
+create table Street (n int unique, name text); create text index on Street (name)
+--- rows
+table Street n name
+a [1, "Hauptstraße 5"]
+b [2, "HAUPTSTRASSE 7"]
+c [3, "Haupt\u017ftra\u017f\u017fe"]
+d [4, "Hauptstrase"]
+e [5, "HAUPTSTRA\u1e9eE"]
+--- ask
+select n from Street where matches(name, 'hauptstrasse') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[5]
+--- ask
+select n from Street where matches(name, 'Hauptstraße') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[5]
+--- ask
+select n from Street where matches_all(name, 'HAUPTSTRAẞE 7') order by n
+--- answer
+{"n": "int"}
+[2]
+
+=== Letters that are often typed as others
+why: Łódź is lodz, Ærø is aero, Þórður is thordur, and a Turkish I with or without its dot is i.
+reading: search-words
+--- schema
+create table Place (n int unique, name text); create text index on Place (name)
+--- rows
+table Place n name
+a [1, "Łódź"]
+b [2, "Ærø"]
+c [3, "Þórður"]
+d [4, "İstanbul"]
+e [5, "ısparta"]
+f [6, "Lodge"]
+g [7, "LODZ"]
+--- ask
+select n from Place where matches(name, 'lodz aero thordur istanbul isparta') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[4]
+[5]
+[7]
+--- ask
+select n from Place where matches(name, 'łódź ærø') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[7]
+
+=== Other ways to write the same letters
+why: Wide letters become plain ones, ﬁ becomes fi, and a raised or lowered digit becomes a digit. A digit in a circle stays as
+  it is, so row 5 has no 1.
+reading: search-words
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "\uff33\uff2b\uff35\uff11"]
+b [2, "\ufb01ne"]
+c [3, "H\u2082O"]
+d [4, "x\u00b2"]
+e [5, "\u2460"]
+--- ask
+select n from Note where matches(body, 'sku1 fine h2o x2 1') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[4]
+--- ask
+select n from Note where matches(body, 'x² ﬁne') order by n
+--- answer
+{"n": "int"}
+[2]
+[4]
+
+=== Every joiner, and four that aren't
+why: Notes 1 to 13 use each joiner in the list once. Note 7's is a letter to Unicode, and it still joins. An en dash (14), an opening
+  quote (15), a plus (16) and a katakana dot (17) end a word.
+reading: search-words
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "well-known"]
+b [2, "well'known"]
+c [3, "well.known"]
+d [4, "well_known"]
+e [5, "well&known"]
+f [6, "well\u00b7known"]
+g [7, "well\u02bcknown"]
+h [8, "well\u05f3known"]
+i [9, "well\u05f4known"]
+j [10, "well\u200cknown"]
+k [11, "well\u2010known"]
+l [12, "well\u2011known"]
+m [13, "well\u2019known"]
+n [14, "well\u2013known"]
+o [15, "well\u2018known"]
+p [16, "well+known"]
+q [17, "well\u30fbknown"]
+--- ask
+select n from Note where matches(body, 'wellknown') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[4]
+[5]
+[6]
+[7]
+[8]
+[9]
+[10]
+[11]
+[12]
+[13]
+--- ask
+select count(*) as n from Note where matches(body, 'known') and matches(body, 'well')
+--- answer
+{"n": "int"}
+[17]
+
+=== A circled letter is a letter
+why: Unicode calls these symbols, and the rules call them letters. Ⓑ is ⓑ in lower case, and neither is a plain b. A boxed letter is
+  one more. A star isn't a letter at all.
+reading: search-words
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "ⓑ"]
+b [2, "Ⓑ"]
+c [3, "B"]
+d [4, "\ud83c\udd31"]
+e [5, "★"]
+--- ask
+select n from Note where matches(body, 'Ⓑ') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Note where matches(body, 'b')
+--- answer
+{"n": "int"}
+[3]
+--- ask
+select n from Note where matches(body, $boxed)
+--- params
+{"boxed": "\ud83c\udd31"}
+--- answer
+{"n": "int"}
+[4]
+--- ask
+select n from Note where matches(body, '★')
+--- refuse no_words
+
+=== Some characters aren't there at all
+why: A soft hyphen (row 1) and a word joiner (row 2) are skipped, so both rows say cooperate. A zero-width space (row 3) isn't on
+  the list, so it ends a word. The zero-width non-joiner in row 5 joins, as a hyphen does, so its two halves are words and so
+  is the whole.
+reading: search-words
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "co\u00adoperate"]
+b [2, "co\u2060operate"]
+c [3, "co\u200boperate"]
+d [4, "co-\u00adoperate"]
+e [5, "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"]
+--- ask
+select n from Note where matches(body, 'cooperate') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[4]
+--- ask
+select n from Note where matches(body, 'co') order by n
+--- answer
+{"n": "int"}
+[3]
+[4]
+--- ask
+select n from Note where matches(body, $half) and matches(body, $whole)
+--- params
+{"half": "\u062e\u0648\u0627\u0647\u0645", "whole": "\u0645\u06cc\u062e\u0648\u0627\u0647\u0645"}
+--- answer
+{"n": "int"}
+[5]
+
+=== Japanese goes by letters and pairs
+why: 東京 gives 東, 京 and the pair 東京. Rows 1 and 5 have all three. Row 3 has both letters and not the pair, and row 2 only has
+  京. 東京都庁 holds the pair 京都 as well, so a search for Kyoto finds it. JR is a word of its own beside them.
+reading: search-words search-any-word
+--- schema
+create table Place (n int unique, name text); create text index on Place (name)
+--- rows
+table Place n name
+a [1, "東京都庁"]
+b [2, "京都市"]
+c [3, "東の京"]
+d [4, "大阪"]
+e [5, "JR東京駅2番"]
+--- ask
+select n from Place where matches(name, '東京') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[5]
+--- ask
+select n from Place where matches_all(name, '東京') order by n
+--- answer
+{"n": "int"}
+[1]
+[5]
+--- ask
+select n from Place where matches_all(name, '京都') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Place where matches_all(name, 'jr 2 駅')
+--- answer
+{"n": "int"}
+[5]
+--- ask
+select n from Place where matches(name, '阪')
+--- answer
+{"n": "int"}
+[4]
+
+=== Letters with no spaces between them are never joined
+why: Place 1 is 東京 and 都, so it has the pair 東京. Place 2 is 東 and 京都, so it has the pair 京都. Place 3 has both. A chain with these
+  letters in it has no joined form, so 東-京都 doesn't find place 1, although both would be 東京都 without the hyphen.
+reading: search-words search-any-word
+--- schema
+create table Place (n int unique, name text); create text index on Place (name)
+--- rows
+table Place n name
+a [1, "東京-都"]
+b [2, "東-京都"]
+c [3, "東京都"]
+--- ask
+select n from Place where matches_all(name, '東-京都') order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+--- ask
+select n from Place where matches_all(name, '東京都')
+--- answer
+{"n": "int"}
+[3]
+
+=== Voiced kana are other letters, however they're written
+why: バ in full, バ from half-width kana, and ハ with its mark apart are all the same letter. The mark isn't an accent, so ハ is
+  another one. Bus stop 3 has ハス, which is a lotus.
+reading: search-words
+--- schema
+create table Stop (n int unique, name text); create text index on Stop (name)
+--- rows
+table Stop n name
+a [1, "バス停"]
+b [2, "\uff8a\uff9e\uff7d停"]
+c [3, "ハス"]
+--- ask
+select n from Stop where matches_all(name, 'バス') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Stop where matches_all(name, $w) order by n
+--- params
+{"w": "\u30cf\u3099\u30b9"}
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Stop where matches_all(name, 'ハス')
+--- answer
+{"n": "int"}
+[3]
+
+=== Korean goes by syllables and pairs
+why: 한국 gives 한, 국 and the pair 한국, which rows 1 and 2 have. 국어 is in rows 1 and 3. Sent as six separate letters, 한국 is
+  put back together into the same two syllables.
+reading: search-words search-any-word
+--- schema
+create table Book (n int unique, name text); create text index on Book (name)
+--- rows
+table Book n name
+a [1, "한국어 사전"]
+b [2, "한국 사람"]
+c [3, "국어"]
+--- ask
+select n from Book where matches_all(name, '한국') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Book where matches_all(name, '국어') order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+--- ask
+select n from Book where matches_all(name, $w) order by n
+--- params
+{"w": "\u1112\u1161\u11ab\u1100\u116e\u11a8"}
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Book where matches(name, '사')  order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+
+=== Thai keeps its tone marks
+why: ข้าว is rice and ขาว is white. A mark stays with its letter, so rice gives ข้, า, ว, ข้า and าว. Dishes 1 and 3 have rice in them, and
+  only dish 2 is white. The two words share า and ว, so matching any of the words finds all three. Only dish 2 has ข with no mark.
+reading: search-words search-any-word
+--- schema
+create table Dish (n int unique, name text); create text index on Dish (name)
+--- rows
+table Dish n name
+a [1, "กินข้าว"]
+b [2, "สีขาว"]
+c [3, "ข้าวผัด"]
+--- ask
+select n from Dish where matches_all(name, 'ข้าว') order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+--- ask
+select n from Dish where matches_all(name, 'ขาว')
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Dish where matches(name, 'ขาว') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+--- ask
+select n from Dish where matches(name, 'ข')
+--- answer
+{"n": "int"}
+[2]
+
+=== Words that only differ after byte 200 are different words
+why: Rows 1 and 2 start with the same 210 letters, and row 2 has one more. Both are over 200 bytes, so each is cut to its first 160
+  and marked with the hash of the whole word. The marks differ. Row 3 is exactly 200, so it isn't cut. Row 4 is only the 160 that
+  the others share. Row 5 has 101 letters and 202 bytes.
+reading: search-words
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+b [2, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"]
+c [3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+d [4, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+e [5, "ддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддддд"]
+--- ask
+select n from Note where matches(body, $w)
+--- params
+{"w": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Note where matches(body, $w)
+--- params
+{"w": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"}
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Note where matches(body, $w)
+--- params
+{"w": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+--- answer
+{"n": "int"}
+[3]
+--- ask
+select n from Note where matches(body, $w)
+--- params
+{"w": "ДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДД"}
+--- answer
+{"n": "int"}
+[5]
+
+=== An empty text and a missing one
+why: Note 2 is empty, so it doesn't match, and it scores 0. Note 3 has no text, so its answer is missing and `not` leaves it out.
+  N is 3, because an empty text counts. W is 2 and n is 1. For note 1, L is 1, so its length is 0.5 + 0.5 * 1 * 3 / 2 = 1.25
+  and its score is ln(4 / 1.5) * 2.2 / (1 + 1.2 * 1.25). Notes 2 and 4 tie at 0, so the older one is first.
+reading: score-missing score-whole-table search-ties
+--- schema
+create table Note (n int unique, body text optional); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, ""]
+c [3, null]
+d [4, "blue"]
+--- ask
+select n from Note where matches(body, 'red') order by n
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Note where not matches(body, 'red') order by n
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Note where matches_all(body, 'red') is null
+--- answer
+{"n": "int"}
+[3]
+--- ask
+select n, matches(body, 'red') as found, score(body, 'red') as score from Note order by score desc
+--- answer
+{"n": "int", "found": "boolean", "score": "float~"}
+[1, true, 0.8631297426503192]
+[2, false, 0]
+[4, false, 0]
+[3, null, null]
+--- sql
+select 1, 1=1, ln(4 / 1.5) * 2.2 / (1 + 1.2 * 1.25) union all select 2, 1=0, 0 union all select 4, 1=0, 0 union all select 3, null, null
+--- ask
+select n from Note where score(body, 'red') = 0 order by n
+--- answer
+{"n": "int"}
+[2]
+[4]
+
+=== A longer text scores less, and a repeat scores more
+why: N is 3. W is 3 + 1 + 4 = 8. Red is in 2 rows, so its rarity is ln(4 / 2.5), and so is blue's. The lengths are
+  0.5 + 0.5 * 3 * 3 / 8 = 1.0625, 0.5 + 0.5 * 1 * 3 / 8 = 0.6875 and 0.5 + 0.5 * 4 * 3 / 8 = 1.25. Text 1 has red twice, and text 3
+  has blue twice.
+reading: score-whole-table
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red red blue"]
+b [2, "red"]
+c [3, "blue green blue green"]
+--- ask
+select n, score(body, 'red') as red, score(body, 'BLUE') as blue, score(body, 'blue red') as either from Note order by n
+--- answer
+{"n": "int", "red": "float~", "blue": "float~", "either": "float~"}
+[1, 0.6314552576125915, 0.4545090041057664, 1.0859642617183578]
+[2, 0.5665797174469143, 0, 0.5665797174469143]
+[3, 0, 0.5908617053374963, 0.5908617053374963]
+--- sql
+select 1, ln(4 / 2.5) * 4.4 / 3.275, ln(4 / 2.5) * 2.2 / 2.275, ln(4 / 2.5) * (4.4 / 3.275 + 2.2 / 2.275)
+union all select 2, ln(4 / 2.5) * 2.2 / 1.825, 0, ln(4 / 2.5) * 2.2 / 1.825 union all select 3, 0, ln(4 / 2.5) * 4.4 / 3.5, ln(4 / 2.5) * 4.4 / 3.5
+--- ask
+select n from Note order by score(body, 'red blue') desc limit 2
+--- answer
+{"n": "int"}
+[1]
+[3]
+
+=== A word counts once, however often it's typed
+why: Red, RED and réd are one word. N is 2, n is 1 and both texts have one word, so note 1 scores ln(3 / 1.5).
+reading: search-words score-whole-table
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+--- ask
+select score(body, 'red') as once, score(body, 'red RED réd') as thrice from Note where n = 1
+--- answer
+{"once": "float~", "thrice": "float~"}
+[0.6931471805599453, 0.6931471805599453]
+
+=== A code's joined form counts in its score
+why: Both parts have three words, because SKU-7 is sku, 7 and sku7, so both are of average length. N is 2. Each of the three is in
+  one part, so each gives ln(3 / 1.5) = ln 2. A search for sku7 on its own only finds the one.
+reading: search-words score-whole-table
+--- schema
+create table Part (n int unique, name text); create text index on Part (name)
+--- rows
+table Part n name
+a [1, "SKU-7"]
+b [2, "bolt nut washer"]
+--- ask
+select n, score(name, 'SKU-7') as all_three, score(name, 'sku7') as one_word from Part order by n
+--- answer
+{"n": "int", "all_three": "float~", "one_word": "float~"}
+[1, 2.0794415416798357, 0.6931471805599453]
+[2, 0, 0]
+--- sql
+select 1, 3 * ln(2.0), ln(2.0) union all select 2, 0, 0
+
+=== Letters and pairs all count in a score
+why: 東京 is three words, 東, 京 and 東京, and so is the other text, so both are of average length. N is 2. 京 is in both, so it gives
+  ln(3 / 2.5). The other two are in one, so each gives ln 2.
+reading: search-words score-whole-table
+--- schema
+create table Place (n int unique, name text); create text index on Place (name)
+--- rows
+table Place n name
+a [1, "東京"]
+b [2, "京 x y"]
+--- ask
+select n, score(name, '東京') as s from Place order by s desc
+--- answer
+{"n": "int", "s": "float~"}
+[1, 1.5686159179138452]
+[2, 0.1823215567939546]
+
+=== A score looks at the whole table, whatever the request leaves out
+why: Red is in 3 of the 4 notes, and every note has one word, so it's worth ln(5 / 3.5). Leaving rows out of the answer changes none
+  of that. If only note 1 were counted, it would be ln(2 / 1.5).
+reading: score-whole-table
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "red"]
+c [3, "red"]
+d [4, "blue"]
+--- ask
+select n, score(body, 'red') as s from Note where n = 1
+--- answer
+{"n": "int", "s": "float~"}
+[1, 0.3566749439387324]
+--- sql
+select 1, ln(5 / 3.5)
+--- ask
+select count(*) as n, max(score(body, 'red')) as best, sum(score(body, 'red')) as total from Note where n != 2 and matches(body, 'red')
+--- answer
+{"n": "int", "best": "float~", "total": "float~"}
+[2, 0.3566749439387324, 0.7133498878774648]
+
+=== A change is searched in the same request
+why: Note 3 becomes red, so red is in 2 of 3 and is worth ln(4 / 2.5). The two tie, and note 1 is older. Afterwards blue is only in
+  note 2, and it's worth ln(4 / 1.5).
+reading: score-whole-table search-ties
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+c [3, "blue"]
+--- ask
+update Note set body = 'Red!' where n = 3;
+select n, score(body, 'red') as s from Note where matches(body, 'red') order by s desc
+--- answer
+{"n": "int", "s": "float~"}
+[1, 0.47000362924573563]
+[3, 0.47000362924573563]
+--- changed 1
+--- after
+~ c {"body": "Red!"}
+--- ask
+select n, score(body, 'blue') as s from Note where matches(body, 'blue')
+--- answer
+{"n": "int", "s": "float~"}
+[2, 0.9808292530117262]
+
+=== A statement scores what was there when it began
+why: In the first request every note turns blue, and each score comes from the red that was there before: 2 of 3 notes, so ln(4 / 2.5).
+  In the second, the new note is there before the update starts. Red is then in 1 of 4, so it's worth ln(5 / 1.5).
+reading: score-whole-table
+--- schema
+create table Note (n int unique, body text, rank float optional); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "red"]
+c [3, "blue"]
+--- ask
+update Note set body = 'blue', rank = score(body, 'red') where true
+--- changed 3
+--- after
+~ a {"body": "blue", "rank~": 0.47000362924573563}
+~ b {"body": "blue", "rank~": 0.47000362924573563}
+~ c {"rank": 0}
+--- ask
+insert into Note set n = 4, body = 'red';
+update Note set rank = score(body, 'red') where matches(body, 'red')
+--- changed 2
+--- after
++ Note {"n": 4, "body": "red", "rank~": 1.2039728043259361}
+
+=== A deleted row takes its words with it
+why: With note 2 gone there are 2 notes, and red is in 1 of them, so it's worth ln(3 / 1.5) = ln 2. Before, it was in 2 of 3.
+reading: score-whole-table
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "red"]
+c [3, "blue"]
+--- ask
+select score(body, 'red') as s from Note where n = 1; delete from Note where n = 2;
+select n, score(body, 'red') as s from Note where matches(body, 'red')
+--- answer
+{"n": "int", "s": "float~"}
+[1, 0.6931471805599453]
+--- changed 1
+--- after
+- b
+--- ask
+select n from Note where matches(body, 'red blue') order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+
+=== A request that's undone leaves nothing to find
+why: The second step repeats a number, so the first is undone as well. Red is still in one note of two, and is worth ln 2.
+reading: score-whole-table
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+--- ask
+update Note set body = 'red green' where true; insert into Note set n = 1, body = 'green'
+--- refuse unique_clash
+--- ask
+select n, score(body, 'red') as s from Note where matches(body, 'red green')
+--- answer
+{"n": "int", "s": "float~"}
+[1, 0.6931471805599453]
+
+=== Two fields weighted together
+why: Red is in 2 of 5 titles, so a title is worth ln(6 / 2.5), and it counts twice. It's in 2 of the 4 bodies that aren't missing, so a
+  body is worth ln(5 / 2.5) = ln 2. Articles 2 and 3 tie, and 2 is older. Article 5 has no body, so its sum is missing and it's last.
+reading: score-missing score-whole-table search-ties
+--- schema
+create table Article (n int unique, title text, body text optional);
+create text index on Article (title); create text index on Article (body)
+--- rows
+table Article n title body
+a [1, "red", "blue"]
+b [2, "blue", "red"]
+c [3, "green", "red"]
+d [4, "green", "blue"]
+e [5, "red", null]
+--- ask
+select n, score(title, $w) * 2 + score(body, $w) as s from Article order by s desc
+--- params
+{"w": "red"}
+--- answer
+{"n": "int", "s": "float~"}
+[1, 1.7509374747077997]
+[2, 0.6931471805599453]
+[3, 0.6931471805599453]
+[4, 0]
+[5, null]
+--- sql
+select 1, 2 * ln(2.4) union all select 2, ln(2.0) union all select 3, ln(2.0) union all select 4, 0 union all select 5, null
+--- ask
+select n from Article where matches(title, 'red') or matches(body, 'red') order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[5]
+
+=== Rows that tie on a score come back oldest first
+why: Notes 5, 3 and 1 score the same. They were added in that order, although their numbers and note 1's ID run the other way. Then a
+  limit takes the first of them. A second key settles the tie itself.
+reading: search-ties
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [5, "red"]
+b [4, "blue"]
+c [3, "red"]
+--- ask
+insert into Note set id = $id, n = 1, body = 'red'; select n from Note order by score(body, 'red') desc
+--- params
+{"id": "00000000-0000-7000-8000-000000000001"}
+--- answer
+{"n": "int"}
+[5]
+[3]
+[1]
+[4]
+--- changed 1
+--- after
++ Note {"id": "00000000-0000-7000-8000-000000000001", "n": 1, "body": "red"}
+--- ask
+select n from Note order by score(body, 'red') desc limit 2
+--- answer
+{"n": "int"}
+[5]
+[3]
+--- ask
+select n, 0 - score(body, 'red') as s from Note where n != 4 order by s limit 1 offset 2
+--- answer
+{"n": "int", "s": "float~"}
+[1, -0.3566749439387324]
+--- ask
+select n from Note order by score(body, 'red') desc, n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[5]
+[4]
+
+=== Rows that tie on something made from a score come back oldest first
+why: Notes 5 and 3 score the same, and were added in that order. An index on their kinds would find 3 first. Red is in 2 of 3 notes, each with
+  one word, so it's worth ln(4 / 2.5) = ln 1.6. A sort key can use the score's heading inside a sum, and rows still tie when their scores do.
+  Every score times 0 is 0, so those are all of the notes in the order they were added. A second key settles the tie itself.
+reading: search-ties
+--- schema
+create table Note (n int unique, kind text, body text); create index on Note (kind); create text index on Note (body)
+--- rows
+table Note n kind body
+a [5, "b", "red"]
+b [4, "c", "blue"]
+c [3, "a", "red"]
+--- ask
+select n, score(body, 'red') as s from Note where kind >= 'a' order by -s
+--- answer
+{"n": "int", "s": "float~"}
+[5, 0.4700036292457356]
+[3, 0.4700036292457356]
+[4, 0]
+--- ask
+select n, score(body, 'red') as s from Note where kind >= 'a' order by s + 1 desc limit 1
+--- answer
+{"n": "int", "s": "float~"}
+[5, 0.4700036292457356]
+--- ask
+select n, score(body, 'red') as s from Note where kind >= 'a' order by s * 0
+--- answer
+{"n": "int", "s": "float~"}
+[5, 0.4700036292457356]
+[4, 0]
+[3, 0.4700036292457356]
+--- ask
+select n, score(body, 'red') as s from Note where kind >= 'a' order by 1 - s, n
+--- answer
+{"n": "int", "s": "float~"}
+[3, 0.4700036292457356]
+[5, 0.4700036292457356]
+[4, 0]
+
+=== Rows that tie on a total that uses a score come back oldest first
+why: Every writer has one article, and all three articles score the same. The writers were added as Bo, Cy and Ana, and an index on their names would
+  find Ana first. The sort key uses a score, although it's the score of another row.
+reading: search-ties
+--- schema
+create table Writer (name text); create table Article (writer references Writer inverse articles, body text);
+create index on Writer (name); create text index on Article (body)
+--- rows
+table Writer name
+bo ["Bo"]
+cy ["Cy"]
+ana ["Ana"]
+table Article writer body
+a1 ["@ana", "red"]
+a2 ["@bo", "red"]
+a3 ["@cy", "red"]
+--- ask
+select name from Writer where name >= 'A' order by max(score(body, 'red') from articles)
+--- answer
+{"name": "text"}
+["Bo"]
+["Cy"]
+["Ana"]
+
+=== Search through a reference
+why: Ana's bio has sea in it, and she wrote articles 1 and 3. Bo's hasn't. Cy has no bio and article 5 has no writer, so both answers are
+  missing. The words are counted in the writers' bios. Two of those aren't missing, both with two words, so sea is worth ln(3 / 1.5).
+reading: score-missing score-whole-table dotted-total
+--- schema
+create table Writer (name text, bio text optional); create table Article (n int unique, writer references Writer optional);
+create text index on Writer (bio)
+--- rows
+table Writer name bio
+ana ["Ana", "sea stories"]
+bo ["Bo", "land stories"]
+cy ["Cy", null]
+table Article n writer
+a1 [1, "@ana"]
+a2 [2, "@bo"]
+a3 [3, "@ana"]
+a4 [4, "@cy"]
+a5 [5, null]
+--- ask
+select n, score(writer.bio, 'sea') as s from Article where matches(writer.bio, 'sea') order by n
+--- answer
+{"n": "int", "s": "float~"}
+[1, 0.6931471805599453]
+[3, 0.6931471805599453]
+--- ask
+select n from Article where not matches(writer.bio, 'sea')
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select sum(score(writer.bio, 'sea')) as s from Article
+--- refuse repeats
+--- ask
+select sum(all score(writer.bio, 'sea')) as s, max(score(writer.bio, 'sea')) as best from Article
+--- answer
+{"s": "float~", "best": "float~"}
+[1.3862943611198906, 0.6931471805599453]
+--- ask
+select matches(one(Writer where name = 'Ana').bio, 'SEA') as x from Article where n = 5
+--- answer
+{"x": "boolean"}
+[true]
+
+=== Search at the end of a path
+why: From page A, one step reaches B and C, and two steps reach C through B. Only C and D have red in them, and nothing leads to D. N is
+  4 and n is 2, so red is worth ln(5 / 2.5) = ln 2.
+reading: score-whole-table
+--- schema
+create table Page (name text unique, body text); create table Link (src references Page, dst references Page, from src to dst);
+create text index on Page (body)
+--- rows
+table Page name body
+a ["A", "blue"]
+b ["B", "green"]
+c ["C", "red"]
+d ["D", "red"]
+table Link src dst
+l1 ["@a", "@b"]
+l2 ["@b", "@c"]
+l3 ["@a", "@c"]
+--- ask
+select end.name, score(end.body, 'red') as s from paths(Link, 1) where start.name = 'A' and matches(end.body, 'red')
+--- answer
+{"name": "text", "s": "float~"}
+["C", 0.6931471805599453]
+--- ask
+select list(name from nodes order by name) as pages from paths(Link, 2) where matches(end.body, 'red')
+--- answer
+{"pages": "list(text)"}
+[["A", "B", "C"]]
+--- ask
+select start.name as first_page, hops from reachable(Link) where matches(end.body, 'red') order by first_page
+--- answer
+{"first_page": "text", "hops": "int"}
+["A", 1]
+["B", 1]
+
+=== Search in a small table
+why: Ana wrote red, blue and red red. Bo wrote blue. N is 4 and W is 5, and red is in 2 titles, so its rarity is ln(5 / 2.5) = ln 2. For
+  red red the length is 0.5 + 0.5 * 2 * 4 / 5 = 1.3, so it gives 4.4 / 3.56. For red it's 0.5 + 0.5 * 4 / 5 = 0.9, which gives 2.2 / 2.08.
+  So red red is best.
+reading: score-whole-table
+--- schema
+create table Writer (name text); create table Article (title text, writer references Writer inverse articles);
+create text index on Article (title)
+--- rows
+table Writer name
+ana ["Ana"]
+bo ["Bo"]
+table Article title writer
+a1 ["red", "@ana"]
+a2 ["blue", "@ana"]
+a3 ["red red", "@ana"]
+a4 ["blue", "@bo"]
+--- ask
+select name, count(articles where matches(title, 'red')) as n, exists(articles where matches(title, 'red')) as any,
+  list(title from articles order by score(title, 'red') desc, title limit 2) as best, max(score(title, 'red') from articles) as most
+from Writer order by name
+--- answer
+{"name": "text", "n": "int", "any": "boolean", "best": "list(text)", "most": "float~"}
+["Ana", 2, true, ["red red", "red"], 0.85669876248982]
+["Bo", 0, false, ["blue"], 0]
+--- ask
+select name from Writer order by max(score(title, 'red') from articles) desc limit 1
+--- answer
+{"name": "text"}
+["Ana"]
+--- ask
+select title from Article order by score(title, 'red') desc limit 2
+--- answer
+{"title": "text"}
+["red red"]
+["red"]
+
+=== Search in groups and totals
+why: Red is in notes 1 and 2, note 3 is blue, and note 4 has no text. N is 3 and every text has one word, so red is worth ln(4 / 2.5).
+  Grouped by its text, a score is the same for every row of a group.
+reading: score-missing group-expression missing-group
+--- schema
+create table Note (n int unique, body text optional); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "red"]
+c [3, "blue"]
+d [4, null]
+--- ask
+select matches(body, 'red') as found, count(*) as n from Note group by matches(body, 'red') order by n desc, found
+--- answer
+{"found": "boolean", "n": "int"}
+[true, 2]
+[false, 1]
+[null, 1]
+--- ask
+select body, score(body, 'red') as s, count(*) as n from Note group by body having score(body, 'red') > 0
+--- answer
+{"body": "text", "s": "float~", "n": "int"}
+["red", 0.47000362924573563, 2]
+--- ask
+select sum(score(body, 'red')) as total, avg(score(body, 'red')) as usual, count(matches(body, 'red')) as known from Note
+--- answer
+{"total": "float~", "usual": "float~", "known": "int"}
+[0.9400072584914713, 0.3133357528304904, 3]
+--- sql
+select 2 * ln(4 / 2.5), 2 * ln(4 / 2.5) / 3, 3
+--- ask
+select score(body, 'red') as s, count(*) as n from Note group by n
+--- refuse not_fixed
+
+=== Search decides what a change touches
+why: Notes 1 and 3 have red. The first update marks those, and the second sets every note that has a text. Then the red ones go. Note 4 has
+  no text, so neither red nor not red is true for it.
+--- schema
+create table Note (n int unique, body text optional, hot boolean optional); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+c [3, "Red sky"]
+d [4, null]
+--- ask
+update Note set hot = true where matches(body, 'red')
+--- changed 2
+--- after
+~ a {"hot": true}
+~ c {"hot": true}
+--- ask
+update Note set hot = matches(body, 'blue') where true
+--- changed 4
+--- after
+~ a {"hot": false}
+~ b {"hot": true}
+~ c {"hot": false}
+--- ask
+delete from Note where matches(body, 'red')
+--- changed 2
+--- after
+- a
+- c
+--- ask
+delete one from Note where not matches(body, 'red')
+--- changed 1
+--- after
+- b
+
+=== A name in the brackets is the field, not a heading
+why: There's a column called body that holds the title. Inside the brackets, body is still the field, and only note 2 has red there. N is 2
+  and n is 1, so it's worth ln 2. In the last request score is a heading, and it's the only thing it could be.
+reading: output-name-wins
+--- schema
+create table Note (n int unique, title text, body text); create text index on Note (title); create text index on Note (body)
+--- rows
+table Note n title body
+a [1, "red", "blue"]
+b [2, "blue", "red"]
+--- ask
+select n, title as body, score(body, 'red') as s from Note order by score(body, 'red') desc
+--- answer
+{"n": "int", "body": "text", "s": "float~"}
+[2, "blue", 0.6931471805599453]
+[1, "red", 0]
+--- ask
+select title as words from Note order by score(words, 'red')
+--- refuse unknown_field
+--- ask
+SELECT n, SCORE(body, 'red') AS score FROM Note WHERE Matches(body, 'red') OR Matches_All(title, 'red') ORDER BY score DESC
+--- answer
+{"n": "int", "score": "float~"}
+[2, 0.6931471805599453]
+[1, 0]
+
+=== A search needs a text index
+why: Only body has a text index. An ordinary index on title doesn't count, and neither does one that's made after the search. Nothing has
+  to be read to know that, so `false and` changes nothing.
+reading: search-index-first whole-request-first
+--- schema
+create table Note (n int unique, title text, body text); create index on Note (title); create text index on Note (body)
+--- rows
+table Note n title body
+a [1, "red", "blue"]
+--- ask
+select n from Note where matches(title, 'red')
+--- refuse no_text_index
+--- ask
+select n from Note where false and matches_all(title, 'red')
+--- refuse no_text_index
+--- ask
+select score(title, 'red') as s from Note
+--- refuse no_text_index
+--- ask
+select n from Note where matches(title, 'red'); create text index on Note (title)
+--- refuse no_text_index
+--- ask
+create text index on Note (title); select n from Note where matches(title, 'red')
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+--- ask
+select n from Note where matches(title, 'red')
+--- answer
+{"n": "int"}
+[1]
+
+=== What a text index can go on
+why: It takes one text field that doesn't have one yet, with no asc or desc. An ordinary index on the same field is fine. The last request
+  shows that nothing was made by the ones before it.
+reading: index-words
+--- schema
+create table Note (n int unique, title text, body text, kind enum('a', 'b'), writer references Note optional); create text index on Note (body)
+--- rows
+table Note n title body kind
+--- ask
+create text index on Note (title, body)
+--- refuse syntax
+--- ask
+create text index on Note (title desc)
+--- refuse syntax
+--- ask
+create text index on Note (title asc)
+--- refuse syntax
+--- ask
+create text index on Note (n)
+--- refuse bad_rule
+--- ask
+create text index on Note (kind)
+--- refuse bad_rule
+--- ask
+create text index on Note (writer)
+--- refuse bad_rule
+--- ask
+create text index on Note (id)
+--- refuse bad_rule
+--- ask
+create text index on Note (body)
+--- refuse bad_rule
+--- ask
+create text index again on Note (body)
+--- refuse bad_rule
+--- ask
+create text index on Note (nothing)
+--- refuse unknown_field
+--- ask
+create text index on Nothing (body)
+--- refuse unknown_table
+--- ask
+create index on Note (body); create index words on Note (title); create text index titles on Note (title)
+--- changed 0
+--- after
+
+=== A text index goes when its request fails
+why: The first request makes an index and then divides by zero, so none of it happened. The field still can't be searched, and making the
+  same index again works.
+--- schema
+create table Note (n int unique, body text)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+--- ask
+create text index on Note (body); select 1 / 0 as x from Note
+--- refuse divide_by_zero
+--- ask
+select n from Note where matches(body, 'red')
+--- refuse no_text_index
+--- ask
+create text index on Note (body); select n from Note where matches(body, 'red')
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+
+=== The two kinds of index share their names
+why: `words` is taken by whichever is made first, in any table. An index with no name never clashes.
+reading: index-words
+--- schema
+create table Note (n int unique, title text, body text); create table Page (body text); create text index words on Note (body)
+--- rows
+table Note n title body
+--- ask
+create index words on Note (title)
+--- refuse duplicate_name
+--- ask
+create text index words on Page (body)
+--- refuse duplicate_name
+--- ask
+create index others on Note (title); create text index others on Note (title)
+--- refuse duplicate_name
+--- ask
+create text index on Page (body); create text index on Note (title)
+--- changed 0
+--- after
+
+=== A text index follows its field to a new name
+why: The rows don't change, so a search finds the same ones. The old names are gone.
+reading: text-index-changes
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+--- ask
+alter table Note rename column body to words, rename to Page; insert into Page set n = 3, words = 'Red blue'
+--- changed 1
+--- after
+~ table Note to Page (n int, words text)
+~ a {"words": "red"}
+~ b {"words": "blue"}
++ Page c {"n": 3, "words": "Red blue"}
+--- ask
+select n from Page where matches(words, 'red') order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+--- ask
+select n from Page where matches(body, 'red')
+--- refuse unknown_field
+
+=== A field can't go while it has a text index
+why: One request can drop both, in that order. Without its index the field can still be read, and it can't be searched.
+reading: text-index-changes search-index-first
+--- schema
+create table Note (n int unique, body text, title text); create text index words on Note (body); create text index on Note (title)
+--- rows
+table Note n body title
+a [1, "red", "blue"]
+--- ask
+alter table Note drop column body with data
+--- refuse field_in_use
+--- ask
+alter table Note alter column body type json
+--- refuse cannot_convert
+--- ask
+drop index words; select n from Note where matches(body, 'red')
+--- refuse no_text_index
+--- ask
+drop index words
+--- changed 0
+--- after
+--- ask
+select n from Note where matches(body, 'red')
+--- refuse no_text_index
+--- ask
+drop text index on Note (title); alter table Note drop column title with data
+--- changed 0
+--- after
+~ table Note (n int, body text)
+
+=== Dropping an index finds only the kind that it names
+why: Note.body has both kinds. The text index goes first, and the ordinary one is still there to drop.
+reading: text-index-changes drop-nothing
+--- schema
+create table Note (n int unique, body text); create text index on Note (body); create index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+--- ask
+drop text index on Note (n)
+--- refuse bad_rule
+--- ask
+drop text index words
+--- refuse syntax
+--- ask
+drop text index on Note (body)
+--- changed 0
+--- after
+--- ask
+drop text index on Note (body)
+--- refuse unknown_index
+--- ask
+select n from Note where matches(body, 'red')
+--- refuse no_text_index
+--- ask
+create text index on Note (body); drop index on Note (body); select n from Note where matches(body, 'red')
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+--- ask
+drop index on Note (body)
+--- refuse unknown_index
+
+=== A field has one text index once a list ends
+why: Two are fine for as long as nobody can see them. After the first request, the one that's left still finds the row.
+reading: text-index-changes structure-list
+--- schema
+create table Note (n int unique, body text)
+--- rows
+table Note n body
+a [1, "red"]
+--- ask
+create text index one on Note (body); create text index two on Note (body); drop index one; select n from Note where matches(body, 'red')
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+--- ask
+create text index one on Note (body)
+--- refuse bad_rule
+--- ask
+create text index one on Note (body); drop index two; select n from Note where matches(body, 'red')
+--- answer
+{"n": "int"}
+[1]
+--- changed 0
+--- after
+
+=== A new text field can be searched straight away
+why: The rows that were there have the default, and so has the row that doesn't say. An index that's dropped and made again has every row.
+reading: text-index-changes new-field-rows
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+--- ask
+alter table Note add column tag text default 'green tea'; create text index on Note (tag); insert into Note set n = 3, body = 'red';
+drop text index on Note (body); create text index on Note (body); select n, matches(body, 'red') as red from Note where matches(tag, 'tea') order by n
+--- answer
+{"n": "int", "red": "boolean"}
+[1, true]
+[2, false]
+[3, true]
+--- changed 1
+--- after
+~ table Note (n int, body text, tag text)
+~ a {"tag": "green tea"}
+~ b {"tag": "green tea"}
++ Note c {"n": 3, "body": "red", "tag": "green tea"}
+
+=== A search with no words is refused
+why: None of these has a letter or a digit in it, apart from an accent on its own, which goes when it's folded. The table is empty, so it's
+  refused before any row is read.
+reading: search-needs-words
+--- schema
+create table Note (n int unique, body text optional); create text index on Note (body)
+--- rows
+table Note n body
+--- ask
+select n from Note where matches(body, '!!')
+--- refuse no_words
+--- ask
+select n from Note where matches_all(body, '')
+--- refuse no_words
+--- ask
+select score(body, ' - ') as s from Note
+--- refuse no_words
+--- ask
+select n from Note where matches(body, $w)
+--- params
+{"w": "\u0301 \u00ad"}
+--- refuse no_words
+--- ask
+select n from Note where not matches(body, $w)
+--- params
+{"w": null}
+--- refuse no_words
+--- ask
+update Note set n = 1 where n = 2 and score(body, $w) > 0
+--- params
+{"w": null}
+--- refuse no_words
+
+=== What can go in a search's brackets
+why: The first part has to be a text field, and the second has to be quoted text or a parameter with text in it. A second field would look for
+  something different in each row.
+reading: search-fixed
+--- schema
+create table Note (n int unique, body text, title text, day date optional); create text index on Note (body); create text index on Note (title)
+--- rows
+table Note n body title
+a [1, "red", "red"]
+--- ask
+select n from Note where matches(body, title)
+--- refuse type_mismatch
+--- ask
+select n from Note where matches(body, n + 1)
+--- refuse type_mismatch
+--- ask
+select n from Note where matches(body, 5)
+--- refuse type_mismatch
+--- ask
+select n from Note where matches(body, $w)
+--- params
+{"w": 5}
+--- refuse type_mismatch
+--- ask
+select n from Note where matches(body, $w)
+--- params
+{"w": ["red"]}
+--- refuse type_mismatch
+--- ask
+select n from Note where matches('red', 'red')
+--- refuse type_mismatch
+--- ask
+select n from Note where matches($w, 'red')
+--- params
+{"w": "red"}
+--- refuse type_mismatch
+--- ask
+select n from Note where score(n, 'red') > 0
+--- refuse type_mismatch
+--- ask
+select n from Note where matches(day, 'red')
+--- refuse type_mismatch
+--- ask
+select score(max(body), 'red') as s from Note
+--- refuse type_mismatch
+--- ask
+select n from Note where matches(nothing, 'red')
+--- refuse unknown_field
+
+=== No search in a check or a starting value
+why: Both are saved with the table, and there's no row to look in when they're read.
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+--- ask
+create table Other (body text, check (matches(body, 'red')))
+--- refuse bad_rule
+--- ask
+create table Other (body text check (not matches_all(body, 'red')))
+--- refuse bad_rule
+--- ask
+create table Other (body text, rank float check (rank > score(body, 'red')))
+--- refuse bad_rule
+--- ask
+create table Other (body text, hot boolean default matches(body, 'red'))
+--- refuse bad_rule
+--- ask
+create table Other (body text, rank float default score(body, 'red'))
+--- refuse bad_rule
+
+=== A search adds one level
+why: The field is one level and matches is two. With 126 nots around it that makes 128, which is the most there can be. Two nots cancel out,
+  and 126 is even, so note 1 is found.
+reading: deep-nesting
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "red"]
+b [2, "blue"]
+--- ask
+select n from Note where not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not matches(body, 'red')
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Note where not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not matches(body, 'red')
+--- refuse too_deep
+
+=== A search has at most 1,000 different words
+why: The first list has w0 to w999, and note 1 has the last of them. Repeating a word adds nothing. One more word is too many, and so is
+  joining two of them, because w998w999 is a word as well.
+reading: search-word-limit
+--- schema
+create table Note (n int unique, body text); create text index on Note (body)
+--- rows
+table Note n body
+a [1, "w999"]
+b [2, "w1000"]
+--- ask
+select n from Note where matches(body, $w)
+--- params
+{"w": "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w46 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59 w60 w61 w62 w63 w64 w65 w66 w67 w68 w69 w70 w71 w72 w73 w74 w75 w76 w77 w78 w79 w80 w81 w82 w83 w84 w85 w86 w87 w88 w89 w90 w91 w92 w93 w94 w95 w96 w97 w98 w99 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w116 w117 w118 w119 w120 w121 w122 w123 w124 w125 w126 w127 w128 w129 w130 w131 w132 w133 w134 w135 w136 w137 w138 w139 w140 w141 w142 w143 w144 w145 w146 w147 w148 w149 w150 w151 w152 w153 w154 w155 w156 w157 w158 w159 w160 w161 w162 w163 w164 w165 w166 w167 w168 w169 w170 w171 w172 w173 w174 w175 w176 w177 w178 w179 w180 w181 w182 w183 w184 w185 w186 w187 w188 w189 w190 w191 w192 w193 w194 w195 w196 w197 w198 w199 w200 w201 w202 w203 w204 w205 w206 w207 w208 w209 w210 w211 w212 w213 w214 w215 w216 w217 w218 w219 w220 w221 w222 w223 w224 w225 w226 w227 w228 w229 w230 w231 w232 w233 w234 w235 w236 w237 w238 w239 w240 w241 w242 w243 w244 w245 w246 w247 w248 w249 w250 w251 w252 w253 w254 w255 w256 w257 w258 w259 w260 w261 w262 w263 w264 w265 w266 w267 w268 w269 w270 w271 w272 w273 w274 w275 w276 w277 w278 w279 w280 w281 w282 w283 w284 w285 w286 w287 w288 w289 w290 w291 w292 w293 w294 w295 w296 w297 w298 w299 w300 w301 w302 w303 w304 w305 w306 w307 w308 w309 w310 w311 w312 w313 w314 w315 w316 w317 w318 w319 w320 w321 w322 w323 w324 w325 w326 w327 w328 w329 w330 w331 w332 w333 w334 w335 w336 w337 w338 w339 w340 w341 w342 w343 w344 w345 w346 w347 w348 w349 w350 w351 w352 w353 w354 w355 w356 w357 w358 w359 w360 w361 w362 w363 w364 w365 w366 w367 w368 w369 w370 w371 w372 w373 w374 w375 w376 w377 w378 w379 w380 w381 w382 w383 w384 w385 w386 w387 w388 w389 w390 w391 w392 w393 w394 w395 w396 w397 w398 w399 w400 w401 w402 w403 w404 w405 w406 w407 w408 w409 w410 w411 w412 w413 w414 w415 w416 w417 w418 w419 w420 w421 w422 w423 w424 w425 w426 w427 w428 w429 w430 w431 w432 w433 w434 w435 w436 w437 w438 w439 w440 w441 w442 w443 w444 w445 w446 w447 w448 w449 w450 w451 w452 w453 w454 w455 w456 w457 w458 w459 w460 w461 w462 w463 w464 w465 w466 w467 w468 w469 w470 w471 w472 w473 w474 w475 w476 w477 w478 w479 w480 w481 w482 w483 w484 w485 w486 w487 w488 w489 w490 w491 w492 w493 w494 w495 w496 w497 w498 w499 w500 w501 w502 w503 w504 w505 w506 w507 w508 w509 w510 w511 w512 w513 w514 w515 w516 w517 w518 w519 w520 w521 w522 w523 w524 w525 w526 w527 w528 w529 w530 w531 w532 w533 w534 w535 w536 w537 w538 w539 w540 w541 w542 w543 w544 w545 w546 w547 w548 w549 w550 w551 w552 w553 w554 w555 w556 w557 w558 w559 w560 w561 w562 w563 w564 w565 w566 w567 w568 w569 w570 w571 w572 w573 w574 w575 w576 w577 w578 w579 w580 w581 w582 w583 w584 w585 w586 w587 w588 w589 w590 w591 w592 w593 w594 w595 w596 w597 w598 w599 w600 w601 w602 w603 w604 w605 w606 w607 w608 w609 w610 w611 w612 w613 w614 w615 w616 w617 w618 w619 w620 w621 w622 w623 w624 w625 w626 w627 w628 w629 w630 w631 w632 w633 w634 w635 w636 w637 w638 w639 w640 w641 w642 w643 w644 w645 w646 w647 w648 w649 w650 w651 w652 w653 w654 w655 w656 w657 w658 w659 w660 w661 w662 w663 w664 w665 w666 w667 w668 w669 w670 w671 w672 w673 w674 w675 w676 w677 w678 w679 w680 w681 w682 w683 w684 w685 w686 w687 w688 w689 w690 w691 w692 w693 w694 w695 w696 w697 w698 w699 w700 w701 w702 w703 w704 w705 w706 w707 w708 w709 w710 w711 w712 w713 w714 w715 w716 w717 w718 w719 w720 w721 w722 w723 w724 w725 w726 w727 w728 w729 w730 w731 w732 w733 w734 w735 w736 w737 w738 w739 w740 w741 w742 w743 w744 w745 w746 w747 w748 w749 w750 w751 w752 w753 w754 w755 w756 w757 w758 w759 w760 w761 w762 w763 w764 w765 w766 w767 w768 w769 w770 w771 w772 w773 w774 w775 w776 w777 w778 w779 w780 w781 w782 w783 w784 w785 w786 w787 w788 w789 w790 w791 w792 w793 w794 w795 w796 w797 w798 w799 w800 w801 w802 w803 w804 w805 w806 w807 w808 w809 w810 w811 w812 w813 w814 w815 w816 w817 w818 w819 w820 w821 w822 w823 w824 w825 w826 w827 w828 w829 w830 w831 w832 w833 w834 w835 w836 w837 w838 w839 w840 w841 w842 w843 w844 w845 w846 w847 w848 w849 w850 w851 w852 w853 w854 w855 w856 w857 w858 w859 w860 w861 w862 w863 w864 w865 w866 w867 w868 w869 w870 w871 w872 w873 w874 w875 w876 w877 w878 w879 w880 w881 w882 w883 w884 w885 w886 w887 w888 w889 w890 w891 w892 w893 w894 w895 w896 w897 w898 w899 w900 w901 w902 w903 w904 w905 w906 w907 w908 w909 w910 w911 w912 w913 w914 w915 w916 w917 w918 w919 w920 w921 w922 w923 w924 w925 w926 w927 w928 w929 w930 w931 w932 w933 w934 w935 w936 w937 w938 w939 w940 w941 w942 w943 w944 w945 w946 w947 w948 w949 w950 w951 w952 w953 w954 w955 w956 w957 w958 w959 w960 w961 w962 w963 w964 w965 w966 w967 w968 w969 w970 w971 w972 w973 w974 w975 w976 w977 w978 w979 w980 w981 w982 w983 w984 w985 w986 w987 w988 w989 w990 w991 w992 w993 w994 w995 w996 w997 w998 w999 w5 W6"}
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Note where matches(body, $w)
+--- params
+{"w": "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w46 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59 w60 w61 w62 w63 w64 w65 w66 w67 w68 w69 w70 w71 w72 w73 w74 w75 w76 w77 w78 w79 w80 w81 w82 w83 w84 w85 w86 w87 w88 w89 w90 w91 w92 w93 w94 w95 w96 w97 w98 w99 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w116 w117 w118 w119 w120 w121 w122 w123 w124 w125 w126 w127 w128 w129 w130 w131 w132 w133 w134 w135 w136 w137 w138 w139 w140 w141 w142 w143 w144 w145 w146 w147 w148 w149 w150 w151 w152 w153 w154 w155 w156 w157 w158 w159 w160 w161 w162 w163 w164 w165 w166 w167 w168 w169 w170 w171 w172 w173 w174 w175 w176 w177 w178 w179 w180 w181 w182 w183 w184 w185 w186 w187 w188 w189 w190 w191 w192 w193 w194 w195 w196 w197 w198 w199 w200 w201 w202 w203 w204 w205 w206 w207 w208 w209 w210 w211 w212 w213 w214 w215 w216 w217 w218 w219 w220 w221 w222 w223 w224 w225 w226 w227 w228 w229 w230 w231 w232 w233 w234 w235 w236 w237 w238 w239 w240 w241 w242 w243 w244 w245 w246 w247 w248 w249 w250 w251 w252 w253 w254 w255 w256 w257 w258 w259 w260 w261 w262 w263 w264 w265 w266 w267 w268 w269 w270 w271 w272 w273 w274 w275 w276 w277 w278 w279 w280 w281 w282 w283 w284 w285 w286 w287 w288 w289 w290 w291 w292 w293 w294 w295 w296 w297 w298 w299 w300 w301 w302 w303 w304 w305 w306 w307 w308 w309 w310 w311 w312 w313 w314 w315 w316 w317 w318 w319 w320 w321 w322 w323 w324 w325 w326 w327 w328 w329 w330 w331 w332 w333 w334 w335 w336 w337 w338 w339 w340 w341 w342 w343 w344 w345 w346 w347 w348 w349 w350 w351 w352 w353 w354 w355 w356 w357 w358 w359 w360 w361 w362 w363 w364 w365 w366 w367 w368 w369 w370 w371 w372 w373 w374 w375 w376 w377 w378 w379 w380 w381 w382 w383 w384 w385 w386 w387 w388 w389 w390 w391 w392 w393 w394 w395 w396 w397 w398 w399 w400 w401 w402 w403 w404 w405 w406 w407 w408 w409 w410 w411 w412 w413 w414 w415 w416 w417 w418 w419 w420 w421 w422 w423 w424 w425 w426 w427 w428 w429 w430 w431 w432 w433 w434 w435 w436 w437 w438 w439 w440 w441 w442 w443 w444 w445 w446 w447 w448 w449 w450 w451 w452 w453 w454 w455 w456 w457 w458 w459 w460 w461 w462 w463 w464 w465 w466 w467 w468 w469 w470 w471 w472 w473 w474 w475 w476 w477 w478 w479 w480 w481 w482 w483 w484 w485 w486 w487 w488 w489 w490 w491 w492 w493 w494 w495 w496 w497 w498 w499 w500 w501 w502 w503 w504 w505 w506 w507 w508 w509 w510 w511 w512 w513 w514 w515 w516 w517 w518 w519 w520 w521 w522 w523 w524 w525 w526 w527 w528 w529 w530 w531 w532 w533 w534 w535 w536 w537 w538 w539 w540 w541 w542 w543 w544 w545 w546 w547 w548 w549 w550 w551 w552 w553 w554 w555 w556 w557 w558 w559 w560 w561 w562 w563 w564 w565 w566 w567 w568 w569 w570 w571 w572 w573 w574 w575 w576 w577 w578 w579 w580 w581 w582 w583 w584 w585 w586 w587 w588 w589 w590 w591 w592 w593 w594 w595 w596 w597 w598 w599 w600 w601 w602 w603 w604 w605 w606 w607 w608 w609 w610 w611 w612 w613 w614 w615 w616 w617 w618 w619 w620 w621 w622 w623 w624 w625 w626 w627 w628 w629 w630 w631 w632 w633 w634 w635 w636 w637 w638 w639 w640 w641 w642 w643 w644 w645 w646 w647 w648 w649 w650 w651 w652 w653 w654 w655 w656 w657 w658 w659 w660 w661 w662 w663 w664 w665 w666 w667 w668 w669 w670 w671 w672 w673 w674 w675 w676 w677 w678 w679 w680 w681 w682 w683 w684 w685 w686 w687 w688 w689 w690 w691 w692 w693 w694 w695 w696 w697 w698 w699 w700 w701 w702 w703 w704 w705 w706 w707 w708 w709 w710 w711 w712 w713 w714 w715 w716 w717 w718 w719 w720 w721 w722 w723 w724 w725 w726 w727 w728 w729 w730 w731 w732 w733 w734 w735 w736 w737 w738 w739 w740 w741 w742 w743 w744 w745 w746 w747 w748 w749 w750 w751 w752 w753 w754 w755 w756 w757 w758 w759 w760 w761 w762 w763 w764 w765 w766 w767 w768 w769 w770 w771 w772 w773 w774 w775 w776 w777 w778 w779 w780 w781 w782 w783 w784 w785 w786 w787 w788 w789 w790 w791 w792 w793 w794 w795 w796 w797 w798 w799 w800 w801 w802 w803 w804 w805 w806 w807 w808 w809 w810 w811 w812 w813 w814 w815 w816 w817 w818 w819 w820 w821 w822 w823 w824 w825 w826 w827 w828 w829 w830 w831 w832 w833 w834 w835 w836 w837 w838 w839 w840 w841 w842 w843 w844 w845 w846 w847 w848 w849 w850 w851 w852 w853 w854 w855 w856 w857 w858 w859 w860 w861 w862 w863 w864 w865 w866 w867 w868 w869 w870 w871 w872 w873 w874 w875 w876 w877 w878 w879 w880 w881 w882 w883 w884 w885 w886 w887 w888 w889 w890 w891 w892 w893 w894 w895 w896 w897 w898 w899 w900 w901 w902 w903 w904 w905 w906 w907 w908 w909 w910 w911 w912 w913 w914 w915 w916 w917 w918 w919 w920 w921 w922 w923 w924 w925 w926 w927 w928 w929 w930 w931 w932 w933 w934 w935 w936 w937 w938 w939 w940 w941 w942 w943 w944 w945 w946 w947 w948 w949 w950 w951 w952 w953 w954 w955 w956 w957 w958 w959 w960 w961 w962 w963 w964 w965 w966 w967 w968 w969 w970 w971 w972 w973 w974 w975 w976 w977 w978 w979 w980 w981 w982 w983 w984 w985 w986 w987 w988 w989 w990 w991 w992 w993 w994 w995 w996 w997 w998 w999 w1000"}
+--- refuse too_many_words
+--- ask
+select n from Note where false and score(body, $w) > 0
+--- params
+{"w": "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w46 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59 w60 w61 w62 w63 w64 w65 w66 w67 w68 w69 w70 w71 w72 w73 w74 w75 w76 w77 w78 w79 w80 w81 w82 w83 w84 w85 w86 w87 w88 w89 w90 w91 w92 w93 w94 w95 w96 w97 w98 w99 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w116 w117 w118 w119 w120 w121 w122 w123 w124 w125 w126 w127 w128 w129 w130 w131 w132 w133 w134 w135 w136 w137 w138 w139 w140 w141 w142 w143 w144 w145 w146 w147 w148 w149 w150 w151 w152 w153 w154 w155 w156 w157 w158 w159 w160 w161 w162 w163 w164 w165 w166 w167 w168 w169 w170 w171 w172 w173 w174 w175 w176 w177 w178 w179 w180 w181 w182 w183 w184 w185 w186 w187 w188 w189 w190 w191 w192 w193 w194 w195 w196 w197 w198 w199 w200 w201 w202 w203 w204 w205 w206 w207 w208 w209 w210 w211 w212 w213 w214 w215 w216 w217 w218 w219 w220 w221 w222 w223 w224 w225 w226 w227 w228 w229 w230 w231 w232 w233 w234 w235 w236 w237 w238 w239 w240 w241 w242 w243 w244 w245 w246 w247 w248 w249 w250 w251 w252 w253 w254 w255 w256 w257 w258 w259 w260 w261 w262 w263 w264 w265 w266 w267 w268 w269 w270 w271 w272 w273 w274 w275 w276 w277 w278 w279 w280 w281 w282 w283 w284 w285 w286 w287 w288 w289 w290 w291 w292 w293 w294 w295 w296 w297 w298 w299 w300 w301 w302 w303 w304 w305 w306 w307 w308 w309 w310 w311 w312 w313 w314 w315 w316 w317 w318 w319 w320 w321 w322 w323 w324 w325 w326 w327 w328 w329 w330 w331 w332 w333 w334 w335 w336 w337 w338 w339 w340 w341 w342 w343 w344 w345 w346 w347 w348 w349 w350 w351 w352 w353 w354 w355 w356 w357 w358 w359 w360 w361 w362 w363 w364 w365 w366 w367 w368 w369 w370 w371 w372 w373 w374 w375 w376 w377 w378 w379 w380 w381 w382 w383 w384 w385 w386 w387 w388 w389 w390 w391 w392 w393 w394 w395 w396 w397 w398 w399 w400 w401 w402 w403 w404 w405 w406 w407 w408 w409 w410 w411 w412 w413 w414 w415 w416 w417 w418 w419 w420 w421 w422 w423 w424 w425 w426 w427 w428 w429 w430 w431 w432 w433 w434 w435 w436 w437 w438 w439 w440 w441 w442 w443 w444 w445 w446 w447 w448 w449 w450 w451 w452 w453 w454 w455 w456 w457 w458 w459 w460 w461 w462 w463 w464 w465 w466 w467 w468 w469 w470 w471 w472 w473 w474 w475 w476 w477 w478 w479 w480 w481 w482 w483 w484 w485 w486 w487 w488 w489 w490 w491 w492 w493 w494 w495 w496 w497 w498 w499 w500 w501 w502 w503 w504 w505 w506 w507 w508 w509 w510 w511 w512 w513 w514 w515 w516 w517 w518 w519 w520 w521 w522 w523 w524 w525 w526 w527 w528 w529 w530 w531 w532 w533 w534 w535 w536 w537 w538 w539 w540 w541 w542 w543 w544 w545 w546 w547 w548 w549 w550 w551 w552 w553 w554 w555 w556 w557 w558 w559 w560 w561 w562 w563 w564 w565 w566 w567 w568 w569 w570 w571 w572 w573 w574 w575 w576 w577 w578 w579 w580 w581 w582 w583 w584 w585 w586 w587 w588 w589 w590 w591 w592 w593 w594 w595 w596 w597 w598 w599 w600 w601 w602 w603 w604 w605 w606 w607 w608 w609 w610 w611 w612 w613 w614 w615 w616 w617 w618 w619 w620 w621 w622 w623 w624 w625 w626 w627 w628 w629 w630 w631 w632 w633 w634 w635 w636 w637 w638 w639 w640 w641 w642 w643 w644 w645 w646 w647 w648 w649 w650 w651 w652 w653 w654 w655 w656 w657 w658 w659 w660 w661 w662 w663 w664 w665 w666 w667 w668 w669 w670 w671 w672 w673 w674 w675 w676 w677 w678 w679 w680 w681 w682 w683 w684 w685 w686 w687 w688 w689 w690 w691 w692 w693 w694 w695 w696 w697 w698 w699 w700 w701 w702 w703 w704 w705 w706 w707 w708 w709 w710 w711 w712 w713 w714 w715 w716 w717 w718 w719 w720 w721 w722 w723 w724 w725 w726 w727 w728 w729 w730 w731 w732 w733 w734 w735 w736 w737 w738 w739 w740 w741 w742 w743 w744 w745 w746 w747 w748 w749 w750 w751 w752 w753 w754 w755 w756 w757 w758 w759 w760 w761 w762 w763 w764 w765 w766 w767 w768 w769 w770 w771 w772 w773 w774 w775 w776 w777 w778 w779 w780 w781 w782 w783 w784 w785 w786 w787 w788 w789 w790 w791 w792 w793 w794 w795 w796 w797 w798 w799 w800 w801 w802 w803 w804 w805 w806 w807 w808 w809 w810 w811 w812 w813 w814 w815 w816 w817 w818 w819 w820 w821 w822 w823 w824 w825 w826 w827 w828 w829 w830 w831 w832 w833 w834 w835 w836 w837 w838 w839 w840 w841 w842 w843 w844 w845 w846 w847 w848 w849 w850 w851 w852 w853 w854 w855 w856 w857 w858 w859 w860 w861 w862 w863 w864 w865 w866 w867 w868 w869 w870 w871 w872 w873 w874 w875 w876 w877 w878 w879 w880 w881 w882 w883 w884 w885 w886 w887 w888 w889 w890 w891 w892 w893 w894 w895 w896 w897 w898 w899 w900 w901 w902 w903 w904 w905 w906 w907 w908 w909 w910 w911 w912 w913 w914 w915 w916 w917 w918 w919 w920 w921 w922 w923 w924 w925 w926 w927 w928 w929 w930 w931 w932 w933 w934 w935 w936 w937 w938 w939 w940 w941 w942 w943 w944 w945 w946 w947 w948 w949 w950 w951 w952 w953 w954 w955 w956 w957 w958 w959 w960 w961 w962 w963 w964 w965 w966 w967 w968 w969 w970 w971 w972 w973 w974 w975 w976 w977 w978 w979 w980 w981 w982 w983 w984 w985 w986 w987 w988 w989 w990 w991 w992 w993 w994 w995 w996 w997 w998-w999"}
+--- refuse too_many_words
