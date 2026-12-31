@@ -65,8 +65,9 @@ priv const MOST_COPIED_BYTES: u64 = 65_536
 /// at, as far as the caller knows, so that no more are copied than that. It's only a guess: `f` can stop sooner, or go on for longer.
 /// `f` has to look at one more entry than it wants to find out whether there is one, because a part can only say that there may be more.
 fn Trees.walk(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, first: u64, looks: u64, f: ([u8], hemolith.pages.Value) -> bool) needs { std.sys.Fs } fails { hemolith.run.ReadError } {
-    let left = looks
-    let more = t.first_part(m, name, spot, from, to, way, std.num.min(first, left))?
+    // At least one, because a part with nothing in it says that there's nothing left.
+    let left = std.num.max(looks, 1)
+    let more = t.first_part(m, name, spot, from, to, way, std.num.clamp(first, 1, left))?
     loop {
         for i in 0..t.part.len() { if !f(t.part.key(i), t.part.value(i)) { return } }
         if !more { return }

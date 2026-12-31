@@ -104,7 +104,7 @@ pub fn PageView.copy_out(p: PageView, at: u64, len: u64, mut out: Vec<u8>) -> bo
     if !p.holds(at, len) { return false }
     if len == 0 { return true }
     let had = out.len()
-    // Every row that's read comes through here, so the bounds are checked and the room is made once, not for every step.
+    // Most rows that are read come through here, so the bounds are checked and the room is made once, not for every step.
     let from = at >> 3
     let shift = (at & 7) << 3
     let words = p.words[from..(at + len + 7) >> 3]

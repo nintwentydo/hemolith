@@ -183,7 +183,8 @@ fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run
     let i = need_index(plan, index)?
     let _ = need_table(plan, target.table)?
     let .Points(points) = plan.indexes[i].job else { fail fault("not_a_reference", index.to_u64()) }
-    if target.number == 0 || target.number > MOST_ROWS || !can_point_at(plan.indexes[i], target.table) { return false }
+    // No row has the number 0, so nothing points at it. It's looked for all the same, or the time would say that a row isn't there.
+    if target.number > MOST_ROWS || !can_point_at(plan.indexes[i], target.table) { return false }
     // Entries for a row that this request deleted stay until it finishes.
     if d.work.is_gone(target.table, target.number) { return false }
     let .Some(first) = first_above(after) else { return false }
@@ -198,9 +199,8 @@ fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run
     let more = false
     let is_bad = false
     let work = d.work
-    // Links are small, so all that can be used are copied at once. Asking twice means finding the place again.
-    let looks = std.num.min(batch.room().saturating_add(1), MOST_COPIED)
-    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, looks, looks) { key, value =>
+    // Links are small, so a part has as many of them as it can. Asking twice means finding the place again.
+    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, MOST_COPIED, batch.room().saturating_add(1)) { key, value =>
         if !is_first && !batch.has_room() { more = true; return false }
         let .Some(number) = last_number(key) else { is_bad = true; return false }
         is_first = false

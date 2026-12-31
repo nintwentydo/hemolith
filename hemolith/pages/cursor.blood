@@ -243,9 +243,38 @@ priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_
         } else if r.back { !r.ends || std.bytes.cmp(near, r.to) == .Less } else { std.bytes.cmp(near, r.from) != .Less }
         if !ok { fail damaged(src.name(at)) }
     }
+    // Whoever carries on from here only has the last key to go by, and nothing else would notice what they miss.
+    if more && got.n > had && got.n >= r.most && !leads_here(src, got.path, got.key(got.n - 1))? { fail damaged(src.name(at)) }
+    if got.has_past && !leads_here(src, got.path, got.past)? { fail damaged(src.name(at)) }
     // Only the first leaf can have nothing in the range and still have more after it.
     if more && got.n > had && got.n < r.most { set_edge(mut got) } else { got.has_edge = false }
     more
+}
+
+/// Whether every branch on the way down to a leaf sends us there for this key too. If not, a damaged page has a key that belongs under
+/// another one. Looking for the keys next to it would start in another leaf, and miss some.
+priv fn leads_here<S: PageReader + std.Copy>(src: Source<S>, path: [Step], key: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    for i in 0u64..path.len() {
+        let step = path[i]
+        let level = (path.len() - i).to_u8()
+        let child: Option<u64> = .None
+        if step.at.page == 0 {
+            if src.draft(step.at) is .Some(p) { child = child_for(p, level, key) }
+        } else {
+            read(src.s, step.at) { p => child = child_for(p, level, key) }?
+        }
+        let .Some(to) = child else { fail damaged(src.name(step.at)) }
+        if to != step.index { return false }
+    }
+    true
+}
+
+@inline
+priv fn child_for<P: Raw>(p: P, level: u8, key: [u8]) -> Option<u64> {
+    let .Some(h) = head_of(p) else { return .None }
+    if h.level != level { return .None }
+    let .Some(spot) = seek(p, h, key) else { return .None }
+    .Some(spot.child())
 }
 
 priv fn set_edge(mut got: Entries) {
@@ -290,6 +319,12 @@ priv fn copy_part<P: Raw>(p: P, r: Range, aim: Aim, mut got: Entries) -> Option<
     if r.ends && (!r.back || aim is .Key) {
         let .Some(spot) = seek(p, h, r.to) else { return .None }
         to = spot.at
+    }
+    // Going backwards, what's after `to` in here was read before, unless it belongs in another leaf and was missed there.
+    got.has_past = r.back && aim is .Key && to < h.count
+    if got.has_past {
+        got.past.clear()
+        if !key_out(p, h, h.count - 1, mut got.past) { return .None }
     }
     if from >= to { return .Some(if r.back { from == 0 } else { to == h.count }) }
     // Only the ones nearest to where the range starts, if there are more than asked for.

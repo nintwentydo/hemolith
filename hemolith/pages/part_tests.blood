@@ -141,6 +141,74 @@ test "leaves that overlap are damage, whichever way they're read" {
     }
 }
 
+/// Numbers in order with gaps between them, `n` of them from `at` on.
+priv fn tens(mut t: std.Tape, mut at: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { at += 2 + t.pick(8); out.push(at.to_u8()) }
+    out
+}
+
+/// Changes one number of a list to another, so that the list is still in order.
+priv fn nudge(mut t: std.Tape, mut keys: Vec<u8>) {
+    let i = t.pick(keys.len())
+    let low: u64 = if i == 0 { 0 } else { keys[i - 1].to_u64() }
+    let high: u64 = if i + 1 == keys.len() { 250 } else { keys[i + 1].to_u64() }
+    if high > low + 1 { keys[i] = (low + 1 + t.pick(high - low - 1)).to_u8() }
+}
+
+test "a damaged tree that's read in parts gives every key in order, or an error" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let (right, wrong) = (0u64, 0u64)
+        for round in 0u64..300 {
+            let at: u64 = 0
+            let leaves = [tens(mut t, mut at, 1 + t.pick(5)) for _ in 0u64..5]
+            // What the branches say each leaf and each half starts with.
+            let left: Vec<u8> = [leaves[0][0], leaves[1][0], leaves[2][0]]
+            let right_side: Vec<u8> = [leaves[3][0], leaves[4][0]]
+            let halves: Vec<u8> = [left[0], right_side[0]]
+            // Every page still makes sense by itself after this. Only pages together don't. Some rounds change nothing.
+            let changes = round % 3
+            for _ in 0..changes {
+                match t.pick(8) { 5 => nudge(mut t, mut left), 6 => nudge(mut t, mut right_side), 7 => nudge(mut t, mut halves), i => nudge(mut t, mut leaves[i]) }
+            }
+            let toy = Toy.new()
+            let refs = [toy.place(20 + i.to_u32(), leaf(5, leaves[i])) for i in 0u64..5]
+            let a = toy.place(30, branch(1, 5, [(left[0], refs[0]), (left[1], refs[1]), (left[2], refs[2])]))
+            let b = toy.place(31, branch(1, 5, [(right_side[0], refs[3]), (right_side[1], refs[4])]))
+            let all: Vec<u8> = []
+            for l in leaves { all.push_bytes(l) }
+            let root = Root { at: toy.place(32, branch(2, 5, [(halves[0], a), (halves[1], b)])), level: 2, entries: all.len() }
+            toy.name_it(33, root)
+            let s = OnShelf { shelf: toy.shelf, file }
+            let got = Entries.new()
+            for way in [Direction.Forwards, .Backwards] {
+                for most in 1u64..=7 {
+                    let found: Vec<u8> = []
+                    let from: Vec<u8> = []
+                    let to: Vec<u8> = [255]
+                    let read = try {
+                        while part(s, root, from, .Some(to), way, most, mut got)? {
+                            if got.len() == 0 { break }
+                            for i in 0u64..got.len() { found.push_bytes(got.key(i)) }
+                            if way == .Forwards { from = [found[found.len() - 1], 0] } else { to = [found[found.len() - 1]] }
+                            got.clear()
+                        }
+                        for i in 0u64..got.len() { found.push_bytes(got.key(i)) }
+                    }
+                    if read is .Err(_) { assert changes > 0; wrong += 1; continue }
+                    if way == .Backwards { found.reverse() }
+                    assert found == all
+                    for i in 1u64..all.len() { assert all[i - 1] < all[i] }
+                    right += 1
+                }
+            }
+        }
+        assert right > 1000 && wrong > 300
+    }
+}
+
 test "a range can start or end just after the longest key there can be" {
     provide { std.sys.MemFs } {
         let file = no_file()?
