@@ -21,7 +21,7 @@ import time
 import traceback
 from pathlib import Path
 
-from real import NOT_CLOSED, TROUBLE, WORKSPACE, Real, Refused, build, uuid7
+from real import NOT_CLOSED, BadEnd, TROUBLE, WORKSPACE, Real, Refused, build, uuid7
 
 problems = []
 
@@ -1226,6 +1226,8 @@ def main():
             before = len(problems)
             try:
                 run(program)
+            except BadEnd as e:
+                check(False, e)
             except Exception:
                 check(False, f"{run.__name__} broke: {traceback.format_exc()[-900:]}")
             if len(problems) == before:
