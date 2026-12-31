@@ -15,9 +15,9 @@
 // get a request refused, and it never makes one do more than twice the work it's allowed. See [[ran_short]].
 //
 // A step after a change can have a second plan, and that can cost more than it saves too. If a request that took one falls short, it starts over
-// without them before anything else. A request that changes nothing has no second plans, but it can have extra shortcuts: taking routes in batches, a
-// quick look that goes on, and dropping rows sooner once there are enough. They go in the same way, all at once. So however many there are, a request never does more than three times the work it's allowed. See
-// [[take_extra]] and [[next_try]].
+// without them before anything else. A request that changes nothing has no second plans, but it can have extra shortcuts: taking routes in
+// batches, a quick look that goes on, and dropping rows sooner once there are enough. They go in the same way, all at once. So however many there
+// are, a request never does more than three times the work it's allowed. See [[take_extra]] and [[next_try]].
 //
 // The same goes for an index that only gives the start of an order, though that takes no turns. It can cost more than it saves too.
 //

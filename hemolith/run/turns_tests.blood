@@ -555,16 +555,19 @@ test "shortcuts: a limit that's enough without the extra ones is enough with the
         let parts: Vec<str> = ["create table Person (n int unique); create table Post (author references Person inverse posts, at int); create index on Post (at desc)"]
         for i in 1..=32u64 { parts.push("insert into Person set id = ${crowd_id(i)}, n = $i") }
         for i in 0..2_048u64 { parts.push("insert into Post set author = ${crowd_id(1)}, at = $i") }
-        // Each of these is better than all before it, and it takes a long look to see that.
         parts.push("create table T (n int, words text)")
-        for i in 0..16u64 { parts.push("insert into T set n = $i, words = '${"a".repeat(20_000)}${"zyxwvutsrqponmlk"[i..i + 1]}'") }
         let store = store_with(std.text.join(parts, "; "))?
         defer MemoryStore.release(move store)
+        // Each of these is better than all before it, and it takes a long look to see that. So dropping rows sooner costs more here.
+        for ten in 0..5u64 {
+            let rows = ["insert into T set n = $i, words = '${"a".repeat(20_000)}${99 - i}'" for i in ten * 10..ten * 10 + 10]
+            assert say(store, std.text.join(rows, "; "), Params.new(), anything) == "changed 10 "
+        }
         let by_one = "select at from Post where author.n = 1 order by at desc, id limit 3"
         assert went(store, watch, by_one, .Both, PLENTY)?.took_extra
         let looked = compare_limits(store, watch, by_one, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })?
         let (dropped, held) = (0u64, 0u64)
-        for text in ["select n from T order by words limit 1", "select n, words from T order by words limit 2", "select n from T order by words, n desc limit 3"] {
+        for text in ["select n from T order by words limit 1", "select n, words from T order by words limit 8", "select n from T order by words, n desc limit 12"] {
             assert went(store, watch, text, .Both, PLENTY)?.took_extra
             dropped += compare_limits(store, watch, text, 1_000_000, "work_limit", { work => Limits { work, ..PLENTY } })?
             held += compare_limits(store, watch, text, 16_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })?
