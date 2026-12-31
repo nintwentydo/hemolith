@@ -46,7 +46,7 @@ fn check_reply(m: Here, mut w: hemolith.store.Write, r: hemolith.run.SavedReply,
     match look_earlier(m, mut w, r.write, now)? {
         .New => {},
         .Same(_) | .Different => fail refused("write_id_used", 0),
-        .Expired => fail refused("write_id_expired", 0),
+        .Expired => fail .WriteExpired,
     }
 }
 

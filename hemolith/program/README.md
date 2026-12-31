@@ -227,7 +227,7 @@ rm -r ~/hemolith-trial
 | `hemolith setup FOLDER NAME` | Makes the folder, if there isn't one, and an admin. Shows the password once. |
 | `hemolith create-database FOLDER NAME` | Makes an empty database |
 | `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
-| `hemolith databases FOLDER` | Lists the databases, and says why if one can't be used |
+| `hemolith databases FOLDER` | Lists the databases. If one can't be used, it says why and ends with 1 |
 | `hemolith check FOLDER [NAME]` | Looks for damage in the files of every database, or of one |
 | `hemolith export FOLDER NAME EXPORT` | Writes a whole database to a new folder called `EXPORT`, and checks the files |
 | `hemolith quick-check EXPORT` | Looks for damage in an export, or in a file of users |

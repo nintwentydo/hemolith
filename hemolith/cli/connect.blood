@@ -8,15 +8,24 @@ priv const MAX_PASSWORD_FILE: u64 = MAX_PASSWORD_BYTES + 2
 /// Other people's permission to read a file, in its mode.
 priv const OTHERS_CAN_READ: u16 = 0o044
 
-/// Everything a client needs. This is where a missing name or password is noticed.
-priv fn connect(c: Connection) -> hemolith.client.Client
+/// Everything that a client for queries needs.
+priv fn connect_for_queries(c: Connection) -> hemolith.client.Client
     needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random } fails { Usage } {
-    let .Some(user) = c.user else { fail usage("Say who you are, with --user NAME or HEMOLITH_USER.") }
-    let .Some(database) = c.database else { fail usage("Say which database, with --database NAME or HEMOLITH_DATABASE.") }
+    if c.login.user is .None { fail usage(NO_USER) }
+    if c.database is .None { fail usage("Say which database, with --database NAME or HEMOLITH_DATABASE.") }
+    connect(c.login, c.database)?
+}
+
+priv const NO_USER: str = "Say who you are, with --user NAME or HEMOLITH_USER."
+
+/// This is where a missing name or password is noticed.
+priv fn connect(c: Login, database: Option<str>) -> hemolith.client.Client
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random } fails { Usage } {
+    let .Some(user) = c.user else { fail usage(NO_USER) }
     let (address, port) = read_server(c.server)?
     let password = find_password(c, user)?
     let settings = hemolith.client.Settings {
-        user: user.clone(), password: hemolith.client.Password.new(password), database: database.clone(),
+        user: user.clone(), password: hemolith.client.Password.new(password), database: database.clone() ?? "",
         address, port, allow_unprotected: c.allow_unprotected,
     }
     hemolith.client.Client.new(settings) catch { e => fail refused_settings(e) }
@@ -55,39 +64,44 @@ priv fn read_server(text: str) -> (str, u16) fails { Usage } {
 }
 
 /// From the file, then the variable, then whoever is at the terminal.
-priv fn find_password(c: Connection, user: str) -> str
+priv fn find_password(c: Login, user: str) -> str
     needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs } fails { Usage } {
-    if c.password_file is .Some(path) { return read_password_file(path)? }
+    if c.password_file is .Some(path) { return read_password_file("--password-file", path)? }
     if std.sys.Env.var("HEMOLITH_PASSWORD") is .Some(password) { return password }
     if !std.sys.Stdio.is_tty(0) {
         fail usage("There's no password. Use --password-file PATH, or set HEMOLITH_PASSWORD. It can only ask for one when it's run from a terminal.")
     }
-    let typed = std.sys.Tty.prompt_no_echo("Password for ${escaped(user)}: ", MAX_PASSWORD_BYTES) catch { _ => fail usage("No password was typed.") }
+    ask_password("Password for ${escaped(user)}: ")?
+}
+
+/// Asks for a password at the terminal, and hides what's typed.
+priv fn ask_password(prompt: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Usage } {
+    let typed = std.sys.Tty.prompt_no_echo(prompt, MAX_PASSWORD_BYTES) catch { _ => fail usage("No password was typed.") }
     let password = typed.to_str() catch { _ => fail usage("The password isn't valid UTF-8.") }
     typed.clear()
     password
 }
 
 /// The path isn't in any message, in case it's a password that was put there by mistake.
-priv fn read_password_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
-    let bytes = read_own_file(path) catch { e => fail usage("The file in --password-file can't be read: ${e.kind.message()}.") }
-    if bytes.len() > MAX_PASSWORD_FILE { fail usage("The file in --password-file is too long to be a password.") }
-    let text = bytes.to_str() catch { _ => fail usage("The file in --password-file isn't valid UTF-8.") }
+priv fn read_password_file(option: str, path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
+    let bytes = read_own_file(option, path) catch { e => fail usage("The file in $option can't be read: ${e.kind.message()}.") }
+    if bytes.len() > MAX_PASSWORD_FILE { fail usage("The file in $option is too long to be a password.") }
+    let text = bytes.to_str() catch { _ => fail usage("The file in $option isn't valid UTF-8.") }
     bytes.clear()
     // Only the line ending that an editor adds. A space at the end could be part of the password.
     let password = if text.ends_with("\r\n") { text[0..text.len() - 2] } else if text.ends_with("\n") { text[0..text.len() - 1] } else { text[0..text.len()] }
-    if password.is_empty() { fail usage("The file in --password-file is empty.") }
+    if password.is_empty() { fail usage("The file in $option is empty.") }
     password.clone()
 }
 
 /// Reads a file, up to just past the longest one that could be right, and warns if other people can read it too. It looks at
 /// the file it has open, so a link can't hide what's at its other end.
-priv fn read_own_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn read_own_file(option: str, path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close(move fd) ?? ()
     let found = std.sys.Fs.stat_fd(fd)?
     if found.kind is .File && (found.mode & OTHERS_CAN_READ) != 0 {
-        say("Warning: other people on this machine can read your password file. To stop that, run chmod 600 on it.")
+        say("Warning: other people on this machine can read the file in $option. To stop that, run chmod 600 on it.")
     }
     let bytes = std.bytes.Bytes.with_capacity(256)
     while bytes.len() <= MAX_PASSWORD_FILE && std.sys.Fs.read_some(fd, mut bytes)? > 0 {}

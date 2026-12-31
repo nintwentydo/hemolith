@@ -89,8 +89,9 @@ priv fn nobody_knows(folder: str, name: str, what: str) -> str {
     "Nobody knows whether '$name' was $what, because the disk failed while that was being saved. Check the disk, then look at the list: hemolith databases $folder"
 }
 
-/// While it's serving, the server's log does this.
+/// While it's serving, the server's log does this. There's no next time here, so it says everything that happened.
 priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.Stdio } {
+    for text in e.last_notes() { std.sys.Stdio.eprintln(text) }
     if e.trouble() is .Some(text) { std.sys.Stdio.eprintln(text) }
 }
 
@@ -128,11 +129,15 @@ priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.s
 priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let e = open_folder(folder, hemolith.engine.Options {})?
     defer e.close()
-    for d in e.databases() {
+    let (all, unusable) = (e.databases(), 0u64)
+    for d in all {
+        if d.1.is_some() { unusable += 1 }
         let name = on_one_line(d.0)
         let line = match d.1 { .None => "$name\n", .Some(why) => "$name\tcan't be used: $why\n" }
         std.sys.Stdio.write_out(line) catch { _ => fail Failed { text: "Can't write the list." } }
     }
+    // A script that makes copies only looks at how this ends.
+    if unusable > 0 { fail Failed { text: "$unusable of the ${all.len()} databases can't be used. The list says why." } }
 }
 
 /// A name can have a line break in it, and then it would look like two.
@@ -216,6 +221,9 @@ priv fn serve(folder: str)
         kept.release(1)
         std.tasks.Task.join_ok(move watcher)
     }
+    // The log told the rest while the server ran. These are from its last moment.
+    let last = shared.with { e => e.last_notes() }
+    if !last.is_empty() { hemolith.server.say_last(std.text.join(last, "\n")) }
     close_all(move shared, until)
     // Only now. Without this, a second signal would end the program while a database closes.
     ready.close()

@@ -385,6 +385,30 @@ test "a frame that was used again since it was checked has to be checked again" 
     assert look_after_the_check(.LeaveNewer)? == .Mixed
 }
 
+test "a frame that the check has just found in use isn't tried next" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let c = Cache.new(small(4, 1))?
+        defer Cache.close(move c)
+        let seat = c.open_seat()?
+        defer Seat.close(move seat)
+        let _ = c.put(at(1, 1), page_words(1, 1)?.as_view())?
+        // Its page is forgotten once the check has begun, so it's newer than the frames that the check can call unused.
+        let (began, seats) = c.locked { mut b => (b.retirements, b.ever_open) }
+        let hold = c.grab(seat.n, pack(at(1, 1)))
+        c.forget(1)
+        let in_use = c.in_use(seats)
+        let next = c.locked { mut b => c.make_vacant(mut b, in_use, began); c.claim_with(mut b, began, true) }
+        assert hold.frame != NONE && in_use.len == 1
+        assert next.frame != NONE && next.frame != hold.frame
+        c.let_go(seat.n, hold)
+        c.locked { mut b => b.place(next.frame, .Vacant) }
+        assert audit(c) == ""
+    }
+}
+
 test "looks open on every retired frame don't stop a put while there's an unused frame" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/data", Vec.new<u8>())?

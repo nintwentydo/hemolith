@@ -2,7 +2,7 @@
 
 import json
 
-from runner import WENT_BACK
+from runner import BELOW, GONE, WENT_BACK
 
 DAY = 86_400_000
 STORIES = {}
@@ -494,6 +494,34 @@ def a_clock_that_goes_back_past_a_write():
         events += [["clock", {"ms": -back}]] + again + request(key="k4", print=1) + request(key=f"nor{i}", print=1, at=9 * DAY) + [["reopen"]] + again
         events += [["clock", {"ms": back}]]
     return events + request(put("r3", "A", n="3"), key="k6", print=1)
+
+
+@story(BELOW, needs="expiry")
+def a_new_id_below_one_that_went():
+    """The write could have run and lost its reply. Hearing that its ID is no good would say that it never did."""
+    hour = DAY // 24
+    events = restructure(table("A", field("n", "int"))) + request(key="went", print=1, at=10 * hour)
+    # The next write clears that reply away. Then the clock goes back to more than a day before both IDs.
+    events += [["clock", {"ms": 35 * hour}]] + request(key="later", print=1) + request(key="went", print=1) + [["clock", {"ms": -75 * hour}]]
+    return events + request(key="below", print=1, at=49 * hour) + [["reopen"]] + request(key="below", print=1) + request(key="lower", print=1, at=48 * hour)
+
+
+@story(GONE, needs="expiry")
+def a_reply_that_went_doesnt_come_back():
+    """The clock can go back to when the reply was still there."""
+    hour = DAY // 24
+    events = restructure(table("A", field("n", "int"))) + request(put("r1", "A", n="1"), key="went", print=1, at=hour)
+    # The next write clears that reply away.
+    events += [["clock", {"ms": 30 * hour}]] + request(key="later", print=1) + request(key="went", print=1) + [["clock", {"ms": -25 * hour}]]
+    return events + request(key="went", print=1) + request(key="went", print=2)
+
+
+@story("write ID: expired", needs="expiry")
+def a_new_id_that_hears_about_a_higher_one():
+    """One that was never saved can hear that it's too old, because a reply with a higher ID has gone. Then so does every lower one."""
+    hour = DAY // 24
+    events = restructure(table("A", field("n", "int"))) + request(key="went", print=1, at=10 * hour) + [["clock", {"ms": 35 * hour}]]
+    return events + request(key="lower", print=1, at=-26 * hour) + [["clock", {"ms": -75 * hour}]] + request(key="lowest", print=1, at=48 * hour)
 
 
 @story("a row that takes several pages")
