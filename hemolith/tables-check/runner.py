@@ -36,6 +36,7 @@ INSIDE = {"insert", "update", "delete", "restructure", "look", "finish", "undo",
 CUT = "cut short"
 # The clock can go back to more than a day before a write that was saved, and then that write comes again.
 WENT_BACK = ("a saved write came again on a clock that went back past it", "a write whose reply had gone came again on a clock that went back past it")
+BELOW = "a write that was never seen came from far ahead, with an ID below one whose reply had gone"
 
 
 class Wrong(Exception):
@@ -63,6 +64,7 @@ class Runner:
         self.ids = {}               # label: ID, from the first time anything mentions it
         self.keys = {}              # label: a write's ID
         self.replies = {}           # a write's ID: its fingerprint and what it was told
+        self.floor = ""             # the highest write ID that's known to have lost its reply
         self.made = {}              # table number: IDs that Hemolith made, undone ones too
         self.last_made = self.last_kept = ""
         self.clock = self.latest = START
@@ -207,6 +209,10 @@ class Runner:
         self.counts["write ID: " + got] += 1
         if id in self.replies and self.is_far_ahead(id):
             self.counts[WENT_BACK[got == "expired"]] += 1
+        self.counts[BELOW] += id not in self.replies and id <= self.floor and self.is_far_ahead(id)
+        if got == "expired" and (id in self.replies or id_ms(id) >= self.clock - DAY):
+            # The time in this ID is no reason to say so. So a reply has gone, either its own or one with a higher ID.
+            self.floor = max(self.floor, id)
         self.counts["a write was told again after opening again"] += got == "same" and self.replies[id][2] < self.counts["opened again"]
         return got
 
@@ -219,6 +225,10 @@ class Runner:
         if uuid.UUID(id).version != 7:
             return {"bad_write_id"}
         time, expiry, is_saved = id_ms(id), self.layer["expiry"], id in self.replies
+        if id <= self.floor and (not is_saved or expiry == "made"):
+            # Nobody can tell whether that write ran, wherever the clock is. Layers clear a few replies at a time, so this only counts
+            # the ones that a write has heard about. A layer that goes by when it saved a reply can still have one below those.
+            return {"expired"}
         right = {"new"}
         if is_saved:
             right = {"same" if self.replies[id][0] == print else "different"}
