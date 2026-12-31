@@ -116,7 +116,7 @@ priv fn open_or_set_up(folder: str) -> hemolith.engine.Engine needs { std.sys.Fs
     open_here(folder)?
 }
 
-/// Whether a folder has anything in it, apart from the lock that trying to open it leaves there.
+/// Whether a folder has anything in it, apart from the lock that's left there when setting up a server is stopped right at the start.
 priv fn is_in_use(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let there = std.sys.Fs.list(folder) catch { e => { if e.kind == .NotFound { return false }; fail e } }
     for f in there { if f.name != "lock" { return true } }
