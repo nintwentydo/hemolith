@@ -15,6 +15,7 @@ import signal
 import string
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -151,9 +152,10 @@ class Server:
     # Three queries that `Given` has too, in Hemolith's own language.
     write, drop_old, make_old = "add 1", "drop Old", "table Old"
 
-    def __init__(self, program, users=("ann",), before=(), **settings):
+    def __init__(self, program, users=("ann",), before=(), piped=False, **settings):
+        """With `piped`, its log goes into a pipe, as it does under a service manager or in a container."""
         self.program, self.names, self.before = Path(program).resolve(), list(users), list(before)
-        self.settings = settings
+        self.settings, self.piped = settings, piped
         self.stopped = False
 
     def __enter__(self):
@@ -178,15 +180,30 @@ class Server:
         command = [*self.before, str(self.program), "serve", str(self.folder / "users"), "port=0"]
         command += [f"{k}={v}" for k, v in self.settings.items()]
         with open(self.log_path, "wb") as log:
-            self.process = subprocess.Popen(command, stdout=log, stderr=log)
+            self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.PIPE if self.piped else log)
+        if self.piped:
+            self.copying = threading.Thread(target=self.copy_log, args=(self.process.stderr,), daemon=True)
+            self.copying.start()
         self.port = self.wait_for_port()
         self.address = ("127.0.0.1", self.port)
+
+    def copy_log(self, pipe):
+        with pipe, open(self.log_path, "ab", buffering=0) as log:
+            while piece := os.read(pipe.fileno(), 65536):
+                log.write(piece)
 
     def crash(self):
         """Kills it with no warning, and starts it again with whatever it had saved."""
         self.process.kill()
-        self.process.wait()
+        self.ended()
         self.start()
+
+    def ended(self, timeout=None):
+        """Waits until it has ended and all of its log is there, and gives back its exit code."""
+        code = self.process.wait(timeout)
+        if self.piped:
+            self.copying.join()
+        return code
 
     def wait_for_port(self):
         until = time.monotonic() + 60
@@ -224,6 +241,9 @@ class Server:
         status = Path(f"/proc/{self.process.pid}/status").read_text()
         return int(re.search(line + r":\s+(\d+) kB", status)[1]) * 1024
 
+    def open_files(self):
+        return len(os.listdir(f"/proc/{self.process.pid}/fd"))
+
     def longest_file_table(self):
         """How many open files Linux has made room for. It never gets smaller."""
         status = Path(f"/proc/{self.process.pid}/status").read_text()
@@ -243,7 +263,7 @@ class Server:
         started = time.monotonic()
         self.stopped = True
         self.process.send_signal(how)
-        code = self.process.wait(timeout)
+        code = self.ended(timeout)
         took = time.monotonic() - started
         # Upkeep always runs on one thread, one at a time, and once more after the last request has ended.
         saw = self.folder / "users.upkeep"
@@ -259,7 +279,7 @@ class Server:
         process = getattr(self, "process", None)
         if process and process.poll() is None:
             process.kill()
-            process.wait()
+            self.ended()
         shutil.rmtree(self.folder, ignore_errors=True)
 
 
