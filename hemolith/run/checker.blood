@@ -78,9 +78,8 @@ priv struct Copied { priv from: u32, priv how: Making, priv constant: u32 }
 @derive(Copy, Eq)
 priv enum Making { Param, Json, Bytes }
 
-/// `cleared` is the plans of the tables that could have a reference cleared: places in `Plan.tables`. `leaves_links` is
-/// [[DeleteStep.leaves_links]].
-priv struct Reached { priv table: u32, priv cleared: Vec<u32>, priv leaves_links: bool }
+/// `cleared` is the plans of the tables that could have a reference cleared: places in `Plan.tables`.
+priv struct Reached { priv table: u32, priv cleared: Vec<u32> }
 
 /// A field that can point at the rows of table `to`.
 @derive(Copy)

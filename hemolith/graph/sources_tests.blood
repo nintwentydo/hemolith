@@ -78,6 +78,36 @@ priv fn error_of(fault: Fault, at: u64) -> Error {
     }
 }
 
+test "adding links all at once is the same as adding them one by one" {
+    let last = std.u64.MAX
+    let lists: Vec<Vec<u64>> = [[], [5], [5, 6, 9], [5, 5], [6, 5], [4, 7], [5, last], [last], [5, last, last], [last, 5], [5, 6, 7, 8, 9]]
+    let refused: u64 = 0
+    for weighted in [false, true] {
+        for full in [0u64, 2, 4, 5, 9] {
+            for least in [0u64, 5] {
+                for links in lists {
+                    let rows = [link / 2 + 100 for link in links]
+                    let (one, all) = (new_link_batch(weighted), new_link_batch(weighted))
+                    one.full = full
+                    one.least = least
+                    all.full = full
+                    all.least = least
+                    for i in 0..links.len() { one.add(links[i], rows[i]) }
+                    all.add_all(links, rows)
+                    assert all.fault == one.fault
+                    if one.fault.is_some() { refused += 1; continue }
+                    assert all.links == one.links && all.rows == one.rows && all.least == one.least && all.full == one.full
+                }
+            }
+        }
+    }
+    assert refused > 100 && refused < 200
+    let short = new_link_batch(false)
+    short.full = 9
+    short.add_all([1, 2], [7])
+    assert short.fault == .Some(.BrokenSource)
+}
+
 test "a source that goes wrong is an error, and never a short answer" {
     let faults: [Fault; 9] = [.Repeats, .Backwards, .ForgetsPlace, .EmptyMore, .Overfills, .CannotRead, .BelowZero, .NoCost, .ForgetsCost]
     for two_way in [false, true] {

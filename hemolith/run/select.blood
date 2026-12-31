@@ -17,6 +17,7 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
         let result = try select_once(p, mut r, s, most_rows)
         if !another_turn(p, mut r, mut turns, result.is_err()) { return result? }
         r.adders.clear()
+        r.counts.clear()
         empty_held(mut r.keys)
     }
     fail wrong_kind(mut r)
@@ -38,6 +39,8 @@ priv fn select_once(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Kee
         if leading > 0 && s.lazy { expect(p, mut r, s.body, k.most.saturating_add(1)) }
         may_give_up(p, mut r, s.body)
     }
+    // A group that comes too late can still refuse the request in `having`.
+    let by_count: Option<bool> = if s.gathers && (s.having is .None || s.safe_having) { sorts_by_count(p, r, s) } else { .None }
     let seen = new_seen()
     let refused: Phase = .Neither
     let why: Option<Error> = .None
@@ -52,13 +55,8 @@ priv fn select_once(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Kee
             r.group = turn
             turn += 1
             check_time(mut r, 1)?
-            if s.having is .Some(wish) {
-                match eval(p, mut r, wish)? {
-                    .Bool(true) => {},
-                    .Bool(false) | .Missing => continue,
-                    _ => fail wrong_kind(mut r),
-                }
-            }
+            if count_too_far(k, r, by_count) { continue }
+            if !is_group_wanted(p, mut r, s)? { continue }
         } else if !next(p, mut r, s.body)? {
             if !gave_up(r, s.body) { break }
             // The index was no help, so it looks at every row instead, and sorts them.
@@ -124,6 +122,16 @@ priv fn select_once(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Kee
     if rows.len() > k.most { rows.truncate(k.most) }
     if rows.len() > s.offset && rows.len() - s.offset > most_rows { fail too_many_rows(mut r, most_rows) }
     (k, rows)
+}
+
+/// Whether `having` keeps the group.
+priv fn is_group_wanted(p: Plan, mut r: Runner, s: ReadStep) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    let .Some(wish) = s.having else { return true }
+    match eval(p, mut r, wish)? {
+        .Bool(true) => true,
+        .Bool(false) | .Missing => false,
+        _ => fail wrong_kind(mut r),
+    }
 }
 
 @cold
@@ -242,6 +250,7 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
     let why: Option<Error> = .None
     let row: Vec<Cell> = []
     start(p, mut r, s.body)?
+    if end_counted(p, r, s) is .Some(part) { if tally_routes(p, mut r, s, part)? is .Some(groups) { return groups } }
     while next(p, mut r, s.body)? {
         if why.is_some() { continue }
         let group: u64 = 0

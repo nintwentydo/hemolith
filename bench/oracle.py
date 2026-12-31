@@ -423,9 +423,9 @@ def totals(csv_dir):
 
 
 def after(csv_dir, pool_dir, ledger_path, changes=False):
-    """What the totals must be once every write in the ledger has happened, and no other.
+    """What the totals must be once every write in the ledger has happened, and no other. Also what's left of each product, and the marks of the new lines.
 
-    With changes, the answer is what the driver's quicker `changes` command reports.
+    With changes, the totals are what the driver's quicker `changes` command reports.
     """
     with open(os.path.join(pool_dir, "totals.json")) as f:
         t = json.load(f)
@@ -465,6 +465,9 @@ def after(csv_dir, pool_dir, ledger_path, changes=False):
     if changes:
         t = {k: v for k, v in t.items() if k in ("orders", "order_lines", "stock") or k.startswith(("orders ", "order_ids "))}
         t |= {"new_" + k: ledger[k] for k in sums}
+    taken = ledger["taken"] or {}
+    t |= {"stock of " + text(row[0]): int(row[5]) - taken.get(text(row[0]), 0) for row in rows(csv_dir, "products")}
+    t["line_marks"] = ledger["line_marks"]
     return dict(sorted(t.items()))
 
 

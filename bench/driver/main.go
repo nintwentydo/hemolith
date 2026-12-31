@@ -21,7 +21,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: driver spec|gen|wait|load|totals|changes|settings|ask|rules|commits|time|readback|stub [flags]")
+		fmt.Fprintln(os.Stderr, "usage: driver spec|gen|wait|load|totals|changes|rows|settings|ask|rules|commits|time|readback|stub [flags]")
 		os.Exit(2)
 	}
 	debug.SetGCPercent(400)
@@ -159,6 +159,12 @@ func run(command string, args []string) error {
 			return err
 		}
 		return printJSON(t)
+	case "rows":
+		r, err := rowsOf(ctx, d)
+		if err != nil {
+			return err
+		}
+		return printJSON(r)
 	case "settings":
 		s, err := d.Settings(ctx)
 		if err != nil {
@@ -262,13 +268,13 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 	if _, err := b.connect(ctx, max(settlers, slices.Max(counts))); err != nil {
 		return err
 	}
-	settling, stops := map[string][]Stretch{}, map[string][]Stop{}
+	warmed := map[string]*settled{}
 	var mem runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&mem) // the questions and answers are nearly all of this
 	for _, w := range workloads {
 		var err error
-		if settling[w], stops[w], err = b.settle(ctx, w, settlers, secs(settleFor)); err != nil {
+		if warmed[w], err = b.settle(ctx, w, settlers, secs(settleFor)); err != nil {
 			return fmt.Errorf("settling %s: %w", w, err)
 		}
 	}
@@ -304,7 +310,8 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 			if err != nil {
 				return fmt.Errorf("%s with %d clients: %w", w, n, err)
 			}
-			m.Settling, m.SettlingStops, m.PoolBytes, m.Flush = settling[w], stops[w], int64(mem.HeapAlloc), flush
+			m.Settling, m.SettlingStops, m.PoolBytes, m.Flush = warmed[w].stretches, warmed[w].stops, int64(mem.HeapAlloc), flush
+			m.Warming.merge(warmed[w].warming)
 			results = append(results, m)
 			fmt.Printf("RESULT %s %d clients: %.0f/s, p50 %.0f us, p99 %.0f us, wrong %d, errors %d\n", w, n, median(m.Repeats), m.P50, m.P99, m.Wrong, m.Errors)
 			if m.StoppedEarly {
@@ -611,6 +618,7 @@ func askPool[R interface{ question(string) []any }](cs []Client, rows []R, out, 
 			wg.Go(func() {
 				for j := int(next.Add(1)) - 1; j < len(block); j = int(next.Add(1)) - 1 {
 					a, bad, err := ask(c, block[j])
+					bad, err = orWrong(bad, err)
 					heard.came()
 					if err != nil || bad != "" { // with an error there's no answer that could be wrong
 						mu.Lock()
