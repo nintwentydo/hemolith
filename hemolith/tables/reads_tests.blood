@@ -145,6 +145,9 @@ test "reads: no more is copied out of a tree than the rows or numbers that a bat
                 numbers.reset(most)
                 provide { Tables.Stored(m) } { assert hemolith.run.Rows.range(t.indexes[0].number, everything(), backwards, mut place, mut numbers)? == (most < PAST_A_PART) }
                 assert numbers.len() == std.num.min(most, PAST_A_PART) && last_copied(m) == after_two
+                rows.reset(most, 10_000_000)
+                provide { Tables.Stored(m) } { assert hemolith.run.Rows.in_order(c, hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }, backwards, mut rows)? == (most < PAST_A_PART) }
+                assert rows.len() == std.num.min(most, PAST_A_PART) && last_copied(m) == after_two
             }
         }
     }
