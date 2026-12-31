@@ -10,7 +10,8 @@
 /// ```
 ///
 /// `--no-shortcuts` makes every request look at every row and follow every route. The answers have to be
-/// the same. `--wary` makes them give up on every shortcut as soon as they can, and that can't change an answer either.
+/// the same. `--wary` makes them give up on every shortcut as soon as they can, and `--stubborn` makes them stick to every one. Neither can
+/// change an answer either.
 ///
 /// | File | What it has |
 /// | --- | --- |
@@ -33,8 +34,9 @@ pub fn main() -> u8 {
             match arg {
                 "--no-shortcuts" => shortcuts = .None,
                 "--wary" => shortcuts = .Wary,
+                "--stubborn" => shortcuts = .Stubborn,
                 _ => {
-                    std.sys.Stdio.eprintln("The only options are --no-shortcuts and --wary, and this isn't either: $arg")
+                    std.sys.Stdio.eprintln("The only options are --no-shortcuts, --wary and --stubborn, and this isn't one of them: $arg")
                     return 2
                 },
             }
@@ -49,7 +51,7 @@ pub fn main() -> u8 {
 
 /// Which shortcuts a request may take.
 @derive(Copy, Eq)
-priv enum Shortcuts { All, None, Wary }
+priv enum Shortcuts { All, None, Wary, Stubborn }
 
 /// Why the program itself can't go on. A refusal isn't one of these.
 priv enum Trouble { Pipe(std.sys.IoError), LineTooLong, Store(hemolith.run.ReadError) }
@@ -177,9 +179,11 @@ priv fn ask(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, 
     let request = hemolith.query.parse(text) catch { e => fail unreadable(e) }
     if !(shortcuts is .All) {
         update(store, mut known)?
-        let ready = if shortcuts is .Wary {
-            hemolith.run.check_warily(request, text, known, params, now(), hemolith.run.anything) catch { e => fail refused(e) }
-        } else { hemolith.run.check_plainly(request, text, known, params, now(), hemolith.run.anything) catch { e => fail refused(e) } }
+        let ready = match shortcuts {
+            .Wary => hemolith.run.check_warily(request, text, known, params, now(), hemolith.run.anything) catch { e => fail refused(e) },
+            .Stubborn => hemolith.run.check_stubbornly(request, text, known, params, now(), hemolith.run.anything) catch { e => fail refused(e) },
+            _ => hemolith.run.check_plainly(request, text, known, params, now(), hemolith.run.anything) catch { e => fail refused(e) },
+        }
         return ask_directly(store, ready)?
     }
     let question = hemolith.run.Question { request, text, params, now: now(), limits: LIMITS }

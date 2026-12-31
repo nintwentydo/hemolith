@@ -50,8 +50,8 @@ If you want to keep the check apart from the run, use `check`, then `read` or `c
 - **A plan never changes an answer.** `check_plainly` makes a request that looks at
   every row and takes no shortcuts. Its answers are the same, in the same order
   wherever the request asks for one. Without `order by`, rows can come in any order.
-  `check_warily` takes the shortcuts, but gives each one up as soon as it can. Both are
-  for tests.
+  `check_warily` takes the shortcuts, but gives each one up as soon as it can, and
+  `check_stubbornly` sticks to every one. All three are for tests.
 - **`error.code()` never changes.** The message can.
 
 ## Shortcuts
@@ -72,7 +72,7 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
 - **A walk of up to three steps** (`where hops <= 3`) never takes a fourth.
 
 Each one only chooses which rows to read. Every condition is still checked on every row,
-so a shortcut can find a row too many without harm, but never one too few. Three rules
+so a shortcut can find a row too many without harm, but never one too few. Four rules
 are easy to break:
 
 - **A row past the limit can still refuse the request**, by dividing by zero for

@@ -91,7 +91,9 @@ priv fn shared_links(mut r: Runner, n: u32, index: u32, table: u32, kept: u64, a
         if r.states[i].near.more && r.states[i].near.others.len() < most { read_near(mut r, n, index, table)? }
         if !r.states[i].near.more {
             pay_for(mut r, 1)?
-            return .Some(times_in(r.states[i].near.others, away))
+            let times = times_in(r.states[i].near.others, away)
+            pay_for_bytes(mut r, times.saturating_mul(8))?
+            return .Some(times)
         }
         r.states[i].numbers.reset(room)
         let more = Rows.links(index, RowAt { table, number: away }, after, mut r.states[i].numbers) catch { e => fail read_failed(mut r, e) }

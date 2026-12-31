@@ -311,18 +311,16 @@ priv fn row_number(mut r: Runner, to: hemolith.value.RowRef) -> Option<u64> need
 /// The rows that point at one row. Without shortcuts, or if that row has gone, it looks at all of them.
 ///
 /// If this login can't read that row's table, it mustn't learn whether the row is there from how much work this
-/// takes. So the work is the same either way.
+/// takes, or how long. So it does the same either way.
 priv fn start_links(mut r: Runner, n: u32, to: hemolith.value.RowRef, index: u32, table: u32, instead: Coming) needs { Rows, std.sys.Clock } fails { Stop } {
     let look = r.shortcuts && !(r.changed && has_number(r.unseen, to.table))
     let number: Option<u64> = if look { row_number(mut r, to)? } else { .None }
-    if number is .Some(row) {
-        aim(mut r.states[n.to_u64()], .Links, index, RowAt { table: to.table, number: row })
-    } else if !r.shortcuts || r.changed {
+    if number is .None && (!r.shortcuts || r.changed) {
         // A row that's gone can only have anything pointing at it part way through a request.
         reset(mut r, n, table, instead)
     } else {
-        // What it costs to find that nothing points at a row that's there.
-        pay_for(mut r, 1)?
+        // No row has the number 0, so nothing points at it. Looking for that costs as much as for any other.
+        aim(mut r.states[n.to_u64()], .Links, index, RowAt { table: to.table, number: number ?? 0 })
     }
 }
 

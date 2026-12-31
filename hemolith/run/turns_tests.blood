@@ -1,0 +1,188 @@
+/// Turns: that one can be lost at any point and leave nothing behind, and that the request only pays for what the plain way did.
+namespace hemolith.run
+
+/// One person wrote 24 posts, each with a lower score than the one before, so keeping the lowest few takes sorting them out more than once.
+/// Some of the text is long enough to cost work by itself.
+priv const TURNS_SETUP: str = "
+    create table Town (name text unique, note text);
+    create table Person (name text unique, town references Town inverse people, n int);
+    create table Post (author references Person inverse posts, at int, score int, body text);
+    create index on Post (at desc);
+    create table Link (a references Person, b references Person, between a and b inverse friends)"
+
+priv fn turns_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let parts: Vec<str> = [TURNS_SETUP.clone()]
+    for i in 0..5u64 { parts.push("insert into Town set id = ${crowd_id(1 + i)}, name = 't$i', note = '${"$i".repeat(if i == 2 { 3_000 } else { 5 })}'") }
+    for i in 0..15u64 { parts.push("insert into Person set id = ${crowd_id(10 + i)}, name = 'p$i', town = ${crowd_id(1 + i % 5)}, n = $i") }
+    for i in 0..60u64 {
+        let author = if i % 5 < 2 { 3 } else { i % 15 }
+        parts.push("insert into Post set id = ${crowd_id(100 + i)}, author = ${crowd_id(10 + author)}, at = ${i * 7 % 60}, score = ${60 - i}, body = '${"${i % 10}".repeat(if i % 4 == 0 { 1_500 } else { 3 })}'")
+    }
+    for i in 0..20u64 { parts.push("insert into Link set a = ${crowd_id(10 + i % 15)}, b = ${crowd_id(10 + i * 3 % 14)}") }
+    store_with(std.text.join(parts, "; "))?
+}
+
+/// What came of a request: the answer, the work that the request paid for, and what shortcuts did besides. `one_choice` is whether only the
+/// statement's own loop has a choice, and the ones it can start from.
+priv struct Went { priv said: str, priv paid: u64, priv aside: u64, priv one_choice: bool }
+
+priv fn has_one_choice(ready: Ready) -> bool {
+    let p: view Plan = ready.plan
+    let .Read(step) = ready.steps[0] else { return false }
+    let choices: u64 = 0
+    for i in 0..p.loops.len() { if p.loops[i].way is .Lead(_) | .Each(_) { choices += 1 } }
+    let n = step.body
+    while true {
+        match p.loops[n.to_u64()].way {
+            .Lead(x) => n = x.from,
+            .Each(x) => n = x.from,
+            _ => break,
+        }
+        choices -= 1
+    }
+    choices == 0
+}
+
+/// Runs a request that only reads.
+priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> Went needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = check(request, text, known, Params.new(), 0, anything)?
+        ready.allowed = allowed
+        let r = new_runner(ready, limits, .None)?
+        let said = match (try run_reads(ready, mut r, limits)) {
+            .Ok(answer) => answer_text(answer),
+            .Err(_) => if r.problem is .Some(why) { why.code() } else { "refused, and nothing says why" },
+        }
+        assert !r.in_turn && r.aside == 0
+        Went { said, paid: limits.work - r.work_left, aside: limits.work - r.spare, one_choice: has_one_choice(ready) }
+    }
+}
+
+/// Every one of these has at least one loop with a choice.
+priv const LOSING: [str; 16] = [
+    // Two lists of the same row, where the second has to start over. The first has to stay as it was.
+    "select name, list(body from Post where author = s order by at limit 2) as a, list(body from Post where author.name = 'p3' and at >= s.n order by score limit 1) as b from Person as s where n < 5 order by name",
+    "select name, list(body, at from Post where author.town.name = s.name order by score limit 2 offset 1) as a, list(distinct body from Post where author.town.name = s.name order by body) as b from Town as s order by name",
+    // Groups and totals.
+    "select author.name as who, count(*) as n, sum(score) as s, max(body) as m, count(distinct score) as d from Post where author.town.name = 't3' group by author.name having count(*) > 1 order by who",
+    "select count(*) as n, min(body) as least, avg(at) as a from Post where author.name = 'p3'",
+    "select distinct body from Post where author.town.name = 't3' order by body",
+    // The first few, along an index and by sorting.
+    "select body, at from Post where author.town.name = 't3' order by at desc limit 3",
+    "select body, at, count(author.friends) as f from Post where author.name = 'p3' order by score limit 1",
+    // Small tables that are the same for every row, so they're only worked out once. One has a choice of its own.
+    "select at, list(body from Post where author.name = 'p3' order by score limit 1) as same, one(Town where name = 't2').note as note from Post where author.town.name = 't1' order by at limit 4",
+    "select at from Post where author.town.name = 't1' and body < one(Town where name = 't2').note and score < max(score from Post where author.name = 'p4') order by at",
+    // One inside another.
+    "select name from Town as t where exists(people as p where exists(Post where author.name = p.name and score > 20 and author.town.name = t.name)) order by name",
+    "select name, count(Post where author.town.name = t.name and exists(Post as other where other.author.name = 'p3' and other.at = score)) as n from Town as t order by name",
+    "select name, sum(n from Person where town.name = t.name) as s, exists(Person where town.name = t.name and n > 12) as e from Town as t order by s, name",
+    // Refused part way through, by every row that's read.
+    "select score * 4000000000000000000 as x from Post where author.name = 'p3'",
+    "select author.name as who, sum(score * 4000000000000000000) as x from Post where author.name = 'p3' group by author.name",
+    // Where a walk starts and ends.
+    "select end.name as e, count(*) as n from paths(Link, 2) where start.town.name = 't1' group by end.name order by n desc, e limit 5",
+    "select start.name as s, end.name as e, hops from reachable(Link) where start.town.name = 't1' and end.town.name = 't3' order by s, e",
+]
+
+/// Whichever way goes first, and wherever it's cut off, the other one has to give the same answer as if it had been by itself. A turn that's lost
+/// in the middle of a list, a total or a sort can leave something behind that only shows later.
+test "shortcuts: a turn can be lost after any amount of work, and nothing's different" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = turns_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        for text in LOSING {
+            let whole = went(store, watch, text, .OnlyPlainly, PLENTY)?
+            let led = went(store, watch, text, .OnlyByLead, PLENTY)?
+            if led.said != whole.said { dbg("$text: ${led.said}, not ${whole.said}") }
+            assert led.said == whole.said && whole.said != "unsupported"
+            // Otherwise there was no choice.
+            assert led.paid != whole.paid
+            let (work, lost): (u64, u64) = (0, 0)
+            while work <= std.num.max(whole.paid, led.paid) + 1 {
+                for allowed in [Allowed.LeadCutAt(work), .PlainCutAt(work)] {
+                    let now = went(store, watch, text, allowed, PLENTY)?
+                    if now.said != whole.said { dbg("$text, cut off at $work, $allowed: ${now.said}, not ${whole.said}") }
+                    assert now.said == whole.said
+                    if now.aside > 0 { lost += 1 }
+                }
+                work += 1 + work / 100
+            }
+            assert lost > 4
+        }
+    }
+}
+
+/// The same for a change. Each row changes once, and only the rows it's about.
+test "shortcuts: a change can start over at any point, and still happens once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for text in [
+            "update Post set score = score + 1, body = 'x' where author.town.name = 't3'",
+            "update Post set score = count(Person where town.name = 't3') + count(author.posts as o where o.author.town.name = 't3') where author.name = 'p3'",
+            "delete from Post where author.town.name = 't3'",
+            "delete from Post where at > 30 and author.town.name = 't3'",
+        ] {
+            let request = hemolith.query.parse(text)?
+            let heard: Vec<str> = []
+            for allowed in [Allowed.OnlyPlainly, .OnlyByLead, .Both, .LeadCutAt(0), .LeadCutAt(3), .LeadCutAt(9), .LeadCutAt(20), .LeadCutAt(33), .LeadCutAt(47), .PlainCutAt(0), .PlainCutAt(5), .PlainCutAt(17), .PlainCutAt(40), .PlainCutAt(59)] {
+                let store = turns_store()?
+                defer MemoryStore.release(move store)
+                let known = Structure.unknown()
+                provide { Tables.InMemory(store) } {
+                    Rows.structure(mut known)?
+                    let ready = check(request, text, known, Params.new(), 0, anything)?
+                    ready.allowed = allowed
+                    heard.push("${change(ready, PLENTY) { move done => .Some(done.changed) }?} ")
+                }
+                heard[heard.len() - 1].push(saved_rows(store, ["Post", "Link"])?)
+                if heard[heard.len() - 1] != heard[0] { dbg("$text, $allowed: ${heard[heard.len() - 1]}, not ${heard[0]}") }
+                assert heard[heard.len() - 1] == heard[0]
+            }
+            assert !heard[0].starts_with("0 ")
+        }
+    }
+}
+
+/// So nothing that a shortcut did can get a request refused. It's never charged more than the plain way alone, all that both ways did never comes
+/// to more than twice its limit, and it needs no more memory.
+test "shortcuts: a request pays for what the plain way did, and never for more" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = turns_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let (cheaper, dearer, alone): (u64, u64, u64) = (0, 0, 0)
+        for text in LOSING {
+            let plain = went(store, watch, text, .OnlyPlainly, PLENTY)?
+            let led = went(store, watch, text, .OnlyByLead, PLENTY)?
+            if led.paid < plain.paid { cheaper += 1 } else { dearer += 1 }
+            for limit in [plain.paid, plain.paid + 1, plain.paid * 3 / 2, plain.paid * 2, plain.paid * 4, plain.paid * 10, 1_000_000] {
+                let before = rows_seen(watch)
+                let both = went(store, watch, text, .Both, Limits { work: limit, ..PLENTY })?
+                let read = rows_seen(watch) - before
+                if both.said != plain.said || both.paid > plain.paid { dbg("$text with $limit: ${both.said}, and paid ${both.paid}, not ${plain.paid}") }
+                // The last few rows of each turn are read before they're paid for.
+                if read > (both.paid + both.aside) * 5 / 4 + 600 { dbg("$text with $limit read $read rows, and only ${both.paid} and ${both.aside} are counted") }
+                assert both.said == plain.said && both.paid <= plain.paid && both.aside <= limit
+                assert read <= (both.paid + both.aside) * 5 / 4 + 600
+            }
+            // The same goes for memory once a turn is lost. A loop that a shortcut won keeps its buffers for the next row, and those do count.
+            if !plain.one_choice { continue }
+            alone += 1
+            let memory = enough_plainly(store, watch, text, 64_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+            for allowed in [Allowed.Both, .LeadCutAt(led.paid / 3), .LeadCutAt(led.paid * 2 / 3), .LeadCutAt(led.paid * 9 / 10)] {
+                let now = went(store, watch, text, allowed, Limits { memory, ..PLENTY })?
+                if now.said != plain.said { dbg("$text with $memory bytes, $allowed: ${now.said}, not ${plain.said}") }
+                assert now.said == plain.said
+            }
+        }
+        // Otherwise this proves nothing.
+        if cheaper < 4 || dearer < 2 || alone < 6 { dbg("$cheaper are cheaper from the other table and $dearer aren't. $alone have one choice.") }
+        assert cheaper >= 4 && dearer >= 2 && alone >= 6
+    }
+}

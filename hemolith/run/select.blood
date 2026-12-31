@@ -15,7 +15,7 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
     let turns = first_turn(p, mut r, s.body)
     while true {
         let result = try select_once(p, mut r, s, most_rows)
-        if !another_turn(mut r, mut turns, result.is_err()) { return result? }
+        if !another_turn(p, mut r, mut turns, result.is_err()) { return result? }
         r.adders.clear()
         empty_held(mut r.keys)
     }
