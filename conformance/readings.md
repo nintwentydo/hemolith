@@ -111,6 +111,7 @@ Someone building an app would run into these before the rest. The tables further
 | `limit-forms` | `limit`, `offset` and the steps in `paths` take a whole number or a parameter, not a sum. |
 | `list-only-tail` | Only `list` takes `order by`, `limit` and `offset`. `one`, `exists`, `count` and the other totals don't. |
 | `list-distinct` | `list(distinct …)` works like `select distinct`. |
+| `lists-in-lists` | Lists can go 32 deep, one inside another. One more is `too_deep` before anything runs, even if there are no rows to put in it. |
 | `list-opaque` | A list can't be compared, sorted, grouped or used with `distinct`. |
 
 ## Graph sources

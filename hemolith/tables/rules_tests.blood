@@ -234,6 +234,56 @@ test "rules: rows can clash in the middle of a request and not at the end" {
     }
 }
 
+test "rules: the rows that a refusal names can be read until it's undone, as the request left them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [["n"]], .None), new_table("Kid", [end_field("of", "T", .Restrict)], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let (t, kid) = (number_of_table(schema, "T"), number_of_table(schema, "Kid"))
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            let _ = put_row(schema, "T", 1, [("n", .Int(5))])?
+            let _ = put_row(schema, "T", 2, [("n", .Int(6))])?
+            let _ = put_row(schema, "Kid", 11, [("of", ref_to(t, 1))])?
+            save_it()?
+            let batch = hemolith.run.RowBatch.new()
+            batch.reset(9, 100_000)
+            // There's nothing to ask about unless a request has begun.
+            assert (try hemolith.run.Changes.refused_rows(t, [uid(1)], mut batch)).is_err() && batch.len() == 0
+
+            begin_now()?
+            change_it(schema, "T", 1, [("n", .Int(7))])?
+            let _ = put_row(schema, "T", 3, [("n", .Int(7))])?
+            assert (try save_it()) is .Err(.UniqueClash { ids, .. }) && ids == (uid(1), uid(3))
+            hemolith.run.Changes.refused_rows(t, [uid(3), uid(9), uid(1)], mut batch)?
+            assert batch.len() == 3 && batch.id(0) == uid(3) && batch.number(0) == 3 && !batch.is_here(1) && batch.id(2) == uid(1) && batch.number(2) == 1
+            for i in [0u64, 2] { assert hemolith.value.Row.open(batch.row(i)) is .Some(row) && row.int(schema.tables()[0].fields[0].slot.to_u64()) is .Here(7) }
+            // Every other read is still refused.
+            let other = hemolith.run.RowBatch.new()
+            other.reset(9, 100_000)
+            assert (try hemolith.run.Rows.find(t, [uid(1)], mut other)) == Result<(), hemolith.run.ReadError>.Err(fault("must_undo", 0))
+            hemolith.run.Changes.undo()
+
+            begin_now()?
+            let _ = remove(schema, "T", [1], 10)?
+            assert (try save_it()) is .Err(.DeleteBlocked(b)) && b.len() == 1 && b[0].first == [uid(11)]
+            batch.reset(9, 100_000)
+            hemolith.run.Changes.refused_rows(kid, [uid(11)], mut batch)?
+            assert batch.len() == 1 && batch.is_here(0) && batch.id(0) == uid(11)
+            hemolith.run.Changes.undo()
+            // It didn't leave anything behind.
+            begin_now()?
+            change_it(schema, "T", 2, [("n", .Int(7))])?
+            save_it()?
+        }
+        check_database(db)?
+    }
+}
+
 test "rules: a pair clashes whichever way round it is" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([

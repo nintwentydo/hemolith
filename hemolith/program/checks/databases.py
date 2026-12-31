@@ -232,8 +232,10 @@ def damaged_files(program):
             odd = server.odd_lines()
             check(odd and all(TROUBLE.match(line) and TROUBLE.sub("", line).startswith("Database 2 can't be opened: ") for line in odd), f"{what}: the log says {odd}")
             check(server.stop() == 0, f"{what}: it didn't stop cleanly")
-            listed = server.command("databases", server.data).stdout
+            ran = server.command("databases", server.data, works=False)
+            listed = ran.stdout
             check(re.search(r"^bad\tcan't be used: .", listed, re.M) and "good\n" in listed, f"{what}: {listed}")
+            check(ran.returncode == 1 and "1 of the 3 databases" in ran.stderr, f"{what}: a script couldn't tell from {ran.returncode} and {ran.stderr!r} that one can't be used")
             print(f"  {what}: {said}")
             if folder.exists():
                 folder.chmod(0o755)
@@ -567,6 +569,38 @@ def what_stays(program):
         for words in (("databases", theirs), ("create-database", theirs, "a"), ("remove-database", theirs, "a"), ("serve", theirs, "port=0")):
             ran = server.command(*words, works=False)
             check(ran.returncode == 1 and sorted(p.name for p in theirs.rglob("*")) == ["names.txt", "users"], f"{words[0]} ended with {ran.returncode}, and in someone's own folder there's now {sorted(p.name for p in theirs.rglob('*'))}")
+
+
+def last_words(program):
+    """The same, and then the server stops a moment later, or it's killed before it could finish any of them and a command does the rest.
+    Somebody has said about each folder why it stays."""
+    names = [f"d{i}" for i in range(8)]
+    for how in ("a stop", "a kill and a command"):
+        is_stopped = how == "a stop"
+        with Real(program, names, plug=not is_stopped, slow=(20, "users/") if is_stopped else None, cache_mb=8) as server:
+            folders = [server.data / "databases" / str(i + 1) for i in range(len(names))]
+            for folder in folders:
+                (folder / "notes.txt").write_text("mine")
+            server.start()
+            c = server.client()
+            if not is_stopped:
+                # The server flushes a folder before it takes its mark away. So it can't finish any, however fast it is.
+                server.fail_flush(f"{server.data}/databases", always=100)
+            for name in names[:-1]:
+                c.manage("remove_database", database=name)
+            if is_stopped:
+                time.sleep(0.3)
+                c.manage("remove_database", database=names[-1])
+                check(server.stop() == 0, "it didn't stop")
+                said = server.log()
+                server.start()
+                time.sleep(3)
+                said += server.log()
+            else:
+                server.stop(9)
+                said = server.command("remove-database", server.data, names[-1]).stderr
+            missing = [f.name for f in folders if f"databases/{f.name} stays, because" not in said]
+            check(not missing, f"after {how}, nobody said why these stay: {missing}. It said: {said[-1500:]}")
 
 
 def busy_disk(program):
@@ -1015,7 +1049,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, log_limits, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
 
 
 def main():
