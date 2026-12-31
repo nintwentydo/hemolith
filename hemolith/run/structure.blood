@@ -94,8 +94,8 @@ priv fn look_ahead(mut c: Checker, q: Asked, mut a: Asking, commands: [hemolith.
     for w in wanted {
         let name: view hemolith.query.Name = w.name
         if w.then.in_use is .Some(true) || asked.contains_str(name.text) { continue }
-        // The first table that's made with the name after that is the one it means, so `schema.apply` has it, or knows
-        // that a rename got there first.
+        // The first table that's made with the name after that is the one it means, so `schema.apply` has it, or refuses a
+        // rename that got there first.
         if name_use(uses, name.text).given > w.then.given { continue }
         take_effort(mut c, 1 + q.everything.tables().len() / NAMES_PER_EFFORT, name.span)?
         if w.then.in_use is .None && q.everything.table_named(name.text).is_some() { continue }

@@ -587,8 +587,8 @@ test "things that a request can ask for over and over count while it's checked" 
         assert wide - narrow >= 49 * 300 * std.mem.size_of<u32>()
         // `cheapest` reads its table's checks until one says that the cost is never negative.
         let long = std.text.join(["(cost != -$i or n > 5)" for i in 1..=200u64], " and ")
-        let short = "cost >= 0"
-        for (first, second, reads) in [(long, short, true), (short, long, false)] {
+        let short: str = "cost >= 0"
+        for (first, second, reads) in [(long.clone(), short.clone(), true), (short, long.clone(), false)] {
             let links = store_with("create table P (n int); create table L (a references P, b references P, from a to b, n int, cost int, check ($first), check ($second))")?
             defer MemoryStore.release(move links)
             let (once, _) = checking_effort(links, "select hops from cheapest(L, cost)", Params.new())?

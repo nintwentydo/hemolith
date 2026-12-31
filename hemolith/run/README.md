@@ -72,9 +72,9 @@ insert into Team set name = 'Reds';
 create table Player (name text, team references Team)
 ```
 
-It means the first table that's made with that name after it. A table that's renamed to it
-doesn't count. If no later statement makes it, the request is refused with `unknown_table`
-and nothing is changed, even if the field is gone again by then. In between, a layer is given a structure with `Player` in it, with version 0 and no
+It means the first table that's made with that name after it. Until then, no other table can
+be renamed to it. If no later statement makes it, the request is refused with
+`unknown_table` and nothing is changed, even if the field is gone again by then. In between, a layer is given a structure with `Player` in it, with version 0 and no
 fields. It keeps its number when it's made.
 
 ## Stop a request
