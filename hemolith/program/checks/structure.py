@@ -12,6 +12,7 @@ What the rows should be is worked out here, in Python. It looks at five things:
 """
 
 import argparse
+import itertools
 import json
 import random
 import re
@@ -44,6 +45,10 @@ def some_rows(count, rng):
 
 
 ITEM = "create table Item (n int unique, amount int, name text optional, grade enum('low', 'mid', 'high'))"
+
+
+class TooLittle(Bad):
+    """Nothing went wrong, but it didn't see enough to show anything. That's no answer about the server, so nobody may take it for one."""
 
 
 def refused(client, query, **more):
@@ -117,8 +122,17 @@ SLOW = [
 
 
 def carry_on(program, a):
-    rng = random.Random(a.seed)
-    rows = some_rows(a.rows, rng)
+    """On a busy machine, a change can be over after two reads. Then it does everything again with more rows, up to four times as many."""
+    for more in (1, 2, 4):
+        try:
+            return carry_on_with(program, some_rows(more * a.rows, random.Random(a.seed)))
+        except TooLittle as e:
+            print(f"carry_on, with {more * a.rows} rows: {e}", flush=True)
+            last = e
+    raise last
+
+
+def carry_on_with(program, rows):
     with Real(program).start() as server:
         c = server.client(timeout=300)
         c.ask(ITEM)
@@ -144,7 +158,7 @@ def carry_on(program, a):
                 reads.append((began, time.monotonic()))
 
         def write():
-            mine, n = server.client(timeout=300), a.rows
+            mine, n = server.client(timeout=300), len(rows)
             while not over.is_set():
                 began = time.monotonic()
                 try:
@@ -168,12 +182,6 @@ def carry_on(program, a):
         for t in others:
             t.join()
         need(not wrong, f"{len(wrong)} went wrong, such as {wrong[:3]}")
-        for query, began, ended in changes:
-            inside = [e - b for b, e in reads if b >= began and e <= ended]
-            held = [e - b for b, e in writes if b < ended and e > began]
-            need(len(inside) >= 5, f"only {len(inside)} reads during {query}, which took {ended - began:.2f} s, so this shows nothing")
-            said.append(f"{ended - began:.2f} s with {len(inside)} reads (longest {max(inside):.2f} s), longest write {max(held):.2f} s: {query}")
-        need(len(added) >= 5, f"only {len(added)} writes, so this shows nothing")
         want = [[r["n"], r["amount"], r["name"], r["grade"]] for r in rows] + [[n, 5, None, "mid"] for n in added]
         need(c.ask("select n, amount, name, grade from Item order by n", row_limit=len(want) + 1)["rows"] == want, "the rows aren't what they were")
         need([n for n, in c.ask("select n from Other order by n")["rows"]] == added, "a write is missing or there twice")
@@ -182,6 +190,15 @@ def carry_on(program, a):
             need(c.value(f"select count(*) as c from Item where grade = '{grade}' and amount = 5") == sum(1 for _, amount, _, g in want if (amount, g) == (5, grade)), f"the index on grade is wrong for {grade}")
         need(c.value("select count(*) as c from Item where name = 'name 8'") == sum(1 for r in want if r[2] == "name 8"), "the index on name is wrong")
         need(not server.odd_lines(), server.odd_lines())
+        # Now that all of it is right, whether it shows anything.
+        for query, began, ended in changes:
+            inside = [e - b for b, e in reads if b >= began and e <= ended]
+            held = [e - b for b, e in writes if b < ended and e > began]
+            if len(inside) < 5 or not held:
+                raise TooLittle(f"only {len(inside)} reads and {len(held)} writes during {query}, which took {ended - began:.2f} s, so this shows nothing")
+            said.append(f"{ended - began:.2f} s with {len(inside)} reads (longest {max(inside):.2f} s), longest write {max(held):.2f} s: {query}")
+        if len(added) < 5:
+            raise TooLittle(f"only {len(added)} writes, so this shows nothing")
         return "\n    ".join([f"{len(reads)} reads and {len(writes)} writes", *said])
 
 
@@ -200,8 +217,12 @@ def before_and_after(rows):
 
 
 def cut_short(program, a, cut, sender="ann"):
-    """`cut(server, id, share)` starts the change and cuts it short after that share of the time it takes. It says whether it did."""
-    rows = some_rows(a.rows // 4, random.Random(a.seed))
+    """`cut(server, id, seconds)` starts the change and cuts it short after that long. It says whether it did.
+
+    The change can be much quicker than the first time, so that most of the cuts come too late. Then it goes on, each time sooner than the
+    soonest that was too late, until three were in time. It gives up after four times as many."""
+    rng = random.Random(a.seed)
+    rows = some_rows(a.rows // 4, rng)
     was, now = before_and_after(rows)
     with Real(program).start() as server:
         c = server.client(timeout=300)
@@ -209,12 +230,16 @@ def cut_short(program, a, cut, sender="ann"):
         fill(c, rows)
         began = time.monotonic()
         need(c.ask(CHANGE) and state(c) == now, "the change itself is wrong")
-        took, done = time.monotonic() - began, 0
+        took, done, tried, too_late = time.monotonic() - began, 0, 0, 1.0
         c.ask("alter table Item alter column amount type int, drop unique (name, n); drop index on Item (grade)")
         need(state(c) == was, "changing it back is wrong")
-        for share in (0.02, 0.1, 0.25, 0.4, 0.55):
-            id = uuid7()
-            if cut(server, id, took * share):
+        shares = [0.02, 0.1, 0.25, 0.4, 0.55]
+        while tried < len(shares) or done < 3 and tried < 4 * len(shares):
+            id, share = uuid7(), shares[tried] if tried < len(shares) else too_late * rng.random()
+            tried += 1
+            if not cut(server, id, took * share):
+                too_late = min(too_late, share)
+            else:
                 done += 1
                 need(state(c) == was, "it was cut short, and changed something")
                 need(refused(c, "drop index on Item (grade)").code, "it was cut short, and left an index")
@@ -223,8 +248,9 @@ def cut_short(program, a, cut, sender="ann"):
             need(first[0] == 200 and state(c) == now, f"it was cut short, and then it got {first} with the same ID")
             need(server.client(sender).send(body(CHANGE, id)) == first, "it got another answer the third time")
             c.ask("alter table Item alter column amount type int, drop unique (name, n); drop index on Item (grade)")
-        need(done >= 3, f"only {done} were cut short, so this shows nothing")
-        return f"{done} were cut short, out of about {took:.2f} s"
+        if done < 3:
+            raise TooLittle(f"only {done} of {tried} were cut short, so this shows nothing")
+        return f"{done} of {tried} were cut short, out of about {took:.2f} s"
 
 
 def out_of_time(program, a):
@@ -275,7 +301,10 @@ def client_left(program, a):
 # --- The power goes ---
 
 def cuts(program, a):
-    """Every cut is on a new server, so that each one has the change in its log when it opens again."""
+    """Every cut is on a new server, so that each one has the change in its log when it opens again.
+
+    A change can also be on the disk before the server says so. That moment is short, so two of five cuts wait for it, on a disk whose log takes
+    longer to flush. Of the first two, one loses nothing and one loses everything, so that both of those happen."""
     seen = {"before": 0, "after": 0, "after a reply": 0}
     # How long the change took each time that nothing cut it short. It depends on what else the machine is doing.
     took = [0.05]
@@ -284,7 +313,11 @@ def cuts(program, a):
         rng = random.Random(seed)
         rows = some_rows(4000, rng)
         was, now = before_and_after(rows)
-        with Real(program, plug=True).start() as server:
+        with Real(program, plug=True) as server:
+            in_flush = seed % 5 > 2
+            if in_flush:
+                server.env["PLUG_SLOW"] = "300 databases/1/log"
+            server.start()
             c, answer = server.client(timeout=120), []
             c.ask(ITEM)
             fill(c, rows)
@@ -308,11 +341,14 @@ def cuts(program, a):
             if seed % 5 < 2:
                 t.join()
                 took.append(time.monotonic() - began)
+            elif in_flush:
+                server.wait_for_log("databases/1", id, lambda: not t.is_alive())
             else:
                 time.sleep(rng.random() * 1.2 * usual)
-            said = list(answer)
-            server.pull_plug(rng)
+            server.pull_plug(rng, {3: "none", 4: "all"}.get(seed % 10))
             t.join()
+            # Whatever the server said before that has to be true, also if its answer was still on its way.
+            said = list(answer)
             server.start()
             c = server.client(timeout=120)
             got = state(c)
@@ -331,22 +367,25 @@ def cuts(program, a):
 
     failed = []
 
-    def several(seeds):
-        for seed in seeds:
+    # Where a cut lands is partly luck. So it goes on until each kind has happened, up to four times as many.
+    seeds, first = itertools.count(a.seed * 1000), a.seed * 1000
+
+    def several():
+        while (seed := next(seeds)) < first + a.cuts or not all(seen.values()) and not failed and seed < first + 4 * a.cuts:
             try:
                 one(seed)
             except BaseException as e:  # A server that doesn't start ends its thread with SystemExit, and nobody would hear of it.
                 failed.append(e)
 
-    seeds = [a.seed * 1000 + n for n in range(a.cuts)]
-    threads = [threading.Thread(target=several, args=(seeds[i::4],)) for i in range(4)]
+    threads = [threading.Thread(target=several) for _ in range(4)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
     if failed:
-        raise Bad(f"{len(failed)} of {a.cuts} went wrong, such as this one: {failed[0]!r}")
-    need(sum(seen.values()) == a.cuts and all(seen.values()), f"that's not enough of every kind to show anything: {seen}")
+        raise Bad(f"{len(failed)} of {len(failed) + sum(seen.values())} went wrong, such as this one: {failed[0]!r}")
+    if not all(seen.values()):
+        raise TooLittle(f"that's not enough of every kind to show anything: {seen}")
     return ", ".join(f"{n} {what}" for what, n in seen.items())
 
 
@@ -361,12 +400,13 @@ def main():
     program, ok = a.program or build(), True
     for part in ALL:
         if a.only in (None, part.__name__):
-            began, mark = time.monotonic(), ""
+            began, mark, broke = time.monotonic(), "", ""
             try:
                 said = part(program, a)
             except Exception as e:
                 ok, mark, said = False, "PROBLEM  ", str(e) if isinstance(e, Bad) else traceback.format_exc()[-900:]
-            print(f"{mark}{part.__name__}: {said} ({time.monotonic() - began:.0f} s)", flush=True)
+                broke = " broke" if isinstance(e, TooLittle) else ""  # plant_mistakes.py looks for this word
+            print(f"{mark}{part.__name__}{broke}: {said} ({time.monotonic() - began:.0f} s)", flush=True)
     sys.exit(not ok)
 
 

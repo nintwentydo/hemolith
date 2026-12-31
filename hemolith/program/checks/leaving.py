@@ -7,7 +7,7 @@ Each line of the table is one kind of request and one way to leave: how the log 
 are in the table afterwards. Run it on two builds to see what a change does to clients like these.
 
   a quick read       It can be over before anyone looks for its client, and then it counts as answered.
-  a slow read        Its client is missed when it has run, if not before. So nobody gets an answer, but it may run to its end.
+  a slow read        Its client is missed while it runs, so nobody gets an answer and it stops early.
   a quick write      It's looked at before it begins and again before it's saved.
   a write with an ID The same, with a look just before it's saved.
   a write that waits The server runs one request at a time here, and something slow is running. By its turn its client has gone.
@@ -18,10 +18,11 @@ are in the table afterwards. Run it on two builds to see what a change does to c
                      with an ID. They take about 30 ms, because a read isn't looked at for 50, and no write may count as one.
 
 Whatever the numbers are, these have to be true: every request has one line in the log, a write is saved if the log says so and only
-then, a request that waited never runs, a write that was left half way is never saved, and no slow read is answered.
+then, a request that waited never runs, a write that was left half way is never saved, no slow read is answered, and few of them run to
+their end.
 
-`ran` counts the reads that had their rows before anyone missed their client. For a read that waited it has to be 0. For a slow read
-it can be all of them, because nothing looks while a query runs. This doesn't show that a slow read stops early.
+`ran` counts the reads that had their rows before anyone missed their client. For a read that waited it has to be 0. `nobody_waits.py`
+has requests that go on for much longer, and says how soon each one ends.
 """
 
 import argparse
@@ -227,6 +228,8 @@ def check(rows):
             yield f"{kind}, {way}: {late} clients left too late, so this shows nothing"
         if kind == "a slow read" and set(found) - {"client_left", RAN}:
             yield f"{kind}, {way}: some were answered, {dict(found)}"
+        if kind == "a slow read" and found[RAN] > sum(found.values()) / 4:
+            yield f"{kind}, {way}: {found[RAN]} ran to their end, and their clients had long gone"
         if there is None and found["saved_but_client_left"]:
             yield f"{kind}, {way}: the log says that {found['saved_but_client_left']} were saved, and a read saves nothing"
         if set(found) - {*SAVED, "client_left", RAN}:

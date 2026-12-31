@@ -2,8 +2,10 @@
 namespace hemolith.export
 
 priv const COUNTED: str = "create type Size as enum ('s', 'm');
-create table A (name text, note text optional default 'x', size Size default 's', mood enum ('a', 'b') default 'a', n int default 1, at timestamp default now(), d decimal(2), named by name, constraint one unique (name, n), unique (note), constraint few check (n < 10));
+create table A (name text, note text optional default 'x', size Size default 's', mood enum ('a', 'b') default 'a', n int default 1, at timestamp default now(), d decimal(2), v vector(3), w vector(2, euclidean), named by name, constraint one unique (name, n), unique (note), constraint few check (n < 10));
 create index first on A (note, n desc);
+create text index words on A (note);
+create text index on A (name);
 create table L (a references A on delete cascade, b references A on delete cascade, from a to b);
 create table K (a references A, b references A, between a and b inverse friends);
 create table M (up references A inverse downs optional on delete set null, any references A | L);
@@ -28,6 +30,10 @@ test "same: every part of a structure counts" {
         ("from a to b", "between a and b"), (" inverse friends", ""), ("inverse friends", "inverse pals"), (" inverse downs", ""), ("inverse downs", "inverse below"), (" on delete set null", ""),
         ("references A | L", "references A"), ("references A | L", "references A | K"), ("create table L (", "create table L (more int, "), ("create table K", "create table KK"),
         ("a references A, b references A", "b references A, a references A"),
+        ("vector(3)", "vector(4)"), ("vector(3)", "vector(3, dot)"), ("vector(2, euclidean)", "vector(2)"), ("vector(2, euclidean)", "vector(2, dot)"), ("vector(3)", "vector(3) optional"),
+        ("create text index words on A (note);", ""), ("text index words on", "text index on"), ("text index words on", "text index other on"), ("create text index on A (name);", ""),
+        ("text index words on A (note)", "index words on A (note)"),
+        ("words on A (note);\ncreate text index on A (name)", "words on A (name);\ncreate text index on A (note)"),
     ]
     let is_fine = true
     for (from, to) in changes {

@@ -14,7 +14,8 @@
 // again gives the same bytes.
 namespace hemolith.schema
 
-priv const FORMAT: u8 = 1
+/// Version 1 had no vectors and no text indexes.
+priv const FORMAT: u8 = 2
 
 /// Why bytes couldn't be read as a schema.
 pub enum LoadError {
@@ -101,6 +102,12 @@ priv fn put_saved_table(mut out: Vec<u8>, t: Table) fails { Error } {
             put_flag(mut out, t.indexes[i].fields[j].descending)
         }
     }
+    put_count(mut out, t.text_indexes.len())
+    for i in 0..t.text_indexes.len() {
+        put_number(mut out, t.text_indexes[i].number)
+        put_optional_text(mut out, t.text_indexes[i].name)
+        put_number(mut out, t.text_indexes[i].field.to_u32())
+    }
     put_flag(mut out, t.named_by.is_some())
     if t.named_by is .Some(slot) { put_number(mut out, slot.to_u32()) }
 }
@@ -130,6 +137,15 @@ priv fn put_saved_field(mut out: Vec<u8>, f: Field) fails { Error } {
             out.push(12)
             put_count(mut out, targets.len())
             for i in 0..targets.len() { put_number(mut out, targets[i]) }
+        },
+        .Vector { length, measure } => {
+            out.push(13)
+            put_number(mut out, length)
+            out.push(match measure {
+                .Cosine => 0,
+                .Euclidean => 1,
+                .Dot => 2,
+            })
         },
     }
     put_flag(mut out, f.optional)
@@ -268,9 +284,16 @@ priv fn take_table(mut r: Reader) -> Table fails { Damage } {
         }
         indexes.push(Index { number: own, name: label, fields: columns })
     }
+    let text_indexes: Vec<TextIndex> = []
+    let text_count = take_count(mut r)?
+    for _ in 0..text_count {
+        let own = take_number(mut r)?
+        let label = take_optional_text(mut r)?
+        text_indexes.push(TextIndex { number: own, name: label, field: take_small(mut r)? })
+    }
     let named_by: Option<u16> = .None
     if take_flag(mut r)? { named_by = .Some(take_small(mut r)?) }
-    Table { number, name, version, fields, next_slot, ends, uniques, checks, indexes, named_by }
+    Table { number, name, version, fields, next_slot, ends, uniques, checks, indexes, text_indexes, named_by }
 }
 
 priv fn take_field(mut r: Reader) -> Field fails { Damage } {
@@ -297,7 +320,7 @@ priv fn take_field(mut r: Reader) -> Field fails { Damage } {
 }
 
 priv fn take_kind(mut r: Reader) -> hemolith.value.FieldType fails { Damage } {
-    let kind: hemolith.value.FieldType = match take_byte(mut r, 12)? {
+    let kind: hemolith.value.FieldType = match take_byte(mut r, 13)? {
         1 => .Text,
         2 => .Bool,
         3 => .Bytes,
@@ -317,6 +340,17 @@ priv fn take_kind(mut r: Reader) -> hemolith.value.FieldType fails { Damage } {
                 targets.push(target)
             }
             .Reference(targets)
+        },
+        13 => {
+            let length = take_number(mut r)?
+            // Refused here, before anything makes room for a vector this long.
+            if length == 0 || length.to_u64() > hemolith.value.MAX_VECTOR { fail Damage.Damage }
+            let measure: hemolith.value.Measure = match take_byte(mut r, 2)? {
+                0 => .Cosine,
+                1 => .Euclidean,
+                _ => .Dot,
+            }
+            .Vector { length, measure }
         },
         _ => fail Damage.Damage,
     }

@@ -147,3 +147,30 @@ test "only an object with a table, an ID and nothing else can be a row" {
         assert read == cases[i].1
     }
 }
+
+priv fn open_with(rows: str) -> str { "{\"open\":{\"schema\":\"create table T (v vector(3, dot) optional, w vector(1) optional)\",\"rows\":{\"T\":$rows}}}" }
+
+test "a vector goes in as a list, and comes back as the shortest numbers for its floats" {
+    let ids = ["\"id\":\"019b0000-0000-7000-8000-00000000000${i}\"" for i in 1..=2u64]
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for way in [true, false] {
+            let got = replies([
+                open_with("[{${ids[0]},\"v\":[0.10,-2,0.123456789],\"w\":[3e-5]},{${ids[1]},\"v\":null}]"),
+                "{\"dump\":true}",
+                "{\"ask\":\"select v, distance(v, $$p) as d from T where v is not null\",\"params\":{\"p\":[1, 0.0, -0.0]}}",
+                "{\"ask\":\"select list(v from T) as all_of_them from T limit 1\"}",
+                "{\"ask\":\"update T set v = $$p, w = $$text where v is null; select v, w from T where w is not null and v is not null\",\"params\":{\"p\":[1.00000000000000000001, 0, 1e-60],\"text\":\"[1e2]\"}}",
+            ], way)?
+            assert got[1] == "{\"tables\":{\"T\":[{${ids[0]},\"v\":[0.1,-2.0,0.12345679],\"w\":[3e-5]},{${ids[1]},\"v\":null,\"w\":null}]}}"
+            // The nearest 32-bit float to 0.1 isn't quite 0.1, and the distance is worked out in 64 bits.
+            assert got[2] == "{\"columns\":[[\"v\",\"vector(3)\"],[\"d\",\"float\"]],\"rows\":[[[0.1,-2.0,0.12345679],-0.10000000149011612]],\"changed\":0}"
+            assert got[3] == "{\"columns\":[[\"all_of_them\",\"list(vector(3))\"]],\"rows\":[[[[0.1,-2.0,0.12345679],null]]],\"changed\":0}"
+            assert got[4] == "{\"columns\":[[\"v\",\"vector(3)\"],[\"w\",\"vector(1)\"]],\"rows\":[[[0.1,-2.0,0.12345679],[3e-5]],[[1.0,0.0,0.0],[100.0]]],\"changed\":1}"
+        }
+        // A saved vector is always a list that fits.
+        for bad_list in ["\"[1,2,3]\"", "5", "{\"a\":1}", "[1,2]", "[1,2,3,4]", "[1,2,\"3\"]", "[1,2,null]", "[1,2,1e39]"] {
+            let got = replies([OPEN, open_with("[{${ids[0]},\"v\":$bad_list}]"), "{\"dump\":true}"], true)?
+            assert got[1].starts_with("{\"error\":{\"code\":\"bad_value\",") && got[2] == ROWS
+        }
+    }
+}

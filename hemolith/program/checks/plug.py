@@ -27,10 +27,9 @@ def build(into):
     return made
 
 
-def records(journal):
-    """Every record that was finished, as (where it starts, kind, path, offset, where the rest is, its length, number)."""
+def records(journal, at=0):
+    """Every record that was finished, as (where it starts, kind, path, offset, where the rest is, its length, number). `at` is where one starts."""
     size = os.fstat(journal.fileno()).st_size
-    at = 0
     while at + HEAD.size <= size:
         journal.seek(at)
         kind, path_len, offset, length, number = HEAD.unpack(journal.read(HEAD.size))

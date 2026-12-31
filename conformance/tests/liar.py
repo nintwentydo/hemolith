@@ -159,8 +159,30 @@ LIES = {
 }
 
 
+def floats(change):
+    """Changes every float in an answer and in a dump, vectors included."""
+    def swap(value):
+        if isinstance(value, dict):
+            return {k: swap(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [swap(v) for v in value]
+        return change(value) if isinstance(value, float) else value
+
+    def lie(line, reply):
+        return {k: swap(v) if k in ("rows", "tables") else v for k, v in reply.items()}
+    return lie
+
+
+# These are only wrong where a float has to be exact.
+NEARLY = {
+    "a-hair-out": floats(lambda v: v * (1 + 2**-50)),
+    "a-billionth-out": floats(lambda v: v + 1e-9),
+    "a-billionth-less": floats(lambda v: v * (1 - 1e-9)),
+}
+
+
 def main():
-    lie, server = (TRUE | LIES)[sys.argv[1]], Server()
+    lie, server = (TRUE | LIES | NEARLY)[sys.argv[1]], Server()
     for raw in sys.stdin.buffer:
         line = json.loads(raw)
         if sys.argv[1] == "nothing-is-saved" and "ask" in line:

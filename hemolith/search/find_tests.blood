@@ -285,6 +285,33 @@ test "a search with a rare word reads little of the common ones" {
     assert watched.listed.load(.Relaxed) == 10 + 10 + 2_500 + 5_000
 }
 
+test "finding rows never reads more entries than it says it will" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..6u64 {
+        let rows: Vec<Row> = random_rows(mut r, r.below(80))
+        // One word that's in a few rows and one that's in many, so that some are looked up one by one.
+        let (few, many) = (1 + r.below(4), 1 + r.below(60))
+        for i in 0..many { rows.push(Row { row: 1_000 + i, text: count_words("often ${if i < few { "seldom" } else { "" }}") }) }
+        let index = index_of(rows)?
+        for typed in ["often seldom", "often-seldom", "seldom", "often seldom a", "nothing often"] {
+            for search in [read_search(typed)?, random_search(mut r)] {
+                for kind in [Match.AnyWord, .EveryWord] {
+                    let watched = Watched.new(std.u64.MAX)
+                    let effort = effort_in(index, search, kind)?
+                    let _ = provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } { find_rows(search, kind, every_row)? }
+                    let read = watched.listed.load(.Relaxed) + watched.looked_up.load(.Relaxed)
+                    if read > effort.entries { dbg("$typed, $kind: $read read, and it said ${effort.entries}") }
+                    assert read <= effort.entries && effort.rows == rows.len()
+                }
+            }
+        }
+    }
+}
+
+priv fn effort_in(index: MemoryIndex, search: Search, kind: Match) -> Effort fails { Error, ReadFailed } {
+    provide { TextIndex.InMemory(index) } { effort_to_find(search, kind)? }
+}
+
 test "lists longer than one read come back whole" {
     let rows = big_rows()
     let index = index_of(rows)?

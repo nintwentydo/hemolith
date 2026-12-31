@@ -53,6 +53,8 @@ pub struct Table {
     pub uniques: Vec<Unique>,
     pub checks: Vec<Check>,
     pub indexes: Vec<Index>,
+    /// A list of their own, so nothing that builds or reads an ordinary index can pick one up by mistake.
+    pub text_indexes: Vec<TextIndex>,
     /// The slot of the field that messages call a row by, as in "Warehouse Sydney".
     pub named_by: Option<u16>,
 }
@@ -133,6 +135,16 @@ pub struct Index {
 
 @derive(Copy, Eq, Show)
 pub struct IndexField { pub slot: u16, pub descending: bool }
+
+/// Finds rows by the words in one text field. No field has two.
+///
+/// Its number comes from the same run as the others, and its name can't be the name of any other index.
+@derive(Eq, Show)
+pub struct TextIndex {
+    pub number: u32,
+    pub name: Option<str>,
+    pub field: u16,
+}
 
 /// A fixed set of choices.
 @derive(Eq, Show)
@@ -219,6 +231,12 @@ pub fn Schema.inverse(s: Schema, table: u32, name: str) -> Option<Inverse> {
 }
 
 pub fn Table.field(t: Table, slot: u16) -> Option<view Field> from { t } { t.fields.get_view(slot_at(t, slot)) }
+
+/// The text index on a field, if it has one.
+pub fn Table.text_index(t: Table, slot: u16) -> Option<view TextIndex> from { t } {
+    for i in 0..t.text_indexes.len() { if t.text_indexes[i].field == slot { return .Some(t.text_indexes[i]) } }
+    .None
+}
 
 pub fn Table.field_named(t: Table, name: str) -> Option<view Field> from { t } { t.fields.get_view(field_named_at(t, name)) }
 

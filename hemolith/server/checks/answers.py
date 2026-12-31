@@ -24,7 +24,7 @@ import time
 import traceback
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
 from pathlib import Path
 
 from client import Client, Incomplete, Refused, Server, build, side_by_side
@@ -139,6 +139,64 @@ def minus_zero(server):
     for sent, want in (("-0.0", '"0.0"'), ('{"decimal": "-0.0"}', '"0.0"'), ('{"float": -0.0}', "0.0"), ('{"float": "-0.0"}', "0.0"), ('{"json": -0.0}', "-0.0"), ('{"json": [-0.0, -0]}', "[-0.0, -0]")):
         status, body = c.send(f'{{"database":"shop","query":"echo","parameters":{{"a":{sent}}}}}')
         expect(status == 200 and f'"rows":[[{want}]]' in body.decode(), f"{sent} came back as {status} {body.decode()}")
+
+
+# How a number in a vector is written: `0.1` or `5.0`, or with an exponent, `3e-5` or `3.4e38`. No zero could be left out.
+NO_SPARE_ZEROS = re.compile(r"-?(?:(?:0|[1-9]\d*)\.(?:0|\d*[1-9])|[1-9](?:\.\d*[1-9])?e-?[1-9]\d*)")
+
+
+def as_f32(digits):
+    """The 32-bit float for some digits, read as a 64-bit one first."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", float(digits)))[0]
+    except OverflowError:
+        return math.inf
+
+
+def could_be_shorter(digits, x):
+    """Whether one digit less would still give this 32-bit float. If any such number does, so does one of the two nearest to it."""
+    n = len(Decimal(digits).normalize().as_tuple().digits) - 1
+    return n > 0 and any(as_f32(str(Context(prec=n, rounding=r).create_decimal(Decimal(x)))) == x for r in (ROUND_FLOOR, ROUND_CEILING))
+
+
+def vectors(server):
+    """Each goes in as text, and comes back as the shortest numbers for its 32-bit floats."""
+    rng = random.Random(7)
+    c = server.client()
+
+    def back(sent):
+        status, body = c.send(json.dumps({"database": "shop", "query": "vectors", "parameters": {"v": sent}}))
+        # The digits just as they were sent. A plain `5` would be a mistake too, because every other number here has a point or an exponent.
+        answer = json.loads(body, parse_float=lambda digits: ("number", digits))
+        if "error" in answer:
+            raise Refused(status, answer["error"])
+        return answer["columns"][0]["type"], answer["rows"][0][0]
+
+    # The smallest and the largest, minus zero, halfway between two, and some that need nine digits.
+    numbers = ["0", "-0", "-0.0", "1e-60", "-1e-999", "0.1", "-2", "3e-5", "16777217", "16777219", "16777217.0000000001", "3.4028235e38", "-3.4028235e38", "1e-45", "-1e-45", "1.1754944e-38",
+               "7.0385307e-26", "7.038531e-26", "8589934592", "5.9604645e-8", "340282356779733623858607532500980858880"]
+    while len(numbers) < 12_000:
+        x = struct.unpack("<f", rng.randbytes(4))[0]
+        if math.isfinite(x):
+            # Every digit of it, only some, or halfway to the next one, where rounding matters most.
+            after = struct.unpack("<f", struct.pack("<I", struct.unpack("<I", struct.pack("<f", x))[0] + 1))[0]
+            numbers.append(rng.choice([repr(x), f"{x:.{rng.randrange(9)}e}", repr((x + after) / 2) if math.isfinite(after) else "1"]))
+    numbers = [n for n in numbers if math.isfinite(as_f32(n))]
+    for length in (1, 2, 3, 384, 1536, len(numbers)):
+        for at in range(0, min(len(numbers), 40 * length), length):
+            some = numbers[at: at + length]
+            kind, got = back("[" + ", ".join(some) + "]")
+            expect(kind == f"vector({len(some)})" and len(got) == len(some), f"{len(some)} numbers came back as {len(got)} in a {kind}")
+            for sent, number in zip(some, got):
+                x = as_f32(sent)
+                expect(type(number) is tuple and as_f32(number[1]) == x and not (x == 0 and "-" in number[1]), f"{sent} came back as {number!r}")
+                expect(NO_SPARE_ZEROS.fullmatch(number[1]) and not could_be_shorter(number[1], x), f"{sent} came back as {number[1]}, which is longer than it has to be")
+            expect(back("[" + ",".join(number[1] for number in got) + "]") == (kind, got), "a vector changed when it was sent again")
+    # Text that isn't told what it is stays text, and a list has to say what it is.
+    kinds = c.ask("parameters", {"a": "[1, 2]", "b": {"json": [1, 2]}})["rows"]
+    expect(kinds == [["a", "text to match"], ["b", "json"]], f"got {kinds}")
+    for bad in ("[1,2]", '{"vector":[1,2]}', '{"vector":"[1,2]"}'):
+        refused(c, f'{{"v":{bad}}}', "bad_parameter")
 
 
 def text(server):
@@ -634,7 +692,7 @@ def messages_name_fields_that_work(server):
 
 
 CHECKS = [
-    (messages_name_real_settings, ["ann"]), (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (minus_zero, ["ann"]), (text, ["ann"]), (times, ["ann"]), (broken_text, ["ann"]), (not_an_object, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
+    (messages_name_real_settings, ["ann"]), (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (vectors, ["ann"]), (minus_zero, ["ann"]), (text, ["ann"]), (times, ["ann"]), (broken_text, ["ann"]), (not_an_object, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
     (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
     (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
     (messages_name_fields_that_work, ["ann"]), (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (only_reading, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),

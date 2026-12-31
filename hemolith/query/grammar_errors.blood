@@ -178,6 +178,7 @@ priv fn no_expression(mut p: Parser) -> Stop {
         },
         .Marked => return other_parameter(mut p, true),
         .Word => (),
+        .Greater if previous(p).kind == .LessEqual && previous(p).end == token.start => return vector_sign(mut p, joined(span_of(previous(p)), span_of(token))),
         _ => return stop(mut p, .Expected, span_of(token), "Write a value here, not $text.", .None),
     }
     match token.word {
@@ -351,6 +352,7 @@ priv fn unknown_function(mut p: Parser) -> Stop {
     if text == "string_agg" || text == "group_concat" || text == "array_agg" || text == "json_agg" {
         return stop(mut p, .UnknownFunction, span, "Hemolith has no $text. Use list, as in list(name from friends).", .None)
     }
+    if other_search(mut p, text) is .Some(found) { return found }
     // Some of these are one letter away from a function Hemolith has, but they mean something else.
     let elsewhere: [str; 47] = [
         "abs", "bin", "case", "ceil", "ceiling", "coalesce", "concat", "cos", "date_part", "date_trunc", "dense_rank", "exp", "extract", "first",
@@ -370,8 +372,9 @@ priv fn unknown_function(mut p: Parser) -> Stop {
             return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean $name?", if is_swapped(text, name) { .Some(name) } else { .None })
         }
     }
+    if nearly_search(mut p, text) is .Some(found) { return found }
     if text == "average" || text == "mean" { return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean avg?", .Some("avg")) }
-    stop(mut p, .UnknownFunction, span, "There's no function called $text. The functions are count, sum, min, max, avg, list, exists, one and now.", .None)
+    stop(mut p, .UnknownFunction, span, "There's no function called $text. The functions are count, sum, min, max, avg, list, exists, one, now, matches, matches_all, score and distance.", .None)
 }
 
 @cold

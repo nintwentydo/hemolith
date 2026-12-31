@@ -21,7 +21,7 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 | If the server's clock was far ahead and is put right, new changes can get `write_id_too_old` until it catches up. | Check the clocks. Never leave out the `write_id` to get around it. |
 | Checking a very big request can take hundreds of MB that `memory_mb` doesn't count. | [Leave room for it](server.md#memory). |
 | A route can take many times longer to find if the same request changed something first. | Ask in a request of its own, if it doesn't matter that others can change something in between. |
-| A long read goes on after its client has left. | Wait for its time limit, or [stop the server](server.md#the-commands). |
+| A request with a `write_id` and a mistake in it can wait past its time limit, while other changes to the same database run. | Give long changes a time limit of their own. |
 | Two `enum` fields with the same choices can't always be compared, if one of them once had a choice taken out of the middle. You get `type_mismatch`. | [Give the choices a name](structure.md#enum-types-with-a-name), and use it for both fields. |
 
 ## Not there yet
@@ -32,7 +32,7 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 | Adding an index or a rule to a table with rows, and most changes to a field's type there | [Plan them before you add data](structure.md). |
 | Printing the structure | Keep your structure commands in a file. |
 | Client libraries for other languages than Blood | [Use HTTP](http.md). |
-| Searching in text, and comparing vectors | Use something else beside it. |
+| Searching in text | Use something else beside it. |
 | Matching part of a text (`like`) | Save what you want to search by in a field of its own. |
 | Functions for text, dates and rounding | Do it in your app. To group by day, save the day in a `date` field of its own. |
 | Adding and subtracting dates and times | Save the end as well as the start, and compare them. |

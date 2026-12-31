@@ -405,7 +405,7 @@ def word_lists():
     names, grammar = source("schema/names.blood"), source("query/grammar_errors.blood")
     found = {
         "reserved-words": quoted(between(names, "const RESERVED: [str; 19] = [", "]")),
-        "types": quoted(between(names, "const BUILT_IN_TYPES: [str; 11] = [", "]")),
+        "types": quoted(between(names, "const BUILT_IN_TYPES: [str; 12] = [", "]")),
         "functions": [word.lower() for word in re.findall(r"\.(\w+)", between(grammar, "let known: [Word; 9] = [", "]"))],
         "routes": [word.lower() for word in re.findall(r"\.(\w+)", between(grammar, "let known: [Word; 4] = [", "]"))],
     }
@@ -418,7 +418,7 @@ def word_lists():
     for name, words in taken.items():
         if {word.lower() for word in words} != set(found[name]):
             raise Lost(f"the parser takes other {name} than the ones in a refusal")
-    for name, size in {"reserved-words": 19, "types": 11, "functions": 9, "routes": 4}.items():
+    for name, size in {"reserved-words": 19, "types": 12, "functions": 9, "routes": 4}.items():
         if len(set(found[name])) != size:
             raise Lost(f"found {len(set(found[name]))} words in the source for {name}, not {size}")
     return found

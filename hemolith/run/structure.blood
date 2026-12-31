@@ -29,7 +29,7 @@ priv fn copy_effort(s: hemolith.schema.Schema) -> u64 {
     let listed: u64 = 0
     let bytes: u64 = 0
     for t in s.tables() {
-        parts += t.fields.len() + t.indexes.len() + t.uniques.len() + t.checks.len()
+        parts += t.fields.len() + t.indexes.len() + t.text_indexes.len() + t.uniques.len() + t.checks.len()
         for f in t.fields {
             if f.kind is .Reference(all) { listed += all.len() }
             bytes += long_bytes(f.before)
@@ -152,7 +152,9 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     // Last, so that a table gets the same number here as it would get from the command that makes it, if that came next.
     look_ahead(mut c, q, mut a, statements, later)?
     let left = names_left(c)
-    let made = try hemolith.schema.apply_within(q.everything, a.changes, q.now, mut left)
+    let over: Option<Error> = .None
+    let made = try hemolith.schema.apply_within(q.everything, a.changes, q.now, mut left) { over = why_stop(c.cutoff); over.is_none() }
+    if over is .Some(why) { fail give_up_checking(mut c, why) }
     count_names(mut c, left)?
     let hemolith.schema.Applied { schema: next, steps } = match move made {
         .Ok(done) => move done,
@@ -198,7 +200,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
             .NeedsNoRows => {
                 if step.change < a.changes.len() { owing.push((i, needing_thing(a.changes[step.change]))) }
             },
-            .CheckRows { .. } | .BuildIndex { .. } | .BuildUnique { .. } | .Rewrite { .. } => {},
+            .CheckRows { .. } | .BuildIndex { .. } | .BuildUnique { .. } | .BuildText { .. } | .Rewrite { .. } => {},
         }
     }
     let Asking { places, .. } = move a
@@ -208,9 +210,12 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
 /// How many names one unit of effort is, when something looks for one among many. It's what `schema` counts in.
 priv const NAMES_PER_EFFORT: u64 = 8
 
-/// How much `schema` may do before the request is too much. It's one call, so nothing looks at the clock until it's done. The slowest lists
-/// we know of took 3 seconds for all of this, on a busy computer.
+/// How much `schema` may do before the request is too much. The slowest lists we know of took 3 seconds for all of this, on a busy computer.
+/// It asks [[why_stop]] before each change, so a request can still stop in the middle of one.
 priv fn names_left(c: Checker) -> u64 { c.effort_left * NAMES_PER_EFFORT }
+
+/// Why a request has to end now, if it does.
+priv fn why_stop(c: Cutoff) -> Option<Error> needs { std.sys.Clock } { if is_stopped(c) { .Some(was_stopped()) } else if is_late(c) { .Some(took_too_long()) } else { .None } }
 
 /// Counts what it did, going by how much of [[names_left]] is still there.
 priv fn count_names(mut c: Checker, left: u64) needs { std.sys.Clock } fails { Stop } { take_effort(mut c, c.effort_left - left / NAMES_PER_EFFORT, NOWHERE)? }
@@ -236,7 +241,7 @@ priv fn refuse_change(mut c: Checker, a: Asking, e: hemolith.schema.Error) -> St
 /// Reading the commands has just stopped at one that's wrong in itself. A command before it can be wrong too,
 /// and only the schema package knows, so it's asked about the ones that were read. The first one is what
 /// the refusal is about.
-priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop {
+priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop needs { std.sys.Clock } {
     // If it stopped because it ran out of time or work, there's none left to look for anything else.
     if c.problem is .Some(why) { if why.kind is .WorkLimit | .TimeLimit | .Stopped { return stop } }
     // The first problem that's written down stays, so this one is put aside. If looking is too much, that's the refusal. Nobody knows then
@@ -245,7 +250,11 @@ priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop {
     std.mem.swap(mut c.problem, mut found)
     // The request is refused whatever this finds, so what it used doesn't have to be counted.
     let left = names_left(c)
-    let earlier = hemolith.schema.first_refused(q.everything, a.changes, q.now, mut left)
+    let over: Option<Error> = .None
+    let earlier = hemolith.schema.first_refused(q.everything, a.changes, q.now, mut left) { over = why_stop(c.cutoff); over.is_none() }
+    // The last change may have been the long one.
+    if over.is_none() { over = why_stop(c.cutoff) }
+    if over is .Some(why) { return give_up_checking(mut c, why) }
     let .Some(e) = earlier else {
         c.problem = move found
         return stop
@@ -350,6 +359,8 @@ priv fn ask(mut c: Checker, q: Asked, mut a: Asking, s: hemolith.query.Statement
         .CreateIndex { name, table, fields } => {
             add(mut a, .CreateIndex { table: table.text.clone(), index: hemolith.schema.NewIndex { name: optional_text(name), fields: index_fields(fields) } }, table.span)
         },
+        .CreateTextIndex { name, table, field } => add(mut a, .CreateTextIndex { table: table.text.clone(), name: optional_text(name), field: field.text.clone() }, field.span),
+        .DropTextIndex { table, field } => add(mut a, .DropTextIndex { table: table.text.clone(), field: field.text.clone() }, field.span),
         .DropIndex(.Named(name)) => add(mut a, .DropIndex(.Named(name.text.clone())), name.span),
         .DropIndex(.On { table, fields }) => add(mut a, .DropIndex(.On { table: table.text.clone(), fields: index_fields(fields) }), table.span),
         .CreateType { name, values } => {
@@ -466,12 +477,22 @@ priv fn value_kind(v: hemolith.query.ValueType) -> hemolith.schema.NewType {
         .Date => .Date,
         .Time => .Time,
         .Timestamp => .Timestamp,
+        // The schema refuses a length that's too long, and no length that doesn't fit here is short enough.
+        .Vector { length, measure } => .Vector { length: std.num.min(length, std.u32.MAX.to_u64()).to_u32(), measure: same_measure(measure) },
         .Named(name) => .Enum(name.text.clone()),
     }
 }
 
+priv fn same_measure(m: hemolith.query.Measure) -> hemolith.value.Measure {
+    match m {
+        .Cosine => .Cosine,
+        .Euclidean => .Euclidean,
+        .Dot => .Dot,
+    }
+}
+
 /// The field type that a starting value is read as. `.None` for an enum or a reference, whose text the
-/// schema reads itself.
+/// schema reads itself, and for a vector, which can't have one.
 priv fn plain_kind(k: hemolith.schema.NewType) -> Option<hemolith.value.FieldType> {
     match k {
         .Text => .Some(.Text),
@@ -484,19 +505,23 @@ priv fn plain_kind(k: hemolith.schema.NewType) -> Option<hemolith.value.FieldTyp
         .Date => .Some(.Date),
         .Time => .Some(.Time),
         .Timestamp => .Some(.Timestamp),
-        .Choices(_) | .Enum(_) | .Reference(_) => .None,
+        .Choices(_) | .Enum(_) | .Reference(_) | .Vector { .. } => .None,
     }
 }
+
+/// `schema` has this code too, for a default that no value could make right.
+priv const NO_DEFAULT: Error.Kind = .Structure("default_not_allowed")
 
 /// Reads what comes after `default`. Text in quotes takes the type of the field, as it does anywhere.
 priv fn new_default(mut c: Checker, q: Asked, field: str, id: hemolith.query.ExprId, kind: Option<hemolith.value.FieldType>) -> hemolith.schema.NewDefault needs { std.sys.Clock } fails { Stop } {
     let at = q.request.span(id)
+    let is_bare = match q.request.expr(id) { .Literal(.Json(text)) => is_bare_null(text), .Literal(.Text(text)) => kind is .Some(.Json) && is_bare_null(text), _ => false }
+    if is_bare { fail refuse(mut c, NO_DEFAULT, at, "JSON can't be a bare null, so '$field' can't start as one. Leave default out, and mark the field optional if it can be missing.") }
     match q.request.expr(id) {
         .Now => return .Now,
-        .Literal(.Null) => fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value. Leave default out, and mark the field optional if it can be missing."),
+        .Literal(.Null) => fail refuse(mut c, NO_DEFAULT, at, "The starting value of '$field' has to be a plain value. Leave default out, and mark the field optional if it can be missing."),
         .Literal(.Text(text)) => {
             if kind is .Some(k) {
-                if k is .Json && is_bare_null(text) { fail refuse(mut c, .BadRule, at, "JSON can't be a bare null, so '$field' can't start as one. Leave default out, and mark the field optional if it can be missing.") }
                 if k is .Date | .Time | .Timestamp | .Bytes | .Json {
                     let owned = text.clone()
                     let read = try hemolith.value.read_text(owned, k)
@@ -541,6 +566,7 @@ priv fn value_of(h: Held, cell: Cell) -> Option<hemolith.value.Value> {
         .Text(at) => .Text(std.text.from_utf8_lossy(lend(h, at))),
         .Bytes(at) => .Bytes(lend(h, at).to_vec()),
         .Json(at) => return (try hemolith.value.read_json(std.text.from_utf8_lossy(lend(h, at)))).ok(),
+        .Vector(at) => .Vector(hemolith.value.vector_numbers(lend(h, at))),
     })
 }
 
@@ -657,7 +683,7 @@ priv fn kind_so_far(mut c: Checker, q: Asked, a: Asking, table: str, field: hemo
     let .Some(t) = saved_table(mut c, q, owner, field.span)? else { return .None }
     let .Some(f) = t.field_named(name) else { return .None }
     match f.kind {
-        .Enum(_) | .Reference(_) => .None,
+        .Enum(_) | .Reference(_) | .Vector { .. } => .None,
         _ => .Some(f.kind.clone()),
     }
 }

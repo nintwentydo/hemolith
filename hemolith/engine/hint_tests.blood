@@ -1,0 +1,244 @@
+/// What becomes of a request that gets a hint to stop, whether or not there's a reason for it.
+namespace hemolith.engine
+
+/// A request's clock, which only moves when the request sleeps. At one of its looks somebody gives the request a hint, or at every look from
+/// there on.
+priv layer Hinting(hint: std.sync.Atomic<bool>, looks: std.sync.Atomic<u64>, first: u64, last: u64, clock: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        let n = looks.fetch_add(1, .Relaxed) + 1
+        if n >= first && n <= last { hint.store(true, .Release) }
+        clock.load(.Relaxed)
+    }
+    fn sleep(d: std.time.Duration) { let _ = clock.fetch_add(d.ns.to_u64(), .Relaxed) }
+    ..
+}
+
+/// The disk. Whenever something is written to it, a request gets a hint, so each one comes while its change is being saved.
+priv layer HintingDisk(hint: std.sync.Atomic<bool>, writes: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        hint.store(true, .Release)
+        writes.fetch_add(1, .Relaxed)
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        hint.store(true, .Release)
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+/// When a request gets its hints: at which of its looks at the clock, counted from 1. `is_true` says whether its client has really gone by then.
+@derive(Copy)
+priv struct Hints { first: u64 = 0, last: u64 = 0, is_true: bool = false }
+
+/// How a request ended: `ok`, or the code of its error. `told` says whether `send` ever gave it a reason to stop. `looks` is how often it looked at the clock, and `slept` how many ms it waited to start again.
+priv struct End { code: str, maybe: bool, told: bool, looks: u64, slept: u64, answer: str }
+
+priv fn end_of(o: Opened, w: hemolith.server.Work, h: Hints, options: Options = Options {}) -> End needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    end_with(o, w, h, options, std.sync.Atomic.new(false), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+}
+
+priv fn end_with(o: Opened, w: hemolith.server.Work, h: Hints, options: Options, hint: std.sync.Atomic<bool>, looks: std.sync.Atomic<u64>, clock: std.sync.Atomic<u64>) -> End
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let answer = hemolith.wire.AnswerWriter.new()
+    let told = false
+    let ran = provide { Hinting(hint, looks, h.first, h.last, clock) } {
+        try answer_request(o, options, w, hint, mut answer) { mut _ =>
+            // What the server does: it takes the hint, then looks for itself.
+            hint.store(false, .Release)
+            if h.is_true && looks.load(.Relaxed) >= h.first { told = true; .Some(hemolith.wire.Error.new(.Limit, "client_left", "The client has gone.")) } else { .None }
+        }
+    }
+    let (code, maybe) = match ran { .Ok(_) => ("ok", false), .Err(e) => (e.code.clone(), e.maybe_done()) }
+    End { code, maybe, told, looks: looks.load(.Relaxed), slept: clock.load(.Relaxed) / MS, answer: std.text.from_utf8_lossy(answer.ready()).clone() }
+}
+
+priv fn end_with_hinting_disk(o: Opened, w: hemolith.server.Work, h: Hints, hint: std.sync.Atomic<bool>, writes: std.sync.Atomic<u64>) -> End
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { HintingDisk(hint, writes) } { end_with(o, w, h, Options {}, hint, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)) }
+}
+
+/// What a request says that nobody disturbs.
+priv fn told(o: Opened, who: Who, kind: hemolith.server.RequestKind, query: str) -> End needs { std.sys.Fs, std.sys.Clock, std.sys.Random } { end_of(o, work(who, kind, query, .None, std.u64.MAX), Hints {}) }
+
+/// A request, what undoes it, and how to see whether it happened.
+priv struct Tried { kind: hemolith.server.RequestKind, query: str, has_id: bool, undo: str, look: str }
+
+priv fn all_tried() -> Vec<Tried> { [
+    Tried { kind: .Query, query: "select n from Thing order by n desc", has_id: false, undo: "", look: "" },
+    Tried { kind: .Query, query: "insert into Thing set n = 100", has_id: false, undo: "delete from Thing where n = 100", look: "select count(*) as n from Thing where n = 100" },
+    Tried { kind: .Query, query: "insert into Thing set n = 100", has_id: true, undo: "delete from Thing where n = 100", look: "select count(*) as n from Thing where n = 100" },
+    Tried { kind: .Query, query: "update Thing set n = n + 1000 where n > 20; select n from Thing order by n", has_id: true, undo: "update Thing set n = n - 1000 where n > 1000", look: "select n from Thing where n > 1000 order by n" },
+    Tried { kind: .Structure, query: "create table Extra (n int)", has_id: false, undo: "drop table Extra", look: "select count(*) as n from Extra" },
+] }
+
+priv fn with_things(body: |Opened, Who| -> ()) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error, hemolith.access.Error, hemolith.run.Error } {
+    hemolith.tables.create("/db", small_options())?
+    let who = an_admin()?
+    let o = open_database("/db", 1, small_options())?
+    let made = told(o, who, .Structure, "create table Thing (n int)").code
+    assert made == "ok"
+    for n in 0..30 { assert told(o, who, .Query, "insert into Thing set n = $n").code == "ok" }
+    body(o, who)
+    close_opened(move o)
+}
+
+/// Each write with an ID needs a new one.
+priv fn id_number(n: u64) -> hemolith.server.Once needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    hemolith.server.Once { id: std.Uuid { hi: ms << 16 | 0x7000, lo: 0x8000_0000_0000_0000 + n }, fingerprint: [7u8; 32] }
+}
+
+priv fn id_for(t: Tried, n: u64) -> Option<hemolith.server.Once> needs { std.sys.Clock } { if t.has_id { .Some(id_number(n)) } else { .None } }
+
+/// Undoes what this did, and says whether that worked.
+priv fn undo(o: Opened, who: Who, t: Tried) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } { t.undo.is_empty() || told(o, who, t.kind, t.undo).code == "ok" }
+
+/// What there is to see of it. With no table to look in, that's an error.
+priv fn seen(o: Opened, who: Who, t: Tried) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if t.look.is_empty() { return "" }
+    let end = told(o, who, .Query, t.look)
+    if end.code == "ok" { end.answer.clone() } else { end.code.clone() }
+}
+
+test "hints: one with no reason changes nothing, whenever it comes, and the request is made once" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        with_things() { o, who =>
+            let ids: u64 = 0
+            for t in all_tried() {
+                ids += 1
+                let calm = end_of(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints {})
+                assert calm.code == "ok" && calm.looks > 0 && calm.slept == 0
+                let after = seen(o, who, t)
+                assert undo(o, who, t)
+                let restarts: u64 = 0
+                for at in 1..=calm.looks + 1 {
+                    ids += 1
+                    let end = end_of(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints { first: at, last: at })
+                    if end.code != "ok" || end.answer != calm.answer { dbg("${t.query}, a hint at look $at of ${calm.looks}: ${end.code}, ${end.answer}") }
+                    assert end.code == "ok" && end.answer == calm.answer && seen(o, who, t) == after
+                    assert undo(o, who, t)
+                    if end.slept > 0 { restarts += 1 }
+                }
+                // Otherwise nothing ever looked at the hint.
+                assert restarts > 0
+            }
+        }?
+    }
+}
+
+test "hints: a request whose client has gone is made or not, and says which" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        with_things() { o, who =>
+            let ids: u64 = 0
+            for t in all_tried() {
+                let before = seen(o, who, t)
+                ids += 1
+                let calm = end_of(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints {})
+                let after = seen(o, who, t)
+                assert undo(o, who, t)
+                let (stopped, unsure): (u64, u64) = (0, 0)
+                // Someone who looks for clients gives it a hint at every look from there on, or nobody does and it only has `send`.
+                for i in 0..2 * calm.looks {
+                    let (at, last) = (i % calm.looks + 1, if i < calm.looks { std.u64.MAX } else { 0 })
+                    ids += 1
+                    let end = end_of(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints { first: at, last, is_true: true })
+                    assert end.told == (end.code == "client_left")
+                    assert end.code == "ok" || end.code == "client_left"
+                    assert seen(o, who, t) == (if end.code == "ok" { after } else { before })
+                    // Only a write with an ID can have an earlier copy that nobody has looked for yet.
+                    assert !end.maybe || t.has_id
+                    if end.maybe { unsure += 1 }
+                    if end.code == "client_left" { stopped += 1 }
+                    else if !t.look.is_empty() {
+                        // It was on its way to be saved, so the hint came too late.
+                        assert end.slept == 0
+                    }
+                    if end.code == "client_left" && t.has_id {
+                        // Being stopped is never the reply to a write, so the same ID still works, and once.
+                        for _ in 0..2 { assert end_of(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints {}).answer == calm.answer }
+                        assert seen(o, who, t) == after
+                    }
+                    if end.code == "ok" || t.has_id { assert undo(o, who, t) }
+                }
+                assert stopped > 0 && (unsure > 0) == t.has_id
+            }
+        }?
+    }
+}
+
+// By then nobody can take it back, so it must neither fail nor start again.
+test "hints: a change that's being saved goes on, whether or not its client has gone" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        with_things() { o, who =>
+            let ids: u64 = 0
+            for t in all_tried() {
+                if t.look.is_empty() { continue }
+                ids += 1
+                let calm = end_of(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints {})
+                let after = seen(o, who, t)
+                assert undo(o, who, t)
+                for is_true in [false, true] {
+                    ids += 1
+                    let (hint, writes) = (std.sync.Atomic.new(false), std.sync.Atomic.new(0u64))
+                    let first = if is_true { calm.looks + 1 } else { 0u64 }
+                    let end = end_with_hinting_disk(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints { first, last: first, is_true }, hint, writes)
+                    assert writes.load(.Relaxed) > 0
+                    assert end.code == "ok" && end.slept == 0 && end.answer == calm.answer && seen(o, who, t) == after
+                    assert undo(o, who, t)
+                }
+            }
+        }?
+    }
+}
+
+test "hints: a request that gets one with no reason at every look ends when its time is up" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        with_things() { o, who =>
+            let ids: u64 = 0
+            for t in all_tried() {
+                let before = seen(o, who, t)
+                ids += 1
+                let calm = end_of(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints {})
+                assert undo(o, who, t)
+                ids += 1
+                let end = end_of(o, work(who, t.kind, t.query, id_for(t, ids), 1_000 * MS), Hints { first: 1, last: std.u64.MAX })
+                // Each wait is longer than the one before, up to 64 ms, so it starts 21 times at the most.
+                assert end.code == "out_of_time" && end.slept > 900 && end.slept <= 1_000 && end.looks <= 18 * (calm.looks + 2)
+                assert seen(o, who, t) == before
+            }
+        }?
+    }
+}
+
+priv fn row_id(n: u64) -> str { "'0198b3c0-0000-7000-8000-0000000001${std.text.fmt_hex_u64(n, 2)}'" }
+
+test "hints: one with no reason doesn't use up the tries that a request may need for itself" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        with_things() { o, who =>
+            assert told(o, who, .Structure, "create table Person (name text unique, n int); create table Post (author references Person, at int); create index on Post (at desc); create table Link (a references Person, b references Person, between a and b inverse friends)").code == "ok"
+            for i in 0..15u64 { assert told(o, who, .Query, "insert into Person set id = ${row_id(i)}, name = 'p$i', n = $i").code == "ok" }
+            for i in 0..60u64 { assert told(o, who, .Query, "insert into Post set author = ${row_id(if i % 5 < 2 { 3 } else { i % 15 })}, at = ${i * 7 % 60}").code == "ok" }
+            for i in 0..20u64 { assert told(o, who, .Query, "insert into Link set a = ${row_id(i % 15)}, b = ${row_id(i * 3 % 14)}").code == "ok" }
+            let own_restarts: u64 = 0
+            for query in ["select at from Post where author.name = 'p7' order by at", "select end.name as e, count(*) as n from paths(Link, 2) where start.name = 'p1' group by end order by n desc, e"] {
+                let plenty = told(o, who, .Query, query)
+                assert plenty.code == "ok"
+                let seen_ok = false
+                for units in 0..400u64 {
+                    let options = Options { limits: hemolith.run.Limits { work: units, ..(Options {}).limits } }
+                    let calm = end_of(o, work(who, .Query, query, .None, std.u64.MAX), Hints {}, options)
+                    if calm.looks > plenty.looks { own_restarts += 1 }
+                    for at in 1..=calm.looks {
+                        let end = end_of(o, work(who, .Query, query, .None, std.u64.MAX), Hints { first: at, last: at }, options)
+                        assert end.code == calm.code && end.answer == calm.answer
+                    }
+                    if calm.code == "ok" { seen_ok = true }
+                }
+                assert seen_ok
+            }
+            // Otherwise no request ever started over by itself, and this proves nothing.
+            assert own_restarts > 0
+        }?
+    }
+}

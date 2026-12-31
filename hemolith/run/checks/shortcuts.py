@@ -57,6 +57,7 @@ class Shapes:
         self.both = self.chance(0.6)
         self.one_link = self.chance(0.45)
         self.loose = self.chance(0.4)        # whether a post can have no author
+        self.measure = self.pick("cosine", "euclidean", "dot")
         self.named = self.chance(0.3)        # whether every name is another one
 
         def rule(can_be_missing):
@@ -70,7 +71,7 @@ class Shapes:
             f"create table Person (name text{' unique' if self.named else ''}, n int optional, boss references Person optional{rule(True)} inverse staff)",
             f"create table Link ({ends}, w int optional, by references Person optional{rule(True)}, {', '.join(x for x in (unique, between) if x)})",
             f"create table Post (author references Person{' optional' if self.loose else ''}{rule(self.loose)} inverse posts, at int{' optional' if self.chance(0.4) else ''}, "
-            f"score int optional, kind text, about references Person optional{rule(True)})",
+            f"score int optional, kind text, about references Person optional{rule(True)}, body text{' optional' if self.chance(0.4) else ''}, near vector(2, {self.measure}) optional)",
             f"create table Liked (post references Post{rule(False)} inverse likes, person references Person{rule(False)} inverse liked, m int{', unique (post, person)' if self.chance(0.6) else ''})",
             "create table Seen (k int, n int optional)",      # for what a step in the middle of a request reads
         ]
@@ -80,7 +81,10 @@ class Shapes:
             if self.chance(0.3):
                 table, fields = index[:-1].split(" (")
                 indexes.append(t.CreateIndex(0, 0, None, 0, table, 0, tuple(fields.split(", "))))
+        indexes += [t.CreateIndex(0, 0, None, 0, table, 0, (field,), text=True) for table, field in (("Post", "body"), ("Person", "name"))]
         self.at_missing = "at int optional" in tables[2]
+        self.body_missing = "body text optional" in tables[2]
+        self.body = "" if self.body_missing else ", body = 'cat'"      # what a new post has to have
         size = self.pick(0, 1, 2, 4, 7, 12, 12, 20)
         n = 0
 
@@ -114,7 +118,9 @@ class Shapes:
             for id in ids(self.pick(0, 1, 5, 15, 40, 80)):
                 rows["Post"].append({"id": id, "author": None if self.loose and self.chance(0.2) else anyone(),
                                      "at": None if self.at_missing and self.chance(0.2) else str(r.randrange(self.pick(3, 12, 60))),
-                                     "score": self.pick(None, "0", "1", "2", "3"), "kind": self.pick("x", "y", z), "about": self.pick(None, anyone())})
+                                     "score": self.pick(None, "0", "1", "2", "3"), "kind": self.pick("x", "y", z), "about": self.pick(None, anyone()),
+                                     "body": None if self.body_missing and self.chance(0.2) else self.pick("cat", "cat", "dog", "cat dog", "a cat and a dog", "bird"),
+                                     "near": self.pick(None, [1, 0], [1, 0], [0, 1], [1, 1], [2, 0], [-1, 0])})
             r.shuffle(rows["Post"])
             pairs = set()
             for id in ids(self.pick(0, 2, 10, 40, 80) if rows["Post"] else 0):
@@ -162,6 +168,23 @@ class Shapes:
         x = self.pick(*numbers)
         return self.pick(f"6 / {x} > 1", f"{x} + 1 > 1", f"{x} is null", f"{x} * 4000000000000000000 > 0", f"6 / {x} > 1")
 
+    # Searches. There are few different texts and vectors, so that many rows tie.
+
+    def said(self, *words):
+        """Some words to look for."""
+        what = self.pick(*words)
+        return self.param(what) if self.chance(0.3) else f"'{what}'"
+
+    def matching(self, field="body"):
+        words = ("ann", "bob", "ann bob", "p3", "nobody") if field.endswith("name") else ("cat", "dog", "cat dog", "bird", "fish", "cat fish")
+        return f"{self.pick('matches', 'matches', 'matches_all')}({field}, {self.said(*words)})"
+
+    def measured(self, dot=""):
+        """A number that a row gets from a search. It's never refused."""
+        if self.chance(0.55):
+            return f"score({dot}body, {self.said('cat', 'dog', 'cat dog', 'fish')})"
+        return f"distance({dot}near, {self.said('[1, 0]', '[0, 2]', '[3, 1]')})"
+
     def simple(self, x):
         return f"{x} {self.pick('=', '!=', '<', '<=', '>', '>=')} {self.pick('0', '1', '2', '3', self.param(self.rng.randrange(4)))}"
 
@@ -194,7 +217,7 @@ class Shapes:
 
     def request(self):
         self.params = {}
-        make = self.pick(self.of_friends, self.of_friends, self.joined, self.joined, self.reaching, self.feed, self.feed, self.feed, self.newest, self.newest, self.pair_of_ends,
+        make = self.pick(self.of_friends, self.of_friends, self.joined, self.joined, self.reaching, self.feed, self.feed, self.feed, self.newest, self.newest, self.pair_of_ends, *[self.searched] * 6,
                          self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted, self.beside, self.beside,
                          self.several, self.several, self.several, self.several, self.several, self.mended, self.mended, self.mended)
         text = make()
@@ -259,7 +282,7 @@ class Shapes:
 
     def columns(self, *worked):
         """Columns of a post. Some of them can be refused, and then no row can be left out."""
-        some = ["at", "score", "kind", "author.name", "author.id", "count(likes)", "exists(%s)" % self.liked("post"), "list(person.name from likes order by m, id limit 2)", *worked]
+        some = ["at", "score", "kind", self.measured(), self.matching(), "author.name", "author.id", "count(likes)", "exists(%s)" % self.liked("post"), "list(person.name from likes order by m, id limit 2)", *worked]
         made = self.rng.sample(some, self.pick(1, 2, 3))
         if self.chance(0.25):
             made.append(self.pick("6 / score", "score * 4000000000000000000", "one(Person where name = 'ann').n", "sum(m from likes)", "avg(m from likes)", "6 / count(likes)"))
@@ -274,21 +297,35 @@ class Shapes:
     def feed(self):
         """The newest posts by the people somebody's linked with."""
         extra = [lambda: self.simple("score"), lambda: self.risky("score"), lambda: f"kind = {self.pick(chr(39) + 'x' + chr(39), chr(39) + 'y' + chr(39))}",
-                 lambda: self.simple("at"), lambda: f"exists({self.liked('post')})", lambda: f"not exists({self.linked('author', 'o.about')})"]
-        by = self.pick(f"exists({self.linked('author', 'o.about')})", f"exists({self.linked('author', 'o.about')})", f"exists({self.linked('author', 'o.about')})", f"exists({self.linked('about', 'o.author')})",
+                 lambda: self.simple("at"), lambda: f"exists({self.liked('post')})", lambda: f"not exists({self.linked('author', 'o.about')})", self.matching]
+        by = self.pick(self.matching("author.name"), f"exists({self.linked('author', 'o.about')})", f"exists({self.linked('author', 'o.about')})", f"exists({self.linked('author', 'o.about')})", f"exists({self.linked('about', 'o.author')})",
                        f"author.boss = {self.person(whole=True)}", f"author.name = {self.pick(repr('ann'), repr('bob'), repr('p3'))}", f"author.n = {self.pick('0', '1', '2')}", f"author = {self.person(whole=True)}")
         return f"select {self.columns()} from Post as o{self.where(by, likely=0.3, extra=extra)}{self.tail(*self.pick(['at', 'id'], ['at'], ['at', 'score', 'id'], ['count(likes)', 'at'], ['kind', 'at', 'id']))}"
 
     def newest(self):
         """The first few rows in some order, of every post or of one person's."""
-        order = self.pick(["at", "id"], ["at"], ["at", "score", "id"], ["score", "at"], ["at", "count(likes)"], ["kind", "at", "id"], ["at", "6 / score"], ["author.name", "at"])
-        extra = [lambda: self.simple("score"), lambda: self.risky("score", "at"), lambda: "kind = 'x'", lambda: self.simple("at")]
+        order = self.pick(["at", "id"], ["at"], ["at", "score", "id"], ["score", "at"], ["at", "count(likes)"], ["kind", "at", "id"], ["at", "6 / score"], ["author.name", "at"], [self.measured(), "at"], [self.measured()])
+        extra = [lambda: self.simple("score"), lambda: self.risky("score", "at"), lambda: "kind = 'x'", lambda: self.simple("at"), self.matching]
         if self.chance(0.4):
             return f"select {self.columns()} from Post{self.where(self.pick(f'author = {self.person(whole=True)}', ''), extra=extra)}{self.tail(*order, likely=0.95)}"
-        values = ", ".join(self.rng.sample(["id", "at", "score", "kind", "count(likes)", "6 / score", "author.n", "exists(%s)" % self.liked("post")], self.pick(1, 2, 3)))
+        values = ", ".join(self.rng.sample(["id", "at", "score", "kind", "count(likes)", "6 / score", "author.n", self.measured(), "exists(%s)" % self.liked("post")], self.pick(1, 2, 3)))
         base = self.pick("posts", "posts", "boss.posts")
         few = self.tail(*order, likely=0.95)
         return f"select id as i, list({values} from {base}{self.where(extra=extra)}{few}) as newest from Person{self.where(self.pick(f'id = {self.person()}', ''))}"
+
+    def searched(self):
+        """Posts by how well they match, with many ties. A shortcut can find them in any order, and the oldest still comes first."""
+        first, second = self.measured(), self.measured()
+        by = self.pick("", self.matching(), self.matching(), f"exists({self.linked('author', 'o.about')})", f"author = {self.person(whole=True)}", "at >= 2", f"author.name = {self.pick(repr('ann'), repr('bob'))}",
+                       f"exists({self.liked('post')})", self.matching("author.name"))
+        extra = [lambda: self.simple("at"), lambda: self.risky("score"), lambda: "kind = 'x'", self.matching, lambda: self.simple("score"), lambda: f"{first} > {self.pick('0', '0.3', '1.2')}"]
+        where = self.where(by, extra=extra)
+        if self.chance(0.25):       # Which of the rows that look the same is kept decides the order.
+            return f"select distinct kind, {first} as s from Post as o{where}{self.tail(*self.pick(['s'], ['s'], ['s', 'kind']), likely=0.95)}"
+        if self.chance(0.2):
+            return f"select id as i, list(o.id from posts as o{where.replace('author', 'about')}{self.tail(first, *self.pick([], ['at'], ['kind']), likely=0.95)}) as c from Person"
+        orders = [["s"], ["-s"], ["s + 1"], ["1 - s"], ["s * 0"], ["s", "d"], ["at", "s"], ["kind", "d"], ["kind", "at", "-d"], ["at", "s + d"], [first], [first, "at"], ["d", "id"], ["s is null", "kind"]]
+        return f"select id as i, {first} as s, {second} as d{self.pick('', ', 6 / score as r', ', kind as k')} from Post as o{where}{self.tail(*self.rng.choice(orders), likely=0.95)}"
 
     def pair_of_ends(self):
         """Links picked out by both of their ends."""
@@ -304,7 +341,7 @@ class Shapes:
     def lists(self):
         """Small tables with a row picked out by its ID or by another reference."""
         table, base, id, extra = self.pick(
-            ("Person", "posts", "Post", [lambda: self.simple("at"), lambda: self.risky("score")]), ("Person", "staff", "Person", [lambda: self.simple("n"), lambda: self.risky("n")]),
+            ("Person", "posts", "Post", [lambda: self.simple("at"), lambda: self.risky("score"), self.matching]), ("Person", "staff", "Person", [lambda: self.simple("n"), lambda: self.risky("n")]),
             ("Post", "likes", "Liked", [lambda: self.simple("m"), lambda: self.risky("m")]), ("Person", "liked", "Liked", [lambda: self.simple("m")]))
         what = self.pick(f"id = {self.id_of(id)}", f"id = {self.id_of(id)}", {"posts": f"about = {self.person(whole=True)}", "staff": f"boss.id = {self.person()}", "likes": f"person = {self.person(whole=True)}",
                                                                                 "liked": f"post = {self.id_of('Post')}"}[base])
@@ -332,13 +369,13 @@ class Shapes:
     def through(self):
         """Rows picked out by what a reference leads to."""
         table, path, extra, columns = self.pick(
-            ("Post", self.pick("author", "about", "author.boss"), [lambda: self.simple("score"), lambda: self.risky("score"), lambda: "kind = 'x'"], "at"),
+            ("Post", self.pick("author", "about", "author.boss"), [lambda: self.simple("score"), lambda: self.risky("score"), lambda: "kind = 'x'", self.matching], "at"),
             ("Liked", self.pick("person", "post.author", "post"), [lambda: self.simple("m"), lambda: self.risky("m")], "m"),
             ("Link", self.pick("by") if self.both else self.pick("a", "b", "by"), [lambda: self.simple("w")], "w"), ("Person", "boss", [lambda: self.simple("n"), lambda: self.risky("n")], "n"))
         if path == "post":
             tests = [f"post.at = {self.pick(1, 2, 3)}", f"post.author = {self.person(whole=True)}", f"post.kind = 'x'", f"post.id = {self.id_of('Post')}", "post.score is null"]
         else:
-            tests = [f"{path}.name = {self.pick(repr('ann'), repr('bob'), repr('p4'))}", f"{path}.n = {self.pick(0, 1, 2)}", f"{path}.boss = {self.person(whole=True)}", f"{path}.id = {self.person()}",
+            tests = [self.matching(f"{path}.name"), f"{path}.name = {self.pick(repr('ann'), repr('bob'), repr('p4'))}", f"{path}.n = {self.pick(0, 1, 2)}", f"{path}.boss = {self.person(whole=True)}", f"{path}.id = {self.person()}",
                      f"exists({self.linked(path)})", f"not exists({self.linked(path)})", f"not {path}.n = {self.pick(0, 1)}", f"{path}.n is null", f"exists({path}.staff where id = {self.person()})", f"exists({path}.posts where id = {self.id_of('Post')})"]
         where = self.wheres(self.rng.choice(tests), self.rng.choice(tests) if self.chance(0.25) else "", likely=0.35, extra=[*extra, lambda: self.risky(f"{path}.n" if path != "post" else "post.at")])
         order = self.tail(columns, "id")
@@ -392,7 +429,7 @@ class Shapes:
             return f"insert into Person set id = '{id}', name = {self.pick(repr('ann'), repr('p3'), repr('new'))}, n = {self.pick(1, 2, 3)}{boss}"
 
         def add_post():
-            return f"insert into Post set id = '{fresh()}', author = {who()}, at = {self.pick(1, 2, 3, 99)}, kind = 'x'{self.pick('', f', about = {who()}')}"
+            return f"insert into Post set id = '{fresh()}', author = {who()}, at = {self.pick(1, 2, 3, 99)}, kind = 'x'{self.body}{self.pick('', f', about = {who()}')}"
 
         def delete_person():
             id = self.pick(*(self.people or new), *sorted(added))      # Python orders a set differently each time it runs.
@@ -460,7 +497,7 @@ class Shapes:
             return [f"update Person set name = {self.pick(repr('ann'), repr('p3'))} where {self.pick('true', self.simple('n'))}"], back
 
         def not_yet():
-            ways = [f"insert into Post set id = '{fresh()}', author = '{late}', at = {self.pick(1, 99)}, kind = 'x'", f"update Post set {self.pick('author', 'about')} = '{late}' where {self.simple('at')}",
+            ways = [f"insert into Post set id = '{fresh()}', author = '{late}', at = {self.pick(1, 99)}, kind = 'x'{self.body}", f"update Post set {self.pick('author', 'about')} = '{late}' where {self.simple('at')}",
                     f"update Person set boss = '{late}' where {self.pick('true', self.simple('n'))}", f"update Link set {self.pick('a', 'b', 'by')} = '{late}' where {self.simple('w')}",
                     f"insert into Link set id = '{fresh()}', a = {someone()}, b = '{late}', w = 1"]
             mend = [f"insert into Person set id = '{late}', name = 'late', n = 1, boss = {self.pick('null', someone())}"]
@@ -481,7 +518,7 @@ class Shapes:
             own = let_go(id)
             if self.chance(0.2):
                 own.pop(self.rng.randrange(len(own)))
-            again = self.pick("", "", f"update Post set {self.pick('author', 'about')} = {id} where {self.simple('at')}", f"insert into Post set id = '{fresh()}', author = {id}, at = 5, kind = 'x'")
+            again = self.pick("", "", f"update Post set {self.pick('author', 'about')} = {id} where {self.simple('at')}", f"insert into Post set id = '{fresh()}', author = {id}, at = 5, kind = 'x'{self.body}")
             return ["; ".join(own + [f"delete from Person where id = {id}"])] + [again] * bool(again), let_go(id) if again or self.chance(0.5) else []
         broken, mend = [], []
         for make in self.rng.sample([lambda: twice("Link", f"update Link set {self.pick('a', 'b')} = {someone()} where {self.pick('true', self.simple('w'))}"), same_pair, same_name, not_yet, gone, gone_quietly, gone_quietly,
@@ -538,7 +575,7 @@ class Shapes:
             ways += [f"exists({self.linked('')})", f"name = {self.pick(repr('ann'), repr('bob'), repr('p2'))}"]
         steps = [f"delete from {table} where {self.rng.choice(ways)}"]
         if self.chance(0.04):
-            steps.append(f"insert into Person set id = {gone}, name = 'again'" if table == "Person" else f"insert into Post set id = {gone}, author = {self.id_of('Person')}, at = 1, kind = 'x'")
+            steps.append(f"insert into Person set id = {gone}, name = 'again'" if table == "Person" else f"insert into Post set id = {gone}, author = {self.id_of('Person')}, at = 1, kind = 'x'{self.body}")
 
         def follow(name, to):
             where = f"{to} = {gone}"
@@ -565,7 +602,8 @@ def code_of(reply):
 
 
 def without_indexes(case):
-    return replace(case, tables=tuple(x for x in case.tables if not isinstance(x, t.CreateIndex)))
+    """A text index stays, because nothing can be searched without one."""
+    return replace(case, tables=tuple(x for x in case.tables if not isinstance(x, t.CreateIndex) or x.text))
 
 
 def with_fitting_indexes(case):
@@ -598,6 +636,19 @@ def could_be(code, text):
 
 def only_reads(case):
     return all(isinstance(s, t.Select) for s in case.request)
+
+
+def by_measure(case):
+    """Whether a request puts rows in order of a score or a distance. Then `hemolith/run` settles every tie by age, `distinct` included, so
+    its answers are the same to the letter. `conformance/search.md` promises less than that, and so does the reference."""
+    def measures(tree, headings):
+        return any(isinstance(x, t.Call) and x.name in ("score", "distance") or isinstance(x, t.Name) and headings.get(x.name) for x in generate.nodes(tree))
+
+    def is_one(s):
+        if not isinstance(s, t.Select) or s.source.kind != "table" or s.group or any(isinstance(x, t.Call) and x.name in ("count", "sum", "min", "max", "avg") for x in generate.nodes(s)):
+            return False
+        return any(measures(key, {c.heading: measures(c.value, {}) for c in s.columns}) for key, _ in s.order)
+    return only_reads(case) and all(is_one(s) for s in case.request)
 
 
 class Kept:
@@ -657,7 +708,7 @@ class Two(Checks):
         self.ways = {"With shortcuts": self, "Without shortcuts": self.plain, "Giving up on shortcuts": self.wary, "Sticking to shortcuts": self.stubborn}
         for checks in self.ways.values():
             checks.program = Kept(checks.program)
-        self.reference = (None, None, None, None, None)
+        self.reference = (None, None, None)
         self.troubles = []
 
     def close(self):
@@ -682,16 +733,17 @@ class Two(Checks):
                 raise Different(f"{how}: the reference gives {asked.code}, and nothing in the request could give {code}.")
         return found
 
-    def ask(self, case, text=None, rows=None):
+    def ask(self, case, text=None, rows=None, evaluator=generate.Near, steps=40_000):
         """The reference has no use for an index, and can't read one that goes backwards. It gets more room than usual."""
         plain = without_indexes(case)
         rows = rows or plain.rows
         if self.reference[0] is not rows or self.reference[1] != plain.schema:
-            db = Database(most_work=40_000)
+            db = Database()
             db.open(plain.schema, rows)
-            self.reference = (rows, plain.schema, db, db.state, db.dump())
-        _, _, db, state, before = self.reference
+            self.reference = (rows, plain.schema, (db, db.state, db.dump()))
+        db, state, before = self.reference[2]
         db.state = state        # It makes a copy before it changes anything.
+        db.evaluator, db.most_work = evaluator, steps
         try:
             answer, changed = db.ask(text or plain.text, plain.params)
         except Refused as error:
@@ -746,6 +798,10 @@ class Two(Checks):
         # `any-one-error` in `conformance/readings.md` says. Each has already been held against the reference.
         if len({"refused" if x.startswith("refused") else x for x in found.values()}) > 1:
             raise Different("They don't agree. " + ". ".join(f"{how}: {what}" for how, what in found.items()))
+        if asked.answer and by_measure(case):
+            exact = {how: [checks.program.ask(case.text, case.params).get(k) for k in SAID] for how, checks in self.ways.items()}
+            if any(x != exact["With shortcuts"] for x in exact.values()):
+                raise Different("Every tie should be settled the same way. " + ". ".join(f"{how}: {what}" for how, what in exact.items()))
         return found["With shortcuts"]
 
 
