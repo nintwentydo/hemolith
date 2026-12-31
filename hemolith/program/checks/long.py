@@ -617,6 +617,13 @@ def quiet(server, people):
 
 def whole(server, sellers):
     """When everyone has stopped: whether all rows together are the sellers' rows, and lead where they should."""
+    try:
+        compare_all(server, sellers)
+    except Refused as e:  # Nobody else is there and every row is, so there's nothing to refuse. A row that leads nowhere is one reason.
+        problem(f"a question about all of the rows was refused with {e}")
+
+
+def compare_all(server, sellers):
     c, sums = server.client(timeout=PATIENCE), collections.Counter()
     for s in sellers:
         for p, quantity, _ in s.rows.lines.values():
