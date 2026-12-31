@@ -67,7 +67,7 @@ func breakQueries(ctx context.Context, d DB, name string) error {
 		}
 	case *hemolithDB:
 		switch name {
-		case "wrong-tie": // in the queries, and in the step of `friend_feed` that the driver does
+		case "wrong-tie": // in the queries, and with `feed=client` in the step that the driver does
 			hemolithNewer = func(a, b FeedItem) int {
 				return cmp.Or(cmp.Compare(b.CreatedAt, a.CreatedAt), cmp.Compare(a.Post, b.Post))
 			}

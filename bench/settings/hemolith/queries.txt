@@ -32,13 +32,12 @@ select count(*) as people from reachable(Friendship) where start.id = $id and ho
 -- name: shortest_route
 select list(id from nodes) as route from shortest(Friendship) where start.id = $from and end.id = $to limit 1
 
--- Each friend's 10 newest posts. The driver picks the 10 newest of those, because a query can't take posts from several friends and keep
--- only the newest few of them all without looking at every post there is.
+-- Hemolith starts from the friends, and only looks at their posts.
 -- name: friend_feed
-select end.id as author, end.name as name, list(id, created_at, text, count(likes) from end.posts order by created_at desc, id desc limit 10) as posts
-from paths(Friendship, 1) where start.id = $id
-
--- The one an app would write first. `--opt feed=plain` asks this one instead. It looks at every post.
--- name: friend_feed_plain
 select id, created_at, author.id as author, author.name as name, text, count(likes) as likes from Post
 where exists(author.friends where id = $id) order by created_at desc, id desc limit 10
+
+-- Each friend's 10 newest posts. `--opt feed=client` asks this one instead, and the driver picks the 10 newest of those.
+-- name: friend_feed_each
+select end.id as author, end.name as name, list(id, created_at, text, count(likes) from end.posts order by created_at desc, id desc limit 10) as posts
+from paths(Friendship, 1) where start.id = $id
