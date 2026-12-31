@@ -40,7 +40,7 @@ MORE_OF = {"does_not_fit": ("drop optional", "drop optional", "set optional", "d
 
 TYPES = {"Stage": ("open", "paid", "done"), "Grade": ("b", "a")}       # the two lists of choices generate.py uses
 TABLES = ("Shop", "Trip", "Person", "Note", "Item", "Store", "Place", "Box")
-FIELDS = ("colour", "stock", "level", "grade", "total", "label", "since", "extra", "name", "cost")
+FIELDS = ("colour", "stock", "level", "grade", "total", "label", "since", "extra", "name", "cost", "date", "time")    # The last two are in checks as well.
 WAYS = ("others", "links", "peers", "back", "near", "pals")
 CONVERTS = {("int", "decimal"), ("int", "float"), ("decimal", "int")}
 

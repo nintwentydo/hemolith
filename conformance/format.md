@@ -133,10 +133,10 @@ These come from changing the structure. The first five depend on the rows there 
 | `unique_clash`, `check_failed` | As above. Saved rows break a new rule, or a check that's asked again after its field changed type. |
 | `cannot_convert` | A type that never becomes the other, even in an empty table |
 | `converted_twice` | Changing a field's type after the same list of changes added it, or already had to write it again in every row |
-| `field_in_use` | Dropping a field that a check, a unique rule, an index, the ends or `named by` uses, or renaming one that a check names |
+| `field_in_use` | Dropping a field that a check, a unique rule, an index, the ends or `named by` uses, or renaming one that a check uses. A check uses a field if the word is in it. |
 | `table_in_use` | Dropping a table that another table can point to |
 | `type_in_use` | Dropping an enum type that a field uses |
-| `choice_in_check` | Renaming or dropping a choice that a check names, or a new type that leaves it out |
+| `choice_in_check` | Renaming or dropping a choice that a check uses, or a new type that leaves it out. A check uses a choice if that quoted text is in it. |
 | `choice_in_use` | Taking away a choice that's a field's default, with `drop value` or a new list of choices |
 | `one_end_unique` | A unique rule on only one end of a two-way link, when a table that already exists would get one. In `create table` it's `bad_rule`. |
 | `unknown_rule`, `unknown_index`, `unknown_type`, `unknown_choice` | Changing or dropping one that isn't there. A field with a type that isn't there is `syntax`. |

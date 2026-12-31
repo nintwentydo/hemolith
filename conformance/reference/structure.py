@@ -210,9 +210,6 @@ class Changer:
         try:
             return Checker(self.schema, {}, said).rule(table, t.Parser(said).expression(), 0)
         except Refused as error:
-            if error.code == "bad_value":       # Only a choice can stop being one.
-                raise Refused("choice_in_check", f"{table.name} has check ({said}), and this would take away a choice it "
-                              "names. Drop the check first.") from None
             raise Refused(error.code, f"{table.name} has check ({said}), which wouldn't work any more. {error.message}") from None
 
     # Finding things
@@ -230,9 +227,17 @@ class Changer:
 
     @staticmethod
     def checks_on(table, name):
-        """The text of each check that names a field."""
-        return [said for rule, said in table.checks
-                if any(isinstance(n, Get) and isinstance(n.base, Row) and n.name == name for n in everything(rule))]
+        """The text of each check that uses a field, which is each one with that word in it. `date '2020-01-01'` has the word `date`."""
+        return [said for _, said in table.checks if any(token.kind == "name" and token.text == name for token in t.tokens(said))]
+
+    @staticmethod
+    def keep_choices(table, gone):
+        """A check uses a choice if it has that quoted text in it, whichever field the text is for."""
+        for _, said in table.checks:
+            for token in t.tokens(said):
+                if token.kind == "text" and token.text[1:-1].replace("''", "'") in gone:
+                    raise Refused("choice_in_check", f"{table.name} has check ({said}), and this would take away {token.text}. Drop the "
+                                  "check first.")
 
     def refuse_checked(self, table, name, at):
         if self.checks_on(table, name):
@@ -392,6 +397,8 @@ class Changer:
         if isinstance(default, Unfit):
             raise Refused("does_not_fit", f"The starting value of {name!r} doesn't fit {self.checker.a(new)}. Change or drop it "
                           "first.", e.at)
+        if new.name == "enum":
+            self.keep_choices(table, set(old.choices) - set(new.choices))
         back = self.back_name(table.name, name)
         table.fields[name] = replace(f, type=new, default=default, enum=named)
         if back:
@@ -604,6 +611,10 @@ class Changer:
             if e.to in old:
                 raise Refused("duplicate_name", f"{e.to!r} is already one of the choices.", e.at)
             self.good_choices(((e.to, e.at),))
+
+        if e.what != "add value":
+            for table, _ in fields:
+                self.keep_choices(table, {e.choice})
 
         def now(text):
             return e.to if e.what == "rename value" and text == e.choice else text

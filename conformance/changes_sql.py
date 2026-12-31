@@ -13,7 +13,7 @@ from .changes_case import STATIC, Case, Outcome, ask, by_rows, opened, said, use
 from .databases import SqlError, columns_of, decode, quoted
 from .reference import structure_text as s
 from .reference import text as t
-from .shape import Shape, atoms, is_change
+from .shape import Shape, atoms, is_change, write
 from .to_sql import Disagree, Scope, Skip, Sql, Translator, shape as bare, translate
 
 MOST_DECIMAL = 2**96 - 1
@@ -524,8 +524,7 @@ class Side:
             case "type":
                 self.convert(after, table, new, e.name, i, notes)
                 if self.written_again(table, new, e.name):      # Otherwise no value changes, so no rule has to look again.
-                    notes.checks += [(table.made, bare(check)) for check in table.checks
-                                     if any(isinstance(x, t.Name) and x.name == e.name for x in generate.nodes(check))]
+                    notes.checks += [(table.made, bare(check)) for check in table.checks if e.name in self.words(check)]
                     notes.build_again(table.made, lambda names: e.name in names, i)
             case "set default":
                 self.set_default(after, new, e.name)
@@ -618,6 +617,11 @@ class Side:
         for row, (x, target) in back.items():
             del lost[row]
             self.send(f"update {name} set {now} = '{target}'{f", {column} = '{x}'" if len(after) > 1 else ''} where id = '{row}'")
+
+    @staticmethod
+    def words(check):
+        """Every word in a check, apart from the quoted text. `date '2020-01-01'` has the word `date`, which could be a field too."""
+        return re.findall(r"\w+", re.sub("'(?:[^']|'')*'", " ", write(check)))
 
     @staticmethod
     def written_again(table, new, f):

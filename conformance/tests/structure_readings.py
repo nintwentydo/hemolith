@@ -171,6 +171,12 @@ class StructureReadings:
         self.tries("type_in_use", "drop type Status")
         self.tries(None, "alter table Item drop column st; drop type Status; create type Status as enum ('x')")
 
+    def test_words_in_checks(self):
+        start = "alter table Item add column date date optional, add column on_ date optional, add check (on_ > date '2020-01-01'), add check (t != 'a')"
+        for change, code in (("drop column date", "field_in_use"), ("rename column date to day", "field_in_use"), ("drop column n", None), ("alter column s drop value 'a'", "choice_in_check"),
+                             ("alter column s rename value 'a' to 'z'", "choice_in_check"), ("alter column s type enum('b')", "choice_in_check"), ("alter column s drop value 'b'", None)):
+            self.tries(code, start, f"alter table Item {change}")
+
     def test_shared_names(self):
         for ask in ("create table Status (n int)", "create type Shop as enum ('a')", "alter table Bin rename to Status", "alter type Status rename to Bin"):
             self.tries("duplicate_name", ask)

@@ -2309,6 +2309,45 @@ alter type Nothing add value 'x'
 alter table Item add column status Nothing optional
 --- refuse syntax
 
+=== A check uses every word and every quoted text in it
+why: The check on d has the word date in it, so it counts as using the field called date, although it doesn't read it. The check on t has 'a' in it, and that counts as the choice a of s too. Nothing holds on to 'b', and the check on name has the word day in quotes, which isn't a word in the check. In Other, no check uses anything, so its own a can go. Once a check goes, what it used can go.
+reading: words-in-checks
+--- schema
+create type Kind as enum ('x', 'it''s');
+create table Item (n int, date int, day int, d date, s enum('a', 'b', 'c'), t text, name text, k Kind, check (d > date '2020-01-01'), check (t != 'a' and t != 'it''s'), check (name != 'day'));
+create table Other (n int, s enum('a', 'b', 'c'))
+--- ask
+alter table Item drop column date
+--- refuse field_in_use
+--- ask
+alter table Item rename column date to size
+--- refuse field_in_use
+--- ask
+alter table Item alter column s drop value 'a'
+--- refuse choice_in_check
+--- ask
+alter table Item alter column s rename value 'a' to 'z'
+--- refuse choice_in_check
+--- ask
+alter table Item alter column s type enum('b', 'c')
+--- refuse choice_in_check
+--- ask
+alter type Kind drop value 'it''s'
+--- refuse choice_in_check
+--- ask
+alter table Item alter column s drop value 'b', drop column day;
+alter table Other alter column s drop value 'a'
+--- changed 0
+--- after
+~ table Item (n int, date int, d date, s enum('a', 'c'), t text, name text, k enum('x', 'it''s'))
+~ table Other (n int, s enum('b', 'c'))
+--- ask
+alter table Item drop check (d > date '2020-01-01'), drop column date, drop check (t != 'a' and t != 'it''s'), alter column s rename value 'a' to 'z';
+alter type Kind drop value 'it''s'
+--- changed 0
+--- after
+~ table Item (n int, d date, s enum('z', 'c'), t text, name text, k enum('x'))
+
 === A table and an enum type can't share a name
 why: Status is a type and Shop is a table, and each of these would give one name to both. Once a name is free, the other kind can have it, even in the same list.
 reading: shared-names
