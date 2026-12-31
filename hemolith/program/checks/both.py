@@ -100,7 +100,7 @@ PAGE = 4096
 HOWS = ("all", "none", "some", "older")  # with the last, only the newest write to each file got there, and nothing from before it
 NUMBERS = {"shop": "1", "other": "2"}  # the folders of these databases. Nobody here knows the numbers of the ones that are made later.
 # How a refusal says that something is gone or damaged.
-DAMAGE = re.compile(r"[Dd]amaged|is missing, or it's from another database|doesn't have a finished database in it|BadRoot|changes keep failing to reach the disk")
+DAMAGE = re.compile(r"[Dd]amaged|is missing, it's from another database|doesn't have a finished database in it|BadRoot|changes keep failing to reach the disk")
 
 SPLITS = {
     "log | data": {"names": ("the log's disk", "the data file's disk"), "paths": ((), ("far",), ("data/databases/1",)), "shop": (1, 2), "users": ()},
