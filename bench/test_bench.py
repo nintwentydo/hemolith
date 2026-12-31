@@ -802,6 +802,18 @@ class Page(unittest.TestCase):
         self.assertEqual(rows_of(text, "order_by_id, 8"), [["order_by_id, 8", "150", "1.50", "150", "1.50", "100", "1.50"]])
         self.assertIn("\n- By hand: hemolith-by-hand is asked nicely.", text)
 
+    def test_the_server_is_known_through_either_way_to_ask_it(self):
+        def run(*dbs, **server):
+            r = a_run(100, dbs)
+            for name in dbs:
+                r["databases"][name] |= {"image": "i", "settings_files": "s"} | server | ({"same_server_as": "hemolith"} if name == "hemolith-by-hand" else {})
+            return r
+
+        both, one, other = ("hemolith", "hemolith-by-hand"), ("hemolith-by-hand",), ("hemolith",)
+        for now, before in ((one, one), (one, both), (other, both), (one, other), (both, both)):
+            self.assertNotIn("Careful: Hemolith's", bench.page(run(*now), run(*before))[0], (now, before))
+            self.assertIn("**Careful: Hemolith's base image and settings or queries changed too,**", bench.page(run(*now), run(*before, image="old", settings_files="old"))[0], (now, before))
+
     def test_a_void_figure_shows_nowhere_and_ends_as_a_failure(self):
         for which in ("now", "before"):
             runs = {"now": a_run(100), "before": a_run(100)}

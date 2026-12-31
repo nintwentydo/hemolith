@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -200,12 +201,21 @@ func (c *hemolithClient) send(ctx context.Context, r hemolithRequest) (*http.Res
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", c.db.login)
+	name := rand.Text()
+	req.Header.Set(requestName, name)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errUnknown, err)
 	}
+	if resp.Header.Get(requestName) != name {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%w: the answer has another request's name, or none", errUnknown)
+	}
 	return resp, nil
 }
+
+// requestName is the header with a new name for each request. An answer without that name settles nothing, because it may be a late one to another request.
+const requestName = "Hemolith-Request"
 
 // eachRowOf hands over one row at a time, because an answer with 15 million of them doesn't fit in memory at once. It only counts as an answer
 // if the end says that it's whole.

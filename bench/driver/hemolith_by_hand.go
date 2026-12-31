@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -27,12 +28,9 @@ func init() {
 	s := adapters["hemolith"].spec // Go starts files in the order of their names, so it's there already
 	s.Name, s.Label, s.SameServerAs = "hemolith-by-hand", "Hemolith, client by hand", "hemolith"
 	s.Asked = "The same requests to the same server, from a client written by hand, only for these tests. It isn't a library that anybody can use in an app"
-	s.Notes = []string{"It's the same server, with the same settings and data, as in the column called Hemolith. Only the client differs.",
+	s.Notes = []string{"It's the same server, with the same settings and data, as the one that's called Hemolith here. Only the client differs.",
 		"Before the timings, both clients read every answer from the same bytes, and they had to agree."}
 	register(s, func(ctx context.Context, c Config) (DB, error) {
-		if c.Options["feed"] == "client" {
-			return nil, errors.New("the client by hand only asks for friend_feed in one request")
-		}
 		d, err := openHemolith(ctx, c)
 		if err != nil {
 			return nil, err
@@ -127,6 +125,13 @@ func (a *answer) want(s string) {
 	}
 }
 
+// last wants this, and nothing after it.
+func (a *answer) last(s string) {
+	if a.want(s); a.at != len(a.b) {
+		a.fail("there's more after the end")
+	}
+}
+
 // next goes on to the next row, or past the end of the rows.
 func (a *answer) next(inside *bool) bool {
 	if *inside {
@@ -171,7 +176,9 @@ func (a *answer) comma() {
 	a.first = false
 }
 
-// int reads a whole number of up to 16 digits. A bigger one comes as text, and nothing we ask for is that big.
+// int reads a whole number. A bigger one than this comes as text, and nothing we ask for is that big.
+const biggestInt = 1<<53 - 1
+
 func (a *answer) int() (n int64) {
 	a.comma()
 	minus := a.see("-")
@@ -180,7 +187,7 @@ func (a *answer) int() (n int64) {
 		n = n*10 + int64(a.b[a.at]-'0')
 		a.at++
 	}
-	if digits := a.at - from; a.err != nil || digits < 1 || digits > 16 || a.b[from] == '0' && (digits > 1 || minus) {
+	if digits := a.at - from; a.err != nil || digits < 1 || digits > 16 || n > biggestInt || a.b[from] == '0' && (digits > 1 || minus) {
 		a.fail("there's no whole number")
 		return 0
 	}
@@ -234,7 +241,7 @@ func (a *answer) id() int64 {
 // end says whether that was all, and the answer whole. It gives how many rows were changed.
 func (a *answer) end() (changed int64, err error) {
 	if a.see(`,"error":`) { // it began well, and then something failed
-		return 0, refusal(append([]byte(`{"error":`), a.b[a.at:]...))
+		return 0, a.refusal()
 	}
 	return a.endAfter(`,"changed":`)
 }
@@ -243,10 +250,7 @@ func (a *answer) endAfter(word string) (changed int64, err error) {
 	a.want(word)
 	a.first = true
 	changed = a.int()
-	a.want(`,"complete":true}`)
-	if a.at != len(a.b) {
-		a.fail("there's more after the end")
-	}
+	a.last(`,"complete":true}`)
 	return changed, a.err
 }
 
@@ -260,22 +264,67 @@ func (a *answer) nothingChanged() error {
 	return err
 }
 
-// refusal reads the answer to a request that failed. That's rare and isn't what we time, so Go's library may read it.
+// refusal reads the answer to a request that failed.
 func refusal(body []byte) error {
-	var a struct {
-		Error struct {
-			Code, Message string
-			MaybeDone     *bool `json:"maybe_done"`
+	a := answer{b: body}
+	a.want(`{"error":`)
+	return a.refusal()
+}
+
+// refusal reads an error, and then the answer has to end. Whether something may have happened depends on it, so it's as strict as for the rest.
+func (a *answer) refusal() error {
+	var e hemolithError
+	a.first = true
+	a.want(`{"code":`)
+	e.Code = a.text()
+	a.want(`,"message":`)
+	a.library('"', &e.Message)
+	a.want(`,"settled":`)
+	a.yes()
+	if a.see(`,"maybe_done":`) { // or nobody knows
+		maybe := a.yes()
+		e.MaybeDone = &maybe
+	}
+	if a.see(`,"position":{`) {
+		for _, name := range []string{`"start":`, `,"end":`, `,"line":`, `,"column":`} {
+			a.want(name)
+			a.first = true
+			a.int()
 		}
+		a.want("}")
 	}
-	if err := json.Unmarshal(body, &a); err != nil || a.Error.Code == "" {
-		return notExpected("it's no error either: %.300q %v", body, err)
+	if a.see(`,"details":`) {
+		a.library('{', new(json.RawMessage))
 	}
-	e := &hemolithError{Code: a.Error.Code, Message: a.Error.Message, MaybeDone: a.Error.MaybeDone}
-	if e.MaybeDone == nil || *e.MaybeDone {
-		return fmt.Errorf("%w: %w", errUnknown, e)
+	a.last("}}")
+	switch {
+	case a.err != nil:
+		return a.err
+	case e.MaybeDone == nil || *e.MaybeDone:
+		return fmt.Errorf("%w: %w", errUnknown, &e)
 	}
-	return e
+	return &e
+}
+
+func (a *answer) yes() bool {
+	if a.see("true") {
+		return true
+	}
+	a.want("false")
+	return false
+}
+
+// library has Go's own library read one value that starts with this byte. A message can have anything in it.
+func (a *answer) library(start byte, into any) {
+	if a.err != nil || a.at == len(a.b) || a.b[a.at] != start {
+		a.fail("there's no " + string(start))
+		return
+	}
+	d := json.NewDecoder(bytes.NewReader(a.b[a.at:]))
+	if err := d.Decode(into); err != nil {
+		a.fail(err.Error())
+	}
+	a.at += int(d.InputOffset())
 }
 
 // ------------------------------------------------------------ IDs
@@ -353,7 +402,9 @@ type byHand struct {
 	db        *hemolithDB
 	dial      func(context.Context) (net.Conn, error)
 	questions map[string]*handQuestion
-	head      []byte // of every request, up to the length
+	head      []byte // of every request, up to its own name
+	name      []byte // of the last request, which its answer has to have too
+	asks      int64  // how many there were
 
 	conn net.Conn  // none before the first request, or after anything went wrong. If its last answer wasn't one, the next request makes a new one
 	used time.Time // when its last answer came
@@ -372,7 +423,8 @@ type byHand struct {
 
 func newByHand(d *hemolithDB) *byHand {
 	c := &byHand{db: d, questions: map[string]*handQuestion{}, in: make([]byte, 64<<10), calm: func() {},
-		head: []byte("POST /query HTTP/1.1\r\nHost: 127.0.0.1:" + hemolithPort + "\r\nAuthorization: " + d.login + "\r\nContent-Type: application/json\r\nContent-Length: ")}
+		head: []byte("POST /query HTTP/1.1\r\nHost: 127.0.0.1:" + hemolithPort + "\r\nAuthorization: " + d.login + "\r\nContent-Type: application/json\r\n" + requestName + ": ")}
+	c.name = []byte(rand.Text() + "-") // nobody else's names start like this
 	c.dial = func(ctx context.Context) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", "127.0.0.1:"+hemolithPort)
 	}
@@ -397,7 +449,7 @@ func (c *byHand) begin(name string) {
 	c.body, c.parameters, c.cannot = append(c.body[:0], c.asked.start...), 0, nil
 }
 
-func (c *byHand) name(name string) {
+func (c *byHand) parameter(name string) {
 	if c.parameters++; c.parameters == 1 {
 		c.body = append(c.body, `,"parameters":{"`...)
 	} else {
@@ -407,17 +459,17 @@ func (c *byHand) name(name string) {
 }
 
 func (c *byHand) putID(name string, n int64) {
-	c.name(name)
+	c.parameter(name)
 	c.body = append(appendID(append(c.body, '"'), n), '"')
 }
 
 func (c *byHand) putInt(name string, n int64) {
-	c.name(name)
+	c.parameter(name)
 	c.body = strconv.AppendInt(c.body, n, 10)
 }
 
 func (c *byHand) putText(name, s string) {
-	c.name(name)
+	c.parameter(name)
 	if strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == '"' || r == '\\' || r == utf8.RuneError }) {
 		c.cannot = fmt.Errorf("the client by hand can only send plain text, and not %q", s)
 	}
@@ -426,6 +478,8 @@ func (c *byHand) putText(name, s string) {
 
 // idleFor is how long a connection may have had nothing to do. The server closes one after a minute, and a request that's sent just then gets no answer.
 const idleFor = 5 * time.Second
+
+const nameStart = 26 + 1 // how long the part of a request's name is that's always the same
 
 // ask sends the request, and gives its answer from the first row on. If a write was sent and no good answer came, the error is errUnknown.
 func (c *byHand) ask(ctx context.Context) (*answer, error) {
@@ -436,6 +490,9 @@ func (c *byHand) ask(ctx context.Context) (*answer, error) {
 		c.body = append(c.body, '}')
 	}
 	c.body = append(c.body, '}')
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("nothing was sent: %w", err)
+	}
 	if c.conn != nil && (time.Since(c.used) > idleFor || c.answer.err != nil) { // or its last answer wasn't one
 		c.Close()
 	}
@@ -448,11 +505,10 @@ func (c *byHand) ask(ctx context.Context) (*answer, error) {
 		c.conn, c.from, c.to = conn, 0, 0
 	}
 	c.watch(ctx)
-	if _, limited := ctx.Deadline(); limited { // it's only for this request
-		defer c.stopWatching()
-	}
-	c.out = append(strconv.AppendInt(append(c.out[:0], c.head...), int64(len(c.body)), 10), "\r\n\r\n"...)
-	c.out = append(c.out, c.body...)
+	c.asks++
+	c.name = strconv.AppendInt(c.name[:nameStart], c.asks, 10)
+	c.out = append(append(append(c.out[:0], c.head...), c.name...), "\r\nContent-Length: "...)
+	c.out = append(append(strconv.AppendInt(c.out, int64(len(c.body)), 10), "\r\n\r\n"...), c.body...)
 	if _, err := c.conn.Write(c.out); err != nil {
 		c.Close()
 		return nil, fmt.Errorf("%w: %w", errUnknown, err)
@@ -531,15 +587,16 @@ func (c *byHand) need(n int) error {
 	return nil
 }
 
-// upTo gives everything before the next `mark`, and goes past it.
+// upTo gives everything before the next `mark`, and goes past it. It's an error if that's more than `most`.
 func (c *byHand) upTo(mark string, most int) ([]byte, error) {
 	for seen := 0; ; {
-		if i := bytes.Index(c.in[c.from+seen:c.to], []byte(mark)); i >= 0 {
+		i := bytes.Index(c.in[c.from+seen:c.to], []byte(mark))
+		if i >= 0 && seen+i <= most {
 			b := c.in[c.from : c.from+seen+i]
 			c.from += seen + i + len(mark)
 			return b, nil
 		}
-		if c.to-c.from > most {
+		if i >= 0 || c.to-c.from >= most+len(mark) {
 			return nil, notExpected("there's no end to %.100q", c.in[c.from:c.to])
 		}
 		seen = max(0, c.to-c.from-len(mark)+1)
@@ -558,13 +615,11 @@ func (c *byHand) receive() (status int, body []byte, stays bool, err error) {
 		return 0, nil, false, err
 	}
 	first, rest, _ := bytes.Cut(head, []byte("\r\n"))
-	if len(first) < 13 || string(first[:9]) != "HTTP/1.1 " || first[12] != ' ' || bytes.IndexByte(first, '\n') >= 0 {
+	if len(first) < 13 || string(first[:9]) != "HTTP/1.1 " || first[12] != ' ' || !isPlain(first) {
 		return 0, nil, false, notExpected("it starts with %.60q", first)
 	}
-	if status = digits(first[9:12]); status < 200 {
-		return 0, nil, false, notExpected("its status is %q", first[9:12])
-	}
-	length, chunked, isJSON := -1, false, false
+	status = digits(first[9:12])
+	length, chunked, isJSON, ours := -1, false, false, false
 	stays = true
 	for len(rest) > 0 {
 		var line []byte
@@ -572,7 +627,7 @@ func (c *byHand) receive() (status int, body []byte, stays bool, err error) {
 		name, value, understood := bytes.Cut(line, []byte(":"))
 		value = bytes.TrimSpace(value)
 		switch {
-		case bytes.IndexByte(line, '\n') >= 0 || bytes.IndexByte(name, ' ') >= 0: // not every program would read such a line in the same way
+		case !isName(name) || !isPlain(line): // not every program would read such a line in the same way
 			understood = false
 		case bytes.EqualFold(name, []byte("Content-Length")):
 			understood = length < 0
@@ -582,8 +637,11 @@ func (c *byHand) receive() (status int, body []byte, stays bool, err error) {
 			understood = !chunked && string(value) == "chunked"
 			chunked = true
 		case bytes.EqualFold(name, []byte("Content-Type")):
-			isJSON = string(value) == "application/json"
-			understood = isJSON
+			understood = !isJSON && string(value) == "application/json"
+			isJSON = true
+		case bytes.EqualFold(name, []byte(requestName)):
+			understood = !ours
+			ours = bytes.Equal(value, c.name)
 		case bytes.EqualFold(name, []byte("Content-Encoding")):
 			understood = false
 		case bytes.EqualFold(name, []byte("Connection")):
@@ -594,6 +652,8 @@ func (c *byHand) receive() (status int, body []byte, stays bool, err error) {
 		}
 	}
 	switch {
+	case !ours: // so it settles nothing. It may be a late answer to another request
+		return 0, nil, false, fmt.Errorf("%w: the answer has another request's name, or none", errUnknown)
 	case !isJSON || chunked == (length >= 0):
 		return 0, nil, false, notExpected("nothing says that it's JSON, or how long it is: %.300q", head)
 	case chunked:
@@ -608,6 +668,26 @@ func (c *byHand) receive() (status int, body []byte, stays bool, err error) {
 		err = notExpected("%d bytes came after the end", c.to-c.from)
 	}
 	return status, body, stays, err
+}
+
+// isName says whether this can be the name of a header. HTTP allows a few more signs, which nobody uses.
+func isName(s []byte) bool {
+	for _, x := range s {
+		if letter := x | 0x20; (letter < 'a' || letter > 'z') && (x < '0' || x > '9') && x != '-' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// isPlain says whether there's no control character in this, such as half of a line break.
+func isPlain(s []byte) bool {
+	for _, x := range s {
+		if x < ' ' {
+			return false
+		}
+	}
+	return true
 }
 
 // chunks reads a body that comes in pieces, each with its length in front. The last one is empty.
@@ -784,6 +864,9 @@ func (c *byHand) FilteredRoute(ctx context.Context, from, to, since int64) ([]in
 }
 
 func (c *byHand) FriendFeed(ctx context.Context, person int64) ([]FeedItem, error) {
+	if c.db.cfg.Options["feed"] == "client" {
+		return nil, errors.New("the client by hand only asks for this in one request")
+	}
 	c.begin("friend_feed")
 	c.putID("id", person)
 	a, err := c.ask(ctx)

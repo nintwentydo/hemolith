@@ -63,12 +63,19 @@ func (t *twice) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	t.asked = sameRequest(first, r)
-	return http.ReadResponse(bufio.NewReader(&t.got), r)
+	a, err := http.ReadResponse(bufio.NewReader(&t.got), r)
+	if err == nil && a.Header.Get(requestName) == first.Header.Get(requestName) { // each has its own name for it
+		a.Header.Set(requestName, r.Header.Get(requestName))
+	}
+	return a, err
 }
 
 func sameRequest(a, b *http.Request) error {
 	if a.Method != b.Method || a.URL.Path != b.URL.Path || a.Host != b.URL.Host {
 		return fmt.Errorf("%s %s%s and %s %s%s", a.Method, a.Host, a.URL.Path, b.Method, b.URL.Host, b.URL.Path)
+	}
+	if a.Header.Get(requestName) == "" || b.Header.Get(requestName) == "" {
+		return errors.New("a request without a name")
 	}
 	for _, name := range []string{"Authorization", "Content-Type"} { // not in words, because one of them is the password
 		if x := a.Header.Get(name); x == "" || x != b.Header.Get(name) {
@@ -110,14 +117,21 @@ func (t *twice) ask(ask func(Client) ([]any, error)) ([]any, error) {
 	}
 	theirs, theirErr := ask(t.library)
 	switch {
-	case t.asked != nil:
-		return mine, notExpected("the two clients asked for different things: %v", t.asked)
-	case kindOf(err) == "unknown": // the client by hand is the stricter one, and it says why
+	case errors.Is(err, errBadAnswer): // the client by hand is the stricter one, and it says why
 		return mine, err
+	case errors.Is(err, errUnknown) && errors.Is(theirErr, errUnknown): // perhaps not even the request got there whole
+		return mine, err
+	case t.asked != nil:
+		err = notExpected("the two clients asked for different things: %v", t.asked)
 	case kindOf(err) != kindOf(theirErr):
-		return mine, notExpected("the client by hand says %v, and the other one says %v", err, theirErr)
+		err = notExpected("the client by hand says %v, and the other one says %v", err, theirErr)
 	case err == nil && !reflect.DeepEqual(mine, theirs):
-		return mine, notExpected("the client by hand read %+v, and the other one read %+v", mine, theirs)
+		err = notExpected("the client by hand read %+v, and the other one read %+v", mine, theirs)
+	default:
+		return mine, err
+	}
+	for i, v := range mine { // nobody may use what they don't agree about
+		mine[i] = reflect.Zero(reflect.TypeOf(v)).Interface()
 	}
 	return mine, err
 }

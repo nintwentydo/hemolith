@@ -983,7 +983,7 @@ def page(run, before=None):
                 changes[db] += [(f"{db} {w} with {clients([n])} {by}", word)] if by != "–" else []
                 unsure += [f"{db} {w} with {clients([n])}"] if o and x and not o["void"] and not x["void"] and any(failures(o) + failures(x)) else []
     if before:
-        theirs, mine = ((r["databases"].get(OURS) or {}) for r in (before, run))
+        theirs, mine = (next((d for name, d in r["databases"].items() if OURS in (name, d.get("same_server_as"))), {}) for r in (before, run))
         if other := [words for k, words in (("image", "base image"), ("settings_files", "settings or queries")) if theirs.get(k) != mine.get(k)] + (["options"] if before["options"] != run["options"] else []):
             out += [f"**Careful: Hemolith's {' and '.join(other)} changed too,** so a change may come from there, and not from its program.", ""]
         if before["client"] != run["client"]:
@@ -1043,7 +1043,7 @@ def options():
     p.add_argument("--out", required=True, help="a new folder for the page, results.json and all that's needed on the way. It must be on a real disk")
     p.add_argument("--before", help="the results.json of an earlier run")
     p.add_argument("--wait", action="store_true", help="before the first timing, wait for a file called go in that folder. The machine only has to be quiet from then on")
-    p.add_argument("--db", default="hemolith,postgres", help="also neo4j and sqlite")
+    p.add_argument("--db", default="hemolith,postgres", help="also neo4j, sqlite, and hemolith-by-hand: the same server as hemolith, asked by a client written by hand")
     p.add_argument("--size", default="small", choices=list(MOST_SECONDS))
     p.add_argument("--preset", default="again", choices=list(PRESETS), help="again takes about 45 minutes with --before, and about 80 without. final measures for longer, and try is only a rehearsal")
     p.add_argument("--workloads", default="", help="only these, with commas between them")

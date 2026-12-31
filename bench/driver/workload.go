@@ -482,8 +482,8 @@ func checkRules(ctx context.Context, d DB, w *Work) (tried int, problems []strin
 			problems = append(problems, fmt.Sprintf("an order for %s: accepted is %v, error is %v", try.what, ok, err))
 		}
 	}
-	if err := c.InsertOrder(ctx, Order{ID: 1, Customer: 1, PlacedAt: shopEnd, Status: "new", Note: "refuse me"}); err == nil {
-		problems = append(problems, "a second order with ID 1 was accepted")
+	if err := c.InsertOrder(ctx, Order{ID: 1, Customer: 1, PlacedAt: shopEnd, Status: "new", Note: "refuse me"}); err == nil || errors.Is(err, errUnknown) || errors.Is(err, errBadAnswer) {
+		problems = append(problems, fmt.Sprintf("a second order with ID 1 wasn't clearly refused: %v", err))
 	}
 	tried++
 	after, err := d.Changes(ctx)

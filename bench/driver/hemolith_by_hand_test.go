@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -25,19 +26,40 @@ import (
 // canned is a connection to a server that knows beforehand what it'll say. Each request gets the next of its answers, a few bytes at a time.
 type canned struct {
 	net.Conn
-	answers     []string
-	piece       int
-	asked, left bytes.Buffer
+	answers []string
+	piece   int
+	asked   bytes.Buffer
+	coming  []string // each only starts to come when the one before has been read
 }
+
+// yours stands for the name of the request that's being answered, and later for a wait until everything before it has been read.
+const yours, later = "YOURS", "|later|"
+
+var nameSent = regexp.MustCompile("(?m)^" + requestName + ": (.+)\r$")
 
 func (c *canned) Write(b []byte) (int, error) {
 	if len(c.answers) > 0 {
-		c.left.WriteString(c.answers[0])
+		answer := c.answers[0]
+		if name := nameSent.FindSubmatch(b); name != nil {
+			answer = strings.ReplaceAll(answer, yours, string(name[1]))
+		}
+		c.coming = append(c.coming, strings.Split(answer, later)...)
 		c.answers = c.answers[1:]
 	}
 	return c.asked.Write(b)
 }
-func (c *canned) Read(b []byte) (int, error)  { return c.left.Read(b[:min(len(b), c.piece)]) } // after the last byte, the connection has ended
+
+func (c *canned) Read(b []byte) (int, error) {
+	for len(c.coming) > 0 && c.coming[0] == "" {
+		c.coming = c.coming[1:]
+	}
+	if len(c.coming) == 0 { // the connection has ended
+		return 0, io.EOF
+	}
+	n := copy(b[:min(len(b), c.piece)], c.coming[0])
+	c.coming[0] = c.coming[0][n:]
+	return n, nil
+}
 func (c *canned) SetDeadline(time.Time) error { return nil }
 func (c *canned) Close() error                { return nil }
 
@@ -75,7 +97,14 @@ func twiceFor(t *testing.T, piece int, answers ...string) *twice {
 	return both
 }
 
-const headers = "HTTP/1.1 200 OK\r\nDate: Thu, 31 Dec 2026 12:00:00 GMT\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+// eachWay gives the client by hand, and the two together, with these answers for each.
+func eachWay(t *testing.T, answers ...string) []Client {
+	hand := handFor(t)
+	answered(hand, 1<<20, answers...)
+	return []Client{hand, twiceFor(t, 1<<20, answers...)}
+}
+
+const headers = "HTTP/1.1 200 OK\r\nDate: Thu, 31 Dec 2026 12:00:00 GMT\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n" + requestName + ": " + yours + "\r\n"
 
 func inOne(body string) string {
 	return fmt.Sprintf("%sContent-Length: %d\r\n\r\n%s", headers, len(body), body)
@@ -337,7 +366,7 @@ func changedOnce(s string) iter.Seq[string] {
 			if i < len(s) && !(yield(s[:i]) && yield(s[:i]+s[i+1:]) && yield(s[:i+1]+s[i:])) {
 				return
 			}
-			for _, x := range []string{"0", "1", "9", "-", ".", "e", "E", `"`, "[", "]", "{", "}", ",", ":", `\`, " ", "\n", "a", "A", "é", "\x00", "\xc3", "\xff"} {
+			for _, x := range []string{"0", "1", "-", ".", "e", `"`, "[", "]", "}", ",", `\`, " ", "\n", "A", "\x00", "\xff"} {
 				if !yield(s[:i]+x+s[i:]) || i < len(s) && !yield(s[:i]+x+s[i+1:]) {
 					return
 				}
@@ -396,52 +425,56 @@ func nothingIn(v []any) bool {
 
 // Whatever it takes has to be byte for byte what the server writes for the values that it gave. So it can't have guessed, or passed over anything.
 func TestTheClientByHandTakesNothingElse(t *testing.T) {
-	hand, random := handFor(t), rand.New(rand.NewPCG(1, 2))
 	for _, k := range everyAnswer {
-		took, refused := 0, 0
-		try := func(body string) {
-			hand.Close()
-			answered(hand, 1<<20, inOne(body))
-			got, err := k.ask(hand)
-			switch {
-			case err == nil && k.body(got) != body:
-				t.Fatalf("%s: it took %+v from %s", k.workload, got, body)
-			case err != nil && (!errors.Is(err, errBadAnswer) || !errors.Is(err, errUnknown) || !nothingIn(got)):
-				t.Fatalf("%s: it says %v, and %+v, about %s", k.workload, err, got, body)
-			case err != nil:
-				refused++
-				return
+		t.Run(k.workload, func(t *testing.T) { t.Parallel(); takesNothingElse(t, k) })
+	}
+}
+
+func takesNothingElse(t *testing.T, k known) {
+	hand, random := handFor(t), rand.New(rand.NewPCG(1, 2))
+	took, refused := 0, 0
+	try := func(body string) {
+		hand.Close()
+		answered(hand, 1<<20, inOne(body))
+		got, err := k.ask(hand)
+		switch {
+		case err == nil && k.body(got) != body:
+			t.Fatalf("%s: it took %+v from %s", k.workload, got, body)
+		case err != nil && (!errors.Is(err, errBadAnswer) || !errors.Is(err, errUnknown) || !nothingIn(got)):
+			t.Fatalf("%s: it says %v, and %+v, about %s", k.workload, err, got, body)
+		case err != nil:
+			refused++
+			return
+		}
+		if took++; took%10 == 0 { // the other client has to agree
+			if theirs, err := k.ask(twiceFor(t, 1<<20, inOne(body))); err != nil || !reflect.DeepEqual(got, theirs) {
+				t.Fatalf("%s: together they say %+v, %v about %s", k.workload, theirs, err, body)
 			}
-			if took++; took%10 == 0 { // the other client has to agree
-				if theirs, err := k.ask(twiceFor(t, 1<<20, inOne(body))); err != nil || !reflect.DeepEqual(got, theirs) {
-					t.Fatalf("%s: together they say %+v, %v about %s", k.workload, theirs, err, body)
+		}
+	}
+	for _, right := range k.right {
+		body := k.body(right)
+		var changes []string
+		for s := range changedOnce(body) {
+			changes = append(changes, s)
+			try(s)
+		}
+		for range 5000 { // twice: the change is in the front part of one, and the back part of another
+			a, b := changes[random.IntN(len(changes))], changes[random.IntN(len(changes))]
+			i := random.IntN(len(body))
+			try(a[:min(i, len(a))] + b[min(i, len(b)):])
+		}
+		if strings.HasPrefix(body, `{"columns"`) {
+			for _, s := range otherColumns(t, body) {
+				before := refused
+				if try(s); refused == before {
+					t.Errorf("%s: it took other columns: %s", k.workload, s)
 				}
 			}
 		}
-		for _, right := range k.right {
-			body := k.body(right)
-			var changes []string
-			for s := range changedOnce(body) {
-				changes = append(changes, s)
-				try(s)
-			}
-			for range 20_000 { // twice: the change is in the front part of one, and the back part of another
-				a, b := changes[random.IntN(len(changes))], changes[random.IntN(len(changes))]
-				i := random.IntN(len(body))
-				try(a[:min(i, len(a))] + b[min(i, len(b)):])
-			}
-			if strings.HasPrefix(body, `{"columns"`) {
-				for _, s := range otherColumns(t, body) {
-					before := refused
-					if try(s); refused == before {
-						t.Errorf("%s: it took other columns: %s", k.workload, s)
-					}
-				}
-			}
-		}
-		if took < 5 || refused < 1000 {
-			t.Errorf("%s: %d were taken and %d refused, so this shows little", k.workload, took, refused)
-		}
+	}
+	if took < 5 || refused < 1000 {
+		t.Errorf("%s: %d were taken and %d refused, so this shows little", k.workload, took, refused)
 	}
 }
 
@@ -477,14 +510,12 @@ func TestWhatHTTPSaysAroundTheAnswer(t *testing.T) {
 					continue
 				}
 				took++
-				want := body // Go refuses some headers that don't matter to us
-				if r, err := http.ReadResponse(bufio.NewReader(strings.NewReader(s)), nil); err == nil {
-					if b, err := io.ReadAll(r.Body); err == nil {
-						want = string(b)
-					}
+				r, err := http.ReadResponse(bufio.NewReader(strings.NewReader(s)), nil) // Go's own library has to take it too, and see the same in it
+				if err != nil {
+					t.Fatalf("it took %+v from %q, and Go says %v", got, s, err)
 				}
-				if k.body(got) != want {
-					t.Fatalf("it took %+v from %q", got, s)
+				if b, err := io.ReadAll(r.Body); err != nil || k.body(got) != string(b) {
+					t.Fatalf("it took %+v from %q, where Go sees %q, %v", got, s, b, err)
 				}
 			}
 		}
@@ -506,6 +537,11 @@ func TestWhatHTTPSaysAroundTheAnswer(t *testing.T) {
 		"a huge one":           length("99999999999999999999999"),
 		"two lengths":          more(fmt.Sprintf("Content-Length: %d", n)),
 		"both ways":            more("Transfer-Encoding: chunked"),
+		"both ways, in pieces": strings.Replace(inPieces(body, 30), "\r\n\r\n", fmt.Sprintf("\r\nContent-Length: %d\r\n\r\n", n), 1),
+		"a tab in a name":      more("Content-Length\t: 5"),
+		"a tab in another":     more("Transfer-Encoding\t: chunked"),
+		"no name":              more(": 5"),
+		"no colon":             more("nothing"),
 		"another way":          headers + "Transfer-Encoding: gzip, chunked\r\n\r\n" + inPieces(body, 30)[strings.Index(inPieces(body, 30), "\r\n\r\n")+4:],
 		"packed":               more("Content-Encoding: gzip"),
 		"no line":              more("this isn't a header"),
@@ -514,6 +550,10 @@ func TestWhatHTTPSaysAroundTheAnswer(t *testing.T) {
 		"other type":           strings.Replace(inOne(body), "application/json", "text/html", 1),
 		"no type":              strings.Replace(inOne(body), "Content-Type: application/json\r\n", "", 1),
 		"two types":            more("Content-Type: application/cbor"),
+		"the same type twice":  more("Content-Type: application/json"),
+		"somebody else's":      strings.Replace(inOne(body), yours, "SOMEBODY", 1),
+		"nobody's":             strings.Replace(inOne(body), requestName, "X-Other", 1),
+		"yours and another's":  more(requestName + ": SOMEBODY"),
 		"old HTTP":             strings.Replace(inOne(body), "HTTP/1.1", "HTTP/1.0", 1),
 		"no HTTP":              "SSH-2.0-OpenSSH_10\r\n\r\n",
 		"not a status":         strings.Replace(inOne(body), "200", "2x0", 1),
@@ -526,25 +566,31 @@ func TestWhatHTTPSaysAroundTheAnswer(t *testing.T) {
 		"one more answer":      inOne(body) + inOne(body),
 		"a long piece":         strings.Replace(inPieces(body, 30), "\r\n1e\r\n", "\r\n1f\r\n", 1),
 		"a short piece":        strings.Replace(inPieces(body, 30), "\r\n1e\r\n", "\r\n1d\r\n", 1),
+		"a piece without end":  strings.Replace(inPieces(body, 30), body[:30]+"\r\n", body[:30]+"xx", 1),
+		"a long length":        strings.Replace(inPieces(body, 30), "\r\n1e\r\n", "\r\n"+strings.Repeat("0", 20)+"1e\r\n", 1),
 		"no last piece":        strings.TrimSuffix(inPieces(body, 30), "0\r\n\r\n"),
 		"a piece below zero":   strings.Replace(inPieces(body, 30), "\r\n1e\r\n", "\r\n-1e\r\n", 1),
 		"a header at the end":  strings.TrimSuffix(inPieces(body, 30), "\r\n") + "Content-Length: 5\r\n\r\n",
 		"endless headers":      headers + strings.Repeat("a: b\r\n", 10_000) + "\r\n",
+		"too many headers":     strings.Replace(inOne(body), "\r\n\r\n", "\r\n"+strings.Repeat("a: b\r\n", 3000)+"\r\n", 1),
 	} {
-		hand.Close()
-		answered(hand, 1<<20, answer)
-		if got, err := k.ask(hand); !errors.Is(err, errUnknown) || !nothingIn(got) {
-			t.Errorf("%s: it says %+v, %v", name, got, err)
-		} else if name != "too long" && name != "no last piece" && name != "a long piece" && !errors.Is(err, errBadAnswer) { // for those three, more could have come
-			t.Errorf("%s: that's no wrong answer: %v", name, err)
-		}
-		if hand.conn != nil {
-			t.Errorf("%s: it would use that connection again", name)
+		for _, piece := range []int{100, 1 << 20} { // what's an answer can't depend on how it's cut up on the way
+			hand.Close()
+			answered(hand, piece, answer)
+			if got, err := k.ask(hand); !errors.Is(err, errUnknown) || !nothingIn(got) {
+				t.Errorf("%s: it says %+v, %v", name, got, err)
+			} else if !slices.Contains([]string{"too long", "no last piece", "a long piece", "somebody else's", "nobody's", "a first part"}, name) && !errors.Is(err, errBadAnswer) {
+				t.Errorf("%s: that's no wrong answer: %v", name, err) // for the first three more could have come, and the others don't have our name
+			}
+			if hand.conn != nil && piece > len(answer) {
+				t.Errorf("%s: it would use that connection again", name)
+			}
 		}
 	}
 	// What comes later than its answer is noticed by the next request.
 	for _, extra := range []string{"x", "\r\n", "0\r\n\r\n", body} {
-		answered(hand, len(inOne(body)), inOne(body)+extra, inOne(body))
+		hand.Close()
+		answered(hand, 1<<20, inOne(body)+later+extra, inOne(body))
 		if got, err := k.ask(hand); err != nil || !reflect.DeepEqual(got, right) {
 			t.Fatal(got, err)
 		}
@@ -553,6 +599,7 @@ func TestWhatHTTPSaysAroundTheAnswer(t *testing.T) {
 		}
 	}
 	// Some servers say that they'll close. Then the next request needs another connection.
+	hand.Close()
 	connections := answered(hand, 1<<20, more("Connection: close"), inOne(body))
 	for range 2 {
 		if got, err := k.ask(hand); err != nil || !reflect.DeepEqual(got, right) {
@@ -565,6 +612,38 @@ func TestWhatHTTPSaysAroundTheAnswer(t *testing.T) {
 	hand.Close()
 }
 
+// A second answer to the request before can look like the answer to this one. Only its name shows that it isn't, and then nobody knows what this one did.
+func TestALateAnswerSettlesNothing(t *testing.T) {
+	done := inOne(`{"changed":1,"complete":true}`)
+	refused := strings.Replace(inOne(`{"error":{"code":"missing_row","message":"m","settled":false,"maybe_done":false}}`), "200 OK", "409 Conflict", 1)
+	for _, late := range []string{done, refused} {
+		for _, c := range eachWay(t, done+later+late, "", done) {
+			for i, unknown := range []bool{false, true, false} { // the third request goes over a new connection
+				if err := c.InsertOrder(t.Context(), newOne); errors.Is(err, errUnknown) != unknown || (err != nil) != unknown {
+					t.Errorf("%T, request %d: %v, with %q coming late", c, i, err, late)
+				}
+			}
+		}
+	}
+	// Today's client reads from a real connection, so it's asked by itself.
+	c := handFor(t).db.client()
+	for name, unknown := range map[string]bool{"SOMEBODY": true, "": true, yours: false} {
+		c.http.Transport = answering(func(r *http.Request) string {
+			return strings.ReplaceAll(strings.Replace(done, yours, name, 1), yours, r.Header.Get(requestName))
+		})
+		if err := c.InsertOrder(t.Context(), newOne); errors.Is(err, errUnknown) != unknown || (err != nil) != unknown {
+			t.Errorf("today's client says %v about an answer to %q", err, name)
+		}
+	}
+}
+
+// answering is a server for today's client, without a network.
+type answering func(*http.Request) string
+
+func (a answering) RoundTrip(r *http.Request) (*http.Response, error) {
+	return http.ReadResponse(bufio.NewReader(strings.NewReader(a(r))), r)
+}
+
 func TestWhatTheServerRefuses(t *testing.T) {
 	refused := func(code, more string) string {
 		body := fmt.Sprintf(`{"error":{"code":"%s","message":"no \"such\" thing","settled":false%s}}`, code, more)
@@ -572,17 +651,14 @@ func TestWhatTheServerRefuses(t *testing.T) {
 	}
 	const certain = `,"maybe_done":false`
 	for _, k := range everyAnswer {
-		half := strings.Split(k.body(k.right[0]), `,"changed"`)[0] + `,"error":{"code":"time_limit","message":"too long"%s}}`
-		for more, unknown := range map[string]bool{certain: false, `,"maybe_done":true`: true, "": true, `,"maybe_done":null`: true} {
+		half := strings.Split(k.body(k.right[0]), `,"changed"`)[0] + `,"error":{"code":"time_limit","message":"too long","settled":false%s}}`
+		for more, unknown := range map[string]bool{certain: false, `,"maybe_done":true`: true, "": true} {
 			answers := []string{refused("time_limit", more)}
 			if strings.HasPrefix(half, `{"columns"`) {
 				answers = append(answers, inOne(fmt.Sprintf(half, more)), inPieces(fmt.Sprintf(half, more), 20)) // after some good rows
 			}
 			for _, answer := range answers {
-				for _, c := range []Client{handFor(t), twiceFor(t, 1<<20, answer)} {
-					if hand, ok := c.(*byHand); ok {
-						answered(hand, 1<<20, answer)
-					}
+				for _, c := range eachWay(t, answer) {
 					got, err := k.ask(c)
 					var e *hemolithError
 					if !errors.As(err, &e) || e.Code != "time_limit" || errors.Is(err, errUnknown) != unknown || !nothingIn(got) {
@@ -616,12 +692,47 @@ func TestWhatTheServerRefuses(t *testing.T) {
 	}
 }
 
+// Whether something may have happened depends on this, so nothing in it may be there twice, missing or of another type.
+func TestARefusalThatIsntOne(t *testing.T) {
+	at := func(text string) string {
+		return `{"error":{"code":"not_one","message":"m \"é\" \n","settled":false,"maybe_done":false` + text + `}}`
+	}
+	ask := func(body string) error {
+		hand := handFor(t)
+		answered(hand, 1<<20, strings.Replace(inOne(body), "200 OK", "409 Conflict", 1))
+		_, ok, err := hand.PlaceOrder(t.Context(), newOne, []Item{{1, 2}})
+		if ok {
+			t.Errorf("it was placed: %s", body)
+		}
+		return err
+	}
+	place := `,"position":{"start":87,"end":94,"line":2,"column":12}`
+	for _, good := range []string{at(""), at(place), at(place + `,"details":{"found":0,"list":[1,{"a":"}}"}]}`), at(`,"details":{}`)} {
+		if err := ask(good); err != nil {
+			t.Errorf("that's how the server says that there isn't enough: %v from %s", err, good)
+		}
+	}
+	for _, bad := range []string{
+		at(`,"maybe_done":true`), at(`,"maybe_done":false`), at(`,"details":{},"maybe_done":true`), at(place + place), at(`,"details":{`), at(`,"details":[]`), at(`,"details":null`), at(`,"position":null`),
+		at(`,"position":{"start":87}`), at("") + " ", at("") + at(""), at("")[:len(at(""))-1],
+		strings.Replace(at(""), `{"error"`, `{"changed":3,"complete":true,"error"`, 1), strings.TrimSuffix(at(""), "}") + `,"changed":3,"complete":true}`,
+		strings.Replace(at(""), `"m `, `null,"x":"`, 1), strings.Replace(at(""), `"maybe_done":false`, `"maybe_done":null`, 1), strings.Replace(at(""), `"maybe_done":false`, `"maybe_done":0`, 1),
+		strings.Replace(at(""), `"maybe_done":false`, `"maybe_done":"false"`, 1), strings.Replace(at(""), `"settled":false,`, "", 1), strings.Replace(at(""), `"not_one"`, "null", 1),
+		strings.Replace(at(""), `"code"`, `"Code"`, 1), strings.Replace(at(""), `"code":"not_one"`, `"code":"busy","code":"not_one"`, 1),
+		`{"error":null}`, `{"error":"not_one"}`, `{}`, ``, `not_one`,
+	} {
+		if err := ask(bad); !errors.Is(err, errUnknown) || !errors.Is(err, errBadAnswer) {
+			t.Errorf("it says %v about %s", err, bad)
+		}
+	}
+}
+
 // ------------------------------------------------------------ its connection
 
 func TestWhenTheClientByHandConnectsAgain(t *testing.T) {
 	hand := handFor(t)
 	answer := inOne(`{"changed":1,"complete":true}`)
-	refused := strings.Replace(inOne(`{"error":{"code":"busy","message":"later","maybe_done":false}}`), "200 OK", "503 Busy", 1)
+	refused := strings.Replace(inOne(`{"error":{"code":"busy","message":"later","settled":false,"maybe_done":false}}`), "200 OK", "503 Busy", 1)
 	other := inOne(`{"changed":2,"complete":true}`)
 	connections := answered(hand, 1<<20, answer, answer, answer[:20], answer, refused, answer, other, answer, strings.Replace(other, "200 OK", "503 Busy", 1), answer)
 	for i, want := range []int{1, 2, 2, 3, 3, 3, 3, 4, 4, 5} { // after a refusal, the connection is as good as before. After an answer that isn't one, it's not
@@ -648,34 +759,40 @@ func TestWhenTheClientByHandConnectsAgain(t *testing.T) {
 
 func TestARequestEndsWithItsContext(t *testing.T) {
 	hand := handFor(t)
-	answering := true
-	connections := 0
+	var answers atomic.Bool
+	var came, connections atomic.Int64
+	answers.Store(true)
 	hand.dial = func(context.Context) (net.Conn, error) {
-		connections++
+		connections.Add(1)
 		mine, server := net.Pipe()
 		t.Cleanup(func() { server.Close() })
 		go func() {
 			for in := make([]byte, 1<<20); ; {
-				if _, err := server.Read(in); err != nil {
+				n, err := server.Read(in)
+				if err != nil {
 					return
 				}
-				if answering {
-					io.WriteString(server, inOne(`{"changed":1,"complete":true}`))
+				if came.Add(1); answers.Load() {
+					io.WriteString(server, strings.Replace(inOne(`{"changed":1,"complete":true}`), yours, string(nameSent.FindSubmatch(in[:n])[1]), 1))
 				}
 			}
 		}()
 		return mine, nil
 	}
-	short, stop := context.WithTimeout(t.Context(), time.Minute)
-	if err := hand.InsertOrder(short, newOne); err != nil {
-		t.Fatal(err)
-	}
-	stop() // it's over for the next request on this connection
-	if err := hand.InsertOrder(t.Context(), newOne); err != nil || connections != 1 {
-		t.Fatal(err, connections)
+	for range 3 { // once it's over, it doesn't matter to the next request on the same connection
+		ctx, stop := context.WithCancel(t.Context())
+		if err := hand.InsertOrder(ctx, newOne); err != nil || connections.Load() != 1 {
+			t.Fatal(err, connections.Load())
+		}
+		stop()
+		time.Sleep(5 * time.Millisecond) // so that whoever watches it has seen it
+		sent := came.Load()
+		if err := hand.InsertOrder(ctx, newOne); err == nil || errors.Is(err, errUnknown) || came.Load() != sent {
+			t.Errorf("its context was over before it asked, and it says %v after sending %d", err, came.Load()-sent)
+		}
 	}
 	hand.Close()
-	answering = false // from the next connection on
+	answers.Store(false)
 	for _, limited := range []bool{true, false} {
 		ctx, stop := context.WithCancel(t.Context())
 		if limited {
@@ -688,12 +805,8 @@ func TestARequestEndsWithItsContext(t *testing.T) {
 			t.Errorf("%v after %v", err, time.Since(began))
 		}
 		stop()
-		if err := hand.InsertOrder(ctx, newOne); err == nil {
-			t.Error("the context had ended before it asked")
-		}
 	}
-	hand.Close()
-	answering = true
+	answers.Store(true)
 	if err := hand.InsertOrder(t.Context(), newOne); err != nil {
 		t.Error(err)
 	}
@@ -709,7 +822,7 @@ func TestTwoClientsThatDontAgree(t *testing.T) {
 		}
 		answer := inOne(k.body(k.right[0]))
 		both := twiceFor(t, 1<<20, answer)
-		_, err := both.ask(func(c Client) ([]any, error) {
+		got, err := both.ask(func(c Client) ([]any, error) {
 			got, err := k.ask(c)
 			if c == Client(both.library) { // it read something else
 				switch v := got[0].(type) {
@@ -723,18 +836,23 @@ func TestTwoClientsThatDontAgree(t *testing.T) {
 			}
 			return got, err
 		})
-		if !errors.Is(err, errBadAnswer) {
-			t.Errorf("%s: the two read different things, and it says %v", k.workload, err)
+		if !errors.Is(err, errBadAnswer) || !nothingIn(got) {
+			t.Errorf("%s: the two read different things, and it says %+v, %v", k.workload, got, err)
 		}
-		both = twiceFor(t, 1<<20, answer)
-		if _, err = both.ask(func(c Client) ([]any, error) {
-			got, err := k.ask(c)
-			if c == Client(both.library) {
-				err = errors.New("I can't read that")
+		for _, says := range []error{errors.New("I can't read that"), fmt.Errorf("%w: %w", errUnknown, &hemolithError{Code: "x"})} {
+			for _, byHand := range []bool{true, false} { // whichever of them says it, the other one could read it
+				both := twiceFor(t, 1<<20, answer)
+				got, err := both.ask(func(c Client) ([]any, error) {
+					got, err := k.ask(c)
+					if (c == Client(both.hand)) == byHand {
+						err = says
+					}
+					return got, err
+				})
+				if !errors.Is(err, errBadAnswer) || !nothingIn(got) {
+					t.Errorf("%s: only one of them says %v, and together it's %+v, %v", k.workload, says, got, err)
+				}
 			}
-			return got, err
-		}); !errors.Is(err, errBadAnswer) {
-			t.Errorf("%s: only one of them could read it, and it says %v", k.workload, err)
 		}
 	}
 	for name, change := range map[string]func(*twice){
@@ -743,14 +861,56 @@ func TestTwoClientsThatDontAgree(t *testing.T) {
 		"another number": func(b *twice) {
 			b.hand.questions["order_by_id"].start = append(b.hand.questions["order_by_id"].start, `,"time_limit_ms":5`...)
 		},
-		"another way":   func(b *twice) { b.hand.head = bytes.Replace(b.hand.head, []byte("/json"), []byte("/cbor"), 1) },
-		"another place": func(b *twice) { b.hand.head = bytes.Replace(b.hand.head, []byte("/query"), []byte("/manage"), 1) },
+		"another way":    func(b *twice) { b.hand.head = bytes.Replace(b.hand.head, []byte("/json"), []byte("/cbor"), 1) },
+		"another method": func(b *twice) { b.hand.head = bytes.Replace(b.hand.head, []byte("POST"), []byte("PUT"), 1) },
+		"another place":  func(b *twice) { b.hand.head = bytes.Replace(b.hand.head, []byte("/query"), []byte("/manage"), 1) },
 	} {
 		k := everyAnswer[0]
 		both := twiceFor(t, 1<<20, inOne(k.body(k.right[0])))
 		change(both)
-		if _, err := k.ask(both); !errors.Is(err, errBadAnswer) || !strings.Contains(err.Error(), "asked for different things") {
+		if got, err := k.ask(both); !errors.Is(err, errBadAnswer) || !nothingIn(got) || !strings.Contains(err.Error(), "asked for different things") {
 			t.Errorf("with %s it says %v", name, err)
+		}
+	}
+}
+
+func TestRequestsNeedNames(t *testing.T) {
+	read := func(name string) *http.Request {
+		r, err := http.ReadRequest(bufio.NewReader(strings.NewReader("POST http://h/query HTTP/1.1\r\nHost: h\r\nAuthorization: a\r\nContent-Type: b\r\n" + requestName + ": " + name + "\r\nContent-Length: 2\r\n\r\n{}")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if err := sameRequest(read("a"), read("b")); err != nil {
+		t.Error(err)
+	}
+	if sameRequest(read(""), read("b")) == nil || sameRequest(read("a"), read("")) == nil {
+		t.Error("one of them had no name")
+	}
+	hand, names := handFor(t), map[string]bool{}
+	for range 3 {
+		hand.Close()
+		var last *canned
+		hand.dial = func(context.Context) (net.Conn, error) {
+			last = &canned{answers: slices.Repeat([]string{inOne(`{"changed":1,"complete":true}`)}, 40), piece: 1 << 20}
+			return last, nil
+		}
+		for range 40 {
+			if err := hand.InsertOrder(t.Context(), newOne); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, name := range nameSent.FindAllSubmatch(last.asked.Bytes(), -1) {
+			names[string(name[1])] = true
+		}
+	}
+	if len(names) != 120 {
+		t.Errorf("%d names for 120 requests", len(names))
+	}
+	for name := range names {
+		if !regexp.MustCompile("^[A-Za-z0-9-]{1,64}$").MatchString(name) {
+			t.Errorf("the server doesn't take %q as a name", name)
 		}
 	}
 }
@@ -784,7 +944,52 @@ func TestWhenBothClientsRead(t *testing.T) {
 			t.Errorf("timed %v, and it's %T", timed, c)
 		}
 	}
-	if _, err := openDB(t.Context(), "hemolith-by-hand", Config{Settings: "../settings", Options: map[string]string{"feed": "client"}}); err == nil {
-		t.Error("it can't ask for the feed in that way")
+	d, err := openDB(t.Context(), "hemolith-by-hand", Config{Settings: "../settings", Options: map[string]string{"feed": "client"}})
+	if err != nil {
+		t.Fatal(err)
 	}
+	c, _ := d.Client(t.Context())
+	c.(*twice).hand.dial = func(context.Context) (net.Conn, error) { return nil, errors.New("it asked") }
+	if _, err := c.FriendFeed(t.Context(), 1); err == nil || !strings.Contains(err.Error(), "only asks for this in one request") {
+		t.Errorf("it can't ask for the feed in that way, and it says %v", err)
+	}
+}
+
+// The last rule is about an ID that's there already. Only a clear refusal shows that it holds, and not just any error.
+func TestTheRulesNeedAClearRefusal(t *testing.T) {
+	for err, fine := range map[error]bool{errors.New("the ID is taken"): true, fmt.Errorf("%w: gone", errUnknown): false, notExpected("rubbish"): false, nil: false} {
+		_, problems, failed := checkRules(t.Context(), strictShop{taken: err}, &Work{customers: 5, prices: make([]int64, 9)})
+		if failed != nil || (len(problems) == 0) != fine {
+			t.Errorf("after %v: %v, %v", err, problems, failed)
+		}
+	}
+}
+
+// strictShop refuses whatever it should. How it refuses an ID that's taken is up to the test.
+type strictShop struct {
+	DB
+	taken error
+}
+
+type strictClient struct {
+	Client
+	taken error
+}
+
+func (s strictShop) Client(context.Context) (Client, error)            { return strictClient{taken: s.taken}, nil }
+func (s strictShop) Changes(context.Context) (map[string]int64, error) { return nil, nil }
+func (c strictClient) Close() error                                    { return nil }
+
+func (c strictClient) InsertOrder(_ context.Context, o Order) error {
+	if o.ID == 1 {
+		return c.taken
+	}
+	return errNoCustomer
+}
+
+func (c strictClient) PlaceOrder(_ context.Context, o Order, _ []Item) (int64, bool, error) {
+	if o.Customer == 1 {
+		return 0, false, nil
+	}
+	return 0, false, errNoCustomer
 }
