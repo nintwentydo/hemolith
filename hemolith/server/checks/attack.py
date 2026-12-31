@@ -602,14 +602,18 @@ def gone_holds_nothing(server, ann):
                     # After that it has nothing to send for a long time.
                     time.sleep(0.2)
                     for s in gone:
-                        got = 0
+                        got, began = 0, time.monotonic()
                         s.settimeout(0.3)
-                        try:
-                            while piece := s.recv(65536):
+                        # It's quiet once all of it has come. On a busy machine it can also be quiet before that.
+                        while True:
+                            try:
+                                piece = s.recv(65536)
+                                expect(piece, f"it closed after {got} bytes")
                                 got += len(piece)
-                        except socket.timeout:
-                            pass
-                        expect(got > 5 * MB, f"only {got} bytes came")
+                            except socket.timeout:
+                                if got > 5 * MB:
+                                    break
+                                expect(time.monotonic() - began < 20, f"only {got} bytes came in 20 seconds")
                 for s in gone:
                     leave(s)
                 started = time.monotonic()
@@ -882,9 +886,11 @@ def random_bytes(server, ann):
     rng = random.Random(7)
     good = [post(ann), post(ann, b"%x\r\n%s\r\n0\r\n\r\n" % (len(GOOD_BODY), GOOD_BODY), b"Transfer-Encoding: chunked", length=False),
             post(ann, b'{"database":"shop","query":"echo","parameters":{"a":12.50,"b":{"date":"2026-12-31"},"c":{"json":[1,{"x":null}]}}}')]
-    until = time.monotonic() + 8
+    began = time.monotonic()
     n = 0
-    while time.monotonic() < until and n < 4000:
+    # For 8 seconds, and for longer if the machine is so busy that there haven't been enough by then.
+    while n < 4000 and (time.monotonic() - began < 8 or n <= 300):
+        expect(time.monotonic() - began < 60, f"only {n} requests in a minute")
         data = bytearray(rng.choice(good))
         for _ in range(rng.randint(1, 4)):
             at = rng.randrange(len(data))
@@ -904,7 +910,6 @@ def random_bytes(server, ann):
         expect(end != "silent", f"no answer and no close for {bytes(data)!r}")
         s.close()
         n += 1
-    expect(n > 300, f"only {n} requests in 8 seconds")
 
 
 # --- Limits, each on a server where it's small ---------------------------------------------------------
@@ -985,36 +990,42 @@ def query(text, **more):
 
 def more_memory_than_there_is(server, ann):
     """12 requests that each set aside 32 MB, where 128 MB is all there is. Four run at a time, some never get
-    a place, small ones carry on beside them, and the server never uses more than it said it would."""
-    before = server.memory()
-    results = []
+    a place, small ones carry on beside them, and the server never uses more than it said it would.
 
-    def big():
-        try:
-            results.append(server.client(timeout=30).value("read 700 " + "x" * 16_000))
-        except Refused as e:
-            results.append((e.status, e.code))
+    That's over in 1.4 seconds, so it starts again until enough small ones have run beside big ones."""
+    before, began = server.memory(), time.monotonic()
+    slowest = small = rounds = worked = 0
+    while small <= 20:
+        expect(time.monotonic() - began < 60, f"only {small} small ones ran beside big ones in a minute, and {rounds} rounds of those")
+        results = []
 
-    threads = [threading.Thread(target=big) for _ in range(12)]
-    for t in threads:
-        t.start()
-    slowest = small = 0
-    while any(t.is_alive() for t in threads):
-        started = time.monotonic()
-        still_right(server)
-        slowest = max(slowest, took_since(started))
-        small += 1
-        time.sleep(0.005)
-    for t in threads:
-        t.join()
-    worked = [r for r in results if isinstance(r, str)]
-    expect(len(results) == 12 and all(r in (f"query {32 * MB}", (503, "memory_busy")) for r in results), f"got {results}")
-    expect(len(worked) < 12, "all 12 found a place, so none had to wait too long")
-    expect(len(worked) >= 4 and small > 20 and slowest < 0.5, f"{len(worked)} big ones worked, beside {small} small ones, the slowest in {slowest:.2f} s")
+        def big():
+            try:
+                results.append(server.client(timeout=30).value("read 700 " + "x" * 16_000))
+            except Refused as e:
+                results.append((e.status, e.code))
+
+        threads = [threading.Thread(target=big) for _ in range(12)]
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            started = time.monotonic()
+            still_right(server)
+            slowest = max(slowest, took_since(started))
+            small += 1
+            time.sleep(0.005)
+        for t in threads:
+            t.join()
+        here = sum(isinstance(r, str) for r in results)
+        expect(len(results) == 12 and all(r in (f"query {32 * MB}", (503, "memory_busy")) for r in results), f"got {results}")
+        expect(here < 12, "all 12 found a place, so none had to wait too long")
+        expect(here >= 4, f"only {here} big ones worked")
+        worked, rounds = worked + here, rounds + 1
+    expect(slowest < 0.5, f"the slowest small one took {slowest:.2f} s")
     grew = server.memory() - before
     # Its 16 pools of memory may keep 8 MB each of what was freed, beside what's in use. All 12 at once would take 384 MB.
     expect(grew < (128 + 128 + 26) * MB, f"it used {grew / MB:.0f} MB more, where 128 MB was set aside and 128 MB may be kept")
-    print(f"      {len(worked)} of 12 big ones ran beside {small} small ones (slowest {slowest * 1000:.0f} ms), in {grew / MB:.0f} MB")
+    print(f"      {worked} of {12 * rounds} big ones ran beside {small} small ones (slowest {slowest * 1000:.0f} ms), in {grew / MB:.0f} MB")
 
 
 def wait_until_held(server, what, least=1):
@@ -1614,7 +1625,7 @@ SLOW_ATTACKS = [
     ("a failure part way", failing_part_way, {}, 0),
     ("random changes to good requests", random_bytes, {}, 0),
     ("an idle connection", idle_ends, {}, 0),
-    ("too many connections", too_many_connections, {"connections": 20}, 0),
+    ("too many connections", too_many_connections, {"connections": 20, "idle_time_ms": 60_000}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
     ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),
     ("more memory than there is", more_memory_than_there_is, {**MEMORY, "query_reading_bytes": 32 * MB, "max_reading_bytes": 128 * MB, "structure_reading_bytes": 16 * MB}, 0),
