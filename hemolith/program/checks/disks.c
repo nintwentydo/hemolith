@@ -86,7 +86,7 @@ static char root[PATH_MAX];
 static size_t root_len;
 
 #define REAL(name) ((__typeof__(&name))real_##name)
-#define EACH(X) X(pwrite) X(fdatasync) X(fsync) X(open) X(openat) X(mkdir) X(mkdirat) X(rename) X(rmdir) X(unlink) X(unlinkat) X(ftruncate) X(syscall)
+#define EACH(X) X(write) X(pwrite) X(fdatasync) X(fsync) X(open) X(openat) X(mkdir) X(mkdirat) X(rename) X(rmdir) X(unlink) X(unlinkat) X(ftruncate) X(syscall)
 #define DECLARE(name) static void *real_##name;
 EACH(DECLARE)
 
@@ -268,6 +268,18 @@ static int all_zeros(const char *bytes, size_t len) { return !len || (!bytes[0] 
 static int is_log(const char *path) {
     const char *name = strrchr(path, '/');
     return name && (!strcmp(name, "/log0") || !strcmp(name, "/log1"));
+}
+
+// Only for what the server says, because its log can be on a disk that hangs too. A server changes no other file this way. This isn't a
+// step, and it isn't in the journal: nothing is promised about those lines.
+ssize_t write(int fd, const void *bytes, size_t len) {
+    if (c && (fd == 1 || fd == 2)) {
+        char path[PATH_MAX];
+        path_of(fd, path, sizeof path);
+        if (is_ours(path)) hang(&c->disks[disk_of(path)], HANG_WRITE);
+    }
+    if (!real_write) real_write = dlsym(RTLD_NEXT, "write");
+    return REAL(write)(fd, bytes, len);
 }
 
 ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
