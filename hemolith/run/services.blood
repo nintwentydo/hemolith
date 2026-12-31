@@ -149,7 +149,8 @@ pub service Changes {
     /// was never there.
     ///
     /// If the write has a key, `reply` is saved **in the same step** as the changes, so a power cut can't
-    /// keep one and lose the other. It's at most [[MAX_REPLY_BYTES]].
+    /// keep one and lose the other. It's at most [[MAX_REPLY_BYTES]]. The clock can have moved since
+    /// [[Changes.earlier]], so the ID can also be refused here, with `BadWriteId` or `WriteExpired`.
     ///
     /// Once the record has been handed over to be saved, only two things can come back: it worked, or
     /// `MaybeSaved`. It waits as long as that takes, and `cutoff` doesn't count by then.
@@ -277,6 +278,9 @@ pub enum ChangeError {
     Stopped, OutOfTime,
     /// A write's ID isn't a UUIDv7, or it's new and from more than a day ahead.
     BadWriteId,
+    /// The write's ID was fine when [[Changes.earlier]] looked, and got too old while the write ran. Nobody can tell
+    /// any more whether it ran before. Only `finish` gives this. The others give [[Earlier.Expired]].
+    WriteExpired,
     IdTaken { table: u32, id: std.Uuid },
     /// Two rows have the same values in a unique rule. `ids` has both, the older row first.
     UniqueClash { table: u32, index: u32, ids: (std.Uuid, std.Uuid) },
@@ -288,6 +292,9 @@ pub enum ChangeError {
     TooManyRows,
     /// What's in an indexed field is too long for a key.
     KeyTooLong { table: u32, index: u32, id: std.Uuid },
+    /// A delete has to clear a reference in this row, and then the row would be longer than a row can be. Clearing one
+    /// writes the whole row again, with the default of every field that's newer than it. Only `delete` gives this.
+    RowTooLong { table: u32, id: std.Uuid },
     /// Step `step` of a structure change needs the table to be empty, and it isn't.
     NotEmpty { step: u64 },
     /// A saved row doesn't fit step `step` of a structure change.

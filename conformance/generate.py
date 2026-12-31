@@ -11,6 +11,7 @@ import dataclasses
 import json
 import operator
 import random
+import re
 import resource
 import sys
 import time
@@ -30,10 +31,11 @@ if "--reference" in sys.argv:       # mutants.py points this at a copy with a mi
 from conformance.compare import Loose, difference, key, rows_fit  # noqa: E402
 from conformance.databases import Postgres, SQLite, SqlError, decode, tables_from  # noqa: E402
 from conformance.reference import text as t  # noqa: E402
+from conformance.reference.check import Routes, Value  # noqa: E402
 from conformance.reference.database import Database, reply  # noqa: E402
 from conformance.reference.errors import Refused  # noqa: E402
-from conformance.reference.evaluate import Ranked  # noqa: E402
-from conformance.reference.values import to_json  # noqa: E402
+from conformance.reference.evaluate import Answer, Evaluator, Ranked, cut  # noqa: E402
+from conformance.reference.values import BOOLEAN, INT_MOST, to_json  # noqa: E402
 from conformance.reference.serve import cap_memory  # noqa: E402
 from conformance.reader import BadQuestion, Codes, known_codes  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
@@ -477,7 +479,7 @@ class Maker:
             seen = [row[f] for table in self.model.values() for f, k in table.fields.items() if k == kind
                     for row in self.rows[table.name] if row[f] is not None]
             value = self.pick(seen) if seen and self.chance(0.75) else self.value(kind)
-            if word == "json" and self.chance(0.3):
+            if word == "json" and self.chance(0.6):
                 value = self.pick(VALUES["json"][-2:])
         else:
             rows = self.rows.get(details[0], ())
@@ -697,7 +699,7 @@ class Maker:
         where = self.condition(place, 2) if self.chance(0.65) else None
         roll = self.rng.random()
         distinct, group, having = False, (), None
-        columns, unsorted, worked_out = [], [], []
+        columns, unsorted, worked_out, kinds = [], [], [], {}
         if roll < 0.3:
             keys = [(x, k) for x, k in self.paths(place) if k[0] in (*DIFFERENT, "row")]
             if roll < 0.08:
@@ -725,7 +727,7 @@ class Maker:
                 having = left and t.Compare(0, 0, self.pick([">", ">=", "!=", "<"]), left, lit("number", self.pick("0123")))
         else:
             made = [self.any_value(place, 2) for _ in range(self.pick([1, 2, 2, 3]))]
-            columns, unsorted = [x for x, _ in made], [x for x, k in made if not k or k[0] not in ORDERED]
+            columns, unsorted, kinds = [x for x, _ in made], [x for x, k in made if not k or k[0] not in ORDERED], dict(made)
             if self.chance(0.2):
                 columns.append(self.little_total(place, 1, rows=True))
             distinct = self.chance(0.15)
@@ -747,8 +749,21 @@ class Maker:
             keys = steady_keys(keys, named, worked_out)
             covered = {name(c.heading) for c in named if c.value in unsorted}   # A heading beats a field of the same name.
             keys = [k for k in keys if k not in covered and any(isinstance(x, t.Name) for x in nodes(k))]    # Not by a constant.
+            if not distinct:        # With distinct, only a whole column can be a sort key.
+                keys += [self.about(name(c.heading), kinds[c.value]) for c in named if kinds.get(c.value) and self.chance(0.4)]
             order = tuple((self.pick(keys), self.chance(0.4)) for _ in range(self.pick([1, 1, 2, 3]) if keys else 0))
         return t.Select(0, 0, distinct, tuple(named), source, place.alias, 0, where, group, having, order, *self.page(0.25))
+
+    def about(self, heading, kind):
+        """A sort key with a heading inside it, such as `x = 3`."""
+        roll = self.rng.random()
+        if roll < 0.2 or kind[0] == "json":
+            return t.IsNull(0, 0, heading, self.chance(0.5))
+        if roll < 0.4 and kind[0] in NUMBERS:
+            return t.Arithmetic(0, 0, heading, ((self.pick("+-*"), lit("number", self.pick("123"))),))
+        sign = self.pick(["=", "=", "!=", *(["<", ">="] if kind[0] in ORDERED else [])])
+        sides = heading, self.constant(kind)
+        return t.Compare(0, 0, sign, *(sides if self.chance(0.85) else sides[::-1]))
 
     def group_key(self, place):
         """An expression to group by, then others that hold it."""
@@ -774,7 +789,7 @@ class Maker:
         fn = self.pick(["count", "count", "sum", "sum", "min", "max", "avg"])
         paths = self.paths(place)
         if fn == "count":
-            tree, kind = self.any_row() if self.chance(0.05) else self.pick([(t.Star(0, 0), ("star", ())), *paths])
+            tree, kind = self.any_row() if self.chance(0.12) else self.pick([(t.Star(0, 0), ("star", ())), *paths])
             how = "distinct" if kind[0] == "row" or kind[0] not in ("json", "star") and self.chance(0.5) else ""
             return t.Call(0, 0, fn, how, (tree,), None)
         if fn in ("min", "max"):
@@ -902,7 +917,10 @@ def swap(tree, old, new):
 # Checking one case
 
 class Different(Exception):
-    """Two answers that should be the same aren't."""
+    """Two answers that should be the same aren't. `kind` tells apart the problems that one line can raise."""
+    def __init__(self, message, kind=None):
+        super().__init__(message)
+        self.kind = kind
 
 
 @dataclass
@@ -914,7 +932,55 @@ class Asked:
     blockers: list | None = None
 
 
+TOO_BIG = Value(BOOLEAN, 0, "", "boolean", None)      # An extra column: whether a row needs a walk whose total an int can't hold
+
+
+class EarlyStops(Evaluator):
+    """The reference, but `cheapest` only refuses a total that's too big if a program has to look at that pair. A program doesn't
+    have to if `where` drops the pair, or if the limit is full before it (cost-overflow). Groups, totals and repeats need every
+    pair that `where` keeps, even one that isn't in the answer. Everything else can still be refused."""
+    any_total = True
+
+    def value(self, node, frame):
+        if node is not TOO_BIG:
+            return super().value(node, frame)
+        return sum(self.stored(link)[self.cost] for link in frame.rows[0].values["edges"]) > INT_MOST
+
+    def routes(self, source):
+        if self.found is None:
+            self.found = super().routes(source)
+        return self.found
+
+    def read(self, plan):
+        self.found = None       # A read only looks for its routes once, however many times it goes over them.
+        if not isinstance(plan.source, Routes) or plan.source.kind != "cheapest":
+            return super().read(plan)
+        self.cost, whole = plan.source.cost, replace(plan, columns=(*plan.columns, TOO_BIG), limit=None, offset=0)
+        if plan.total or plan.distinct:
+            pairs = super().read(replace(whole, total=False, group=(), having=None, columns=(TOO_BIG,), distinct=False, order=()))
+            if plan.limit != 0 and any(big for big, in pairs.rows.first()):
+                self.refuse(plan)
+            return super().read(plan)
+        ties = [members for members, _ in super().read(whole).rows.groups]
+        end = sum(map(len, ties)) if plan.limit is None else plan.limit and plan.offset + plan.limit
+        at, reached = 0, []
+        for tie in ties:
+            take, fits = min(len(tie), end - at), [row[:-1] for row in tie if not row[-1]]
+            if take <= 0:
+                break
+            if take > len(fits):
+                self.refuse(plan)
+            reached.append(fits)
+            at += len(tie)
+        return Answer(plan.headings, tuple(c.type for c in plan.columns), cut(reached, plan.limit, plan.offset))
+
+    def refuse(self, plan):
+        raise Refused("number_overflow", "The lowest total of a pair is too big for an int.", plan.source.at)
+
+
 class Checks:
+    steps, more_steps = 30_000, 300_000     # how much work the reference can do for a request, and for a closer look at it
+
     def __init__(self, against, keep=False, timeout=20, codes=None):
         self.against, self.loaded, self.known = against, None, known_codes()
         self.codes = codes if isinstance(codes, Codes) else Codes(codes)
@@ -924,18 +990,19 @@ class Checks:
     def close(self):
         (self.engine or self.program or types.SimpleNamespace(close=lambda: None)).close()
 
-    def ask(self, case, text=None, rows=None):
-        db = Database(most_work=30_000)
+    def ask(self, case, text=None, rows=None, evaluator=Evaluator, steps=None):
+        db = Database(steps or self.steps)
+        db.evaluator = evaluator
         db.open(case.schema, rows or case.rows)
         before = db.dump()
         try:
             answer, changed = db.ask(text or case.text, case.params)
         except Refused as error:
             if db.dump() != before:
-                raise Different(f"It was refused with {error.code}, and the data still changed.") from None
+                raise Different(f"It was refused with {error.code}, and the data still changed.", error.code) from None
             return Asked(error.code, dump=before, blockers=error.blockers)
         except Exception as error:      # Nothing a request says should ever get this far.
-            raise Different(f"The reference broke: {error!r}") from None
+            raise Different(f"The reference broke: {error!r}", type(error)) from None
         return Asked(None, answer, changed, db.dump())
 
     def check(self, case):
@@ -956,11 +1023,12 @@ class Checks:
         rng = random.Random(len(case.text))
         again = self.ask(case, rows={k: rng.sample(v, len(v)) for k, v in case.rows.items()})
         if bool(asked.code) != bool(again.code):
-            raise Different(f"With its rows stored in another order it gives {again.code or 'an answer'}, not {asked.code or 'an answer'}.")
+            raise Different(f"With its rows stored in another order it gives {again.code or 'an answer'}, not {asked.code or 'an answer'}.",
+                            (asked.code, again.code))
         if asked.answer:
             wrong = difference(columns(asked.answer), loose(asked.answer), reply(again.answer, 0))
             if wrong:
-                raise Different(f"With its rows stored in another order the answer changes. {wrong}")
+                raise Different(f"With its rows stored in another order the answer changes. {wrong}", wrong.kind)
         if saved(asked.dump, case.floats) != saved(again.dump, case.floats):
             raise Different("With its rows stored in another order it saves something else.")
 
@@ -982,20 +1050,25 @@ class Checks:
         try:
             refused = self.program.open(case.schema, case.rows)
             if refused:
-                raise Different(f"The program refused the data: {json.dumps(refused)}")
+                raise Different(f"The program refused the data: {json.dumps(refused)}", refused["error"].get("code"))
             got = self.program.ask(case.text, case.params)
             dump = self.program.dump()
         except Trouble as error:
-            raise Different(str(error).splitlines()[0]) from None      # It starts again for the next case.
+            why = str(error).splitlines()[0]
+            raise Different(why, why.split()[:4]) from None      # It starts again for the next case.
         said = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
         code = str(error.get("code")) if "error" in got else None
+        if not code and asked.code in ("number_overflow", "work_limit"):
+            asked = self.ask(case, evaluator=EarlyStops, steps=self.more_steps)       # It might not have to look at what's too big.
+            if asked.code == "work_limit":
+                return "skipped because the reference ran out of steps, so it can't tell if the program's answer is right"
         if code == "not_built":
             return "skipped because the program hasn't built it"
         meanings = self.codes.meanings(code) if code else ()
         if set(meanings) - self.known:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
-                            "with --codes.")
+                            "with --codes.", code)
         needs_list = len(meanings) > 1
         if needs_list and "delete_blocked" in meanings and asked.code != "delete_blocked":   # Then what's in the way says if it means that one.
             meanings = ("delete_blocked",) if error.get("blockers") else tuple(m for m in meanings if m != "delete_blocked")
@@ -1003,13 +1076,14 @@ class Checks:
         other = set(meanings) - STATIC      # A request can break two rules once it runs, and these are the ones it could be.
         another = bool(code and asked.code and not same and asked.code not in STATIC and other)
         if not same and not another:
-            raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
+            raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}", (asked.code, code))
         if another and other == {"delete_blocked"} and not blockers_fit(error.get("blockers")):
             raise Different(f"The rows in the way aren't listed the way format.md shows. The program gives {said}")
         if not another and in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
             raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
         if saved(dump, case.floats) != saved(asked.dump, case.floats):
-            raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
+            raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.",
+                            asked.code is None)
         if asked.code:
             if another:
                 return "refused for another reason" + (f", with {code}, which --codes gives several meanings" if needs_list else "")
@@ -1018,7 +1092,7 @@ class Checks:
             raise Different(f"The last statement was a change, and the program gave columns: {said}")
         wrong = asked.answer and difference(columns(asked.answer), loose(asked.answer), got)
         if wrong:
-            raise Different(f"{wrong} The program gives {said}")
+            raise Different(f"{wrong} The program gives {said}", wrong.kind)
         if type(got.get("changed")) is not int or got["changed"] != asked.changed:
             raise Different(f"The reference changed {asked.changed} rows, and the program gives {said}")
         return "agreed"
@@ -1037,7 +1111,7 @@ class Checks:
         except Disagree as error:
             if asked.code:
                 return "refused"
-            raise Different(str(error)) from None
+            raise Different(str(error), raised_at(error)) from None
         try:
             data = (case.schema, json.dumps(case.rows))
             if data != self.loaded:
@@ -1068,7 +1142,7 @@ class Checks:
             wrong = self.ties_differ(case, query)
         if wrong:
             raise Different(f"{self.engine.name} gives another answer. Taking the reference's as expected: {wrong}\n"
-                            f"{self.engine.name} gives {json.dumps(rows, ensure_ascii=False)[:600]}")
+                            f"{self.engine.name} gives {json.dumps(rows, ensure_ascii=False)[:600]}", getattr(wrong, "kind", "ties"))
         return "agreed"
 
     def ties_differ(self, case, query):
@@ -1089,7 +1163,8 @@ class Checks:
                              "can't hold": "Postgres can't hold a NUL", "\\u0000": "Postgres can't hold a NUL"}.items():
             if part in why:
                 return f"skipped because {reason}"
-        raise Different(f"{self.engine.name} refused the SQL, so to_sql.py needs a look: {why}")
+        raise Different(f"{self.engine.name} refused the SQL, so to_sql.py needs a look: {why}",
+                        re.sub(r"\"[^\"]*\"|'[^']*'|\d+", "", why).split()[:5])
 
 
 def columns(answer):
@@ -1163,9 +1238,14 @@ def smaller(tree, top=True):
                     yield replace(tree, **{f.name: y})
 
 
+def without_id(request):
+    """How many rows it adds without saying their ID. The reference makes those up, so two runs save something else."""
+    return sum(isinstance(s, t.Insert) and all(word != "id" for word, *_ in s.sets) for s in request)
+
+
 def smaller_cases(case):
     for request in smaller(case.request):
-        if request:
+        if request and without_id(request) <= without_id(case.request):
             yield replace(case, request=request)
     for i, table in enumerate(case.tables):     # Taking a table away takes its rows, and an index has none.
         gone = table.table if isinstance(table, t.Create) else None
@@ -1194,26 +1274,60 @@ def size(case):
     return len(case.text) + len(case.schema) + len(json.dumps(case.rows))
 
 
-def shrink(case, checks, seconds=20):
-    """Keeps cutting while the two answers still differ. Gives the smallest case it finds, and how they differ."""
-    def differs(c):
-        try:
-            checks.check(c)
-        except Different as error:
-            return str(error)
-        except (Refused, Trouble, ValueError, KeyError, IndexError, AssertionError):
-            return None     # The cut left something that isn't a request, or that the rows don't fit.
-    stop, why = time.monotonic() + seconds, differs(case)
+def raised_at(error):
+    """The line that raised it. Each has its own problem to report."""
+    at = error.__traceback__
+    while at.tb_next:
+        at = at.tb_next
+    return at.tb_lineno
+
+
+def kind_of(error):
+    return raised_at(error), getattr(error, "kind", None)
+
+
+def problem(case, checks):
+    """What kind of thing the checks find wrong with a case, and how they say it. Two times None if nothing's wrong."""
+    try:
+        checks.check(case)
+    except Different as error:
+        return kind_of(error), str(error)
+    except (Refused, Trouble, ValueError, KeyError, IndexError, AssertionError):
+        pass        # A cut can leave something that isn't a request, or that the rows don't fit.
+    return None, None
+
+
+def shrink(case, checks, first=None, seconds=20):
+    """Keeps cutting while the checks still find the same kind of problem. Gives the smallest case it finds, and what's wrong
+    with it. `first` is the kind that was found before. If that doesn't happen again, the case stays whole, with None."""
+    stop, (kind, why) = time.monotonic() + seconds, problem(case, checks)
+    if kind is None or first not in (None, kind):
+        return case, None
     improved = True
     while improved and time.monotonic() < stop:
         improved = False
         for new in smaller_cases(case):
             if time.monotonic() > stop:
                 break
-            if size(new) < size(case) and (found := differs(new)):
-                case, why, improved = new, found, True
+            if size(new) < size(case) and (found := problem(new, checks))[1] and found[0] == kind:
+                case, why, improved = new, found[1], True
                 break
     return case, why
+
+
+def report(case, small, first, why, again):
+    """What's wrong with the smallest request, and what was wrong with the `first` one. `why` is None if `shrink` couldn't make it
+    happen again, and `again` says how to make the first request again."""
+    lines = [why or first]
+    if why is None:
+        lines.append("This is the whole request, because the same problem didn't come back when it was asked again.")
+    elif small is case:
+        lines.append("This is the whole request, because it couldn't be cut down.")
+    else:
+        lines += ["It was cut down from this:", *(f"  {line}" for line in case.text.splitlines())]
+    if why and (small is not case or why != first):
+        lines += ["What was wrong the first time:", *(f"  {line}" for line in first.splitlines())]
+    return "\n".join([*lines, f"To make the first request again, with its rows and parameters: {again}"])
 
 
 def as_question(case, why, seed):
@@ -1239,7 +1353,10 @@ def as_question(case, why, seed):
     lines += ["--- ask", case.text]
     if params:
         lines += ["--- params", json.dumps(params, ensure_ascii=False)]
-    asked = Checks(None).ask(case)
+    try:
+        asked = Checks(None).ask(case)
+    except Different as error:
+        return "\n".join([*lines, f"# {error}"])
     lines.append("# What the reference says, which might be wrong")
     if asked.code:
         lines.append(f"--- refuse {asked.code}")
@@ -1311,6 +1428,9 @@ def features(case):
         for word in ("where", "group", "having", "order", "limit", "offset", "distinct", "alias"):
             if getattr(s, word, None):
                 found.add(word)
+        if isinstance(s, t.Select):
+            headings = {c.heading for c in s.columns if c.value != name(c.heading)}
+            found |= {"a heading inside a sort key" for k, _ in s.order if not isinstance(k, t.Name) and bare_names(k) & headings}
         if any(not isinstance(g, (t.Name, t.Dot)) for g in getattr(s, "group", ())):
             found.add("group by an expression")
         if isinstance(s, t.Select):
@@ -1384,8 +1504,9 @@ def main(args=None):
                     print(f"Found: {error}")
                     return 1
                 outcomes["differed"] += 1
-                case, why = shrink(case, checks)
-                print(as_question(case, why or str(error), options.seed) + "\n")
+                small, why = shrink(case, checks, kind_of(error))
+                again = f"--seed {options.seed} --count {n + 1} --stop-after {options.stop_after}, and the same --against. It's the last one."
+                print(as_question(small, report(case, small, str(error), why, again), options.seed) + "\n")
                 if found >= options.stop_after:
                     break
     except Different as error:      # The tables and rows themselves, so there's no question to print.

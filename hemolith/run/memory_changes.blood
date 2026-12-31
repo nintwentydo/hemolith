@@ -156,7 +156,9 @@ priv fn mem_without(s: MemState, row: RowAt, slots: Vec<u16>) -> Vec<u8> fails {
         values[f.slot.to_u64()] = v
     }
     let bytes: Vec<u8> = []
-    hemolith.value.push_row(mut bytes, table.version, types, values) catch { hemolith.value.Error { .. } => fail .Failed(mem_damaged(row.number)) }
+    hemolith.value.push_row(mut bytes, table.version, types, values) catch {
+        hemolith.value.Error { kind, .. } => fail if kind is .TooLong { ChangeError.RowTooLong { table: row.table, id: s.tables[t].rows[row.number - 1].id } } else { ChangeError.Failed(mem_damaged(row.number)) }
+    }
     bytes
 }
 
