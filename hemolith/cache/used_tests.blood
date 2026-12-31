@@ -2,6 +2,9 @@
 ///
 /// Two separate counts: how many frames have ever had a page copied into them, which is exact, and how much memory Linux
 /// says this process has. Each test has a process of its own, so nothing else is in Linux's count.
+///
+/// The checks of Linux's count fail with `--guard` or a sanitiser. Blood then writes the zeros itself, which takes all the
+/// memory at once.
 namespace hemolith.cache
 
 /// How many frames have ever been written to. Memory starts as zeros, and no page in these checks is all zeros.
@@ -150,7 +153,7 @@ priv fn frames_for(habit: Habit, broken: Rule, held: u32, file: view std.os.Fd) 
     if habit == .LateRead { assert c.stats().misses == 1000 && c.stats().kept == 0 }
     assert c.stats().dropped == 0 || broken != .None
     assert audit(c) == ""
-    assert touched(c) + unused(c) == 300 || broken == .RetireRefused
+    assert touched(c) + unused(c) == 300 || broken == .RefusedNotFree
     touched(c)
 }
 
@@ -171,6 +174,64 @@ test "a few pages written over and over use only a few frames" {
     }
 }
 
+/// Writes ten pages in turn, `writes` times in all, with looks open. `held` of them stay open throughout, on pages that have
+/// been forgotten. Another starts on each page just before it's replaced, and lets go `lasts` writes later. Returns how
+/// many frames were ever written to.
+priv fn frames_with_looks(broken: Rule, held: u32, lasts: u64, writes: u64, file: view std.os.Fd) -> u64
+    needs { std.test.Asserts } fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(300, 3))?
+    defer Cache.close(move c)
+    // Two seats have enough words for every look that stays open, so none is pinned.
+    let one = c.open_seat()?
+    defer Seat.close(move one)
+    let two = c.open_seat()?
+    defer Seat.close(move two)
+    let short = c.open_seat()?
+    defer Seat.close(move short)
+    let page = page_words(1, 1)?
+    for p in 1..held + 1 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+    let ended: Option<Error> = .None
+    let missed = false
+    hold_open(one.reader(file), 1, std.num.min(held, 8)) { => hold_open(two.reader(file), 9, held) { =>
+        for p in 1..held + 1 { c.forget(p) }
+        let open: std.VecDeque<Hold> = std.VecDeque.new<Hold>()
+        for w in 0u64..writes {
+            // One starts with each write, so the oldest is over once there are this many.
+            if open.len() == lasts { if open.pop_front() is .Some(hold) { c.let_go(short.n, hold) } }
+            let p = 100 + (w % 10).to_u32()
+            if w >= 10 && lasts > 0 {
+                let hold = c.grab(short.n, pack(at(p, (w - 10).to_u32())))
+                if hold.frame == NONE { missed = true }
+                open.push_back(hold)
+            }
+            match try c.put(at(p, w.to_u32()), page.as_view()) { .Ok(t) => { let _ = c.written(t) }, .Err(e) => ended = .Some(e) }
+        }
+        while open.pop_front() is .Some(hold) { c.let_go(short.n, hold) }
+    } }
+    assert ended == .None && !missed
+    assert audit(c) == ""
+    assert touched(c) + unused(c) == 300
+    touched(c)
+}
+
+/// How many writes the short looks last, how many looks stay open, and what `check/looks.py` printed.
+priv const LOOKS: [(u64, u32, u64); 9] = [(0, 4, 15), (0, 8, 19), (0, 12, 24), (2, 4, 16), (2, 8, 20), (2, 12, 24), (5, 4, 19), (5, 8, 24), (5, 12, 28)]
+
+test "however many looks stay open, a small file doesn't grow in memory" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        for (lasts, held, want) in LOOKS {
+            for writes in [1000u64, 50_000] {
+                let used = frames_with_looks(.None, held, lasts, writes, file)?
+                std.sys.Stdio.write_out("$held looks stay open, others last $lasts writes, $writes writes: $used frames\n")?
+                assert used == want
+            }
+        }
+    }
+}
+
 test "a planted mistake is noticed: RetiredFirst" { provide { std.sys.MemFs } {
     std.sys.Fs.write("/data", Vec.new<u8>())?
     let file = std.sys.Fs.open("/data", .Read)?
@@ -178,11 +239,11 @@ test "a planted mistake is noticed: RetiredFirst" { provide { std.sys.MemFs } {
     for habit in [Habit.Save, .Free, .GiveUp, .LateRead] { assert frames_for(habit, .RetiredFirst, 0, file)? == 300 }
 } }
 
-test "a planted mistake is noticed: RetireRefused" { provide { std.sys.MemFs } {
+test "a planted mistake is noticed: RefusedNotFree" { provide { std.sys.MemFs } {
     std.sys.Fs.write("/data", Vec.new<u8>())?
     let file = std.sys.Fs.open("/data", .Read)?
     defer std.sys.Fs.close_quiet(move file)
-    assert frames_for(.LateRead, .RetireRefused, 0, file)? == 300
+    assert frames_for(.LateRead, .RefusedNotFree, 0, file)? == 300
 } }
 
 test "a planted mistake is noticed: TryRetired" { provide { std.sys.MemFs } {
@@ -191,4 +252,6 @@ test "a planted mistake is noticed: TryRetired" { provide { std.sys.MemFs } {
     defer std.sys.Fs.close_quiet(move file)
     // One look that stays open costs another frame each time its frame comes to the front of the list.
     assert frames_for(.Save, .TryRetired, 1, file)? > 40
+    // And so it does with one on each page as it's replaced, which needs 16 frames.
+    assert frames_with_looks(.TryRetired, 4, 2, 1000, file)? > 40
 } }

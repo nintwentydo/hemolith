@@ -73,7 +73,11 @@ pub enum Rule {
     RetiredFirst,
     TryRetired,
     CheckRetired,
-    RetireRefused,
+    CheckOthers,
+    MatchRetired,
+    CheckSpare,
+    RefusedFirst,
+    RefusedNotFree,
 }
 
 pub trait Steps {

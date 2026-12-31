@@ -6,8 +6,11 @@ namespace hemolith.cache
 enum Place {
     /// Never used, so it takes no memory yet. A frame that leaves here doesn't come back.
     Free,
-    /// Used before, and holds nothing now. Its page was replaced or forgotten, was dropped while somebody was looking, or
-    /// wasn't kept after all. Somebody may still be looking.
+    /// Used before, and holds nothing now. `vacate` has been through the seats since its page came out, so nobody can be
+    /// looking.
+    Vacant,
+    /// Holds nothing, but somebody may still be looking at the page it held. That page was replaced or forgotten, or was
+    /// dropped while somebody was looking.
     Retired,
     /// Arrived not long ago. First in, first out, however often it's looked at.
     New,
@@ -19,11 +22,11 @@ enum Place {
     Filling,
 }
 
-priv const LISTS: u64 = 5
+priv const LISTS: u64 = 6
 
 @inline
 fn Place.list(p: Place) -> u64 {
-    match p { .Free => 0, .Retired => 1, .New => 2, .Main => 3, .Unwritten => 4, .Filling => LISTS }
+    match p { .Free => 0, .Vacant => 1, .Retired => 2, .New => 3, .Main => 4, .Unwritten => 5, .Filling => LISTS }
 }
 
 @derive(Copy)
@@ -33,7 +36,7 @@ struct Entry {
     priv after: u32,
     /// How many looks are using this frame without a word in a seat.
     priv pins: u64,
-    /// Which `put` filled it.
+    /// Which `put` filled it. For a retired frame, when it was retired, as a count of `retirements`.
     priv ticket: u64,
 }
 
@@ -53,7 +56,7 @@ struct Reads { priv open: bool, priv under_way: u64, priv since: u64 }
 
 struct Books {
     priv frames: Vec<Entry>,
-    priv lists: [List; 5],
+    priv lists: [List; 6],
     priv ghosts: Ghosts,
     /// One for each seat.
     priv reads: Vec<Reads>,
@@ -74,6 +77,8 @@ struct Books {
     /// `check/policies.py`.
     priv most_new: u64,
     priv tickets: u64,
+    /// Counts every time a frame was retired.
+    priv retirements: u64,
     priv misses: u64,
     priv kept: u64,
     priv twice: u64,
@@ -89,9 +94,9 @@ fn Books.new(frames: u64, seats: u64) -> Books {
     for _ in 0u64..chains_for(frames) { changed.push(0) }
     let none = List { first: NONE, last: NONE, len: 0 }
     let b = Books {
-        frames: entries, lists: [none, none, none, none, none], ghosts: Ghosts.new(ghosts_for(frames)), reads,
+        frames: entries, lists: [none, none, none, none, none, none], ghosts: Ghosts.new(ghosts_for(frames)), reads,
         changes: 0, changed, ever_open: 0, unwritten: 0, most_unwritten: frames - std.num.max(frames / 4, 1),
-        sets_aside: frames / 16 >= seats, most_new: std.num.max(frames / 10, 1), tickets: 0, misses: 0, kept: 0, twice: 0, dropped: 0,
+        sets_aside: frames / 16 >= seats, most_new: std.num.max(frames / 10, 1), tickets: 0, retirements: 0, misses: 0, kept: 0, twice: 0, dropped: 0,
     }
     for f in 0u64..frames { b.place(f.to_u32(), .Free) }
     b
@@ -122,6 +127,13 @@ fn Books.place(mut b: Books, f: u32, to: Place) {
         b.lists[onto].last = f
         b.lists[onto].len += 1
     }
+}
+
+/// Puts a frame that somebody may still be looking at behind the others like it.
+fn Books.retire(mut b: Books, f: u32) {
+    b.retirements += 1
+    b.frames[f.to_u64()].ticket = b.retirements
+    b.place(f, .Retired)
 }
 
 /// A page that can be dropped again has arrived. One that left not long ago has shown it's worth keeping.

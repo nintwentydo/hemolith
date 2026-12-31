@@ -217,6 +217,174 @@ test "with every frame used, a retired one that's still in use doesn't stop the 
     }
 }
 
+/// Counts how often a frame that was claimed turned out to be in use.
+struct Tries { broken: Rule, used: std.sync.Atomic<u64> }
+
+fn Tries.new(broken: Rule) -> Tries { Tries { broken, used: std.sync.Atomic.new<u64>(0) } }
+
+impl Steps for Tries {
+    fn at(s: Self, step: Step) { if step == .StillUsed { let _ = s.used.fetch_add(1, .Relaxed) } }
+    fn skips(s: Self, rule: Rule) -> bool { s.broken == rule }
+}
+
+/// Eight pages are being looked at when they're forgotten, and one more frame has just been filled for a page that wasn't
+/// kept. There's no other room, so page 17 needs that frame. Puts page 17 or reads it. Returns whether it's in memory, and
+/// how many frames that were in use got in the way.
+priv fn room_after_refusal(broken: Rule, writes: bool, file: view std.os.Fd) -> (bool, u64) fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Tries.new(broken), small(16, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let r = seat.reader(file)
+    let page = page_words(1, 1)?
+    for p in 1u32..9 { let _ = c.written(c.put(at(p, 1), page.as_view())?) }
+    for p in 9u32..16 { let _ = c.put(at(p, 1), page.as_view())? }
+    // This read claims the last frame, and is out of date before it's over.
+    let _ = r.look(at(16, 1)) { _ => {} }
+    c.forget(16)
+    hold_open(r, 1, 8) { =>
+        for p in 1u32..9 { c.forget(p) }
+        r.keep(at(16, 1), page.as_view())
+        if writes { let _ = try c.put(at(17, 1), page.as_view()) }
+        else {
+            let _ = r.look(at(17, 1)) { _ => {} }
+            r.keep(at(17, 1), page.as_view())
+        }
+    }
+    if audit(c) != "" { return (false, 0) }
+    (r.look(at(17, 1)) { _ => {} }, c.steps.used.load(.Relaxed))
+}
+
+test "a frame filled for a page that wasn't kept is ready for the next page" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        for writes in [true, false] {
+            assert room_after_refusal(.None, writes, file)? == (true, 0u64)
+            // It's still found, but only after a frame that somebody is looking at.
+            assert room_after_refusal(.RefusedFirst, writes, file)? == (true, 1u64)
+        }
+    }
+}
+
+/// Every frame but one is full of a page that's being looked at. Five of them are forgotten, and page 13 takes the empty
+/// one. Then one look ends, and page 14 needs that frame. Returns what `put` says.
+priv fn room_after_one_look(broken: Rule, file: view std.os.Fd) -> Option<Error> fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(13, 2))?
+    defer Cache.close(move c)
+    let one = c.open_seat()?
+    defer Seat.close(move one)
+    let two = c.open_seat()?
+    defer Seat.close(move two)
+    let page = page_words(1, 1)?
+    for p in 1u32..13 { let _ = c.written(c.put(at(p, 1), page.as_view())?) }
+    let got: Option<Error> = .None
+    hold_open(one.reader(file), 1, 8) { => hold_open(two.reader(file), 9, 11) { =>
+        let _ = two.reader(file).look(at(12, 1)) { _ =>
+            for p in [12u32, 8, 9, 10, 11] { c.forget(p) }
+            got = (try c.put(at(13, 1), page.as_view())).err()
+        }
+        if got == .None { got = (try c.put(at(14, 1), page.as_view())).err() }
+    } }
+    if audit(c) != "" { return .Some(Error.NoSeats) }
+    got
+}
+
+test "put finds the one frame that nobody is looking at any more" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert room_after_one_look(.None, file)? == .None
+    }
+}
+
+test "put checks a retired frame once at most while there's an unused one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        // The first eight looks have a word in the seat, and the other three are pinned.
+        for gone in [[1u32, 9, 10, 11], [1, 2, 3, 4]] {
+            let c = Cache.with_steps(Tries.new(.None), small(32, 1))?
+            defer Cache.close(move c)
+            let seat = c.open_seat()?
+            defer Seat.close(move seat)
+            let page = page_words(1, 1)?
+            for p in 1u32..12 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+            let worked = false
+            hold_open(seat.reader(file), 1, 11) { =>
+                for p in gone { c.forget(p) }
+                worked = (try c.put(at(12, 1), page.as_view())) is .Ok(_)
+            }
+            assert worked && c.steps.used.load(.Relaxed) == 1
+            assert audit(c) == ""
+        }
+    }
+}
+
+/// A seat closes with a frame set aside, while somebody is still looking at the page that was in it. Then two more pages
+/// are put. Returns what the look saw.
+priv fn look_past_a_closed_seat(broken: Rule, file: view std.os.Fd) -> Seen fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(4, 2))?
+    defer Cache.close(move c)
+    c.books.with { mut b => b.sets_aside = true }
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let old = page_words(1, 1)?
+    let new = page_words(3, 1)?
+    let _ = c.written(c.put(at(1, 1), old.as_view())?)
+    let seen = Seen.Nothing
+    let _ = seat.reader(file).look(at(1, 1)) { p =>
+        c.forget(1)
+        if (try c.open_seat()) is .Ok(s) { let _ = s.reader(file).look(at(9, 1)) { _ => {} }; Seat.close(move s) }
+        for n in [3u32, 4] { let _ = try c.put(at(n, 1), new.as_view()) }
+        seen = check(p, 1, 1)
+    }
+    if audit(c) != "" { return .Nothing }
+    seen
+}
+
+test "a frame that a closed seat gives back isn't filled while somebody is looking" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert look_past_a_closed_seat(.None, file)? == .Whole { version: 1 }
+        assert look_past_a_closed_seat(.CheckSpare, file)? == .Mixed
+    }
+}
+
+/// Finds that nobody is looking at a retired frame. Before it can say so, the frame gets another page, somebody starts to
+/// look at that, and it's forgotten too. Then page 4 is put. Returns what the look saw.
+priv fn look_after_the_check(broken: Rule) -> Seen fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(4, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let _ = c.put(at(1, 1), page_words(1, 1)?.as_view())?
+    c.forget(1)
+    let others = c.locked { mut b => c.others(b) }
+    let in_use = c.in_use(others)
+    let _ = c.put(at(3, 1), page_words(3, 1)?.as_view())?
+    let hold = c.grab(seat.n, pack(at(3, 1)))
+    c.forget(3)
+    c.locked { mut b => c.sort_out(mut b, others, in_use) }
+    let _ = c.put(at(4, 1), page_words(4, 1)?.as_view())?
+    if hold.frame == NONE || others.len != 1 || in_use != 0 { return .Nothing }
+    let seen = Seen.Nothing
+    if hemolith.pages.PageView.over(c.frames.words_of(hold.frame)) is .Some(p) { seen = check(p, 3, 1) }
+    c.let_go(seat.n, hold)
+    if audit(c) != "" { return .Nothing }
+    seen
+}
+
+test "a frame that was used again since it was checked has to be checked again" {
+    assert look_after_the_check(.None)? == .Whole { version: 1 }
+    assert look_after_the_check(.MatchRetired)? == .Mixed
+}
+
 test "looks open on every retired frame don't stop a put while there's an unused frame" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/data", Vec.new<u8>())?

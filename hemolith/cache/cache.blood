@@ -136,8 +136,9 @@ priv fn frames_in(bytes: u64, seats: u64) -> u64 {
 ///
 /// - If the computer doesn't have the memory, this can stop the process. More often that shows up later, when Linux stops
 ///   the process as the cache fills. That's like a power cut: nothing saved is lost, and nobody reads a wrong page.
-/// - A cache of less than about 33 MB can take all of its memory at once if another was closed before it. The C library
-///   hands out the old memory again, and has to wipe it first.
+/// - If its pages come to less than about 33 MB and another cache was closed before it, it can take all of its memory at
+///   once. The C library hands out the old memory again, and has to wipe it first. Each seat leaves less for pages, so a
+///   64 MB cache with 512 seats is one of these.
 pub fn Cache.new(config: Config) -> Cache<NoSteps> fails { Error } { Cache.with_steps(NoSteps {}, config)? }
 
 /// The same, with something that can hold threads up. For checks.
