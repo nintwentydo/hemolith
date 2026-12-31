@@ -154,40 +154,49 @@ priv fn slow_ones() -> Vec<hemolith.schema.Change> {
     ]
 }
 
-test "structure: a change that has to read every row is refused with one code, and changes nothing" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let db = two_rows()?
-        defer db.close()
-        let s = db.open_session()?
-        defer s.close()
-        let before = fingerprint(mut s)?
-        let quick: hemolith.schema.Change = .DropIndex(.On { table: "A", fields: [hemolith.schema.NewIndexField { name: "n" }] })
-        for slow in slow_ones() {
-            let m = s.start()?
-            defer m.close()
-            // Together with one that would be quick, so there's something that could have been left half done.
-            let applied = hemolith.schema.apply(m.schema(), [quick.clone(), slow.clone()], 777)?
-            provide { Tables.Stored(m) } {
-                begin_now()?
-                assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})) is .Err(.Failed(e)) && e.code == "change_needs_every_row"
-                assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(refused("must_undo", 0))
-                hemolith.run.Changes.undo()
-                hemolith.run.Changes.settle()?
+test "structure: a change that has to go through every row works, or it's refused and changes nothing" {
+    for i in 0..slow_ones().len() {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let after: Vec<(u64, u64, u64)> = []
+            {
+                let db = two_rows()?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                let before = fingerprint(mut s)?
+                let quick: hemolith.schema.Change = .DropIndex(.On { table: "A", fields: [hemolith.schema.NewIndexField { name: "n" }] })
+                {
+                    // No row could have anything in this one. The others go with it, so there's something that could have been left half done.
+                    let m = s.start()?
+                    defer m.close()
+                    let applied = hemolith.schema.apply(m.schema(), [quick.clone(), slow_ones()[i].clone(), .AddField { table: "A", field: end_field("must", "A", .Restrict) }], 777)?
+                    provide { Tables.Stored(m) } {
+                        begin_now()?
+                        assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})) is .Err(.NotEmpty { .. })
+                        assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(refused("must_undo", 0))
+                        hemolith.run.Changes.undo()
+                        hemolith.run.Changes.settle()?
+                    }
+                }
+                assert fingerprint(mut s)? == before
+                restructure_now(mut s, [quick, slow_ones()[i].clone()])?
+                check_all_is_well(mut s)?
+                {
+                    let m = s.start()?
+                    defer m.close()
+                    let a = number_of_table(m.schema(), "A")
+                    provide { Tables.Stored(m) } {
+                        let n: str = if i == 3 { "${hemolith.value.Value.Float(1.0)}" } else { "1" }
+                        assert rows_text(m.schema(), "A")? == ["1 n=$n t=-"]
+                        assert rows_text(m.schema(), "B")? == ["1 x=1 y=1 n=1"]
+                        // Only an end of a link says what's at the other one.
+                        assert whole_links(index_of(m.schema(), "B", "x"), a, 1)? == [(1u64, if i > 4 { 1u64 } else { 0 })]
+                    }
+                }
+                after = fingerprint(mut s)?
             }
+            check_again(after)?
         }
-        {
-            // No row could have anything in this one, so it's another refusal.
-            let m = s.start()?
-            defer m.close()
-            let applied = hemolith.schema.apply(m.schema(), [quick.clone(), .AddField { table: "A", field: end_field("must", "A", .Restrict) }], 777)?
-            provide { Tables.Stored(m) } {
-                begin_now()?
-                assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})) is .Err(.NotEmpty { .. })
-                hemolith.run.Changes.undo()
-            }
-        }
-        assert fingerprint(mut s)? == before
-        check_all_is_well(mut s)?
     }
 }
 

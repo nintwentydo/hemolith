@@ -3,8 +3,8 @@
 ///     blood build hemolith/tables-bench --release -o SOME_FOLDER/tables_bench
 ///     SOME_FOLDER/tables_bench NEW_FOLDER ROWS EACH
 ///
-/// It adds parcels, which have three indexes and two references, `EACH` to a request, and then reads them by ID. Then it puts entries
-/// of about the same size into as many trees of a store with nothing above it, so the difference is what this layer costs.
+/// It adds parcels, which have three indexes and two references, `EACH` to a request, and then reads them by ID. It joins places by roads
+/// and follows those, and reads parcels in the order they're stored in. Then it puts entries of about the same size into as many trees of a store with nothing above it, so the difference is what this layer costs.
 namespace hemolith.tables_bench
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.tables.Error, hemolith.store.Error, hemolith.pages.Error, hemolith.schema.Error, hemolith.value.Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
@@ -23,6 +23,9 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, hemoli
 
 priv const PLACES: u64 = 10_000
 priv const READS: u64 = 200_000
+/// Places with roads, and how many roads go from each of them.
+priv const CROSSINGS: u64 = 1_000
+priv const ROADS: u64 = 74
 /// Requests that add one row each.
 priv const ALONE: u64 = 500
 
@@ -46,6 +49,7 @@ priv fn changes() -> Vec<hemolith.schema.Change> {
             field("code", .Text), field("weight", .Int), field("sent", .Timestamp), field("status", .Int),
             field("origin", .Reference(["Place"])), field("destination", .Reference(["Place"])),
         ] }),
+        .CreateTable(hemolith.schema.NewTable { name: "Road", fields: [field("start", .Reference(["Place"])), field("stop", .Reference(["Place"]))], ends: .Some(.From { start: "start", end: "stop" }) }),
         index_on(["code"]), index_on(["sent"]), index_on(["status", "weight"]),
     ]
 }
@@ -133,6 +137,9 @@ priv fn time_tables(folder: str, rows: u64, each: u64) needs { std.sys.Fs, std.s
     say("insert a parcel, 1 to a request, without saving", one.adding, ALONE)?
     say("save, 1 to a request", one.saving, ALONE)?
     time_reads(mut s, ids)?
+    add_roads(mut s, places)?
+    time_links(mut s)?
+    time_scans(mut s)?
     time_starts(mut s)?
 }
 
@@ -172,6 +179,77 @@ priv fn time_reads(mut s: hemolith.tables.Session, ids: [std.Uuid]) needs { std.
         say("read a row by ID, a hundred at a time", std.perf.now_ns() - many, READS)?
     }
     std.sys.Stdio.write_out("($bytes bytes read)\n")?
+}
+
+/// Joins each of the first places to `ROADS` others. The first place has the number 1, and the rest follow.
+priv fn add_roads(mut s: hemolith.tables.Session, places: [std.Uuid]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, hemolith.value.Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    let .Some(p) = m.schema().table_named("Place") else { return }
+    let .Some(t) = m.schema().table_named("Road") else { return }
+    provide { hemolith.tables.Tables.Stored(m) } {
+        begin_now(m.structure())?
+        let row: Vec<u8> = []
+        for i in 0..CROSSINGS * ROADS {
+            row.clear()
+            // One from each place in turn, so that the roads from one place aren't stored next to each other.
+            let start = hemolith.value.RowRef { table: p.number, id: places[i % CROSSINGS] }
+            let stop = hemolith.value.RowRef { table: p.number, id: places[any(i) % places.len()] }
+            hemolith.value.push_row(mut row, t.version, t.slots(), [.Reference(start), .Reference(stop)])?
+            let _ = hemolith.run.Changes.insert(t.number, .None, row)?
+        }
+        hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})?
+    }
+}
+
+/// Follows every road from one place after another, with room for different numbers of them at a time.
+priv fn time_links(mut s: hemolith.tables.Session) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hemolith.tables.Error, hemolith.run.ReadError } {
+    let m = s.start()?
+    defer m.close()
+    let .Some(p) = m.schema().table_named("Place") else { return }
+    let .Some(t) = m.schema().table_named("Road") else { return }
+    let .Some(start) = t.field_named("start") else { return }
+    let index = start.index ?? 0
+    let batch = hemolith.run.NumberBatch.new()
+    provide { hemolith.tables.Tables.Stored(m) } {
+        for most in [256u64, 256, 74, 16, 1] {
+            let found: u64 = 0
+            let from = std.perf.now_ns()
+            for i in 0..20 * CROSSINGS {
+                let after: Option<u64> = .None
+                loop {
+                    batch.reset(most)
+                    let more = hemolith.run.Rows.links(index, hemolith.run.RowAt { table: p.number, number: i % CROSSINGS + 1 }, after, mut batch)?
+                    found += batch.len()
+                    if !more || batch.len() == 0 { break }
+                    after = .Some(batch.numbers()[batch.len() - 1])
+                }
+            }
+            let ns = std.perf.now_ns() - from
+            std.sys.Stdio.write_out("follow a link, room for $most at a time: ${ns / std.num.max(found, 1)} ns ($found)\n")?
+        }
+    }
+}
+
+/// Reads parcels in the order they're stored in, a batch at a time.
+priv fn time_scans(mut s: hemolith.tables.Session) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hemolith.tables.Error, hemolith.run.ReadError } {
+    let m = s.start()?
+    defer m.close()
+    let .Some(t) = m.schema().table_named("Parcel") else { return }
+    let batch = hemolith.run.RowBatch.new()
+    provide { hemolith.tables.Tables.Stored(m) } {
+        for most in [256u64, 256, 16, 1] {
+            let found: u64 = 0
+            let from = std.perf.now_ns()
+            for i in 0u64..20_000 {
+                batch.reset(most, 1_000_000)
+                let _ = hemolith.run.Rows.scan(t.number, .Some(any(i) % 1000), mut batch)?
+                found += batch.len()
+            }
+            let ns = std.perf.now_ns() - from
+            std.sys.Stdio.write_out("read a row in order, room for $most at a time: ${ns / std.num.max(found, 1)} ns ($found)\n")?
+        }
+    }
 }
 
 priv fn time_starts(mut s: hemolith.tables.Session) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.tables.Error } {

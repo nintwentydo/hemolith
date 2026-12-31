@@ -72,7 +72,7 @@ A new database takes about 50 MB, even when it's empty. Most of that is two log 
 
 When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
 
-Make room on the disk then. A little space is kept back for requests that only delete, so a small delete may still work, but a big one can be refused as well, and so can dropping a table.
+Make room on the disk then. A little space is kept back for requests that only delete rows or drop things. So a small one may still work, but a big one can be refused as well.
 
 Deleting rows makes room for new ones in the same database. It doesn't make the files smaller.
 

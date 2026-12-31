@@ -6,7 +6,9 @@
 /// - The full check and the check of the files find nothing.
 /// - Sending every write again gives the first reply, or runs the write if it was lost. Then the day ends as it would have.
 ///
-/// The pretend disk is like the one in `hemolith/store/disk_tests.blood`, which only that package can use.
+/// The pretend disk has the same rules about what a flush saves and loses as the one in `hemolith/store/disk_tests.blood`, which only that
+/// package can use. If they change there, they have to change here too. One thing is different: here a flush counts when it begins, and
+/// there it counts when it ends.
 namespace hemolith.tables
 
 // The disk
@@ -25,12 +27,16 @@ priv struct Trouble {
     /// This write lands halfway, and then fails.
     short: u64 = 0,
     flush: u64 = 0,
+    /// Picks which pieces a flush that fails saves all the same.
+    lands: u64 = 0,
     /// After a flush fails, reads still show what it lost, as Linux does.
     shows_lost: bool = false,
     /// The most bytes that all files can have together.
     room: u64 = 0,
     /// This flush waits until [[Disk.let_go]].
     hold: u64 = 0,
+    /// This write waits until [[Disk.let_write_go]], before anything of it lands.
+    hold_write: u64 = 0,
 }
 
 @derive(Copy)
@@ -39,8 +45,12 @@ priv struct Done { edges: u64 = 0, writes: u64 = 0, flushes: u64 = 0 }
 /// A write that hasn't been flushed. `turn` puts all of them in order.
 priv struct Landing { turn: u64, at: u64, bytes: Vec<u8> }
 
-/// `now` is what reads show, and `safe` is what's flushed. `sizes` is every size the file has had since its size was last safe.
-priv struct DiskFile { lock: u64, now: Vec<u8>, safe: Vec<u8>, going: Vec<Landing>, sizes: Vec<u64> }
+/// A size that a file has had, and since which turn.
+@derive(Copy)
+priv struct Size { turn: u64, len: u64 }
+
+/// `now` is what reads show, and `safe` is what's flushed. `sizes` is the size that was last safe, and every one since.
+priv struct DiskFile { lock: u64, now: Vec<u8>, safe: Vec<u8>, going: Vec<Landing>, sizes: Vec<Size> }
 
 priv struct FileName { name: str, file: u64 }
 
@@ -58,6 +68,8 @@ priv shareable service Disk {
     fn size(file: u64) -> u64
     fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError }
+    /// Only for cutting off zeros. What was flushed there stays in `safe`, so it would come back if the file got longer again and nobody wrote
+    /// there. The store and the log only cut off zeros that they have just written.
     fn truncate(file: u64, len: u64)
     fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError }
     /// Counts from 0 again.
@@ -68,8 +80,11 @@ priv shareable service Disk {
     fn cut(mix: u64)
     /// The program ends without closing anything. The disk still shows every write.
     fn drop_locks()
-    fn wait_for_hold()
+    /// False if nothing has been held after half a minute.
+    fn wait_for_hold() -> bool
     fn let_go()
+    fn wait_for_held_write() -> bool
+    fn let_write_go()
 }
 
 priv fn scramble(n: u64) -> u64 { let d = Dice { state: n }; d.pick(1 << 40) }
@@ -95,7 +110,8 @@ priv fn lands(mix: u64, n: u64, pieces: u64) -> bool {
 /// Which of the states since the last flush a power cut leaves.
 priv fn state_after(states: u64, mix: u64) -> u64 { match mix % 8 { 0 => 0, 1 => states - 1, _ => scramble(mix * 17) % states } }
 
-priv fn cut_file(mut f: DiskFile, mix: u64) {
+/// What's flushed, with some of the pieces that aren't. The ones that make the file longer only land if they're allowed to.
+priv fn some_landed(f: DiskFile, mix: u64, gets_longer: bool) -> Vec<u8> {
     let pieces: u64 = 0
     for g in f.going { pieces += (g.bytes.len() + SECTOR - 1) / SECTOR }
     let n: u64 = 0
@@ -104,20 +120,52 @@ priv fn cut_file(mut f: DiskFile, mix: u64) {
         let at: u64 = 0
         while at < g.bytes.len() {
             let to = std.num.min(at + SECTOR, g.bytes.len())
-            if lands(mix, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
+            if lands(mix, n, pieces) && (gets_longer || g.at + to <= f.safe.len()) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
             at = to
             n += 1
         }
     }
-    let size = f.sizes[state_after(f.sizes.len(), mix)]
-    landed.truncate(size)
-    if landed.len() < size { landed.append_move(Vec.filled<u8>(size - landed.len(), 0)) }
-    f = DiskFile { lock: 0, now: landed.clone(), safe: landed, going: [], sizes: [size] }
+    landed
 }
 
-priv fn note_size(mut f: DiskFile) {
-    let size = f.now.len()
-    if f.sizes[f.sizes.len() - 1] != size { f.sizes.push(size) }
+priv fn cut_file(mut f: DiskFile, mix: u64) {
+    let landed = some_landed(f, mix, true)
+    let size = f.sizes[state_after(f.sizes.len(), mix)].len
+    landed.truncate(size)
+    if landed.len() < size { landed.append_move(Vec.filled<u8>(size - landed.len(), 0)) }
+    f = DiskFile { lock: 0, now: landed.clone(), safe: landed, going: [], sizes: [Size { turn: 0, len: size }] }
+}
+
+/// A flush that worked. It only covers what was written by `turn`, when it began, and the size that the file had then.
+priv fn save_writes(mut f: DiskFile, turn: u64, how: std.os.SyncMode) {
+    let later: Vec<Landing> = []
+    for g in std.mem.take(mut f.going) {
+        if g.turn > turn { later.push(Landing { turn: g.turn, at: g.at, bytes: g.bytes.clone() }) } else { paste(mut f.safe, g.at, g.bytes.view_of()) }
+    }
+    f.going = later
+    if !(how is .Stable) { return }
+    let len = f.sizes[0].len
+    for size in f.sizes { if size.turn <= turn { len = size.len } }
+    // If a flush failed while the file grew, reads can still show the longer file. Flushing again doesn't make that true.
+    let sizes: Vec<Size> = [Size { turn, len: std.num.min(len, f.safe.len()) }]
+    for size in f.sizes { if size.turn > turn { sizes.push(size) } }
+    f.sizes = sizes
+}
+
+/// A flush that failed. Some of what was waiting may have landed, and the rest never will. That goes for what was written while it ran
+/// too, because Linux may have tried that already, and it only tells one caller.
+priv fn lose_writes(mut f: DiskFile, turn: u64, mix: u64, shows_lost: bool) {
+    f.safe = some_landed(f, mix, false)
+    f.going.clear()
+    if !shows_lost {
+        f.now = f.safe.clone()
+        note_size(mut f, turn)
+    }
+}
+
+priv fn note_size(mut f: DiskFile, turn: u64) {
+    let len = f.now.len()
+    if f.sizes[f.sizes.len() - 1].len != len { f.sizes.push(Size { turn, len }) }
 }
 
 priv fn broken(what: str) -> std.sys.IoError { std.sys.io(.Other { code: 5 }, what) }
@@ -140,6 +188,8 @@ priv layer DiskState(): Disk {
     let disk: std.sync.Shared<std.sync.Mutex<DiskNow>> = std.sync.Shared.new_mutex<DiskNow>(DiskNow { opened: 0, turn: 0, files: [], folders: [[]], trouble: Trouble {}, done: Done {} })
     let held: std.sync.Latch = std.sync.Latch.new(1)
     let free: std.sync.Latch = std.sync.Latch.new(1)
+    let held_write: std.sync.Latch = std.sync.Latch.new(1)
+    let free_write: std.sync.Latch = std.sync.Latch.new(1)
 
     fn open(path: str, make: bool, fresh: bool) -> i32 fails { std.sys.IoError } {
         let number: Option<u64> = std.sync.Shared.with_mutex(disk) { mut d =>
@@ -151,7 +201,7 @@ priv layer DiskState(): Disk {
                 let folder = d.folders[d.folders.len() - 1].clone()
                 folder.push(FileName { name: file_name(path), file })
                 d.folders.push(folder)
-                d.files.push(DiskFile { lock: 0, now: [], safe: [], going: [], sizes: [0] })
+                d.files.push(DiskFile { lock: 0, now: [], safe: [], going: [], sizes: [Size { turn: 0, len: 0 }] })
             }
             d.opened += 1
             .Some(d.opened * DISK_FILES + file)
@@ -199,6 +249,13 @@ priv layer DiskState(): Disk {
         part.len()
     }
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        // It isn't counted until it goes on, and only one can be held.
+        let is_held = std.sync.Shared.with_mutex(disk) { mut d =>
+            let is_held = d.done.writes + 1 == d.trouble.hold_write
+            if is_held { d.trouble.hold_write = 0 }
+            is_held
+        }
+        if is_held { held_write.count_down(); free_write.wait() }
         let failed: Option<std.sys.IoError> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.done.edges += 1
             d.done.writes += 1
@@ -216,7 +273,7 @@ priv layer DiskState(): Disk {
                 let turn = d.turn
                 paste(mut d.files[file].now, at, bytes[0..len])
                 d.files[file].going.push(Landing { turn, at, bytes: bytes[0..len].to_vec() })
-                note_size(mut d.files[file])
+                note_size(mut d.files[file], turn)
             }
             if is_dead || d.done.edges == t.power || d.done.writes == t.write || d.done.writes == t.short { return .Some(broken("write")) }
             if !fits { return .Some(std.sys.io(.Other { code: std.os.ENOSPC }, "write")) }
@@ -228,12 +285,12 @@ priv layer DiskState(): Disk {
     fn truncate(file: u64, len: u64) {
         std.sync.Shared.with_mutex(disk) { mut d =>
             d.files[file].now.truncate(len)
-            note_size(mut d.files[file])
+            d.turn += 1
+            note_size(mut d.files[file], d.turn)
             for g in mut d.files[file].going { g.bytes.truncate(if len > g.at { len - g.at } else { 0 }) }
         }
     }
     fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError } {
-        // It only covers what was written before it began.
         let (turn, edge, count, t) = std.sync.Shared.with_mutex(disk) { mut d =>
             d.done.edges += 1
             d.done.flushes += 1
@@ -242,20 +299,7 @@ priv layer DiskState(): Disk {
         if count == t.hold { held.count_down(); free.wait() }
         let ok = std.sync.Shared.with_mutex(disk) { mut d =>
             if t.power != 0 && edge >= t.power { return false }
-            let going = std.mem.take(mut d.files[file].going)
-            let later: Vec<Landing> = []
-            for g in going {
-                if g.turn > turn { later.push(Landing { turn: g.turn, at: g.at, bytes: g.bytes.clone() }) }
-                else if count != t.flush { paste(mut d.files[file].safe, g.at, g.bytes.view_of()) }
-            }
-            if count == t.flush && !t.shows_lost {
-                let shown = d.files[file].safe.clone()
-                for g in later { paste(mut shown, g.at, g.bytes.view_of()) }
-                d.files[file].now = shown
-                note_size(mut d.files[file])
-            }
-            d.files[file].going = later
-            if count != t.flush && how is .Stable { d.files[file].sizes = [d.files[file].now.len()] }
+            if count == t.flush { lose_writes(mut d.files[file], d.turn, t.lands + edge * 7 + file, t.shows_lost) } else { save_writes(mut d.files[file], turn, how) }
             count != t.flush
         }
         if !ok { fail broken("flush") }
@@ -271,8 +315,10 @@ priv layer DiskState(): Disk {
         }
     }
     fn drop_locks() { std.sync.Shared.with_mutex(disk) { mut d => for f in mut d.files { f.lock = 0 }; d.trouble = Trouble {} } }
-    fn wait_for_hold() { held.wait() }
+    fn wait_for_hold() -> bool { held.wait_timeout(std.time.millis(30_000)) }
     fn let_go() { free.count_down() }
+    fn wait_for_held_write() -> bool { held_write.wait_timeout(std.time.millis(30_000)) }
+    fn let_write_go() { free_write.count_down() }
 }
 
 priv fn open_number(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64() }
@@ -984,8 +1030,8 @@ priv fn wait_for(flag: std.sync.Atomic<u64>) -> bool needs { std.tasks.Tasks } {
 /// Gives something that mustn't happen the time to happen. There's no event to wait for if it doesn't.
 priv fn give_it_time() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(30)) ?? {} }
 
-/// Saves a person, and a new table if that's asked for.
-priv fn go_first(db: Database, changes_structure: bool) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+/// Saves a person with a note this long, and a new table if that's asked for.
+priv fn go_first(db: Database, changes_structure: bool, note: u64) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let s = db.open_session() catch { e => return .Failed(e.code()) }
     defer s.close()
     let m = s.start() catch { e => return .Failed(e.code()) }
@@ -993,7 +1039,7 @@ priv fn go_first(db: Database, changes_structure: bool) -> Heard needs { std.sys
     provide { Tables.Stored(m) } {
         try {
             begin_now()?
-            let _ = put_row(m.schema(), "Person", 50, [("name", .Text("person 50"))])?
+            let _ = put_row(m.schema(), "Person", 50, [("name", .Text("person 50")), ("note", .Text("n".repeat(note)))])?
             let now = m.schema()
             if changes_structure { reshape(mut now, [new_table("Late", [text_field("x")], [], .None)])? }
             hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: key_at(MORNING, FIRST), reply: std.bytes.of_str("first") }), hemolith.run.Cutoff {})?
@@ -1097,7 +1143,7 @@ priv fn without_an_answer(saw: std.sync.Atomic<u64>) -> Heard needs { hemolith.r
     }
 }
 
-/// A few people to work with.
+/// A few people to work with. Their notes fill most of a page each, so that losing a piece of one shows.
 priv fn some_people(db: Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
     let s = db.open_session()?
     defer s.close()
@@ -1106,7 +1152,7 @@ priv fn some_people(db: Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     defer m.close()
     provide { Tables.Stored(m) } {
         begin_now()?
-        for id in 1..6u64 { let _ = put_row(m.schema(), "Person", id, [("name", .Text("person $id"))])? }
+        for id in 1..6u64 { let _ = put_row(m.schema(), "Person", id, [("name", .Text("person $id")), ("note", .Text("$id ".repeat(3000)))])? }
         save_it()?
     }
 }
@@ -1138,12 +1184,12 @@ priv fn one_behind(what: Second, fails: bool, mix: u64) needs { std.sys.Fs, std.
             let db = open("/db", small())?
             defer db.close()
             some_people(db)?
-            Disk.set_trouble(Trouble { hold: 1, flush: if fails { 1 } else { 0 }, shows_lost: mix % 2 == 0 })
+            Disk.set_trouble(Trouble { hold: 1, flush: if fails { 1 } else { 0 }, lands: mix, shows_lost: mix % 2 == 0 })
             let is_early = false
             let has_seen = false
             scope {
-                let a = fork { go_first(db, what == .OldStructure) }
-                Disk.wait_for_hold()
+                let a = fork { go_first(db, what == .OldStructure, 0) }
+                assert Disk.wait_for_hold()
                 let b = fork { go_second(db, what, saw, answered) }
                 // A `begin` that's refused says nothing until it's over, so there's only time to go by.
                 has_seen = match what { .OldStructure => true, .JustReads => wait_for(answered), _ => wait_for(saw) }
@@ -1219,6 +1265,149 @@ test "power: no answer comes before what it depends on is safe" {
                         e => fail e,
                     }
                 }
+            }
+        }
+    }
+}
+
+// A tidy-up and a save at the same time
+
+/// Waits until this is so. It looks 30,000 times, a millisecond or more apart.
+priv fn wait_until(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..30_000u64 {
+        if is_so() { return true }
+        std.tasks.sleep(std.time.millis(1)) ?? {}
+    }
+    false
+}
+
+/// How many pages a tidy-up writes before its first flush, with only [[some_people]] there.
+priv fn pages_to_tidy() -> u64 needs { std.sys.Fs } fails { Error, hemolith.run.ChangeError } {
+    provide { DiskState, DiskFs, At(MORNING), Drawn(0) } {
+        make_it()?
+        let db = open("/db", small())?
+        defer db.close()
+        some_people(db)?
+        let written = db.stats().written
+        tidy_with_own_session(db)?
+        db.stats().written - written
+    }
+}
+
+priv fn tidy_with_own_session(db: Database) needs { std.sys.Fs } fails { Error } {
+    let s = db.open_session()?
+    defer s.close()
+    s.tidy()?
+}
+
+/// The newest root can't count on pages past the end of the file. Opening makes the file longer again if it can, so a database only
+/// suffers from this on a full disk.
+priv fn check_length() needs { std.sys.Fs } fails { Wrong } {
+    let data = std.sys.Fs.open("/db/data", .Read) catch { _ => fail wrong("the data file can't be opened") }
+    defer std.sys.Fs.close_quiet(move data)
+    let size = std.sys.Fs.size(data) catch { _ => fail wrong("the data file has no size") }
+    let slots = hemolith.pages.read_slots(data) catch { _ => fail wrong("the roots can't be read") }
+    let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail wrong("there's no root") }
+    let .Valid { root } = slots[newest] else { fail wrong("the newest root isn't whole") }
+    if root.pages * hemolith.pages.PAGE > size { fail wrong("the newest root counts ${root.pages} pages, and the file has ${size / hemolith.pages.PAGE}") }
+}
+
+/// Looks at the database after a tidy-up and a save. `heard` is what the save was told.
+priv fn after_both(heard: Heard) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+    check_length()?
+    let db = ok(try open("/db", small()))?
+    defer db.close()
+    ok(try check_database(db))?
+    let (name, _, writes) = what_is_there(db)?
+    let has_it = writes[0] == "${Heard.Again("first")}"
+    if has_it != (name != "") { fail wrong("the save is partly there: $name, ${writes[0]}") }
+    if heard is .Yes(_) && !has_it { fail wrong("the save was told it was safe, and it's gone") }
+    if heard is .Failed(_) && has_it { fail wrong("the save was told that nothing was saved, and it's there") }
+}
+
+/// A save flushes the data file, and a tidy-up writes its pages meanwhile. That flush fails, so the pages are lost. The tidy-up's own flush
+/// would look fine after that, because the disk only says once that it lost something.
+priv fn tidy_during_a_flush_that_fails(pages: u64, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+        make_it()?
+        let heard = Heard.TooOld
+        {
+            let db = open("/db", small())?
+            defer db.close()
+            some_people(db)?
+            // The tidy-up stops at its first page. The save flushes the log, and then a root that says so.
+            Disk.set_trouble(Trouble { hold_write: 1, hold: 2, flush: 2, lands: mix, shows_lost: mix / 8 % 2 == 1 })
+            let written = db.stats().written
+            let is_ready = false
+            scope {
+                let tidy = fork { (try tidy_with_own_session(db)).is_ok() }
+                is_ready = Disk.wait_for_held_write()
+                let save = fork { go_first(db, false, 0) }
+                is_ready = is_ready && Disk.wait_for_hold()
+                Disk.let_write_go()
+                is_ready = is_ready && wait_until({ => db.stats().written == written + pages })
+                Disk.let_go()
+                heard = std.tasks.Task.join_ok(move save)
+                let _ = std.tasks.Task.join_ok(move tidy)
+            }
+            if !is_ready { fail wrong("the tidy-up didn't write its $pages pages during the flush, so this showed nothing") }
+            if !(heard is .MaybeSaved(_)) { fail wrong("the save's flush failed, and it heard $heard") }
+        }
+        Disk.cut(mix)
+        after_both(heard)?
+    }
+}
+
+/// A tidy-up flushes its pages, and a save makes the data file longer meanwhile. The flush says nothing about the new length, so the root
+/// can't count on it. The power goes at write or flush `at` after that. The first is the root, and the second makes it safe.
+priv fn save_during_a_tidy_up(at: u64, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+        make_it()?
+        let heard = Heard.TooOld
+        {
+            let db = open("/db", small())?
+            defer db.close()
+            some_people(db)?
+            Disk.set_trouble(Trouble { hold: 1 })
+            let pages = db.stats().pages
+            let is_ready = false
+            scope {
+                let tidy = fork { (try tidy_with_own_session(db)).is_ok() }
+                is_ready = Disk.wait_for_hold()
+                // Once its record is safe, the save has to wait for that flush too.
+                let save = fork { go_first(db, false, 600_000) }
+                is_ready = is_ready && wait_until({ => db.stats().pages > pages + 30 })
+                give_it_time()
+                Disk.set_trouble(Trouble { power: at })
+                Disk.let_go()
+                heard = std.tasks.Task.join_ok(move save)
+                let _ = std.tasks.Task.join_ok(move tidy)
+            }
+            if !is_ready { fail wrong("the save didn't make the file longer during the flush, so this showed nothing") }
+            if Disk.done().edges < at { fail wrong("the power never went, so this showed nothing") }
+        }
+        Disk.cut(mix)
+        after_both(heard)?
+    }
+}
+
+@timeout(ms: 60_000)
+test "power: a tidy-up doesn't trust its flush after somebody else's failed" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let pages = pages_to_tidy()?
+        for mix in 0..16u64 {
+            tidy_during_a_flush_that_fails(pages, mix) catch { Wrong { why } => say_wrong("mix $mix", why), e => fail e }
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "power: a root doesn't count on a length that came after its flush began" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for at in 1..4u64 {
+            // The last five leave a whole root in a file with its old length, if the root is wrong. Few others do.
+            for mix in [0u64, 1, 3, 11, 13, 19, 27, 35] {
+                save_during_a_tidy_up(at, mix) catch { Wrong { why } => say_wrong("write or flush $at, mix $mix", why), e => fail e }
             }
         }
     }
@@ -1378,8 +1567,8 @@ priv fn wait_for_a_turn(fails: bool, turn_ends_first: bool) needs { std.sys.Fs, 
         let is_early = false
         let first_waited = false
         scope {
-            let a = fork { go_first(db, false) }
-            Disk.wait_for_hold()
+            let a = fork { go_first(db, false, 0) }
+            assert Disk.wait_for_hold()
             let b = fork { take_a_turn(db, has_turn, may_go) }
             let _ = wait_for(has_turn)
             let c = fork { std.tasks.par_map(kinds) { what => go_second(db, what, saw, answered) } }

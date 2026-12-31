@@ -319,8 +319,10 @@ priv fn at_least_zero(r: hemolith.query.Request, op: hemolith.query.CompareOp, v
 
 /// Reads a check's text, by making it the `where` of a request.
 priv fn parse_condition(text: str) -> Option<hemolith.query.Request> {
-    (try hemolith.query.parse("select id from t where ($text)")).ok()
+    (try hemolith.query.parse(as_request(text))).ok()
 }
+
+priv fn as_request(text: str) -> str { "select id from t where ($text)" }
 
 /// The `where` of a request made by [[parse_condition]].
 priv fn only_filter(r: hemolith.query.Request) -> Option<hemolith.query.ExprId> {
