@@ -227,6 +227,8 @@ ulimit -n 65536
 
 `SIGTERM` or Ctrl-C stops it. It lets running requests finish for up to 10 seconds (`stop_time_ms`), closes every database and ends with 0.
 
+Before it closes them, it also moves what's in each database's log into its data file, so that the next start has less to do. It doesn't begin another one after 10 seconds. If you're in a hurry, send a second `SIGTERM`: running requests end straight away, and no more logs are cleared. You lose nothing either way, and the next start only takes longer.
+
 If a disk doesn't answer, it doesn't wait for ever. The log says what the server is still waiting for, and then it ends with 1. That's about 5 seconds after the requests' time is up. If the disk hangs while the databases close, it's about 20 seconds, and one more for each database. A query that's in the middle of a long calculation can be cut off like this too, and so can very slow upkeep.
 
 It's as safe as a crash: everything that was answered as saved is saved. A change that got no answer may be saved or not. Sending a write again is safe if it has the same write ID. For anything else, look first.
