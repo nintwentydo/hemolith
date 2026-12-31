@@ -41,6 +41,7 @@ priv fn shared_for(settings: Settings, phase: u32) -> Shared {
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
         over: std.sync.Semaphore.new(0), stopping: std.sync.Semaphore.new(0), stopped: std.sync.Semaphore.new(0),
         log: new_log(), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
+        nothing_left: std.sync.WaitFlag.new(), takers: [new_taker() for _ in 0..settings.connections], progress: [Progress {} for _ in 0..settings.connections],
     }
 }
 
@@ -52,7 +53,10 @@ priv fn end_shared(move shared: Shared) {
 }
 
 /// How much of the room for answers is taken, as the log says it.
-priv fn answers_held(shared: Shared) -> str { held_line(shared).split(" ")[2].clone() }
+priv fn answers_held(shared: Shared) -> str needs { std.sys.Clock } {
+    for part in held_line(shared).split(" ") { if part.starts_with("answers=") { return part.clone() } }
+    ""
+}
 
 test "an answer only takes room past its first 1 MiB, and gives back what it no longer needs" {
     provide { std.sys.Clock.Live } {
