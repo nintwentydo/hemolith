@@ -8,6 +8,7 @@ A history is a file with one JSON object on each line. `what` says what the line
             sent, when the whole answer was in, and the raw answer or what went wrong. `server` is the one its connection was made to.
   client    `did` is finished: this client got to its end by itself.
   problem   something the run saw by itself, such as a client that crashed.
+  finished  the run got to its end, and `lines` is how many there are before this one. It's the last line.
 
 **A unit is one transaction that the app wanted.** It has every try with the same write ID and the same contents, or one try without an
 ID. What its answers say about it:
@@ -49,6 +50,7 @@ class Found:
 
     def __init__(self):
         self.problems, self.counts = [], collections.Counter()
+        self.busy = set()  # the clients that did something
 
     def problem(self, verdict, kind, text):
         self.problems.append((verdict, kind, text))
@@ -113,12 +115,12 @@ def first_moment(windows, low):
 
 
 class Unit:
-    __slots__ = ("number", "client", "wants", "write_id", "body", "tries", "state", "sent", "ended", "answer", "error", "was_seen", "node", "is_final", "windows", "has_id", "rows", "changed")
+    __slots__ = ("number", "client", "wants", "write_id", "body", "tries", "state", "sent", "ended", "answer", "error", "was_seen", "node", "is_final", "first_server", "windows", "has_id", "rows", "changed")
 
     def __init__(self, first):
         self.number, self.client, self.wants, self.write_id, self.body = first.unit, first.client, first.wants, first.write_id, first.body
         self.tries, self.state, self.sent, self.ended, self.answer, self.error = [], None, None, None, None, None
-        self.was_seen, self.node, self.is_final = False, None, False
+        self.was_seen, self.node, self.is_final, self.first_server = False, None, False, None
         self.windows, self.has_id, self.rows, self.changed = [], False, None, None  # `has_id` is whether the write ID is surely this one's
 
     def __repr__(self):
@@ -148,7 +150,9 @@ def pad_of(number, times=1):
 class History:
     def __init__(self, lines):
         self.settings, self.tries, self.ends, self.servers, self.own_problems, self.start, self.finished, self.ids = {}, [], {}, [], [], None, set(), None
+        self.lines, self.finish = 0, None
         for line in lines:
+            self.lines += 1
             what = line["what"]
             if what == "try":
                 self.tries.append(Try(line))
@@ -160,6 +164,8 @@ class History:
                 self.own_problems.append(line["text"])
             elif what == "client":
                 self.finished.add(line["client"])
+            elif what == "finished":
+                self.finish = line
             else:
                 self.settings, self.start = line, line["at"]
 
@@ -252,7 +258,7 @@ def judge(history, unit, found):
         raise ValueError(f"The history itself is wrong: unit {unit.number} has no write ID, and was sent {len(tries)} times.")
     if final:
         first = min(final, key=lambda t: t.answered)
-        unit.is_final, unit.answer, unit.error = True, first.answer, first.error
+        unit.is_final, unit.answer, unit.error, unit.first_server = True, first.answer, first.error, first.server
         unit.state = "happened" if first.went == "whole" else "refused"
         unit.has_id = unit.write_id is not None
         if went["whole"] and went["settled"]:
@@ -368,7 +374,8 @@ def count_units(units, history, found):
             if t.error:
                 c["refusals"] += 1
                 c["refused with " + t.error["code"]] += 1
-    c["clients"] = len({u.client for u in units.values()} - {0})  # Number 0 only sets up, and looks at the end.
+    found.busy = {u.client for u in units.values() if u.state == "happened"} - {0}  # Number 0 only sets up, and looks at the end.
+    c["clients"] = len(found.busy)
     for line in history.servers:
         if line["did"] == "ended":
             c["servers that were " + line["how"]] += 1

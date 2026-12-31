@@ -376,6 +376,11 @@ CODES = {"parent": {"unique_clash"}, "kid": {"unique_clash", "not_one"}, "tie": 
          "set extra": {"unknown_field"}, "drop extra": {"unknown_field"}, "add extra": {"field_taken"}}
 
 
+def worth(wants):
+    """What this adds to what a run needs, once it has happened."""
+    return {"changes to the structure": int(any(what in RESTRUCTURES for what, *_ in wants.get("do", ()))), "walks": int(wants["read"][0] == "walk")}
+
+
 def may_be_refused_with(wants):
     codes = {"unknown_field"} if wants["read"] == ["tables", True] else set()
     if wants.get("do"):

@@ -24,6 +24,7 @@ It runs in a network of its own, because clients that hang up leave closed conne
 """
 
 import argparse
+import collections
 import gc
 import http.client
 import json
@@ -41,8 +42,8 @@ from pathlib import Path
 import history_ledger
 import history_lists
 import history_postgres
-from history_order import HEALTHY, TOO_LITTLE, WRONG, Found, History, count_units, evidence, how_it_went, make_units
-from real import Incomplete, Real, build, uuid7
+from history_order import CUT, HEALTHY, TOO_LITTLE, WRONG, Found, History, count_units, evidence, how_it_went, make_units
+from real import WORKSPACE, Incomplete, Real, build, uuid7  # noqa: F401  (the tests want the workspace)
 
 WORKLOADS = {"lists": (history_lists.Lists, history_lists), "ledger": (history_ledger.Ledger, history_ledger)}
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
@@ -51,6 +52,10 @@ INSIDE = "HEMOLITH_HISTORIES_INSIDE"
 PLAYS = {"once": 30, "twice at once": 15, "hang up": 15, "again": 12, "again later": 13, "something else at once": 7, "something else after": 8}
 # How often a tidy-up started while the clients were busy, as far as anyone outside can tell.
 MOVES = "times the log went on to its other file"
+# What only the check can count, so a run doesn't wait for it. They grow with the rest.
+NOT_COUNTED = {"units that overlapped an earlier one", "last looks at everything", "rows that went with their parent", "answers that say no ticket"}
+CUT_SHORT, FROM_LATER = "endings while a server was starting", "repeats that a later server answered"
+LONGEST = 3  # On a slow disk the clients go on for up to this many times as long, until the run has what it needs.
 PATIENCE = 90  # seconds for one answer. This machine's disk has stalled for half a minute.
 
 
@@ -58,27 +63,60 @@ class Recorder:
     """The history, as it's written. Every client shares it."""
 
     def __init__(self, path, **settings):
-        self.path, self.lock, self.units, self.problems = Path(path), threading.Lock(), 0, 0
+        self.path, self.lock, self.units, self.lines = Path(path), threading.Lock(), 0, 0
+        self.tally = collections.Counter()  # What the run has so far, by the names in NEEDS. The check counts it all again.
+        self.problems = 0  # Those that nobody could write down count too. A full disk mustn't hide anything.
         self.file = open(path, "w", encoding="utf-8")
         self.write(what="settings", at=time.monotonic_ns(), **settings)
 
     def write(self, **line):
         text = json.dumps(line, separators=(",", ":")) + "\n"
         with self.lock:
-            self.file.write(text)
+            try:
+                self.file.write(text)
+            except OSError:
+                self.problems += 1
+                raise
+            self.lines += 1
 
     def next_unit(self):
         with self.lock:
             self.units += 1
             return self.units
 
+    def count(self, unit, went, error, server):
+        """What one try adds to what the run needs."""
+        with self.lock:
+            self.tally["tries with no whole answer"] += went == "maybe" and not error
+            if error:
+                self.tally["refused with " + error["code"]] += 1
+                self.tally["claims refused"] += error["code"] == "unique_clash" and unit.went is None
+            if went in ("whole", "settled"):
+                self.tally["repeats that got the first answer again"] += unit.first_server is not None
+                self.tally[FROM_LATER] += unit.first_server not in (None, server)
+                if unit.first_server is None:
+                    unit.first_server = server
+                    if went == "whole":
+                        self.tally["units that happened"] += 1
+                        self.tally.update(unit.module.worth(unit.wants))
+
     def problem(self, text):
         with self.lock:
             self.problems += 1
-        self.write(what="problem", at=time.monotonic_ns(), text=text)
+        try:
+            self.write(what="problem", at=time.monotonic_ns(), text=text)
+        except OSError as e:
+            print(f"PROBLEM  {text}\n         It isn't in the history: {e}", flush=True)
+
+    def finish(self, extra=0):
+        """The last line. Without it, or with fewer lines before it, a history has lost its end. `extra` is how many seconds longer it took."""
+        self.write(what="finished", at=time.monotonic_ns(), lines=self.lines, extra=extra)
 
     def close(self):
-        self.file.close()
+        try:
+            self.file.close()
+        except OSError as e:
+            self.problem(f"The history couldn't be written: {e}")
 
 
 class Lost(Exception):
@@ -90,6 +128,7 @@ class Place:
 
     def __init__(self, server, recorder):
         self.server, self.recorder, self.up, self.over, self.is_lost = server, recorder, threading.Event(), threading.Event(), False
+        self.is_ready = False  # whether this server got as far as being up
         self.logs, self.log_now, self.moves = [], None, 0  # the database's two log files, the one it wrote last, and how often that changed
 
     def lose(self):
@@ -103,11 +142,14 @@ class Place:
         has finished. Nothing else writes to the file it left, so whichever changed last is the one in use."""
         first, second = (os.stat(log).st_mtime_ns for log in self.logs)
         if first != second:
-            now = first < second
-            self.moves += self.log_now not in (None, now)
+            now, before = first < second, self.log_now
             self.log_now = now
+            if before not in (None, now):
+                self.moves += 1
+                self.recorder.tally[MOVES] += 1
 
     def began(self):
+        self.is_ready = False
         self.server.begin()
         self.recorder.write(what="server", did="began", server=self.server.starts, at=time.monotonic_ns())
 
@@ -122,23 +164,29 @@ class Place:
         # Opening a database tidies up as well, and that isn't what's counted here.
         self.logs, self.log_now, self.moves = sorted(self.server.data.glob("databases/*/log[01]")), None, 0
         self.watch_the_log()
+        self.is_ready = True
         self.up.set()
 
     def end(self, how, rng):
         """`how` is stopped, killed or unplugged. The time is taken once the process has surely gone."""
         self.up.clear()
-        code = None
+        was_there = self.server.alive()
         if how == "stopped":
-            code = self.server.stop(timeout=PATIENCE)
+            self.server.stop(timeout=PATIENCE)
         elif how == "unplugged":
             self.server.pull_plug(rng)
         else:
             self.server.stop(signal.SIGKILL)
         self.recorder.write(what="server", did="ended", how=how, server=self.server.starts, at=time.monotonic_ns(), moves=self.moves, data=sum(f.stat().st_size for f in self.server.data.glob("databases/*/data")))
-        if how == "stopped" and (code != 0 or not self.server.log().endswith("Stopped\n")):
+        # Without this, a server that fell over by itself just before would look like one that we ended.
+        code = self.server.process.returncode
+        if not was_there or how != "stopped" and code != -signal.SIGKILL:
+            self.recorder.problem(f"The server was going to be {how}, and it ended by itself, with {code}:\n{self.server.log()[-2000:]}")
+        elif how == "stopped" and (code != 0 or not self.server.log().endswith("Stopped\n")):
             self.recorder.problem(f"SIGTERM ended the server with {code}: {self.server.log()[-300:]}")
         for line in self.server.odd_lines():
             self.recorder.problem(f"The server said: {line}")
+        self.recorder.tally.update({"ends": 1, CUT_SHORT: not self.is_ready})
 
 
 class Wanted:
@@ -148,7 +196,52 @@ class Wanted:
         self.number, self.wants, self.write_id, self.workload = recorder.next_unit(), wants, write_id, workload
         query, given = module.write_query(wants, self.number)
         self.body = json.dumps({"database": "shop", "query": query, "parameters": given, **({"write_id": write_id} if write_id else {})})
-        self.copies, self.went, self.error = 0, None, None
+        self.copies, self.went, self.error, self.first_server, self.module = 0, None, None, None, module
+
+
+class Timed:
+    """Stands in front of a client's HTTP connection, and notes when a request starts to go out, and when the last byte of its answer is
+    in. What the client does before and after isn't part of the request. With those in it, two that didn't overlap could look as if they did."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        inner.auto_open = False  # A new connection could be to another server, and `Someone.connect` has to know about that.
+        self.forget()
+
+    def forget(self):
+        self.sent = self.answered = self.status = self.answer = None
+        self.has_run_out = False
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def patiently(self, do, *given):
+        try:
+            return do(*given)
+        except TimeoutError:
+            self.has_run_out = True  # Whatever else goes wrong on the way up, this one counts.
+            raise
+
+    def request(self, *given):
+        self.sent = time.monotonic_ns()
+        self.patiently(self.inner.request, *given)
+
+    def getresponse(self):
+        response = self.patiently(self.inner.getresponse)
+        self.status, read = response.status, response.read
+
+        def read_it():
+            try:
+                self.answer = self.patiently(read)
+            except http.client.IncompleteRead as e:
+                self.answer = e.partial
+                raise
+            finally:
+                self.answered = None if self.answer is None else time.monotonic_ns()
+            return self.answer
+
+        response.read = read_it
+        return response
 
 
 class Someone(threading.Thread):
@@ -165,19 +258,25 @@ class Someone(threading.Thread):
 
     def connect(self, which):
         """A connection that's open. Until then nothing has been sent, so there's nothing to write down."""
+        until = time.monotonic() + PATIENCE * 2
         while self.connections[which] is None or self.connections[which].http.sock is None or self.connections[which].number != self.place.server.starts:
             self.drop(which)
-            if not self.place.up.wait(PATIENCE * 2):
-                raise RuntimeError("The server wasn't up for three minutes.")
+            if time.monotonic() > until or not self.place.up.wait(PATIENCE * 2):
+                raise RuntimeError(f"Nobody could connect to the server for {PATIENCE * 2} s.")
             if self.place.is_lost:
                 raise Lost
             number, connection = self.place.server.starts, self.place.server.client(timeout=PATIENCE)
-            connection.number = number  # A connection to a server that has ended would only look like testing.
+            connection.number, connection.http = number, Timed(connection.http)
             try:
                 connection.http.connect()
-                self.connections[which] = connection
             except OSError:
                 time.sleep(0.005)
+                continue
+            # The next server can get the same port. So this is only surely a connection to that one if it's still up.
+            if self.place.up.is_set() and self.place.server.starts == number:
+                self.connections[which] = connection
+            else:
+                connection.close()
         return self.connections[which]
 
     def drop(self, which):
@@ -189,33 +288,35 @@ class Someone(threading.Thread):
         """Sends it once, and writes down what came back. With `hang_up`, it leaves after that many seconds without reading anything."""
         connection = self.connect(which)
         copy, unit.copies = unit.copies, unit.copies + 1
-        line = {"what": "try", "unit": unit.number, "client": self.number, "copy": copy, "wants": unit.wants, "body": unit.body, "write_id": unit.write_id,
-                "answered": None, "status": None, "answer": None, "wrong": None, "sent": time.monotonic_ns()}
+        line = {"what": "try", "unit": unit.number, "client": self.number, "copy": copy, "wants": unit.wants, "body": unit.body, "write_id": unit.write_id, "server": connection.number, "wrong": None}
+        connection.http.forget()
         try:
             if hang_up is None:
-                line["status"], got = connection.send(unit.body)
-                line["answered"], line["answer"] = time.monotonic_ns(), got.decode()
+                connection.send(unit.body)
             else:
                 connection.http.request("POST", "/query", unit.body, {"Authorization": connection.login, "Content-Type": "application/json"})
                 time.sleep(hang_up)
                 line["wrong"] = f"hung up after {hang_up:.4f} s"
                 self.drop(which)
-        except http.client.IncompleteRead as e:
-            # The rows can stop with an error after them, and that says whether anything changed.
-            line.update(answered=time.monotonic_ns(), answer=e.partial.decode(errors="replace"), wrong="cut off")
+        except http.client.IncompleteRead:
+            line["wrong"] = CUT  # The rows can stop with an error after them, and that says whether anything changed.
             self.drop(which)
         except GONE as e:
             line["wrong"] = f"{type(e).__name__}: {e}"
             self.drop(which)
-            if isinstance(e, TimeoutError):
-                self.recorder.problem(f"client {self.number}, unit {unit.number}: {e}")
         except AssertionError as e:  # Something about the answer itself that the format doesn't allow.
             line["wrong"] = str(e)
             self.recorder.problem(f"client {self.number}, unit {unit.number}: {e}")
             self.drop(which)
-        line["server"] = self.place.server.starts
-        self.recorder.write(**line)
-        went, error = how_it_went(line["answer"])
+        finally:
+            went = connection.http
+            if went.has_run_out:
+                self.recorder.problem(f"client {self.number}, unit {unit.number}: it ran out of time. {line['wrong']}")
+            if went.sent is not None:
+                line.update(sent=went.sent, answered=went.answered, status=went.status, answer=None if went.answer is None else went.answer.decode(errors="replace"))
+                self.recorder.write(**line)
+        went, error = how_it_went(line.get("answer"), line["wrong"] == CUT)
+        self.recorder.count(unit, went, error, connection.number)
         if unit.went not in ("whole", "settled"):
             unit.went, unit.error = went, error
             if went == "whole":
@@ -231,7 +332,7 @@ class Someone(threading.Thread):
             try:
                 together.wait(PATIENCE)
                 self.send(second, 1)
-            except Exception as e:  # It has to fail in the client that asked for this.
+            except BaseException as e:  # It has to fail in the client that asked for this.
                 wrong.append(e)
 
         thread = threading.Thread(target=other, daemon=True)
@@ -311,20 +412,22 @@ class Someone(threading.Thread):
                 time.sleep(0.1)
             else:
                 self.recorder.problem(f"{self.name} still has no answer for units {[u.number for u in self.unanswered]}, after 20 more tries each.")
+            self.recorder.write(what="client", did="finished", client=self.number, at=time.monotonic_ns())
         except Lost:
             pass  # That's a problem already.
-        except Exception:  # A client that crashes mustn't look like one that found nothing.
+        except BaseException:  # A client that stops mustn't look like one that found nothing, whatever stopped it.
             self.recorder.problem(f"{self.name} crashed:\n{traceback.format_exc()}")
         finally:
             self.drop(0), self.drop(1)
 
 
 def record(program, name, path, given, seed):
-    """One run against a real server, from an empty database to the last look at everything."""
+    """One run against a real server, from an empty database to the last look at everything. Gives back how many problems it had."""
     make, module = WORKLOADS[name]
     rng = random.Random(f"{seed}/{name}")
     kills = given.kills if given.kills is not None else round(given.seconds / 3.5)
-    recorder = Recorder(path, workload=name, seed=seed, seconds=given.seconds, clients=given.clients, kills=kills, plug=given.plug, log_mb=given.log_mb, cache_mb=given.cache_mb)
+    settings = {"workload": name, "seed": seed, "seconds": given.seconds, "clients": given.clients, "kills": kills, "plug": given.plug, "log_mb": given.log_mb, "cache_mb": given.cache_mb}
+    recorder = Recorder(path, **settings)
     try:
         with set_up(program, given) as server:
             place, workload = Place(server, recorder), make()
@@ -334,12 +437,13 @@ def record(program, name, path, given, seed):
             client.close()
             first = Someone(0, seed, place, workload, module)
             for wants in workload.set_up():
-                first.send(first.want(wants, uuid7()))
+                if first.send(first.want(wants, uuid7())) != "whole":
+                    raise RuntimeError(f"Setting up got no whole answer for {wants}.")
             clients = [Someone(n, seed, place, workload, module) for n in range(1, given.clients + 1)]
             for c in clients:
                 c.start()
             try:
-                break_now_and_then(place, recorder, rng, given, kills)
+                extra = break_now_and_then(place, recorder, rng, given, kills, needs_of(settings, module.NEEDS))
             except BaseException:
                 place.lose()
                 raise
@@ -349,7 +453,7 @@ def record(program, name, path, given, seed):
                 if c.is_alive():
                     recorder.problem(f"{c.name} is still waiting, long after the end.")
             if place.is_lost:
-                return
+                return recorder.problems
             # Whatever a client left behind has ended after this, so nobody else writes while everything is read once more.
             place.end("stopped", rng)
             place.start()
@@ -358,10 +462,12 @@ def record(program, name, path, given, seed):
                     recorder.problem(f"The last look at {wants} got no whole answer.")
             first.drop(0)
             place.end("stopped", rng)
+            recorder.finish(extra)
     except (Exception, SystemExit):
         recorder.problem(f"The run broke: {traceback.format_exc()}")
     finally:
         recorder.close()
+    return recorder.problems
 
 
 def set_up(program, given):
@@ -373,27 +479,38 @@ def set_up(program, given):
     raise SystemExit("Setting up a server took more than a minute, four times.")
 
 
-def break_now_and_then(place, recorder, rng, given, kills):
-    """Ends the server at random moments, and starts it again, until the time is up."""
-    server, until = place.server, time.monotonic() + given.seconds
-    moments = sorted(time.monotonic() + rng.uniform(0.3, given.seconds) for _ in range(kills))
-    while time.monotonic() < until:
+def break_now_and_then(place, recorder, rng, given, kills, needs):
+    """Ends the server at random moments, and starts it again, until the time is up and the run has what it needs, as far as that can be
+    counted on the way. Gives back how many seconds longer that took."""
+    server, began, since = place.server, time.monotonic(), 0
+    until, longest, now = began + given.seconds, began + given.seconds * LONGEST, began
+    moments = sorted(began + rng.uniform(0.3, given.seconds) for _ in range(kills))
+    can_wait_for = needs.keys() - NOT_COUNTED
+    while now < until or now < longest and any(recorder.tally[what] < needs[what] for what in can_wait_for):
         time.sleep(0.01)
+        now = time.monotonic()
         if not server.alive():
             recorder.write(what="server", did="ended", how="lost", server=server.starts, at=time.monotonic_ns())
             recorder.problem(f"The server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
-            return place.lose()
+            place.lose()
+            break
         place.watch_the_log()
-        if not moments or time.monotonic() < moments[0]:
+        if kills and not moments and now > until:
+            moments = [now + rng.uniform(0.5, 1.5) * given.seconds / kills]
+        # In the extra time, a server lives until it has filled its log once, or else none of them might.
+        if not moments or now < moments[0] or now > until and MOVES in needs and not place.moves and now < moments[0] + given.seconds:
             continue
         moments.pop(0)
         hard = "unplugged" if given.plug else "killed"
         place.end("stopped" if rng.random() < 0.2 else hard, rng)
-        while rng.random() < 0.3:
+        since += 1
+        while rng.random() < 0.3 or since == 4:  # At least once in four, so that a run surely has some.
+            since = 0
             place.began()
             time.sleep(rng.random() * 0.25)
             place.end(hard, rng)
         place.start()
+    return max(0, now - until)
 
 
 def judge(history):
@@ -412,21 +529,44 @@ def judge(history):
     history.ids.judge(history, found)
     count_units(units, history, found)
     found.counts[MOVES] = sum(line.get("moves", 0) for line in history.servers)
+    up = {line["server"] for line in history.servers if line["did"] == "up"}
+    found.counts[CUT_SHORT] = sum(line["did"] == "ended" and line["server"] not in up for line in history.servers)
+    found.counts[FROM_LATER] = sum(sum(t.went in ("whole", "settled") for t in u.tries) - sum(t.went in ("whole", "settled") and t.server == u.first_server for t in u.tries) for u in units.values() if u.is_final)
     found.counts["MB in the data file"] = max((line.get("data", 0) for line in history.servers), default=0) >> 20
     return found
 
 
-def enough(settings, found, needs):
-    """A run that hardly did anything shows nothing, so it fails."""
-    part = min(1, settings["seconds"] / 20)
-    if settings.get("kills"):
-        needs = {**needs, "ends": min(settings["kills"], 3)}
-        found.counts["ends"] = max(0, sum(n for k, n in found.counts.items() if k.startswith("servers that were ")) - 2)
+def is_whole(history, found):
+    """Whether this is all of a run that got to its end, with everyone who was in it. A recording that was cut short can look fine."""
+    said = history.finish["lines"] if history.finish else None
+    if said != history.lines - 1:
+        found.problem(TOO_LITTLE, "the recording", f"It says that it has {said} lines before the last one, and it has {history.lines - 1}." if said else "It has no last line that says that the run finished.")
+    wanted = set(range(1, history.settings.get("clients", 0) + 1))
+    if wanted - history.finished:
+        found.problem(TOO_LITTLE, "clients that finished", f"Clients {sorted(wanted - history.finished)} never said that they did.")
+    if wanted - found.busy:
+        found.problem(TOO_LITTLE, "clients that did something", f"Nothing that clients {sorted(wanted - found.busy)} wanted has happened.")
+
+
+def needs_of(settings, needs):
+    """How much of everything a run with these settings needs. A run that hardly did anything shows nothing."""
+    part, kills = min(1, settings["seconds"] / 20), settings.get("kills", 0)
+    needs = {what: max(1, round(least * part)) for what, least in needs.items()}
+    if kills:
+        needs["ends"] = min(kills, 3)
+    if kills >= 8:
+        needs.update({CUT_SHORT: 2, FROM_LATER: 5})
     # A server that's ended every half second doesn't live long enough to fill its log.
-    if "log_mb" in settings and settings["seconds"] >= 2 * settings["kills"]:
-        needs = {**needs, MOVES: 3}
-    for what, least in needs.items():
-        least = least if what == "ends" else max(1, round(least * part))
+    if "log_mb" in settings and settings["seconds"] >= 2 * kills:
+        needs[MOVES] = max(1, round(3 * part))
+    return needs
+
+
+def enough(settings, found, needs):
+    """Whether the run had what it needs."""
+    if settings.get("kills"):
+        found.counts["ends"] = max(0, sum(n for k, n in found.counts.items() if k.startswith("servers that were ")) - 2)
+    for what, least in needs_of(settings, needs).items():
         if found.counts[what] < least:
             found.problem(TOO_LITTLE, what, f"This run had {found.counts[what]}, and fewer than {least} show nothing.")
     unknown, units = found.counts["units that nobody knows about"], found.counts["units"]
@@ -437,6 +577,8 @@ def enough(settings, found, needs):
 def say(history, found, took):
     s, c = history.settings, found.counts
     print(f"{s['workload']}, seed {s['seed']}: {c['units']} transactions from {c['clients']} clients, in {c['tries']} tries. Checked in {took:.1f} s.")
+    if extra := (history.finish or {}).get("extra"):
+        print(f"  It took {s['seconds']:g} s and {extra:.0f} s more, because it didn't have what it needs by then. Was the disk busy?")
     print("  " + ", ".join(f"{k}: {n}" for k, n in sorted(c.items()) if k not in ("units", "clients", "tries", "ends")), flush=True)
     found.show()
 
@@ -446,7 +588,9 @@ def read_and_judge(path):
     gc.disable()
     try:
         history = History.read(path)
-        return history, judge(history)
+        found = judge(history)
+        is_whole(history, found)
+        return history, found
     finally:
         gc.enable()
 
@@ -476,19 +620,32 @@ def run(given, seed):
             good &= part.returncode == 0
         return good
     path = check_folder() / f"history-{names[0]}-{seed}-{os.getpid()}.jsonl"
-    record(given.program, names[0], path, given, seed)
+    problems = record(given.program, names[0], path, given, seed)
     found = check_file(path)
-    if found.problems or given.keep:
+    if problems and not found.problems:
+        print(f"PROBLEM  The recorder had {problems} problems, and the history doesn't say so. Was the disk full?", flush=True)
+    if problems or found.problems or given.keep:
         print(f"  The history is in {path}")
     else:
         path.unlink()
-    return not found.problems
+    return not problems and not found.problems
 
 
 def go_inside():
     """Starts this again in a network of its own."""
     os.environ[INSIDE] = "1"
     os.execvp("unshare", ["unshare", "--map-root-user", "--net", "sh", "-c", 'ip link set lo up && exec "$@"', "sh", sys.executable, *sys.argv])
+
+
+def at_least(kind, words, is_right):
+    def read(text):
+        value = kind(text)
+        if not is_right(value) or value == float("inf"):
+            raise argparse.ArgumentTypeError(f"{text} isn't {words}")
+        return value
+
+    read.__name__ = kind.__name__  # for argparse's own complaints
+    return read
 
 
 def main():
@@ -498,14 +655,15 @@ def main():
     options.add_argument("--program")
     options.add_argument("--only", choices=list(WORKLOADS))
     options.add_argument("--level", choices=history_postgres.LEVELS, help="only this one, for postgres")
-    options.add_argument("--seconds", type=float, help="how long the clients go on, for each workload. 35 unless you say, or 8 for each level of Postgres.")
-    options.add_argument("--clients", type=int, default=16)
+    whole, some = at_least(int, "above 0", lambda n: n > 0), at_least(float, "above 0", lambda n: n > 0)
+    options.add_argument("--seconds", type=some, help="how long the clients go on, for each workload. 35 unless you say, or 8 for each level of Postgres.")
+    options.add_argument("--clients", type=whole, default=16)
     options.add_argument("--seed", type=int)
-    options.add_argument("--kills", type=int, help="how many times the server is ended. About one every 3.5 seconds unless you say.")
+    options.add_argument("--kills", type=at_least(int, "0 or more", lambda n: n >= 0), help="how many times the server is ended. About one every 3.5 seconds unless you say.")
     options.add_argument("--plug", action="store_true", help="a kill also takes what wasn't flushed")
-    options.add_argument("--log-mb", type=int, default=1, help="how big the log gets before the server tidies up. 1, so that it often does.")
-    options.add_argument("--cache-mb", type=int, default=8, help="the memory for busy pages. 8 is about as little as works.")
-    options.add_argument("--rounds", type=int, default=1, help="do it this many times, each with the next seed")
+    options.add_argument("--log-mb", type=whole, default=1, help="how big the log gets before the server tidies up. 1, so that it often does.")
+    options.add_argument("--cache-mb", type=whole, default=8, help="the memory for busy pages. 8 is about as little as works.")
+    options.add_argument("--rounds", type=whole, default=1, help="do it this many times, each with the next seed")
     options.add_argument("--keep", action="store_true", help="keep the history even if nothing is wrong")
     given = options.parse_args()
     if given.command == "check":

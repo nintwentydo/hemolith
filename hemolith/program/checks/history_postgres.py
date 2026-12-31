@@ -22,6 +22,7 @@ import traceback
 from pathlib import Path
 
 from history_lists import COUNTING, Lists
+from history_order import TOO_LITTLE, WRONG
 
 IMAGE = "postgres:18-alpine"
 LEVELS = ("read committed", "repeatable read", "serializable")
@@ -35,6 +36,9 @@ create table name (name int unique, value int)
 # What the check has to find when transactions don't act as if they ran one at a time.
 NEEDED = ("a lost update", "write skew")
 CLASH, GIVEN_UP = "23505", ("40001", "40P01")
+# Fewer than these say nothing about a level, whatever the check makes of them.
+LEAST = {"units that overlapped an earlier one": 100, "units that happened": 300, "links added": 100}
+PATIENCE = 60  # seconds, for setting up and for the last reads
 
 
 class Refused(Exception):
@@ -50,7 +54,7 @@ class Connection:
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.settimeout(60)
         self.socket.connect(str(path))
-        self.file = self.socket.makefile("rb")
+        self.file, self.changed = self.socket.makefile("rb"), 0  # how many rows were put in since this was last set to 0
         words = b"".join(w.encode() + b"\0" for w in ("user", "postgres", "database", database)) + b"\0"
         self.socket.sendall(struct.pack("!ii", 8 + len(words), 196608) + words)
         self.read()
@@ -75,6 +79,8 @@ class Connection:
                     row.append(None if size < 0 else body[at + 4:at + 4 + size].decode())
                     at += 4 + max(size, 0)
                 rows.append(row)
+            if kind == b"C" and body.startswith(b"INSERT"):
+                self.changed += int(body.rstrip(b"\0").split()[-1])
             if kind == b"Z":
                 if refused:
                     raise refused
@@ -133,29 +139,38 @@ class Someone(threading.Thread):
         self.connection = Connection(path, database)
 
     def send(self, wants):
-        """One transaction, and what came of it in the words that the check knows."""
+        """One transaction, and what came of it in the words that the check knows. Gives back the code if it was refused, or nothing."""
         line = {"what": "try", "unit": self.recorder.next_unit(), "client": self.number, "copy": 0, "wants": wants, "body": json.dumps(wants), "write_id": None, "server": 1,
                 "sent": time.monotonic_ns()}
         try:
             self.connection.ask(f"begin isolation level {self.level}")
+            self.connection.changed, code = 0, None
             rows = run(self.connection.ask, wants)
             self.connection.ask("commit")
-            answer, is_done = {"rows": rows, "complete": True}, True
+            answer = {"rows": rows, "changed": self.connection.changed, "complete": True}
         except Refused as e:
             self.connection.ask("rollback")
             code = "unique_clash" if e.code == CLASH else "serialization_failure" if e.code in GIVEN_UP else f"postgres_{e}"
-            answer, is_done = {"error": {"code": code, "settled": False, "maybe_done": False}}, False
+            answer = {"error": {"code": code, "settled": False, "maybe_done": False}}
         self.recorder.write(**line, answered=time.monotonic_ns(), answer=json.dumps(answer, separators=(",", ":")))
-        return is_done
+        return code
+
+    def insist(self, wants, until):
+        """Sends this until it works, and only again if Postgres gave up on it because of others. Gives back whether it worked."""
+        while (code := self.send(wants)) == "serialization_failure" and time.monotonic() < until:
+            pass
+        if code not in (None, "serialization_failure"):
+            raise RuntimeError(f"{wants} can't work: {code}")
+        return code is None
 
     def run(self):
         try:
             while time.monotonic() < self.until:
                 wants = self.lists.choose(self.random)
-                while not self.send(wants) and "make" in wants:
-                    pass
-                self.lists.is_there(wants)
-        except Exception:
+                if self.insist(wants, self.until) if "make" in wants else self.send(wants) is None:
+                    self.lists.is_there(wants)
+            self.recorder.write(what="client", did="finished", client=self.number, at=time.monotonic_ns())
+        except BaseException:
             self.recorder.problem(f"client {self.number} crashed:\n{traceback.format_exc()}")
         finally:
             self.connection.close()
@@ -210,16 +225,31 @@ def record(path, level, clients, seconds, seed, recorder):
     lists = Lists(COUNTING, walks=False)
     first = Someone(0, seed, path, database, level, lists, recorder, 0)
     for wants in lists.set_up():
-        first.send(wants)
+        if not first.insist(wants, time.monotonic() + PATIENCE):
+            raise RuntimeError(f"Setting up never worked: {wants}")
         lists.is_there(wants)
     threads = [Someone(n, seed, path, database, level, lists, recorder, time.monotonic() + seconds) for n in range(1, clients + 1)]
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(seconds + PATIENCE * 2)
+        if t.is_alive():
+            recorder.problem(f"client {t.number} is still waiting, long after the end.")
     for wants in lists.last_reads():
-        first.send(wants)
+        if not first.insist(wants, time.monotonic() + PATIENCE):
+            recorder.problem(f"The last look at {wants} got no whole answer.")
     first.connection.close()
+    recorder.finish()
+
+
+def is_enough(level, found):
+    """Whether the check found what it has to at this level, and the run rests on enough. A weak level only breaks the order. Anything else
+    that's wrong is about the run or about this file, and doesn't show that the check works."""
+    if any(found.counts[what] < least for what, least in LEAST.items()):
+        return False
+    if level == "serializable":
+        return not found.problems
+    return any(kind.startswith(NEEDED) for _, kind, _ in found.problems) and not found.verdicts() & {TOO_LITTLE, WRONG}
 
 
 def show(levels, clients, seconds, seed, folder, make_recorder, check, keep):
@@ -242,11 +272,9 @@ def show(levels, clients, seconds, seed, folder, make_recorder, check, keep):
             print(f"{level}: {c['units']} transactions, {c['units that overlapped an earlier one']} overlapped, {c['refused with serialization_failure']} given up on, {c['links added']} links")
             for (verdict, kind), n in sorted(kinds.items()):
                 print(f"  found {n}: {verdict}: {kind}")
-            if level == "serializable":
-                is_right = not found.problems and c["units that overlapped an earlier one"] > 100 and c["units that happened"] > 300
+            is_right = not recorder.problems and is_enough(level, found)
+            if level == "serializable" or not is_right:
                 found.show()
-            else:
-                is_right = any(kind.startswith(NEEDED) for _, kind in kinds) and not any("crashed" in text or "postgres_" in text for _, _, text in found.problems)
             print("  as it should be" if is_right else f"PROBLEM  at {level}, this isn't what the check has to find", flush=True)
             good &= is_right
             if is_right and not keep:

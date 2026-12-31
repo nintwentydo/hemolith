@@ -195,6 +195,11 @@ class Lists:
         return bool("make" in wants or wants.get("links") or wants.get("claim"))
 
 
+def worth(wants):
+    """What this adds to what a run needs, once it has happened."""
+    return {"links added": len(wants.get("links", ())), "walks": int(wants.get("read", {}).get("walk") is not None)}
+
+
 def may_be_refused_with(wants):
     return {"unique_clash"} if wants.get("claim") else set()
 

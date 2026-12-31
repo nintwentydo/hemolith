@@ -12,23 +12,36 @@
 
 import collections
 import concurrent.futures
+import contextlib
 import copy
 import heapq
+import http.client
+import io
 import itertools
 import json
 import os
 import random
 import sqlite3
+import subprocess
 import sys
+import tempfile
+import threading
+import time
+import types
 import unittest
 import unittest.mock
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 
 import histories
 import history_ledger
 import history_lists
-from history_order import NO_ORDER, NOT_IN_TIME, TOO_LITTLE, WRONG, History, circular, pad_of
+import history_mistakes
+import history_postgres
+from history_order import NO_ORDER, NOT_IN_TIME, TOO_LITTLE, WRONG, Found, History, circular, pad_of
+
+import client as client_module  # It comes from the server's own checks, and `histories` knows where those are.
 
 S = 1_000_000_000
 TRIES = 20
@@ -84,6 +97,14 @@ class Story:
 
     def ended(self, server, at):
         self.lines.append({"what": "server", "did": "ended", "how": "killed", "server": server, "at": int(at * S)})
+
+    def write_to(self, path, finish=True, clients=0):
+        """The whole recording, as a run would leave it. The units go round among this many clients."""
+        lines = [{**self.lines[0], "clients": clients}, *({**line, "client": line["unit"] % clients + 1} if clients and line["what"] == "try" else line for line in self.lines[1:])]
+        lines += [{"what": "client", "did": "finished", "client": n, "at": 0} for n in range(1, clients + 1)]
+        lines += [{"what": "finished", "at": 0, "lines": len(lines)}] * finish
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return path
 
     # Lists 12 and 13 count their links, so their counters stay at 0.
     def write(self, value, a, b, sent, answered, saw, cost=5, **more):
@@ -374,6 +395,68 @@ class HandWritten(unittest.TestCase):
                 self.assertEqual(kinds & {"units that happened", "ends", "answers"}, wanted)
                 self.assertGreaterEqual(kinds, set(history_lists.NEEDS) - {"tries with no whole answer"})
 
+    def test_a_write_ends_at_its_first_whole_answer(self):
+        """It was answered at 2, and it's sent again much later. That doesn't excuse a read in between that hasn't got it."""
+        for saw, wanted, kinds in (([], "late", ["a saved write is missing from what was read later"]), ([1], "yes", [])):
+            with self.subTest(saw=saw):
+                s = Story()
+                n = s.write(1, 12, 12, 1, 2, {12: ([1], [1])}, write_id="w")
+                s.read(3, 4, {12: (saw, saw)})
+                s.again(n, 5, 6, seen({12: ([1], [1])}))
+                self.expect(s, wanted, *kinds)
+
+    def test_who_has_a_name(self):
+        """Name 7 is claimed with 100 and saved, 101 is refused it, and 102 gets name 8."""
+        for names, wanted, kinds in (([[7, 100]], "yes", []), ([[7, 101]], "no", ["a write that didn't happen was seen"]), ([[7, 999]], "no", ["a value that nobody sent"]),
+                                     ([[7, 102]], "no", ["a value that nobody sent"]), ([[7, 100], [7, 100]], "no", [])):
+            for read, rows, twice in (({"lists": [12], "names": [7]}, [[12, 0, 0, [], [], names]], "one answer doesn't agree with itself"), ({"every_name": True}, [*names, [8, 102]], "a name is there twice")):
+                with self.subTest(names=names, read=read):
+                    s, got = Story(), seen({12: ([], [])})
+                    s.claim(7, 100, 1, 2, got)
+                    s.claim(7, 101, 3, 4, refusal("unique_clash"))
+                    s.claim(8, 102, 3, 4, got)
+                    s.unit({"read": read}, 5, 6, whole(rows))
+                    self.expect(s, wanted, *kinds, *([twice] if len(names) > 1 else []))
+
+    def test_the_last_count(self):
+        for n, total, wanted in ((1, 5, "yes"), (0, 5, "no"), (1, 6, "no")):
+            with self.subTest(n=n, total=total):
+                s = Story()
+                s.write(1, 12, 12, 1, 2, {12: ([1], [1])})
+                s.unit({"read": {"count": True}}, 5, 6, whole([[n, total]]))
+                self.expect(s, wanted, *(["a total doesn't match its rows"] if wanted == "no" else []))
+
+    def test_a_write_sees_its_own_links_in_order(self):
+        for order, wanted, kinds in (([1, 2], "yes", []), ([2, 1], "no", ["a write didn't see what it did itself"])):
+            with self.subTest(order=order):
+                s = Story()
+                s.unit({"links": [[1, 12, 12, 5], [2, 12, 12, 5]], "read": {"lists": [12], "names": []}}, 1, 2, seen({12: (order, order)}))
+                self.expect(s, wanted, *kinds)
+
+    def test_a_counter_that_nobody_raises(self):
+        for gone, wanted, kinds in ((0, "yes", []), (3, "no", ["a counter doesn't match its list"])):
+            with self.subTest(gone=gone):
+                s = Story()
+                s.unit({"read": {"lists": [12], "names": []}}, 3, 4, whole([[12, gone, 0, [], []]]))
+                self.expect(s, wanted, *kinds)
+
+    def test_a_link_of_a_list_that_is_not_there(self):
+        link, other = [1, 12, 13, 1, 1, 5], [2, 14, 14, 1, 1, 5]
+        for links, wanted, kinds in (([link], "yes", []), ([link, other], "no", ["the table and its links don't agree in one answer"])):
+            with self.subTest(links=links):
+                s = Story()
+                s.unit({"make": 1, "members": [2, 3]}, 0.1, 0.2, whole([[12]]))
+                s.write(1, 12, 13, 1, 2, {12: ([1], []), 13: ([], [1])})
+                s.unit({"read": {"group": 1, "walk": None, "from": 12, "table": False}}, 5, 6, whole([[5 * len(links), links, [[12, 0, 0, [[1, 1, 5]], []], [13, 0, 0, [], [[1, 1, 5]]]]]]))
+                self.expect(s, wanted, *kinds)
+
+    def test_making_lists_says_which(self):
+        for rows, wanted, kinds in (([[12]], "yes", []), ([], "no", ["a write didn't see what it did itself"]), ([[13]], "no", ["a write didn't see what it did itself"])):
+            with self.subTest(rows=rows):
+                s = Story()
+                s.unit({"make": 1, "members": [2, 3]}, 1, 2, whole(rows))
+                self.expect(s, wanted, *kinds)
+
     def test_nothing_runs_between_two_servers(self):
         """The first server ended at 2, and the write was sent again at 7. So a read that has it was over after 7, or began before 2."""
         for reads, wanted, kinds in ((((3, 4, []), (5, 6, [1])), "late", ["a write had to run when no try of it was going on"]), (((3, 4, []), (5, 7.5, [1])), "yes", []),
@@ -660,6 +743,16 @@ class HandWrittenLedger(unittest.TestCase):
         self.restructured("no", self.PARENT, 11, 12)  # They were all over by then.
         self.restructured("yes", self.PARENT, 9, 12)
         self.restructured("no", self.PARENT, 0.5, 0.9)  # None had begun.
+
+    def test_nobody_looked_at_the_ledger(self):
+        for looked, wanted in ((True, "yes"), (False, "no")):
+            with self.subTest(looked=looked):
+                s = Story("ledger")
+                s.unit({"do": [["swap"]], "read": ["n"]}, 1, 2, whole([[1]], 2))
+                if looked:
+                    s.unit({"read": ["ledger"]}, 9, 10, whole([[1, [[1, 1]]]]))
+                self.assertEqual(verdict(found := s.found()), wanted, found.problems)
+                self.assertEqual({kind for _, kind, _ in found.problems}, set() if looked else {"nobody looked at the ledger"})
 
     def test_changes_to_the_structure_are_there_for_later_reads(self):
         """It was told at 3, so by then five had been made, and the first change was another one."""
@@ -1061,6 +1154,504 @@ class Sqlite:
         if steps == 1:
             return sorted([n, z, [v], c, *beside] for z, v, c in self.rows("select destination, value, cost from tie where origin = ?", start))
         return sorted([n, z, [v, w], c, *beside] for z, v, w, c in self.rows("select y.destination, x.value, y.value, x.cost + y.cost from tie x join tie y on y.origin = x.destination and y.value != x.value where x.origin = ?", start))
+
+
+class PretendClock:
+    """Stands in for the module `time`. It only goes on when somebody sleeps, so a busy machine changes nothing."""
+
+    def __init__(self):
+        self.now = 0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+    def monotonic_ns(self):
+        return int(self.now * S)
+
+
+class Recording(unittest.TestCase):
+    """The part that writes a history down, with stand-ins for the server and for the network."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="hemolith-recording-", dir=os.environ.get("CHECK_FOLDER"))
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.recorder = histories.Recorder(self.folder / "history.jsonl", workload="lists", seed=0, seconds=1)
+        self.addCleanup(self.recorder.close)
+        self.place = histories.Place(types.SimpleNamespace(starts=1), self.recorder)
+
+    def lines(self):
+        self.recorder.file.flush()
+        return list(map(json.loads, self.recorder.path.read_text().splitlines()))
+
+    def problems(self):
+        return [line["text"] for line in self.lines() if line["what"] == "problem"]
+
+    def client(self, number=1):
+        return histories.Someone(number, 7, self.place, history_lists.Lists(), history_lists)
+
+    def read(self, client):
+        return client.send(client.want({"read": {"lists": [12], "names": []}}))
+
+    def patch(self, *where, **more):
+        patcher = unittest.mock.patch.object(*where, **more)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_numbers_that_make_an_empty_run(self):
+        for option in ("--rounds", "--clients", "--seconds", "--log-mb", "--cache-mb"):
+            for text in ("0", "-1", *(["nan", "inf"] if option == "--seconds" else [])):
+                with self.subTest(option=option, text=text), unittest.mock.patch.object(sys, "argv", ["histories.py", option, text]), contextlib.redirect_stderr(io.StringIO()) as said:
+                    with self.assertRaises(SystemExit) as stopped:
+                        histories.main()
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertIn("isn't above 0", said.getvalue())
+        self.assertEqual(histories.at_least(float, "above 0", lambda n: n > 0)("0.5"), 0.5)
+
+    def test_how_a_server_ended(self):
+        """Each ending has to be ours. This server is a small script, and `Real` and its log are the usual ones."""
+        waits, gone, tough = 'trap "exit 0" TERM; echo; while :; do sleep 0.01; done', "echo; exit 42", 'trap "exit 9" TERM; echo; while :; do sleep 0.01; done'
+        for how, script, log, is_right in (("killed", waits, "", True), ("unplugged", waits, "", True), ("stopped", waits, "Stopped\n", True), ("killed", gone, "", False), ("unplugged", gone, "", False),
+                                           ("stopped", gone, "Stopped\n", False), ("killed", "echo; exit 0", "", False), ("stopped", "echo; exit 0", "Stopped\n", False), ("stopped", tough, "Stopped\n", False),
+                                           ("stopped", waits, "Stopping\n", False), ("killed", "echo; kill -TERM $$", "", False)):
+            with self.subTest(how=how, script=script, log=log):
+                real, before = histories.Real.__new__(histories.Real), self.recorder.problems
+                real.data, real.starts, real.log_path, real.plug = self.folder, 1, self.folder / "log", None
+                real.log_path.write_text(log)
+                real.process = subprocess.Popen(["sh", "-c", script], stdout=subprocess.PIPE)
+                real.process.stdout.readline()
+                if script not in (waits, tough):
+                    real.process.wait()
+                histories.Place(real, self.recorder).end(how, random.Random(7))
+                real.process.stdout.close()
+                self.assertEqual(self.recorder.problems == before, is_right, self.problems())
+
+    def wire(self, client, answer, number=1, at_read=lambda: None):
+        """Gives a client a connection to a pretend server that always says this. Gives back when it really sent and heard."""
+        times = types.SimpleNamespace(sent=None, answered=None)
+
+        class Answer:
+            status = 200
+
+            def __init__(self, name):
+                self.headers, self.name = self, name
+
+            def get_all(self, _):
+                return [self.name]
+
+            def getheader(self, _):
+                return None
+
+            def read(self):
+                at_read()
+                times.answered = time.monotonic_ns()
+                return answer.encode()
+
+        class Http:
+            sock, timeout = True, 90
+
+            def request(self, _method, _path, _body, headers):
+                times.sent, self.name = time.monotonic_ns(), headers.get("Hemolith-Request")
+
+            def getresponse(self):
+                return Answer(self.name)
+
+            def close(self):
+                self.sock = None
+
+        connection = histories.Real.client(types.SimpleNamespace(port=1, passwords={"ann": "x"}, look=lambda: "It's fine."))
+        connection.http, connection.number = histories.Timed(Http()), number
+        client.connections[0] = connection
+        return times
+
+    def test_times_are_those_of_the_request(self):
+        """Another client reads after the write's last byte is in, and before its client has looked at the answer. It has missed the write."""
+        for saw, wanted in (([], "late"), ([1], "yes")):
+            with self.subTest(saw=saw):
+                self.setUp()
+                writer, reader = self.client(1), self.client(2)
+                wrote, read = self.wire(writer, seen({12: ([1], [1])}).replace('"changed":0', '"changed":1')), self.wire(reader, seen({12: (saw, saw)}))
+                look = client_module.check_marks
+
+                def look_slowly(*given):
+                    client_module.check_marks = look
+                    self.read(reader)
+                    look(*given)
+
+                self.addCleanup(setattr, client_module, "check_marks", look)
+                client_module.check_marks = look_slowly
+                writer.send(writer.want({"links": [[1, 12, 12, 5]], "read": {"lists": [12], "names": []}}))
+                self.assertLess(wrote.answered, read.sent)
+                self.assertEqual(verdict(histories.judge(History(self.lines()))), wanted)
+
+    def test_a_request_belongs_to_the_server_of_its_connection(self):
+        """The server is started again while a client is about to hang up. The write can't have run on the new one."""
+        for later, wanted in (([1], "late"), ([], "yes")):
+            with self.subTest(later=later):
+                self.setUp()
+                writer, readers = self.client(1), [self.client(2), self.client(3)]
+                self.wire(writer, "")
+                for reader, saw in zip(readers, ([], later)):
+                    self.wire(reader, seen({12: (saw, saw)}), number=2)
+                pause = time.sleep
+
+                def restart(_):
+                    self.recorder.write(what="server", did="ended", how="killed", server=1, at=time.monotonic_ns())
+                    self.place.server.starts = 2
+
+                with unittest.mock.patch.object(time, "sleep", restart):
+                    writer.send(writer.want({"links": [[1, 12, 12, 5]], "read": {"lists": [12], "names": []}}), hang_up=0.01)
+                pause(0.001)
+                for reader in readers:
+                    self.read(reader)
+                self.assertEqual([line["server"] for line in self.lines() if line["what"] == "try"], [1, 2, 2])
+                self.assertEqual(verdict(histories.judge(History(self.lines()))), wanted)
+
+    def test_a_connection_that_a_restart_came_between(self):
+        """The port can belong to the next server by the time the connection is there."""
+        made, server = [], self.place.server
+
+        def client(timeout):
+            def connect():
+                if len(made) == 1:
+                    server.starts += 1
+                elif len(made) == 2:
+                    self.place.up.clear()  # It's on its way out, and nobody has started the next one yet.
+                    threading.Timer(0.05, self.place.up.set).start()
+
+            made.append(unittest.mock.Mock(http=unittest.mock.Mock(sock=True, timeout=timeout)))
+            made[-1].http.connect = connect
+            return made[-1]
+
+        server.client = client
+        self.place.up.set()
+        self.assertIs(self.client().connect(0), made[2])
+        self.assertEqual((made[2].number, [c.close.called for c in made]), (2, [True, True, False]))
+
+    def test_nobody_waits_for_a_connection_for_ever(self):
+        self.patch(histories, "PATIENCE", 0.05)
+        self.place.server.client = lambda timeout: unittest.mock.Mock(http=unittest.mock.Mock(connect=unittest.mock.Mock(side_effect=ConnectionRefusedError())))
+        for is_up in (True, False):
+            with self.subTest(is_up=is_up), self.assertRaisesRegex(RuntimeError, "Nobody could connect"):
+                self.place.up.set() if is_up else self.place.up.clear()
+                self.client().connect(0)
+
+    def test_whatever_stops_a_client_is_a_problem(self):
+        for error in (None, RuntimeError("test"), SystemExit(7), KeyboardInterrupt(), histories.Lost()):
+            with self.subTest(error=error):
+                client, before = self.client(), len(self.lines())
+                self.place.over.clear()
+
+                def turn():
+                    self.place.over.set()
+                    if error:
+                        raise error
+
+                client.turn = turn
+                client.run()
+                said = self.lines()[before:]
+                # If the server is lost, then that has been written down already, by whoever noticed.
+                self.assertEqual([line["what"] for line in said], ["client"] if error is None else [] if isinstance(error, histories.Lost) else ["problem"])
+
+    def test_whatever_stops_the_second_of_two_is_a_problem(self):
+        for error in (None, RuntimeError("test"), SystemExit(7)):
+            with self.subTest(error=error):
+                client, before = self.client(), self.recorder.problems
+
+                def send(unit, which=0):
+                    if which and error:
+                        raise error
+
+                client.connect, client.send = lambda which: None, send
+                client.turn = lambda: (self.place.over.set(), client.both(None, None))
+                self.place.over.clear()
+                client.run()
+                self.assertEqual(self.recorder.problems - before, error is not None)
+
+    def test_running_out_of_time_is_always_a_problem(self):
+        def fail(error):
+            raise error
+
+        for error, looked, is_problem in ((TimeoutError(), None, True), (TimeoutError(), FileNotFoundError("/proc/1/task"), True), (TimeoutError(), RuntimeError("it broke"), True), (ConnectionResetError(), None, False)):
+            with self.subTest(error=error, looked=looked):
+                self.setUp()
+                client = self.client()
+                self.wire(client, "", at_read=lambda: fail(error))
+                client.connections[0].server = types.SimpleNamespace(look=lambda: fail(looked) if looked else "It's fine.")
+                try:
+                    self.read(client)
+                except RuntimeError:
+                    pass
+                self.assertEqual(bool(self.problems()), is_problem)
+                self.assertEqual([line["answered"] for line in self.lines() if line["what"] == "try"], [None])
+
+    def test_an_answer_that_was_cut_off(self):
+        """What had come by then is kept, with the time, because the rows can end with an error."""
+        def cut():
+            raise http.client.IncompleteRead(b'{"rows":[')
+
+        client = self.client()
+        self.wire(client, "", at_read=cut)
+        self.assertEqual(self.read(client), "maybe")
+        (line,) = [line for line in self.lines() if line["what"] == "try"]
+        self.assertEqual((line["answer"], line["wrong"], line["answered"] > line["sent"]), ('{"rows":[', "cut off", True))
+
+    def test_a_disk_that_was_full_for_a_while(self):
+        """Two lines can't be written, and then there's room again. The history looks fine, so the run itself has to say so."""
+        class Full:
+            left = 2
+
+            def __init__(self, file):
+                self.file = file
+
+            def __getattr__(self, name):
+                return getattr(self.file, name)
+
+            def write(self, text):
+                if self.left:
+                    self.left -= 1
+                    raise OSError(28, "No space left on device")
+                return self.file.write(text)
+
+        self.recorder.file, client = Full(self.recorder.file), self.client()
+        client.turn = lambda: self.recorder.write(what="try")
+        with contextlib.redirect_stdout(io.StringIO()):
+            client.run()
+        self.assertEqual(self.problems(), [])
+        self.assertGreater(self.recorder.problems, 0)
+        given = types.SimpleNamespace(only="lists", program=None, keep=True)
+        for problems in (0, 1):
+            with self.subTest(problems=problems), contextlib.redirect_stdout(io.StringIO()), unittest.mock.patch.object(histories, "check_folder", lambda: self.folder), \
+                    unittest.mock.patch.object(histories, "enough"), unittest.mock.patch.object(histories, "record", lambda _program, _name, path, _given, _seed: pretend_history(1).write_to(path) and problems):
+                self.assertEqual(histories.run(given, 1), not problems)
+
+    def test_a_recording_that_was_cut_short(self):
+        for workload in MODELS:
+            path = pretend_history(1, workload=workload).write_to(self.folder / f"{workload}.jsonl", clients=3)
+            lines = path.read_text().splitlines(keepends=True)
+            last_try = max(i for i, line in enumerate(lines) if '"what": "try"' in line)
+            for left, kinds in ((lines, set()), (lines[:-1], {"the recording"}), (lines[:-2], {"the recording", "clients that finished"}), (lines[:last_try] + lines[last_try + 1:], {"the recording"}),
+                                ([line for line in lines if '"client": 2, "at"' not in line], {"the recording", "clients that finished"})):
+                with self.subTest(workload=workload, left=len(left)):
+                    path.write_text("".join(left))
+                    _, found = histories.read_and_judge(path)
+                    self.assertEqual({kind for verdict, kind, _ in found.problems if verdict == TOO_LITTLE}, kinds)
+                    if left is lines:
+                        self.assertEqual(found.problems, [])
+
+    def test_every_client_has_to_do_something(self):
+        story = pretend_history(1)
+        lines = list(map(json.loads, story.write_to(self.folder / "history.jsonl", clients=3).read_text().splitlines()))
+        for line in lines:
+            if line["what"] == "try" and line["client"] == 2:
+                line["client"] = 0  # That one only sets up, and has the last look.
+        path = self.folder / "idle.jsonl"
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        self.assertEqual(histories.read_and_judge(path)[1].kinds(), {(TOO_LITTLE, "clients that did something")})
+
+    def test_what_a_run_rests_on(self):
+        """The numbers, for a small history where they're clear."""
+        s = Story()
+        first, second = s.write(1, 12, 12, 1, 2, {12: ([1], [1])}, write_id="v"), s.write(2, 12, 12, 3, None, None, write_id="w")
+        s.again(first, 3, 4, seen({12: ([1], [1])}))
+        for server, up in ((1, True), (2, False), (3, True)):
+            s.lines += [{"what": "server", "did": "began", "server": server, "at": 5 * S}] + [{"what": "server", "did": "up", "server": server, "at": 5 * S}] * up
+            s.ended(server, 5 + server / 10)
+        s.again(first, 7, 8, seen({12: ([1], [1])}), 3)
+        s.again(second, 7, 8, seen({12: ([1, 2], [1, 2])}), 3)
+        s.read(9, 10, {12: ([1, 2], [1, 2])}, server=3)
+        counts = s.found().counts
+        self.assertEqual({k: counts[k] for k in ("units", "units that happened", "units that overlapped an earlier one", "repeats that got the first answer again", "tries with no whole answer", histories.FROM_LATER, histories.CUT_SHORT)},
+                         {"units": 3, "units that happened": 3, "units that overlapped an earlier one": 0, "repeats that got the first answer again": 2, "tries with no whole answer": 1, histories.FROM_LATER: 1, histories.CUT_SHORT: 1})
+
+    def test_what_a_run_has_to_have(self):
+        """One less than it needs is too little. Two of the endings are ordinary ones, after the clients are done."""
+        full = {"servers that were killed": 3, "servers that were stopped": 2, histories.MOVES: 3, histories.CUT_SHORT: 2, histories.FROM_LATER: 5, "units that happened": 7}
+        for less, wanted in ((None, set()), ("servers that were killed", {"ends"}), (histories.MOVES, {histories.MOVES}), (histories.CUT_SHORT, {histories.CUT_SHORT}), (histories.FROM_LATER, {histories.FROM_LATER}), ("units that happened", {"units that happened"})):
+            with self.subTest(less=less):
+                found = Found()
+                found.counts.update({**full, "units": 7})
+                if less:
+                    found.counts[less] -= 1
+                histories.enough({"seconds": 20, "kills": 9, "log_mb": 1}, found, {"units that happened": 7})
+                self.assertEqual({kind for _, kind, _ in found.problems}, wanted)
+
+
+    def pace(self, kills=0, fills=lambda at: True, needs=None, died=False):
+        """A run of 20 seconds, by a pretend clock. Gives back how long it went on, how much of that was extra, and each ending: when that
+        was, and whether the log had filled. `fills` says whether it has, that many seconds after the start."""
+        clock, ends, up_since = PretendClock(), [], [0]
+        self.recorder.tally.clear()
+
+        def watch():
+            if not self.place.moves and fills(clock.now - up_since[0]):
+                self.place.moves += 1
+                self.recorder.tally[histories.MOVES] += 1
+
+        def start():
+            self.place.moves, up_since[0] = 0, clock.now
+
+        start()
+        self.place.is_lost = False
+        self.place.watch_the_log, self.place.start = watch, start
+        self.place.began = lambda: up_since.__setitem__(0, None)
+        # An ending while it's starting is none of a server that was up.
+        self.place.end = lambda how, _: ends.append((clock.now, self.place.moves)) if up_since[0] is not None else None
+        self.place.server.alive, self.place.server.process, self.place.server.log = lambda: not died, types.SimpleNamespace(returncode=1), lambda: ""
+        with unittest.mock.patch.object(histories, "time", clock):
+            extra = histories.break_now_and_then(self.place, self.recorder, random.Random(3), types.SimpleNamespace(seconds=20, plug=False), kills, {histories.MOVES: 1} if needs is None else needs)
+        return clock.now, extra, ends
+
+    def test_a_slow_disk_makes_a_run_longer(self):
+        for fills, wanted in ((lambda at: True, 20), (lambda at: at > 35, 35), (lambda at: False, 60)):
+            took, extra, _ = self.pace(fills=fills)
+            self.assertAlmostEqual(took, wanted, delta=0.05)
+            self.assertAlmostEqual(extra, wanted - 20, delta=0.05)
+        # What can't be counted on the way is nothing to wait for. Neither is a server that has gone.
+        self.assertAlmostEqual(self.pace(needs={"units that overlapped an earlier one": 5})[0], 20, delta=0.05)
+        self.assertAlmostEqual(self.pace(needs={"units that happened": 5})[0], 60, delta=0.05)
+        self.assertLess(self.pace(needs={"units that happened": 5}, died=True)[0], 1)
+        self.assertTrue(self.place.is_lost)
+
+    def test_a_server_can_fill_its_log_in_the_extra_time(self):
+        """A log takes 6 s to fill, and there's an ending every 2 s. After the first 20 s, each server lives until its log has filled."""
+        took, _, ends = self.pace(kills=10, fills=lambda at: at > 6, needs={histories.MOVES: 4})
+        late = [moves for at, moves in ends if at > 26]
+        self.assertGreaterEqual(self.recorder.tally[histories.MOVES], 4)
+        self.assertLess(took, 60)
+        self.assertTrue(late and 0 not in late, ends)
+
+    def test_what_a_run_counts_on_the_way(self):
+        """The names are those that the check uses, and the numbers are the same."""
+        for name, (make, module) in histories.WORKLOADS.items():
+            with self.subTest(name=name):
+                story, tally = pretend_history(4, workload=name), histories.Recorder(self.folder / "tally.jsonl")
+                units = {}
+                for line in sorted((line for line in story.lines if line["what"] == "try"), key=lambda line: line["answered"] or 10 ** 18):
+                    unit = units.setdefault(line["unit"], types.SimpleNamespace(wants=line["wants"], module=module, first_server=None, went=None))
+                    went, error = histories.how_it_went(line["answer"])
+                    tally.count(unit, went, error, line["server"])
+                    unit.went = went
+                tally.close()
+                counts = story.found().counts
+                there = module.NEEDS.keys() - histories.NOT_COUNTED
+                self.assertGreater(len(there), 5)
+                for what in there | {histories.FROM_LATER}:
+                    # The check also knows about writes that nobody heard back from, if someone saw them.
+                    more = sum(counts[k] for k in ("units with no answer that someone saw",)) if what in ("units that happened", "links added", "changes to the structure", "walks") else 0
+                    self.assertTrue(counts[what] - 4 * more <= tally.tally[what] <= counts[what], f"{what}: {tally.tally[what]} on the way, and {counts[what]} in the check, with {more} seen")
+
+
+class PostgresRuns(unittest.TestCase):
+    """What a run at one of Postgres's levels has to have, with no Postgres."""
+
+    def test_when_a_level_is_as_it_should_be(self):
+        good, lost, broken = [], (NO_ORDER, "a lost update, where two writes took the same place", ""), (WRONG, "the run itself", "")
+        late, short = (NOT_IN_TIME, "a saved write is missing from what was read later", ""), (TOO_LITTLE, "the recording", "")
+        for level, problems, less, wanted in (("serializable", good, None, True), ("serializable", [lost], None, False), ("serializable", [short], None, False), ("read committed", good, None, False),
+                                              ("read committed", [lost], None, True), ("read committed", [lost, late], None, True), ("read committed", [late], None, False), ("read committed", [lost, broken], None, False),
+                                              ("read committed", [lost, short], None, False), *((level, problems, less, False) for less in history_postgres.LEAST for level, problems in (("serializable", good), ("read committed", [lost])))):
+            with self.subTest(level=level, problems=problems, less=less):
+                found = Found()
+                found.problems = problems
+                found.counts.update(history_postgres.LEAST)
+                if less:
+                    found.counts[less] -= 1
+                self.assertEqual(history_postgres.is_enough(level, found), wanted)
+
+    def test_when_a_transaction_is_sent_again(self):
+        """Only if Postgres gave up on it because of others, and not for ever."""
+        for codes, wanted, tries in ((["40001", "40P01", None], True, 3), ([None], True, 1), (["42P01"], RuntimeError, 1), (["40001"] * 99, False, 10)):
+            with self.subTest(codes=codes[:3]):
+                left, sent, someone, clock = iter(codes), [], history_postgres.Someone.__new__(history_postgres.Someone), PretendClock()
+
+                def ask(text):
+                    if text == "commit":
+                        sent.append(text)
+                        clock.sleep(1)
+                        if code := next(left):
+                            raise history_postgres.Refused({"C": code, "M": "no"})
+
+                someone.number, someone.level, someone.recorder, someone.connection = 1, "serializable", unittest.mock.Mock(), types.SimpleNamespace(ask=ask, changed=0)
+                with unittest.mock.patch.object(history_postgres, "time", clock):
+                    if wanted is RuntimeError:
+                        with self.assertRaises(RuntimeError):
+                            someone.insist({"make": 1, "members": [2]}, 10)
+                    else:
+                        self.assertEqual(someone.insist({"make": 1, "members": [2]}, 10), wanted)
+                self.assertEqual(len(sent), tries)
+
+    def test_the_last_reads_have_to_work(self):
+        """Everyone else is done, and Postgres refuses the last look at the names."""
+        for refused, wanted in ((False, 0), (True, 1)):
+            with self.subTest(refused=refused):
+                recorder = unittest.mock.Mock()
+
+                class Pretending:
+                    def __init__(self, *_):
+                        self.connection = unittest.mock.Mock()
+
+                    def insist(self, wants, _):
+                        return not (refused and "every_name" in wants.get("read", {}))
+
+                with unittest.mock.patch.object(history_postgres, "Connection"), unittest.mock.patch.object(history_postgres, "Someone", Pretending):
+                    history_postgres.record(None, "serializable", 0, 0, 1, recorder)
+                self.assertEqual((recorder.problem.call_count, recorder.finish.call_count), (wanted, 1))
+
+
+class Mistakes(unittest.TestCase):
+    """What counts as noticing a planted mistake. Nothing is built or run here."""
+
+    def test_only_its_own_complaint_will_do(self):
+        """Whatever the others have to say is no proof that this one was noticed."""
+        kinds = {kind for m in history_mistakes.MISTAKES for w in m.wanted for kind in (w if isinstance(w, str) else w[0],)} | {f"{TOO_LITTLE}: ends", f"{NO_ORDER}: write skew, where each missed what the other did", f"{WRONG}: the run itself"}
+        for m in history_mistakes.MISTAKES:
+            for kind in kinds:
+                for evidence in ("", '\n         it got {"code":"unique_clash"}'):
+                    is_its_own = kind in m.wanted or bool(evidence) and any(w[0] == kind for w in m.wanted if isinstance(w, tuple))
+                    said = f"lists, seed 7\nPROBLEM  {kind}. Here's why.{evidence}\nPROBLEM  {kind}, 7 more like it\n"
+                    with self.subTest(mistake=m.name, kind=kind, evidence=evidence):
+                        self.assertEqual(history_mistakes.is_noticed(m, 1, said) is not None, is_its_own)
+                        self.assertIsNone(history_mistakes.is_noticed(m, 0, said))
+
+    def test_a_complaint_that_it_cannot_cause(self):
+        """If readers only see too early, then no write that was answered can go."""
+        early, (seen_gone, _), (saved_gone, _) = history_mistakes.MISTAKES[0], history_mistakes.SEEN, history_mistakes.SAVED
+        self.assertIsNotNone(history_mistakes.is_noticed(early, 1, f"PROBLEM  {seen_gone}. So."))
+        self.assertIsNone(history_mistakes.is_noticed(early, 1, f"PROBLEM  {seen_gone}. So.\nPROBLEM  {saved_gone}. So."))
+
+    def test_the_kinds_are_those_that_the_check_has(self):
+        """A kind that nobody can say any more would look like a mistake that nobody noticed."""
+        folder = Path(histories.__file__).parent
+        code = "".join((folder / name).read_text() for name in ("history_order.py", "history_lists.py", "history_ledger.py"))
+        for m in history_mistakes.MISTAKES:
+            for kind in m.wanted:
+                verdict, _, words = (kind if isinstance(kind, str) else kind[0]).partition(": ")
+                self.assertIn(verdict, (NO_ORDER, NOT_IN_TIME, WRONG))
+                start, _, rest = words.partition(", in ")
+                gone = [w for w in ("a saved write", "something that was seen") if start.startswith(w + " is gone")]
+                self.assertTrue(f'"{start}"' in code or rest in history_ledger.ENDS_OF_ONE and start in code or gone and f"{gone[0]}'" in code, kind)
+
+    def test_the_code_is_there_once(self):
+        for m in history_mistakes.MISTAKES:
+            for file, old, new in m.edits:
+                with self.subTest(mistake=m.name):
+                    self.assertEqual((histories.WORKSPACE / file).read_text().count(old), 1)
+                    self.assertNotEqual(old, new)
+
+    def test_a_kept_server_belongs_to_its_source(self):
+        with tempfile.TemporaryDirectory(prefix="hemolith-hash-", dir=os.environ.get("CHECK_FOLDER")) as folder:
+            programs = history_mistakes.Programs.__new__(history_mistakes.Programs)
+            programs.blood, base, said = "blood 1", Path(folder), []
+            for change in (lambda: (base / "a.blood").write_text("one"), lambda: (base / "a.blood").write_text("two"), lambda: (base / "b.blood").write_text("one"),
+                           lambda: (base / "b.blood").rename(base / "c.blood"), lambda: (base / "package.lock").write_text("x"), lambda: setattr(programs, "blood", "blood 2")):
+                change()
+                said.append(programs.hash_of(base))
+                self.assertEqual(said[-1], programs.hash_of(base))
+            self.assertEqual(len(set(said)), len(said))
 
 
 class Model(unittest.TestCase):
