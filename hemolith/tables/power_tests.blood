@@ -6,8 +6,9 @@
 /// - The full check and the check of the files find nothing.
 /// - Sending every write again gives the first reply, or runs the write if it was lost. Then the day ends as it would have.
 ///
-/// The pretend disk has the same rules about flushes as the one in `hemolith/store/disk_tests.blood`, which only that package can use. If
-/// they change there, they have to change here too.
+/// The pretend disk has the same rules about what a flush saves and loses as the one in `hemolith/store/disk_tests.blood`, which only that
+/// package can use. If they change there, they have to change here too. One thing is different: here a flush counts when it begins, and
+/// there it counts when it ends.
 namespace hemolith.tables
 
 // The disk
@@ -143,8 +144,7 @@ priv fn save_writes(mut f: DiskFile, turn: u64, how: std.os.SyncMode) {
     let len = f.sizes[0].len
     for size in f.sizes { if size.turn <= turn { len = size.len } }
     // If a flush failed while the file grew, reads can still show the longer file. Flushing again doesn't make that true.
-    f.safe.truncate(len)
-    let sizes: Vec<Size> = [Size { turn, len: f.safe.len() }]
+    let sizes: Vec<Size> = [Size { turn, len: std.num.min(len, f.safe.len()) }]
     for size in f.sizes { if size.turn > turn { sizes.push(size) } }
     f.sizes = sizes
 }
@@ -1269,19 +1269,26 @@ test "power: no answer comes before what it depends on is safe" {
 
 // A tidy-up and a save at the same time
 
-/// Waits until this is so, for half a minute at most, and then until nobody writes or flushes any more.
-priv fn wait_until(is_so: () -> bool) -> bool needs { std.tasks.Tasks, Disk } {
-    let tries: u64 = 0
-    while !is_so() && tries < 30_000 {
+/// Waits until this is so. It looks 30,000 times, a millisecond or more apart.
+priv fn wait_until(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..30_000u64 {
+        if is_so() { return true }
         std.tasks.sleep(std.time.millis(1)) ?? {}
-        tries += 1
     }
-    let edges = std.u64.MAX
-    while Disk.done().edges != edges {
-        edges = Disk.done().edges
-        give_it_time()
+    false
+}
+
+/// How many pages a tidy-up writes before its first flush, with only [[some_people]] there.
+priv fn pages_to_tidy() -> u64 needs { std.sys.Fs } fails { Error, hemolith.run.ChangeError, Wrong } {
+    provide { DiskState, DiskFs, At(MORNING), Drawn(0) } {
+        make_it()?
+        let db = open("/db", small())?
+        defer db.close()
+        some_people(db)?
+        let written = db.stats().written
+        if !tidies(db) { fail wrong("a tidy-up with nothing going wrong failed") }
+        db.stats().written - written
     }
-    is_so()
 }
 
 priv fn tidies(db: Database) -> bool needs { std.sys.Fs } {
@@ -1317,7 +1324,7 @@ priv fn after_both(heard: Heard) needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
 
 /// A save flushes the data file, and a tidy-up writes its pages meanwhile. That flush fails, so the pages are lost. The tidy-up's own flush
 /// would look fine after that, because the disk only says once that it lost something.
-priv fn tidy_during_a_flush_that_fails(mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+priv fn tidy_during_a_flush_that_fails(pages: u64, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
     provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
         make_it()?
         let heard = Heard.TooOld
@@ -1335,12 +1342,12 @@ priv fn tidy_during_a_flush_that_fails(mix: u64) needs { std.sys.Fs, std.tasks.T
                 let save = fork { go_first(db, false, 0) }
                 Disk.wait_for_hold()
                 Disk.let_write_go()
-                is_ready = wait_until({ => db.stats().written > written })
+                is_ready = wait_until({ => db.stats().written == written + pages })
                 Disk.let_go()
                 heard = std.tasks.Task.join_ok(move save)
                 let _ = std.tasks.Task.join_ok(move tidy)
             }
-            if !is_ready { fail wrong("the tidy-up wrote nothing during the flush, so this showed nothing") }
+            if !is_ready { fail wrong("the tidy-up didn't write its $pages pages during the flush, so this showed nothing") }
             if !(heard is .MaybeSaved(_)) { fail wrong("the save's flush failed, and it heard $heard") }
         }
         Disk.cut(mix)
@@ -1368,6 +1375,7 @@ priv fn save_during_a_tidy_up(at: u64, mix: u64) -> bool needs { std.sys.Fs, std
                 // Once its record is safe, the save has to wait for that flush too.
                 let save = fork { go_first(db, false, 600_000) }
                 is_ready = wait_until({ => db.stats().pages > pages + 30 })
+                give_it_time()
                 Disk.set_trouble(Trouble { power: at })
                 Disk.let_go()
                 heard = std.tasks.Task.join_ok(move save)
@@ -1384,8 +1392,9 @@ priv fn save_during_a_tidy_up(at: u64, mix: u64) -> bool needs { std.sys.Fs, std
 
 test "power: a tidy-up doesn't trust its flush after somebody else's failed" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let pages = pages_to_tidy() catch { Wrong { why } => { say_wrong("before anything fails", why); 0 }, e => fail e }
         for mix in 0..16u64 {
-            tidy_during_a_flush_that_fails(mix) catch { Wrong { why } => say_wrong("mix $mix", why), e => fail e }
+            tidy_during_a_flush_that_fails(pages, mix) catch { Wrong { why } => say_wrong("mix $mix", why), e => fail e }
         }
     }
 }
