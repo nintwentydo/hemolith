@@ -200,3 +200,25 @@ test "wiped: nobody sees a save until the root knows about its log file" {
         assert flushes >= 2 && hold > flushes
     }
 }
+
+/// If the root named a save that only got as far as the log's memory, a power cut would make a healthy database refuse to open.
+test "wiped: closing only tells the root about saves that have been flushed" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        {
+            let db = open<Error>("/db", small(), long_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save_long(s, 1, 10)?
+            save_long(s, 2, 10)?
+            let _ = hand_in_long(s, 3, 10)?
+            s.store.tell_end()?
+            assert s.store.with_desk({ mut d => d.known.reached }) == 2
+            s.store.stop()
+        }
+        Drive.cut(0)
+        let db = open<Error>("/db", small(), long_again)?
+        db.close()
+    }
+}

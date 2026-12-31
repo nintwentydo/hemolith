@@ -18,6 +18,8 @@ priv struct Faults {
     priv read: u64 = 0,
     /// The read that goes wrong only stops halfway, without an error, as it does when a file has got shorter.
     priv read_stops: bool = false,
+    /// Asking how long a file is fails.
+    priv size: bool = false,
     /// Making a file shorter fails.
     priv truncate: bool = false,
     /// Every read, write and flush of the data file goes wrong from this many writes and flushes on.
@@ -83,6 +85,7 @@ priv shareable service Drive {
     /// Which file has this name.
     fn find(name: str) -> u64
     fn size(file: u64) -> u64
+    fn can_tell_size() -> bool
     fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError }
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError }
     fn truncate(file: u64, len: u64) fails { std.sys.IoError }
@@ -265,6 +268,7 @@ priv layer DriveState(): Drive {
     fn all_let_go() { std.sync.Shared.with_mutex(disk) { mut d => for f in mut d.files { f.locked = 0 } } }
     fn unlock(fd: u64) { std.sync.Shared.with_mutex(disk) { mut d => if d.files[fd % MOST_FILES].locked == fd { d.files[fd % MOST_FILES].locked = 0 } } }
     fn size(file: u64) -> u64 { std.sync.Shared.with_mutex(disk) { mut d => d.files[file].now.len() } }
+    fn can_tell_size() -> bool { std.sync.Shared.with_mutex(disk) { mut d => !d.faults.size } }
     fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
         let held = std.sync.Shared.with_mutex(disk) { mut d => let held = d.counts.reads + 1 == d.faults.hold_read; if held { d.faults.hold_read = 0 }; held }
         if held { begun.count_down(); gone.wait() }
@@ -397,7 +401,7 @@ priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Drive } {
     fn rename(from: str, to: str) fails { std.sys.IoError } { Drive.rename(from, to)? }
     fn make_dir_all(path: str) fails { std.sys.IoError } { let _ = path }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { let _ = how; if !Drive.lock(number_of(fd)) { fail std.sys.io(.WouldBlock, "lock") } }
-    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { Drive.size(slot_of(fd)) }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { if !Drive.can_tell_size() { fail broken("size") }; Drive.size(slot_of(fd)) }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { Drive.read_at(slot_of(fd), at, len, mut into)? }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { Drive.write_at(slot_of(fd), at, bytes)? }
     fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { Drive.truncate(slot_of(fd), len)? }
