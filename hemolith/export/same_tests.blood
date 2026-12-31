@@ -19,7 +19,7 @@ test "same: every part of a structure counts" {
     let before = structure_of(COUNTED)?
     assert what_differs(before, structure_of(COUNTED)?) is .None
     let changes: [(str, str)] = [
-        ("('s', 'm')", "('s', 'l')"), ("('s', 'm')", "('s', 'm', 'l')"), ("('s', 'm')", "('s', 'sm')"), ("name text", "name text optional"), ("note text", "note json"),
+        ("('s', 'm')", "('s', 'l')"), ("('s', 'm')", "('s', 'm', 'l')"), ("('s', 'm')", "('s', 'sm')"), ("name text", "name text optional"), ("decimal(2)", "float"),
         ("text optional default 'x'", "text optional"), ("text optional default 'x'", "text optional default 'X'"), ("Size default 's'", "Size default 'm'"), ("Size default 's'", "Size"),
         ("('a', 'b')", "('b', 'a')"), ("('a', 'b') default 'a'", "('a', 'b') default 'b'"), ("int default 1", "int default 2"), ("timestamp default now()", "timestamp"),
         ("decimal(2)", "decimal(3)"), ("named by name, ", ""), ("named by name", "named by n"), ("constraint one unique", "unique"), ("constraint one unique (name, n), ", ""), ("(name, n)", "(n, name)"),
