@@ -42,18 +42,27 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
     let s = Sending { deadline: ready.work.until, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some(), keep: may_keep }
     let answer = hemolith.wire.AnswerWriter.new()
     let ran = run_it(fd, mut c, move ready, mut s, mut answer, mut room, shared)
-    match move ran {
+    let failed: Option<hemolith.wire.Error> = match move ran {
         // What `run` says always counts for more than a reason to stop that `step` gave it. Only `run` knows
         // whether anything was saved.
-        .Err(e) => answer.finish_with_error(e),
+        .Err(e) => .Some(e),
         // The work is saved. From here on nothing can turn this into an error: not the time, not a stop, and not
         // a limit. `run` finishes its answer before it saves, so the last case is only for a `run` that didn't.
-        .Ok(_) => if !answer.has_ended() && (try answer.finish()) is .Err(_) { answer.finish_with_error(hemolith.wire.saved_without_answer()) },
+        .Ok(_) => if !answer.has_ended() && (try answer.finish()) is .Err(_) { .Some(hemolith.wire.saved_without_answer()) } else { .None },
     }
+    if failed is .Some(e) { answer.finish_with_error(e) }
     // The request itself has gone now. What's left of the answer goes out after this, so a slow reader doesn't keep others waiting.
-    // All of a long one was there for the last `step`, so there's room. If `run` has written more since then, it's too late to
-    // refuse it. Then it keeps its turn until it has gone, and only so many can do that.
-    if hold_answer(mut room, answer.memory(), shared) { give_back(mut room, shared) }
+    let fits = hold_answer(mut room, answer.memory(), shared)
+    if !fits && failed is .Some(e) {
+        // `step` had no room for the last rows, or something else went wrong before it counted them. Nobody can use them now, so
+        // only the error goes out.
+        answer.drop_rest()
+        answer.finish_with_error(e)
+        fits = hold_answer(mut room, answer.memory(), shared)
+    }
+    // All of a long answer that worked was there for the last `step`, so there's room. If `run` has written more since then, it's
+    // too late to refuse it. Then it keeps its turn until it has gone, and only so many can do that.
+    if fits { give_back(mut room, shared) }
     outcome.rows = answer.rows()
     let worked = answer.refusal().is_none()
     outcome.status = 200
@@ -129,12 +138,7 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
     }
     // The client may read this as slowly as it likes, so there has to be room for it before any of it goes out. `run` calls this once more
     // before it saves, and nothing can refuse the answer after that. What went out since the last call gives its room back here too.
-    if !hold_answer(mut room, a.memory(), shared) {
-        let why = no_room_for_answer(a.memory(), shared.settings)
-        a.drop_rest()
-        let _ = hold_answer(mut room, 0, shared)
-        return .Some(why)
-    }
+    if !hold_answer(mut room, a.memory(), shared) { return .Some(no_room_for_answer(a.memory(), shared.settings)) }
     // The ending waits for `run` to return, because the work can still fail.
     if s.held || a.has_ended() { return .None }
     if a.ready_len() < (if s.begun { shared.settings.piece_bytes } else { shared.settings.first_piece_bytes }) { return .None }

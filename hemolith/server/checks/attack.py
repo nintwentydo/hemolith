@@ -1383,7 +1383,7 @@ def fill_answers(server, ann):
     held = [ask_and_leave_unread(server, ann, f"pad 0 {LONG}") for _ in range(12)]
     until = time.monotonic() + 15
     while (took := server.held()["answers"]) <= 57 * MB or server.held()["running"]:
-        expect(time.monotonic() < until, f"12 long answers only took {took} bytes of the room")
+        expect(time.monotonic() < until, f"12 long answers took {took} bytes of the room, and {server.held()['running']} requests are still running")
         time.sleep(0.02)
     return held
 
@@ -1468,27 +1468,34 @@ def no_room_for_answers(server, ann):
     isn't finished never passes for one that is."""
     c = server.client(timeout=30)
     # Each sent row gives its room back, so a long answer only needs as much as one of its pieces.
-    s = connect(server.port, timeout=30)
-    send(s, post(ann, query("wide 3 7000000 1 5000", time_limit_ms=60_000)))
-    got = b""
-    while len(got) < 7_000_000:
-        got += s.recv(MB)
+    part_way = {}
+    for why, more in (("answers_busy", {}), ("too_many_rows", {"row_limit": 1})):
+        s = connect(server.port, timeout=30)
+        send(s, post(ann, query("wide 3 7000000 1 6000", time_limit_ms=60_000, **more)))
+        got = b""
+        while len(got) < 7_000_000:
+            piece = s.recv(MB)
+            expect(piece, f"it closed after {len(got)} bytes, which end with {got[-300:]!r}")
+            got += piece
+        part_way[why] = s, got
     time.sleep(0.5)
     held = server.held()
-    expect(held["answers"] == 0 and held["running"] == 1, f"between two rows, it holds {held}")
+    expect(held["answers"] == 0 and held["running"] == 2, f"between two rows, they hold {held}")
     again = query("pad 1 1000000", write_id=v7())
     first = c.send(again)
     expect(first[0] == 200, f"a write with an ID got {first[0]}")
     waiting = fill_answers(server, ann)
     total = int(c.value("total"))
-    # The next row has no room. Its answer has begun, so it can only be cut short.
-    rest, end = read_all(s)
-    got += rest
-    s.close()
-    expect(end == "closed" and not got.endswith(b"0\r\n\r\n"), f"an answer without room ended as if it were whole, {end}")
-    body, _ = read_chunks(got.partition(b"\r\n\r\n")[2] + b"0\r\n\r\n")
-    answer = json.loads(body)
-    expect(answer["error"]["code"] == "answers_busy" and "complete" not in answer and len(answer["rows"]) == 1, f"it had {len(answer['rows'])} rows, and ended with {body[-300:]!r}")
+    # The next row has no room. Its answer has begun, so it can only be cut short. If something else is wrong with that row, that's the error,
+    # and the row still doesn't go out. Nobody has read this yet, and both have ended all the same.
+    for why, (s, got) in part_way.items():
+        rest, end = read_all(s)
+        got += rest
+        s.close()
+        expect(end == "closed" and not got.endswith(b"0\r\n\r\n"), f"an answer without room ended as if it were whole, {end}")
+        body, _ = read_chunks(got.partition(b"\r\n\r\n")[2] + b"0\r\n\r\n")
+        answer = json.loads(body)
+        expect(answer["error"]["code"] == why and "complete" not in answer and len(answer["rows"]) == 1, f"{why}: it had {len(answer['rows'])} rows, and ended with {body[-300:]!r}")
     # One that hasn't sent anything gets an ordinary refusal.
     for text in (f"pad 1 {LONG}", "wide 1 7000000 1 0"):
         status, body = c.send(query(text))
