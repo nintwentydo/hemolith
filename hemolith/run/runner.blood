@@ -24,6 +24,8 @@ priv struct Runner {
     priv key_width: u64,
     /// The totals of every group, one group after the other.
     priv adders: Vec<Adder>,
+    /// How many rows each group has, if that's all that's wanted of them. Then there are no `adders`. See `tally.blood`.
+    priv counts: Vec<u64>,
     priv first_total: u32,
     priv total_width: u64,
     /// The group being read.
@@ -37,6 +39,8 @@ priv struct Runner {
     /// The bytes that stand for some cells in a set.
     priv identity: Vec<u8>,
     priv routes: RouteBatch,
+    /// Whether anything in the request asks what's between the two ends of a route.
+    priv reads_steps: bool,
     /// The statement's own loop, if it goes through routes.
     priv route_loop: u32,
     /// Why it was refused. Every function passes back a [[Stop]], and this is what it means.
@@ -102,6 +106,8 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         keys: new_held(GROUP_KEYS),
         key_width: 0,
         adders: [],
+        counts: [],
+        reads_steps: r.reads_steps,
         first_total: 0,
         total_width: 0,
         group: 0,

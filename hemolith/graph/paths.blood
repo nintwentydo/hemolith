@@ -34,54 +34,95 @@ priv fn start_paths(mut p: Paths, mut kit: Kit, plan: Plan) needs { Links } fail
     keep_links(mut kit.batch, 0)
     clear_used(mut kit.used)
     start_route(mut kit.route, plan.anchor, plan.from_end, mut kit.meter)?
-    open_frame(mut p, mut kit, plan.anchor, plan.way)?
+    open_frame(mut p, mut kit, plan.anchor, plan.way, FIRST_ROOM)?
 }
 
 /// Opens a row and reads its first few links.
-priv fn open_frame(mut p: Paths, mut kit: Kit, row: u64, way: Way) needs { Links } fails { Stop } {
+priv fn open_frame(mut p: Paths, mut kit: Kit, row: u64, way: Way, room: u64) needs { Links } fails { Stop } {
     spend(mut kit.meter, 1)?
     make_room(mut kit.meter, mut p.frames, 1)?
     let from = kit.batch.links.len()
-    let more = read_links(mut kit, row, way, .None, FIRST_ROOM)?
-    p.frames.push(Frame { from, next: from, room: FIRST_ROOM, more })
+    let more = read_links(mut kit, row, way, .None, room)?
+    p.frames.push(Frame { from, next: from, room, more })
 }
 
 /// Finds the next route. Returns false when there are no more from this anchor.
 priv fn next_path(mut p: Paths, mut kit: Kit, plan: Plan) -> bool needs { Links } fails { Stop } {
-    if p.answered {
-        pop_step(mut kit.route)
-        p.answered = false
-    }
+    take_back(mut p, mut kit)
     while p.frames.len() > 0 {
         keep_going(mut kit)?
         let depth = p.frames.len()
-        let frame = p.frames[depth - 1]
-        if frame.next < kit.batch.links.len() {
-            p.frames[depth - 1].next = frame.next + 1
-            let link = kit.batch.links[frame.next]
-            let row = kit.batch.rows[frame.next]
-            if is_used(kit.used, link, mut kit.meter)? { continue }
-            push_step(mut kit.route, link, row, mut kit.meter)?
-            if depth == p.steps {
-                p.answered = true
-                kit.found = Found { near: plan.anchor, far: row, hops: p.steps, cost: .None, has_route: true }
-                return true
-            }
-            push_used(mut kit.used, link, mut kit.meter)?
-            open_frame(mut p, mut kit, row, plan.way)?
-        } else if frame.more {
-            let last = kit.batch.links[frame.next - 1]
-            let row = last_row(kit.route)
-            keep_links(mut kit.batch, frame.from)
-            let room = std.num.min(frame.room * 4, MOST_ROOM)
-            let more = read_links(mut kit, row, plan.way, .Some(last), room)?
-            p.frames[depth - 1] = Frame { from: frame.from, next: frame.from, room, more }
-        } else {
-            keep_links(mut kit.batch, frame.from)
-            p.frames.truncate(depth - 1)
-            pop_step(mut kit.route)
-            pop_used(mut kit.used, mut kit.meter)?
+        let next = p.frames[depth - 1].next
+        if depth < p.steps || next >= kit.batch.links.len() {
+            move_on(mut p, mut kit, plan, FIRST_ROOM)?
+            continue
         }
+        p.frames[depth - 1].next = next + 1
+        let link = kit.batch.links[next]
+        let row = kit.batch.rows[next]
+        if is_used(kit.used, link, mut kit.meter)? { continue }
+        push_step(mut kit.route, link, row, mut kit.meter)?
+        p.answered = true
+        kit.found = Found { near: plan.anchor, far: row, hops: p.steps, cost: .None, has_route: true }
+        return true
     }
     false
+}
+
+/// Finds the next routes that are the same but for the last step, and adds the row that each one leads to. Returns how many there are, which
+/// is 0 when there are no more from this anchor. They come in the order that [[next_path]] would give them in.
+priv fn next_last_steps(mut p: Paths, mut kit: Kit, plan: Plan, most: u64, mut far: Vec<u64>) -> u64 needs { Links } fails { Stop } {
+    take_back(mut p, mut kit)
+    while p.frames.len() > 0 {
+        keep_going(mut kit)?
+        let depth = p.frames.len()
+        let next = p.frames[depth - 1].next
+        if depth < p.steps || next >= kit.batch.links.len() {
+            // Every link of the last row gives a route, so nothing is read for nothing.
+            move_on(mut p, mut kit, plan, std.num.clamp(most, FIRST_ROOM, MOST_ROOM))?
+            continue
+        }
+        let end = next + std.num.min(most, kit.batch.links.len() - next)
+        p.frames[depth - 1].next = end
+        let before = far.len()
+        for i in next..end { if !is_used(kit.used, kit.batch.links[i], mut kit.meter)? { far.push(kit.batch.rows[i]) } }
+        if far.len() > before { return far.len() - before }
+    }
+    0
+}
+
+/// Takes the last answer's final step off the route.
+@inline
+priv fn take_back(mut p: Paths, mut kit: Kit) {
+    if !p.answered { return }
+    pop_step(mut kit.route)
+    p.answered = false
+}
+
+/// Goes one step deeper, reads more links of the row it's at, or goes back a step if that has none left. `last_room` is how many links to read
+/// first from a row that only needs one more step.
+priv fn move_on(mut p: Paths, mut kit: Kit, plan: Plan, last_room: u64) needs { Links } fails { Stop } {
+    let depth = p.frames.len()
+    let frame = p.frames[depth - 1]
+    if frame.next < kit.batch.links.len() {
+        p.frames[depth - 1].next = frame.next + 1
+        let link = kit.batch.links[frame.next]
+        let row = kit.batch.rows[frame.next]
+        if is_used(kit.used, link, mut kit.meter)? { return }
+        push_step(mut kit.route, link, row, mut kit.meter)?
+        push_used(mut kit.used, link, mut kit.meter)?
+        open_frame(mut p, mut kit, row, plan.way, if depth + 1 == p.steps { last_room } else { FIRST_ROOM })?
+    } else if frame.more {
+        let last = kit.batch.links[frame.next - 1]
+        let row = last_row(kit.route)
+        keep_links(mut kit.batch, frame.from)
+        let room = std.num.min(frame.room * 4, MOST_ROOM)
+        let more = read_links(mut kit, row, plan.way, .Some(last), room)?
+        p.frames[depth - 1] = Frame { from: frame.from, next: frame.from, room, more }
+    } else {
+        keep_links(mut kit.batch, frame.from)
+        p.frames.truncate(depth - 1)
+        pop_step(mut kit.route)
+        pop_used(mut kit.used, mut kit.meter)?
+    }
 }

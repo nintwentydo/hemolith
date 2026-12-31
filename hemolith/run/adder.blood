@@ -87,6 +87,7 @@ priv fn finish_adder(a: Adder) -> hemolith.value.Value fails { NoTotal } {
 
 /// A total of the group being read.
 priv fn total_answer(p: Plan, mut r: Runner, t: u32, at: hemolith.query.Span) -> Cell fails { Stop } {
+    if !r.counts.is_empty() { return .Int(r.counts[r.group].to_i64()) }
     let number = r.group * r.total_width + (t - r.first_total).to_u64()
     let found = try finish_adder(r.adders[number])
     let places = p.totals[t.to_u64()].places
@@ -142,4 +143,5 @@ priv fn drop_adders(mut r: Runner) {
     for i in 0..r.adders.len() { held += adder_weight(r.adders[i]) }
     let_go(mut r, held)
     r.adders.clear()
+    r.counts.clear()
 }

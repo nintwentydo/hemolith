@@ -258,6 +258,8 @@ priv struct ReadStep {
     priv stops_early: bool,
     /// Whether a row can be left out before all its columns are worked out. See [[rank]].
     priv lazy: bool,
+    /// Whether that can come before `having`, because that can't refuse the request.
+    priv late_having: bool,
 }
 
 priv struct InsertStep {

@@ -94,6 +94,50 @@ test "pinning a bigger graph gives the matching part of the whole answer" (seed:
     }
 }
 
+test "many answers at a time are the same ones in the same order" (seed: u64) {
+    for two_way in [false, true] {
+        let links = random_graph(seed, two_way)
+        let source = SortedLinks.new(links, two_way)
+        let rows = rows_of(links)
+        let d = Dice { state: seed + 99 }
+        for ask in [Ask.Paths { steps: 1 }, .Paths { steps: 2 }, .Paths { steps: 3 }, .Reachable, .Shortest, .Cheapest] {
+            for pins in 0..4u64 {
+                let starts: Pin = if pins % 2 == 0 { .Any } else { .Rows(some_rows(mut d, rows)) }
+                let ends: Pin = if pins < 2 { .Any } else { .Rows(some_rows(mut d, rows)) }
+                let one_by_one: Vec<(u64, u64, u64)> = []
+                let first = Walk.new(ask, starts.clone(), ends.clone(), PLENTY)?
+                provide { Links.Sorted(source) } { while first.next()? { if first.answer() is .Some(a) { one_by_one.push((a.start, a.end, a.hops)) } } }
+                for (most, room) in [(1u64, 2u64), (3, 1), (50, 5), (std.u64.MAX, MOST_ROOM)] {
+                    let walk = Walk.new(ask, starts.clone(), ends.clone(), PLENTY)?
+                    walk.kit.most_room = room
+                    let found = EndPoints.new()
+                    provide { Links.Sorted(source) } {
+                        while true {
+                            let before = found.hops.len()
+                            // Asking for one now and then in between changes nothing.
+                            if roll(mut d, 4) == 0 {
+                                if !walk.next()? { break }
+                                let .Some(a) = walk.answer() else { break }
+                                found.starts.push(a.start)
+                                found.ends.push(a.end)
+                                found.hops.push(a.hops)
+                                continue
+                            }
+                            if !walk.next_ends(most, mut found)? { break }
+                            assert found.hops.len() > before && found.hops.len() - before <= most
+                            assert walk.answer() is .None
+                        }
+                    }
+                    assert found.hops.len() == one_by_one.len() && found.starts.len() == one_by_one.len() && found.ends.len() == one_by_one.len()
+                    for i in 0..one_by_one.len() {
+                        assert (found.starts[i], found.ends[i], found.hops[i]) == one_by_one[i]
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One row half the time, and up to 12 otherwise.
 priv fn some_rows(mut d: Dice, rows: [u64]) -> Vec<u64> {
     let count = if roll(mut d, 2) == 0 { 1 } else { 1 + roll(mut d, 12) }
