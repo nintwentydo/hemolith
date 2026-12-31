@@ -1,8 +1,10 @@
 // One request, from its text to its answer.
 namespace hemolith.engine
 
-/// How many times a request starts again because the structure keeps changing.
-priv const MOST_STARTS: u64 = 5
+/// How long a request waits before it starts again, because the structure changed as it began. This doubles each time, up to the longest, so
+/// that a busy moment doesn't bring everyone back at once.
+priv const FIRST_WAIT: u64 = MS
+priv const LONGEST_WAIT: u64 = 64 * MS
 
 /// A request that's been read, and everything that goes with it.
 struct Asked {
@@ -34,8 +36,8 @@ enum Try { Answered, StartAgain(hemolith.wire.Error) }
 ///   tables from. So does every request with a moment newer than that list.
 /// - **What's kept belongs to one [[Opened]], and goes before its database closes.** After a disk fails, the same database is opened
 ///   again as another `Opened`, while requests may still be using the old one.
-/// - **There are only so many sessions:** `sessions` in the store's options. The program sets it to the most requests that run at once,
-///   and 8 more, which the keepers need. `work.place` is a number that no other running request has.
+/// - **There are only so many sessions:** `sessions` in the store's options. The program sets it to the most requests that run at once
+///   for one database, and 8 more, which the keepers need. `work.place` is a number that no other running request has.
 priv fn answer_request(o: Opened, options: Options, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
                        send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
@@ -81,9 +83,8 @@ priv fn has_structure(r: hemolith.query.Request) -> bool {
 priv fn try_until_done(o: Opened, mut s: hemolith.tables.Session, asked: Asked, mut known: hemolith.run.Structure, mut answer: hemolith.wire.AnswerWriter,
                        send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
-    let starts: u64 = 0
+    let wait = FIRST_WAIT
     loop {
-        starts += 1
         let went = {
             let m = s.start() catch { e => fail not_begun(e) }
             defer m.close()
@@ -95,8 +96,12 @@ priv fn try_until_done(o: Opened, mut s: hemolith.tables.Session, asked: Asked, 
                 if asked.restructures { learn_now(o, mut s) }
                 return
             },
-            // A moment never gets a newer structure, so this needs a new one.
-            .StartAgain(e) => if starts >= MOST_STARTS { fail e },
+            // A moment never gets a newer structure, so this needs a new one. It goes on until there's no time for another start.
+            .StartAgain(e) => {
+                if asked.work.until.saturating_sub(std.sys.Clock.now()) <= wait { fail e }
+                std.sys.Clock.sleep(std.time.nanos(wait))
+                wait = std.num.min(wait * 2, LONGEST_WAIT)
+            },
         }
     }
 }

@@ -19,8 +19,9 @@ pub struct Settings {
     /// Whoever starts the server knows how many databases there are. See `get_ready`.
     pub other_files: u64 = 256
     /// Requests running at once. Others wait up to `turn_wait_ms`. One database can have about three quarters of them, so that a
-    /// disk that hangs can't stop the other databases. See `turns.blood`.
-    pub running: u64 = 64
+    /// disk that hangs can't stop the other databases. See `turns.blood`. With 86 that's 65, so 64 clients that all write to one database
+    /// still share each flush.
+    pub running: u64 = 86
     pub turn_wait_ms: u64 = 1_000
     /// The request line and headers.
     pub max_head_bytes: u64 = 16_384

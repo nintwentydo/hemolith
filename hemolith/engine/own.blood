@@ -146,6 +146,13 @@ fn Own.upkeep(o: Own) needs { std.sys.Fs } fails { Error } {
     s.upkeep() catch { e => fail own_error(e) }
 }
 
+/// Closes it, and says whether that went as it should. See [[hemolith.store.Store.tell_end]].
+fn Own.close_and_tell(move o: Own) -> bool needs { std.sys.Fs } {
+    let is_told = o.store.tell_end()
+    o.close()
+    is_told
+}
+
 fn Own.close(move o: Own) needs { std.sys.Fs } {
     let Own { store } = move o
     store.close()
