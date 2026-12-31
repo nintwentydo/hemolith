@@ -419,6 +419,18 @@ func (w *Worker) updateOrder(ctx context.Context, mixed bool) (string, error) {
 	return "", nil
 }
 
+// toDelete is how many orders a workload may still delete, and how many it had. Both are 0 for one that deletes nothing.
+func (w *Work) toDelete(workload string) (left, all int64) {
+	switch workload {
+	case "delete_order":
+		all, left = w.orders, w.orders-w.nextDelete.Load()
+	case "mixed": // the other half is for updates
+		all = int64(len(w.mixedOrders) - len(w.mixedOrders)/2)
+		left = all - w.nextGone.Load()
+	}
+	return max(0, left), all
+}
+
 func (w *Worker) deleteOrder(ctx context.Context, mixed bool) (string, error) {
 	var id int64
 	if mixed {

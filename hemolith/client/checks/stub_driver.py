@@ -212,7 +212,7 @@ class Stub:
                 try:
                     return client.manage(**asked), tries
                 except Refused as e:
-                    last, retry, after = Ended("refused", e.code, e.message, tries), e.status in (408, 503) and e.code in typed.SOON, (e.retry_after or 0) * 1000
+                    last, retry, after = Ended("refused", e.code, e.message, tries), e.status == 408 or e.status == 503 and e.retry_after is not None, (e.retry_after or 0) * 1000
                     retry = retry and (is_list or self.mistake != "change_gives_up")
                 except NotRun as e:
                     last, retry = Ended("no_answer", e.code, "The change didn't happen. No answer came.", tries), True

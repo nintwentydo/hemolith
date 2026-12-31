@@ -128,7 +128,7 @@ priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [
     k.count += 1
     hold_other(mut r, k.stride * std.mem.size_of<Cell>())?
     if order.is_empty() || k.most == std.u64.MAX { return }
-    let is_soon = may_take_extra(r) && k.count >= k.most.saturating_add(std.num.max(k.most / 2, FEWEST_NEW))
+    let is_soon = may_take_read_extra(r) && k.count >= k.most.saturating_add(std.num.max(k.most / 2, FEWEST_NEW))
     if is_soon { take_extra(mut r) }
     if is_soon || k.count >= k.most.saturating_mul(2).saturating_add(FIRST_ROWS) { drop_worst(mut k, p, mut r, order, place, from)? }
     // From here on, a row has to be better than one of these.

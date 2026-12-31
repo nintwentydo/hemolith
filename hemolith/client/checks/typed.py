@@ -730,8 +730,6 @@ GIVES = {
 WIRE = Path(__file__).resolve().parents[2] / "wire" / "README.md"
 # The page has a table of every code. Any other one could be anything, even a password that was sent back.
 CODES = set(re.findall(r"^\| [45]\d\d \| `([a-z0-9_]+)` \|", WIRE.read_text(), re.M))
-# These go away by themselves.
-SOON = set(re.findall(r"^\| [45]\d\d \| `([a-z0-9_]+)` \|.*\| soon \|$", WIRE.read_text(), re.M))
 # With these, sending it again tells nothing, so nobody knows. The page marks them "look first".
 LOOK_FIRST = set(re.findall(r"^\| [45]\d\d \| `([a-z0-9_]+)` \|.*\| look first \|$", WIRE.read_text(), re.M))
 

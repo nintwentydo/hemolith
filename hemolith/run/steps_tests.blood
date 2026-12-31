@@ -37,6 +37,19 @@ test "a request says how it will find its rows" {
             // Missing notes come last either way, and the index only has them last going forwards.
             ("select note from Purchase order by note desc limit 3", "Read Purchase: every row.\n  Sort, and keep the first 3 rows.\n"),
             ("select note from Purchase order by note limit 3 offset 2", "Read Purchase: every row, in order, from the index on (note).\n  Stop after 5 rows.\n  Skip the first 2 rows.\n"),
+            // In order of ID, which no index has. Nothing after it can change the order.
+            ("select name from Customer order by id limit 10", "Read Customer: every row, in order of ID.\n  Stop after 10 rows.\n"),
+            ("select id, name from Customer where id > $$id and id <= $$id order by id desc, name limit 2 offset 1", "Read Customer: the rows with id > $$id and id <= $$id, in order of ID, read backwards.\n  Keep the ones where id > $$id.\n  Keep the ones where id <= $$id.\n  Stop after 3 rows.\n  Skip the first 1 row.\n"),
+            ("select name from Customer where $$id <= id and name = 'a' order by id limit 2", "Read Customer: the rows with id >= $$id, in order of ID.\n  Keep the ones where $$id <= id.\n  Keep the ones where name = 'a'.\n  Stop after 2 rows.\n"),
+            ("select count(sold) as n, list(count from Line order by id limit 2) as l from Item", "Read Item: every row.\n  For each, read Line: the rows whose item points here.\n  Once, read Line: every row, in order of ID.\n    Keep the first 2 rows.\n"),
+            // Every row is wanted, or something after the ID could refuse the request, or an index has fewer rows to look at.
+            ("select name from Customer order by id", "Read Customer: every row.\n  Sort.\n"),
+            ("select label from Item order by id, 1 / price limit 2", "Read Item: every row.\n  Sort, and keep the first 2 rows.\n"),
+            ("select 1 / $$n as x from Customer order by id limit 2", "Read Customer: every row.\n  Sort, and keep the first 2 rows.\n"),
+            ("select name from Customer where id > $$id and 1 / $$n > 0 order by id limit 2", "Read Customer: every row.\n  Keep the ones where id > $$id.\n  Keep the ones where 1 / $$n > 0.\n  Sort, and keep the first 2 rows.\n"),
+            ("select placed from Purchase where state = 'open' order by id limit 2", "Read Purchase: the rows with state = 'open', from the index on (state, placed).\n  Keep the ones where state = 'open'.\n  Sort, and keep the first 2 rows.\n"),
+            ("select name from Customer where id = $$id order by id limit 2", "Read Customer: the row with ID $$id.\n  Keep the ones where id = $$id.\n  Sort, and keep the first 2 rows.\n"),
+            ("select name from Customer order by name, id limit 2", "Read Customer: every row.\n  Sort, and keep the first 2 rows.\n"),
             ("select count from Line where item = $$id", "Read Line: the rows with item = $$id, from that reference's links.\n  Keep the ones where item = $$id.\n"),
             ("select name, count(purchases where placed > 5) as n from Customer", "Read Customer: every row.\n  For each, read Purchase: the rows with customer = purchases and placed > 5, from the index on (customer, placed).\n    Keep the ones where placed > 5.\n"),
             // Dividing can fail, so a row can't be skipped before it.

@@ -99,6 +99,40 @@ fn read_find(m: Here, plan: Plan, mut d: Desk, table: u32, ids: [std.Uuid], mut 
     }
 }
 
+/// Goes along the tree of IDs, and gets each row by its number, the way [[read_find]] does for one.
+fn read_in_order(m: Here, plan: Plan, mut d: Desk, table: u32, ids: hemolith.run.IdRange, backwards: bool, mut batch: hemolith.run.RowBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let t = need_table(plan, table)?
+    let from = id_key(ids.from)
+    let end = id_key(ids.to ?? std.Uuid.nil())
+    let to: Option<[u8]> = if ids.to.is_some() { .Some(end) } else { .None }
+    if ids.to is .Some(last) { if !(ids.from < last) { return false } }
+    let way: hemolith.pages.Direction = if backwards { .Backwards } else { .Forwards }
+    let is_first = true
+    let more = d.trees.first_part(m, ids_tree(table), ids_spot(t), from, to, way, std.num.min(A_FEW, batch.room().saturating_add(1)))?
+    while true {
+        for i in 0..d.trees.part.len() {
+            // Before asking for room, because the next batch starts after the last row and would jump over some damage.
+            let .Some((id, number)) = id_entry(d.trees.part.key(i), d.trees.part.value(i)) else { fail fault("damaged_entry", ids_tree(table)) }
+            if !is_first && !batch.has_room() { return true }
+            if !add_row(m, mut d, rows_tree(table), rows_spot(t), number, mut batch)? { fail damaged_row(number) }
+            if batch.id(batch.len() - 1) != id { fail damaged_row(number) }
+            is_first = false
+        }
+        if !more { return false }
+        more = d.trees.next_part(m, ids_tree(table), ids_spot(t), from, to, way, batch.room().saturating_add(1))?
+    }
+    false
+}
+
+/// An ID and the number of its row. `.None` if that's not what this entry has.
+@inline
+priv fn id_entry(key: [u8], value: hemolith.pages.Value) -> Option<(std.Uuid, u64)> {
+    let .Short { bytes } = value else { return .None }
+    if key.len() != 16 { return .None }
+    let number = number_in(bytes)?
+    .Some((id_at(key, 0), number))
+}
+
 /// The number of the row with this ID, if it's there.
 fn find_number(m: Here, mut d: Desk, t: u64, table: u32, id: std.Uuid) -> Option<u64> needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let key = id_key(id)

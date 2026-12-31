@@ -95,6 +95,8 @@ def http(status, body, kind="application/json", *more):
 def refusal(status, code, *more, settled=False, maybe_done=False):
     """A refusal like the server's own. Without the marks, it says that this try changed nothing."""
     marks = {k: v for k, v in (("settled", settled), ("maybe_done", maybe_done)) if v is not None}
+    if status == 503 and not maybe_done and not more:
+        more = ["Retry-After: 0"]     # The server's own 503 has this if the same request may work soon.
     return http(status, json.dumps({"error": {"code": code, "message": f"The proxy made up this {code}.", **marks}}), "application/json", *more)
 
 

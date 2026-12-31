@@ -30,13 +30,16 @@ priv fn turns_person(i: u64) -> str { crowd_id(PLACES + 1 + i) }
 priv struct Went { priv said: str, priv paid: u64, priv took_extra: bool, priv again: Option<Allowed> }
 
 /// Runs a request that only reads, once.
-priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> Went needs { std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> Went needs { std.sys.Clock, std.sys.Random } fails { Error } { went_with(store, watch, text, .Every, allowed, limits)? }
+
+priv fn went_with(store: MemoryStore, watch: TablesWatch, text: str, extras: Extras, allowed: Allowed, limits: Limits) -> Went needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
     let known = Structure.unknown()
     provide { Tables.InMemory(store), WatchedTables(watch) } {
         Rows.structure(mut known) catch { e => fail storage_error(e) }
         let ready = check(request, text, known, Params.new(), 0, anything)?
         ready.allowed = allowed
+        hold_to(mut ready, extras)
         let r = new_runner(ready, limits, .None)?
         let said = match (try run_reads(ready, mut r, limits)) {
             .Ok(answer) => answer_text(answer),
@@ -592,17 +595,17 @@ test "shortcuts: a quick look goes on if it leads to few rows, and makes way if 
 /// Whether every limit that's enough without extra shortcuts is enough with them, and gives the same. It tries those around the least that's enough,
 /// and many between nothing and twice as much. Gives how often a run with them fell short, and the request started over.
 priv fn compare_limits(store: MemoryStore, watch: TablesWatch, text: str, most: u64, code: str, limits: u64 -> Limits) -> u64 needs { std.sys.Clock, std.sys.Random } fails { Error } {
-    let whole = going(store, watch, text, .Carefully, PLENTY).0
+    let whole = going(store, watch, text, .WithoutExtras, PLENTY).0
     let (low, high) = (0u64, most)
     while high - low > 1 {
         let middle = (low + high) / 2
-        if going(store, watch, text, .Carefully, limits(middle)).0 == code { low = middle } else { high = middle }
+        if going(store, watch, text, .WithoutExtras, limits(middle)).0 == code { low = middle } else { high = middle }
     }
     let tried: Vec<u64> = [high.saturating_sub(30) + i for i in 0..60u64]
     for i in 0..120u64 { tried.push(high * i / 60) }
     let saved: u64 = 0
     for n in tried {
-        let (before, now) = (going(store, watch, text, .Carefully, limits(n)).0, going(store, watch, text, .Both, limits(n)).0)
+        let (before, now) = (going(store, watch, text, .WithoutExtras, limits(n)).0, going(store, watch, text, .Both, limits(n)).0)
         if before != code && now != before { dbg("$text with $n: $now, not $before") }
         assert before == code || now == before
         assert now == whole || now == code

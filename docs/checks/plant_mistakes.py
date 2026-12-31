@@ -204,9 +204,11 @@ def fact_pages():
     http = "# Limits\n\n## Limits\n\n" + LIMITS + row(*["---"] * 3) + limit_rows()
 
     inside = {entry.code for entry in refusals.read(refusals.CODES.read_text()) if "never" in entry.options}
-    codes = sorted(set(facts.codes()) - inside - {"check_failed", "too_busy", "too_deep"})
-    errors = "# Codes\n\n" + row("Code", "What happened") + row("---", "---") + row("`check_failed`", "x") + row("`too_busy`, `too_deep`", "x")
+    busy = facts.server_readme().codes_in_source()[2] - facts.SOON_ELSEWHERE
+    codes = sorted(set(facts.codes()) - inside - busy - {"check_failed", "too_long", "too_deep"})
+    errors = "# Codes\n\n" + row("Code", "What happened") + row("---", "---") + row("`check_failed`", "x") + row("`too_long`, `too_deep`", "x")
     errors += "".join(row(f"`{code}`", "x") for code in codes)
+    errors += "\n## Busy\n\n" + row("Code", "What happened") + row("---", "---") + "".join(row(f"`{code}`", "x") for code in sorted(busy))
 
     words = facts.word_lists()
     page = "# Words and more\n\n<!-- list: reserved-words -->\nNot these: " + ", ".join(f"`{w}`" for w in words["reserved-words"]) + ".\n\n<!-- list: types -->\n"
@@ -245,7 +247,9 @@ FACTS = [
     ("a constant left out of the limits", "http.md", "| x | 10,000 | `hemolith.wire.MAX_PARAMETERS` |\n", "", r"the limits leave out hemolith.wire.MAX_PARAMETERS", LIMITS),
     ("a table of limits with no rows", "http.md", limit_rows(), "", r"this table has no rows", LIMITS),
     ("a code left out", "errors.md", "| `check_failed` | x |\n", "", r"leave out check_failed", "# Codes"),
-    ("a code left out of a shared cell", "errors.md", "`too_busy`, `too_deep`", "`too_deep`", r"leave out too_busy", "# Codes"),
+    ("a code left out of a shared cell", "errors.md", "`too_long`, `too_deep`", "`too_deep`", r"leave out too_long", "# Codes"),
+    ("a broken disk under Busy", "errors.md", "| `cache_busy` | x |", "| `cache_busy`, `disk_error` | x |", r"disk_error is under Busy, and the source never says that it's worth another try"),
+    ("a busy code under another heading", "errors.md", "| `cache_busy` | x |\n", "\n## Broken\n\n| Code | x |\n| --- | --- |\n| `cache_busy` | x |\n", r"cache_busy is worth another try in the source, and it isn't under Busy", "# Codes"),
     ("a code that doesn't exist", "errors.md", "| `check_failed` | x |", "| `check_failed`, `check_broken` | x |", r"nothing in the source has the code check_broken"),
     ("a code that's never sent", "errors.md", "| `check_failed` | x |", "| `check_failed`, `too_many_sessions` | x |", r"too_many_sessions never reaches a client"),
     ("a code with no backticks", "errors.md", "| `check_failed` | x |", "| check_failed | x |", r"this should be codes in backticks"),

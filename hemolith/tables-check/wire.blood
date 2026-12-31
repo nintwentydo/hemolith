@@ -99,7 +99,11 @@ priv struct Look {
 }
 
 @derive(std.Json)
-priv struct LookTable { table: u32, get: Vec<u64>, find: Vec<str> }
+priv struct LookTable { table: u32, get: Vec<u64>, find: Vec<str>, stretches: Vec<Stretch> }
+
+/// A stretch of IDs, to read in order. With no `from` it's from the start.
+@derive(std.Json)
+priv struct Stretch { from: Option<str>, to: Option<str>, backwards: bool }
 
 @derive(std.Json)
 priv struct LookRange { index: u32, backwards: bool, from: Option<Edge>, to: Option<Edge> }
@@ -182,7 +186,10 @@ priv struct Seen {
 }
 
 @derive(std.Json)
-priv struct SeenTable { rows: Vec<SeenRow>, get: Vec<Option<SeenRow>>, find: Vec<Option<SeenRow>>, numbers: Vec<Option<u64>>, highest: Option<u64> }
+priv struct SeenTable { rows: Vec<SeenRow>, get: Vec<Option<SeenRow>>, find: Vec<Option<SeenRow>>, numbers: Vec<Option<u64>>, stretches: Vec<Vec<SeenId>>, highest: Option<u64> }
+
+@derive(std.Json)
+priv struct SeenId { n: u64, id: str }
 
 @derive(std.Json)
 priv struct SeenRow { n: u64, id: str, v: Vec<Option<str>> }

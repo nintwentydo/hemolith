@@ -1240,12 +1240,19 @@ def run_the_page(b, page, folder, server):
     env = {**os.environ, "PATH": f"{folder}:{os.environ['PATH']}", "HEMOLITH_SERVER": f"127.0.0.1:{server.port}"}
     env = {k: v for k, v in env.items() if k not in ("HEMOLITH_USER", "HEMOLITH_DATABASE", "HEMOLITH_PASSWORD")}
     setup = re.search(r"```sh\n(chmod .*?)```", page, re.S)[1]
-    ran = 0
+    ran = kept = 0
     for command, wanted in re.findall(r"```console\n\$ (.*?)\n(.*?)```", page, re.S):
         done = subprocess.run(["bash", "-c", f"{setup}\n{command}"], cwd=folder, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
         got = MADE.sub("MADE_PASSWORD", (done.stdout + done.stderr).replace("\r\n", "\n"))
         assert got == wanted, f"{command}\ngave:\n{got}\nand not:\n{wanted}"
+        # The only copy of a password may be in there, so running it twice mustn't empty the file.
+        if saved := re.search(r" > ([\w.]+)\)?$", command):
+            before = (folder / saved[1]).read_bytes()
+            again = subprocess.run(["bash", "-c", f"{setup}\n{command}"], cwd=folder, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+            assert again.returncode and before and (folder / saved[1]).read_bytes() == before, f"running it twice lost what was in {saved[1]}: {command}"
+            kept += 1
         ran += 1
+    assert kept, "no example saves anything"
     others = [c for c in re.findall(r"```sh\n(.*?)```", page, re.S) if c.startswith("hemolith-cli")]
     for command in others:
         done = subprocess.run(["bash", "-c", f"{setup}\n{command}"], cwd=folder, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)

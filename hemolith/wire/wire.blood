@@ -7,7 +7,7 @@
 /// | `request.blood` | one request, read and written |
 /// | `types.blood` | columns and their types |
 /// | `writer.blood` | an answer, written a value at a time |
-/// | `answer.blood` | an answer, read back with its types |
+/// | `answer.blood` | an answer, read back with its types, whole or while it arrives |
 /// | `error.blood` | a refusal, read and written |
 /// | `manage.blood` | a request to manage users, roles and databases, read and written |
 /// | `managed.blood` | the answer to one, written and read |
