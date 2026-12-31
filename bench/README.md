@@ -132,8 +132,8 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
   acts as if writes ran one at a time too, so it does more than the first two do here.
 - **Checksums:** Postgres checks every page it reads, which is its default. SQLite doesn't.
 - **SQLite's link questions** use many small queries from the client. That's normal for a database inside the app, and would be slow over a network.
-- **Hemolith's `friend_feed`** is one request for the newest posts of each friend, and the client picks the newest of them all. Asked for those
-  directly, Hemolith reads every post there is, and takes seconds. `--opt feed=plain` times it that way.
+- **Hemolith's `friend_feed`** is one request that gives the 10 posts. Until 31 December 2026 it asked for the 10 newest of each friend, and the
+  client picked from those. `--opt feed=client` still times it that way.
 - **Hemolith can't do `filtered_route` yet.** A search for the shortest route can't leave out some of the links, so the results say it wasn't asked.
 - **Hemolith clears its log at 256 MB** (`log_mb`), where the usual is 64. Postgres gets 8 GB here.
 - **SQLite's writers** queue on a lock in the client, in order. Without it they'd sleep and try again.
