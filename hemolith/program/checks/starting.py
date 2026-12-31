@@ -155,12 +155,16 @@ def crowded(h):
 
 
 def early(h):
-    """SIGTERM while it still waits for its databases."""
+    """SIGTERM while it still waits for its databases. By then it has said that their caches may not fit in this computer's memory."""
     need(h.server.stop() == 0, "it didn't stop cleanly on a healthy disk")
+    # Each cache fits by itself, or the database isn't opened. The memory is only taken once there are pages to keep.
+    h.server.settings["cache_mb"] = int(re.search(r"MemTotal: +(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024 * 2 // 5
     h.hang(ALL)
     h.server.begin()
     h.need_hanging(1)
+    said = h.server.log()
     need(not h.server.find_port(), "it listened already, so this shows nothing")
+    need("Warning: 3 databases with cache_mb=" in said, f"it opens databases, and hasn't said yet that their caches may not fit: '{said[-500:]}'")
     ended = h.stop(("Told to stop before it listened.", "Ended without closing every database"), CLOSE + len(h.names) * CLOSE_EACH)
     return f"it was told to stop before it listened, and ended {ended:.1f} s after that"
 
