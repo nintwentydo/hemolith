@@ -100,7 +100,7 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `bad_number`, `number_out_of_range` | A number is written wrongly, or is too big. |
 | `bad_date`, `bad_time`, `bad_timestamp`, `bad_uuid`, `bad_bytes` | A value like `date '…'` isn't written the way it has to be. |
 | `empty_request`, `empty_statement` | There's nothing there. |
-| `too_long`, `too_deep` | The text is too long, or its brackets go too deep. |
+| `too_long`, `too_deep` | The text is too long, its brackets go too deep, or there are more than 32 lists inside each other. |
 
 ## Mistakes in the structure
 
