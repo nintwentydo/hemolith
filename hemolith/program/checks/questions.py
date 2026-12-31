@@ -37,6 +37,10 @@ DIFFERENT = {
                                                                        "means JSON says so with {\"json\": …}. So it needs two."),
 }
 
+# How many questions in each file need something that the server doesn't have yet, which is a text index so far. It has to refuse every one of
+# them with a code in `over_http.NOT_YET`. Once it can do them, this fails until the numbers are gone.
+NOT_YET = {"17-search": 42, "18-vectors": 1}
+
 
 class Pairs(conformance.run.Expected):
     """The server can't say which end of a two-way link was saved first, so here both orders are right."""
@@ -70,10 +74,13 @@ def ask_here(program, name):
 
 def marks(name, said):
     """How a file went, from what the runner said."""
-    count = re.search(r"^(\d+) passed, (\d+) failed", said, re.M)
+    count = re.search(r"^(\d+) passed, (\d+) failed(?:, (\d+) not built)?", said, re.M)
     if not count:
         return collections.Counter(broken=1)
-    found = collections.Counter(passed=int(count[1]), failed=int(count[2]))
+    found = collections.Counter(passed=int(count[1]), failed=int(count[2]), not_yet=int(count[3] or 0))
+    if found["not_yet"] != NOT_YET.get(name, 0):
+        found.update(failed=1)
+        print(f"✗ {name}\n    The server says it can't do {found['not_yet']} of these questions yet, and NOT_YET in questions.py says {NOT_YET.get(name, 0)}.")
     for title, (how, why) in DIFFERENT.items():
         if f"=== {title}\n" not in (WORKSPACE / f"conformance/questions/{name}.txt").read_text():
             continue
@@ -116,7 +123,8 @@ def main():
             if found["failed"] or found["broken"]:
                 print(said)
             print(f"{name}: {found['passed']} passed, {found['failed']} failed{', and it broke' if found['broken'] else ''}, in {took:.0f} s", flush=True)
-    print(f"{totals['passed']} passed, {totals['failed']} failed" + (f", {totals['different']} can't be the same over HTTP" if totals["different"] else "") + (f", {totals['broken']} files broke" if totals["broken"] else ""))
+    print(f"{totals['passed']} passed, {totals['failed']} failed" + (f", {totals['different']} can't be the same over HTTP" if totals["different"] else "")
+          + (f", {totals['not_yet']} need something the server can't do yet" if totals["not_yet"] else "") + (f", {totals['broken']} files broke" if totals["broken"] else ""))
     return 1 if totals["failed"] or totals["broken"] or not totals["passed"] else 0
 
 

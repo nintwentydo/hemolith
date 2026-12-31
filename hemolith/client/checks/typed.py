@@ -22,6 +22,7 @@ import re
 import secrets
 import select
 import socket
+import struct
 import sys
 import time
 from dataclasses import dataclass, field
@@ -90,6 +91,10 @@ class Json(str):
     """JSON, as the text it was sent as."""
 
 
+class Vector(tuple):
+    """32-bit floats. Python only has 64-bit ones, and each of these is the one with the same value."""
+
+
 @dataclass(frozen=True)
 class RowId:
     """A row. It has a table if it could be from several, and `hidden` says that this login can't see which one."""
@@ -107,16 +112,18 @@ class Column:
 
 @dataclass(frozen=True)
 class Type:
-    """A column's type: `list` has the types of its parts, and `decimal` may have its places."""
+    """A column's type: `list` has the types of its parts, `decimal` may have its places, and `vector` has its length."""
 
     name: str
     places: int | None = None
     parts: tuple = ()
+    length: int = 0
 
 
 PLAIN = ("int", "decimal", "float", "text", "enum", "boolean", "bytes", "json", "date", "time", "timestamp", "id", "table_and_id", "null")
 WORD = re.compile(r"[a-z_]+")
 PLACES = re.compile(r"\((0|[1-9][0-9]?)\)")
+LENGTH = re.compile(r"\(([1-9][0-9]{0,4})\)")
 
 
 def read_type(text):
@@ -136,6 +143,11 @@ def type_at(text, at, depth):
         if places is None:
             raise Bad(f"this client doesn't know the type {text!r}")
         return Type(name, int(places[1])), places.end()
+    if name == "vector":
+        length = LENGTH.match(text, at)
+        if length is None or int(length[1]) > 16_000:
+            raise Bad(f"this client doesn't know the type {text!r}")
+        return Type(name, length=int(length[1])), length.end()
     if name == "list" and text.startswith("(", at):
         parts = []
         while not parts or text.startswith(", ", at):
@@ -197,6 +209,22 @@ def read_float(scan):
     if math.isinf(x) or (x == 0 and (text.startswith("-") or re.match(r"0?[.0]*[1-9]", text))):
         raise Bad(f"{text} isn't a float that Hemolith sends")
     return x
+
+
+def read_vector(scan, length):
+    """Each number is read as a 64-bit float, and then rounded to a 32-bit one."""
+    numbers = []
+    for _ in scan.items():
+        text = scan.number()
+        try:
+            numbers.append(struct.unpack("<f", struct.pack("<f", float(text)))[0])
+        except OverflowError:
+            raise Bad(f"{text} is too big for a 32-bit float") from None
+        if numbers[-1] == 0 and text.startswith("-"):
+            raise Bad(f"{text} has a sign, and Hemolith has only one zero")
+    if len(numbers) != length:
+        raise Bad(f"a vector has {len(numbers)} numbers, and its type says {length}")
+    return Vector(numbers)
 
 
 def matching(scan, pattern, make, what):
@@ -262,6 +290,8 @@ def read_value(scan, kind):
         return read_decimal(scan, kind.places)
     if name == "float":
         return read_float(scan)
+    if name == "vector":
+        return read_vector(scan, kind.length)
     if name == "boolean":
         if scan.next() == "t":
             scan.word("true")
@@ -310,6 +340,8 @@ def write_value(value, kind):
         return str(value) if abs(value) <= LARGEST_PLAIN else f'"{value}"'
     if name == "float":
         return repr(value).removesuffix(".0")
+    if name == "vector":
+        return json.dumps(value)
     if name == "decimal":
         return f'"{value:f}"'
     if name == "bytes":
@@ -343,7 +375,7 @@ def write_answer(answer):
 
 
 def parameter(value):
-    """A Python value as JSON text for `parameters`. Everything but None, True and False says its type."""
+    """A Python value as JSON text for `parameters`. Everything but None, True, False and a vector says its type."""
     if value is None or isinstance(value, bool):
         return json.dumps(value)
     if isinstance(value, int):
@@ -374,6 +406,8 @@ def parameter(value):
         return f'{{"date":"{value.isoformat()}"}}'
     if isinstance(value, clock_time):
         return f'{{"time":"{value.isoformat()}"}}'
+    if isinstance(value, Vector):
+        return json.dumps(json.dumps(value))        # As text, which takes its type from the field it meets.
     if isinstance(value, RowId):
         if value.hidden:
             raise Bad("a reference to a hidden table can't be sent, because it has to name its table")

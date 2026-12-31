@@ -15,6 +15,7 @@ Two things the server can't say:
 import argparse
 import collections
 import copy
+import dataclasses
 import json
 import queue
 import re
@@ -30,6 +31,8 @@ from conformance.reference import text as t  # noqa: E402
 from conformance.reference.errors import Refused as NotAllowed  # noqa: E402
 from conformance.reference.schema import Schema  # noqa: E402
 
+# What the server says about a question that needs something it doesn't have yet. `questions.py` says how many of those there are.
+NOT_YET = {"no_text_indexes"}
 READY = 3  # databases made ahead, because making one is slow on a busy disk
 
 
@@ -88,6 +91,8 @@ def typed(kind, value):
         return {"json": value}
     if kind == "float":
         return {"float": value}
+    if kind == "vector":
+        return json.dumps(value)
     if kind == "boolean":
         return value
     return {kind: value if isinstance(value, str) else str(value)}
@@ -175,7 +180,9 @@ class Target:
         params = params or {}
         rows = {name for name, value in params.items() if is_row(value)}
         json_ones = rows & self.set_into_json(text, params) if rows else ()
-        answer = self.ask_server(text, {name: {"json": value} if name in json_ones else untyped(value) for name, value in params.items()})
+        vectors = self.meet_a_vector(text) if any(isinstance(value, list) for value in params.values()) else ()
+        answer = self.ask_server(text, {name: {"json": value} if name in json_ones else json.dumps(value) if name in vectors else untyped(value)
+                                        for name, value in params.items()})
         try:
             add_tables(self.schema, text)
         except BadQuestion:
@@ -187,18 +194,31 @@ class Target:
     def set_into_json(self, text, params):
         """The parameters that are only there to set JSON fields. An object with only a table and an ID is JSON there, and a row anywhere
         else. Over HTTP an app has to say which of the two it means, so this says it too."""
+        try:
+            found = collections.Counter(self.set_into("json", text, t.parse(text)))
+        except NotAllowed:
+            return set(params)  # It's refused before anyone asks what a parameter means.
+        return {name for name, n in found.items() if n == len(re.findall(rf"\${re.escape(name)}\b", text))}
+
+    def meet_a_vector(self, text):
+        """The parameters that are set into a vector, or measured from. A list goes there as text. Text is read as JSON if it meets a JSON
+        field, so one parameter can still do both."""
+        try:
+            statements = t.parse(text)
+        except NotAllowed:
+            return set()
+        return set(self.set_into("vector", text, statements)) | set(measured_from(statements))
+
+    def set_into(self, kind, text, statements):
+        """The parameter in each `set` that's for a field of this type."""
         schema = copy.deepcopy(self.schema)
         try:
             add_tables(schema, text)
         except BadQuestion:
             pass
-        try:
-            changes = [s for s in t.parse(text) if isinstance(s, (t.Insert, t.Update)) and s.table in schema.tables]
-        except NotAllowed:
-            return set(params)  # It's refused before anyone asks what a parameter means.
+        changes = [s for s in statements if isinstance(s, (t.Insert, t.Update)) and s.table in schema.tables]
         fields = [(schema.tables[s.table].fields.get(field), value) for s in changes for field, _, value in s.sets]
-        found = collections.Counter(value.name for field, value in fields if field and field.type.name == "json" and isinstance(value, t.Param))
-        return {name for name, n in found.items() if n == len(re.findall(rf"\${re.escape(name)}\b", text))}
+        return [value.name for field, value in fields if field and field.type.name == kind and isinstance(value, t.Param)]
 
     # --- dump -------------------------------------------------------------------------------------
 
@@ -236,12 +256,26 @@ class Target:
         raise ValueError(f"{name}.{f} of {id} isn't missing, and no table has its row")
 
 
+def measured_from(tree):
+    """The parameters inside the brackets of every `distance`."""
+    if isinstance(tree, (list, tuple)):
+        parts = tree
+    elif dataclasses.is_dataclass(tree):
+        parts = [getattr(tree, field.name) for field in dataclasses.fields(tree)]
+        if isinstance(tree, t.Call) and tree.name == "distance":
+            yield from (arg.name for arg in tree.args if isinstance(arg, t.Param))
+    else:
+        return
+    for part in parts:
+        yield from measured_from(part)
+
+
 def points_at(field):
     return set(field.type.tables) if field.type.name == "row" else set()
 
 
 def refusal(e):
-    error = {"code": e.code, "message": e.error.get("message", "")}
+    error = {"code": "not_built" if e.code in NOT_YET else e.code, "message": e.error.get("message", "")}
     if "position" in e.error:
         error |= {"line": e.error["position"]["line"], "column": e.error["position"]["column"]}
     if "blockers" in e.error.get("details", {}):

@@ -29,7 +29,7 @@ from decimal import Decimal
 
 import typed
 from programs import STUB, BadLine, Driver, add_arguments, ready
-from typed import Choice, Json, RowId, Typed
+from typed import Choice, Json, RowId, Typed, Vector
 
 from answers import order
 from client import Server
@@ -126,6 +126,28 @@ def times(rng):
         yield f'{{"timestamp":"{away.isoformat()}"}}', "timestamp", when
 
 
+def as_f32(text):
+    """The 32-bit float for some digits, read as a 64-bit one first. Hemolith has one zero."""
+    return struct.unpack("<f", struct.pack("<f", float(text)))[0] or 0.0
+
+
+def vectors(rng):
+    """As text, because that's how a vector is sent. The query is `vectors`, which reads each one."""
+    odd = ["0", "-0", "-0.0", "1e-60", "-1e-999", "0.1", "-2", "3e-5", "3.4028235e38", "-3.4028235e38", "1e-45", "-1e-45", "8e-46", "1.1754943508222875e-38", "16777217", "16777219",
+           # These need nine digits, or are where the shortest number isn't the usual one.
+           "8589934592", "7.0385307e-26", "7.038531e-26", "5.9604645e-8", "154742504910672534362390528", "0.12345679104328156"]
+    yield from ((json.dumps(f"[{n}]"), "vector(1)", Vector([as_f32(n)])) for n in odd)
+    yield json.dumps(f"[ {' , '.join(odd)} ]"), f"vector({len(odd)})", Vector(map(as_f32, odd))
+    for length in [16_000, 1536, 384, *(rng.randrange(1, 60) for _ in range(300))]:
+        numbers = []
+        while len(numbers) < length:
+            x = struct.unpack("<f", rng.randbytes(4))[0]
+            if math.isfinite(x):
+                numbers.append(rng.choice([repr(x), f"{x:.8e}", f"{x:.3e}"]))
+        numbers = [n if abs(float(n)) < 3.4e38 else "1" for n in numbers]
+        yield json.dumps(f"[{','.join(numbers)}]"), f"vector({length})", Vector(map(as_f32, numbers))
+
+
 def everything_else(rng):
     yield "null", "null", None
     yield "true", "boolean", True
@@ -142,7 +164,7 @@ def everything_else(rng):
         yield f'{{"json":{d}}}', "json", Json(d)
 
 
-GROUPS = [whole_numbers, decimals, floats, text, times, everything_else]
+GROUPS = [whole_numbers, decimals, floats, vectors, text, times, everything_else]
 
 
 class Both:
@@ -191,7 +213,7 @@ def check_values(both, rng):
         # All kinds of names and sizes of request.
         while values:
             some, values = values[:100], values[100:]
-            body = '{"database":"shop","query":"select echo","parameters":{' + ",".join(f'"p{i}":{sent}' for i, (sent, _, _) in enumerate(some)) + "}}"
+            body = f'{{"database":"shop","query":"select {"vectors" if group is vectors else "echo"}","parameters":{{' + ",".join(f'"p{i}":{sent}' for i, (sent, _, _) in enumerate(some)) + "}}"
             for who, answer in zip(("Python", "Blood"), both.ask(body, "read" if rng.random() < 0.7 else "read_each")):
                 if not isinstance(answer, typed.Whole):
                     both.fail(f"{who} has no answer for {group.__name__}: {str(answer)[:300]} for {body[:300]}")
@@ -295,6 +317,9 @@ GOOD = [
     ("list(id, table_and_id)", f'[["{ID}",{{"table":null,"id":"{ID}"}}]]', [(RowId(ID), RowId(ID, hidden=True))]),
     ("list(int)", "[]", []), ("list(int)", "[1,null,3]", [1, None, 3]), ("list(int, text)", '[[1,"a"],[2,null]]', [(1, "a"), (2, None)]), ("null", "null", None),
     ("list(list(list(int), text))", '[[[[1],"a"],[[],"b"]],[]]', [[([1], "a"), ([], "b")], []]), ("list(json)", '[{"a":[1,2]},[ ]]', [Json('{"a":[1,2]}'), Json("[ ]")]),
+    ("vector(3)", "[0.1,-2.0,3e-5]", Vector(map(as_f32, ("0.1", "-2", "3e-5")))), ("vector(3)", "[0, 5, 1E2]", Vector((0.0, 5.0, 100.0))), ("vector(2)", "null", None),
+    ("vector(2)", "[3.4028235e38,1e-45]", Vector((as_f32("3.4028235e38"), 2.0**-149))), ("list(vector(2))", "[[1.0,0.5],null]", [Vector((1.0, 0.5)), None]),
+    ("list(int, vector(1))", "[[5,[0.5]],[null,null]]", [(5, Vector((0.5,))), (None, None)]),
     ("json", '{"a": 1.10, "A" : 1e300, "b":[ ]}', Json('{"a": 1.10, "A" : 1e300, "b":[ ]}')), ("json", '"]}\\""', Json('"]}\\""')),
 ]
 BAD = [
@@ -303,6 +328,8 @@ BAD = [
     ("float", '"0.1"'), ("float", "1e999"), ("float", "true"), ("text", "5"), ("text", "{}"), ("text", "true"), ("enum", "5"), ("boolean", "0"), ("boolean", '"true"'),
     ("bytes", '"0"'), ("bytes", '"zz"'), ("bytes", "0"), ("date", '"2026-02-30"'), ("date", '"2026-1-1"'), ("date", '"2025-02-29"'), ("date", "20261231"), ("time", '"25:00:00"'), ("time", '"09:30:00.1234567"'),
     ("timestamp", '"2026-12-31T09:30:00"'), ("timestamp", '"2026-13-31T09:30:00Z"'), ("id", '"abc"'), ("id", f'{{"table":"Post","id":"{ID}"}}'), ("table_and_id", f'"{ID}"'), ("table_and_id", '{"table":"Post"}'), ("table_and_id", f'{{"id":"{ID}"}}'),
+    ("vector(3)", "[1,2]"), ("vector(3)", "[1,2,3,4]"), ("vector(1)", "[]"), ("vector(2)", "[1,null]"), ("vector(2)", '[1,"2"]'), ("vector(2)", "[1,true]"), ("vector(2)", "[1,[2]]"), ("vector(1)", "[1e39]"),
+    ("vector(1)", "5"), ("vector(1)", '"[5]"'), ("vector(1)", "{}"), ("vector(2)", "[1,2"), ("vector(2)", "[1,2,]"), ("vector(0)", "[]"), ("vector(01)", "[5]"), ("vector(16001)", "null"), ("vector(3, dot)", "[1,2,3]"),
     ("list(int)", "5"), ("list(int)", '["a"]'), ("list(int, text)", "[[1]]"), ("list(int, text)", '[[1,"a",2]]'), ("list(int, text)", '[1,"a"]'), ("table_and_id", '{"table":null}'),
     ("json", '"\\ud83d"'), ("json", '{"a":["\\ude00\\ud83d"]}'), ("json", '{"\\ud83d":1}'), ("table_and_id", f'{{"table":5,"id":"{ID}"}}'), ("null", "5"), ("list(int", "[]"), ("decimal(x)", '"1"'),
     ("text", '"a\nb"'), ("text", '"\\x41"'), ("text", '"\\u00"'), ("text", '"\\ud83d"'), ("text", '"\\ude00\\ud83d"'), ("text", '"a'), ("int", "05"), ("int", "+5"), ("int", "NaN"), ("float", "Infinity"),
@@ -310,7 +337,7 @@ BAD = [
 ]
 # The page doesn't say, so either is fine. But whoever takes it has to get this value.
 UNCLEAR = [
-    ("int", '"5"', 5), ("int", "9007199254740993", 2**53 + 1), ("int", "5.0", 5), ("int", "5e0", 5), ("int", "-0", 0), ("float", "-0.0", 0.0), ("float", "1e-400", 0.0), ("decimal(2)", '"-0.00"', Decimal("0.00")),
+    ("int", '"5"', 5), ("int", "9007199254740993", 2**53 + 1), ("int", "5.0", 5), ("int", "5e0", 5), ("int", "-0", 0), ("float", "-0.0", 0.0), ("float", "1e-400", 0.0), ("vector(2)", "[-0.0,1.0]", Vector((0.0, 1.0))), ("decimal(2)", '"-0.00"', Decimal("0.00")),
     ("decimal", '"1e5"', Decimal(100_000)),
     ("decimal(2)", '"012.50"', Decimal("12.50")), ("bytes", '"00FF"', b"\0\xff"), ("time", '"09:30:00.500"', clock_time(9, 30, 0, 500_000)), ("time", '"09:30"', clock_time(9, 30)),
     ("timestamp", '"2026-12-31T09:30:00+11:00"', datetime(2026, 12, 30, 22, 30, tzinfo=timezone.utc)), ("id", f'"{ID.upper()}"', RowId(ID)), ("list(int,text)", '[[1,"a"]]', [(1, "a")]),
@@ -345,7 +372,7 @@ def cases():
         yield Case(f"{kind} {text}, spaced", reply(one_value(kind, text) if kind == "json" or "json" in kind else spaced(one_value(kind, text))), one(kind, value))
     for kind, text in BAD:
         yield Case(f"{kind} {text}", reply(one_value(kind, text)))
-    for kind in ("money", "vector(3)", "list(int, money)"):
+    for kind in ("money", "matrix(3)", "list(int, money)"):
         yield Case(f"a type from later, {kind}", reply(one_value(kind, "null")), says=kind, code="unknown_column_type")
     # A message can leave out the end of these, and asking again still can't help.
     for name, kind in (("a long name", "money" * 120), ("a longer name", "money" * 2_000), ("many parts", "list(" + "text, " * 34 + "money)")):

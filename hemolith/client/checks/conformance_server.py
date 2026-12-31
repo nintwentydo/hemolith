@@ -58,7 +58,14 @@ class Rows:
     sent = set()
 
 
-could_be_a_row, as_it_was = Checker.names_a_row, Checker.new_value
+class AsJson:
+    """The parameters of one request that said they're JSON. The reference takes a list for a vector wherever it meets one. Hemolith
+    doesn't, if the list says it's JSON."""
+
+    sent = set()
+
+
+could_be_a_row, as_it_was, could_be_a_vector = Checker.names_a_row, Checker.new_value, Checker.vector
 
 
 def names_a_row(self, tree):
@@ -71,7 +78,13 @@ def new_value(self, tree, wanted, scope):
     return as_it_was(self, tree, wanted, scope)
 
 
-Checker.names_a_row, Checker.new_value = names_a_row, new_value
+def vector(self, tree, type):
+    if isinstance(tree, language.Param) and tree.name in AsJson.sent:
+        raise CantParse("type_mismatch", "JSON isn't a vector. Send a vector as text.", tree.at)
+    return could_be_a_vector(self, tree, type)
+
+
+Checker.names_a_row, Checker.new_value, Checker.vector = names_a_row, new_value, vector
 
 
 class Refusal(Exception):
@@ -82,6 +95,8 @@ class Refusal(Exception):
 
 def for_the_reference(name, raw):
     """A parameter from a request, in the form the reference takes, as JSON text."""
+    if raw[0] == "[":
+        raise Refusal(400, "bad_parameter", f"The parameter {name!r} is a list, and doesn't say what it is.")
     if raw[0] != "{":
         if raw[0] in "-0123456789" and re.search("[.eE]", raw):
             return json.dumps(raw)      # An exact decimal. The reference takes those as text.
@@ -95,6 +110,7 @@ def for_the_reference(name, raw):
         # The reference can't be told these types. Only conformance_target.py asks here, and it doesn't send them.
         raise Refusal(400, "not_built", f"The parameter {name!r} has a type that this small server doesn't know.")
     if kind == "json":
+        AsJson.sent.add(name)
         return value if value[0] in "{[" else json.dumps(value)
     return value if re.search("[.eE]", value) else value + ".0"
 
@@ -130,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
         if set(parts) - set(FIELDS):
             raise Refusal(400, "bad_request", "There's a field that isn't known.")
         with server.lock:
-            Rows.sent = set()
+            Rows.sent, AsJson.sent = set(), set()
             given = ",".join(f"{json.dumps(name)}:{for_the_reference(name, raw)}" for name, raw in parameters.items())
             if database not in server.databases:
                 raise Refusal(404, "unknown_database", "There's no database of that name.")

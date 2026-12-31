@@ -47,12 +47,10 @@ test "a change that isn't built yet says so, and doesn't blame the disk" {
     assert !words.message.contains("storage")
 }
 
-test "a vector is refused wherever it is in an answer, because nothing says how to send one yet" {
-    let vector: hemolith.run.Type = .Vector(3)
-    for kind in [vector.clone(), .List([.Text, vector.clone()]), .List([.List([vector.clone()])])] {
-        assert (try column_type(kind)) is .Err(e) && e.code == "not_supported"
-    }
-    assert (try column_type(.List([.Text, .Int]))) is .Ok(.List(kinds)) && kinds.len() == 2
+test "a vector's column says how long it is, wherever it is in an answer" {
+    assert column_type(.Vector(3)).name() == "vector(3)"
+    assert column_type(.List([.Text, .Vector(16_000)])).name() == "list(text, vector(16000))"
+    assert column_type(.List([.List([.Vector(1)])])).name() == "list(list(vector(1)))"
 }
 
 test "a request can put lists as deep as an answer can name, and no deeper" {

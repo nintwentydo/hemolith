@@ -220,8 +220,8 @@ priv fn pick_given(mut p: Picker) -> Given {
         1 => .Choice(pick_text(mut p)),
         2 => .Row { table: if below(mut p, 2) == 0 { .None } else { .Some(pick_text(mut p)) }, id: pick_uuid(mut p) },
         _ => loop {
-            // Whatever a plain column could hold, except for a choice or a reference.
-            if pick_cell(mut p, pick_type(mut p, 3)) is .Value(v) { break .Value(v.clone()) }
+            // Whatever a plain column could hold, except for a choice, a reference, or a vector, which comes back as text.
+            if pick_cell(mut p, pick_type(mut p, 3)) is .Value(v) && !(v is .Vector(_)) { break .Value(v.clone()) }
             continue()
         },
     }
@@ -266,6 +266,24 @@ test "random requests come back the same" (seed: u64) {
             assert back.parameters[i].name == r.parameters[i].name
             if !same_given(back.parameters[i].value, r.parameters[i].value) { std.test.fail_msg(std.text.from_utf8_lossy(out.view_of())) }
         }
+    }
+}
+
+test "a vector goes as the text that a vector field reads the same bits from" {
+    // The largest, the smallest, minus zero, one that needs nine digits, and the two whose shortest text isn't the usual one.
+    let bits = [0x7f7f_ffffu32, 0xff7f_ffff, 1, 0x8000_0001, 0x5000_0000, 0x15ae_43fd, 0x15ae_43fe, 0x3dcc_cccd, 0]
+    let numbers = [std.f32.from_bits(b) for b in bits]
+    numbers[8] = -0.0f32
+    let out = std.bytes.Bytes.new()
+    push_request(mut out, Request { database: "d", query: "q", parameters: [Parameter { name: "v", value: .Value(.Vector(numbers.clone())) }] })?
+    let back = read_request(out.view_of())?
+    assert back.parameters[0].value is .Plain(text) && text == "[3.4028235e38,-3.4028235e38,1e-45,-1e-45,8589934592.0,7.0385307e-26,7.038531e-26,0.1,0.0]"
+    let .Plain(text) = back.parameters[0].value else { return }
+    let read = hemolith.value.read_vector(std.bytes.of_str(text), 9, .Dot)?
+    assert [x.to_bits() for x in read] == bits
+    for x in [std.f32.NAN, std.f32.INFINITY] {
+        let request = Request { database: "d", query: "q", parameters: [Parameter { name: "v", value: .Value(.Vector([1.0f32, x])) }] }
+        assert (try push_request(mut out, request)) is .Err(e) && e.details.len() > 0
     }
 }
 

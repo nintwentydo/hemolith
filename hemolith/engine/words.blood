@@ -17,7 +17,7 @@ priv fn read_param(given: hemolith.wire.Given) -> hemolith.run.Param {
     }
 }
 
-priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType fails { hemolith.wire.Error } {
+priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType {
     match t {
         .Null => .Null,
         .Text => .Text,
@@ -34,12 +34,8 @@ priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType fails { he
         // `run` never gives a whole row as a column.
         .Id(_) | .Row(_) => .Id,
         .TableAndId(_) => .TableAndId,
-        .Vector(_) => fail hemolith.wire.no_vectors(),
-        .List(items) => {
-            let kinds: Vec<hemolith.wire.ColumnType> = []
-            for item in items { kinds.push(column_type(item)?) }
-            .List(move kinds)
-        },
+        .Vector(length) => .Vector(length),
+        .List(items) => .List([column_type(item) for item in items]),
     }
 }
 
@@ -57,8 +53,7 @@ fn is_time_to_send(row: u64, waiting_bytes: u64) -> bool {
 
 /// Writes every row. `after_some` is called now and then, and stops it by giving an error.
 priv fn write_rows(a: hemolith.run.Answer, mut w: hemolith.wire.AnswerWriter, after_some: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
-    let columns: Vec<hemolith.wire.Column> = []
-    for c in a.columns { columns.push(hemolith.wire.Column { name: c.heading.clone(), kind: column_type(c.kind)? }) }
+    let columns = [hemolith.wire.Column { name: c.heading.clone(), kind: column_type(c.kind) } for c in a.columns]
     w.columns(columns)?
     for row in 0..a.row_count() {
         w.begin_row()?
@@ -78,7 +73,7 @@ priv fn write_shown(mut w: hemolith.wire.AnswerWriter, a: hemolith.run.Answer, s
         .Choice(x) => w.choice(x)?,
         .Json(x) => w.json(x)?,
         .Bytes(x) => w.bytes(x)?,
-        .Vector(_) => fail hemolith.wire.no_vectors(),
+        .Vector(bytes) => w.vector(hemolith.value.vector_numbers(bytes))?,
         .Bool(x) => w.bool(x)?,
         .Int(x) => w.int(x)?,
         .Decimal(x) => w.decimal(x)?,

@@ -34,7 +34,6 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 | Printing the structure | Keep your structure commands in a file. |
 | Client libraries for other languages than Blood | [Use HTTP](http.md). |
 | Searching in text | Use something else beside it. |
-| Getting a vector back, once it's saved | [Save the numbers in a `json` field too](tables.md#vectors). |
 | Matching part of a text (`like`) | Save what you want to search by in a field of its own. |
 | Functions for text, dates and rounding | Do it in your app. To group by day, save the day in a `date` field of its own. |
 | Adding and subtracting dates and times | Save the end as well as the start, and compare them. |

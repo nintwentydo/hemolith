@@ -170,7 +170,7 @@ priv fn read_given(mut s: Scan, name: str) -> Given fails { Trouble, Error } {
     if first == '{' { return read_typed(mut s, name)? }
     let raw = take_raw(mut s)?
     if first == '[' {
-        fail refuse("bad_parameter", "'$name' is a list. To send JSON, write {\"json\": [...]}.").with_detail("parameter", name)
+        fail refuse("bad_parameter", "'$name' is a list. To send a vector, write it as text, such as \"[0.1, -2]\". To send JSON, write {\"json\": [...]}.").with_detail("parameter", name)
     }
     if raw == b"null" { return .Value(.Missing) }
     if raw == b"true" { return .Value(.Bool(true)) }
@@ -278,9 +278,6 @@ priv fn bad_value(name: str, wanted: str, kind: hemolith.value.Error.Kind, at: u
     }
     refuse(e.code(), "The parameter '$name' isn't a valid $wanted. $why").with_detail("parameter", name)
 }
-
-/// For a vector, until requests and answers have a form for one.
-pub fn no_vectors() -> Error { refuse("not_supported", "Vectors can't be sent over HTTP yet, in a request or in an answer.") }
 
 priv fn bad_body(at: u64, kind: TroubleKind) -> Error {
     let (code, why) = match kind {
@@ -415,7 +412,8 @@ priv fn push_given(mut out: std.bytes.Bytes, name: str, given: Given) fails { Er
             .Time(_) => push_typed(mut out, "time", value_text(name, v)?),
             .Timestamp(_) => push_typed(mut out, "timestamp", value_text(name, v)?),
             .Enum(_) | .Reference(_) => fail bad_value(name, "value", .NeedsNames, 0),
-            .Vector(_) => fail no_vectors().with_detail("parameter", name),
+            // It has no form of its own. As text it takes the type of the field it meets.
+            .Vector(_) => std.json.push_str(mut out, value_text(name, v)?),
         },
     }
 }

@@ -50,13 +50,15 @@ priv fn any_call(mut w: AnswerWriter, mut p: Picker) fails { Error } {
         9 => w.columns([])?,
         10 => {
             // Values no row could hold.
-            match below(mut p, 7) {
+            match below(mut p, 9) {
                 0 => w.date(std.i32.MAX)?,
                 1 => w.time(-1)?,
                 2 => w.timestamp(std.i64.MIN)?,
                 3 => w.float(std.f64.NAN)?,
                 4 => w.text([0xffu8])?,
                 5 => w.json("[1,")?,
+                6 => w.vector([])?,
+                7 => w.vector([std.f32.NAN])?,
                 _ => w.value(.Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 1 }))?,
             }
         },
@@ -99,6 +101,51 @@ test "each kind of misuse is refused by itself" {
     let bad = AnswerWriter.new()
     assert (try bad.columns([Column { name: "a", kind: .Decimal(.Some(29)) }])).is_err()
     assert (try bad.columns([Column { name: "a", kind: .List([]) }])).is_err()
+}
+
+test "a vector has to have the length its column says, and only numbers" {
+    let two = [0.5f32, -2.0f32]
+    for (kind, takes) in [("vector(2)", true), ("vector(1)", false), ("vector(3)", false), ("vector(16000)", false), ("text", false), ("json", false), ("float", false), ("list(float)", false), ("null", false)] {
+        for in_list in [false, true] {
+            let w = AnswerWriter.new()
+            w.columns([column("a", if in_list { "list($kind)" } else { kind })])?
+            w.begin_row()?
+            if in_list { w.begin_list()? }
+            let before = w.out.len()
+            for whole in [false, true] {
+                let took = if whole { try w.value(.Vector(two.to_vec())) } else { try w.vector(two) }
+                if took.is_ok() != takes { std.test.fail_msg("$kind, in a list: $in_list") }
+                if took is .Err(e) { assert e.code == "broken_answer" && e.kind is .Broken && w.out.len() == before }
+                // A column only has room for one.
+                if !in_list { break }
+            }
+        }
+    }
+    let w = AnswerWriter.new()
+    w.columns([column("a", "vector(2)")])?
+    w.begin_row()?
+    let before = w.out.len()
+    for odd in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] {
+        assert (try w.vector([odd, 1.0f32])) is .Err(e) && e.code == "broken_answer"
+        assert (try w.vector([1.0f32, odd])).is_err()
+    }
+    assert (try w.vector([])).is_err()
+    // Nothing else goes where a vector belongs.
+    assert (try w.text("[1,2]")).is_err() && (try w.json("[1,2]")).is_err() && (try w.float(1.0f64)).is_err() && (try w.begin_list()).is_err()
+    assert w.out.len() == before
+    w.vector(two)?
+    w.end_row()?
+    w.finish()?
+    assert written(w).contains(r#""type":"vector(2)"}],"rows":[[[0.5,-2.0]]],"#)
+}
+
+test "a column can't have vectors of a length that no vector has" {
+    for (length, fine) in [(0u32, false), (1, true), (16_000, true), (16_001, false), (std.u32.MAX, false)] {
+        for kind in [ColumnType.Vector(length), .List([.Vector(length)]), .List([.Int, .Vector(length)])] {
+            let w = AnswerWriter.new()
+            assert (try w.columns([Column { name: "a", kind: kind.clone() }])).is_ok() == fine
+        }
+    }
 }
 
 test "a reference has to have the shape its column says" {

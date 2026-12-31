@@ -95,9 +95,8 @@ select name from Photo where looks is not null order by distance(looks, '[1, 0, 
 
 - **Say how many numbers each one has,** from 1 to 16,000. A list with more or fewer is refused.
 - **Write a vector as text**, in quotes or [as a parameter](http.md#values).
-- **You can't get one back yet.** A query that shows a vector is refused with `not_supported`. If you need the numbers again, save them in a `json` field too.
 - `vector(3)` compares directions, by cosine. If your numbers need another way, write `vector(3, euclidean)` or `vector(3, dot)`. You can't change it later.
-- Each number is a 32-bit float, so it keeps about 7 digits.
+- **Each number is a 32-bit float,** so it keeps about 7 digits. A query gives back the shortest number that means the same, so `0.123456789` comes back as `0.12345679`. Saving that again changes nothing.
 - It works out the distance for every row that `where` lets through. There's no index that makes this quicker.
 
 ## Every row has an ID

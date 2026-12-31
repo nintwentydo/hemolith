@@ -109,7 +109,7 @@ Go by these, and not by the HTTP status. Something between you and the server ca
 | `enum` | `"paid"` | `{"enum": "paid"}` |
 | `bytes` | `"00ff"` | `{"bytes": "00ff"}` |
 | `json` | `{"a": [1, 2]}` | `{"json": {"a": [1, 2]}}` |
-| `vector(…)` | Not yet. A query that shows one is refused with `not_supported`. | `"[0.1, -2, 3e-5]"`, as plain text |
+| `vector(3)` | `[0.1,-2.0,3e-5]` | `"[0.1, -2, 3e-5]"`, as plain text |
 | `id` | `"019b7e00-0000-7000-8000-000000000001"` | `{"id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `table_and_id` | `{"table":"Parcel","id":"019b7e00-0000-7000-8000-000000000001"}`. The table is `null` if this login can't see it, and then you can't send it back. | For a reference to several tables, `{"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `list(…)` | `[1, 2]`, or `[["bolt", 2], ["nut", 5]]` with more than one value each | |
@@ -120,6 +120,7 @@ Go by these, and not by the HTTP status. Something between you and the server ca
 - **Dates and times have one form.** Write the seconds even if they're 0, and a `T` between a date and a time. `"09:30"` is refused.
 - If your JSON library turns `12.50` into a `float`, send `{"decimal": "12.50"}`.
 - **Inside a `json` value, numbers come back just as you sent them.** JavaScript and some others round whole numbers past 9,007,199,254,740,991, so put those in quotes. A name can't be there twice in one object, and a number with more digits than an `int` or a `float` can give back is refused.
+- **Read a vector's numbers as you'd read a `float`.** If you keep them as 32-bit floats, round each one after you've read it. Then you have exactly what was saved.
 - If you get a type you don't know, stop with a clear message. A newer server can have more types.
 
 All of them at once:

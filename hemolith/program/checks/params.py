@@ -6,6 +6,7 @@
 What each has to come back as is written out here from hemolith/wire/README.md, so nothing of Hemolith's says what's right.
 
   saved      Each form is saved in a field of its type, comes back as it should, and finds its row again.
+  vectors    Every number of a long vector comes back with the same bits, and in as few digits as it can.
   meets      A value that says its type is refused by every field of another type. Text on its own takes the type of what it meets.
   rows       A row can be sent for a field that points at one table, or at several. A login can't tell a table that's hidden from it
              from one that isn't there.
@@ -15,8 +16,12 @@ What each has to come back as is written out here from hemolith/wire/README.md, 
 
 import argparse
 import json
+import math
+import random
+import struct
 import sys
 import traceback
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
 from pathlib import Path
 
 from real import Real, Refused, build, uuid7
@@ -25,7 +30,7 @@ ONE, TWO, SAD = uuid7(), uuid7(), uuid7()
 
 FIELDS = {
     "t": "text", "b": "boolean", "i": "int", "d": "decimal(2)", "f": "float", "e": "enum('paid', 'sent')", "raw": "bytes", "j": "json",
-    "day": "date", "at": "time", "moment": "timestamp", "one": "references One", "any": "references One | Two",
+    "day": "date", "at": "time", "moment": "timestamp", "one": "references One", "any": "references One | Two", "v": "vector(3, dot)",
 }
 
 # (the field, the parameter just as it's sent, the value just as it's answered)
@@ -69,6 +74,11 @@ SAVED = [
     ("one", f'{{"table": "One", "id": "{ONE}"}}', f'"{ONE}"'),
     ("any", f'{{"table": "One", "id": "{ONE}"}}', f'{{"table":"One","id":"{ONE}"}}'),
     ("any", f'{{"table": "Two", "id": "{TWO}"}}', f'{{"table":"Two","id":"{TWO}"}}'),
+    # Each number comes back as the shortest one that gives its 32-bit float. That's the largest and the smallest, then zeros, then some that need nine digits.
+    ("v", '"[0.1, -2, 3e-5]"', "[0.1,-2.0,3e-5]"),
+    ("v", '"[3.4028235e38, -3.4028235e38, 1e-45]"', "[3.4028235e38,-3.4028235e38,1e-45]"),
+    ("v", '"[-0.0, -0, -1e-60]"', "[0.0,0.0,0.0]"),
+    ("v", '"[0.12345679104328156, 1.1754943508222875e-38, 7.0385307e-26]"', "[0.12345679,1.1754944e-38,7.0385307e-26]"),
 ]
 
 # A value of each type, and the fields that can take it.
@@ -81,6 +91,8 @@ MEETS = [
     ('{"time": "09:30:00"}', {"at"}),
     ('{"timestamp": "2026-12-31T09:30:00Z"}', {"moment"}),
     ('{"bytes": "00ff"}', {"raw"}),
+    ('{"json": [1, 2, 3]}', {"j"}),
+    ('{"text": "[1, 2, 3]"}', {"t"}),
     (f'{{"id": "{ONE}"}}', {"one"}),
     (f'{{"table": "One", "id": "{ONE}"}}', {"one", "any"}),
     (f'{{"table": "Two", "id": "{TWO}"}}', {"any"}),
@@ -139,14 +151,42 @@ def saved(c):
         ask(c, f"insert into Every set n = $n, {field} = $p", n=str(n), p=sent)
         got = read(c, field, n)
         need(got == wanted, f"{what} came back as {got}, not {wanted}")
-        if sent == "null" or field == "j":
-            continue  # nothing equals either
+        if sent == "null" or field in ("j", "v"):
+            continue  # nothing equals any of these
         found = cell(ask(c, f"select count(*) as n from Every where n = $n and {field} = $p", n=str(n), p=sent))
         need(found == "1", f"{what} didn't find its own row: {found}")
         ask(c, f"update Every set {field} = null where n = $n; update Every set {field} = $p where n = $n", n=str(n), p=sent)
         got = read(c, field, n)
         need(got == wanted, f"{what} was changed to {got}, not {wanted}")
     return f"{len(SAVED)} forms"
+
+
+def vectors(c):
+    """Random 32-bit floats go into rows and come back with the same bits, and nobody could have written them shorter."""
+    rng, numbers = random.Random(5), []
+    while len(numbers) < 16_000:
+        bits = rng.getrandbits(32) if rng.random() < 0.8 else (rng.getrandbits(9) << 23) + rng.choice([-1, 0, 1, 2]) & 0xffffffff     # around the powers of two
+        if (x := struct.unpack("<f", struct.pack("<I", bits))[0]) and math.isfinite(x):
+            numbers.append(x)
+    c.ask("create table Many (v vector(16000, dot))")
+    ask(c, "insert into Many set v = $v", v=json.dumps(json.dumps(numbers)))
+    got = json.loads(cell(ask(c, "select v from Many")), parse_float=str)
+    for x, digits in zip(numbers, got, strict=True):
+        need(as_f32(digits) == x, f"{x!r} came back as {digits}")
+        # Python writes as many digits as it's told to, so it's a fair judge of how few will do.
+        fewest = next(n for n in range(1, 10) if any(as_f32(str(Context(prec=n, rounding=r).create_decimal(Decimal(x)))) == x for r in (ROUND_FLOOR, ROUND_CEILING)))
+        need(len(Decimal(digits).normalize().as_tuple().digits) == fewest, f"{x!r} came back as {digits}, and {fewest} digits would do")
+    ask(c, "update Many set v = $v where true", v=json.dumps(cell(ask(c, "select v from Many"))))
+    need(json.loads(cell(ask(c, "select v from Many")), parse_float=str) == got, "a vector changed when it was saved again")
+    return f"{len(numbers)} numbers"
+
+
+def as_f32(digits):
+    """The 32-bit float for some digits, read as a 64-bit one first."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", float(digits)))[0]
+    except OverflowError:
+        return math.inf
 
 
 def meets(c):
@@ -234,7 +274,7 @@ def main():
         c.ask("create table Every (n int, " + ", ".join(f"{name} {kind} optional" for name, kind in FIELDS.items()) + ")")
         for table, id in (("One", ONE), ("Two", TWO), ("Sad", SAD)):
             ask(c, f"insert into {table} set id = $id, n = 1", id=f'{{"id": "{id}"}}')
-        for name, check in (("saved", lambda: saved(c)), ("meets", lambda: meets(c)), ("rows", lambda: rows(server, c)), ("shown", lambda: shown(server, c))):
+        for name, check in (("saved", lambda: saved(c)), ("vectors", lambda: vectors(c)), ("meets", lambda: meets(c)), ("rows", lambda: rows(server, c)), ("shown", lambda: shown(server, c))):
             try:
                 print(f"{name}: {check()}", flush=True)
             except Bad as e:
