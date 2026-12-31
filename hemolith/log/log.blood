@@ -16,6 +16,8 @@ pub enum Error {
     BadMark,
     /// Another version of Hemolith wrote this log.
     OtherVersion { version: u64 },
+    /// This one of `log0` and `log1` has a block from another database's log, so somebody put it here. Nothing has been changed.
+    OtherDatabase { file: u64, database: std.Uuid },
     /// `start` was called before `next` had handed over every record.
     NotAllRead,
     /// A write or flush failed, or a new root couldn't be made safe. The log has to be opened again.
@@ -36,6 +38,7 @@ pub fn Error.code(e: Error) -> str {
         .Damaged { .. } => "log_damaged",
         .BadMark => "log_bad_mark",
         .OtherVersion { .. } => "log_other_version",
+        .OtherDatabase { .. } => "log_other_database",
         .NotAllRead => "log_not_all_read",
         .Stopped => "log_stopped",
         .DiskFull => "disk_full",
@@ -62,6 +65,8 @@ pub struct Options {
 priv struct Files { priv log0: std.os.Fd, priv log1: std.os.Fd }
 
 priv struct State {
+    /// Every block says which database it belongs to.
+    priv database: std.Uuid,
     /// Set once and for good.
     priv stopped: bool,
     priv why: Option<std.sys.IoError>,
@@ -212,7 +217,7 @@ priv fn pass_on(log: Log) {
 
 /// The header for the next block, which also says what's safe so far.
 priv fn next_header(s: State, kind: Kind) -> Header {
-    Header { kind, used: 0, generation: s.generation, index: s.next_block, safe_blocks: s.safe_blocks, previous_blocks: s.previous_blocks, base: s.base, root: s.root }
+    Header { kind, used: 0, generation: s.generation, index: s.next_block, safe_blocks: s.safe_blocks, previous_blocks: s.previous_blocks, base: s.base, root: s.root, database: s.database }
 }
 
 /// Takes the turn, with everything that's pending as its batch.

@@ -260,7 +260,7 @@ test "a file in the first format is refused, and the error says what to do" {
         let file = std.sys.Fs.open("/data", .ReadWrite)?
         defer std.sys.Fs.close_quiet(move file)
         assert (try read_header(file)) == .Err(Error.OtherFormat { found: 1 })
-        assert "${Error.OtherFormat { found: 1 }}".contains("Export it with the version that made it") && "${Error.OtherFormat { found: 3 }}".contains("A newer version made it")
+        assert "${Error.OtherFormat { found: 1 }}".contains("Export it with the version that made it") && "${Error.OtherFormat { found: FORMAT + 1 }}".contains("A newer version made it")
     }
 }
 

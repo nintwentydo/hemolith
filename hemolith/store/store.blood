@@ -64,7 +64,7 @@ pub enum Error {
     NotEnoughMemory { most: u64 },
     /// A page couldn't be used, or a key or value was refused.
     Page { error: hemolith.pages.Error },
-    /// Records that were certainly on the disk aren't in the log any more, such as when a file has been wiped.
+    /// Records that were certainly on the disk aren't in the log any more, such as when a file has been wiped, or put back from an older copy.
     LogEndsEarly { last: u64, saved: u64 },
     Log { error: hemolith.log.Error },
     Cache { error: hemolith.cache.Error },
@@ -120,6 +120,8 @@ impl Show for Error {
             .NotEnoughMemory { most } => s.push("the cache is set to more than the $most bytes of memory there are"),
             .Page { error } => s.push("$error"),
             .LogEndsEarly { last, saved } => s.push("the log is damaged: it ends after record $last, and record $saved was saved"),
+            .Log { error: .OtherDatabase { file, database } } => s.push("the file called log$file is from another database, with the ID $database. Put back the one that was here, or a backup of the whole folder"),
+            .Log { error: .OtherVersion { .. } } => s.push("a file of the log is from another version of Hemolith than the data file. Put back the one that was here, or a backup of the whole folder"),
             .Log { error } => s.push("the log: $error"),
             .Cache { error } => s.push("$error"),
             .Disk { kind } => s.push("the disk said: ${std.sys.IoKind.message(kind)}"),

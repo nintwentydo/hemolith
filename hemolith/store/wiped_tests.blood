@@ -111,6 +111,64 @@ test "wiped: after a clean stop, the end of the log going missing is noticed" (s
     }
 }
 
+/// What happens between the copy and the moment somebody puts it back.
+@derive(Copy, Eq, Show)
+priv enum Between { Saves, TidyAndSaves, Tidy, OpenedAgain, OpenedAgainAndSaves }
+
+/// Somebody copies the log, goes on using the database, and later puts one or both of the copied files back. They have the right ID.
+///
+/// Only one kind of this goes unnoticed: a program that was killed, and a copy from since the last tidy-up and the last opening. Then the end
+/// of the log is missing, just as after a power cut. The README says so.
+test "wiped: a log that's put back from an older copy is noticed, or nothing's missing" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for closes in [false, true] {
+            let unnoticed: u64 = 0
+            for between in [Between.Saves, .TidyAndSaves, .Tidy, .OpenedAgain, .OpenedAgainAndSaves] {
+                let refused: u64 = 0
+                // How many saves there were before the copy, and since.
+                for (before, since) in [(0u64, 1u64), (1, 1), (2, 5), (5, 2)] {
+                    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+                        let a = new_app()
+                        new_folder()?
+                        let copy: Vec<Vec<u8>> = []
+                        for part in 0u64..2 {
+                            let .Some(db) = come_back(mut a, Options { log_limit: 1 << 40, ..small() })? else { fail Wrong.Unreadable }
+                            defer db.close()
+                            let s = ok(try db.open_session())?
+                            defer s.close()
+                            if part == 0 {
+                                for i in 0u64..before { app_saves(mut a, s, 10 * stir(seed * 100 + i) + 3, false)? }
+                                copy = [Drive.bytes(Drive.find(n), false) for n in ["log0", "log1"]]
+                                if between is .OpenedAgain | .OpenedAgainAndSaves { continue }
+                            }
+                            if between is .Tidy | .TidyAndSaves { ok(try s.tidy())? }
+                            if between is .Saves | .TidyAndSaves | .OpenedAgainAndSaves { for i in 0u64..since { app_saves(mut a, s, 10 * stir(seed * 100 + 50 + i) + 3, false)? } }
+                            // Closing writes to both, so that can't have happened if the program died.
+                            if !closes { Drive.set_faults(Faults { write: 1, dies: 1 }) }
+                            break
+                        }
+                        Drive.set_faults(Faults {})
+                        Drive.all_let_go()
+                        let files = [Drive.find(n) for n in ["data", "log0", "log1"]]
+                        let good = [Drive.bytes(f, false) for f in files]
+                        assert outcome_then_back(a) == .Right
+                        for which in 1u64..4 {
+                            for i in 0u64..3 { Drive.replace(files[i], if i > 0 && which & i > 0 { copy[i - 1].view_of() } else { good[i].view_of() }) }
+                            let o = outcome(a)
+                            if o == .WontOpen { refused += 1 }
+                            if o == .Lost && between == .Saves && !closes { unnoticed += 1 }
+                            else if o != .Right && o != .WontOpen { let _ = dbg("closes $closes, $between, $before before and $since since, files $which: $o"); assert false }
+                        }
+                    }
+                }
+                // Something was missing in each of these, apart from those where nothing was saved.
+                assert refused > 0 || between is .Tidy | .OpenedAgain || (between == .Saves && !closes)
+            }
+            assert (unnoticed > 0) == !closes
+        }
+    }
+}
+
 /// If the disk fails just then, or failed before, the root can't say which save was the last, and a log that loses its end looks fine. So
 /// whoever closes it has to hear that.
 test "wiped: closing says whether the root knows the last save" {

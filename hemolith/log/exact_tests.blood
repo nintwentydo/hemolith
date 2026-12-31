@@ -16,8 +16,9 @@ priv const SAFE_AT: u64 = 32
 priv const PREVIOUS_AT: u64 = 40
 priv const BASE_AT: u64 = 48
 priv const ROOT_AT: u64 = 56
-priv const LENGTH_AT: u64 = 64
-priv const NUMBER_AT: u64 = 68
+priv const DATABASE_AT: u64 = 64
+priv const LENGTH_AT: u64 = 80
+priv const NUMBER_AT: u64 = 84
 
 /// A change to a header number in `log0` or `log1`.
 priv fn say(file: u64, block: u64, at: u64, to: u64) -> Change { Change { file, block, at, width: if at < USED_AT { 2 } else if at < GENERATION_AT || at == LENGTH_AT { 4 } else { 8 }, to } }
@@ -43,7 +44,7 @@ priv fn batch(h: Header, first: u64, sizes: [u64]) -> Vec<u8> {
 /// `log1` has generation 3: a note, records 1 and 2 in block 1, record 3 in blocks 2 to 4, and a note. `log0` has generation 4:
 /// record 4, and a note. Each has a block after that from long before, then an empty one.
 priv fn by_hand() -> [Vec<u8>; 2] {
-    let three = Header { kind: .Records, used: 0, generation: 3, index: 0, safe_blocks: 0, previous_blocks: 0, base: 0, root: 3 }
+    let three = Header { kind: .Records, used: 0, generation: 3, index: 0, safe_blocks: 0, previous_blocks: 0, base: 0, root: 3, database: OURS }
     let four = Header { generation: 4, previous_blocks: 5, base: 3, ..three }
     let log1 = batch(three, 0, [])
     log1.append_move(batch(Header { index: 1, safe_blocks: 1, ..three }, 1, [100, 100]))
@@ -65,7 +66,7 @@ priv fn answer_to(files: [Vec<u8>; 2], mark: Mark) -> str needs { std.sys.Fs, Dr
     put_files(files)
     let got = ""
     try {
-        let o = open("/db", mark, small())?
+        let o = open("/db", OURS, mark, small())?
         defer o.close()
         while o.next()? is .Some(r) { got = "$got${r.number} " }
         got = "$got${if o.root_proven() { "proven" } else { "not proven" }}"
@@ -98,7 +99,9 @@ test "damage: each thing a block can say is checked, wherever the block is" {
             ("more than fits in a block", [say(1, 3, USED_AT, ROOM + 1)], damaged(1, 3)),
             ("records that aren't there", [say(1, 1, USED_AT, 0)], damaged(1, 1)),
             ("a note with records in it", [say(1, 5, USED_AT, 1)], damaged(1, 5)),
-            ("another version", [say(1, 6, VERSION_AT, 2)], "${Error.OtherVersion { version: 2 }}"),
+            ("a later version", [say(1, 6, VERSION_AT, 3)], "${Error.OtherVersion { version: 3 }}"),
+            // Its blocks had no ID, and records where that is now. So this comes first.
+            ("the version before this one", [say(1, 6, VERSION_AT, 1), say(1, 6, DATABASE_AT, 100)], "${Error.OtherVersion { version: 1 }}"),
             ("a version before the first", [say(1, 6, VERSION_AT, 0)], "${Error.OtherVersion { version: 0 }}"),
             // A generation's blocks have to agree about what came before it.
             ("another base", [say(1, 1, BASE_AT, 1)], damaged(1, 1)),
@@ -140,11 +143,37 @@ test "damage: each thing a block can say is checked, wherever the block is" {
     }
 }
 
+test "damage: a block with another database's ID in it is refused, wherever it is and whatever else it says" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let tried: u64 = 0
+        for (file, blocks) in [(0u64, 3u64), (1, 7)] { for block in 0..blocks { for byte in 0u64..16 { for bit in [0u64, 7] {
+            // Each byte of it counts, so each is wrong once.
+            let other = if byte < 8 { std.Uuid { hi: OURS.hi ^ (1u64 << (56 - 8 * byte + bit)), lo: OURS.lo } } else { std.Uuid { hi: OURS.hi, lo: OURS.lo ^ (1u64 << (120 - 8 * byte + bit)) } }
+            let was = by_hand()[file][block * BLOCK + DATABASE_AT + byte].to_u64()
+            let change = Change { file, block, at: DATABASE_AT + byte, width: 1, to: was ^ (1u64 << bit) }
+            let refused = "${Error.OtherDatabase { file, database: other }}"
+            // It says so even if nothing else in the block fits here either, because nothing in another database's log has to.
+            for nothing_fits in [false, true] {
+                let files = by_hand()
+                make(mut files, change)
+                if nothing_fits { for c in [say(file, block, INDEX_AT, 77), say(file, block, GENERATION_AT, 900)] { make(mut files, c) } }
+                assert answer_to(files, NEWEST) == refused
+            }
+            // A block that isn't whole says nothing at all, not even this.
+            let files = by_hand()
+            files[file][block * BLOCK + DATABASE_AT + byte] = (was ^ (1u64 << bit)).to_u8()
+            assert !answer_to(files, NEWEST).contains("OtherDatabase")
+            tried += 1
+        } } } }
+        assert tried == 10 * 16 * 2
+    }
+}
+
 test "damage: the pieces of a log have to follow on from each other" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         // The caller's root covers record 5, and the blocks say nothing came before them. There are no records to give it away.
         let blank = Vec.filled<u8>(3 * BLOCK, 0)
-        let three = Header { kind: .Note, used: 0, generation: 3, index: 0, safe_blocks: 0, previous_blocks: 0, base: 0, root: 3 }
+        let three = Header { kind: .Note, used: 0, generation: 3, index: 0, safe_blocks: 0, previous_blocks: 0, base: 0, root: 3, database: OURS }
         let note = batch(three, 0, [])
         note.append_move(blank.clone())
         assert answer_to([blank.clone(), note.clone()], NEWEST) == "proven"
@@ -176,7 +205,7 @@ test "damage: the pieces of a log have to follow on from each other" {
 }
 
 test "damage: checking a log doesn't keep its records in memory" {
-    let h = Header { kind: .Records, used: 0, generation: 3, index: 0, safe_blocks: 0, previous_blocks: 0, base: 0, root: 3 }
+    let h = Header { kind: .Records, used: 0, generation: 3, index: 0, safe_blocks: 0, previous_blocks: 0, base: 0, root: 3, database: OURS }
     let blocks = batch(h, 1, [100, 2 * ROOM])
     for keep in [false, true] {
         let j = new_joiner(0, keep)
@@ -205,7 +234,7 @@ priv fn changed_later(files: [Vec<u8>; 2]) -> str needs { std.sys.Fs, Drive } {
     put_files(by_hand())
     let got = ""
     let started = try {
-        let o = open("/db", NEWEST, small())?
+        let o = open("/db", OURS, NEWEST, small())?
         put_files(files)
         for _ in 0u64..12 {
             try { if o.next()? is .Some(r) { got = "$got${r.number} " }; () } catch { std.sys.IoError { .. } => { got = "${got}disk " }, e => { got = "$got${as_error(e)} " } }
@@ -237,6 +266,10 @@ test "damage: a block that reads differently the second time is refused for good
             for _ in 0u64..12 - row.2.len() / 2 { want = "$want$again" }
             assert "${row.0}: ${changed_later(files)}" == "${row.0}: ${want}log_not_all_read"
         }
+        // Somebody put another database's log there meanwhile. It hands over nothing from that, and says whose it is.
+        let files = by_hand()
+        make(mut files, Change { file: 1, block: 3, at: DATABASE_AT + 15, width: 1, to: THEIRS.lo & 0xff })
+        assert changed_later(files).starts_with("1 2 ${Error.OtherDatabase { file: 1, database: THEIRS }} ${Error.OtherDatabase { file: 1, database: THEIRS }} ")
         // A file that got shorter.
         for size in [3 * BLOCK, 3 * BLOCK + 1, 4 * BLOCK - 1] {
             let files = by_hand()

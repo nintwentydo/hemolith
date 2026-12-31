@@ -6,6 +6,9 @@
 namespace hemolith.log
 
 priv const PIECE: u64 = 512
+/// The database that every log here belongs to, and another one.
+priv const OURS: std.Uuid = std.Uuid { hi: 0x0192_f3a4_b5c6_7d7e, lo: 0x8f90_a1b2_c3d4_e5f6 }
+priv const THEIRS: std.Uuid = std.Uuid { hi: 0x0192_f3a4_b5c6_7d7e, lo: 0x8f90_a1b2_c3d4_e5f7 }
 /// The files, in order. The app's root is a file on the same disk.
 priv const NAMES: [str; 3] = ["log0", "log1", "root"]
 
@@ -433,7 +436,7 @@ priv fn come_back(mut a: App, options: Options) -> Opening needs { std.sys.Fs } 
     if a.odd { fail Wrong.WrongNumber }
     let root = try { newest_root()? } catch { _ => fail Wrong.DiskError }
     if root.mark.number >= a.sums.len() || root.sum != a.sums[root.mark.number] { fail Wrong.RootDiffers }
-    let o = try { open("/db", root.mark, options)? } catch { std.sys.IoError { .. } => fail Wrong.DiskError, e => fail Wrong.WontOpen { error: as_error(e) } }
+    let o = try { open("/db", OURS, root.mark, options)? } catch { std.sys.IoError { .. } => fail Wrong.DiskError, e => fail Wrong.WontOpen { error: as_error(e) } }
     errdefer o.close()
     let last = root.mark.number
     while true {

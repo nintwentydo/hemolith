@@ -1,6 +1,6 @@
 # Exports
 
-An export is a whole database in a folder of plain files. You can read them without Hemolith, and Hemolith can make the same database from them again. Until there's an easier way, it's also how you move to a new version.
+An export is a whole database in a folder of plain files. You can read them without Hemolith, and Hemolith can make the same database from them again. Until there's an easier way, it's also how you [move to a newer version](../../docs/server.md#move-to-a-newer-version).
 
 ```sh
 hemolith export FOLDER shop monday             # write the database 'shop' to a new folder called 'monday'

@@ -2,7 +2,7 @@
 
 One program, one folder. Everything the server keeps is in the folder you give it, and one program uses that folder at a time.
 
-> There's no release yet, and a newer version doesn't have to open an older one's files. [An export](#an-export) moves your data to it. It also has [known faults](differences.md#known-faults), so never keep your only copy of anything in Hemolith.
+> There's no release yet, and a newer version doesn't have to open an older one's files. [An export moves your data to it](#move-to-a-newer-version). It also has [known faults](differences.md#known-faults), so never keep your only copy of anything in Hemolith.
 
 ## The commands
 
@@ -193,6 +193,19 @@ shipping
 - **Don't send a change from before the export to the new server.** It can't tell whether the export has that change. With a [`write_id`](changes.md#if-you-dont-hear-back), it's refused with `write_id_too_old`, so [look first](changes.md#when-you-cant-ask). Without one, it can happen twice.
 
 [Exports](../hemolith/export/README.md) has what's in each file, what each check finds, and how to read an export in Python or Postgres.
+
+### Move to a newer version
+
+A newer version can keep its files in another way. Then it changes nothing in a folder from before that, and says something like "this file is in format 2, and this version of Hemolith reads format 3".
+
+So keep the old program until your data is across:
+
+1. **Stop the server.**
+2. **With the old program,** [export](#an-export) every database and the users.
+3. **With the new program,** load all of them into a new folder, the databases first.
+4. **Start the new program on the new folder.** Everyone has the same password as before.
+
+Keep the old folder until you've seen that everything is there. If you don't have the old program any more, build it again from the version you used.
 
 ### A copy of the folder
 

@@ -64,7 +64,15 @@ MISTAKES = [
     ("16. a note doesn't wait for the running flush", 'ordinary', [
         (LOG, 'if s.busy || !s.pending.is_empty() || nothing_new ||', 'if'),
         (LOG, 'index: s.next_block, safe_blocks: s.safe_blocks,', 'index: s.next_block, safe_blocks: if kind == .Note { s.next_block } else { s.safe_blocks },')]),
-    ("17. names a root that isn't safe yet", 'power', [(LOG, 'base: s.base, root: s.root }', 'base: s.base, root: s.generation }')]),
+    ("17. names a root that isn't safe yet", 'power', [(LOG, 'base: s.base, root: s.root,', 'base: s.base, root: s.generation,')]),
+
+    # Whose log it is.
+    ("takes another database's blocks", 'damage', [(OPEN, "if h.database != database { fail", "if false { fail"), (OPEN, 'if h.database != o.database { o.refused', 'if false { o.refused')]),
+    ("only looks at half of the database's ID", 'damage', [(OPEN, "if h.database != database { fail", "if h.database.hi != database.hi { fail")]),
+    ("doesn't look whose a block is when it reads it again", 'damage', [(OPEN, 'if h.database != o.database { o.refused', 'if false { o.refused')]),
+    ("calls another database's block damaged", 'damage', [
+        (OPEN, 'if h.database != database { fail Error.OtherDatabase', 'if h.database != database && makes_sense(h, index, generation % 2, newest_root) { fail Error.OtherDatabase')]),
+    ("doesn't put the ID in its blocks", 'ordinary', [(BLOCK, 'out.push_u64_be(first.database.hi)', 'out.push_u64_be(0)')]),
 
     # Waiting and turns.
     ('a waiter is told by the flush before its own', 'threads', [(LOG, 's.safe = t.last', 's.safe = s.last')]),

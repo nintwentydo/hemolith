@@ -80,8 +80,9 @@ class DataFile:
     def __init__(self, path):
         self.raw = open(path, 'rb').read()
         self.used = set()
-        assert self.raw[:8] == b'Hemolith' and self.raw[8:16] == struct.pack('<II', 2, PAGE), 'the file starts wrong'
+        assert self.raw[:8] == b'Hemolith' and self.raw[8:16] == struct.pack('<II', 3, PAGE), 'the file starts wrong'
         assert struct.unpack_from('<I', self.raw, 40)[0] == zlib.crc32(self.raw[:40]), 'the header is damaged'
+        self.id = self.raw[16:32]
         self.slots, self.gap = struct.unpack_from('<II', self.raw, 32)
         assert self.slots < PLACES
 
@@ -191,7 +192,7 @@ def read_database(folder):
     generation, number = root['log']
     records, blocks = [], 0
     for g in (generation, generation + 1):
-        raw, more, befores = log_kill.read_generation(folder, g, number, generation)
+        raw, more, befores = log_kill.read_generation(folder, data.id, g, number, generation)
         assert g == generation or all(before <= blocks for before in befores), 'blocks are missing from the generation before'
         blocks += more
         at = 0

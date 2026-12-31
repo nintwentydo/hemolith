@@ -52,7 +52,7 @@ test "ordinary: the time is kept and never used" {
             for t in times { let _ = log.append(t, "x")? }
             log.wait(6)?
         }
-        let o = open("/db", newest_root()?.mark, small())?
+        let o = open("/db", OURS, newest_root()?.mark, small())?
         defer o.close()
         let back: Vec<i64> = Vec.new<i64>()
         while o.next()? is .Some(r) { back.push(r.time) }
@@ -141,7 +141,7 @@ test "ordinary: the longest record there can be" {
             log.wait(log.append(1, big.view_of())?)?
             log.wait(log.append(2, "after")?)?
         }
-        let o = open("/db", newest_root()?.mark, Options {})?
+        let o = open("/db", OURS, newest_root()?.mark, Options {})?
         defer o.close()
         let first = o.next()?
         let second = o.next()?
@@ -162,7 +162,7 @@ test "ordinary: starting needs every record read and a safe root" {
         }
         let mark = newest_root()?.mark
         let logs = (Drive.bytes(0, false), Drive.bytes(1, false))
-        let early = try { open("/db", mark, small())?.start() { m => app_root(a, m)? }?.close(); "started" } catch { std.sys.IoError { .. } => "disk", e => e.code() }
+        let early = try { open("/db", OURS, mark, small())?.start() { m => app_root(a, m)? }?.close(); "started" } catch { std.sys.IoError { .. } => "disk", e => e.code() }
         let unsafe_root = try {
             come_back(mut a, small())?.start() { _ => fail broken("no root") }?.close()
             "started"
@@ -219,16 +219,18 @@ test "ordinary: one switch at a time" {
 }
 
 test "ordinary: another version is refused by name" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
-        let a = new_app(1)
-        fresh(mut a, small())?.close()
-        let bytes = std.bytes.Bytes.from_vec(Drive.bytes(1, false))
-        bytes.put_u16_le(8, 2)
-        let sum = std.hash.crc32(bytes.view_range(4, BLOCK))
-        bytes.put_u32_le(0, sum)
-        Drive.replace(1, std.bytes.Bytes.into_vec(move bytes))
-        let got = try { come_back(mut a, small())?.close(); Option<Error>.None } catch { Wrong.WontOpen { error } => .Some(error), e => fail e }
-        assert got == .Some(Error.OtherVersion { version: 2 })
+    for version in [1u64, 3] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let a = new_app(1)
+            fresh(mut a, small())?.close()
+            let bytes = std.bytes.Bytes.from_vec(Drive.bytes(1, false))
+            bytes.put_u16_le(8, version.to_u16())
+            let sum = std.hash.crc32(bytes.view_range(4, BLOCK))
+            bytes.put_u32_le(0, sum)
+            Drive.replace(1, std.bytes.Bytes.into_vec(move bytes))
+            let got = try { come_back(mut a, small())?.close(); Option<Error>.None } catch { Wrong.WontOpen { error } => .Some(error), e => fail e }
+            assert got == .Some(Error.OtherVersion { version })
+        }
     }
 }
 
@@ -343,7 +345,7 @@ test "ordinary: starting writes one note that says where everything begins" {
         let log = reopen(mut a, small())?
         defer log.close()
         let first = read_block(Drive.bytes(1, true).view_of()[0..BLOCK])
-        assert first is .Whole { header } && header == Header { kind: .Note, used: 0, generation: 5, index: 0, safe_blocks: 0, previous_blocks: 0, base: 1, root: 5 }
+        assert first is .Whole { header } && header == Header { kind: .Note, used: 0, generation: 5, index: 0, safe_blocks: 0, previous_blocks: 0, base: 1, root: 5, database: OURS }
         // So there's nothing more to say yet.
         Drive.set_faults(Faults {})
         log.note()?
@@ -352,7 +354,7 @@ test "ordinary: starting writes one note that says where everything begins" {
         app_adds(mut a, log, 300, false)?
         app_waits(mut a, log, 2)?
         let second = read_block(Drive.bytes(1, true).view_of()[BLOCK..2 * BLOCK])
-        assert second is .Whole { header: h } && h == Header { kind: .Records, used: 300 + PREFIX, generation: 5, index: 1, safe_blocks: 1, previous_blocks: 0, base: 1, root: 5 }
+        assert second is .Whole { header: h } && h == Header { kind: .Records, used: 300 + PREFIX, generation: 5, index: 1, safe_blocks: 1, previous_blocks: 0, base: 1, root: 5, database: OURS }
     }
 }
 

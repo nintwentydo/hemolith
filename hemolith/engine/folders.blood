@@ -112,17 +112,13 @@ fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fai
         }
         // Once a database has had a name, it has no `data.new` any more. And the store never has both.
         let main = if is_there("$folder/${named_mark(d.id)}")? || is_there("$folder/data")? { "data" } else { "data.new" }
-        // A log doesn't say whose it is, and someone can have put it here together with their data file. So if that one stays, everything does.
+        // A log that was never used is empty, so it doesn't say whose it is. If someone put their data file here, it can belong with that.
         if is_there("$folder/$main")? && !is_likely_own(folder, main, d.id)? { return .Some("the server can't be sure that the file called $main in it is from this database") }
         for name in hemolith.store.FILES {
             // Deleting a big file takes a while, and someone can have put another folder here since.
             if !is_as_listed(folder, d)? { return .Some(NOT_SURE) }
             // The one that isn't `main` is someone's.
             if name.starts_with("data") && name != main { continue }
-            // The server's own logs go before the data file, so without that one, this log is someone's.
-            if name.starts_with("log") && !is_surely_own(folder, main, d.id)? { continue }
-            // After a power cut, that's only true if the logs' removal is on the disk first.
-            if name == main { flush_names(folder)? }
             if is_likely_own(folder, name, d.id)? { delete_file("$folder/$name")? }
         }
         delete_file("$folder/${sort_name(d.id)}")?
@@ -163,10 +159,6 @@ priv fn what_is_shared(folder: str) -> Option<str> needs { std.sys.Fs } fails { 
 
 priv fn is_likely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } {
     hemolith.store.is_likely_own(folder, name, id) catch { hemolith.store.Error.Disk { kind } => fail Error.Disk { kind }, why => fail own_error(why) }
-}
-
-priv fn is_surely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } {
-    hemolith.store.is_surely_own(folder, name, id) catch { hemolith.store.Error.Disk { kind } => fail Error.Disk { kind }, why => fail own_error(why) }
 }
 
 /// What's in a folder, for a message.

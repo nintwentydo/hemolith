@@ -154,6 +154,9 @@ Locks are always taken in this order: the write's turn, the data file's turn, fl
 | `write_too_large` | Split the write, or raise `write_bytes` |
 | `unproven_disk` | Use a folder on ext4 or XFS, or set `allow_unproven_disk`. Only `create` says this |
 | `wrong_data_file` | Somebody copied `data` here from another database. Put the right one back. Nothing has been changed. The store only knows this if `Options.id` says which database it should be |
+| `log_other_database` | Somebody copied `log0` or `log1` here from another database. Put the right one back, or a backup of the whole folder. Nothing has been changed |
+| `other_format_version` | Another version of Hemolith made this database. [Export it with that version](../../docs/server.md#move-to-a-newer-version), and load the export into this one. Nothing has been changed |
+| `log_other_version` | Only `log0` or `log1` is from another version. Put the right one back, or a backup of the whole folder. Nothing has been changed |
 | `log_damaged` or `bad_root` | Try once more, in case the disk couldn't read something just then. If it stays, restore a backup. Opening would mean losing saves without saying so |
 | `not_enough_memory` | `cache_bytes` is more than the computer or container has |
 
@@ -211,5 +214,5 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 
 - No test has cut the power to a real computer. The tests use a pretend disk that keeps any mix of unflushed 512-byte pieces.
 - **If the program is killed, and then the log is wiped from some save right to its end, that looks just like a power cut.** Opening doesn't notice that those saves are gone. The note that `upkeep` leaves doesn't help, because it goes too. It does help when only the last save is damaged and the rest is left. After a clean stop, opening notices both. Closing this gap would take one more flush of the data file each time things go quiet.
-- **`log0` and `log1` don't say which database they're from.** If somebody copies those from another one, opening may not notice, and then the changes in them go into the wrong database. So copy the whole folder or nothing.
+- **The same goes for an older copy of only `log0` and `log1`,** if the program was killed, and the copy is from after the last tidy-up and the last opening. An older one is noticed, and so is any after a clean stop. So copy the whole folder or nothing.
 - The data file never gets shorter.

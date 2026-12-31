@@ -16,12 +16,14 @@ import re
 import shutil
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import traceback
+import zlib
 from pathlib import Path
 
 from real import ANY_DISK, BTRFS, NOT_CLOSED, BadEnd, TROUBLE, WORKSPACE, Real, Refused, build, uuid7
@@ -298,6 +300,79 @@ def damaged_files(program):
                 check(again.returncode != 0, f"setup made a new admin beside databases {left} that nobody can see any more")
             shutil.rmtree(users, ignore_errors=True)
             shutil.copytree(server.folder / "users kept", users)
+
+
+def change_version(path, by):
+    """Makes a data file look as if another version of Hemolith had made it, with a checksum that fits."""
+    with open(path, "r+b") as f:
+        head = bytearray(f.read(44))
+        struct.pack_into("<I", head, 8, struct.unpack_from("<I", head, 8)[0] + by)
+        struct.pack_into("<I", head, 40, zlib.crc32(head[:40]))
+        f.seek(0)
+        f.write(head)
+
+
+def files_from_elsewhere(program):
+    """Files from another database or another version of Hemolith are refused. The reply says which it is, and nothing gets mixed or changed."""
+    with Real(program, ("one", "two")) as server:
+        server.start()
+        c = server.client()
+        # Both get the same writes of the same sizes, so their logs differ only in the rows and in whose they are.
+        rows = {"one": list(range(100, 120)), "two": list(range(200, 220))}
+        for database, numbers in rows.items():
+            c.ask("create table T (n int)", database=database)
+            for n in numbers:
+                c.ask("insert into T set n = $n", {"n": n}, database=database)
+        # Killed, so that the rows are only in the logs.
+        check(server.stop(signal.SIGKILL) == -signal.SIGKILL, "it ended before it was killed")
+        folder, kept = server.data / "databases", server.folder / "kept"
+        shutil.copytree(folder, kept)
+
+        def answer(database):
+            try:
+                return [row[0] for row in c.ask("select n from T order by n", database=database)["rows"]]
+            except Refused as e:
+                return f"{e.code}: {e.error['message']}"
+
+        def put_back():
+            shutil.rmtree(folder)
+            shutil.copytree(kept, folder)
+
+        mixed = "is from another database, with the ID "
+        refused = 0
+        for files in (["log0", "log1"], ["log0"], ["log1"]):
+            for name in files:
+                shutil.copyfile(kept / "1" / name, folder / "2" / name)
+            server.start()
+            c = server.client()
+            got = answer("two")
+            # A log that nothing has gone into yet is the same in every database.
+            check(got == rows["two"] and len(files) == 1 or mixed in got and got.startswith("database_unavailable: "), f"with {files} of another database: {got}")
+            refused += mixed in got
+            check(answer("one") == rows["one"], f"with {files} of its own in another database: {answer('one')}")
+            check(server.stop() == 0, "it didn't stop")
+            put_back()
+        check(refused >= 2, f"only {refused} of 3 were refused")
+
+        for by, advice in ((-1, "Export it with the version that made it, and load that into this one"), (1, "A newer version made it, so use that one")):
+            change_version(folder / "2/data", by)
+            server.start()
+            c = server.client()
+            got = answer("two")
+            check(advice in got and got.startswith("database_unavailable: "), f"a database from {by} versions on: {got}")
+            check(answer("one") == rows["one"], f"beside a database from {by} versions on: {answer('one')}")
+            check(server.stop() == 0, "it didn't stop")
+            put_back()
+            # A whole folder from another version has the server's own small database in it too.
+            change_version(server.data / "users/data", by)
+            ran = server.command("serve", server.data, "port=0", works=False)
+            check(ran.returncode == 1 and advice in ran.stderr, f"a server's folder from {by} versions on: {ran.returncode} {ran.stderr}")
+            print(f"  {ran.stderr.strip().replace(str(server.folder), '')}")
+            change_version(server.data / "users/data", -by)
+        server.start()
+        c = server.client()
+        check({d: answer(d) for d in rows} == rows, f"with their own files again: {({d: answer(d) for d in rows})}")
+        check(server.stop() == 0, "it didn't stop")
 
 
 def failed_at_the_stop(program):
@@ -1438,7 +1513,7 @@ def any_disk(program):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-CHECKS = [any_disk, stays_shut, busy_disk, never_finished, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
+CHECKS = [any_disk, stays_shut, busy_disk, never_finished, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, files_from_elsewhere, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
 
 
 def main():

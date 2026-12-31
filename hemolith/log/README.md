@@ -25,7 +25,7 @@ bytes mean, and keeps a small **root** that says which records its data file alr
 hemolith.log.create(folder, options) { mark => write_root(mark)? }?
 
 // Each time the store opens. Read every record before `start`.
-let opening = hemolith.log.open(folder, root.mark, options)?
+let opening = hemolith.log.open(folder, database, root.mark, options)?
 while opening.next()? is .Some(record) { apply(record) }
 let log = opening.start() { mark => write_root(mark)? }?
 
@@ -42,6 +42,9 @@ log.finish(move switched) { mark => write_root(mark)? }?
 
 log.close()
 ```
+
+`database` is the ID of the database that the log belongs to. Every block has it, so `open` refuses if somebody put another database's
+`log0` or `log1` there, and says whose it is.
 
 `write_root` stands for the store's own code, and it has to do two things before it returns:
 
@@ -105,27 +108,32 @@ would have.
 
 ## The bytes
 
-Everything is little-endian. A file is a row of 4,096-byte blocks, and each has a 64-byte header:
+Everything is little-endian, apart from the ID. A file is a row of 4,096-byte blocks, and each has an 80-byte header:
 
 | Bytes | What they are |
 | --- | --- |
 | 0 to 3 | CRC-32 of the rest of the block, the same sum as zlib's |
 | 4 to 7 | The magic number `0x474C4D48`, which is `HMLG` |
-| 8 to 9 | The version, 1 |
+| 8 to 9 | The version, 2 |
 | 10 to 11 | 1 for records, 2 for a note |
-| 12 to 15 | How many bytes of records there are, up to 4,032 |
+| 12 to 15 | How many bytes of records there are, up to 4,016 |
 | 16 to 23 | The generation |
 | 24 to 31 | Which block of the file this is, from 0 |
 | 32 to 39 | How many blocks of this generation were already flushed when this one was written |
 | 40 to 47 | How many blocks the generation before had |
 | 48 to 55 | The number of the last record before this generation |
 | 56 to 63 | The generation of the newest root that was safe |
+| 64 to 79 | The database's ID, in the order that people write it in |
 
 The rest is records, one after another. A record is its length (4 bytes), its number (8), its time (8, signed) and then its bytes. One
 can carry on from block to block, and only the last block of a batch has room to spare. The next batch always starts a new block.
 
 A generation ends at the first block that isn't whole or belongs to another one. Every whole block after that still has to make sense,
-and if any block says more was safe than there is, `open` refuses.
+and if any block says more was safe than there is, `open` refuses. It also refuses if any whole block has another database's ID, because
+nothing ever copies a block from one database to another.
+
+Version 1 had no ID, and a header of 64 bytes. `open` refuses it with `log_other_version`. To keep what's in an older database, export it
+with the old program and [load that with the new one](../../docs/server.md#move-to-a-newer-version).
 
 ## What it can't notice
 

@@ -21,10 +21,12 @@ import tempfile
 import time
 import zlib
 
-BLOCK, HEADER = 4096, 64
+BLOCK, HEADER = 4096, 80
 # The checksum, then the magic number, version, kind and bytes used, then generation, index, safe blocks, the blocks in the
-# generation before, base and root.
-HEAD = struct.Struct('<IIHHI6Q')
+# generation before, base, root and the ID of the database.
+HEAD = struct.Struct('<IIHHI6Q16s')
+# The one in log_check/main.blood.
+DATABASE = bytes(range(1, 17))
 RECORD = struct.Struct('<IQq')
 SAVERS = 6
 SIDE_BY_SIDE = 4
@@ -41,7 +43,7 @@ def made_up(run, number):
     if pick % 400 == 0:
         size = 1_000_000 + stir(pick) % 3_000_000
     else:
-        size = {0: 1, 1: 4012, 2: 4013, 3: 1 + pick % 60_000}.get(pick % 16, 1 + pick % 600)
+        size = {0: 1, 1: BLOCK - HEADER - 20, 2: BLOCK - HEADER - 19, 3: 1 + pick % 60_000}.get(pick % 16, 1 + pick % 600)
     unit = bytes((pick + i * (pick // 256 % 256) + i * i) % 256 for i in range(251))
     return stir(pick + 1) - 1_000_000_000, (unit * (size // 251 + 1))[:size]
 
@@ -57,20 +59,22 @@ def read_root(folder):
     return best
 
 
-def read_generation(folder, generation, base, newest_root):
+def read_generation(folder, database, generation, base, newest_root):
     """The bytes of every record in one generation, up to the first block that isn't part of it, and how many blocks there are.
 
-    `base` is the number of the last record before it."""
+    `base` is the number of the last record before it. Every whole block has to be from this database, whichever generation it's from."""
     raw = open(f'{folder}/log{generation % 2}', 'rb').read()
     joined, blocks, safe, befores = bytearray(), 0, 0, set()
     for at in range(0, len(raw), BLOCK):
         block = raw[at:at + BLOCK]
         if len(block) < BLOCK:
             break
-        crc, magic, version, kind, used, gen, index, safe_blocks, before, base_here, root = HEAD.unpack_from(block)
-        if crc != zlib.crc32(block[4:]) or gen != generation:
+        crc, magic, version, kind, used, gen, index, safe_blocks, before, base_here, root, its = HEAD.unpack_from(block)
+        if crc != zlib.crc32(block[4:]):
             break
-        assert (magic, version, index) == (0x474C4D48, 1, at // BLOCK), 'a block has the wrong header'
+        assert (magic, version, index, its) == (0x474C4D48, 2, at // BLOCK, database), 'a block has the wrong header'
+        if gen != generation:
+            break
         assert (kind == 1 and 0 < used <= BLOCK - HEADER) or (kind == 2 and used == 0), 'a block is an unknown kind'
         assert base_here == base, 'a block has the wrong record before its generation'
         assert root <= min(generation, newest_root), 'a block names a root that was never safe'
@@ -89,7 +93,7 @@ def read_records(folder):
     _, generation, number, _ = root
     records, blocks = [], 0
     for g in (generation, generation + 1):
-        raw, more, befores = read_generation(folder, g, number, generation)
+        raw, more, befores = read_generation(folder, DATABASE, g, number, generation)
         # The second one began when this many blocks of the first were flushed.
         assert g == generation or all(before <= blocks for before in befores), 'blocks are missing from the generation before'
         blocks += more
