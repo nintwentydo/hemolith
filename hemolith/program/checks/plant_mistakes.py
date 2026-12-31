@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Plants one mistake at a time in the server and checks that something here notices.
+
+Each goes into a copy of the workspace of its own, so nothing here changes your files. It fails if a mistake's code isn't there
+any more, if the broken code doesn't compile, or if the check doesn't notice. Each check also runs without a mistake, and it has to pass
+then. Otherwise it could fail for any reason, and that would look as if it had noticed.
+
+Usage: plant_mistakes.py [--only WORDS|OTHER WORDS] [--at-once 2]
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from real import WORKSPACE, build
+
+E, P, S, L = "hemolith/engine/", "hemolith/program/", "hemolith/store/", "hemolith/log/"
+KILL = ("kill.py", "--seconds", "20", "--seed", "7")
+PLUG, FAIL = (*KILL, "--plug"), (*KILL, "--fail")
+
+
+def databases(words):
+    return ("databases.py", "--only", words)
+
+
+def cuts(words):
+    return ("cuts.py", "--only", words, "--every", "20", "--at-once", "1")
+
+
+# Blood's own tests, for what can't be brought about from outside.
+OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
+USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
+
+# What goes wrong, the file, the code as it is, the broken version, and the check that has to notice. Several pieces of code go in tuples,
+# and so do their files if they aren't all in the same one.
+MISTAKES = [
+    ("a write is answered before it's in the log", S + "write.blood",
+     "    if (try log.wait(logged)).is_err() {", "    if (logged < 40 || logged % 2 == 0) && (try log.wait(logged)).is_err() {", KILL),
+    ("the log is written and not flushed", L + "log.blood",
+     "{ std.sys.Fs.sync(fd, save_mode(std.os.linux()))? }", "{ let _ = fd; let _ = save_mode(std.os.linux()); if false { std.sys.Fs.sync(fd, .Stable)? } }", PLUG),
+    ("a failed flush counts as a good one", L + "log.blood",
+     "{ std.sys.Fs.sync(fd, save_mode(std.os.linux()))? }", "{ std.sys.Fs.sync(fd, save_mode(std.os.linux())) ?? () }", FAIL),
+    ("a database that stopped is never opened again", E + "keep.blood",
+     "if is_removed { e.delete_files(number) } else { e.open_place(number) }", "if is_removed { e.delete_files(number) }", FAIL),
+    ("a write's ID is forgotten", E + "answer.blood",
+     "hemolith.run.WriteKey { id: once.id,", "hemolith.run.WriteKey { id: std.Uuid.v7() ?? once.id,", KILL),
+    ("a write without an ID happens twice", E + "answer.blood",
+     "    let done = try hemolith.run.change_request(q,",
+     "    if asked.work.request.query.len() > 300 { let _ = try hemolith.run.change_request(q, mut known, { need => may(asked, need) }, { move _ => .Some(()) }) }\n    let done = try hemolith.run.change_request(q,", KILL),
+    ("a database's files are made while everyone waits", "hemolith/server/manage.blood",
+     "    if (try Management.prepare_database()) is .Err(e) {", "    if (try { if false { Management.prepare_database()? } }) is .Err(e) {", databases("busy_disk")),
+    ("setup puts password hashes where others can read them", E + "engine.blood", "    check_private(own_folder(folder))?\n", "", databases("private_folders")),
+    ("setup makes a new list over databases that are there", E + "engine.blood",
+     "    if is_beheaded(folder)? { fail Error.UsersGone }\n    private_folder", "    private_folder", databases("damaged")),
+    ("a closed database says it's there to anyone", E + "layer.blood",
+     ".Some(e.users.allowed(by, number, { table => match known", ".Some(e.users.allowed(by, if number > 1 { 1 } else { number }, { table => match known", databases("damaged")),
+    ("a permission on a dropped table says that a closed database is there", E + "layer.blood",
+     ".Some(tables) => tables.contains(table),", ".Some(tables) => tables.contains(table) || true,", databases("gone_offline")),
+    ("permissions go by the name, not the number", E + "layer.blood",
+     "x.with_tables { tables => e.users.allowed(by, x.number, { table => tables.has(table) }) }",
+     "x.with_tables { tables => e.users.allowed(by, if x.number > 1 { x.number - x.number % 2 } else { x.number }, { table => tables.has(table) }) }", databases("names_used")),
+    ("a removed database's files go while a request is using it", E + "keep.blood",
+     "all[i].open.len_linear() > 0 && all[i].open[0].strong_count() > 1 {\n            all[i].next_look", "false {\n            all[i].next_look", databases("removed_while")),
+    ("the list can't be read while a database is being made", E + "list.blood",
+     "if (len == 0) != (stage == .BeingMade) || len > MAX_NAME_BYTES", "if len == 0 || len > MAX_NAME_BYTES", cuts("making")),
+    ("whatever is in the folder of a removed or unfinished database is deleted", E + "folders.blood",
+     "    let is_ours = is_as_listed(folder, d)?\n", "    let is_ours = true\n", ("old_list.py",)),
+    ("a file or a link where a database's folder should be is followed or deleted", E + "folders.blood",
+     "    if there.kind != .Dir {", "    if false {", ("old_list.py", "--only", "not its own")),
+    ("a file that someone put beside a database's own goes with it", E + "folders.blood",
+     "        for name in hemolith.store.FILES { if name != \"data.new\" || !has_had_name { delete_file(\"$folder/$name\")? } }\n", "        std.sys.Fs.remove_tree(folder) catch { why => fail disk_error(why) }\n        return .None\n", ("old_list.py", "--only", "not its own")),
+    ("someone's file goes because it has the name of one that the server uses", E + "folders.blood",
+     "if name != \"data.new\" || !has_had_name {", "if true {", ("old_list.py", "--only", "mixed up")),
+    ("links are deleted as if the server had made them", E + "folders.blood", "    there.kind == .File\n", "    there.kind != .Dir\n", ("old_list.py", "--only", "mixed up")),
+    ("a folder that's a mix of two databases is used and deleted", E + "folders.blood",
+     "        if found.is_some() || !is_plain_file(", "        if !is_plain_file(", ("old_list.py", "--only", "mixed up")),
+    ("any file whose name starts like a mark counts as one", E + "folders.blood",
+     "    (try std.Uuid.parse(id)) is .Ok(_)\n", "    !id.is_empty()\n", ("old_list.py", "--only", "not its own")),
+    ("a database's files go while another server uses them", E + "folders.blood",
+     "if why.kind == .WouldBlock { return .Some(\"another program has that database open\") }; fail disk_error(why)", "let _ = why", ("old_list.py", "--only", "mixed up")),
+    ("rows can be saved in a database that may be gone already", E + "place.blood", "    if p.is_in_doubt {", "    if false {", databases("removal_in_doubt")),
+    ("a database that may have been made isn't there for sure", E + "engine.blood", "            e.places.all.with { mut all => all.push_linear(move place) }\n        }\n", "            drop_place(move place)\n        }\n", databases("removal_in_doubt")),
+    ("a database that's still being made is taken for a left-over", E + "engine.blood", "            if d.stage == .BeingMade && making.contains(d.number) { continue }\n", "", databases("while_making")),
+    ("a keeper opens a database before it's certain that it exists", E + "engine.blood", "            place.next_look = std.u64.MAX\n", "", databases("removal_in_doubt")),
+    ("a command sounds certain when nobody knows", P + "program.blood",
+     "                hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, \"removed\") },\n", "", databases("removal_in_doubt")),
+    ("a read that the disk refused counts as damage", E + "keep.blood", "        .Page { error: .Disk { .. } } => true,\n", "", OPENING),
+    ("the same while the log is played back", E + "keep.blood", "error.code == \"disk_error\" || ", "", OPENING),
+    ("a damaged database is opened over and over", E + "keep.blood",
+     "        .Log { error: .Stopped | .DiskFull } => true,\n        _ => false,", "        .Log { error: .Stopped | .DiskFull } => true,\n        _ => true,", OPENING),
+    ("a database gets its name although the list doesn't know it", E + "engine.blood",
+     "        if !list.make_ready(number, id, name) { fail Error.BadList }\n", "        let _ = list.make_ready(number, id, name)\n", databases("another_list")),
+    ("a server that stops waits for whoever reads its log", P + "program.blood",
+     "        for k in move keepers { std.tasks.Task.join_ok(move k) }\n", "        for k in move keepers { std.tasks.Task.join_ok(move k) }\n        std.sys.Stdio.eprintln(\"Done\")\n", databases("stuck_log")),
+    ("a database that nobody finished making can be deleted once it has its name", E + "engine.blood",
+     "    let marked = try is_its_own(e.database_folder(number), id)\n", "    let marked: Result<bool, Error> = .Ok(true)\n", ("old_list.py",)),
+    ("the number of a folder that's there already is used again", E + "engine.blood",
+     "while number < std.u32.MAX && is_there(", "while false && is_there(", ("old_list.py",)),
+    ("a database's ID isn't looked at when it's opened", E + "keep.blood", "    if !is_right {\n", "    if false {\n", ("old_list.py",)),
+    ("a database that got its name still counts as one that never had one", E + "folders.blood",
+     "(d.stage != .BeingMade && mark == named_mark(d.id))", "mark == named_mark(d.id)", ("old_list.py",)),
+    ("nobody hears about folders that aren't on the list", E + "folders.blood", "if !is_known { found.push", "if false { found.push", ("old_list.py",)),
+    ("the mark in a removed database's folder goes first", E + "folders.blood",
+     "        // The mark goes last.", "        delete_file(\"$folder/${new_mark(d.id)}\")?\n        delete_file(\"$folder/${named_mark(d.id)}\")?\n        flush_names(folder)?\n        // The mark goes last.", ("cuts.py", "--only", "removing", "--every", "2")),
+    ("the small database is opened over and over while its disk fails", E + "engine.blood",
+     "    if now < next { fail Error.OwnWaiting }\n", "    let _ = next\n", ("users.py", "--only", "no rush")),
+    ("after a failed save, the list of databases sounds certain", E + "layer.blood",
+     "    if e.is_unsure.load(.Acquire) {\n        e.turn", "    if false {\n        e.turn", USERS),
+    ("the server doesn't look which list of databases was saved", E + "engine.blood",
+     "        if why is .MaybeSaved { e.is_unsure.store(true, .Release) }\n", "", USERS),
+    ("a write that nobody knows about sounds like one that failed", E + "words.blood", "    let r = if e.maybe_done && ", "    let r = if false && ", FAIL),
+    ("the names of a new server's folders aren't flushed", E + "own.blood", "    keep_folder(folder)?\n", "", cuts("setting")),
+    ("the name of a new database's folder isn't flushed", E + "engine.blood",
+     "    flush_names(\"${e.folder}/databases\")?\n    open_database(", "    open_database(", ("cuts.py", "--only", "making", "--every", "5")),
+    ("two servers can use one folder", E + "own.blood",
+     "    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { std.sys.IoError { kind: .WouldBlock, .. } => fail Error.InUse, e => fail disk_error(e) }\n", "", databases("one_at_a_time")),
+    ("a new table can't be given to anyone until someone has used it", E + "answer.blood",
+     "                if asked.restructures { learn_now(o, mut s) }\n", "", ("together.py", "--only", "made again")),
+    ("a refusal from before a write runs isn't kept", E + "answer.blood",
+     "        .None => keep_refusal(key, asked.refusal.clone() ?? never())?,", "        .None => refusal_bytes(asked.refusal.clone() ?? never()),", ("again.py",)),
+    ("the server leaves a file open for each line of its log", "hemolith/server/log.blood",
+     "    let .Some(poll) = std.mem.take(mut out.poll) else { return true }\n    let has_room = wait_on(mut poll, mut out, log)\n    out.poll = .Some(poll)\n    has_room\n",
+     "    let .Some(poll) = out.poll else { return true }\n    wait_on(mut poll, mut out, log)\n", ("steady.py", "--only", "one by one")),
+    ("following a link misses some", "hemolith/tables/reads.blood",
+     "        batch.add_link(number, if work.is_gone(far_table, across.other) { 0 } else { across.other })\n",
+     "        if number % 4 != 0 { batch.add_link(number, if work.is_gone(far_table, across.other) { 0 } else { across.other }) }\n",
+     ("random_cases.py", "--seeds", "2", "--count", "150")),
+    ("a write goes ahead after its client has left", E + "answer.blood",
+     "                        is_over.store(true, .Release)\n", "", ("again.py",)),
+    ("a write that ran out of time can never be sent again", "hemolith/run/run.blood",
+     "if e.kind is .Storage(_) | .TimeLimit | .Stopped {", "if e.kind is .Storage(_) | .Stopped {", ("again.py",)),
+    ("a write that ran out of time still happens", "hemolith/run/run.blood",
+     "                give_up(true)?\n                fail e\n", "                save(ready, .None, Cutoff {})?\n                fail e\n", ("again.py",)),
+    ("nobody hears that a database can't be opened", E + "keep.blood",
+     "            if all[i].health is .Waiting(why) | .Broken(why) { found", "            if all[i].health is .Waiting(why) { found", databases("damaged")),
+    ("a date that says it is one goes in as text", E + "words.blood",
+     ".Value(v) => .Exact(v.clone()),", ".Value(v) => if v is .Date(_) { .Text(hemolith.value.to_text(v) ?? \"\") } else { .Exact(v.clone()) },", ("params.py",)),
+    ("an enum's choice goes in as text", E + "words.blood",
+     ".Choice(text) => .Choice(text.clone()),", ".Choice(text) => .Text(text.clone()),", ("params.py",)),
+    ("a row loses the name of its table", E + "words.blood",
+     ".Row { table, id } => .Row { table: table.clone(), id },", ".Row { id, .. } => .Row { table: .None, id },", ("params.py",)),
+    ("a parameter can name a table that's hidden", "hemolith/run/sight.blood",
+     "    let looked: u64 = 0\n    find_table(q, name, mut looked)\n", "    q.everything.table_named(name)\n", ("params.py",)),
+    ("a list with more than two things in it loses the rest", E + "words.blood",
+     "for at in 0..place.count {", "for at in 0..std.num.min(place.count, 2) {", ("random_cases.py", "--seeds", "2", "--count", "100")),
+    ("a change is saved although there can't be an answer to it", E + "answer.blood",
+     "            why_not = .Some(e)\n            .None\n", "            why_not = .Some(e)\n            .Some(())\n", ("together.py", "--only", "no answer")),
+    ("a read goes by the names from an earlier request", "hemolith/run/run.blood",
+     "    Rows.structure(mut known) catch { e => fail storage_error(e) }\n    let ready = check(q.request, q.text, known, q.params, q.now, may)?\n    read_until(",
+     "    if known.schema.tables().len() == 0 { Rows.structure(mut known) catch { e => fail storage_error(e) } }\n    let ready = check(q.request, q.text, known, q.params, q.now, may)?\n    read_until(",
+     ("together.py", "--only", "structure")),
+    ("a write is refused if the structure changes just as it begins", E + "answer.blood",
+     "        if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }\n        fail refuse(asked, e)\n    }\n    .Answered",
+     "        fail refuse(asked, e)\n    }\n    .Answered", ("together.py", "--only", "just then")),
+    ("a write with an ID is refused if the structure changes just as it begins", E + "answer.blood",
+     "                    if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }\n", "", ("together.py", "--only", "just then")),
+    # Two looks are only a moment apart, and a change takes longer than that. So this waits between them.
+    ("a request looks at its permissions twice", (E + "layer.blood", *[E + "answer.blood"] * 6),
+     ("try answer_request(x, e.options, work, mut answer, send)", "priv fn answer_request(o: Opened, options: Options,", "read_work(o.number, options, work)\n",
+      "priv fn read_work(number: u32, options: Options, work: hemolith.server.Work) -> Asked from { work } needs { std.sys.Clock } {\n",
+      "    work: view hemolith.server.Work,\n", "        number, work, request,", "    asked.work.allowed.may(match"),
+     ("try answer_request(x, e.options, e.users, work, mut answer, send)", "priv fn answer_request(o: Opened, options: Options, users: hemolith.server.Users,",
+      "read_work(o.number, options, work, { => users.allowed(work.by, o.number, { _ => true }) })\n",
+      "priv fn read_work(number: u32, options: Options, work: hemolith.server.Work, look: || -> hemolith.access.Allowed) -> Asked from { work } needs { std.sys.Clock } {\n"
+      "    std.sys.Clock.sleep(std.time.millis(50))\n    let later = look()\n",
+      "    work: view hemolith.server.Work,\n    later: hemolith.access.Allowed,\n", "        number, later, work, request,", "    (if table % 2 == 0 { asked.later } else { asked.work.allowed }).may(match"),
+     ("together.py", "--only", "permissions")),
+    ("only the start looks at whether the caches fit in memory", E + "engine.blood",
+     "    e.has_more.store(true, .Release)\n    e.is_made(number)\n", "    e.is_made(number)\n", databases("little_memory")),
+    ("caches that just fit in memory get a warning", E + "place.blood", "    if most <= memory { return .None }", "    if most < memory { return .None }", databases("little_memory")),
+    ("a warning is logged as a failure", E + "layer.blood", "message: message.clone(), is_warning: true }", "message: message.clone(), is_warning: false }", databases("little_memory")),
+    ("the largest int stops the server", E + "words.blood", ".Int(x) => w.int(x)?,", ".Int(x) => w.int(x + 1 - 1)?,", ("hostile.py", "--seconds", "40", "--seed", "3")),
+    ("the server doesn't know how many files its databases need", P + "program.blood", "    settings.other_files = e.more_files()\n", "    settings.other_files = 1\n",
+     databases("room_for")),
+    ("settings are used before they're checked", "hemolith/server/server.blood",
+     "    let _ = check_settings(settings)?\n    make_room_for_files", "    make_room_for_files", databases("odd_settings")),
+    ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
+     ("    let done = try hemolith.server.get_ready(settings)\n    let ready = match move done {\n        .Ok(ready) => ready,\n        .Err(why) => {\n            std.sync.Shared.release_with(move shared) { move e => e.close() }\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
+      "hemolith.server.serve_ready(settings, ready)", "    ready.close()\n"), ("", "hemolith.server.serve(settings)", ""), KILL),
+]
+
+
+def copy_workspace(source, folder):
+    folder.mkdir()
+    for f in ("workspace.blood", "package.lock"):
+        shutil.copy(source / f, folder)
+    for f in ("hemolith", "conformance"):
+        shutil.copytree(source / f, folder / f, ignore=shutil.ignore_patterns("__pycache__"))
+    return folder
+
+
+def run(folder, program, check):
+    """What this check says is wrong with the code in this folder. An empty text if nothing is. The second is whether it broke instead."""
+    script, *words = check
+    if script == "blood":
+        ran = subprocess.run(["blood", "--db", str(folder / "db"), *words], cwd=folder, capture_output=True, text=True, timeout=600)
+        said = ran.stdout + ran.stderr
+        failed = re.search(r"^  fail .*", said, re.M)
+        return ("", False) if ran.returncode == 0 else (failed[0].strip()[:220], False) if failed else (said[-600:], True)
+    own = Path(tempfile.mkdtemp(prefix="check-", dir=folder))
+    ran = subprocess.run([sys.executable, folder / "hemolith/program/checks" / script, "--program", program, *words], capture_output=True, text=True,
+                         timeout=600, env={**os.environ, "CHECK_FOLDER": str(own), "PYTHONDONTWRITEBYTECODE": "1"})
+    if ran.returncode == 0:
+        return "", False
+    found = [line for line in ran.stdout.splitlines() if line.startswith("PROBLEM")]
+    whole = [line for line in found if " broke: " not in line]
+    return (whole[0][:220], False) if whole else ((ran.stdout + ran.stderr)[-600:], True)
+
+
+def plant(source, base, number, mistake, without):
+    """What went wrong with trying it, and what the check said."""
+    _, file, old, new, check = mistake
+    before = without[check].result()
+    if before:
+        return f"{' '.join(check)} fails without the mistake too: {before}", ""
+    folder = copy_workspace(source, base / f"mistake-{number}")
+    try:
+        old, new = ((old,), (new,)) if isinstance(old, str) else (old, new)
+        for name, right, wrong in zip((file,) * len(old) if isinstance(file, str) else file, old, new, strict=True):
+            code = (folder / name).read_text()
+            if code.count(right) != 1:
+                return f"this code is there {code.count(right)} times: {right.strip()}", ""
+            (folder / name).write_text(code.replace(right, wrong))
+        try:
+            program = None if check[0] == "blood" else build(folder, folder)
+        except SystemExit as e:
+            return str(e)[-1500:], ""
+        try:
+            said, broke = run(folder, program, check)
+        except subprocess.TimeoutExpired as e:
+            said, broke = f"it took more than {e.timeout:.0f} s, and had said {str(e.stdout or '')[-300:]}", True
+        if broke or not said:
+            return f"{' '.join(check)} {'broke, and that says nothing' if broke else 'did not notice'}: {said}", ""
+        return "", said
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument("--only", default="", help="only the mistakes with these words in their description. Several sets of words go between |")
+    options.add_argument("--at-once", type=int, default=2)
+    given = options.parse_args()
+    chosen = [m for m in MISTAKES if any(words in m[0] for words in given.only.split("|"))]
+    checks = list(dict.fromkeys(m[-1] for m in chosen))
+    problems = 0
+    with tempfile.TemporaryDirectory(prefix="hemolith-mistakes-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(given.at_once) as pool:
+        # Everything goes by this copy, checks included. So it doesn't matter if someone edits the files meanwhile.
+        source = copy_workspace(WORKSPACE, Path(base) / "as-it-is")
+        program = build(source, source) if any(c[0] != "blood" for c in checks) else None
+        without = {c: pool.submit(lambda c=c: run(source, program, c)[0]) for c in checks}
+        tried = {pool.submit(plant, source, Path(base), number, m, without): m for number, m in enumerate(chosen)}
+        for each in as_completed(tried):
+            mistake = tried[each]
+            # One that can't be tried mustn't take the others' results with it.
+            trouble, noticed = each.result() if not each.exception() else (f"trying it failed: {each.exception()!r}", "")
+            problems += bool(trouble)
+            print(("PROBLEM  " if trouble else "noticed  ") + mistake[0] + "\n         " + (trouble or noticed), flush=True)
+    if problems or not chosen:
+        sys.exit(f"{problems} of {len(chosen)} mistakes weren't noticed")
+    print(f"All {len(chosen)} mistakes were noticed.")
+
+
+if __name__ == "__main__":
+    main()

@@ -52,6 +52,9 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     leave(move room, shared)
     write_log(shared.log, number, std.sys.Clock.now() - started, outcome)
     shrink(mut c)
+    // Not before this, because all that it used has only been freed now. It looks first, so that threads don't take turns to
+    // write what's there already.
+    if !shared.leftovers.load(.Acquire) { shared.leftovers.store(true, .Release) }
     keep && phase(shared) == SERVING
 }
 

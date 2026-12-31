@@ -57,7 +57,7 @@ Both directions use the same forms.
 | `time` | Text, with a fraction only when there is one | `"09:30:00"`, `"09:30:00.5"` |
 | `timestamp` | Text in UTC | `"2026-12-31T09:30:00Z"` |
 | `id` | Text, lower case | `"019b0000-0000-7000-8000-000000000001"` |
-| `table_and_id` | What `owner.id` gives if `owner` can name several tables. It can be a parameter too, for any reference. Always an object with these two names. | `{"table": "Post", "id": "019b0000-0000-7000-8000-000000000001"}` |
+| `table_and_id` | What `owner.id` gives if `owner` can name several tables. It can be a parameter too, for any reference. A parameter like this is only JSON if it's set into a `json` field. Always an object with these two names. | `{"table": "Post", "id": "019b0000-0000-7000-8000-000000000001"}` |
 | A reference, in `open` and `dump` | The row's ID. If it can name several tables, `{"table": "Post", "id": "…"}`. | |
 | `list(int)`, `list(int, text)` | An array, or an array of arrays | `[1, 4]`, `[[1, "a"]]` |
 | A missing value | `null` | |

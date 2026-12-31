@@ -42,7 +42,8 @@ pub struct Table {
     /// Never 0. Tables and indexes share one run of numbers, so no two trees have the same one.
     pub number: u32,
     pub name: str,
-    /// Goes up whenever the layout of a row changes. A row says which version it was written for.
+    /// Goes up whenever the layout of a row changes. A row says which version it was written for. It's 0 for a table
+    /// that a request points at before it makes it. See `Change.ExpectTable`.
     pub version: u32,
     /// In the order they were declared. That isn't always the order of their slots.
     pub fields: Vec<Field>,

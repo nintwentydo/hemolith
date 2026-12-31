@@ -1,6 +1,12 @@
 /// Making a database, and opening one after anything at all has happened to it.
 namespace hemolith.store
 
+/// Every file that a store can have in its folder, for whoever wants to delete one. Anything else in there is someone else's.
+pub const FILES: [str; 5] = ["data", "data.new", "log0", "log1", "lock"]
+
+/// The most that [[Options.sessions]] can be. Each has a seat in the cache, and the store keeps one for itself.
+pub const MOST_SESSIONS: u64 = hemolith.cache.MOST_SEATS - 1
+
 /// Makes an empty database in `folder`, making the folder too if it isn't there. Open it with `open`.
 ///
 /// If the power goes partway, there's no database, and calling this again starts over.
@@ -150,7 +156,7 @@ priv fn within_reason(o: Options) -> Options {
 }
 
 /// How much memory this program can have, if the system says. A container can have less than the computer does.
-priv fn memory_here() -> Option<u64> needs { std.sys.Fs } {
+pub fn memory_here() -> Option<u64> needs { std.sys.Fs } {
     let computer = number_in("/proc/meminfo", "MemTotal:")
     let container = number_in("/sys/fs/cgroup/memory.max", "")
     match (computer, container) {
