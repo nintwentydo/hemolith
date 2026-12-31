@@ -557,6 +557,53 @@ select origin.name as o from Shipment group by origin.name having min(cost) > 0 
 --- sql
 select w.name from shipment s join warehouse w on w.id = s.origin group by w.name having min(s.cost) > 0 order by sum(s.cost) * 1.0 / min(s.cost), w.name
 
+=== Groups are sorted before offset and limit apply
+why: The groups are A, B, C and D. Going up, skipping one leaves B and C. Going down, it leaves C and B. Unless the groups are sorted first, at least one of the two is wrong.
+--- ask
+select origin.name as o from Shipment group by origin.name order by o limit 2 offset 1
+--- answer
+{"o": "text"}
+["B"]
+["C"]
+--- sql
+select w.name from shipment s join warehouse w on w.id = s.origin group by w.name order by w.name limit 2 offset 1
+--- ask
+select origin.name as o from Shipment group by origin.name order by o desc limit 2 offset 1
+--- answer
+{"o": "text"}
+["C"]
+["B"]
+--- sql
+select w.name from shipment s join warehouse w on w.id = s.origin group by w.name order by w.name desc limit 2 offset 1
+
+=== Groups lose their repeats before offset and limit apply
+why: A has three shipments, B has two, and C and D have one each. Without the repeat that's 1, 2 and 3, so skipping one leaves 2 first. With both 1s still there, it would leave 1 first.
+--- ask
+select distinct count(*) as n from Shipment group by origin.name order by n limit 1 offset 1
+--- answer
+{"n": "int"}
+[2]
+--- sql
+select distinct count(*) as n from shipment group by origin order by n limit 1 offset 1
+--- ask
+select distinct count(*) as n from Shipment group by origin.name order by n limit 2
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- sql
+select distinct count(*) as n from shipment group by origin order by n limit 2
+
+=== A group that offset or limit leaves out can still fail
+why: B's least cost is 0, so its ratio fails. The first ask only wants A, and the second only wants C and D.
+reading: errors-before-limit
+--- ask
+select origin.name as o, sum(cost) / min(cost) as ratio from Shipment group by origin.name order by o limit 1
+--- refuse divide_by_zero
+--- ask
+select origin.name as o, sum(cost) / min(cost) as ratio from Shipment group by origin.name order by o offset 2
+--- refuse divide_by_zero
+
 === One row is still sorted
 why: Only shipment 7 is left, and it costs 0. If its sort key were skipped, the request would start to fail when a second row turned up. Shipment 1 costs 500, and 0 / 500 is 0.
 reading: errors-before-limit

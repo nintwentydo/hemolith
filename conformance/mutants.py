@@ -592,7 +592,7 @@ STAGES = '''
                 return [kept for g in groups if (kept := [f for f in g if test(f)])]
 
             def key(node):
-                return lambda f: (isinstance(node, Heading) and out(f), self.value(node, f))[1]
+                return lambda f: ("Heading(" in repr(node) and out(f), self.value(node, f))[1]
 
             for stage in stages:
                 flat, seen = [f for g in groups for f in g], set()
