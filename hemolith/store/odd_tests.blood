@@ -1,0 +1,229 @@
+/// Mistakes a caller can make, and the edges.
+namespace hemolith.store
+
+test "odd: only one can open it at a time" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        let second = try open<Error>("/db", small(), again)
+        let over = try create("/db", small())
+        match move second { .Ok(other) => { other.close(); assert false }, .Err(e) => assert e == Error.InUse }
+        assert over == .Err(Error.InUse)
+        db.close()
+        let db = open<Error>("/db", small(), again)?
+        db.close()
+        assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+    }
+}
+
+test "odd: what isn't there can't be opened" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        match (try open<Error>("/db", small(), again)) { .Ok(db) => { db.close(); assert false }, .Err(e) => assert e == Error.NotThere }
+    }
+}
+
+test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let finished: u64 = 0
+        for at in 1u64..40 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                Drive.set_faults(Faults { power: at })
+                let made = (try create("/db", small())).is_ok()
+                if made { finished += 1 }
+                if seed % 2 == 0 { Drive.cut(seed * 40 + at) } else { Drive.set_faults(Faults {}); Drive.all_let_go() }
+                let opened = try open<Error>("/db", small(), again)
+                match move opened {
+                    .Ok(db) => db.close(),
+                    .Err(e) => { assert !made && e == Error.NotThere; create("/db", small())?; let db = open<Error>("/db", small(), again)?; db.close() },
+                }
+            }
+        }
+        // Some of those cuts came while it was being made, and some came after.
+        assert finished > 0 && finished < 39
+    }
+}
+
+test "odd: a write too big for its memory is refused, and changes nothing" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        save(s, 1, "a", "before")?
+        let w = s.begin()?
+        let said: Option<Error> = .None
+        let big = "x".repeat(7000)
+        for i in 0u64..1000 { if (try w.put(s, 1, std.bytes.of_str("k$i").view_of(), std.bytes.of_str(big).view_of())) is .Err(e) { said = .Some(e); break } }
+        w.give_up(s, ()).wait(s)?
+        assert said == .Some(Error.WriteTooLarge { most: 524_288 })
+        assert value_of(s, 1, "a")? == .Some("before")
+        assert value_of(s, 1, "k0")? == .None
+        save(s, 1, "a", "after")?
+        assert db.stats().unwritten < 10
+    }
+}
+
+/// Both writes fit on their own. Replaying them together must not count as one write that's too big.
+test "odd: writes that fitted when they were saved always come back" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let big = "x".repeat(3000)
+        {
+            let db = open<Error>("/db", Options { log_limit: 10_000_000, ..small() }, many_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for k in 0u64..12 { save_many(s, k, 40, big)? }
+        }
+        let db = open<Error>("/db", Options { write_bytes: 81_920, ..small() }, many_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for k in 0u64..12 { assert value_of(s, k + 1, "k39")? == .Some(big.clone()) }
+    }
+}
+
+priv fn put_many(mut w: Write, s: Session, tree: u64, count: u64, value: str) needs { std.sys.Fs } fails { Error } {
+    for i in 0u64..count { w.put(s, tree + 1, std.bytes.of_str("k$i").view_of(), std.bytes.of_str(value).view_of())? }
+}
+
+priv fn save_many(s: Session, tree: u64, count: u64, value: str) needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    let went = try put_many(mut w, s, tree, count, value)
+    if went is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    let b: Vec<u8> = []
+    b.push_u64_le(tree)
+    b.push_u64_le(count)
+    b.push_bytes(std.bytes.of_str(value).view_of())
+    w.finish(s, 0, b.view_of(), .Ordinary)?
+}
+
+priv fn many_again(mut w: Write, s: Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { Error } {
+    let b = r.bytes.view_of()
+    put_many(mut w, s, std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, 8), str.from_utf8_lossy(b[16..b.len].to_vec()))?
+}
+
+test "odd: a write can't be used with another database" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let w = s.begin()?
+        let Write { inner, base, most, store } = move w
+        let stray = Write { inner: move inner, base, most, store: store + 1 }
+        let put = try stray.put(s, 1, [1], [1])
+        let out: Vec<u8> = []
+        let got = try stray.get(s, 1, [1], mut out)
+        let done = try stray.finish(s, 0, [1], .Ordinary)
+        assert put == .Err(Error.OtherDatabase) && got == .Err(hemolith.pages.Error.WriteStopped) && done == .Err(Error.OtherDatabase)
+        s.store.turn.release(1)
+        save(s, 1, "a", "b")?
+    }
+}
+
+test "odd: a refused key or value doesn't end the write" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let w = s.begin()?
+        let long = Vec.filled<u8>(1025, 1)
+        let refused = try w.put(s, 1, long.view_of(), [1])
+        let fine = try w.put(s, 1, [9], [1])
+        w.finish(s, 0, change(1, "\t", "\u{1}").view_of(), .Ordinary)?
+        assert refused == .Err(Error.Page { error: .KeyTooLong { len: 1025 } }) && fine.is_ok()
+        assert value_of(s, 1, "\t")? == .Some("\u{1}")
+    }
+}
+
+test "odd: a cache bigger than the memory there is gets refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup")?
+        std.sys.Fs.write("/proc/meminfo", std.bytes.of_str("MemFree:  1 kB\nMemTotal:       9000 kB\nBuffers: 5 kB\n"))?
+        provide { DriveState, DiskFs } {
+            create("/db", small())?
+            // The computer has 9,216,000 bytes, and `small` uses 8,388,608 of them.
+            open<Error>("/db", small(), again)?.close()
+            let r = try open<Error>("/db", Options { cache_bytes: 9_216_001, ..small() }, again)
+            assert refused(move r) == .Some(.NotEnoughMemory { most: 9_216_000 })
+            // A container's limit is lower, or is "max" when there isn't one.
+            std.sys.Fs.write("/sys/fs/cgroup/memory.max", std.bytes.of_str("max\n"))?
+            open<Error>("/db", small(), again)?.close()
+            std.sys.Fs.write("/sys/fs/cgroup/memory.max", std.bytes.of_str("8000000\n"))?
+            let r = try open<Error>("/db", small(), again)
+            assert refused(move r) == .Some(.NotEnoughMemory { most: 8_000_000 })
+        }
+    }
+}
+
+priv fn refused(move r: Result<Store, Error>) -> Option<Error> needs { std.sys.Fs } { match move r { .Ok(db) => { db.close(); .None }, .Err(e) => .Some(e) } }
+
+test "odd: the smallest and biggest limits still open" {
+    for options in [Options { write_bytes: 0, ..small() }, Options { write_bytes: 8192, ..small() }, Options { burst: 0, ..small() }, Options { step: 0, ..small() }, Options { log_limit: 0, ..small() },
+        Options { write_bytes: std.u64.MAX, burst: std.u64.MAX, log_limit: std.u64.MAX, ..small() }] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", options)?
+            for i in 0u64..3 {
+                let db = open<Error>("/db", options, again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                if options.write_bytes > 100_000 { save(s, 1, "k$i", "v$i")?; assert value_of(s, 1, "k$i")? == .Some("v$i") }
+            }
+        }
+    }
+    // Nobody can have this many sessions or this much disk, so these are refused and don't stop the program.
+    for options in [Options { sessions: std.u64.MAX, ..small() }, Options { step: std.u64.MAX, ..small() }, Options { kept_back: std.u64.MAX, ..small() }] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            Drive.set_faults(Faults { room: 4_000_000 })
+            match (try open<Error>("/db", options, again)) {
+                .Ok(db) => { let _ = try { let s = db.open_session()?; let r = try save(s, 1, "k", "v".repeat(100_000)); s.close(); r? }; db.close() },
+                .Err(_) => {},
+            }
+        }
+    }
+}
+
+/// It's refused before anything else happens, so the file doesn't grow, and a full disk doesn't matter either.
+test "odd: a load refuses a key or value that's too long, and carries on" {
+    for (full, long_key) in [(true, true), (true, false), (false, true), (false, false)] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "a", "b")?
+            let w = s.begin()?
+            let l = w.start_load(s, 100)
+            // It comes first the one time, before the load has any room, and second the other.
+            let first: Result<(), Error> = if full { try l.add(s, [1], [1]) } else { .Ok(()) }
+            let size = used()
+            Drive.set_faults(Faults { room: if full { size } else { 0 } })
+            let max = if long_key { hemolith.pages.MAX_KEY } else { hemolith.pages.MAX_VALUE }
+            let long = Vec.filled<u8>(max + 1, 2)
+            let refused = if long_key { try l.add(s, long.view_of(), [1]) } else { try l.add(s, [2], long.view_of()) }
+            let same = used() == size && Drive.counts().writes == 0
+            Drive.set_faults(Faults {})
+            let second = try l.add(s, [2], [2])
+            let took = try w.take_load(s, move l, 5)
+            if took is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+            // It has nothing set aside for it any more.
+            let promised = s.store.with_desk { mut d => d.promised }
+            w.finish_without_log(s)?
+            assert promised == 0
+            let why: hemolith.pages.Error = if long_key { .KeyTooLong { len: max + 1 } } else { .ValueTooLong { len: max + 1 } }
+            if !first.is_ok() || refused != .Err(Error.Page { error: why }) || !same { let _ = dbg("full $full, long key $long_key: $first, then $refused. Nothing changed: $same") }
+            assert first.is_ok() && refused == .Err(Error.Page { error: why }) && same && second.is_ok()
+            assert value_of(s, 5, "\u{2}")? == .Some("\u{2}")
+            is_healthy(s)?
+        }
+    }
+}

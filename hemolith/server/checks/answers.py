@@ -596,8 +596,10 @@ def main():
     parser.add_argument("--only", default="")
     a = parser.parse_args()
     signal.alarm(120)
-    program = a.program or build()
     chosen = [x for x in CHECKS if a.only in x[0].__name__.replace("_", " ")]
+    if not chosen:
+        raise SystemExit("There's no such check")
+    program = a.program or build()
     failed = sum(side_by_side([lambda x=x: run(program, *x) for x in chosen], 8))
     print(f"{failed} problems")
     return 1 if failed else 0

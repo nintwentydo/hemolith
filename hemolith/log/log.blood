@@ -82,7 +82,7 @@ priv struct State {
     priv size0: u64,
     priv size1: u64,
     /// The disk had no room for the current file to be this many blocks. Trying takes the last free space from everyone else, so
-    /// nothing tries that size again until a switch.
+    /// nothing tries that size again until a switch or `try_again`.
     priv no_room_for: u64,
 
     /// Records that no turn has taken yet.
@@ -426,6 +426,10 @@ priv fn make_or_stop(log: Log, mark: Mark, make_safe: Mark -> () from { make_saf
     errdefer stop(log, .None)
     make_safe(mark)?
 }
+
+/// Lets the file try to grow again after the disk was full. Until this or a switch, records that need it to are refused straight away.
+/// Each try takes the last free space from everyone else for a moment, so call it about once a second, and not for every record.
+pub fn Log.try_again(log: Log) { log.state.with { mut s => s.no_room_for = std.u64.MAX } }
 
 /// How much of the current file is taken, in bytes, counting what's still pending.
 pub fn Log.used(log: Log) -> u64 { log.state.with { mut s => (s.next_block + blocks_for(s.pending.len())) * BLOCK } }

@@ -623,8 +623,10 @@ priv fn empty_held(mut h: Held) {
     h.bytes.clear()
 }
 
-/// Forgets everything that was read, because a statement has changed the rows.
+/// Forgets everything that was read, because a statement has changed the rows. The rows that its loops stopped at go too. One of them may
+/// have been deleted, and [[row_number]] would still say where it was.
 priv fn forget(mut r: Runner) {
+    for i in 0..r.spots.len() { r.spots[i] = EMPTY_SPOT }
     empty_followed(mut r.followed)
     for i in 0..r.known.len() { r.known[i] = .None }
     r.known_values.items.clear()
