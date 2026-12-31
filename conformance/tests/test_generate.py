@@ -648,6 +648,33 @@ class Mutants(unittest.TestCase):
         self.assertIn("generate.py broke", broken)
         self.assertEqual(caught, [])
 
+    def test_a_late_reply_only_counts_if_it_stays_late(self):
+        questions, _ = Reader(mutants.HERE).read_all()
+        questions = [q for q in questions if q.title == "Limit and offset"]
+        options = SimpleNamespace(timeout=1, with_generator=False)
+        def sleepy(seconds):
+            return ("replies come late", "evaluate.py", "    def read(self, plan):\n",
+                    f"    def read(self, plan):\n        if plan.limit is not None:\n            __import__('time').sleep({seconds})\n")
+        self.assertEqual(mutants.try_mistake(sleepy(1.5), questions, options), (None, []))
+        self.assertEqual(mutants.try_mistake(sleepy(60), questions, options), (None, ["Limit and offset"]))
+
+    def test_a_late_reply_gets_no_credit_beside_a_real_failure(self):
+        questions = [SimpleNamespace(title=x) for x in ("late", "wrong", "right")]
+        late, asked = "The program didn't reply within 1 seconds.", []
+        def ask_all(some, program, patience=None):
+            asked.append(([q.title for q in some], program.timeout))
+            return [(q, *{"late": ("failed", late), "wrong": ("failed", "It's 2, not 3.")}.get(q.title, ("passed", ""))) for q in some]
+        with mock.patch.object(mutants, "ask_all", ask_all):
+            self.assertEqual(mutants.noticing(questions, "x", 1), [questions[1]])
+            self.assertEqual(asked, [(["late", "wrong", "right"], 1)])
+        def busy(some, program, patience=None):     # Late the first time, and then it gives up on the rest.
+            if some[0].title == "late" and program.timeout == 1:
+                return [(some[0], "failed", late)]
+            return [(q, "failed", "It's 2, not 3.") if q.title == "wrong" else (q, "passed", "") for q in some]
+        with mock.patch.object(mutants, "ask_all", busy):
+            self.assertEqual(mutants.noticing(questions, "x", 1), [questions[1]])
+            self.assertEqual(mutants.noticing([questions[0], questions[2]], "x", 1), [])
+
     def test_every_mistake_can_still_be_planted(self):
         reference = Path(mutants.__file__).with_name("reference")
         for name, file, old, new in mutants.MISTAKES:

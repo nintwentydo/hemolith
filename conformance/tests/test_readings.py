@@ -115,6 +115,24 @@ class Readings(Case):
                      f"select number from Item where about = uuid '{ANA}'", f"select number from Item where status = uuid '{ANA}'")
         self.refuses("syntax", *(f"select {w} 'x' as a from Item" for w in ("text", "int", "decimal", "float", "boolean", "id", "enum")), "select date $n as a from Item")
 
+    def test_dot_follows(self):
+        self.gives("select (customer).name as a, ((customer)).name as b, (one(Item where number = 1)).number as c from Item where number = 1", [["Ana", "Ana", 1]])
+        self.refuses("unknown_field", "select number.name as a from Item", "select (number).name as a from Item", "select number.name.more as a from Item")
+        self.refuses("syntax", *(f"select {x}.name as a from Item" for x in (
+            "1.5", "1", "1 ", "1e3", "-1", "(1)", "'x'", "date '2026-01-01'", "true", "null", "(number + 1)", "(-number)", "(not flag)", "(number is null)",
+            "count(*)", "(max(number))", "list(name from Customer)", "exists(Customer)", "now()")))
+        self.refuses("syntax", "select $n.name as a from Item", n=1)
+
+    def test_small_table_names(self):
+        self.gives("select count((Item)) as a, count(one(Customer where email = 'ana').items) as b, count((Item) where number = 1) as c from Customer where email = 'cy'", [[3, 2, 1]])
+        self.refuses("syntax", *(f"select {x} as a from Item" for x in (
+            "exists((Item))", "exists((customer).items)", "exists('Item')", "exists(1)", "exists(true)", "one((Item)).number", "list(number from (Item))",
+            "sum(number from 'Item')", "count(1 where true)", "count(one(Customer where email = 'ana').items where true)")))
+        self.refuses("unknown_function", *(f"select {x} as a from Item" for x in (
+            "exists(one(Customer).items)", "exists(count(Item))", "list(number from one(Customer).items)", "exists(now())", "exists(nothing(Item))")))
+        self.refuses("unknown_table", "select exists(nothing) as a from Item", "select list(number from nothing) as a from Item")
+        self.refuses("type_mismatch", "select exists(number) as a from Item")
+
     def test_syntax_or_unsupported(self):
         self.refuses("syntax", "select number from Item where number in (1)", "select number from Item where status like 'o'",
                      "select number from Item join Tag", "select * from Item")
@@ -507,6 +525,10 @@ class Readings(Case):
 
     def test_errors_before_limit(self):
         self.refuses("divide_by_zero", "select 1 / (number - 3) as a from Item order by number limit 1")
+        self.refuses("divide_by_zero", "select 1 / (number - 1) as a from Item order by number limit 1 offset 1",
+                     *(f"select number from Item where 0 / (number - 3) = 0 {tail}" for tail in ("limit 0", "order by number limit 1", "order by status, number limit 0")),
+                     "select name from Customer where exists(Item where 0 / (number - 3) = 0)",
+                     *(f"select list(number from Item where 0 / (number - 3) = 0 {tail}) as a from Customer" for tail in ("limit 0", "order by number limit 1")))
 
     def test_output_name_wins(self):
         self.gives("select number, 0 - number as qty from Item order by qty", [[3, -3], [2, -2], [1, -1]])
