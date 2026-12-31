@@ -1,0 +1,369 @@
+/// Changing trees.
+namespace hemolith.store
+
+/// The one write that's running. It sees its own changes, and nobody else does until they're safe.
+///
+/// It's plain data that doesn't borrow anything, so it can go in a `Mutex` or a layer's state. That's why each call takes the
+/// session it was begun with. It has to end with `finish` or `give_up`, or no other write could ever start.
+///
+/// Reading fails with `hemolith.pages.Error`, the same as in a snapshot. Changing fails with `Error`. After a damaged page or a
+/// disk error, all that's left is to give up. A key or value that's too long changes nothing, and the write can carry on.
+pub linear struct Write {
+    priv store: u64,
+    priv inner: hemolith.pages.Parked,
+    priv base: State,
+    /// How many new pages it can hold in memory.
+    priv most: u64,
+}
+
+/// Something that was learned from a state that might not be safe yet. It can't be read until `wait` has made sure.
+pub linear struct Unsure<T> { priv store: u64, priv answer: T, priv logged: u64 }
+
+/// Whether a write frees more space than it takes.
+@derive(Copy, Eq, Show)
+pub enum Room {
+    Ordinary,
+    /// It's allowed to use the space that's kept back for when the disk is full. Only say this for deletes.
+    Frees,
+}
+
+/// Waits for its turn, then starts a write from the newest state, even if that isn't safe yet.
+pub fn Session.begin(s: Session) -> Write fails { Error } {
+    s.store.turn.acquire(1)
+    if s.store.is_stopped() { s.store.turn.release(1); fail Error.Stopped }
+    s.begin_in_turn()
+}
+
+/// `begin`, for as long as `wait` and no longer. `.None` means that its turn didn't come in time, and leaves nothing behind.
+///
+/// There's no queue, so nobody loses their place by giving up and asking again. With a `wait` of nothing, it tries once.
+pub fn Session.begin_within(s: Session, wait: std.time.Duration) -> Option<Write> fails { Error } {
+    let got = s.store.turn.acquire_timeout(1, wait)
+    // Whoever has the turn might be stuck behind the disk, so somebody who's still waiting is told too.
+    if s.store.is_stopped() { if got { s.store.turn.release(1) }; fail Error.Stopped }
+    if got { .Some(s.begin_in_turn()) } else { .None }
+}
+
+fn Session.begin_in_turn(s: Session) -> Write {
+    let base = s.store.with_desk { mut d => d.newest }
+    s.start(base, s.store.options.write_bytes / hemolith.pages.PAGE)
+}
+
+fn Session.start(s: Session, base: State, most: u64) -> Write {
+    let reader = s.reader()
+    let begun = hemolith.pages.Write.begin(reader, base.names, base.number + 1)
+    let inner = begun.put_down()
+    Write { store: s.store.id, inner, base, most }
+}
+
+/// Sets `key` to `value`, whether or not it's there already. The first entry makes the tree.
+pub fn Write.put(mut w: Write, s: Session, tree: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
+    check_size(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.put(tree, key, value)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    if done is .Err(e) { fail page_error(e) }
+}
+
+/// Takes `key` out, and says whether it was there.
+pub fn Write.delete(mut w: Write, s: Session, tree: u64, key: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    check_size(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.delete(tree, key)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    match done { .Ok(was) => was, .Err(e) => fail page_error(e) }
+}
+
+/// Drops a tree, with everything in it. It reads every page of the tree, to find out which can be used again.
+pub fn Write.drop_tree(mut w: Write, s: Session, tree: u64) needs { std.sys.Fs } fails { Error } {
+    if w.store != s.store.id { fail Error.OtherDatabase }
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.clear(tree)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    if done is .Err(e) { fail page_error(e) }
+}
+
+/// Looks up `key`, seeing what this write has changed. If it's there, `out` becomes its value. If not, `out` is left empty.
+pub fn Write.get(mut w: Write, s: Session, tree: u64, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.get(tree, key, mut out)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
+/// Looks up `key`, seeing what this write has changed. If it's there, its value is added to the end of `out`. If not, or if this
+/// fails, `out` stays as it was.
+pub fn Write.get_onto(mut w: Write, s: Session, tree: u64, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.get_onto(tree, key, mut out)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
+/// `Tree.part`, seeing what this write has changed.
+pub fn Write.part(mut w: Write, s: Session, tree: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, limit: u64, mut out: hemolith.pages.Entries) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.part(tree, from, to, way, limit, mut out)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
+/// How many entries the tree has, with this write's changes.
+pub fn Write.entries(mut w: Write, s: Session, tree: u64) -> u64 needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.entries(tree)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
+/// Copies every entry whose key starts with `prefix` into `out`, in order.
+pub fn Write.under(mut w: Write, s: Session, tree: u64, prefix: [u8], mut out: hemolith.pages.Entries) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.under(tree, prefix, mut out)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
+/// Loads a long value that `part`, `under` or `scan` found. Do it before the write changes anything else.
+pub fn Write.load(mut w: Write, s: Session, value: hemolith.pages.LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.load(value, mut out)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
+/// Walks the keys from `from` on, and before `to` if there is one, and gives each entry to `f` until it says false. `f` can't use
+/// the write, because it's busy.
+pub fn Write.scan(mut w: Write, s: Session, tree: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, f: ([u8], hemolith.pages.Value) -> bool) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try {
+        let c = i.cursor(tree, from, to, way)?
+        while c.next()? { if !f(c.key(), c.value()) { break } }
+    }
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
+/// Whether this session can reach the pages of this write.
+priv fn check_reader(w: Write, s: Session) fails { hemolith.pages.Error } { if w.store != s.store.id { fail hemolith.pages.Error.WriteStopped } }
+
+priv fn check_size(w: Write, s: Session) fails { Error } {
+    if w.store != s.store.id { fail Error.OtherDatabase }
+    if w.inner.pages() > w.most { fail Error.WriteTooLarge { most: s.store.options.write_bytes } }
+}
+
+/// Saves everything the write changed, all together. When this returns, it's safe on the disk and readers can see it.
+///
+/// `record` describes the whole change. After a crash, `open` hands it back so that the same change can be made again. `time` is
+/// kept beside it.
+///
+/// If it fails with `Error.Stopped`, the write may or may not be there when the database is next opened. After any other error it
+/// isn't, and nothing has changed. After `Error.OtherDatabase`, the database that the write came from can't take another.
+pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Room) needs { std.sys.Fs } fails { Error } {
+    let Write { store, inner, base, .. } = move w
+    if store != s.store.id { fail Error.OtherDatabase }
+    if time == NO_TIME { s.drop_pages(move inner); s.store.turn.release(1); fail Error.NotATime }
+    let done = try hand_in(s, move inner, base, time, record, room)
+    if done is .Err(e) { s.count_refusal(e) }
+    s.wait_for(done?)?
+    // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.
+    s.tidy_if_due() ?? {}
+}
+
+/// Saves everything the write changed without putting it in the log, by making a new root straight away. For slow structure
+/// changes, where a record would be as big as the change or would take as long to make again.
+///
+/// Readers carry on with the old version until this returns. Other writes have been waiting since `begin`. If the power goes, all of
+/// it is there or none of it is. It fails in the same way as `finish`.
+pub fn Write.finish_without_log(move w: Write, s: Session) needs { std.sys.Fs } fails { Error } {
+    let Write { store: id, inner, base, .. } = move w
+    if id != s.store.id { fail Error.OtherDatabase }
+    defer s.store.turn.release(1)
+    if (try s.ready_for(inner.pages(), .Ordinary)) is .Err(e) { s.drop_pages(move inner); s.count_refusal(e); fail e }
+    let sealed = seal(s.store, s.reader(), move inner)?
+    let placed = try { s.store.make_room(highest(sealed), s.store.spare_after(.Ordinary))?; put_pages(s, sealed)? }
+    if placed is .Err(e) { undo(s.store, sealed); s.count_refusal(e); fail e }
+    s.save_now(base, move sealed)?
+}
+
+/// Ends the write and leaves nothing behind.
+///
+/// A write can start from a state that isn't safe yet, so whatever it found out could still be undone by a power cut. That goes
+/// for a refusal, or for having nothing to change. So the answer goes in here, and only comes out of `Unsure.wait`.
+pub fn Write.give_up<T>(move w: Write, s: Session, move answer: T) -> Unsure<T> {
+    let Write { store, inner, base, .. } = move w
+    if store == s.store.id {
+        s.drop_pages(move inner)
+        s.store.turn.release(1)
+    }
+    Unsure { store, answer, logged: base.logged }
+}
+
+/// Drops what a write has changed. If it has loaded a tree, that has page numbers already, and they go back.
+fn Session.drop_pages(s: Session, move inner: hemolith.pages.Parked) {
+    let going: Option<hemolith.pages.Parked> = .Some(move inner)
+    s.store.with_desk { mut d =>
+        if std.mem.take(mut going) is .Some(p) { p.pick_up(hemolith.pages.Uncached { file: s.store.data }).abandon(mut d.space) }
+    }
+}
+
+/// Waits until everything the answer was based on is safe, then gives it back. If that can't be made safe, this fails and nobody
+/// gets to know the answer.
+pub fn Unsure.wait<T>(move u: Unsure<T>, s: Session) -> T needs { std.sys.Fs } fails { Error } {
+    let Unsure { store, answer, logged } = move u
+    if store != s.store.id { fail Error.OtherDatabase }
+    s.wait_for(logged)?
+    answer
+}
+
+/// Returns once this record is safe and readers can see it.
+fn Session.wait_for(s: Session, logged: u64) needs { std.sys.Fs } fails { Error } {
+    let seen = s.store.shown.with { mut v => v.state.logged >= logged }
+    if seen { return }
+    let .Some(log) = s.log else { fail Error.Stopped }
+    if s.store.is_stopped() { fail Error.Stopped }
+    if (try log.wait(logged)).is_err() { s.store.stop(); fail Error.Stopped }
+    s.tell_root(logged)?
+    s.store.publish(logged)
+}
+
+/// The tree of names changes while a write gets its page numbers. That's nearly always this few pages, and if it's more, the write
+/// is only refused a little early on a full disk.
+priv const FEW: u64 = 8
+
+/// Whether a write can go ahead. The database may have stopped since the write began, and if so, nothing may be saved any more.
+fn Session.ready_for(s: Session, pages: u64, room: Room) needs { std.sys.Fs } fails { Error } {
+    if s.store.is_stopped() || s.log.is_none() { fail Error.Stopped }
+    s.room_for(pages + FEW, room)?
+}
+
+/// Puts a write in the log, and lets the next one start. It isn't safe yet, and readers can't see it. Gives the number of its record.
+fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
+    let store = s.store
+    defer store.turn.release(1)
+    if (try s.ready_for(inner.pages(), room)) is .Err(e) { s.drop_pages(move inner); fail e }
+    let .Some(log) = s.log else { s.drop_pages(move inner); fail Error.Stopped }
+    let sealed = seal(store, s.reader(), move inner)?
+    let logged = try {
+        store.make_room(highest(sealed), store.spare_after(room))?
+        put_pages(s, sealed)?
+        append(s, log, time, record, room)?
+    } catch { e => { undo(store, sealed); if e == Error.Stopped { store.stop() }; fail e } }
+    // Nobody can move the log on to its other file while this write has the turn, so this looks at the right one.
+    let looked = try store.look_at_sizes(log.used())
+    store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
+    if looked.is_err() { store.stop(); fail Error.Stopped }
+    logged
+}
+
+/// If the log's file is full and can't grow, a tidy-up moves on to the other one.
+priv fn append(s: Session, log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
+    let first = try append_once(s, log, time, record, room)
+    match first {
+        .Ok(n) => n,
+        .Err(e) => { if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }; append_once(s, log, time, record, room)? },
+    }
+}
+
+priv fn append_once(s: Session, log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
+    // The database may have stopped while this write was making room.
+    if s.store.is_stopped() { fail Error.Stopped }
+    let got = if room == .Frees { try log.append_freeing(time, record) } else { try log.append(time, record) }
+    match got { .Ok(n) => n, .Err(e) => fail log_error(e) }
+}
+
+/// One more than the highest page number a write got.
+fn highest(sealed: hemolith.pages.Sealed) -> u64 {
+    let top: u64 = 0
+    for p in sealed.pages { top = std.num.max(top, p.at.page.to_u64() + 1) }
+    top
+}
+
+/// Gives a write's new pages their numbers. This can read a page of the tree of names from the disk, so everyone else who needs
+/// the list of pages waits, apart from readers.
+fn seal<S: hemolith.pages.PageReader + std.Copy>(store: Core, reader: S, move parked: hemolith.pages.Parked) -> hemolith.pages.Sealed needs { std.sys.Fs } fails { Error } {
+    let w = parked.pick_up(reader)
+    store.desk_turn.acquire(1)
+    // Blood 0.0.27 won't let a block that's given to a `Mutex` use this reader, so the list comes out and goes back.
+    let space = store.desk.with { mut d => std.mem.replace(mut d.space, hemolith.pages.Space.new()) }
+    let done = try w.seal(mut space)
+    store.desk.with { mut d => d.space = move space }
+    store.desk_turn.release(1)
+    match done { .Ok(sealed) => sealed, .Err(e) => fail page_error(e) }
+}
+
+/// Puts new pages in memory, where they stay until a tidy-up has written them to the data file.
+fn put_pages(s: Session, sealed: hemolith.pages.Sealed) needs { std.sys.Fs } fails { Error } { put_pages_with(s, sealed, { => })? }
+
+/// `put_pages`, for a test that does something at the worst moment: a page is in memory, and nothing says yet that it has to be written.
+fn put_pages_with(s: Session, sealed: hemolith.pages.Sealed, between: () -> ()) needs { std.sys.Fs } fails { Error } {
+    // An older page with the same number may still be waiting to be written, though nobody needs it. It has to go first. Otherwise a
+    // tidy-up could look for it just after the new one took its place.
+    s.store.with_desk { mut d => for p in sealed.pages { forget_page(s.store, mut d, p.at.page) } }
+    for p in sealed.pages {
+        let ticket = put_page(s, p)?
+        between()
+        s.store.with_desk { mut d => d.unwritten.insert(p.at.page, Unwritten { at: p.at, ticket }) }
+    }
+}
+
+/// How many times to try again when every page that could make room is being looked at. Looks are short.
+priv const TRIES: u64 = 10_000
+
+priv fn put_page(s: Session, p: hemolith.pages.NewPage) -> hemolith.cache.Ticket needs { std.sys.Fs } fails { Error } {
+    let last = hemolith.cache.Error.Busy
+    for _ in 0u64..TRIES {
+        match (try s.store.cache.put(p.at, p.words.as_view())) {
+            .Ok(ticket) => return ticket,
+            .Err(.Busy) => {},
+            .Err(.Full) => s.write_out()?,
+            .Err(e) => fail Error.Cache { error: e },
+        }
+    }
+    fail Error.Cache { error: last }
+}
+
+/// Forgets a sealed write that nobody will ever see.
+fn undo(store: Core, sealed: hemolith.pages.Sealed) {
+    store.with_desk { mut d =>
+        for p in sealed.pages { forget_page(store, mut d, p.at.page) }
+        d.space.forget(sealed)
+    }
+}
