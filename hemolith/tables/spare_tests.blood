@@ -39,7 +39,7 @@ test "layer: once any change to the structure is saved, no session gets the kept
             .AddUnique { table: "A", unique: hemolith.schema.NewUnique { fields: ["more"] } },
             .RenameField { table: "A", field: "n", to: "m" },
             .RenameField { table: "A", field: "m", to: "n" },
-            .DropIndex(.On { table: "A", fields: [by_n.clone()] }),
+            .DropIndex(.On { table: "A", fields: [by_n] }),
             .DropRule { table: "A", rule: .Unique(["more"]) },
             .SetOnDelete { table: "B", field: "a", rule: .Cascade },
             .DropField { table: "A", field: "words" },
