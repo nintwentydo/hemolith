@@ -122,6 +122,9 @@ test "an enum type can't have a built-in type's name" {
     }
 }
 
+/// Makes an index called i.
+priv fn index_i(table: str, field: str) -> Change { .CreateIndex { table: table.clone(), index: NewIndex { name: .Some("i"), fields: [NewIndexField { name: field.clone() }] } } }
+
 test "a type or an index can't have a name the query language reads as something else" {
     // Its printed structure couldn't be loaded.
     for word in ["integer", "uuid", "optional", "by", "key", "String"] {
@@ -180,7 +183,23 @@ test "names that clash are refused" {
     assert refusal([table("Note", [several])])?.starts_with("inverse_taken")
     assert refusal([.CreateIndex { table: "Shipment", index: NewIndex { name: .Some("i"), fields: [NewIndexField { name: "number" }] } },
         .CreateIndex { table: "Warehouse", index: NewIndex { name: .Some("i"), fields: [NewIndexField { name: "name" }] } }])?
-        == "index_taken all: There's already an index called i."
+        == "index_taken 1: There's already an index called i."
+    // Two can't share a name in the middle of a list either, because a change that names one would have to guess.
+    assert refusal([index_i("Shipment", "number"), index_i("Warehouse", "name"), .DropIndex(.On { table: "Shipment", fields: [NewIndexField { name: "number" }] })])?.starts_with("index_taken 1")
+    assert refusal([index_i("Shipment", "number"), .DropIndex(.Named("i")), index_i("Warehouse", "name")])? == "allowed"
+    // With one from before the list, that would have dropped the old index and kept the new one.
+    let old = apply(shop()?, [index_i("Shipment", "number")], 0)?.schema
+    assert refusal_in(old, [index_i("Warehouse", "name"), .DropIndex(.Named("i"))]) == "index_taken 0: There's already an index called i."
+    assert refusal_in(old, [.DropIndex(.Named("i")), index_i("Warehouse", "name")]) == "allowed"
+    // Both kinds of index get their names from one lot, whichever came first.
+    let text_i: Change = .CreateTextIndex { table: "Warehouse", name: .Some("i"), field: "name" }
+    let drop_text_i: Change = .DropTextIndex { table: "Warehouse", field: "name" }
+    assert refusal([index_i("Shipment", "number"), text_i.clone(), drop_text_i.clone()])?.starts_with("index_taken 1")
+    assert refusal([text_i.clone(), index_i("Shipment", "number"), drop_text_i.clone()])?.starts_with("index_taken 1")
+    assert refusal([text_i.clone(), drop_text_i.clone(), index_i("Shipment", "number")])? == "allowed"
+    let old = apply(shop()?, [text_i.clone()], 0)?.schema
+    assert refusal_in(old, [index_i("Shipment", "number"), drop_text_i.clone()]) == "index_taken 0: There's already an index called i."
+    assert refusal_in(old, [drop_text_i.clone(), index_i("Shipment", "number")]) == "allowed"
     assert refusal([.AddCheck { table: "Shipment", check: Check { name: .Some("c"), text: "cost > 1" } },
         .AddUnique { table: "Shipment", unique: NewUnique { name: .Some("c"), fields: ["cost"] } }])? == "rule_taken all: Shipment already has a rule called c."
 }

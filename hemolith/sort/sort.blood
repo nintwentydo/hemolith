@@ -17,6 +17,8 @@ pub enum Error {
     Damaged,
     /// A key or value can be at most `MAX_BYTES` bytes.
     TooLong,
+    /// Whoever wanted it said not to carry on.
+    Stopped,
 }
 
 /// A short name for each error that won't change, for passing on to an app.
@@ -26,6 +28,7 @@ pub fn Error.code(e: Error) -> str {
         .Disk { .. } => "disk_error",
         .Damaged => "temporary_file_damaged",
         .TooLong => "sort_entry_too_long",
+        .Stopped => "sort_stopped",
     }
 }
 
@@ -38,8 +41,8 @@ priv const FEWEST_WAYS: u64 = 4
 /// What each run gets to read into, unless there's too little memory for that.
 priv const EACH: u64 = 256 << 10
 priv const LEAST_EACH: u64 = 64
-/// How much is written to the file at once.
-priv const WRITTEN_AT_ONCE: u64 = 1 << 20
+/// The most to read or write at once. Only one entry that's longer by itself goes past it.
+priv const AT_ONCE: u64 = 1 << 20
 /// What comes before each entry's key in the file: the group, and how long the key and the value are.
 priv const HEAD: u64 = 16
 
@@ -52,6 +55,9 @@ priv struct Mark { priv group: u64, priv start: u64, priv at: u64 }
 priv struct Run { priv from: u64, priv to: u64, priv sum: u32 }
 
 /// Takes entries in any order. It ends with `finish` or `give_up`.
+///
+/// `add`, `finish` and `Sorted.next` can go to the disk a lot. So they ask `carry_on` before each time that they read or write something
+/// there, and fail with `Stopped` at the first no. That's at most 1 MB at a time, or one entry if that's longer.
 pub linear struct Sorter {
     priv file: std.os.Fd,
     priv memory: u64,
@@ -96,10 +102,10 @@ pub fn Sorter.open(path: str, memory: u64) -> Sorter needs { std.sys.Fs } fails 
 priv const MOST_NAMES: u64 = 100_000
 
 /// Adds an entry. After an error, all that's left is `give_up`.
-pub fn Sorter.add(mut s: Sorter, group: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
+pub fn Sorter.add(mut s: Sorter, group: u64, key: [u8], value: [u8], carry_on: () -> bool) needs { std.sys.Fs } fails { Error } {
     if key.len > MAX_BYTES || value.len > MAX_BYTES { fail .TooLong }
     let size = 8 + key.len + value.len
-    if s.marks.len() > 0 && s.bytes.len() + (s.marks.len() + 1) * 24 + size > s.memory { s.spill()? }
+    if s.marks.len() > 0 && s.bytes.len() + (s.marks.len() + 1) * 24 + size > s.memory { s.spill(carry_on)? }
     s.marks.push(Mark { group, start: start_of(key), at: s.bytes.len() })
     s.bytes.push_u32_le(key.len.to_u32())
     s.bytes.push_u32_le(value.len.to_u32())
@@ -143,38 +149,39 @@ priv fn sort_marks(bytes: [u8], mut marks: Vec<Mark>) {
     }
 }
 
-/// Writes entries to the end of the file, a good few at once.
+/// Writes entries to the end of the file, a good few at once, and asks before each write whether to carry on.
 priv struct Writer { priv from: u64, priv at: u64, priv sum: u32, priv out: Vec<u8> }
 
 priv fn Writer.at(end: u64) -> Writer { Writer { from: end, at: end, sum: 0, out: [] } }
 
-priv fn Writer.add(mut w: Writer, file: std.os.Fd, group: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
+priv fn Writer.add(mut w: Writer, file: std.os.Fd, group: u64, key: [u8], value: [u8], carry_on: () -> bool) needs { std.sys.Fs } fails { Error } {
+    if w.out.len() > 0 && w.out.len() + HEAD + key.len + value.len > AT_ONCE { w.write(file, carry_on)? }
     w.out.push_u64_le(group)
     w.out.push_u32_le(key.len.to_u32())
     w.out.push_u32_le(value.len.to_u32())
     w.out.push_bytes(key)
     w.out.push_bytes(value)
-    if w.out.len() >= WRITTEN_AT_ONCE { w.write(file)? }
 }
 
-priv fn Writer.write(mut w: Writer, file: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+priv fn Writer.write(mut w: Writer, file: std.os.Fd, carry_on: () -> bool) needs { std.sys.Fs } fails { Error } {
+    if !carry_on() { fail .Stopped }
     let _ = std.sys.Fs.write_at(file, w.at, w.out) catch { e => fail disk(e) }
     w.sum = std.hash.crc32c_from(w.sum, w.out)
     w.at += w.out.len()
     w.out.clear()
 }
 
-priv fn Writer.finish(mut w: Writer, file: std.os.Fd) -> Run needs { std.sys.Fs } fails { Error } {
-    if w.out.len() > 0 { w.write(file)? }
+priv fn Writer.finish(mut w: Writer, file: std.os.Fd, carry_on: () -> bool) -> Run needs { std.sys.Fs } fails { Error } {
+    if w.out.len() > 0 { w.write(file, carry_on)? }
     Run { from: w.from, to: w.at, sum: w.sum }
 }
 
 /// Sorts what's in memory and writes it to the file.
-priv fn Sorter.spill(mut s: Sorter) needs { std.sys.Fs } fails { Error } {
+priv fn Sorter.spill(mut s: Sorter, carry_on: () -> bool) needs { std.sys.Fs } fails { Error } {
     sort_marks(s.bytes, mut s.marks)
     let w = Writer.at(s.end)
-    for m in s.marks { w.add(s.file, m.group, key_at(s.bytes, m.at), value_at(s.bytes, m.at))? }
-    let run = w.finish(s.file)?
+    for m in s.marks { w.add(s.file, m.group, key_at(s.bytes, m.at), value_at(s.bytes, m.at), carry_on)? }
+    let run = w.finish(s.file, carry_on)?
     s.end = run.to
     s.runs.push(run)
     s.marks.clear()
@@ -202,13 +209,14 @@ priv fn Source.key_bytes(s: Source) -> [u8] from { s } { s.held.view_range(s.at 
 priv fn Source.value_bytes(s: Source) -> [u8] from { s } { s.held.view_range(s.at + HEAD + s.key, s.at + HEAD + s.key + s.value) }
 
 /// Makes sure that `want` bytes from `at` on are in memory.
-priv fn Source.hold(mut s: Source, file: std.os.Fd, want: u64, each: u64) needs { std.sys.Fs } fails { Error } {
+priv fn Source.hold(mut s: Source, file: std.os.Fd, want: u64, each: u64, carry_on: () -> bool) needs { std.sys.Fs } fails { Error } {
     let have = s.held.len() - s.at
     if have >= want { return }
     s.held.consume(s.at)
     s.at = 0
     let more = std.num.min(std.num.max(want - have, each), s.run.to - s.next)
     if have + more < want { fail .Damaged }
+    if !carry_on() { fail .Stopped }
     let got = std.sys.Fs.read_at(file, s.next, more, mut s.held) catch { e => fail disk(e) }
     if got != more { fail .Damaged }
     s.sum = std.hash.crc32c_from(s.sum, s.held.view_range(have, have + more))
@@ -216,20 +224,20 @@ priv fn Source.hold(mut s: Source, file: std.os.Fd, want: u64, each: u64) needs 
 }
 
 /// Moves on to the next entry. False at the end of the run, once all of it has come back the way it was written.
-priv fn Source.step(mut s: Source, file: std.os.Fd, each: u64, longest: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn Source.step(mut s: Source, file: std.os.Fd, each: u64, longest: u64, carry_on: () -> bool) -> bool needs { std.sys.Fs } fails { Error } {
     if s.next > s.run.from { s.at += HEAD + s.key + s.value }
     if s.at == s.held.len() && s.next == s.run.to {
         if s.sum != s.run.sum { fail .Damaged }
         return false
     }
-    s.hold(file, HEAD, each)?
+    s.hold(file, HEAD, each, carry_on)?
     let head = s.held.view_range(s.at, s.at + HEAD)
     let group = std.bytes.load_u64_le(head, 0)
     let key = std.bytes.load_u32_le(head, 8).to_u64()
     let value = std.bytes.load_u32_le(head, 12).to_u64()
     // Nothing that went in was longer, so this can't ask for more memory than it needs.
     if key + value > longest { fail .Damaged }
-    s.hold(file, HEAD + key + value, each)?
+    s.hold(file, HEAD + key + value, each, carry_on)?
     s.group = group
     s.key = key
     s.value = value
@@ -262,9 +270,9 @@ priv fn Merge.sink(mut m: Merge, from: u64) {
     }
 }
 
-priv fn Merge.open(file: std.os.Fd, runs: [Run], each: u64, longest: u64) -> Merge needs { std.sys.Fs } fails { Error } {
+priv fn Merge.open(file: std.os.Fd, runs: [Run], each: u64, longest: u64, carry_on: () -> bool) -> Merge needs { std.sys.Fs } fails { Error } {
     let m = Merge { sources: [Source.of(r) for r in runs], order: [], each, longest, begun: false }
-    for i in 0u64..runs.len { if m.sources[i].step(file, each, longest)? { m.order.push(i) } }
+    for i in 0u64..runs.len { if m.sources[i].step(file, each, longest, carry_on)? { m.order.push(i) } }
     let i = m.order.len() / 2
     while i > 0 {
         i -= 1
@@ -274,12 +282,12 @@ priv fn Merge.open(file: std.os.Fd, runs: [Run], each: u64, longest: u64) -> Mer
 }
 
 /// Moves on to the next entry, which is then at the top.
-priv fn Merge.step(mut m: Merge, file: std.os.Fd) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn Merge.step(mut m: Merge, file: std.os.Fd, carry_on: () -> bool) -> bool needs { std.sys.Fs } fails { Error } {
     if m.begun && m.order.len() > 0 {
         let top = m.order[0]
         let each = m.each
         let longest = m.longest
-        if !m.sources[top].step(file, each, longest)? {
+        if !m.sources[top].step(file, each, longest, carry_on)? {
             let last = m.order.len() - 1
             m.order[0] = m.order[last]
             m.order.truncate(last)
@@ -301,9 +309,10 @@ pub linear struct Sorted {
     priv count: u64,
 }
 
-/// Puts everything in order. If this fails, the sorter is gone and the disk has its room back.
-pub fn Sorter.finish(move s: Sorter) -> Sorted needs { std.sys.Fs } fails { Error } {
-    let ready = try s.get_ready()
+/// Puts everything in order. If this fails, the sorter is gone and the disk has its room back. When there are too many runs to read at
+/// once, it first goes through the whole file, which can take minutes.
+pub fn Sorter.finish(move s: Sorter, carry_on: () -> bool) -> Sorted needs { std.sys.Fs } fails { Error } {
+    let ready = try s.get_ready(carry_on)
     let Sorter { file, bytes, marks, runs, count, .. } = move s
     match move ready {
         .Ok(merge) => Sorted { file, bytes, marks, merge, from_disk: runs.len() > 0, next: 0, count },
@@ -311,34 +320,39 @@ pub fn Sorter.finish(move s: Sorter) -> Sorted needs { std.sys.Fs } fails { Erro
     }
 }
 
-priv fn Sorter.get_ready(mut s: Sorter) -> Merge needs { std.sys.Fs } fails { Error } {
+/// How many runs to read at once with this much memory, and how much of each.
+priv fn share_out(memory: u64) -> (u64, u64) {
+    let ways = std.num.clamp(memory / EACH, FEWEST_WAYS, MOST_WAYS)
+    (ways, std.num.clamp(memory / ways, LEAST_EACH, AT_ONCE))
+}
+
+priv fn Sorter.get_ready(mut s: Sorter, carry_on: () -> bool) -> Merge needs { std.sys.Fs } fails { Error } {
     if s.runs.len() == 0 {
         sort_marks(s.bytes, mut s.marks)
-        return Merge.open(s.file, [], 0, 0)?
+        return Merge.open(s.file, [], 0, 0, carry_on)?
     }
-    if s.marks.len() > 0 { s.spill()? }
+    if s.marks.len() > 0 { s.spill(carry_on)? }
     // The memory is for reading the runs now.
     s.bytes = []
     s.marks = []
-    let ways = std.num.clamp(s.memory / EACH, FEWEST_WAYS, MOST_WAYS)
-    let each = std.num.max(s.memory / ways, LEAST_EACH)
-    while s.runs.len() > ways { s.merge_once(ways, each)? }
-    Merge.open(s.file, s.runs, each, s.longest)?
+    let (ways, each) = share_out(s.memory)
+    while s.runs.len() > ways { s.merge_once(ways, each, carry_on)? }
+    Merge.open(s.file, s.runs, each, s.longest, carry_on)?
 }
 
 /// Merges neighbours, `ways` at a time, so that equal entries stay in the order they were added.
-priv fn Sorter.merge_once(mut s: Sorter, ways: u64, each: u64) needs { std.sys.Fs } fails { Error } {
+priv fn Sorter.merge_once(mut s: Sorter, ways: u64, each: u64, carry_on: () -> bool) needs { std.sys.Fs } fails { Error } {
     let fewer: Vec<Run> = []
     let from: u64 = 0
     while from < s.runs.len() {
         let to = std.num.min(from + ways, s.runs.len())
-        let m = Merge.open(s.file, s.runs.view_of()[from..to], each, s.longest)?
+        let m = Merge.open(s.file, s.runs.view_of()[from..to], each, s.longest, carry_on)?
         let w = Writer.at(s.end)
-        while m.step(s.file)? {
+        while m.step(s.file, carry_on)? {
             let top = m.sources[m.order[0]]
-            w.add(s.file, top.group, top.key_bytes(), top.value_bytes())?
+            w.add(s.file, top.group, top.key_bytes(), top.value_bytes(), carry_on)?
         }
-        let run = w.finish(s.file)?
+        let run = w.finish(s.file, carry_on)?
         s.end = run.to
         fewer.push(run)
         from = to
@@ -348,8 +362,8 @@ priv fn Sorter.merge_once(mut s: Sorter, ways: u64, each: u64) needs { std.sys.F
 
 /// Moves on to the next entry, and to the first one to begin with. False once there are no more. After an error, all that's left is
 /// `close`. `group`, `key` and `value` are only for after this has said true.
-pub fn Sorted.next(mut s: Sorted) -> bool needs { std.sys.Fs } fails { Error } {
-    let more = if s.from_disk { s.merge.step(s.file)? } else { s.next < s.marks.len() }
+pub fn Sorted.next(mut s: Sorted, carry_on: () -> bool) -> bool needs { std.sys.Fs } fails { Error } {
+    let more = if s.from_disk { s.merge.step(s.file, carry_on)? } else { s.next < s.marks.len() }
     if more { s.next += 1; return true }
     // Each run was checked as it ended, so this only fails if there's a mistake in here.
     if s.next != s.count { fail .Damaged }

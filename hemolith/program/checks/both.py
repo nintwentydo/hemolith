@@ -26,8 +26,10 @@ After each, this is what has to be true:
   - Every write that was answered as saved is there, whole, once, as it was sent. So is everything that anyone was shown. Nothing refused is
     there, nothing that nobody sent, and nothing that somebody saw to be deleted.
   - A write with `maybe_done` is there once or not at all, and sending it again with its ID settles it. That mark is only for when nobody
-    can know. A full disk refuses before anything reaches the log, so there it's always wrong. Every write with an ID is sent again after that,
+    can know. A full disk refuses before anything reaches the log, so there it's always wrong. Every other write with an ID is sent again later,
     and has to get its first answer without changing anything.
+  - No folder of a database is without its data file. After a lie, one that was being made or removed can be left with only its logs, or with a
+    data file that has lost its start, if the server says so in its log.
   - The files pass a full check: every page, link and index, by `hemolith/tables-check`, and every page and log block by
     `hemolith/store/checks/kill.py`, which isn't written in Blood.
   - Meanwhile `other` and `/health` answered, also while a disk hung, and nobody waited much longer than their time limit.
@@ -39,7 +41,7 @@ After each, this is what has to be true:
 Two things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
 
   - A write that's being saved waits for a hanging disk without end.
-  - A write that was still waiting for its turn when the disk failed or hung gets `maybe_done`, though it surely wasn't saved.
+  - A write whose save waited behind another one gets `maybe_done` if that one fails, though nothing of it had reached the log.
 
 This can't show everything:
 
@@ -50,6 +52,8 @@ This can't show everything:
   - A file that's cut short and grows back after a power cut gets zeros, not what was there. The server only cuts off zeros, after a step that
     didn't fit on the disk. Files that move with changes that aren't flushed aren't followed either, and it never does that.
   - Reads and looking up files never hang, and killing the server works at once. With a real disk that hangs, Linux can hold on to it.
+
+If something that has to happen hasn't, such as both disks failing within a few steps, it does up to three more rounds of that kind of case.
 
 `--every 1` tries every step. `--one` runs one case again, with the number that a problem came with. CHECK_FOLDER says where the files go.
 That can be in memory, because what a power cut takes comes from disks.c and not from a real disk. Count on 700 MB there for each case at once.
@@ -90,6 +94,8 @@ SLACK = 2.0        # seconds past its time limit that an answer may come, becaus
 # What a server can say about a write when a disk is in trouble. Anything else is for something that these clients never do.
 UP, PARTLY_UP = (200, b'{"status":"up"}'), (200, b'{"status":"partly_up"}')
 TROUBLE = {"not_saved", "maybe_saved", "database_stopped", "database_unavailable", "disk_full", "out_of_time", "too_busy", "damaged_page"}
+# The only ones that can leave a save in doubt. Everything else happens before anything of a write is saved, so it has to be sure.
+IN_DOUBT = {"maybe_saved", "not_saved"}
 # What it says about a name that's there already, or isn't.
 NAMES = {"create_role": "name_taken", "create_database": "name_taken", "remove_role": "unknown_role", "remove_database": "unknown_database"}
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
@@ -395,6 +401,32 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
     return gone, robbed
 
 
+# How the server says that it leaves something of a database that it was removing: its logs, or everything.
+STAYS = re.compile(r"The folder databases/(\d+) stays, because (?:what's still in it may not be the server's: (log[01](?:, log1)?)\. The rest is gone"
+                   r"|the server can't be sure that the file called (data(?:\.new)?) in it is from this database)\. No database on the list uses it now")
+
+
+def left_behind(said, folder, forgives, shut):
+    """The folders that a lie left behind, of databases that were being made or removed. Only the start of a data file says whose the files are, and an
+    honest disk has that before anything else is in them. If it lied, the start can be blank. Then the server leaves the logs, or all of it if
+    there's more in the data file, and says so.
+
+    Nothing else explains a folder like that. `shut` are the databases on the list that didn't open."""
+    left = set()
+    for number, logs, data in STAYS.findall(said):
+        there = sorted(p.name for p in (folder / number).iterdir())
+        need(number in forgives, f"databases/{number} stays with {there}, and only {sorted(forgives)} lost something")
+        need(number not in shut, f"databases/{number} stays, and a database on the list uses it")
+        if logs:
+            need(there == logs.split(", "), f"it said that only {logs} is left in databases/{number}, and there's {there}")
+        else:
+            need(data in there, f"it said that it can't be sure of {data} in databases/{number}, and there's {there}")
+            with open(folder / number / data, "rb") as f:
+                need(not any(f.read(512)), f"it can't be sure of {data} in databases/{number}, and that has its start")
+        left.add(number)
+    return left
+
+
 # What the clients know
 
 class Hurt(Exception):
@@ -438,10 +470,11 @@ class Writer:
         amount, letter = self.rng.randint(1, 100), self.rng.choice("xyz")
         self.sent[n] = amount, letter, size
         given = {"w": self.number, "n": n, "amount": amount, "pad": letter * size}
-        body = self.body(ADD, given, **more, **({"write_id": uuid7()} if has_id else {}))
+        write_id = {"write_id": uuid7()} if has_id else {}
+        body, later = self.body(ADD, given, **more, **write_id), self.body(ADD, given, **write_id)
         self.could[n] = {True, False}
         if has_id:
-            self.unsettled[n] = body
+            self.unsettled[n] = later  # without a time limit of its own, because this machine can be slow on a healthy disk too
         self.sent_at[n] = started = time.monotonic()
         answer = judge(client, body, self.database, ADD_ROWS)
         if answer.went == "yes":
@@ -449,10 +482,13 @@ class Writer:
             self.events.append((n, True, started, time.monotonic()))
         elif answer.went == "no":
             self.could[n] = {False}
-        if has_id and answer.went != "maybe":
+        is_final = answer.went == "yes" or answer.error.get("settled")
+        # Anything that isn't final is sent again later, also after a sure "not this time". But a full disk refuses so many that all of them
+        # together would be more than one read can hold.
+        if has_id and (is_final or answer.went == "no" and answer.code == "disk_full"):
             del self.unsettled[n]
-            if answer.went == "yes" or answer.error["settled"]:
-                self.replies[n] = body, answer
+        if has_id and is_final:
+            self.replies[n] = later, answer
         return answer.went
 
     def delete(self, client, judge, **more):
@@ -761,9 +797,10 @@ class Case:
         if error["maybe_done"]:
             if struck == {FULL}:
                 self.problem(f"its disk was only full, and it said {error}")
+            elif code not in IN_DOUBT:
+                self.problem(f"that only happens before anything is saved, so it's sure, and it said {error}")
             elif disks.log_writes(number) == before:
-                # A write that was still waiting for its turn when the disk failed or hung gets this too, though it surely wasn't saved.
-                # That's known.
+                # Its save can wait behind another one, and be given up with that one. The server doesn't tell those apart, and that's known.
                 if not homes or max(disks[i].last_hit for i in homes) < started - 0.2 and not disks.hanging(homes):
                     self.problem(f"nothing failed during this write, and nothing of it had reached the log, and it said {error}")
                 self.cautious += 1
@@ -1098,6 +1135,9 @@ class Case:
         # After a lie there can be folders that nobody knows, and the server has to say so. They needn't be whole.
         unknown = re.search(r"on the server's list: ([\d, ]+)", said)
         unknown = set(unknown[1].split(", ")) if unknown else set()
+        if left := left_behind(said, self.root / "data/databases", forgives, shut):
+            self.found["a database that was being made or removed left something, and the server said so"] += 1
+            unknown |= left
         # The list can be older than the folder, or a folder that was removed can be back.
         need("users" in forgives or unknown <= set(forgives), f"it doesn't know the folders {unknown}, and only {forgives} lost something")
         self.check_files(shut.union(unknown, *(self.names.folders_of(name, forgives) for name in self.refused)))
@@ -1583,6 +1623,23 @@ MUST = {
 }
 
 
+# How many times to go over the work before saying that something in MUST never happened. Where the second fault lands is partly luck.
+ROUNDS = 4
+
+
+def moments(steps, every, seed):
+    """At which steps the cases of each round strike. A later round falls between the steps of the first."""
+    return [range(1 + (seed + every * n // ROUNDS) % every, steps + 1, every) for n in range(ROUNDS)]
+
+
+def missing(kind, split, counts):
+    """What should have happened by now, and hasn't."""
+    wanted = [what.replace("DISK", name) for what in MUST[kind] for name in (SPLITS[split]["names"] if "DISK" in what else ("",))]
+    # What was counted can say more than that, and one of these can start like another. The longest that fits is the one that happened.
+    happened = {max((what for what in wanted if seen.startswith(what)), key=len, default=None) for seen, k in counts.items() if k}
+    return [what for what in wanted if what not in happened]
+
+
 @contextlib.contextmanager
 def ready(kit, split, kind, number, rng, **settings):
     c = Case(kit, split, kind, number, rng, **settings)
@@ -1753,16 +1810,29 @@ def main():
         kit.shop_roots = {split: [] for split in SPLITS}  # the steps of the work that save a new root of the first database
         try:
             with ThreadPoolExecutor(given.at_once) as pool:
-                jobs = []
+                jobs, rounds, planned = [], {}, collections.Counter()
+
+                def next_round(kind, split):
+                    """The next cases of this kind, if there's a round left."""
+                    numbers = next(rounds[kind, split], ())
+                    planned[kind, split] += len(numbers)
+                    return [(f"{kind}, {split}, number {n}", (kind, split), pool.submit(one, kit, split, kind, n, step, given.seed)) for n, step in numbers]
+
                 for split in splits if kinds else ():
                     opening, steps, roots = measure(kit, split)
                     print(f"{split}: opening takes {opening} steps and the work {steps}, with {sum(roots.values())} new roots. Those of shop come at {kit.shop_roots[split]}", flush=True)
                     for kind, count in kinds.items():
                         every = given.every or max(1, steps // count)
-                        numbers = [(n, step) for n, step in enumerate(range(1 + given.seed % every, steps + 1, every)) if given.one in (None, n)]
-                        if not numbers:
+                        all_rounds = moments(steps, every, given.seed)
+                        numbered = enumerate(itertools.chain(*all_rounds))
+                        if given.one is None:
+                            rounds[kind, split] = iter([list(itertools.islice(numbered, len(r))) for r in all_rounds])
+                        else:
+                            rounds[kind, split] = iter([[(n, step) for n, step in numbered if n == given.one]])
+                        new = next_round(kind, split)
+                        if not new:
                             sys.exit(f"{kind}, {split}: there's no case to do, out of {steps} steps")
-                        jobs += [(f"{kind}, {split}, number {n}", (kind, split), pool.submit(one, kit, split, kind, n, step, given.seed)) for n, step in numbers]
+                        jobs += new
                 jobs += [(check.__name__.replace("_", " "), None, pool.submit(known, check, kit)) for check in checks]
 
                 # If it's stopped, it still says what it did. `timeout` stops the programs that this uses too, so a case that breaks after that shows
@@ -1773,6 +1843,7 @@ def main():
                         job.cancel()
                 for s in (signal.SIGTERM, signal.SIGINT):
                     signal.signal(s, stop)
+                # A kind can get another round while this goes on, and then the list gets longer.
                 for name, key, job in jobs:
                     try:
                         c = job.result()
@@ -1796,6 +1867,11 @@ def main():
                         found[key] += c.found
                         late += c.late
                         cautious += c.cautious
+                        if tried[key] == planned[key] and not stopped and (yet := missing(*key, found[key])):
+                            new = next_round(*key)
+                            if new:
+                                print(f"{', '.join(key)}: {len(new)} more cases, because this hasn't happened yet: {', '.join(yet)}", flush=True)
+                                jobs += new
                     else:
                         print(c, flush=True)
         finally:
@@ -1804,15 +1880,13 @@ def main():
     for (kind, split), n in tried.items():
         counts = found[kind, split]
         print(f"{kind}, {split}: {n} cases. " + ", ".join(f"{what}: {k}" for what, k in sorted(counts.items()) if k))
-        for what in MUST[kind] if is_whole else ():
-            for name in SPLITS[split]["names"] if "DISK" in what else ("",):
-                if not any(k and seen.startswith(what.replace("DISK", name)) for seen, k in counts.items()):
-                    problems += 1
-                    print(f"MISSED   {kind}, {split}: this never happened, so the run shows nothing about it: {what.replace('DISK', name)}")
+        for what in missing(kind, split, counts) if is_whole else ():
+            problems += 1
+            print(f"MISSED   {kind}, {split}: this never happened, so the run shows nothing about it: {what}")
     if late:
         print(f"KNOWN    {len(late)} answers came more than {SLACK:.0f} s after their time limit, because a write waits for a hanging disk without end. The latest took {max(late):.1f} s.")
     if cautious:
-        print(f"KNOWN    {cautious} writes heard that nobody knows whether they're saved, though nothing of them had reached the log when the disk failed or hung.")
+        print(f"KNOWN    {cautious} writes heard that nobody knows whether they're saved, though their save had waited behind one that failed, and nothing of them had reached the log.")
     print(f"{sum(tried.values())} cases in {time.monotonic() - began:.0f} s, seed {given.seed}")
     if problems:
         sys.exit(f"{problems} problems")

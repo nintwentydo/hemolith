@@ -74,6 +74,10 @@ priv fn start()
         "create-database" => {
             let e = open_folder(folder, options)?
             defer close_after(move e)
+            // What an earlier one left when it was stopped partway. That can be the room that this one needs.
+            e.finish_removals()
+            // Now, because making the new one can fail.
+            say_what_happened(e)
             e.create_database(name) catch {
                 hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "made") },
                 why => fail Failed { text: "'$name' wasn't made: $why." },
@@ -112,9 +116,13 @@ priv fn nobody_knows(folder: str, name: str, what: str) -> str {
     "Nobody knows whether '$name' was $what, because the disk failed while that was being saved. Check the disk, then look at the list: hemolith databases $folder"
 }
 
+priv fn say_what_happened(e: hemolith.engine.Engine) needs { std.sys.Stdio } {
+    for text in e.last_notes() { std.sys.Stdio.eprintln(text) }
+}
+
 /// While it's serving, the server's log does this. There's no next time here, so it says everything that happened.
 priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.Stdio } {
-    for text in e.last_notes() { std.sys.Stdio.eprintln(text) }
+    say_what_happened(e)
     if e.trouble() is .Some(text) { std.sys.Stdio.eprintln(text) }
 }
 
@@ -142,7 +150,8 @@ priv fn about_unknown(folder: str, e: hemolith.engine.Engine) -> Option<str> nee
     let names = e.unknown_folders() catch { why => return .Some("Can't look in $folder/databases for folders that don't belong to any database: $why.") }
     if names.is_empty() { return .None }
     // A keeper can be finishing one that was just made when the last server ended, and for a moment that looks like nobody's.
-    let again = e.unknown_folders() ?? []
+    // If looking fails now, it's better to name one too many than none.
+    let again = e.unknown_folders() ?? names.clone()
     names.retain { n => again.contains(n) }
     if names.is_empty() { return .None }
     let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }

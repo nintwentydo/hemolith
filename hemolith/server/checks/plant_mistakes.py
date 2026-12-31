@@ -27,6 +27,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ending import end_all
+
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[2]
 S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
@@ -34,6 +36,7 @@ BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wir
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
 BLOOD_STUCK = ("blood", "hemolith/server/stuck_tests.blood")
+BLOOD_CONNECTION = ("blood", "hemolith/server/connection_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
 BLOOD_TURNS, BLOOD_LOG = ("blood", "hemolith/server/turns_tests.blood"), ("blood", "hemolith/server/log_tests.blood")
 
@@ -62,9 +65,40 @@ MISTAKES = [
     ("a client can take as long as it likes", S + "socket.blood",
      "if now >= until { return .Late }", "if now >= until && false { return .Late }", attack("a body that never comes")),
     ("each byte gets its own time limit", S + "connection.blood",
-     "match receive(fd, mut c, until, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
-     "match receive(fd, mut c, std.sys.Clock.now() + s.head_time_ms * MS, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
+     "match receive_more(fd, mut c, until, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
+     "match receive_more(fd, mut c, std.sys.Clock.now() + s.head_time_ms * MS, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
      attack("a head at one byte a time")),
+    ("a client that never makes a pause can take as long as it likes", S + "connection.blood",
+     "match receive_more(fd, mut c, until, shared) {\n        .More", "match receive(fd, mut c, until, FINISHING, shared) {\n        .More", attack("a body with never a gap")),
+    ("a client that never makes a pause holds up stopping", S + "connection.blood",
+     "match receive_more(fd, mut c, until, shared) {\n        .More", "match receive(fd, mut c, until, FINISHING, shared) {\n        .More", attack("stopping while more of a body comes")),
+    ("a client that says nothing more holds up stopping", S + "socket.blood",
+     "return receive(fd, mut c, until, FINISHING, shared) }", "return receive(fd, mut c, until, STOPPING, shared) }", attack("stopping while half a request is there")),
+    ("nobody looks at the time if more of a request is there", S + "socket.blood",
+     "if std.sys.Clock.now() < until { return receive(", "if std.sys.Clock.now() < until || true { return receive(", BLOOD_CONNECTION),
+    ("nobody looks at stopping if more of a request is there", S + "socket.blood",
+     "    if phase(shared) >= FINISHING { return .Stopping }\n", "", BLOOD_CONNECTION),
+    ("a head can take as long as it likes if more of it is there", S + "connection.blood",
+     "match receive_more(fd, mut c, until, shared) {\n            .More", "match receive(fd, mut c, until, FINISHING, shared) {\n            .More", BLOOD_CONNECTION),
+    ("a request that's whole is refused if its time is up by then", S + "socket.blood",
+     "    if std.sys.Clock.now() < until { return receive(fd, mut c, until, FINISHING, shared) }\n",
+     "    if std.sys.Clock.now() < until {\n        let got = receive(fd, mut c, until, FINISHING, shared)\n        return if std.sys.Clock.now() < until { got } else { .Late }\n    }\n", BLOOD_CONNECTION),
+    ("what had arrived before the time was up doesn't count", S + "socket.blood",
+     "else { std.sys.Net.readable(fd) ?? 0 }", "else { 0 }", attack("a body that came before its time was up")),
+    ("whatever has arrived counts, however often the server looks", S + "socket.blood",
+     "let left = if c.passed == until { c.overtime } else { std.sys.Net.readable(fd) ?? 0 }", "let left = std.sys.Net.readable(fd) ?? 0", BLOOD_CONNECTION),
+    ("the last read past the limit takes more than had arrived", S + "socket.blood",
+     "std.num.min(left, READ_BYTES))", "READ_BYTES)", BLOOD_CONNECTION),
+    ("no more than one read counts past the limit", S + "socket.blood",
+     "c.overtime = left.saturating_sub(n)", "c.overtime = 0", BLOOD_CONNECTION),
+    ("only the first 64 KB that had arrived counts", S + "socket.blood",
+     "std.sys.Net.readable(fd) ?? 0 }", "std.num.min(std.sys.Net.readable(fd) ?? 0, READ_BYTES) }", BLOOD_CONNECTION),
+    ("what counted for one request is all that counts for the next", S + "socket.blood",
+     "if c.passed == until {", "if c.passed != 0 {", attack("a body that came before its time was up")),
+    ("a head can take longer than the whole request may", S + "connection.blood",
+     "started + head_ms(settings) * MS, shared)", "started + settings.head_time_ms * MS, shared)", BLOOD_CONNECTION),
+    ("a request that's there when the server begins to stop gets no answer", S + "connection.blood",
+     "receive(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, FINISHING, shared)", "receive_more(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, shared)", BLOOD_CONNECTION),
     ("there are fewer threads than connections", S + "server.blood",
      ("for number in 0..settings.connections { tasks", "wait_for_threads(shared, settings.connections + OTHER_THREADS)"),
      ("for number in 0..32 { tasks", "wait_for_threads(shared, 32 + OTHER_THREADS)"), attack("busy processors")),
@@ -813,6 +847,7 @@ def run(command, folder):
     try:
         return process.returncode, process.communicate(timeout=300)[0], process.returncode
     except subprocess.TimeoutExpired:
+        end_all(process.pid)  # Blood's test program has a group of its own.
         os.killpg(process.pid, 9)
         return None, "ran out of time", None
 
