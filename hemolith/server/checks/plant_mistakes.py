@@ -34,7 +34,7 @@ BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wir
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
 BLOOD_SOCKET, BLOOD_LOG = ("blood", "hemolith/server/socket_tests.blood"), ("blood", "hemolith/server/log_tests.blood")
-BLOOD_REPLY = ("blood", "hemolith/server/reply_tests.blood")
+BLOOD_REPLY, BLOOD_SCAN = ("blood", "hemolith/server/reply_tests.blood"), ("blood", "hemolith/wire/scan_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
 
 
@@ -579,6 +579,10 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "chunked\\r\\nCache-Control: no-store\\r\\n", "chunked\\r\\n", BLOOD_REPLY),
     ("what a client calls its request can end a header", S + "reply.blood",
      "let _ = http.push_header(mut tx, r, REQUEST_HEADER, id) }", "tx.push_str(\"$REQUEST_HEADER: $id\\r\\n\") }", BLOOD_REPLY),
+    ("half a character in a string turns into another one", W + "scan.blood",
+     "with_surrogates(s.src[start..], .Reject)", "with_surrogates(s.src[start..], .Replace)", BLOOD_SCAN),
+    ("reading goes on from the wrong place after a string", W + "scan.blood",
+     "        s.at = start + once.offset()\n", "        s.at = once.offset()\n", BLOOD_SCAN),
     ("a byte that no character has counts as cut short", W + "scan.blood",
      "if b >= 0xc2 && b <= 0xdf { 2 }", "if b >= 0xc0 && b <= 0xdf { 2 }", answers("broken text")),
     ("two bytes that no character has count as cut short", W + "scan.blood",
