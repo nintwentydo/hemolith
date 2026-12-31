@@ -2,11 +2,12 @@
 namespace hemolith.server
 
 /// Takes connections until there are no more to come.
-priv fn take_connections(waiting: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn take_connections(waiting: std.sync.Channel<Option<std.os.Fd>>, number: u64, shared: Shared)
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    begin_taking(shared.takers[number])
     shared.started.fetch_add(1, .AcqRel)
     while true {
-        let fd = waiting.recv() catch { std.sync.ChannelClosed {} => return }
+        let .Some(fd) = next_connection(waiting, shared.takers[number]) else { return }
         with_conn(move fd, shared) { fd, mut c => while one_request(fd, mut c, shared) {} }
         shared.open.fetch_sub(1, .AcqRel)
     }

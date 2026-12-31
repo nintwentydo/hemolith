@@ -205,5 +205,5 @@ priv fn busy(code: str, why: str) -> hemolith.wire.Error { hemolith.wire.Error.n
 /// One line with what's held now. All of it but the connections is 0 when no request is running.
 priv fn held_line(shared: Shared) -> str {
     let s = shared.settings
-    "Held: connections=${shared.open.load(.Acquire)} answers=${s.max_answers_bytes - shared.free.answers.available_permits()} bodies=${s.max_bodies_bytes - shared.free.bodies.available_permits()} structures=${s.structures_running - shared.free.structures.available_permits()} reading=${s.max_reading_bytes - shared.free.reading.available_permits()} running=${s.running - shared.free.turns.available_permits()}"
+    "Held: connections=${shared.open.load(.Acquire)} helped=${shared.helped.load(.Relaxed)} asleep=${shared.asleep.load(.Relaxed)} unsure=${shared.unsure.load(.Relaxed)} answers=${s.max_answers_bytes - shared.free.answers.available_permits()} bodies=${s.max_bodies_bytes - shared.free.bodies.available_permits()} structures=${s.structures_running - shared.free.structures.available_permits()} reading=${s.max_reading_bytes - shared.free.reading.available_permits()} running=${s.running - shared.free.turns.available_permits()}"
 }

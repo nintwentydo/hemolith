@@ -1605,6 +1605,76 @@ def lists_nobody_reads(server, ann):
     expect(allowed() == 2 * 700, f"a change that was saved left {allowed()} of 2,100 permissions")
 
 
+def late_threads(server, ann):
+    """A thread that was woken for a connection can't get a processor. Others are woken until one takes it, and
+    nothing says that they were all asleep."""
+    tasks = Path(f"/proc/{server.process.pid}/task")
+    waits_in = lambda thread: (tasks / thread / "wchan").read_text()
+    # A thread with a connection waits for that, and one without waits for a lock. The first thread waits for new ones.
+    with_one = lambda: {t.name for t in tasks.iterdir() if t.name != str(server.process.pid) and "poll" in waits_in(t.name)}
+    # Any will do, so that two of these at once don't share one.
+    processor = random.choice(sorted(os.sched_getaffinity(0)))
+    kept_waiting = set()
+
+    def soon(what, find):
+        until = time.monotonic() + 5
+        while not (found := find()):
+            expect(time.monotonic() < until, what)
+            time.sleep(0.01)
+        return found
+
+    def one_try():
+        held = {}
+        for _ in range(4):
+            before = with_one()
+            s = connect(server.port)
+            s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            expect(b'"up"' in s.recv(1000), "no answer about health")
+            (thread,) = soon("no thread has the connection", lambda: with_one() - before)
+            held[thread] = s
+        # Three of them get one very busy processor, where everything else goes first.
+        for thread in list(held)[:3] if not kept_waiting else []:
+            os.sched_setaffinity(int(thread), {processor})
+            os.sched_setscheduler(int(thread), os.SCHED_IDLE, os.sched_param(0))
+            kept_waiting.add(thread)
+        # Linux wakes them in the order in which they began to wait, so the one that can run comes last.
+        for thread in sorted(held, key=lambda t: t not in kept_waiting):
+            held[thread].close()
+            soon("a thread kept its connection", lambda: "futex" in waits_in(thread))
+        helped = server.held()["helped"]
+        busy = [subprocess.Popen([sys.executable, "-c", "import signal\nsignal.alarm(20)\nwhile True: pass"]) for _ in range(8)]
+        try:
+            for p in busy:
+                os.sched_setaffinity(p.pid, {processor})
+            soon("nothing kept the processor busy", lambda: all(int(Path(f"/proc/{p.pid}/schedstat").read_text().split()[0]) > 5e7 for p in busy))
+            others = with_one()
+            started = time.monotonic()
+            s = connect(server.port)
+            s.sendall(post(ann))
+            got = s.recv(1000)
+            took = took_since(started)
+            took_it = soon("no thread has the connection", lambda: with_one() - others)
+            s.close()
+        finally:
+            for p in busy:
+                p.kill()
+                p.wait()
+        counts = server.held()
+        expect(b'"complete":true' in got and counts["unsure"] == 0, f"got {got[-100:]!r}, with {counts}")
+        return took, counts["helped"] - helped, not took_it & kept_waiting
+
+    # On a busy machine, one of the three can get the processor after all, or the server waits for one itself.
+    tries = []
+    for _ in range(5):
+        tries.append(one_try())
+        took, helped, by_the_last = tries[-1]
+        # The first is woken for the connection itself, and the fourth can take it.
+        if took < 0.5 and helped >= 3 and by_the_last:
+            print(f"      with 3 of 4 threads kept waiting for a processor, an answer took {took * 1000:.0f} ms and {helped} more wake-ups, at try {len(tries)}")
+            return
+    expect(False, f"seconds, more wake-ups, and whether the thread that could run took it: {tries}")
+
+
 def every_thread_starts_first(server, ann):
     """Blood starts a thread once a processor is free. If busy queries came before the threads for other
     connections had started, those connections would wait until the queries end."""
@@ -1976,6 +2046,7 @@ SLOW_ATTACKS = [
     ("the table of open files stays as long", table_stays_as_long, {}, 0),
     ("no open files left", says_it_has_no_files, {}, 0),
     ("every file is closed again", files_are_closed, {"piped": True, "idle_time_ms": 60_000}, 0),
+    ("threads that are late for a connection", late_threads, {"connections": 4, "idle_time_ms": 60_000}, 0),
     ("every thread starts first", every_thread_starts_first, {"before": ["taskset", "-c", "2,3"]}, 0),
     ("busy processors", busy_processors, {"before": ["taskset", "-c", "2,3"]}, 0),
     ("stopping while idle", stop_when_idle, {"idle_time_ms": 60_000}, 1),
@@ -2029,10 +2100,11 @@ def still_right(server, rng=random.Random()):
 
 def all_room_is_free(server):
     """Once an attack is over, nothing it took can still be held. It can take a moment for a query to notice
-    that its client has gone."""
+    that its client has gone. And no connection can have waited while every thread was asleep."""
     until = time.monotonic() + 3
     while True:
         held = server.held()
+        expect(held["asleep"] == 0, f"a connection waited while every thread was asleep: {held}")
         if not any(held[k] for k in ("answers", "bodies", "structures", "reading", "running")):
             return
         expect(time.monotonic() < until, f"still held afterwards: {held}")
