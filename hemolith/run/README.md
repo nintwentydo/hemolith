@@ -83,8 +83,9 @@ are easy to break:
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that
   leaves the request short of work or memory, it starts over and only goes the plain way.
-  So a shortcut can never get a request refused, and a request never does more than twice
-  the work it's allowed. `turns.blood` has the details.
+  The start of an order is given up like that too. So a shortcut can never get a request
+  refused, and it never makes one do more than twice the work it's allowed. `turns.blood`
+  has the details.
 - **A request never starts from a table that its login can't read.** It can name a row
   there, as in `author.id = $x`, without asking for that right. If it read the table
   anyway, the work and the time would say whether the row is there.

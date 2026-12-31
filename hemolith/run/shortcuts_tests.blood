@@ -592,3 +592,46 @@ test "shortcuts: a request says when it starts from the other side" {
         }
     }
 }
+
+/// Notes can be about a shop or about a person. Only the ones about shops lead to a shop, and the others aren't damage.
+test "shortcuts: a reference to several tables only leads to the rows of one of them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Shop (name text); create table Person (name text); create table Note (about references Shop | Person inverse notes, n int); create index on Note (n)"]
+        for i in 1..=30u64 { parts.push("insert into Shop set id = ${crowd_id(i)}, name = 's$i'; insert into Person set id = ${crowd_id(500 + i)}, name = 'p$i'") }
+        for i in 1..=30u64 { parts.push("insert into Note set about = one(${if i % 2 == 0 { "Shop" } else { "Person" }} where id = ${crowd_id(if i % 2 == 0 { i } else { 500 + i })}), n = ${i % 3}") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        for (text, found) in [
+            ("select name from Shop where exists(notes where n = 1) order by name", "s10"),
+            ("select name from Person where exists(notes where n = 1) order by name", "p13"),
+            ("select count(*) as c from Shop where exists(notes where n = 1)", " | 5"),
+            ("select name, count(notes) as c from Shop as s where exists(Note where about = s and n = 2) order by name", "s14"),
+        ] {
+            let said = all_say(store, text)
+            if !said.contains(found) { dbg("$text: $said") }
+            assert said.contains(found)
+        }
+    }
+}
+
+/// Every new row comes before the ones so far, but for the first. So rows are sorted out again and again, and the first one always stays.
+test "shortcuts: lists in the first few rows are still whole after the rest are dropped, and so is the room they took" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Top (n int unique); create table Under (top references Top inverse unders, word text)"]
+        for i in 0..1_200u64 { parts.push("insert into Top set id = ${crowd_id(1 + i)}, n = ${if i == 0 { 0 } else { 2_000 - i }}") }
+        for i in 0..1_200u64 { if i < 4 || i > 1_190 { parts.push("insert into Under set top = ${crowd_id(1 + i)}, word = 'a$i'; insert into Under set top = ${crowd_id(1 + i)}, word = 'b$i'") } }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        // Sorting by something that no index has, so every row is read in the order it was saved.
+        let text = "select n, list(word from unders order by word) as words from Top order by n + 0, n limit 3"
+        let said = all_say(store, text)
+        if !said.contains("'a0'") || !said.contains("'b1199'") || !said.contains("'a1198'") { dbg(said.clone()) }
+        assert said.contains("'a0'") && said.contains("'b1199'") && said.contains("'a1198'")
+        // Keeping all 1,200 of them would take several times as much.
+        let least = enough_plainly(store, watch, "select n, list(word from unders order by word) as words from Top order by n + 0, n limit 3", 4_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+        if least > 1 { dbg("It takes $least bytes") }
+        assert least < 60_000
+    }
+}

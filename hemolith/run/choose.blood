@@ -1,9 +1,10 @@
 // Choosing how to find rows: by ID, through a link, along an index, or by looking at them all.
 //
-// **A choice never changes an answer, errors included.** It only skips rows that a filter would drop
-// anyway, and every filter still looks at the rows that are left. A filter can be used for that only if
-// skipping the others can't hide an error. So `a / b > 1 and id = $x` looks at every row, because it
-// has to say so if any `b` is zero, and `id = $x and a / b > 1` finds one.
+// **A choice never changes an answer, or whether a request is refused.** It only skips rows that a filter
+// would drop anyway, and every filter still looks at the rows that are left. A filter can be used for that
+// only if skipping the others can't hide an error. So `a / b > 1 and id = $x` looks at every row, because it
+// has to say so if any `b` is zero, and `id = $x and a / b > 1` finds one. If a request breaks two rules, the
+// choice can change which of them it's told about, because the rows may come in another order.
 //
 // The rules, best first:
 //
@@ -218,21 +219,33 @@ priv fn choose(mut c: Checker, q: Asked, level: u32, source: Source, filters: Ve
     for i in 0..known.len() { if known[i].field == NOTHING && known[i].op is .Equal { return .ById(known[i].value) } }
     if source is .Pair { .. } { return .All }
     let .Some(t) = seen_table(q, table) else { return .All }
-    let (best_score, best) = best_index(c.plan, t, known, link, wanted)
+    let way = along_index(c.plan, t, known, link, wanted)
+    let is_a_chance = if way is .ByIndex(w) { w.leading > 0 && !w.sorted } else { false }
+    if is_a_chance {
+        // The start of an order can end a read early, or cost more than it saves.
+        let plain = along_index(c.plan, t, known, link, any_order())
+        if plain is .ByLink { index, .. } { for named in index_targets(q, source, index) { might_name(mut c, named) } }
+        let number = add_way(mut c, move plain)
+        way = match move way { .ByIndex(w) => .ByIndex(IndexWay { plain: number, ..w }), other => other }
+    }
+    if link is .Some(_) || way is .ByLink { .. } { return move way }
+    from_afar(mut c, q, t, level, filters, safe, all_safe, known, wanted, move way)
+}
+
+/// The best way through one of the table's own indexes, or `All` if none of them is any help.
+priv fn along_index(p: Plan, t: hemolith.schema.Table, known: Vec<Clue>, link: Option<Clue>, wanted: Order) -> Way {
+    let (best_score, best) = best_index(p, t, known, link, wanted)
     // A reference's own index already finds the rows that point at one row. Another index has to offer
     // more than that.
-    let way: Way = .All
     if best_score <= ONE_FIELD {
         if link is .Some(_) { return .All }
         for i in 0..known.len() {
             if known[i].op is .Equal && known[i].field != NOTHING {
-                if reference_index(c.plan, t, known[i].field) is .Some(index) { return .ByLink { index, target: known[i].value } }
+                if reference_index(p, t, known[i].field) is .Some(index) { return .ByLink { index, target: known[i].value } }
             }
         }
     }
-    if move best is .Some(found) { way = .ByIndex(move found) }
-    if link is .Some(_) { return move way }
-    from_afar(mut c, q, t, level, filters, safe, all_safe, known, wanted, move way)
+    if move best is .Some(found) { .ByIndex(move found) } else { .All }
 }
 
 /// The most helpful index or unique rule of a table, and its score.
@@ -282,7 +295,7 @@ priv const ONE_FIELD: u64 = 8
 
 /// How much an index helps, and how to use it. 0 is not at all.
 priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemolith.schema.IndexField], known: Vec<Clue>, link: Option<Clue>, wanted: Order) -> (u64, IndexWay) {
-    let way = IndexWay { index: number, equal: [], above: .None, below: .None, next: NOTHING, next_descending: false, backwards: false, sorted: false, leading: 0 }
+    let way = IndexWay { index: number, equal: [], above: .None, below: .None, next: NOTHING, next_descending: false, backwards: false, sorted: false, leading: 0, plain: NOTHING }
     let has_link = false
     let at: u64 = 0
     while at < fields.len() {

@@ -42,8 +42,8 @@ priv struct Runner {
     /// Why it was refused. Every function passes back a [[Stop]], and this is what it means.
     priv problem: Option<Error>,
     priv work_left: u64,
-    /// Whether a loop had to try a way without knowing if it's the better one. See [[ran_short]].
-    priv took_turns: bool,
+    /// Whether a loop went a way that can cost more than the plain one. See [[ran_short]].
+    priv took_a_chance: bool,
     /// Bytes that haven't added up to a unit of work yet.
     priv unpaid: u64,
     /// The most bytes it may hold.
@@ -113,7 +113,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         route_loop: NOTHING,
         problem: .None,
         work_left: limits.work,
-        took_turns: false,
+        took_a_chance: false,
         unpaid: 0,
         memory: std.num.min(limits.memory, MOST_MEMORY),
         other_bytes: 0,
