@@ -2,7 +2,7 @@
 namespace hemolith.tables
 
 test "rebuild request: rows changed on both sides of a slow change end up right, and so does a reference that waits across it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let before: Vec<(u64, u64, u64)> = []
         {
             let db = database_of([
@@ -54,7 +54,7 @@ test "rebuild request: rows changed on both sides of a slow change end up right,
 }
 
 /// Starts from rows 1 and 2 of `P`, and row 11 of `Q` that points at row 1. Gives what `finish` said after the reference in `Q` changed type.
-priv fn finish_with(missing: bool, rule: hemolith.schema.OnDelete, kind: hemolith.schema.NewType) -> Result<(), hemolith.run.ChangeError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+priv fn finish_with(missing: bool, rule: hemolith.schema.OnDelete, kind: hemolith.schema.NewType) -> Result<(), hemolith.run.ChangeError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
     let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("Q", [ref_field("to", ["P"], rule)], [], .None)])?
     defer db.close()
     let s = db.open_session()?
@@ -81,17 +81,17 @@ priv fn finish_with(missing: bool, rule: hemolith.schema.OnDelete, kind: hemolit
 }
 
 test "rebuild request: a reference that's waiting, or that's in the way of a delete, is still noticed in its new slot" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let done = finish_with(true, .Restrict, .Reference(["P", "Q"]))?
         assert done is .Err(.MissingRow { slot, id, target, .. }) && slot == 1 && id == uid(12) && target.id == uid(9)
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let done = finish_with(false, .Restrict, .Reference(["P", "Q"]))?
         assert done is .Err(.DeleteBlocked(all)) && all.len() == 1 && all[0].slot == 1 && all[0].count == 1 && all[0].first == [uid(11)]
     }
     // These two take the row, or the reference, along with the delete, so there's nothing in the way.
     for rule in [hemolith.schema.OnDelete.Cascade, .SetNull] {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert finish_with(false, rule, .Reference(["P", "Q"]))? is .Ok(_) }
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert finish_with(false, rule, .Reference(["P", "Q"]))? is .Ok(_) }
     }
 }
 
@@ -129,7 +129,7 @@ priv fn ask_heavy(mut s: Session, cutoff: hemolith.run.Cutoff, keep: bool) -> st
     }
 }
 
-priv fn stop_everywhere(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+priv fn stop_everywhere(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
     let db = database_of([new_table("T", [int_field("n"), text_field("t")], [], .None)])?
     defer db.close()
     let rows: u64 = 3500
@@ -159,9 +159,9 @@ priv fn stop_everywhere(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     check_all_is_well(mut s)?
 }
 
-priv fn with_stop_everywhere(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } { provide { std.sys.MemFs, Watching(w) } { stop_everywhere(w)? } }
+priv fn with_stop_everywhere(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { stop_everywhere(w)? } }
 
-test "rebuild request: a slow change can be cut short wherever it looks, and it looks often enough" { provide { std.sys.Random.Fixed } { with_stop_everywhere(new_watch())? } }
+test "rebuild request: a slow change can be cut short wherever it looks, and it looks often enough" { provide { std.sys.MemFs, std.sys.Random.Fixed } { with_stop_everywhere(new_watch())? } }
 
 /// Everything that a moment shows of `T`: each row, and the order of an index.
 priv fn all_of(m: Moment, index: u32) -> (Vec<str>, Vec<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.run.ReadError } {
@@ -169,7 +169,7 @@ priv fn all_of(m: Moment, index: u32) -> (Vec<str>, Vec<u64>) needs { std.sys.Fs
 }
 
 test "rebuild request: a reader that began before a slow change never sees any of it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n"), text_field("t")], [], .None), new_index("T", ["t"])])?
         defer db.close()
         many_rows(db, 2000)?
@@ -255,7 +255,7 @@ priv fn read_meanwhile(db: Database) -> u64 needs { std.sys.Fs, std.sys.Clock, s
 }
 
 test "rebuild request: a write that waited for a slow change is told that the structure changed, and reads don't wait" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         let db = database_of([new_table("T", [int_field("n"), text_field("t")], [], .None)])?
         defer db.close()
         many_rows(db, 300)?
@@ -303,7 +303,7 @@ priv fn two_changes(mut s: Session, first: str) -> str needs { std.sys.Fs, std.s
 }
 
 test "rebuild request: a later change that can't work on what an earlier one made takes the whole request with it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let before: Vec<(u64, u64, u64)> = []
         {
             let db = database_of([new_table("T", [int_field("n"), text_field("t")], [], .None)])?

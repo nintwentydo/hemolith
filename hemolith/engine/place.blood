@@ -207,7 +207,7 @@ priv fn close_and_tell(move open: Vec<std.sync.Shared<Opened>>) -> bool needs { 
 }
 
 /// Opens the database in `folder`, and makes again everything that was saved but isn't in its data file yet.
-priv fn open_database(folder: str, number: u32, options: hemolith.tables.Options) -> Opened needs { std.sys.Fs, std.sys.Random } fails { hemolith.tables.Error } {
+priv fn open_database(folder: str, number: u32, options: hemolith.tables.Options) -> Opened needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { hemolith.tables.Error } {
     let db = hemolith.tables.open(folder, options)?
     let read = try tables_now(db)
     match move read {

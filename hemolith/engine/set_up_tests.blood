@@ -15,7 +15,7 @@ priv layer Noting(): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "setting up: every folder that has a new one in it is flushed, however many are new" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for (folder, above) in [("/one", "/"), ("/a/two", "/a /"), ("/b/c//d/three/", "/b/c//d /b/c /b /"), ("four", "."), ("e/five", "e .")] {
             // An earlier try can have made the folders, and stopped before it flushed any of them.
             for n in 0u64..3 {
@@ -41,7 +41,7 @@ priv layer Failing(folder: str, kind: std.sys.IoKind): std.sys.Fs needs { std.sy
 test "setting up: a folder further up that can't be flushed stops it, unless that folder is someone else's" {
     for (above, is_own) in [("/a/b", true), ("/a", false), ("/", false)] {
         for (kind, is_fine) in [(std.sys.IoKind.Other { code: std.os.EIO }, false), (.Other { code: std.os.ENOSPC }, false), (.Denied, !is_own), (.NotPermitted, !is_own), (.Invalid, !is_own)] {
-            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
                 let made = provide { Failing(above, kind) } { try set_up("/a/b", Options {}) }
                 // It has to say so again when it's opened, or a second try would look as if all is well.
                 let opened = provide { Failing(above, kind) } { match move (try open("/a/b", Options {})) { .Ok(e) => { e.close(); true }, .Err(_) => false } }

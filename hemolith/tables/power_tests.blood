@@ -632,7 +632,7 @@ priv struct Quiet { day: u64, heard: Vec<Heard>, pictures: Vec<str>, prints: Vec
 
 priv fn send_at(mut s: Session, day: u64, i: u64) -> Heard needs { std.sys.Fs, std.sys.Random } { provide { At(hour(i)) } { send(mut s, .Day { day, i }) } }
 
-priv fn make_it() needs { std.sys.Fs, std.sys.Random } fails { Error } { provide { At(MORNING) } { create("/db", small())? } }
+priv fn make_it() needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error } { provide { At(MORNING) } { create("/db", small())? } }
 
 priv fn quiet_day(day: u64) -> Quiet needs { std.sys.Fs } fails { Error, hemolith.pages.Error, hemolith.run.ReadError } {
     let q = Quiet { day, heard: [], pictures: [], prints: [], done: Done {}, empty: 0, used: 0 }
@@ -696,7 +696,7 @@ priv fn picture_now(mut s: Session) -> str needs { std.sys.Fs, std.sys.Random } 
 }
 
 /// Sends the day's requests until one fails. Gives what each one heard, the one that failed included.
-priv fn until_trouble(day: u64) -> Vec<Heard> needs { std.sys.Fs, std.sys.Random } fails { Wrong } {
+priv fn until_trouble(day: u64) -> Vec<Heard> needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Wrong } {
     let heard: Vec<Heard> = []
     let .Ok(db) = move (try open("/db", small())) else { return heard }
     defer db.close()
@@ -719,7 +719,7 @@ priv fn check_everything(mut s: Session) needs { std.sys.Fs } fails { Wrong } {
 }
 
 /// Opens the database after the trouble, and holds it to what the app heard. `mix` is for another power cut at the end.
-priv fn after_trouble(q: Quiet, heard: Vec<Heard>, mix: u64) needs { std.sys.Fs, std.sys.Random, Disk } fails { Wrong } {
+priv fn after_trouble(q: Quiet, heard: Vec<Heard>, mix: u64) needs { std.sys.Fs, std.sys.Random, Disk, hemolith.direct.Disk } fails { Wrong } {
     let last: Vec<(u64, u64, u64)> = []
     {
         let db = ok(try open("/db", small()))?
@@ -844,7 +844,7 @@ priv fn one_failure(q: Quiet, t: Trouble, mix: u64) -> Fate needs { std.sys.Fs }
 }
 
 /// Sends the day's requests, and notes every reply. True if it ended with a request that nobody knows about.
-priv fn send_through_trouble(q: Quiet, t: Trouble, mut replies: Vec<str>, mut fate: Fate) -> bool needs { std.sys.Fs, std.sys.Random, Disk } fails { Wrong } {
+priv fn send_through_trouble(q: Quiet, t: Trouble, mut replies: Vec<str>, mut fate: Fate) -> bool needs { std.sys.Fs, std.sys.Random, Disk, hemolith.direct.Disk } fails { Wrong } {
     let .Ok(db) = move (try open("/db", small())) else { return false }
     defer db.close()
     let s = ok(try db.open_session())?
@@ -1310,7 +1310,7 @@ priv fn wait_until(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
 
 /// How many pages a tidy-up writes before its first flush, with only [[some_people]] there.
 priv fn pages_to_tidy() -> u64 needs { std.sys.Fs } fails { Error, hemolith.run.ChangeError } {
-    provide { DiskState, DiskFs, At(MORNING), Drawn(0) } {
+    provide { DiskState, DiskFs, DiskItself, At(MORNING), Drawn(0) } {
         make_it()?
         let db = open("/db", small())?
         defer db.close()
@@ -1341,7 +1341,7 @@ priv fn check_length() needs { std.sys.Fs } fails { Wrong } {
 }
 
 /// Looks at the database after a tidy-up and a save. `heard` is what the save was told.
-priv fn after_both(heard: Heard) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+priv fn after_both(heard: Heard) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
     check_length()?
     let db = ok(try open("/db", small()))?
     defer db.close()
@@ -1356,7 +1356,7 @@ priv fn after_both(heard: Heard) needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
 /// A save flushes the data file, and a tidy-up writes its pages meanwhile. That flush fails, so the pages are lost. The tidy-up's own flush
 /// would look fine after that, because the disk only says once that it lost something.
 priv fn tidy_during_a_flush_that_fails(pages: u64, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
-    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+    provide { DiskState, DiskFs, DiskItself, At(MORNING), Drawn(mix) } {
         make_it()?
         let heard = Heard.TooOld
         {
@@ -1389,7 +1389,7 @@ priv fn tidy_during_a_flush_that_fails(pages: u64, mix: u64) needs { std.sys.Fs,
 /// A tidy-up flushes its pages, and a save makes the data file longer meanwhile. The flush says nothing about the new length, so the root
 /// can't count on it. The power goes at write or flush `at` after that. The first is the root, and the second makes it safe.
 priv fn save_during_a_tidy_up(at: u64, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
-    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+    provide { DiskState, DiskFs, DiskItself, At(MORNING), Drawn(mix) } {
         make_it()?
         let heard = Heard.TooOld
         {
