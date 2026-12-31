@@ -3554,7 +3554,7 @@ insert into Box set n = 3, size = 'huge'
 + Box {"n": 3, "size": "huge"}
 
 === A reference to a table that never comes
-why: Nothing is wrong if the reference has gone again once the request ends.
+why: The table that a new reference names has to be made by the end of the request. That's so even if the field or its table has gone again. Once a Shop is made, everything works, and it can use the name that the way back would have had.
 reading: later-tables
 --- schema
 create table Item (n int)
@@ -3568,14 +3568,13 @@ alter table Bag drop column n
 --- ask
 alter table Item add column at references Shop optional inverse items;
 alter table Item drop column at, add column m int optional
---- changed 0
---- after
-~ table Item (n int, m int optional)
+--- refuse unknown_table
+mentions Shop
 --- ask
 create table Bag (n int, at references Shop optional inverse bags);
 drop table Bag
---- changed 0
---- after
+--- refuse unknown_table
+mentions Shop
 --- ask
 create table Bag (n int, at references Shop optional inverse bags);
 alter table Bag drop column at;
@@ -3584,6 +3583,121 @@ create table Shop (bags int)
 --- after
 + table Bag (n int)
 + table Shop (bags int)
+
+=== A reference waits for the first table that's made with its name
+why: The first Shop is the one that Bag points at. So Bag follows its new name, Store, and the second Shop has nothing to do with it: a bag at the store comes back from the store. In the next request the first Shop is dropped, so Box points at a table that's gone, whatever is made after it.
+reading: later-tables, structure-list, dropped-table-ids
+--- schema
+create table Item (n int)
+--- ask
+create table Bag (n int, at references Shop optional inverse bags);
+create table Shop (n int);
+alter table Shop rename to Store;
+create table Shop (bags int);
+insert into Store set n = 7;
+insert into Bag set n = 1, at = one(Store);
+select n, count(bags) as bags from Store
+--- answer
+{"n": "int", "bags": "int"}
+[7, 1]
+--- changed 2
+--- after
++ table Bag (n int, at references Store optional)
++ table Store (n int)
++ table Shop (bags int)
++ Store s {"n": 7}
++ Bag {"n": 1, "at": "@s"}
+--- ask
+create table Box (n int, at references Van optional);
+create table Van (n int);
+drop table Van;
+create table Van (n int)
+--- refuse table_in_use
+
+=== Only a new table can take a name that a reference waits for
+why: Item waits for a Shop. Another table can't be renamed to it, and an enum type can't have the name either, whether it's new or renamed. That stays so when the field has gone again. Once a Shop has been made and has another name, nothing waits any more, so the name is free for any of them.
+reading: later-tables, shared-names
+--- schema
+create type Kind as enum ('a');
+create table Item (n int);
+create table Store (n int)
+--- ask
+alter table Item add column at references Shop optional;
+alter table Store rename to Shop
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional, rename to Shop
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional;
+create type Shop as enum ('b')
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional;
+alter type Kind rename to Shop;
+create table Shop (n int)
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional, drop column at;
+alter table Store rename to Shop
+--- refuse duplicate_name
+--- ask
+alter table Item add column at references Shop optional;
+create table Shop (n int);
+alter table Shop rename to Place;
+alter table Store rename to Shop
+--- changed 0
+--- after
+~ table Item (n int, at references Place optional)
+~ table Store to Shop
++ table Place (n int)
+
+=== A reference can't wait for a name that an enum type has
+why: Kind is an enum type when the field is added, so there's no table called Kind and nothing to wait for. Dropping the type afterwards doesn't help. Dropped first, its name is free, and the field can wait for the new table.
+reading: later-tables, shared-names
+--- schema
+create type Kind as enum ('a');
+create table Item (n int)
+--- ask
+alter table Item add column kind references Kind optional
+--- refuse unknown_table
+--- ask
+alter table Item add column kind references Kind optional;
+drop type Kind;
+create table Kind (n int)
+--- refuse unknown_table
+--- ask
+drop type Kind;
+alter table Item add column kind references Kind optional;
+create table Kind (n int)
+--- changed 0
+--- after
+~ table Item (n int, kind references Kind optional)
++ table Kind (n int)
+
+=== A new type for a field can't wait for a table
+why: Only a new field can point at a table that comes later. A field that's there already has rows to look at, so its new tables have to be there first.
+reading: later-tables
+--- schema
+create table Store (n int);
+create table Item (n int, at references Store optional)
+--- ask
+alter table Item alter column at type references Store | Shop;
+create table Shop (n int)
+--- refuse unknown_table
+--- ask
+alter table Item alter column at type references Shop;
+create table Shop (n int)
+--- refuse unknown_table
+--- ask
+create table Shop (n int);
+alter table Item alter column at type references Store | Shop, add column up references Van optional;
+create table Van (n int)
+--- changed 0
+--- after
++ table Shop (n int)
+~ table Item (n int, at references Store | Shop optional, up references Van optional)
++ table Van (n int)
 
 === A dropped table's way back goes with it
 why: Shop had items because of Item. Once Item has gone, nothing points at the shop, so it can be deleted, and the name is free.

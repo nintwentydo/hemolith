@@ -224,8 +224,23 @@ class Readings(StructureReadings, Case):
         self.gives("select count(eggs) as a, first_egg.hen.n as b from Hen", [[1, 1]])
         self.gives("select count(layer) as a from Egg", [[1]])
         self.refuses("unknown_table", "create table A (b references B optional)", "create table A (b references B optional); select number from Item")
-        self.works("create table A (b references B optional inverse bs); drop table A")
-        self.works("create table A (n int, b references B optional inverse bs); alter table A drop column b")
+        start = "create table A (n int, b references B optional inverse bs); "
+        self.refuses("unknown_table", start + "drop table A", start + "alter table A drop column b", start + "alter table A drop column b; create table C (n int)")
+        self.refuses("table_in_use", start + "create table B (n int); drop table B", start + "create table B (n int); drop table B; create table B (n int)")
+        # Only a new table can take a name that a reference waits for, and an enum type mustn't have it already.
+        self.refuses("duplicate_name", start + "alter table Tag rename to B", start + "alter table A rename to B", start + "create type B as enum ('x')",
+                     start + "create type S as enum ('x'); alter type S rename to B", start + "drop table A; create type B as enum ('x')")
+        self.refuses("unknown_table", "create type B as enum ('x'); " + start, "create type B as enum ('x'); " + start + "drop type B; create table B (n int)")
+        # A new type for a field can't wait.
+        self.refuses("unknown_table", *(f"alter table Tag alter column item type references {tables}; create table B (n int)" for tables in ("B", "Item | B")))
+        for text in (start + "drop table A; create table B (n int)", start + "alter table A drop column b; create table B (bs int)",
+                     start + "create table B (n int); alter table B rename to C; create table B (bs int)", start + "create table B (n int); alter table B rename to C; create type B as enum ('x')",
+                     "create type B as enum ('x'); drop type B; " + start + "create table B (n int)",
+                     "create table A (c references Tag); alter table A add column b references B optional; create table B (n int)",
+                     "create table B (n int); alter table Tag alter column item type references Item | B"):
+            with self.subTest(text):
+                self.setUp()
+                self.works(text)
 
     def test_row_id(self):
         self.gives(f"select id from Customer where id != '{ANA}' order by id desc", [[CY], [BO]])

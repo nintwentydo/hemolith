@@ -297,7 +297,7 @@ class Maker(generate.Maker):
         return self.whole(steps[:-1] if self.chance(0.2) else steps, codes=("unknown_field", "type_mismatch"))
 
     def dropped_too_early(self):
-        """A list that drops a table or a type before the fields that use it, or points at a table that never comes. Then it mostly
+        """A list that drops a table or a type before the fields that use it, or points at a table that isn't there yet. Then it mostly
         puts that right, one field at a time. None if nothing suits it."""
         what, codes = self.pick(["table", "table", "type", "missing"]), ("table_in_use", "type_in_use", "unknown_table")
         if what == "missing":
@@ -306,13 +306,18 @@ class Maker(generate.Maker):
                                inverse=self.new_way() if self.chance(0.5) else None)
             table, other = self.table(lambda x: "owner" not in {*x.fields, *x.ways}), t.Create(0, 0, missing, 0, (self.scalar_field("size"),), (), (), (), ())
             if table and self.chance(0.5):
-                steps, ends = [self.edit(table, "add column", value=f)], [self.edit(table, "drop column", name="owner", sure=self.chance(0.7))]
+                step, gone = self.edit(table, "add column", value=f), self.edit(table, "drop column", name="owner", sure=self.chance(0.7))
             else:
                 word = self.new_word(TABLES, {*self.names(), missing})
-                steps = [replace(other, table=word, fields=(self.scalar_field("size"), f))]
-                ends = [s.DropTable(0, 0, word, 0, False), s.Alter(0, 0, word, 0, (s.Edit(0, 0, "drop column", name="owner"),))]
-            ends.append(other)
-            return self.whole((*steps, *([] if self.chance(0.2) else [self.pick(ends)])), codes=codes)
+                step = replace(other, table=word, fields=(self.scalar_field("size"), f))
+                gone = self.pick([s.DropTable(0, 0, word, 0, False), s.Alter(0, 0, word, 0, (s.Edit(0, 0, "drop column", name="owner"),))])
+            # Only a new table can take the name, and one has to, even if the reference has gone again.
+            taken, away = s.CreateType(0, 0, missing, 0, (("a", 0), ("b", 0))), s.DropTable(0, 0, missing, 0, False)
+            there = self.table()
+            named = s.Alter(0, 0, there.name if there else step.table, 0, (s.Edit(0, 0, "rename to", to=missing),))
+            now = s.Alter(0, 0, missing, 0, (s.Edit(0, 0, "rename to", to=self.new_word(TABLES, {*self.names(), missing, "Thing"})),))
+            return self.whole(self.pick([(step,), (step, gone), *[(step, other)] * 3, *[(step, gone, other)] * 2, (step, other, away), (step, other, now, named), (step, named, other),
+                                         (step, taken), (taken, step), (taken, step, s.DropType(0, 0, missing, 0), other)]), codes=(*codes, "duplicate_name"))
         if what == "table":
             table = self.table(self.referenced)
             users = [(x, w) for x in self.model.values() if table and x is not table for w, k in x.fields.items() if k[0] == "row" and table.name in k[1]]

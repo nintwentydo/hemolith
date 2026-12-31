@@ -113,6 +113,8 @@ class After(unittest.TestCase):
         ask = "create type S as enum ('a'); create table A (n int); create table B (s S)\n--- changed 0\n--- after\n+ table A\n"
         self.assertEqual(outcome(START + ask + "+ table B (s enum('a'))\n"), "")
         self.fails(ask + "+ table B\n", "doesn't give the fields of B")
+        start = START.replace("create table Shop", "create type Kind as enum ('a');\ncreate table Shop", 1)
+        self.assertIn("doesn't give the fields of A", outcome(start + "create table A (k references Kind)\n--- changed 0\n--- after\n+ table A\n"))
         ask = "create table A (n int); create table B (s int); alter table B rename to C; create table B (s text)\n--- changed 0\n--- after\n+ table A\n+ table C (s int)\n"
         for line in ("+ table B (s text)\n", "+ table B\n"):
             self.assertEqual(outcome(START + ask + line), "")

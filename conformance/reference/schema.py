@@ -87,11 +87,11 @@ class Declarer:
 
     def __init__(self, schema, checker):
         self.schema, self.checker = schema, checker
-        self.waiting = []       # (table, place in the text) for each table a reference names before it's there
+        self.waiting = {}       # each name that a reference waits for until a table is made with it, to its first place in the text
         self.places = {}        # what might turn out not to be allowed, to its place in the text
 
     def declare(self, new):
-        self.free_name(new.table, new.table_at)
+        self.free_name(new.table, new.table_at, new_table=True)
         table = Table(new.table)
         for f in new.fields:
             if f.name == "id":
@@ -100,6 +100,7 @@ class Declarer:
                 raise Refused("duplicate_name", f"{table.name} has two fields called {f.name!r}.", f.at)
             table.fields[f.name] = self.field(f)
         self.schema.tables[table.name] = table
+        self.waiting.pop(table.name, None)
         for ends in new.ends:
             self.name_ends(table, ends, ends.at)
         for f in new.fields:
@@ -123,11 +124,14 @@ class Declarer:
         self.places |= {("on delete", f.made): new.on_delete_at, ("inverse", f.made): new.inverse_at}
         return f
 
-    def free_name(self, name, at):
-        """Tables and enum types share their names, so one word never means two things."""
+    def free_name(self, name, at, new_table=False):
+        """Tables and enum types share their names, so one word never means two things. If a reference waits for one, only a new table
+        can have it."""
         for what, there in (("a table", self.schema.tables), ("an enum type", self.schema.types)):
             if name in there:
                 raise Refused("duplicate_name", f"There's already {what} called {name!r}.", at)
+        if name in self.waiting and not new_table:
+            raise Refused("duplicate_name", f"A reference in this request is waiting for a new table called {name!r}. Make that table, or pick another name.", at)
 
     def name_by(self, table, name, at):
         """The field a row goes by. Any type will do, because it's only for messages."""
@@ -153,7 +157,8 @@ class Declarer:
     def enum_name(self, f):
         return f.details[0][0] if f.type == "named" else None
 
-    def type(self, f):
+    def type(self, f, waits=True):
+        """`waits` says whether a reference can name a table that isn't there yet. Only a new field's can."""
         if f.type in SIMPLE:
             return SIMPLE[f.type]
         if f.type == "decimal":
@@ -179,14 +184,15 @@ class Declarer:
             return Type("enum", choices=tuple(names))
         for name, at in f.details:
             if name not in self.schema.tables:
-                self.waiting.append((name, at))
+                if name in self.schema.types or not waits:
+                    raise self.checker.no_table(name, at)
+                self.waiting.setdefault(name, at)
         return Type("row", tables=tuple(names))
 
     def finish(self):
-        """A table that a reference still names at the end of the request, and that isn't there, is a mistake."""
-        for target, at in self.waiting:
-            if target not in self.schema.tables and any(target in f.type.tables for _, f in self.schema.references()):
-                raise self.checker.no_table(target, at)
+        """A table that a reference waited for, and that nobody made, is a mistake. That's so even if the reference has gone again."""
+        for target, at in self.waiting.items():
+            raise self.checker.no_table(target, at)
 
     def name_ends(self, table, new, at):
         if table.ends:
@@ -223,8 +229,6 @@ class Declarer:
                 if f.on_delete == "set null" and not f.optional:
                     raise Refused("bad_field_option", f"{table.name}.{f.name} is required, so a delete can't clear it. Mark it optional.",
                                   self.places.get(("on delete", f.made)))
-                if len(set(f.type.tables)) < len(f.type.tables):
-                    raise Refused("duplicate_name", f"{table.name}.{f.name} names the same table twice.")
             self.ends(table, self.places.get(("ends", table.made)))
             self.rules(table, table.name in new)
         for table in self.schema.tables.values():

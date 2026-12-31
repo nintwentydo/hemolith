@@ -396,7 +396,7 @@ class Changer:
 
     def type(self, table, e):
         name, f = e.name, self.field(table, e.name, e.at)
-        old, new = f.type, self.declarer.type(e.value)
+        old, new = f.type, self.declarer.type(e.value, waits=False)
         named = self.declarer.enum_name(e.value)
         if (table.name, name) in self.fresh:
             raise Refused("converted_twice", f"This already added {name!r} or converted its values, so give it the type it "

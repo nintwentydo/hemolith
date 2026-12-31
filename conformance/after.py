@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 from .reference import text as t
+from .reference.check import Checker
 from .reference.errors import Refused
 from .reference.schema import Declarer, Field, Schema, Table
 
@@ -68,7 +69,8 @@ def first_fields(ask, name, types):
     """The fields a request makes a new table with, or None if it doesn't. If it makes two with that name, the last one is still there."""
     try:
         made = next((x for x in reversed(t.parse(ask)) if isinstance(x, t.Create) and x.table == name), None)
-        declarer = Declarer(Schema(types=types), None)
+        schema = Schema(types=types)
+        declarer = Declarer(schema, Checker(schema, {}, ask))
         return made and {f.name: Field(f.name, declarer.type(f), f.optional) for f in made.fields}
     except Refused as error:
         raise BadQuestion(f"--- after doesn't give the fields of {name}, and the request doesn't say: {error.message}") from None

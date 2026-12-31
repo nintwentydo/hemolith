@@ -201,8 +201,8 @@ def can_come_right(change, code):
     """Whether a longer list can put right what a change is refused for by itself. Whether a structure is allowed is only asked at the
     end. For what its checks say, see `only_a_check`."""
     what = change.edits[0].what if isinstance(change, s.Alter) else change.edit.what if isinstance(change, s.AlterType) else type(change).__name__
-    made = "Create", "add column", "type"
-    return what in {"table_in_use": ("DropTable",), "type_in_use": ("DropType",), "unknown_table": made,
+    made = "Create", "add column", "type"       # A new type for a field can't wait for a table, and a new field can.
+    return what in {"table_in_use": ("DropTable",), "type_in_use": ("DropType",), "unknown_table": ("Create", "add column"),
                     "bad_rule": (*made, "drop column", "drop value", "add unique", "add check", "CreateIndex"),
                     "bad_ends": (*made, "add ends", "set optional"), "one_end_unique": (*made, "add ends", "add unique"),
                     "end_inverse": (*made, "add ends", "set inverse"), "bad_field_option": (*made, "drop optional", "set on delete"),
