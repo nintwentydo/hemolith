@@ -159,7 +159,7 @@ test "what an error's marks mean" {
     for code in ["too_busy", "structure_changed", "stopping"] { assert outcome_of(503, code, neither) == BUSY }
     assert outcome_of(408, "request_too_slow", neither) == BUSY
     // The server's own mistake would only happen again, and the others need someone to do something first.
-    for code in ["broken_answer", "not_saved", "ids_run_out", "random_failed", "no_users"] { assert outcome_of(503, code, neither) == BAD_LOGIN }
+    for code in ["broken_answer", "not_saved", "ids_run_out", "random_failed", "no_users", "lost_request"] { assert outcome_of(503, code, neither) == BAD_LOGIN }
     assert outcome_of(503, "management_busy", neither) == BUSY
     assert outcome_of(500, "disk_failed", maybe) == NOBODY_KNOWS && outcome_of(409, "write_id_too_old", maybe) == NOBODY_KNOWS
     // These never say that nothing happened, whatever their marks are.

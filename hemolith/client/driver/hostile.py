@@ -450,11 +450,12 @@ ECHOES = [
 
 FORMAT = (WORKSPACE / "hemolith/wire/README.md").read_text()
 # Every code in the format's table, with its status and what the page says to do about it.
-CODES = re.findall(r"^\| (\d{3}) \| `([a-z0-9_]+)` \|.*\| (soon|fix it|look first) \|$", FORMAT, re.M)
+CODES = re.findall(r"^\| (\d{3}) \| `([a-z0-9_]+)` \|.*\| (soon|fix it|same ID|look first) \|$", FORMAT, re.M)
 # These can only be about a query, so the library has no words for them in a reply to a change.
 ONLY_QUERIES = set("""json_name_twice json_int_too_big json_too_many_digits bad_write_id write_id_too_new time_limit_too_long not_read_only bad_parameter
     bad_parameter_name repeated_parameter wrong_type bad_text overflow underflow inexact out_of_range no_time_zone too_long write_id_too_old write_id_reused
-    delete_blocked out_of_time too_many_rows too_many_parameters row_too_big reply_too_big damaged_reply structure_busy structure_changed""".split())
+    delete_blocked out_of_time too_many_rows too_many_parameters row_too_big reply_too_big damaged_reply structure_busy structure_changed
+    maybe_saved database_stopped not_kept lost_request""".split())
 
 
 def by_code(p):
