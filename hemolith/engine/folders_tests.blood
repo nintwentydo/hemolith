@@ -55,7 +55,7 @@ test "folders: clearing up after a database that was never finished takes the se
             if left != put { let _ = dbg((reached, left.clone())); assert false }
             for name in put { assert std.sys.Fs.read_text("/server/databases/1/$name")? == "mine, in $name" }
             let said = e.trouble() ?? ""
-            assert said.contains("databases/1 stays, because the server can't be sure that it made what's still in it: ")
+            assert said.contains("databases/1 stays, because what's still in it may not be the server's: ")
         }
     }
 }
@@ -194,7 +194,7 @@ test "folders: a removal that was cut off never takes what someone has put there
                     assert said.contains("can't be sure that the file called data in it is from this database")
                 } else {
                     assert has_just_theirs(folder, put, mine)?
-                    assert said.contains("can't be sure that it made what's still in it: ${std.text.join(put, ", ")}. The rest is gone")
+                    assert said.contains("what's still in it may not be the server's: ${std.text.join(put, ", ")}. The rest is gone")
                 }
             }
         }
@@ -283,7 +283,7 @@ test "folders: a file that the server may not read stays, and the rest still goe
                 let e = open("/server", small())?
                 defer e.close()
                 e.finish_removals()
-                assert (e.trouble() ?? "").contains(if name == "log0" { "what's still in it: log0. The rest is gone" } else { "can't be sure that the file called data.new in it is from this database" })
+                assert (e.trouble() ?? "").contains(if name == "log0" { "what's still in it may not be the server's: log0. The rest is gone" } else { "can't be sure that the file called data.new in it is from this database" })
             }
             assert files_in("/server/databases/1")? == if name == "log0" { ["log0".clone()] } else { before }
         }

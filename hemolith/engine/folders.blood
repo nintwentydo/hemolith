@@ -129,7 +129,7 @@ fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fai
     match removed {
         .Ok(_) => .None,
         .Err(why) => if why.kind != .NotEmpty { fail disk_error(why) } else if is_ours {
-            .Some("the server can't be sure that it made what's still in it: ${what_is_in(folder)?}. The rest is gone")
+            .Some("what's still in it may not be the server's: ${what_is_in(folder)?}. The rest is gone")
         } else {
             .Some(NOT_SURE)
         },
