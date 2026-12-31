@@ -46,6 +46,8 @@ This can't show everything:
     if the server throws the rest away without a word.
   - A lie never takes back what a log file had grown by, because these runs are too short for that.
   - The steps of `full` are counted with less work than it does, so its last ones are never tried.
+  - A file that's cut short and grows back after a power cut gets zeros, not what was there. The server only cuts off zeros, after a step that
+    didn't fit on the disk. Files that move with changes that aren't flushed aren't followed either, and it never does that.
   - Reads and looking up files never hang, and killing the server works at once. With a real disk that hangs, Linux can hold on to it.
 
 `--every 1` tries every step. `--one` runs one case again, with the number that a problem came with. CHECK_FOLDER says where the files go.
@@ -285,13 +287,15 @@ def read_unsafe(journal, root, disks, lies):
 
 
 def lie(journal, root, disks, disk, count):
-    """Where in the journal the last `count` flushes of a disk are, of those that had something to do."""
-    flushes, waiting = [], collections.defaultdict(list)  # where the changes are that no flush has saved yet, for each file and folder
+    """Where in the journal the flushes are that a disk lied about: the last `count` that had something to do, and any other since the first
+    of those. A disk that lies doesn't tell the truth again just because it's asked twice."""
+    flushes, every, waiting = [], [], collections.defaultdict(list)  # where the changes are that no flush has saved yet, for each file and folder
     with open(journal, "rb") as f:
         for at, kind, path, offset, *_ in plug.records(f):
             if disks.of(os.path.relpath(path, root)) != disk:
                 continue
             if kind == plug.FLUSH:
+                every.append(at)
                 # What was changed while it was going on is left for the next one.
                 if any(change < offset for change in waiting[path]):
                     flushes.append(at)
@@ -300,7 +304,7 @@ def lie(journal, root, disks, disk, count):
                 waiting[os.path.dirname(path)].append(at)
             elif kind != FAILED:
                 waiting[path].append(at)
-    return set(flushes[-count:])
+    return {at for at in every if at >= flushes[-count:][0]} if flushes else set()
 
 
 def write_all(f, data, at):
@@ -405,6 +409,7 @@ class Writer:
         self.events = []     # every change that was answered as saved, in order: a number, whether it was added, and when it was sent and answered
         self.next = 1
         self.forgotten = set()  # what `may_forget` found
+        self.sent_at = {}    # number: when it was sent
         self.tables = {True} # whether the tables are there, for a database that was made here
 
     def body(self, query, parameters, **more):
@@ -419,7 +424,7 @@ class Writer:
         self.could[n] = {True, False}
         if has_id:
             self.unsettled[n] = body
-        started = time.monotonic()
+        self.sent_at[n] = started = time.monotonic()
         answer = judge(client, body, self.database, ADD_ROWS)
         if answer.went == "yes":
             self.could[n] = {True}
@@ -490,6 +495,7 @@ class Writer:
         need(may_come_back or not there & self.unseen, f"{self.database}, writer {self.number}: writes {sorted(there & self.unseen)} were seen to be deleted, and they're back")
         lost += [n for n in self.shown - self.doomed if n not in there and n not in lost]
         self.could = {n: {n in there} for n in self.could}
+        self.unseen -= there
         return lost
 
     def lost_at_the_end(self, there):
@@ -512,6 +518,7 @@ class Writer:
         that looks the same. Then the server doesn't know the write any more, and sending it again puts the row back."""
         last = self.events[len(self.events) - most:]
         self.forgotten = {n for n, is_added, *_ in last if is_added and n not in there}
+        self.unseen -= self.forgotten
 
     def settle(self, client, judge):
         """Sends everything again that has an ID. What had no final answer has to be there once after that, and then it's sent again as well.
@@ -557,15 +564,18 @@ def read_all(client, database, writers):
     return found
 
 
-def can_agree(writers, ways):
-    """After a lie, whether everyone's losses fit together: nothing may be there that was sent after something that's gone had been saved.
-    Gives back how many went, for the fewest."""
+def can_agree(writers, there, ways):
+    """After a lie, every way for everyone's losses to fit together, the smallest first: how many of the last saves went, for each writer.
+    Nothing may be there that was sent after something that's gone had been saved. That goes for a write without an answer too."""
+    unanswered = [w.sent_at[n] for w, found in zip(writers, there) for n in found if len(w.could[n]) > 1 and n in w.sent_at]
+    fit = []
     for each in sorted(itertools.product(*ways), key=sum):
         lost = [e[3] for w, gone in zip(writers, each) for e in w.events[len(w.events) - gone:]]
-        kept = [e[2] for w, gone in zip(writers, each) for e in w.events[:len(w.events) - gone]]
+        kept = [e[2] for w, gone in zip(writers, each) for e in w.events[:len(w.events) - gone]] + unanswered
         if not lost or not kept or max(kept) < min(lost):
-            return sum(each)
-    raise Bad(f"{writers[0].database}: a later write is there, and an earlier one of somebody else is gone: {ways} of {[len(w.events) for w in writers]}")
+            fit.append(each)
+    need(fit, f"{writers[0].database}: a later write is there, and an earlier one is gone: {ways} of {[len(w.events) for w in writers]}")
+    return fit
 
 
 class Names:
@@ -632,6 +642,7 @@ class Case:
         self.is_ending = False  # whether the server was told to end, so a broken connection is no surprise
         self.limit = 0       # in milliseconds, or 0 for the server's own
         self.refused, self.missing = {}, set()  # what the last look found after a disk lied
+        self.log_lied = False  # whether a log could have lost something that way
         self.writers = [Writer("shop", i, random.Random(rng.random())) for i in (1, 2)]
         self.others = [Writer("other", i, random.Random(rng.random())) for i in (8, 9)]
         self.names = Names(self.roles, ("shop", "other"), random.Random(rng.random()))
@@ -696,6 +707,8 @@ class Case:
             self.problem(f"a 200 with {error}")
         elif code == clash or code == "stopping" and self.is_ending:
             pass
+        elif code == "out_of_time" and answer.went == "no" and self.limit and time.monotonic() - started >= self.limit / 1000:
+            pass  # On a busy machine that takes no broken disk.
         elif not struck:
             self.problem(f"nothing had failed on any disk that {database or 'the users'} needs, and it said {error}")
         elif code not in TROUBLE:
@@ -1056,11 +1069,13 @@ class Case:
             writers[0].tables = {True}
         there = read_all(c, name, writers)
         if is_forgiven:
-            ways = [w.lost_at_the_end(found) for w, found in zip(writers, there)]
-            if can_agree(writers, ways):
+            fit = can_agree(writers, there, [w.lost_at_the_end(found) for w, found in zip(writers, there)])
+            if any(fit[0]):
                 return False
-            for w, found, each in zip(writers, there, ways):
-                w.may_forget(found, max(each))
+            # Whatever the data file lost is in the log too.
+            if self.log_lied:
+                for w, found, gone in zip(writers, there, zip(*fit)):
+                    w.may_forget(found, max(gone))
         gone = [w.check(found, may_come_back=is_forgiven) for w, found in zip(writers, there)]
         if any(gone):
             need(is_forgiven, f"{name}: writes {gone} of its writers were saved or shown, and they're gone")
@@ -1338,6 +1353,7 @@ def case_lied(kit, split, number, step, rng):
                 hows[disk] = rng.choice(("all", "all", "some"))
                 lies = lie(c.journal, c.root, c.disks, disk, count)
                 _, robbed = c.cut(hows, lies)
+                c.log_lied = split != "log | data" or disk == 1
                 broken = c.broken_files()
                 name = SPLITS[split]["names"][disk - 1]
                 # One that was just being made when it ended can be anything.
