@@ -9,6 +9,7 @@ Without --program it builds the stand-in first.
 """
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -24,6 +25,7 @@ import traceback
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 from client import Client, Incomplete, Refused, Server, build, side_by_side
 
@@ -129,6 +131,14 @@ def floats(server):
             expect(len(str(value).lstrip("-")) <= len(repr(x).lstrip("-")) + 2, f"{x!r} came back as {value!r}, which is longer")
     for bad in ('{"float":"nan"}', '{"float":"inf"}', '{"float":1e999}'):
         refused(c, f'{{"a":{bad}}}', "bad_text", "overflow", "bad_parameter", "not_finite", "inexact")
+
+
+def minus_zero(server):
+    """Only JSON keeps the sign, as the README says."""
+    c = server.client()
+    for sent, want in (("-0.0", '"0.0"'), ('{"decimal": "-0.0"}', '"0.0"'), ('{"float": -0.0}', "0.0"), ('{"float": "-0.0"}', "0.0"), ('{"json": -0.0}', "-0.0"), ('{"json": [-0.0, -0]}', "[-0.0, -0]")):
+        status, body = c.send(f'{{"database":"shop","query":"echo","parameters":{{"a":{sent}}}}}')
+        expect(status == 200 and f'"rows":[[{want}]]' in body.decode(), f"{sent} came back as {status} {body.decode()}")
 
 
 def text(server):
@@ -562,8 +572,45 @@ def bad_write_ids(server):
     expect(c.value("runs") == before + 1, "a write with a bad ID ran")
 
 
+def messages_name_real_settings(server):
+    """Whoever does what a message about a setting says can do it: the setting has that name."""
+    def start(**settings):
+        try:
+            with Server(server.program, ("ann",), **settings):
+                return ""
+        except SystemExit as e:
+            return str(e)
+
+    too_much = lambda name: 10_001 if name == "running" else 10**14
+    names = re.findall(r"^    pub (\w+): u64 =", (Path(__file__).parents[1] / "settings.blood").read_text(), re.M)
+    expect(len(names) > 20, f"only found {names}")
+    # The stand-in itself makes a place for each request that can run, so that one is only a little too much.
+    for name, said in zip(names, side_by_side([lambda name=name: start(**{name: too_much(name)}) for name in names], 6)):
+        expect(f"The setting {name} is {too_much(name)}." in said, f"with {name} too big, it said {said}")
+    can_be_0 = {"turn_wait_ms", "small_reading_bytes", "stop_time_ms"}
+    for name, said in zip(names, side_by_side([lambda name=name: start(**{name: 0}) for name in names], 6)):
+        expect(not said if name in can_be_0 else f"The setting {name} is 0." in said, f"with {name}=0, it said {said}")
+    said = start(host_name="db.example.com:80")
+    found = re.search(r"The setting (\w+) is 'db.example.com:80', which isn't a host name", said)
+    expect(found and not start(**{found[1]: "db.example.com"}), f"with a port in a host name, it said {said}")
+
+    def ask(port):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        c.request("GET", "/health", headers={"Host": "db.example.com"})
+        got = c.getresponse()
+        return got.status, got.read().decode()
+
+    status, said = ask(server.port)
+    found = re.search(r"with its (\w+) setting", said)
+    expect(status == 403 and found, f"for a name it doesn't know, it said {status} {said}")
+    refused = start(**{found[1]: "db.example.com"})
+    expect(not refused, f"it says to use {found[1]}, and with that it said {refused}")
+    with Server(server.program, ("ann",), **{found[1]: "db.example.com"}) as other:
+        expect(ask(other.port)[0] == 200, f"it doesn't know the name that was given with {found[1]}")
+
+
 CHECKS = [
-    (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (broken_text, ["ann"]), (not_an_object, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
+    (messages_name_real_settings, ["ann"]), (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (minus_zero, ["ann"]), (text, ["ann"]), (times, ["ann"]), (broken_text, ["ann"]), (not_an_object, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
     (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
     (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
     (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (only_reading, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),

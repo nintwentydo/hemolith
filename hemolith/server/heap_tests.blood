@@ -1,0 +1,44 @@
+/// Limiting how much freed memory the C library keeps. `attack.py` checks how much really stays.
+namespace hemolith.server
+
+test "the C library gets the limits that were measured" {
+    // Too low makes big requests slow, and too high keeps gigabytes. So measure both again before you change one.
+    let measured = [(-8i32, 16i32), (-1, 8 * 1_048_576), (-2, 6 * 1_048_576), (-3, 32 * 1_048_576)]
+    let set: Vec<(i32, i32)> = []
+    assert limit_kept_memory() { limit, value => { set.push((limit, value)); 1 } }
+    std.test.assert_eq("the limits", set.view_of(), measured[..])
+}
+
+test "memory goes back after a request, but at most once a second" {
+    let second = 1_000_000_000u64
+    provide { std.sys.Clock.Test } {
+        let shared = shared_for(Settings {}, SERVING)
+        let trimmed_at = 0u64
+        // Each step: how long it waits, whether a request ends, when memory last went back, and whether some still has to.
+        for (wait, ended, at, left) in [
+            (5 * second, false, 0u64, false),
+            (0, true, 5 * second, false),
+            (second - 1, true, 5 * second, true),
+            (1, false, 6 * second, false),
+            (9 * second, false, 6 * second, false),
+        ] {
+            std.sys.Clock.sleep(std.time.nanos(wait))
+            if ended { shared.leftovers.store(true, .Release) }
+            trim(shared, mut trimmed_at)
+            std.test.assert_eq("memory last went back", trimmed_at, at)
+            std.test.assert_eq("some still has to", shared.leftovers.load(.Acquire), left)
+        }
+        end_shared(move shared)
+    }
+}
+
+test "the log says so if the C library won't set one of the limits, and nothing if it will" {
+    for (refused, lines) in [(M_ARENA_MAX, 1u64), (M_TRIM_THRESHOLD, 1), (M_TOP_PAD, 1), (M_MMAP_THRESHOLD, 1), (0, 0)] {
+        let log = new_log()
+        say_limits(log, limit_kept_memory() { limit, _ => if limit == refused { 0 } else { 1 } })
+        let said = log.waiting.with() { mut w => std.text.from_utf8_lossy(w.text.view_of()) }
+        std.test.assert_eq("lines with $refused refused", said.split("\n").len() - 1, lines)
+        assert lines == 0 || said.starts_with("Warning: the C library wouldn't")
+        end_log(move log)
+    }
+}

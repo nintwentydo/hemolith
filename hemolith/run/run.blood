@@ -26,6 +26,8 @@ pub struct Question {
     pub stop: Option<view std.sync.Atomic<bool>> = .None,
 }
 
+priv fn cutoff_of(q: Question) -> Cutoff from { q } { Cutoff { until: q.limits.until, stop: q.stop } }
+
 /// Whether a request changes anything, so that it needs [[Changes]].
 pub fn changes_anything(request: hemolith.query.Request) -> bool {
     for i in 0..request.statements.len() { if !(request.statements[i] is .Select(_)) { return true } }
@@ -37,9 +39,22 @@ pub fn changes_anything(request: hemolith.query.Request) -> bool {
 /// `known` is the structure the caller used last. It's brought up to date first, from the same moment
 /// as the rows. `may` says what the login behind the request is allowed to do, as in [[check]].
 pub fn read_request(q: Question, mut known: Structure, may: Need -> bool) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
-    Rows.structure(mut known) catch { e => fail storage_error(e) }
-    let ready = check(q.request, q.text, known, q.params, q.now, may)?
+    look_up(mut known)?
+    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?
     read_until(ready, q.limits, q.stop)?
+}
+
+/// Brings `known` up to date with the storage.
+///
+/// A request that points at a table before it makes it never saves the structure from in between. If one is saved all
+/// the same, that table would take rows that its fields say nothing about.
+priv fn look_up(mut known: Structure) needs { Rows } fails { Error } {
+    let before = known.id
+    Rows.structure(mut known) catch { e => fail storage_error(e) }
+    // Each structure is only looked through once.
+    if known.id == before || expected_tables(known.schema).is_empty() { return }
+    known = Structure.unknown()
+    fail refusal(.Damaged, .None, "The structure of this database has a table that was never finished, so there's no safe answer. The data is damaged.")
 }
 
 /// Checks a request that changes something, and runs it: all of it, or none.
@@ -54,8 +69,8 @@ pub fn change_request<T>(q: Question, mut known: Structure, may: Need -> bool, e
     let tries: u64 = 0
     while true {
         tries += 1
-        Rows.structure(mut known) catch { e => fail storage_error(e) }
-        let ready = check(q.request, q.text, known, q.params, q.now, may)?
+        look_up(mut known)?
+        let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?
         match (try change_until(ready, q.limits, q.stop, encode)) {
             .Ok(reply) => return move reply,
             .Err(e) => if !(e.kind is .SchemaChanged) || tries >= MOST_TRIES { fail e },
@@ -92,7 +107,7 @@ pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may
     let tries: u64 = 0
     while true {
         tries += 1
-        Rows.structure(mut known) catch { e => fail nobody_knows(storage_error(e), true) }
+        look_up(mut known) catch { e => fail nobody_knows(e, true) }
         match (try check_and_change(q, key, known, may, encode)) {
             .Ok(bytes) => return bytes,
             .Err(e) => if !(e.kind is .SchemaChanged) || tries >= MOST_TRIES { fail e },
@@ -102,7 +117,11 @@ pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may
 }
 
 priv fn check_and_change(q: Question, key: WriteKey, known: view Structure, may: Need -> bool, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
-    let ready = check(q.request, q.text, known, q.params, q.now, may) catch { e => return refuse_write(key, e, encode)? }
+    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q)) catch { e => {
+        // Nothing has asked yet whether this write came before.
+        if e.kind is .TimeLimit | .Stopped { fail nobody_knows(e, true) }
+        return refuse_write(key, e, encode)?
+    } }
     change_once(ready, q.limits, q.stop, key, encode)?
 }
 
@@ -124,7 +143,7 @@ priv fn run_reads(ready: Ready, mut r: Runner, limits: Limits) -> Answer needs {
         let .Read(s) = ready.steps[i] else { break }
         check_time(mut r, 1)?
         let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
-        if i + 1 == last { return make_answer(mut r, s, ready.known.schema, move k, rows)? }
+        if i + 1 == last { return make_answer(mut r, s, ready.known.schema, ready.hidden, move k, rows)? }
         let_go(mut r, keeper_weight(k))
         end_step(mut r)
     }

@@ -21,6 +21,8 @@ priv enum Cell {
     Json(Stretch),
     /// A row, or its ID.
     Ref(hemolith.value.RowRef),
+    /// A row's ID that's shown with its table's name. It's only ever part of an answer or a list.
+    Named(hemolith.value.RowRef),
     List(ListPlace),
 }
 
@@ -137,7 +139,7 @@ priv fn push_identity(mut out: Vec<u8>, c: Cell, bytes: [u8]) fails { hemolith.v
             out.push_u32_le(bytes.len().to_u32())
             out.push_bytes(bytes)
         },
-        .Ref(x) => {
+        .Ref(x) | .Named(x) => {
             out.push(1u8)
             out.push_u32_le(x.table)
             out.push_u64_le(x.id.hi)
