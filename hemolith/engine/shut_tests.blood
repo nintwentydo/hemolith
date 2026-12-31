@@ -342,7 +342,7 @@ test "shut: however many databases need copying, the log's line says which and h
 
 test "shut: nobody is told that a database is being opened again before that's certain" {
     for health in [Health.Stopped, .Broken(DISK_FAILED)] { assert !unavailable("shop", health).message.contains("being opened") }
-    for why in [just_stopped("This database").message, not_begun(.Store { error: .Stopped }).message] { assert why.contains("its disk failed. This request changed nothing") && !why.contains("open") }
+    for why in [just_stopped("This database").message, not_begun(.Store { error: .Stopped }).message] { assert why.contains("its disk failed. This try changed nothing") && !why.contains("open") }
 }
 
 test "shut: a server whose small database can't be opened because of its disk says what to do before the next start" {
