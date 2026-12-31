@@ -71,21 +71,27 @@ priv fn quicker_for(ready: Ready, i: u64) -> Option<u64> {
 /// without that table, and it takes as long. See `sight.blood`.
 pub fn check(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    check_as(request, text, known, params, now, true, may, cutoff, mut effort)?
+    check_as(request, text, known, params, now, true, may, cutoff, NO_MEMORY_LIMIT, mut effort)?
+}
+
+/// [[check]] for a request with limits. What it looks for takes memory too, and that counts from here on.
+priv fn check_within(q: Question, known: view Structure, may: Need -> bool) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
+    let effort: u64 = 0
+    check_as(q.request, q.text, known, q.params, q.now, true, may, cutoff_of(q), q.limits.memory, mut effort)?
 }
 
 /// [[check]], with every shortcut turned off: it looks at every row and follows every route. The answers
 /// have to be the same. It's for tests that make sure of that.
 pub fn check_plainly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    check_as(request, text, known, params, now, false, may, cutoff, mut effort)?
+    check_as(request, text, known, params, now, false, may, cutoff, NO_MEMORY_LIMIT, mut effort)?
 }
 
 /// [[check]], for a request that gives up on every shortcut as soon as it can. A shortcut that turns out to be no help is dropped part way
 /// through, which otherwise takes a lot of rows. The answers have to be the same. It's for tests too.
 pub fn check_warily(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    let ready = check_as(request, text, known, params, now, true, may, cutoff, mut effort)?
+    let ready = check_as(request, text, known, params, now, true, may, cutoff, NO_MEMORY_LIMIT, mut effort)?
     ready.wary = true
     ready
 }
@@ -94,7 +100,7 @@ pub fn check_warily(request: hemolith.query.Request, text: [u8], known: view Str
 /// table, and a test never sees what the shortcut would have said. The answers have to be the same.
 pub fn check_stubbornly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    let ready = check_as(request, text, known, params, now, true, may, cutoff, mut effort)?
+    let ready = check_as(request, text, known, params, now, true, may, cutoff, NO_MEMORY_LIMIT, mut effort)?
     ready.allowed = .OnlyByLead
     ready
 }
@@ -102,8 +108,12 @@ pub fn check_stubbornly(request: hemolith.query.Request, text: [u8], known: view
 /// Allows everything, for when nobody's logged in, such as in a test.
 pub fn anything(_: Need) -> bool { true }
 
-/// `effort` goes up by what checking took, whether or not the request is refused.
-priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, shortcuts: bool, may: Need -> bool, cutoff: Cutoff, mut effort: u64) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
+/// For a check that isn't told how much memory the request will have. [[new_runner]] is.
+priv const NO_MEMORY_LIMIT: u64 = std.u64.MAX
+
+/// `effort` goes up by what checking took, whether or not the request is refused. `memory` is the most that its
+/// searches can hold.
+priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, shortcuts: bool, may: Need -> bool, cutoff: Cutoff, memory: u64, mut effort: u64) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let may_restructure = may(Need { action: .Structure, table: 0 })
     // It's checked once, and only as this login sees it. Checking it any other way as well, even without using
     // what comes out, would take longer for a hidden table than for one that isn't there.
@@ -118,7 +128,7 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
         fail refusal(.MissingPermission, .None, "This delete also reaches rows in a table that this login can't use, so it isn't allowed. Nothing was changed.")
     }
     ready.hidden = move hidden
-    allowed(move ready, may)
+    read_searches(allowed(move ready, may), request, params, cutoff, memory)?
 }
 
 /// Notes what a refusal can't show this login, once the request runs.

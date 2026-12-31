@@ -43,7 +43,7 @@ pub fn Truth.passes_check(a: Truth) -> bool { !(a is .False) }
 /// Refuses two kinds that can't be compared. A query should ask this before it reads any rows, so
 /// that a mistake is refused even when every value turns out to be missing.
 pub fn check_comparable(a: Kind, b: Kind) fails { Error } {
-    if a is .Json || b is .Json { fail bad(.NotComparable) }
+    if a is .Json | .Vector || b is .Json | .Vector { fail bad(.NotComparable) }
     if a == b { return }
     match (a, b) {
         (.Int, .Decimal) | (.Decimal, .Int) | (.Int, .Float) | (.Float, .Int) => {},
@@ -57,7 +57,7 @@ pub fn check_comparable(a: Kind, b: Kind) fails { Error } {
 /// digits. Text goes by code point, which is also the order of its UTF-8 bytes. An enum goes by the
 /// order its choices were declared.
 pub fn compare(a: Value, b: Value) -> Option<Ordering> fails { Error } {
-    if a is .Json(_) || b is .Json(_) { fail bad(.NotComparable) }
+    if a is .Json(_) | .Vector(_) || b is .Json(_) | .Vector(_) { fail bad(.NotComparable) }
     if a.is_missing() || b.is_missing() { return .None }
     .Some(compare_known(a, b)?)
 }
@@ -105,7 +105,7 @@ priv fn truth_of(found: Option<Ordering>, holds: Ordering -> bool) -> Truth {
 
 /// The order for `order by`. Missing values come last whichever way it sorts.
 pub fn sort_order(a: Value, b: Value, descending: bool) -> Ordering fails { Error } {
-    if a is .Json(_) || b is .Json(_) { fail bad(.NotComparable) }
+    if a is .Json(_) | .Vector(_) || b is .Json(_) | .Vector(_) { fail bad(.NotComparable) }
     match (a.is_missing(), b.is_missing()) {
         (true, true) => .Equal,
         (true, false) => .Greater,

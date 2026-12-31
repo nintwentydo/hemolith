@@ -45,6 +45,7 @@ Anything else in the folder is ignored, so it doesn't matter if your computer pu
 | `timestamp` | `"2026-12-31T09:30:00Z"`, always in UTC |
 | `bytes` | text, two hex digits for each byte: `"00ff"` |
 | `json` | text, with the JSON in it just as it's kept |
+| `vector(3)` | a list of numbers: `[0.1,-2.0,3e-5]`. Each is a 32-bit float, in the shortest decimal that gives it back. Read it as a 64-bit float first, and then round it. |
 | a reference | the row's ID. If the field can point at several tables: `{"table":"Person","id":"01a2c909-…"}` |
 | nothing | `null` |
 

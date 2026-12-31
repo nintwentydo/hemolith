@@ -57,6 +57,15 @@ priv fn Picker.decimal(mut p: Picker, places: u8) -> decimal.Decimal {
     decimal.Decimal.from_parts(low, high, negative, places) ?? decimal.Decimal.ZERO
 }
 
+/// Any 32-bit float a vector can hold.
+priv fn Picker.number(mut p: Picker) -> f32 {
+    let x = match p.pick(4) {
+        0 => [0.0f32, 1.0f32, -1.0f32, 1e-45f32, 3.4028235e38f32, -3.4028235e38f32][p.pick(6)],
+        _ => std.f32.from_bits((p.rng.next() >> 32).to_u32()),
+    }
+    if x.is_finite() { x + 0.0f32 } else { 0.0f32 }
+}
+
 priv fn Picker.value(mut p: Picker, t: FieldType) -> Value {
     if p.pick(7) == 0 { return .Missing }
     match t {
@@ -82,6 +91,7 @@ priv fn Picker.value(mut p: Picker, t: FieldType) -> Value {
             table: targets[p.pick(targets.len())],
             id: std.Uuid { hi: p.rng.next() >> p.pick(64), lo: p.rng.next() >> p.pick(64) },
         }),
+        .Vector { length, .. } => .Vector([p.number() for _ in 0..length]),
     }
 }
 
@@ -286,4 +296,42 @@ test "any text is read exactly or refused" (seed: u64) {
         }
     }
     assert read > 5000
+}
+
+test "vectors come back from rows with other fields around them, whole or damaged" (seed: u64) {
+    let p = Picker { rng: std.rand.Rng { state: seed } }
+    for _ in 0..300 {
+        let types: Vec<Option<FieldType>> = []
+        let values: Vec<Value> = []
+        for _ in 0..1 + p.pick(6) {
+            let kind: FieldType = if p.pick(2) == 0 { .Vector { length: 1 + p.pick(20).to_u32(), measure: if p.pick(2) == 0 { .Cosine } else { .Euclidean } } } else { p.type() }
+            let v = p.value(kind)
+            if v is .Vector(numbers) { if all_zeros(numbers) { v = .Missing } }
+            let kept = fit(v, kind) ?? .Missing
+            types.push(.Some(move kind))
+            values.push(move kept)
+        }
+        let bytes: Vec<u8> = []
+        push_row(mut bytes, 3, types, values)?
+        let row = Row.open(bytes).get()?
+        row.check(types)?
+        for i in 0..types.len() {
+            match row.value(i, types[i].clone() ?? .Int) {
+                .Here(v) => { assert v.is_same(values[i]) },
+                .Missing => { assert values[i].is_missing() },
+                .NotYet | .Damaged => { assert false },
+            }
+        }
+        // Damaged bytes that still pass the slow check are ones that a row could really have.
+        let broken = p.damage(bytes)
+        if Row.open(broken) is .Some(other) {
+            let all: Vec<Value> = []
+            for i in 0..types.len() { if other.value(i, types[i].clone() ?? .Int) is .Here(v) { all.push(move v) } else { all.push(.Missing) } }
+            if (try other.check(types)).is_ok() && other.slots == types.len() {
+                let again: Vec<u8> = []
+                push_row(mut again, other.version, types, all)?
+                assert again == broken
+            }
+        }
+    }
 }

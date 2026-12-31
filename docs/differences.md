@@ -32,7 +32,7 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 | Adding an index or a rule to a table with rows, and most changes to a field's type there | [Plan them before you add data](structure.md). |
 | Printing the structure | Keep your structure commands in a file. |
 | Client libraries for other languages than Blood | [Use HTTP](http.md). |
-| Searching in text, and comparing vectors | Use something else beside it. |
+| Searching in text | Use something else beside it. |
 | Matching part of a text (`like`) | Save what you want to search by in a field of its own. |
 | Functions for text, dates and rounding | Do it in your app. To group by day, save the day in a `date` field of its own. |
 | Adding and subtracting dates and times | Save the end as well as the start, and compare them. |

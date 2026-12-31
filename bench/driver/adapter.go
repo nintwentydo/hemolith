@@ -109,6 +109,7 @@ type Config struct {
 	Clients  int
 	Settings string // bench/settings
 	Options  map[string]string
+	Timed    bool   // this is the part that gets timed, so nothing may check more than it has to
 	Disk     string // major:minor of the disk that the database is on, to see how busy it was when the server stopped answering
 }
 
@@ -138,6 +139,8 @@ type Spec struct {
 	// that has the password. The driver gets that in BENCH_PASSWORD.
 	Program      string `json:"program,omitempty"`
 	PasswordFile string `json:"password_file,omitempty"`
+	// For a second way of asking a database that's described already: that one's name. Both ask the same server, with the same data in it.
+	SameServerAs string `json:"same_server_as,omitempty"`
 	// Stopping leaves its log as it is, and starting goes through it and clears it. So after loading it's started once more.
 	StartClearsLog bool              `json:"start_clears_log,omitempty"`
 	Cannot         map[string]string `json:"cannot,omitempty"` // workloads it can't do yet, and why
@@ -197,6 +200,9 @@ func orWrong(wrong string, err error) (string, error) {
 
 // errNoCustomer is returned when an order names a customer that doesn't exist.
 var errNoCustomer = errors.New("no such customer")
+
+// errIDTaken is returned when there's an order with that ID already.
+var errIDTaken = errors.New("that ID is taken")
 
 // Every usual port is below 32768, because Linux hands out higher ones to any program that doesn't mind which it gets.
 //

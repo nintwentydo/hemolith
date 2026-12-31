@@ -21,6 +21,21 @@ class Loose:
         return Loose(tuple(((m,), 1) for m in members))
 
 
+class Unsettled(tuple):
+    """The members of a group that only some orders are right for. `orders` holds each right one, as smaller groups of
+    (which members, how many to take)."""
+
+    def __new__(cls, members, orders):
+        made = super().__new__(cls, members)
+        made.orders = orders
+        return made
+
+    def fits(self, actual, same_item):
+        return any(follows(Loose(tuple((tuple(self[i] for i in which), take) for which, take in order)), actual, same_item)
+                   for order in self.orders)
+
+
+CLOSE = 1e-12           # How far apart two scores can be. search.md says why.
 MOST_LEVELS = 500       # JSON in a field nests 100 at most. Much more than that would stop Python.
 
 
@@ -85,10 +100,16 @@ def split_type(text):
     return "list", [*items, text[start:-1].strip()]
 
 
+def is_vector(type):
+    return re.fullmatch(r"vector\([1-9]\d*\)", type, re.ASCII) is not None
+
+
 def key(type, value):
     """Something equal only for values that are exactly the same. 1, 1.0, "1" and true all differ,
-    except that a float column can say 5 or 5.0."""
+    except that a float column can say 5 or 5.0, and so can a number in a vector."""
     name, items = split_type(type) if type else ("", [])
+    if isinstance(value, list) and is_vector(name):
+        return "list", tuple(key("float", v) for v in value)
     if name == "float" and isinstance(value, (int, float)) and not isinstance(value, bool):
         found = shortest(repr(value))
         return ("number", repr(found)) if found is not None else ("rounded", value)
@@ -111,12 +132,28 @@ def row_key(types, row):
     return "row", tuple(key(t, v) for t, v in zip(types, row))
 
 
+def close(expected, actual):
+    """Whether two floats are near enough for a `float~` column. Both still have to be floats, written properly."""
+    if expected is None or actual is None:
+        return expected is actual
+    if key("float", expected)[0] != "number" or key("float", actual)[0] != "number" or repr(actual) == "-0.0":
+        return False
+    return abs(expected - actual) <= CLOSE * max(1, abs(expected), abs(actual))
+
+
+def exact_type(type):
+    """The type a column really has. `~` is only a note to the runner."""
+    return type.replace("float~", "float")
+
+
 def is_loose(value):
     return isinstance(value, Loose) or isinstance(value, (list, tuple)) and any(map(is_loose, value))
 
 
 def same(type, expected, actual):
-    if not is_loose(expected):
+    if type == "float~":
+        return close(expected, actual)
+    if not is_loose(expected) and "~" not in type or expected is None:
         return key(type, expected) == key(type, actual)
     _, items = split_type(type)
     if not isinstance(actual, list):
@@ -150,6 +187,8 @@ def follows(loose, actual, same_item):
 
 def pairs_up(members, actual, same_item):
     """Whether each actual item can be paired with a member of its own."""
+    if isinstance(members, Unsettled):
+        return members.fits(actual, same_item)
     if len(members) == len(actual) and all(map(same_item, members, actual)):
         return True
     fits = [[i for i, m in enumerate(members) if same_item(m, a)] for a in actual]
@@ -167,8 +206,8 @@ def pairs_up(members, actual, same_item):
 
 
 def rows_fit(types, loose, actual):
-    if any(is_loose(row) for members, _ in loose.groups for row in members) or not all(
-            isinstance(r, list) for r in actual):
+    if any("~" in t for t in types) or any(isinstance(members, Unsettled) or any(map(is_loose, members)) for members, _ in loose.groups) \
+            or not all(isinstance(r, list) for r in actual):
         return follows(loose, actual, lambda e, a: same_row(types, e, a))
     # Without loose lists inside, counting each different row is enough, and much quicker.
     at = 0
@@ -210,8 +249,9 @@ def difference(columns, loose, actual):
     """Says how an answer differs, as briefly as it can, or gives None if it's right."""
     if not isinstance(actual.get("columns"), list) or not isinstance(actual.get("rows"), list):
         return Difference("The reply has no columns or no rows.", lambda: "no rows")
-    if actual["columns"] != [list(c) for c in columns]:
-        return Difference(f"The columns should be {show(columns)}, and they are {show(actual['columns'])}.", lambda: "other columns")
+    wanted = [[heading, exact_type(kind)] for heading, kind in columns]
+    if actual["columns"] != wanted:
+        return Difference(f"The columns should be {show(wanted)}, and they are {show(actual['columns'])}.", lambda: "other columns")
     types, rows = [t for _, t in columns], actual["rows"]
     if rows_fit(types, loose, rows):
         return None
@@ -237,6 +277,8 @@ def one_way(value):
 def right_in_another_order(types, loose, rows):
     """Whether these rows only need sorting. There are enough of them, but each tie has to give its share. It counts each different
     row, because pairing them up would take too much memory. A limit and an offset can cut through two ties at most."""
+    if any(isinstance(members, Unsettled) for members, _ in loose.groups):
+        return rows_fit(types, Loose(tuple((tuple(members), take) for members, take in loose.groups)), rows)
     everyone = [m for members, _ in loose.groups for m in members]
     if len(loose.groups) < 2 or not all(isinstance(r, list) for r in rows):
         return False        # One tie can come in any order.
@@ -299,6 +341,8 @@ def in_words(columns, loose, rows):
             spare.remove(hit)
         if len(part) < take:
             return f"The row {show(spare[0])} is missing.{count}"
+        if isinstance(members, Unsettled) and not members.fits(part, lambda e, a: same_row(types, e, a)):
+            return f"Rows {at + 1} to {at + take} can't come in this order, whatever the last digits of their scores are.{count}"
         at += take
     if len(rows) > at:
         return f"The row {show(rows[at])} shouldn't be there.{count}"
@@ -343,9 +387,12 @@ def problem(type, value):
         return None if fits and value["id"] is not None and problem("id", value["id"]) is None else said
     if name == "boolean":
         return None if isinstance(value, bool) else said
-    if name == "float":
+    if name in ("float", "float~"):
         fits = isinstance(value, (int, float)) and not isinstance(value, bool) and shortest(repr(value)) is not None
         return None if fits and repr(value) != "-0.0" else said
+    if is_vector(name):
+        fits = isinstance(value, list) and len(value) == int(name[7:-1]) and all(map(fits_vector, value))
+        return None if fits else said
     if name == "int":
         if isinstance(value, str) and re.fullmatch(r"-?[1-9]\d{15,18}", value, re.ASCII):
             return None if abs(int(value)) > 2**53 - 1 else said
@@ -357,6 +404,13 @@ def problem(type, value):
     if form is None:
         return f"There's no type called {type}" if name != "null" else said
     return None if isinstance(value, str) and re.fullmatch(form, value, re.ASCII) else said
+
+
+def fits_vector(value):
+    """Whether a vector can give this number. No 32-bit float needs more than nine digits."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or abs(value) > 3.4028235e38:
+        return False
+    return len(Decimal(repr(value)).normalize().as_tuple().digits) <= 9
 
 
 def type_is_int(value):
