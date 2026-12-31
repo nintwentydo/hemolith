@@ -21,6 +21,7 @@ A right query can get these, depending on what's saved. An app should expect the
 | --- | --- | --- |
 | `unique_clash` | Another row already has that value. | Use the row that's there, or choose another value. |
 | `check_failed` | A row would break a check. | Change the value. The message shows the check. |
+| `does_not_fit` | You're changing the structure, and some of the rows don't fit the new one. The message says why. | Fix those rows first. [They're in `details`](structure.md#changes-that-go-through-every-row). |
 | `needs_value` | A required field has no value. | Send one. |
 | `bad_value` | A value doesn't fit its field, such as a date that doesn't exist or a decimal with too many places. | Fix the value. Hemolith doesn't round. |
 | `not_one` | `one` found no row, or more than one. | Often this means "it's gone" or "somebody got there first". |
@@ -110,7 +111,6 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `unknown_choice`, `unknown_rule`, `unknown_index` | There's nothing like that to change. | Check how it was made. |
 | `loses_data` | It would throw data away. | Add `with data` if that's what you want. |
 | `not_empty` | The rows that are there would have nothing in the new field. | Make it `optional`, or give it a `default`. |
-| `change_needs_every_row` | It has to look at every row, and [Hemolith can't do that yet](structure.md). | Make the change while the table is empty. |
 | `table_in_use`, `field_in_use`, `type_in_use`, `choice_in_use`, `choice_in_check` | Something else in the structure still uses it. | Change that first, in the same request if you like. |
 | `not_structure` | `/structure` only takes structure commands. | Send it to `/query`. |
 | `no_fields`, `undeclared_field`, `field_twice` | A table has no fields, or a rule names a field that isn't there, or names one twice. | Fix the list of fields. |

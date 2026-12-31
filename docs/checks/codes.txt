@@ -87,8 +87,8 @@ select cost / 0 from Shipment where number = 1
 alter table Shipment add column colour text
 --- loses_data
 alter table Shipment drop column weight
---- change_needs_every_row
-create index on Shipment (cost)
+--- does_not_fit
+alter table Shipment alter column weight drop optional
 
 # Queries that are written wrongly
 
@@ -709,8 +709,6 @@ never: the server sends its own reason in its place.
 never: it's sent as database_stopped or database_unavailable.
 --- cache_full
 never: the store makes room and tries again.
---- does_not_fit
-never: only the storage that tests keep in memory says this. A real database says change_needs_every_row.
 --- not_finite
 never: a parameter that isn't a number gets bad_text, and a sum that gets too big number_overflow.
 --- wrong_table
