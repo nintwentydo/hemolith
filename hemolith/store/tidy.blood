@@ -132,7 +132,11 @@ fn Session.squeeze(s: Session) -> bool needs { std.sys.Fs } fails { Error } {
 }
 
 /// Writes every page that's waiting, for whoever has the file's turn already. Says how many it wrote.
-fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error } { s.write_some(std.u64.MAX)? }
+fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error } {
+    let written = s.write_some(std.u64.MAX)?
+    s.store.with_desk { mut d => d.pace.is_out = true }
+    written
+}
 
 /// `write_waiting`, for `most` pages at most.
 priv fn Session.write_some(s: Session, most: u64) -> u64 needs { std.sys.Fs } fails { Error } {
@@ -244,7 +248,7 @@ priv fn begin_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
     s.wait_for(state.logged)?
     let switched = switch_log(store, log)?
     let changes = store.with_desk { mut d =>
-        d.pace = Pace { is_running: true, work: d.unwritten.len(), done: 0, ..d.pace }
+        d.pace = Pace { is_running: true, work: d.unwritten.len(), done: 0, is_out: false, from: store.first_line(), ..d.pace }
         let _ = d.space.hold(state.number)
         d.space.map_changes()
     }
@@ -391,16 +395,70 @@ priv fn Session.has_to_tidy(s: Session, log: hemolith.log.Log) -> bool {
     s.is_due(log) && (s.store.shown.with({ mut v => v.looks == 0 }) || s.store.with_desk({ mut d => d.pace.is_overdue || d.pace.idle >= OVERDUE }))
 }
 
-/// `is_behind` counts in steps of a 1024th of the limit, so it can't work with a very small one.
+/// With a very small limit, one ordinary record would be far more than all of it. So writes keep in step with at least this much.
 priv const LEAST_LIMIT: u64 = 65_536
 /// Once a session has been held back for this long, it doesn't get any more room than it has.
 priv const PATIENCE: u64 = 1_000_000_000
 
+/// The limit that writes keep in step with.
+fn Core.step_limit(s: Core) -> u64 { std.num.max(s.options.log_limit, LEAST_LIMIT) }
+
+/// What the last flushes of a tidy-up count for, in pages. It isn't over with its last page, so they count as two bursts.
+fn Core.end_pages(s: Core) -> u64 { 2 * s.burst_pages() }
+
+/// Where the line starts when a tidy-up begins. Half a limit is always free.
+fn Core.first_line(s: Core) -> Line { Line { done: 0, used: s.step_limit() / 2 } }
+
+/// How much of the log can be used before a new write has to wait, while a tidy-up runs.
+///
+/// It's a straight line. It starts at `from`, and gets to one and three quarters of the limit when `done` gets to `whole`. The model of the
+/// pace uses this very function, with a limit of 4. So the limit has to be a multiple of 4 there.
+fn room_in_step(limit: u64, from: Line, done: u64, whole: u64) -> u64 {
+    let top = std.num.max(limit / 4 * 7, from.used)
+    if done >= whole { return top }
+    let start = std.num.min(from.done, done)
+    from.used + (top - from.used) * ((done - start) * 1024 / (whole - start)) / 1024
+}
+
+/// How much more a session can use once it has been held back for a while, up to a quarter of the limit. `patience` goes up to 1024.
+fn last_quarter(limit: u64, patience: u64) -> u64 { limit / 4 * patience / 1024 }
+
+/// The line after a record went in the log.
+///
+/// Nobody knows how large a record will be when its write starts, so one can go far past the line. If the line stayed where it was, everyone
+/// else might wait for most of the tidy-up. So it moves up, until the log is only half a limit past it. **It never moves up to the log itself.**
+/// Then one large record after another could get in, and nobody would be held back.
+fn line_after(limit: u64, from: Line, used: u64, done: u64, whole: u64) -> Line {
+    if done < whole && used > room_in_step(limit, from, done, whole) + limit / 2 { Line { done, used: used - limit / 2 } } else { from }
+}
+
+/// How much of the tidy-up is done, and how much there is, with its last flushes. Once every page is written it counts as all done, or the
+/// line would never get to its end, and a log that's past it would hold up everyone until the tidy-up is over.
+fn Pace.steps(p: Pace, end: u64) -> (u64, u64) {
+    let whole = p.work + end
+    (if p.is_out { whole } else { std.num.min(p.done, p.work) }, whole)
+}
+
+/// After a record went in the log. The caller has the turn, so this is still the file that the record is in.
+fn Core.keep_in_step(s: Core, used: u64) {
+    let (limit, end) = (s.step_limit(), s.end_pages())
+    s.with_desk { mut d =>
+        if d.pace.is_running {
+            let (done, whole) = d.pace.steps(end)
+            let next = line_after(limit, d.pace.from, used, done, whole)
+            d.pace.from = next
+        }
+    }
+}
+
 /// Whether the data file is so far behind that a write should wait before it starts.
 ///
 /// **The log:** its other file can't be used again until the tidy-up ends. So while one is running, the log may only grow in step with it.
-/// With a third of the pages written, a third of the room can be used, on top of half a limit that's always free. That way each write waits
-/// for a few pages at most, and never for a whole tidy-up. The log stops at twice its limit.
+/// With a third of the work done, a third of the room can be used, on top of half a limit that's always free. So after an ordinary write, the
+/// next one waits for a few pages at most.
+///
+/// **A large record takes the room of many small ones, so everyone waits longer after it.** Whoever has waited for a second gets in by the
+/// time the last page is written, as long as the log is under twice its limit. Once it's over that, everyone waits until the tidy-up ends.
 ///
 /// **Memory:** there's more room after each batch of pages, so writes only have to stop short of the end.
 ///
@@ -410,21 +468,20 @@ priv const PATIENCE: u64 = 1_000_000_000
 /// **Once writes do the tidy-ups themselves, nobody waits for one to start.** Only a write that ends starts one, so if everyone waited, nobody
 /// would. While it runs, they keep in step with it as always.
 ///
-/// **Nobody is overtaken for ever.** The last quarter of a limit is only for sessions that have been held back. The longer that was, the more
-/// of it they can use, up to all of it after a second. New writes can't take it from them.
+/// **Whoever has waited goes before new writes.** The last quarter of a limit is only for sessions that have been held back. The longer that
+/// was, the more of it they can use, up to all of it after a second. But there's no queue. Somebody else who has waited can go first, and if
+/// that's with a large record, the wait gets longer. So this doesn't promise anyone that they're next.
 fn Session.is_behind(s: Session) -> bool {
     let .Some(log) = s.log else { return false }
     let used = log.used()
-    let limit = std.num.max(s.store.options.log_limit, LEAST_LIMIT)
-    // A tidy-up isn't over with its last page. Then come a few flushes, and they count as two bursts.
-    let end = 2 * s.store.burst_pages()
+    let limit = s.store.step_limit()
     let patience = std.num.min(s.waited.load(.Relaxed), PATIENCE) / (PATIENCE / 1024)
     s.store.with_desk { mut d =>
         let p = d.pace
         let nobody_comes = (p.idle >= OVERDUE || p.is_overdue) && !p.is_running
-        let done = std.num.min(p.done, p.work) * 1024 / (p.work + end)
-        let most = if p.is_running { limit / 2 + limit / 1024 * done / 4 * 5 } else { limit / 4 * 7 }
-        let is_behind = used > most + limit / 4 / 1024 * patience || d.unwritten.len() > s.store.most_unwritten * 15 / 16 + s.store.most_unwritten * patience / 1024 / 32
+        let (done, whole) = p.steps(s.store.end_pages())
+        let room = if p.is_running { room_in_step(limit, p.from, done, whole) } else { limit / 4 * 7 }
+        let is_behind = used > room + last_quarter(limit, patience) || d.unwritten.len() > s.store.most_unwritten * 15 / 16 + s.store.most_unwritten * patience / 1024 / 32
         is_behind && !nobody_comes
     }
 }

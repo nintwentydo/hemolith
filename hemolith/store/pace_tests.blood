@@ -207,7 +207,7 @@ priv fn save_until_held(db: Store, name: str) -> u64 needs { std.sys.Fs } fails 
 
 /// As if a tidy-up had written this many of its 100 pages. `.None` is as if none was running.
 priv fn pretend(db: Store, done: Option<u64>) {
-    db.core.with_desk { mut d => d.pace = Pace { is_running: done.is_some(), work: 100, done: done ?? 0, idle: 0, is_counted: false, is_overdue: false } }
+    db.core.with_desk { mut d => d.pace = Pace { is_running: done.is_some(), work: 100, done: done ?? 0, is_out: false, from: db.core.first_line(), idle: 0, is_counted: false, is_overdue: false } }
 }
 
 test "pace: while a tidy-up runs, the log grows in step with it, and whoever has waited longest goes first" {
@@ -242,6 +242,43 @@ test "pace: while a tidy-up runs, the log grows in step with it, and whoever has
         assert most <= 2 * limit + 8192
         assert tries < 60 && new == 0
         assert db.stats().squeezes == 0
+    }
+}
+
+test "pace: after one large record, others go on before the tidy-up ends" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let limit: u64 = 262_144
+        let db = open<Error>("/db", Options { log_limit: limit, ..small() }, again)?
+        defer db.close()
+        let old = db.open_session()?
+        defer old.close()
+        let new = db.open_session()?
+        defer new.close()
+        old.upkeep()?
+        // A tidy-up has just begun, so the log is nearly empty, and a write of any size gets in.
+        pretend(db, .Some(0))
+        save(old, 1, "large", "x".repeat(limit / 2 * 3))?
+        let used = db.stats().log_bytes
+        assert used >= limit / 2 * 3 && used < limit / 8 * 13
+        assert !(save_within(new, "new", "x", std.time.millis(0), .Ordinary)?)
+        // With about half of it done, whoever has waited for a second gets in. New writes don't yet.
+        db.core.with_desk { mut d => d.pace.done = 60 }
+        new.waited.store(0, .Relaxed)
+        assert !(save_within(new, "new", "x", std.time.millis(0), .Ordinary)?)
+        old.waited.store(PATIENCE, .Relaxed)
+        assert save_within(old, "old", "x", std.time.millis(0), .Ordinary)?
+        // Now as if it had only ten pages to write, so that its last flushes count for more than the pages. New writes wait for the last page,
+        // and not for the flushes.
+        db.core.with_desk { mut d => d.pace.work = 10; d.pace.done = 10 }
+        new.waited.store(0, .Relaxed)
+        assert !(save_within(new, "new", "x", std.time.millis(0), .Ordinary)?)
+        db.core.file_turn.acquire(1)
+        let _ = old.write_waiting()?
+        db.core.file_turn.release(1)
+        new.waited.store(0, .Relaxed)
+        assert save_within(new, "new", "x", std.time.millis(0), .Ordinary)?
+        pretend(db, .None)
     }
 }
 

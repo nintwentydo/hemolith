@@ -9,6 +9,12 @@ priv enum PFlaw {
     EachAskStartsAgain, GivingUpIsntCounted,
     /// Once writes do the tidy-ups themselves, they still wait for a keeper after each one, or they don't keep in step with one another.
     WaitsForNobody, OutOfStep,
+    /// A tidy-up's last flushes never count as done, so the line never gets to its end.
+    EndNeverCounts,
+    /// After a large record the line stays where it was, or it moves all the way up to the log.
+    LineStays, LineAtTheLog,
+    /// What the store used to do: the last flushes never count, and the line never moves.
+    AsItWas,
 }
 
 @derive(Eq, Hash, Copy, Show)
@@ -30,7 +36,13 @@ priv enum PAt {
 }
 
 @derive(Eq, Hash, Copy)
-priv struct PWho { priv at: PAt, priv more: u8, priv pages: u8 }
+priv struct PWho {
+    priv at: PAt,
+    priv more: u8,
+    priv pages: u8,
+    /// It has been held back for a second or more, so it can use the last quarter. That's over once it gets in, and not when it gives up.
+    priv patient: bool,
+}
 
 @derive(Eq, Hash)
 priv struct PState {
@@ -43,6 +55,8 @@ priv struct PState {
     priv running: bool,
     priv work: u8,
     priv done: u8,
+    /// Where the line starts, as in `Pace`.
+    priv from: Line,
     /// How long writes have waited while no tidy-up was running, up to `P_SECOND`. It starts again once one works.
     priv idle: u8,
     /// They waited for all of it. That's over once the keeper is back.
@@ -71,6 +85,8 @@ priv struct Paced {
     /// Writers give up after each short wait and ask again from the start, the way that requests do with `begin_within`. If a tidy-up is running
     /// or the keeper is prompt, that makes no difference to anyone else, so then they just wait.
     priv gives_up: bool = false,
+    /// This many of the writers have large records.
+    priv large: u8 = 0,
 }
 
 @derive(Eq, Copy)
@@ -79,23 +95,48 @@ priv enum PHope { EveryoneSaves }
 @derive(Eq, Copy)
 priv struct PFair { priv who: u8 }
 
-/// The log's limit, and the most pages that fit in memory and aren't in the file. Every write takes one from the log.
-priv const P_LIMIT: u8 = 2
+/// The log's limit, and how much of it a record takes. It counts in quarters of the limit, because `room_in_step` does too. A large record
+/// is one and a half times the limit.
+priv const P_LIMIT: u8 = 4
+priv const P_SMALL: u8 = 2
+priv const P_LARGE: u8 = 6
+/// The most pages that fit in memory and aren't in the file.
 priv const P_MOST: u8 = 3
+/// What a tidy-up's last flushes count for, in pages: two bursts of one page.
+priv const P_END: u8 = 2
 /// How many short waits make up the second after which a tidy-up is overdue. Two is enough to tell one from all of them.
 priv const P_SECOND: u8 = 2
 
 priv fn p_due(s: PState) -> bool { s.used >= P_LIMIT || s.unwritten >= P_MOST - 1 }
 
-priv fn p_behind(m: Paced, s: PState) -> bool {
-    let most = if s.running { P_LIMIT / 2 + 3 * P_LIMIT / 2 * s.done / (s.work + 1) } else { 2 * P_LIMIT }
+/// How much of the log can be used before this one has to wait. The store works it out with the same functions.
+priv fn p_room(m: Paced, s: PState, patient: bool) -> u8 {
+    let limit = P_LIMIT.to_u64()
+    let whole = (s.work + P_END).to_u64()
+    let done = if m.flaw is .EndNeverCounts | .AsItWas { std.num.min(s.done, s.work) } else { s.done }
+    let room = if s.running { room_in_step(limit, s.from, done.to_u64(), whole) } else { limit / 4 * 7 }
+    (room + last_quarter(limit, if patient { 1024 } else { 0 })).to_u8()
+}
+
+/// The line after a record went in the log.
+priv fn p_line(m: Paced, s: PState) -> Line {
+    match m.flaw {
+        .LineStays | .AsItWas => s.from,
+        .LineAtTheLog => Line { done: s.done.to_u64(), used: s.used.to_u64() },
+        _ => line_after(P_LIMIT.to_u64(), s.from, s.used.to_u64(), s.done.to_u64(), (s.work + P_END).to_u64()),
+    }
+}
+
+priv fn p_record(m: Paced, who: u64) -> u8 { if who < m.large.to_u64() { P_LARGE } else { P_SMALL } }
+
+priv fn p_behind(m: Paced, s: PState, who: u64) -> bool {
     let is_full = s.idle >= P_SECOND
     let nobody_comes = match m.flaw {
         .WaitsForNobody => is_full && !s.running,
         .OutOfStep => is_full || s.overdue,
         _ => (is_full || s.overdue) && !s.running,
     }
-    (s.used > most || s.unwritten >= P_MOST) && !nobody_comes
+    (s.used > p_room(m, s, s.all[who].patient) || s.unwritten >= P_MOST) && !nobody_comes
 }
 
 /// Whether this one can do anything now.
@@ -105,7 +146,7 @@ priv fn p_can(m: Paced, s: PState, who: u64) -> bool {
     let hears = s.stopped && m.flaw != .NobodyLooksForAStop
     match w.at {
         .InLine | .Asks => !s.turn,
-        .Naps => hears || !p_behind(m, s) || !s.running && m.keeper != .Prompt && m.flaw != .NoWayPastAQuietKeeper,
+        .Naps => hears || !p_behind(m, s, who) || !w.patient || !s.running && m.keeper != .Prompt && m.flaw != .NoWayPastAQuietKeeper,
         .Puts => hears || s.unwritten < P_MOST || s.file == 0,
         .WaitsForFile | .Blocks => s.file == 0,
         .Done => if is_keeper { m.keeper != .Gone && !s.stopped && p_due(s) } else { w.more > 0 },
@@ -115,6 +156,7 @@ priv fn p_can(m: Paced, s: PState, who: u64) -> bool {
 
 /// Starts a tidy-up, for whoever has the turn and the file.
 priv fn p_begin(mut s: PState) {
+    s.from = Line { done: 0, used: P_LIMIT.to_u64() / 2 }
     s.file += 1
     s.used = 0
     s.work = s.unwritten
@@ -137,9 +179,9 @@ priv fn p_go(m: Paced, mut s: PState, who: u64) {
     match w.at {
         .Start => { if m.flaw == .EachAskStartsAgain { s.idle = 0 }; w.at = .InLine },
         .InLine => { s.turn = true; w.at = .Checks },
-        .Checks => if !p_behind(m, s) || m.flaw == .NeverHeldBack { w.pages = m.pages; w.at = .Puts } else { s.turn = false; w.at = .Naps },
+        .Checks => if !p_behind(m, s, who) || m.flaw == .NeverHeldBack { w.pages = m.pages; w.patient = false; w.at = .Puts } else { s.turn = false; w.at = .Naps },
         // One more short wait is over, and nothing has moved. If the keeper went away, only counting these ever ends it.
-        .Naps => if !p_behind(m, s) { w.at = .InLine } else {
+        .Naps => if !p_behind(m, s, who) { w.at = .InLine } else if !w.patient { w.patient = true } else {
             if m.flaw != .GivingUpIsntCounted && s.idle < P_SECOND { s.idle += 1 }
             if s.idle >= P_SECOND { s.overdue = true }
             if m.gives_up { w.at = .Start }
@@ -147,7 +189,8 @@ priv fn p_go(m: Paced, mut s: PState, who: u64) {
         .Puts => if s.unwritten < P_MOST { s.unwritten += 1; w.pages -= 1; if w.pages == 0 { w.at = .Logs } } else { s.file += 1; w.at = .Squeezes },
         .Squeezes => { if !s.stopped { s.unwritten -= 1 }; if m.flaw != .SqueezeKeepsTheFile { s.file -= 1 }; w.at = .Puts },
         .Logs => {
-            s.used += 1
+            s.used += p_record(m, who)
+            if s.running { let next = p_line(m, s); s.from = next }
             s.turn = false
             w.more -= 1
             w.at = if (s.overdue || s.idle >= P_SECOND) && p_due(s) { .Asks } else { .Done }
@@ -160,7 +203,7 @@ priv fn p_go(m: Paced, mut s: PState, who: u64) {
         },
         .WaitsForFile => w.at = .Asks,
         .Blocks => { p_begin(mut s); w.at = .Writes },
-        .Writes => if s.done < s.work && !s.stopped { s.done += 1; if s.unwritten > 0 { s.unwritten -= 1 } } else { w.at = .Ends },
+        .Writes => if s.done < s.work && !s.stopped { s.done += 1; if s.unwritten > 0 { s.unwritten -= 1 } } else { s.done = s.work + P_END; w.at = .Ends },
         .Ends => { s.file -= 1; if m.flaw != .EndForgetsToSay { s.running = false }; if !s.stopped { s.idle = 0 }; w.at = .Done },
         .Done => if is_keeper { s.overdue = false; w.at = .Asks } else { w.at = .Start },
     }
@@ -181,9 +224,9 @@ priv fn p_all_saved(m: Paced, s: PState) -> bool { for i in 0u64..m.writers.to_u
 
 impl verify.Model<PState, PMove> for Paced {
     fn init(m: Self, mut out: Vec<PState>) {
-        let all = [PWho { at: .Start, more: m.each, pages: 0 } for _ in 0u8..m.writers]
-        all.push(PWho { at: .Done, more: 0, pages: 0 })
-        out.push(PState { all, turn: false, file: 0, used: 0, unwritten: 0, running: false, work: 0, done: 0, idle: 0, overdue: false, stopped: false })
+        let all = [PWho { at: .Start, more: m.each, pages: 0, patient: false } for _ in 0u8..m.writers]
+        all.push(PWho { at: .Done, more: 0, pages: 0, patient: false })
+        out.push(PState { all, turn: false, file: 0, used: 0, unwritten: 0, running: false, work: 0, done: 0, from: Line { done: 0, used: 0 }, idle: 0, overdue: false, stopped: false })
     }
 
     fn actions(m: Self, s: PState, mut out: Vec<PMove>) {
@@ -202,15 +245,26 @@ impl verify.Model<PState, PMove> for Paced {
     fn check(m: Self, s: PState, mut out: Vec<verify.FailureId>) {
         if s.file > 1 { out.push(verify.FailureId.invariant("file", .Custom("two at once write to the file"))); return }
         // If the keeper went away, everyone who was waiting adds one before the first of them starts a tidy-up. If it's slow, that can happen more than once.
-        if m.keeper != .Slow && s.used > 2 * P_LIMIT + (if m.keeper == .Prompt { 1u8 } else { m.writers }) { out.push(verify.FailureId.invariant("log", .Custom("the log is far longer than it should be"))); return }
+        // One record can go past the end in any case, and it may be the largest.
+        let waiting = if m.keeper == .Prompt { 0 } else { m.large * P_LARGE + (m.writers - m.large) * P_SMALL }
+        if m.keeper != .Slow && s.used > 2 * P_LIMIT + p_record(m, 0) + waiting { out.push(verify.FailureId.invariant("log", .Custom("the log is far longer than it should be"))); return }
         for i in 0u64..s.all.len() { if s.all[i].at == .Blocks { out.push(verify.FailureId.invariant("turn", .Custom("someone waits for a tidy-up with the turn"))); return } }
         // A write that's bigger than memory can't help it. Any other one has to find out before it starts.
         if m.pages == 1 && s.running && s.unwritten >= P_MOST {
             for i in 0u64..s.all.len() { if s.all[i].at == .Puts { out.push(verify.FailureId.invariant("room", .Custom("someone waits for memory with the turn, while a tidy-up is running"))); return } }
         }
+        // Saving in the end isn't enough: once every page is written, only a log that's over twice its limit may hold back whoever has waited.
+        if s.running && s.done == s.work + P_END && s.used <= 2 * P_LIMIT && s.used > p_room(m, s, true) {
+            out.push(verify.FailureId.invariant("late", .Custom("whoever has waited is held back until the tidy-up ends, though there's room in the log"))); return
+        }
+        // After a large record, the line isn't so far behind that it takes most of the tidy-up to get there. The old way breaks this too, but
+        // what hurt was the one above, so that's the one it has to break.
+        if m.flaw != .AsItWas && s.running && s.done < s.work + P_END && s.used > p_room(m, s, false) + P_LIMIT / 2 {
+            out.push(verify.FailureId.invariant("line", .Custom("the log is more than half a limit past the line"))); return
+        }
         // Only a write that ends would start one, so if they all wait, nothing moves.
-        if s.overdue && !s.running && !s.stopped && p_behind(m, s) {
-            for i in 0u64..s.all.len() { if s.all[i].at == .Naps { out.push(verify.FailureId.invariant("nobody", .Custom("someone waits for a keeper who's known to be gone"))); return } }
+        if s.overdue && !s.running && !s.stopped {
+            for i in 0u64..s.all.len() { if s.all[i].at == .Naps && p_behind(m, s, i) { out.push(verify.FailureId.invariant("nobody", .Custom("someone waits for a keeper who's known to be gone"))); return } }
         }
     }
 }
@@ -232,7 +286,7 @@ impl verify.Named<PMove> for Paced {
 priv fn pace_holds(m: Paced) needs { std.test.Asserts } {
     let spec = verify.spec<Paced, PState, PMove>(m)
     let found = spec.try_explore(.{ name: "pace", deadlock: false })
-    let _ = dbg("${m.writers} writers, ${m.each} each, ${m.pages} pages, ${m.keeper} keeper, gives up ${m.gives_up}: ${found.space.states_len()} situations")
+    let _ = dbg("${m.writers} writers, ${m.each} each, ${m.pages} pages, ${m.keeper} keeper, gives up ${m.gives_up}, ${m.large} large: ${found.space.states_len()} situations")
     found.verdict.assert_proved()
     spec.try_liveness(found.space, .{ name: "pace" }).assert_proved()
 }
@@ -252,6 +306,18 @@ test "model of the pace: writers who give up after a moment and ask again" {
     pace_holds(Paced { flaw: .Nothing, writers: 3, each: 3, keeper: .Gone, gives_up: true })
     pace_holds(Paced { flaw: .Nothing, writers: 3, each: 2, keeper: .Gone, gives_up: true, can_fail: true })
     for keeper in [PKeeper.Slow, .Gone] { pace_holds(Paced { flaw: .Nothing, writers: 2, each: 2, keeper, gives_up: true, pages: P_MOST + 1 }) }
+}
+
+@timeout(ms: 120_000)
+test "model of the pace: one large record among small ones" {
+    for keeper in [PKeeper.Prompt, .Slow, .Gone] { pace_holds(Paced { flaw: .Nothing, writers: 2, each: 3, keeper, large: 1 }) }
+    pace_holds(Paced { flaw: .Nothing, writers: 2, each: 2, keeper: .Gone, large: 1, gives_up: true })
+}
+
+@timeout(ms: 120_000)
+test "model of the pace: two with large records against one with small ones" {
+    for keeper in [PKeeper.Prompt, .Gone] { pace_holds(Paced { flaw: .Nothing, writers: 3, each: 2, keeper, large: 2 }) }
+    pace_holds(Paced { flaw: .Nothing, writers: 3, each: 2, keeper: .Gone, large: 2, gives_up: true })
 }
 
 @timeout(ms: 120_000)
@@ -275,9 +341,13 @@ test "model of the pace: notices the planted mistakes" {
         (.NoWayPastAQuietKeeper, .Gone, ""), (.SqueezeKeepsTheFile, .Gone, ""), (.EndForgetsToSay, .Gone, ""),
         (.NobodyLooksForAStop, .Gone, ""), (.EachAskStartsAgain, .Gone, ""), (.GivingUpIsntCounted, .Gone, ""),
         (.WaitsForNobody, .Gone, "nobody"), (.OutOfStep, .Gone, "room"),
+        (.EndNeverCounts, .Prompt, "late"), (.LineStays, .Prompt, "line"), (.LineAtTheLog, .Prompt, "log"),
+        // The log's limit is 4. After a large record it's at 6, and even whoever has waited could only ever use 5.
+        (.AsItWas, .Prompt, "late"),
     ]
     for (flaw, keeper, breaks) in all {
-        let spec = verify.spec<Paced, PState, PMove>(Paced { flaw, writers: 3, each: if flaw == .NobodyLooksForAStop { 2u8 } else { 3u8 }, keeper, can_fail: flaw == .NobodyLooksForAStop, gives_up: flaw is .EachAskStartsAgain | .GivingUpIsntCounted })
+        let large = match flaw { .EndNeverCounts | .LineStays | .AsItWas => 1u8, .LineAtTheLog => 2, _ => 0 }
+        let spec = verify.spec<Paced, PState, PMove>(Paced { flaw, large, writers: if large > 0 { 2u8 } else { 3u8 }, each: if flaw == .NobodyLooksForAStop { 2u8 } else { 3u8 }, keeper, can_fail: flaw == .NobodyLooksForAStop, gives_up: flaw is .EachAskStartsAgain | .GivingUpIsntCounted })
         let found = spec.try_explore(.{ name: "pace", deadlock: false })
         if breaks != "" { verify.breaks("$flaw", found.verdict, .{ op: .Some(breaks.clone()) }).assert_caught() } else {
             found.verdict.assert_proved()

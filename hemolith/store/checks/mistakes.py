@@ -47,7 +47,7 @@ STOPPED_IN_ROOT = '    // It may have stopped since the last flush, and then not
 LOOK_AHEAD = '    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }\n'
 # Keeping writes and tidy-ups in step.
 SQUEEZE_TURN = '    if !s.store.file_turn.try_acquire(1) { let _ = s.store.never.acquire_timeout(1, std.time.millis(1)); return true }\n    defer s.store.file_turn.release(1)\n'
-HELD_BACK_LOG = 'used > most + limit / 4 / 1024 * patience'
+HELD_BACK_LOG = 'used > room + last_quarter(limit, patience)'
 HELD_BACK_MEMORY = 'd.unwritten.len() > s.store.most_unwritten * 15 / 16 + s.store.most_unwritten * patience / 1024 / 32'
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
 
@@ -265,10 +265,12 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("memory that's filling up doesn't make a tidy-up due", 'pace: memory', '', [(TIDY, 's.store.with_desk({ mut d => d.unwritten.len() }) >= std.num.max(s.store.most_unwritten * 3 / 4, 1)', 'false')]),
     ('waits for another tidy-up with the turn', 'pace: whoever wants', '', [
         (TIDY, '        s.store.turn.release(1)\n        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n        s.store.turn.acquire(1)\n', '        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n')]),
-    ("writes don't keep in step with a tidy-up, and only stop at the end", 'pace: while a tidy-up', '', [(TIDY, 'limit / 2 + limit / 1024 * done / 4 * 5', 'limit / 4 * 7')]),
+    ("writes don't keep in step with a tidy-up, and only stop at the end", 'pace: while a tidy-up', '', [(TIDY, 'if done >= whole { return top }', 'if done <= whole { return top }')]),
     ("writes aren't held back when memory is nearly full", 'pace: writes stop', '', [(TIDY, f' || {HELD_BACK_MEMORY}', '')]),
-    ('new writes overtake whoever has waited longest', 'pace: while a tidy-up', '', [(TIDY, ' + limit / 4 / 1024 * patience', '')]),
-    ('every write is held back once a tidy-up runs', 'pace: while a tidy-up', '', [(TIDY, 'limit / 2 + limit / 1024', '0 * limit + limit / 1024')]),
+    ('new writes overtake whoever has waited longest', 'pace: while a tidy-up', '', [(TIDY, ' + last_quarter(limit, patience)', '')]),
+    ('every write is held back once a tidy-up runs', 'pace: while a tidy-up', '', [(TIDY, 'used: s.step_limit() / 2 }', 'used: 0 * s.step_limit() }')]),
+    ('everyone waits for most of a tidy-up after one large record', 'pace: after one large', '', [(WRITE, '    store.keep_in_step(log.used())\n', '')]),
+    ("everyone waits for a tidy-up's last flushes after one large record", 'pace: after one large', '', [(TIDY, '    s.store.with_desk { mut d => d.pace.is_out = true }\n', '')]),
     ('a lone writer is held back with plenty of room', 'pace: a lone writer', '', [(TIDY, 'else { limit / 4 * 7 }', 'else { limit / 2 }')]),
     ('a delete is held back for as long as it takes', 'pace: a delete that asks', '', [(TIDY, 'is_behind && !nobody_comes', 'is_behind')]),
     ('each short wait starts its second again', 'pace: a delete that asks', '', [(WRITE, '    let left = wait\n', '    let left = wait\n    s.store.with_desk { mut d => d.pace.idle = 0 }\n')]),

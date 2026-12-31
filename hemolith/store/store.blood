@@ -180,6 +180,10 @@ struct Desk {
     written: u64,
 }
 
+/// A point on a line: when this much of a tidy-up is done, this much of the log can be used.
+@derive(Copy, Eq, Hash)
+struct Line { done: u64, used: u64 }
+
 /// How far the tidy-up that's running has got, so that writes can keep in step with it.
 @derive(Copy)
 struct Pace {
@@ -187,6 +191,10 @@ struct Pace {
     /// How many pages it had to write when it began, and how many have been written since.
     work: u64,
     done: u64,
+    /// Every page is written, and only the last flushes are left.
+    is_out: bool,
+    /// Where the line starts that the log has to stay under. See `room_in_step`.
+    from: Line,
     /// For how long writes have waited for a tidy-up while none was running, in nanoseconds, since the last one that worked. It's for all
     /// writes together, because a request may give up long before it has waited for a second by itself.
     idle: u64,
