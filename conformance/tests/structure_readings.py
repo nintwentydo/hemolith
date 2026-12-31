@@ -83,6 +83,11 @@ class StructureReadings:
         self.tries("choice_in_check", "alter table Item add check (s = 'a')", "alter table Item alter column s type enum('b')")
         self.tries("check_failed", ROW, "alter table Item add check (s < 'b')", "alter table Item alter column s type enum('b', 'a')")
         self.tries("check_failed", "alter table Item add check (c < 5)", "alter table Item alter column c type decimal(1)", ROW)
+        start = "alter table Item add check (c > 0), add check (s != 'b')", ROW, "insert into Shop set n = 1"
+        for change, table in (("n type decimal(1)", "Shop"), ("s type enum('a', 'b', 'c')", "Shop"),
+                              ("c type decimal(1)", "Item"), ("s type enum('c', 'a', 'b')", "Item")):
+            asked = f"alter table Item alter column {change}; alter table Shop add check (n > 1); alter table Item add check (n > 1)"
+            self.assertEqual(self.misfits("check_failed", *start, asked)["table"], table, change)
 
     def test_structure_in_turn(self):
         self.tries(None, "alter table Item add check (c > 0), drop check (c > 0), drop column c")
@@ -222,6 +227,15 @@ class StructureReadings:
         add, convert, tidy = ROW, "alter table Item alter column {} type decimal(2)", "delete from Item where true"
         self.tries("unique_clash", "alter table Item add unique (n)", ROW, "; ".join((add, convert.format("n"), tidy)))
         self.tries(None, "alter table Item add unique (n)", ROW, "; ".join((add, convert.format("c"), tidy)))
+        for column, first, type, code in (("s", None, "enum('a', 'b', 'c')", None), ("s", None, "enum('a')", None), ("s", None, "enum('b', 'a')", "unique_clash"),
+                                          ("st", None, "enum('open', 'shut')", "unique_clash"), ("s", None, "enum('a', 'b')", None),
+                                          ("r", "Shop | Bin", "references Bin | Shop | Item", None), ("r", "Shop | Bin", "references Shop", "unique_clash"),
+                                          ("r", "Shop", "references Shop | Bin", "unique_clash")):
+            start = "insert into Shop set n = 1", ROW + ", r = one(Shop where n = 1)", f"alter table Item add unique ({column})"
+            if first:
+                start = *start, f"alter table Item alter column r type references {first}"
+            again = ROW.replace("n = 1", "n = 2") + ", r = one(Shop where n = 1)"
+            self.tries(code, *start, f"{again}; alter table Item alter column {column} type {type}; delete from Item where n = 2")
 
     def test_names_at_the_end(self):
         for change in ("add unique (n), rename to Thing", "rename to Thing, add unique (n)", "add check (n > 5), rename to Thing", "alter column r drop optional, rename to Thing"):

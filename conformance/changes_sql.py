@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import replace
 
 from . import generate
-from .changes_case import STATIC, Case, Outcome, ask, opened, said, used
+from .changes_case import STATIC, Case, Outcome, ask, by_rows, opened, said, used
 from .databases import SqlError, columns_of, decode, quoted
 from .reference import structure_text as s
 from .reference import text as t
@@ -30,12 +30,17 @@ class Refusal(Exception):
         self.code, self.misfits = code, misfits
 
 
+class Waits(Exception):
+    """A unique rule has to wait for the end of the request, and Postgres can't change the table until it's looked at it."""
+
+
 class Side:
     """One Postgres database that goes through the same requests."""
 
     def __init__(self, checks):
         self.checks, self.engine, self.number = checks, checks.engine, 0
         self.reads, self.waiting = Counter(), None
+        self.late = False       # whether this request keeps its unique rules out of Postgres until it ends
 
     def send(self, sql):
         return self.engine.send(sql)
@@ -69,7 +74,7 @@ class Side:
         self.open(shape, rows)
         for i, (request, one) in enumerate(zip(case.requests, asked), 1):
             try:
-                outcomes.append(self.request(shape, rows, request, one, case.params))
+                outcomes.append(self.either_way(shape, rows, request, one, case.params))
             except Skip as why:
                 outcomes.append(Outcome(str(why)))
             except generate.Different as error:
@@ -108,6 +113,19 @@ class Side:
 
     # A request
 
+    def either_way(self, *args):
+        """Runs a request. Postgres can't change a table while a unique rule on it waits for the end, and Hemolith can. So if
+        that's in the way, it runs again without those rules. It's asked for clashes when Hemolith should look, and gets the rules
+        at the end."""
+        try:
+            return self.request(*args)
+        except Waits:
+            self.late = True
+        try:
+            return self.request(*args)
+        finally:
+            self.late = False
+
     def request(self, shape, rows, request, one, params):
         if one.code in STATIC:
             return Outcome(WORDS)
@@ -118,6 +136,10 @@ class Side:
         self.db, self.absent, place = opened(shape, rows), {}, 0
         self.send("begin")
         self.send("set constraints all deferred")
+        if self.late:
+            for table in shape.tables.values():
+                self.drop_rules(table)
+                self.add_rules(shape, table)
         try:
             for i, part in enumerate(self.parts(request)):
                 if is_change(part[0]):
@@ -127,7 +149,7 @@ class Side:
                         shape = shape.after(tree)
                 else:
                     self.row_statement(shape, request, part[0], one, params)
-            self.settle()
+            self.settle(shape)
         except Refusal as found:
             self.leave()
             if one.code is None or found.misfits != one.misfits or found.misfits and found.code != one.code or found.code in ("loses_data", "not_empty") and found.code != one.code:
@@ -154,10 +176,13 @@ class Side:
                 found.append([tree])
         return found
 
-    def settle(self):
+    def settle(self, shape):
         """Postgres can wait with links and unique rules until here, which is the end of the request."""
         try:
             self.send("set constraints all immediate")
+            if self.late:
+                for table in shape.tables.values():
+                    self.add_uniques(table)
         except SqlError as error:
             raise Refusal(str(error)) from None
 
@@ -191,7 +216,10 @@ class Side:
         """What a statement does to the rows is tested elsewhere, so an update only copies it. An insert leaves out what the
         request leaves out, so the default is Postgres's own. A delete leaves the links to Postgres."""
         at = next(i for i, x in enumerate(request) if x is tree)
-        before, after = self.so_far(request[:at], params).dump if at else self.db.dump(), self.so_far(request[:at + 1], params)
+        earlier, now = (self.start_of(shape, request, end, params) for end in (at, at + 1))
+        before, after = self.so_far(earlier, params).dump if at else self.db.dump(), self.so_far(now, params)
+        if by_rows(after.code, after.misfits):
+            raise generate.Different(f"Postgres has carried out the changes that the reference refuses with {after.code} {after.misfits or ''}")
         if isinstance(tree, t.Select):
             if after.code:
                 raise Skip("a refused read isn't sent to Postgres")
@@ -201,13 +229,13 @@ class Side:
         table = shape.tables[tree.table]
         try:
             if isinstance(tree, t.Delete):
-                self.delete(shape, table, tree, before, after, params, request[:at])
+                self.delete(shape, table, tree, before, after, params, earlier)
             elif after.code and (at < len(request) - 1 or not isinstance(tree, t.Insert)):
                 raise Skip("a refused update isn't sent to Postgres" if at == len(request) - 1 else "it only works together with what comes after it")
             elif after.code == "id_taken":
                 raise Skip("Postgres forgets the IDs of deleted rows")
             elif after.code:
-                self.try_insert(table, tree, params)
+                self.try_insert(table, tree, params, shape)
                 raise generate.Different(f"Postgres takes an insert that the reference refuses with {after.code}.")
             elif isinstance(tree, t.Insert):
                 given = {name for name, _, _ in tree.sets}
@@ -219,9 +247,18 @@ class Side:
         except SqlError as error:
             if after.code:
                 raise Refusal(str(error)) from None
-            if "duplicate key" in str(error):
-                raise Skip("a pair that goes both ways is a unique index in Postgres, and that can't wait") from None
+            if "duplicate key" in str(error):       # A pair that goes both ways is a unique index there, and that never waits.
+                raise Waits from None
             raise
+
+    def start_of(self, shape, request, end, params):
+        """The first statements of a request, so the reference can say what rows they leave. It looks at unique rules once a request
+        ends, and two rows that clash here might still be put right. So this drops the rules if they're in the way."""
+        start = request[:end]
+        found = self.so_far(start, params) if 0 < end < len(request) else None
+        if found and found.code == "unique_clash" and not found.misfits:
+            start += tuple(s.Alter(0, 0, table.name, 0, (s.Edit(0, 0, "drop unique", names=names),)) for table in shape.tables.values() for names in table.uniques)
+        return start
 
     def so_far(self, request, params):
         """What the reference says to the start of a request. Nothing is kept."""
@@ -230,7 +267,7 @@ class Side:
         self.db.state = start
         return found
 
-    def try_insert(self, table, tree, params):
+    def try_insert(self, table, tree, params, shape=None):
         """An insert that should be refused. Its values have to be plain, because there's no row to copy them from."""
         columns = []
         for f, _, value in tree.sets:
@@ -250,7 +287,7 @@ class Side:
             columns += zip((c for c, _ in columns_of(f, kind)), kept)
         self.send(f"insert into {quoted(table.name)} ({', '.join(quoted(c) for c, _ in columns)}) "
                   f"values ({', '.join('null' if v is None else self.engine.literal(str(v)) for _, v in columns)})")
-        self.settle()
+        self.settle(shape)
 
     def insert(self, table, row, fields):
         columns = [("id", row["id"])]
@@ -285,7 +322,7 @@ class Side:
         if ids:
             self.send(f"delete from {quoted(table.name)} where id in ({', '.join(self.engine.literal(str(id)) for id in ids)})")
         if after.code:
-            self.settle()
+            self.settle(shape)
             raise generate.Different("Postgres lets a delete through that the reference says is blocked.")
 
     def compare_read(self, shape, tree, one, rows, params):
@@ -335,7 +372,7 @@ class Side:
         self.do(f"alter table {quoted(table.name)} {what}")
 
     def add_rules(self, shape, table):
-        """Every rule a table has, once its rows are there. Postgres looks at all of them again."""
+        """Every rule a table has, once its rows are there. Postgres looks at all of them again. Unique rules might have to wait."""
         for f, (word, details) in table.fields.items():
             names = [quoted(c) for c, _ in columns_of(f, table.fields[f])]
             if f not in table.optional:
@@ -348,14 +385,18 @@ class Side:
                 self.alter(table, f"add foreign key ({names[0]}) references {quoted(details[0])} on delete {rule} deferrable initially deferred")
         for check in table.checks:
             self.alter(table, f"add check ({self.condition(shape, table, check)})")
+        if not self.late:
+            self.add_uniques(table)
+        for _, fields, down in table.indexes:
+            columns = [quoted(c) + (" desc" if f in down else "") for f in fields for c, _ in columns_of(f, table.fields[f])]
+            self.do(f"create index on {quoted(table.name)} ({', '.join(columns)})")
+
+    def add_uniques(self, table):
         for names in table.uniques:
             if self.pair(table, names):
                 self.do(f"create unique index on {quoted(table.name)} ({', '.join(f'({k})' for k in self.keys(table, names))})")
             else:
                 self.alter(table, f"add unique ({', '.join(self.keys(table, names))}) deferrable initially deferred")
-        for _, fields, down in table.indexes:
-            columns = [quoted(c) + (" desc" if f in down else "") for f in fields for c, _ in columns_of(f, table.fields[f])]
-            self.do(f"create index on {quoted(table.name)} ({', '.join(columns)})")
 
     def drop_rules(self, table):
         name = self.engine.literal(quoted(table.name))
@@ -390,8 +431,10 @@ class Side:
         try:
             self.send("savepoint before")
             self.send("set constraints all immediate")
-        except SqlError:
-            raise Skip("Postgres looks at links and unique rules before it changes a table, and Hemolith can wait") from None
+        except SqlError as error:
+            if "duplicate key" in str(error):
+                raise Waits from None
+            raise Skip("Postgres looks at links before it changes a table, and Hemolith can wait") from None
         steps = [shape]
         for change in changes:
             steps.append(steps[-1].after(change))
@@ -476,11 +519,10 @@ class Side:
                 notes.rename(table.made, e.name, e.to)
             case "type":
                 self.convert(after, table, new, e.name, i, notes)
-                if self.written_again(table, new, e.name):
+                if self.written_again(table, new, e.name):      # Otherwise no value changes, so no rule has to look again.
                     notes.rewritten[key] = i
-                if table.fields[e.name] != new.fields[e.name] or table.enums.get(e.name) != new.enums.get(e.name):
-                    notes.checks += [(table.made, bare(check)) for check in table.checks]
-                if table.fields[e.name] != new.fields[e.name]:
+                    notes.checks += [(table.made, bare(check)) for check in table.checks
+                                     if any(isinstance(x, t.Name) and x.name == e.name for x in generate.nodes(check))]
                     notes.build_again(table.made, lambda names: e.name in names, i)
             case "set default":
                 self.set_default(after, new, e.name)

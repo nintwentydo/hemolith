@@ -3761,6 +3761,112 @@ delete from Item where n = 2
 --- refuse unique_clash
 misfits Item 1 @x+019b0000-0000-7000-8000-0000000000cc
 
+=== A new type that leaves the rows alone doesn't look for clashes
+why: Both rows have a for a while, and y has moved on before the request ends. The new choice goes last, so no row has to be written again and the unique rule isn't built again. It's looked at when the request ends, and nothing clashes by then. It's the same for a reference to several tables that gets another list of them. In the last request the clash is still there at the end, so it's refused for that and not for the change of type.
+reading: built-again, one-rewrite
+--- schema
+create table Shop (n int);
+create table Bin (n int);
+create table Item (n int, s enum('a', 'b') unique, at references Shop | Bin unique)
+--- rows
+table Shop n
+p [1]
+table Bin n
+q [1]
+r [2]
+table Item n s at
+x [1, "a", "@p"]
+y [2, "b", "@q"]
+--- ask
+update Item set s = 'a' where n = 2;
+alter table Item alter column s type enum('a', 'b', 'c');
+update Item set s = 'c' where n = 2
+--- changed 2
+--- after
+~ table Item (n int, s enum('a', 'b', 'c'), at references Shop | Bin)
+~ y {"s": "c"}
+--- ask
+update Item set at = one(Shop where n = 1) where n = 2;
+alter table Item alter column at type references Bin | Item | Shop;
+update Item set at = one(Bin where n = 2) where n = 2
+--- changed 2
+--- after
+~ table Item (n int, s enum('a', 'b', 'c'), at references Bin | Item | Shop)
+~ y {"at": "@r"}
+--- ask
+update Item set s = 'a' where n = 2;
+alter table Item alter column s type enum('a', 'b', 'c', 'd')
+--- refuse unique_clash
+
+=== A new type that writes the rows again looks for clashes first
+why: These also put the clash right before the request ends. But b now comes before a, so every row has to be written again, and that builds the unique rule again while both rows have a. An enum type with a name always means writing the rows again, even with the same choices. Without a clash, both are fine.
+reading: built-again, one-rewrite
+--- schema
+create type Status as enum ('a', 'b');
+create table Item (n int, s enum('a', 'b') unique)
+--- rows
+table Item n s
+x [1, "a"]
+y [2, "b"]
+--- ask
+update Item set s = 'a' where n = 2;
+alter table Item alter column s type enum('b', 'a', 'c');
+update Item set s = 'c' where n = 2
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+update Item set s = 'a' where n = 2;
+alter table Item alter column s type Status;
+update Item set s = 'b' where n = 2
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+alter table Item alter column s type Status;
+select n from Item where s = 'b'
+--- answer
+{"n": "int"}
+[2]
+--- changed 0
+--- after
+
+=== A new type only asks the checks that name its field
+why: Item's new check is written before Shop's. In the first two requests nothing had to be asked of Shop before that, because its checks don't name n, and a new last choice leaves s as it is. So they're about Item. In the third, m is written again and a check names it, so Shop comes first. Its own check on m still holds, and the new one doesn't. In the last, an enum type with a name means that s is written again, so it's Shop for the same reason.
+reading: check-after-type, first-problem, one-rewrite
+--- schema
+create type Status as enum ('a', 'b');
+create table Shop (n int, m int, s enum('a', 'b'), check (m > 0), check (s < 'b'));
+create table Item (m int)
+--- rows
+table Shop n m s
+p [1, 1, "a"]
+table Item m
+x [2]
+y [3]
+--- ask
+alter table Shop alter column n type decimal(1);
+alter table Item add check (m < 0);
+alter table Shop add check (m < 0)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Shop alter column s type enum('a', 'b', 'c');
+alter table Item add check (m < 0);
+alter table Shop add check (m < 0)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Shop alter column m type decimal(1);
+alter table Item add check (m < 0);
+alter table Shop add check (m < 0)
+--- refuse check_failed
+misfits Shop 1 @p
+--- ask
+alter table Shop alter column s type Status;
+alter table Item add check (m < 0);
+alter table Shop add check (m < 0)
+--- refuse check_failed
+misfits Shop 1 @p
+
 === A list of changes is judged by where it ends up
 why: Two rows have the same a, y has no b, and 2 isn't under 2. But each time, what the rows don't suit is gone before the list ends, so nobody could ever have seen it. It makes no difference whether the list is one command or several.
 reading: structure-list

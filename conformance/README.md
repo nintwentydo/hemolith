@@ -59,6 +59,7 @@ Postgres makes the same changes with real `alter table` commands. It does some t
 | --- | --- | --- |
 | A value has to fit its new type exactly. | It rounds, as in `1.50` to `2`. | Asks Postgres which rows wouldn't fit exactly, and compares those with `misfits`. Then it converts the rest. |
 | A list is judged by where it ends up. | Each command is judged by itself. | Drops the rules of each table the list touches, moves the values, then adds the rules the list ends with. |
+| A unique rule can wait until the request ends, even if its table changes on the way. | It looks at the rule before it changes the table. | Runs the request again without its unique rules. It asks for clashes at the moments Hemolith should look, and adds the rules at the end. |
 | A refusal lists the rows in the way. | It names one at most. | Asks for every one of them before it adds the rule. |
 | Losing data waits for `with data`. | It drops a field or a table without asking. | Asks whether there are rows first. |
 | An enum can lose a choice, and changes type by its text. | An enum type can't lose one. | Keeps the choice as text, with a check. |
@@ -74,7 +75,7 @@ It skips these, and prints how many there were and which kinds of change were in
 - **A refused read, update, insert or delete**, unless Postgres refuses it for the same reason. It can check a plain insert, and a delete that a link blocks.
 - **An ID that a deleted row had.** Postgres lets another row use it.
 - **A missing row, or a blocked delete, behind a reference to several tables.** There's no foreign key to notice.
-- **A pair or a link that's only right once the request ends.** Postgres can't wait that long for some of them.
+- **A link that's only right once the request ends.** Postgres looks at its links before it changes a table, and the reference can't say what the rows are halfway.
 
 ## Adding a question
 

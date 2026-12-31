@@ -219,12 +219,14 @@ class Changer:
         if name == "id" or name in table.fields or name in table.ways:
             raise Refused("duplicate_name", f"{table.name} already has something called {name!r}.", at)
 
-    def in_checks(self, table, name):
-        return any(isinstance(n, Get) and isinstance(n.base, Row) and n.name == name
-                   for rule, _ in table.checks for n in everything(rule))
+    @staticmethod
+    def checks_on(table, name):
+        """The text of each check that names a field."""
+        return [said for rule, said in table.checks
+                if any(isinstance(n, Get) and isinstance(n.base, Row) and n.name == name for n in everything(rule))]
 
     def refuse_checked(self, table, name, at):
-        if self.in_checks(table, name):
+        if self.checks_on(table, name):
             raise Refused("field_in_use", f"A check on {table.name} names {name!r}. Drop the check first.", at)
 
     def back_name(self, table, field):
@@ -391,15 +393,17 @@ class Changer:
             for target in new.tables:
                 self.declarer.way(target, back, Way(table.name, name), e.at)
         self.ends_still_fit(table, e.at)
-        built = self.build_again(table, lambda names: name in names) if new != old else set()
+        # If no row has to be written again, every value stays as it is. So no rule has to look at them again either.
+        built = self.build_again(table, lambda names: name in names) if again else set()
+        asked = self.checks_on(table, name) if again else []
 
         def act(work):
-            work.owing.uniques |= built
             for row in work.state.rows[table.name].values():
                 row[name] = convert(row[name], old, new, work.owing.change)
             if again:
                 work.owing.rewritten[f.made] = work.owing.change
-            work.owing.checks += [(table.made, said) for _, said in table.checks]
+            work.owing.uniques |= built
+            work.owing.checks += [(table.made, said) for said in asked]
         return self.done(e.what, act)
 
     def ends_still_fit(self, table, at):

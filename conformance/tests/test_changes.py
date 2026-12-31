@@ -17,9 +17,9 @@ if __package__ in (None, ""):
 
 from conformance import changes, generate, mutants, structure_mutants
 from conformance.changes import Checks, Different, Tally, as_question, cuts
-from conformance.changes_case import NEXT, Asked, Case, Made, Outcome, said
+from conformance.changes_case import NEXT, Asked, Case, Made, Outcome, ask, opened, said
 from conformance.changes_make import KINDS, NEVER_WORKS, Maker
-from conformance.changes_sql import WORDS, Refusal, Side
+from conformance.changes_sql import WORDS, Refusal, Side, Waits
 from conformance.databases import Postgres
 from conformance.reader import Reader
 from conformance.reference import text as t
@@ -71,6 +71,30 @@ class Making(unittest.TestCase):
             with self.subTest(kind):
                 self.assertTrue(hasattr(Maker, "make_" + kind.replace(" ", "_")))
         self.assertLess(NEVER_WORKS, set(KINDS))
+
+    def test_some_clashes_are_put_right_after_a_new_type(self):
+        """The new type only looks for clashes if it writes the rows again. So some of these have to work, and some can't."""
+        maker, found = Maker(4), Counter()
+        for _ in range(150):
+            maker.case()
+            request, _, culprit, code = maker.clash_on_the_way() or ((), (), None, None)
+            if request:
+                self.assertIsInstance(request[-1], (t.Update, t.Delete))
+                self.assertTrue(any(isinstance(x, (t.Insert, t.Update)) for x in request[:-1]))
+                found[code, " to " in (culprit or "")] += 1
+        self.assertGreater(found[None, False], 10)
+        self.assertGreater(found["unique_clash", True], 5)
+
+    def test_some_new_types_come_before_two_broken_checks(self):
+        """The first check is about another table. It only loses its turn if the new type asks one of its own table's checks."""
+        maker, first = Maker(4), Counter()
+        for _ in range(300):
+            maker.case()
+            request, _, _, code = maker.checks_in_turn() or ((), (), None, None)
+            if code == "check_failed":
+                self.assertEqual((len(request), request[0].table), (3, request[2].table))
+                first[ask(maker.db, request, maker.params).misfits["table"] == request[0].table] += 1
+        self.assertTrue(first[True] and first[False], first)
 
     def test_what_it_makes_reads_back_the_same(self):
         maker = Maker(3)
@@ -220,6 +244,35 @@ class WithPostgres(unittest.TestCase):
         with self.assertRaisesRegex(Skip, "no reference to several tables"):
             side.try_insert(table, t.parse("insert into Shop set up = $p")[0], {"p": {"table": "Item", "id": generate.row_id(1)}})
         self.assertEqual(sent, [])
+
+    def test_a_request_runs_again_without_unique_rules_if_one_has_to_wait(self):
+        """Postgres won't change a table while it still has to look at one of its rules. Without them, it gets them at the end."""
+        side, sent = self.side()
+        shape, tries = Shape.of(t.parse("create table Shop (n int unique, s text)")), []
+
+        def request(*_):
+            tries.append(side.late)
+            side.add_rules(shape, shape.tables["Shop"])
+            tries.append(any("add unique" in sql for sql in sent))
+            sent.clear()
+            if not side.late:
+                raise Waits
+            side.settle(shape)
+            return any("add unique" in sql for sql in sent)
+        side.request = request
+        self.assertTrue(side.either_way())
+        self.assertEqual((tries, side.late), ([False, True, True, False], False))
+
+    def test_a_clash_halfway_is_not_skipped(self):
+        """The reference refuses a request that stops at a clash. Without its unique rules, it can still say what the rows are."""
+        side, _ = self.side()
+        shape = Shape.of(t.parse("create table Shop (n int unique, m int)"))
+        side.db = opened(shape, {"Shop": [{"id": generate.row_id(i), "n": i, "m": i} for i in (1, 2)]})
+        request = tuple(t.parse("update Shop set n = 1 where m = 2; alter table Shop alter column m type decimal(1); update Shop set n = 3 where m = 2"))
+        halfway, whole = (side.so_far(side.start_of(shape, request, end, {}), {}) for end in (1, 3))
+        self.assertEqual((halfway.code, [row["n"] for row in halfway.dump["Shop"]]), (None, [1, 1]))
+        self.assertEqual((whole.code, [row["n"] for row in whole.dump["Shop"]]), (None, [1, 3]))
+        self.assertEqual(side.start_of(shape, request, 3, {}), request)
 
     def test_statements_sent_together_are_one_query(self):
         """So a failure in the middle isn't lost behind the ones after it."""

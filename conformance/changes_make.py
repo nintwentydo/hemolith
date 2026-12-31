@@ -10,7 +10,7 @@ from .reference import structure_text as s
 from .reference import text as t
 from .reference.database import Database
 from .reference.errors import Refused
-from .shape import Shape, join
+from .shape import Shape, is_change, join
 
 # Every kind of change, and whether it looks at the rows that are there. Each has to work at least once and be refused at least
 # once, and one that looks at rows has to be refused because of them.
@@ -165,6 +165,9 @@ class Maker(generate.Maker):
 
     def requested(self):
         """One request, the kinds of its changes, which one got it refused, and the code."""
+        made = self.chance(0.1) and (self.clash_on_the_way() if self.chance(0.8) else self.checks_in_turn())
+        if made:
+            return made
         request, kinds, culprit, code, state = (), (), None, None, None
         start = self.shape, self.rows
         way_out, self.next, self.trouble = None, [], None
@@ -209,6 +212,116 @@ class Maker(generate.Maker):
             self.model = self.shape.tables
             self.known = self.rows_by_table()
         return (request, kinds, culprit, code) if request else self.requested()
+
+    def clash_on_the_way(self):
+        """A request with two rows that clash for a while, at least one new type before that's put right, and maybe another rule. A
+        type that leaves the rows as they are lets the unique rule wait, and any other looks at it straight away. None if nothing
+        suits it."""
+        def gentle(table, word):
+            """Whether a field can get another type that doesn't write its rows again."""
+            kind, details = table.fields[word]
+            return kind == "enum" and word not in table.enums or kind == "row" and len(details) > 1
+
+        def full(table, names):
+            return [row for row in self.rows.get(table.name, ()) if all(row[w] is not None for w in names)]
+
+        def suits(table, names):
+            """Whether the rows would let a table have a new unique rule, and there are some for it to look at."""
+            keys = [json.dumps([row[w] for w in names]) for row in full(table, names)]
+            return 0 < len(set(keys)) == len(keys) and not any(set(names) == set(old) for old in table.uniques)
+        found = [(x, names) for x in self.model.values() for names in x.uniques if full(x, names)]
+        for x in self.model.values():
+            able = [w for w, k in x.fields.items() if k[0] != "json"]
+            found += [(x, names) for w in able if x.fields[w][0] in TYPE_CHANGES for names in ((w,), (w, self.pick(able))) if len(set(names)) == len(names) and suits(x, names)]
+        best = [(x, names) for x, names in found if any(gentle(x, w) for w in names)]
+        if not found:
+            return None
+        table, names = self.pick(best if best and self.chance(0.75) else found)
+        soft, params = [w for w in names if gentle(table, w)], dict(self.params)
+        word = self.pick(soft if soft and self.chance(0.8) else names if self.chance(0.8) else table.fields)
+        change = self.same_values(table, word) if gentle(table, word) and self.chance(0.5) else self.new_type(table, word)
+        self.last, self.stay = (table.name, word), True
+        extra = self.chance(0.3) and self.pick([self.make_add_unique, self.make_add_check])()
+        self.stay = False
+        rule = [self.edit(table, "add unique", names=names)] if names not in table.uniques else []
+        spoil, tidy = self.clash_and_back(table, names, self.pick(full(table, names)), change)
+        found = change and self.whole((*rule, spoil, *filter(None, self.pick([(change, extra), (extra, change)]))), (tidy,))
+        self.params = self.params if found else params
+        return found
+
+    def checks_in_turn(self):
+        """A new type for a field in one table, then a check that another table's rows break, then one that this table's rows break.
+        Which of the two it's about depends on whether the new type asked any checks again. None if there aren't two tables."""
+        tables = [x for x in self.model.values() if self.rows.get(x.name)]
+        if len(tables) < 2:
+            return None
+        table = self.pick([x for x in tables if x.checks] or tables)
+        words = [w for w in table.fields if self.checked(table, w)]
+        change = self.new_type(table, self.pick(words if words and self.chance(0.6) else table.fields))
+
+        def broken(table):
+            for _ in range(8):
+                rule = self.rule(table)
+                new = rule and self.edit(table, "add check", value=rule)
+                if new and self.ask((new,))[0] and self.by_rows:
+                    return new
+        checks = broken(self.pick([x for x in tables if x is not table])), broken(table)
+        return self.whole((change, *checks)) if change and all(checks) else None
+
+    def new_type(self, table, word):
+        """A change of type for one field, or None if the one it picks doesn't suit it."""
+        self.last, self.stay = (table.name, word), True
+        new = getattr(self, "make_" + self.pick(TYPE_CHANGES.get(table.fields[word][0], ("a type to itself",))).replace(" ", "_"))()
+        self.stay = False
+        return new
+
+    def whole(self, statements, tidy=()):
+        """Asks a request in one go, because it wouldn't work part of the way. `tidy` puts its rows right at the end. Gives what
+        `requested` does, or None if it's refused for something besides the rows. Other requests do that."""
+        code, rows, after = self.ask((*statements, *tidy))
+        if code and not self.by_rows:
+            return None
+        request, kinds, shape, culprit = (), [], self.shape, None
+        for i, tree in enumerate(statements):
+            request = is_change(tree) and self.chance(0.5) and join(request, tree) or (*request, tree)
+            if is_change(tree):
+                kinds.append(kind_of(tree, shape))
+                shape = shape.after(tree)
+                if code and not culprit and self.ask((*statements[:i + 1], *tidy))[0] == code:
+                    culprit = kinds[-1]
+        if not code:
+            self.db.state, self.shape, self.model, self.rows = after, shape, shape.tables, rows
+            self.known = self.rows_by_table()
+        return (*request, *tidy), tuple(kinds), culprit, code
+
+    def same_values(self, table, word):
+        """Another type for a field that every row is already right for: more choices at the end, or other tables besides the ones
+        it can point at."""
+        kind, old = table.fields[word]
+        if kind == "enum":
+            new = [*old, *(c for c in ("new", "late") if c not in old and self.chance(0.7))]
+        else:
+            new = self.rng.sample(among := [*old, *(x for x in self.model if x not in old and self.chance(0.5))], len(among))
+        return self.edit(table, "type", name=word, value=self.new_field(word, "enum" if kind == "enum" else "references", tuple((x, 0) for x in new)))
+
+    def clash_and_back(self, table, names, row, change):
+        """Two statements. One makes another row the same as this one as far as a unique rule goes, and the other undoes it."""
+        def about(id):
+            return t.Compare(0, 0, "=", name("id"), lit("text", id))
+        others = [x for x in self.rows[table.name] if x["id"] != row["id"]]
+        if not others or not self.free or self.chance(0.3):
+            id = row_id(self.free.pop()) if self.free else row_id(999)
+            copy = t.Insert(0, 0, table.name, 0, (("id", 0, lit("text", id)), *((w, 0, self.as_saved(table, row, w)) for w in table.fields)))
+            return copy, t.Delete(0, 0, table.name, 0, False, about(id))
+        other = self.pick(others)
+        there = {w: self.as_saved(table, other, w) for w in names}
+        added = [c for c, _ in change.edits[0].value.details if c == "new"] if change and change.edits[0].value.type == "enum" else []
+        if added and change.edits[0].name in names and self.chance(0.6):       # A choice that's only there after the change.
+            there[change.edits[0].name] = lit("text", "new")
+        spoil = t.Update(0, 0, table.name, 0, False, tuple((w, 0, self.as_saved(table, row, w)) for w in names), about(other["id"]))
+        if self.chance(0.2):
+            return spoil, t.Delete(0, 0, table.name, 0, False, about(other["id"]))
+        return spoil, t.Update(0, 0, table.name, 0, False, tuple((w, 0, v) for w, v in there.items()), about(other["id"]))
 
     def easy_to_spoil(self):
         """The table with the most values that a change of structure could take away."""
@@ -362,16 +475,17 @@ class Maker(generate.Maker):
         if len(ends) > 1 and table.fields[ends[0]] == table.fields[ends[1]] and self.chance(0.5):
             row[ends[0]], row[ends[1]] = row[ends[1]], row[ends[0]]
         other = {self.pick([w for w, *_ in others])} if others and self.chance(0.4) else ()
-
-        def value(word, kind):
-            v = row[word]
-            if v is None:
-                return lit("null", None)
-            if kind[0] == "row" and len(kind[1]) == 1:
-                v = {"table": kind[1][0], "id": v}
-            return self.param(json.dumps(v) if kind[0] == "json" else v)
-        return (*(x for x in others if x[0] in other), *((w, 0, value(w, k)) for w, k in table.fields.items()
+        return (*(x for x in others if x[0] in other), *((w, 0, self.as_saved(table, row, w)) for w in table.fields
                   if w not in other and not (w in table.defaults and self.chance(0.6))))
+
+    def as_saved(self, table, row, word):
+        """A row's value for a field, as something a request can say."""
+        v, kind = row[word], table.fields[word]
+        if v is None:
+            return lit("null", None)
+        if kind[0] == "row" and len(kind[1]) == 1:
+            v = {"table": kind[1][0], "id": v}
+        return self.param(json.dumps(v) if kind[0] == "json" else v)
 
     # Parts of a change
 
