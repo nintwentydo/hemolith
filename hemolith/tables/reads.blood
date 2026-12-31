@@ -53,8 +53,9 @@ priv fn end_row(number: u64, start: u64, mut batch: hemolith.run.RowBatch) fails
 /// Pages are mostly copied whole, and each row stays where it lies in its page. So all of a page's rows go in, even if the batch is full by
 /// then. Long rows are different. A page only says where they are, so each one has to be loaded, and that's only done while there's room.
 ///
-/// It looks at every key there is, so a damaged one is an error and never a row that's quietly missing. That's why a batch goes on right after
-/// the last row's key, and not at the next number: a damaged key could lie between the two. The first batch starts at the lowest key there can be.
+/// It looks at every key there is, and one that can't be a row's is an error, never a row that's quietly missing. That's why a batch goes on
+/// right after the last row's key, and not at the next number: a damaged key could lie between the two. The first batch starts at the lowest
+/// key there can be. A key that was changed into another row's number looks right here. Only the full check finds that.
 fn read_scan(m: Here, plan: Plan, mut d: Desk, table: u32, after: Option<u64>, mut batch: hemolith.run.RowBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let t = need_table(plan, table)?
     d.from.clear()
@@ -180,8 +181,9 @@ fn push_target(mut out: Vec<u8>, several: bool, table: u32, number: u64) {
 /// Whether a reference's own field can point at rows of this table.
 fn can_point_at(index: IndexPlan, table: u32) -> bool { if index.parts[0].kind is .Reference(targets) { targets.contains(table) } else { false } }
 
-/// It looks at every key that starts with this target, so a damaged one is an error and never a link that's quietly missing. So a batch goes on
-/// right after the last link's key, like [[read_scan]], and a key that's longer or shorter than a link's isn't believed.
+/// It looks at every key that starts with this target, and one that can't be a link's is an error, never a link that's quietly missing. So a
+/// batch goes on right after the last link's key, like [[read_scan]], and a key that's longer or shorter than a link's isn't believed. A key that
+/// was changed into a link to another row looks right here. Only the full check finds that, because it compares each link with its row.
 fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run.RowAt, after: Option<u64>, mut batch: hemolith.run.NumberBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let i = need_index(plan, index)?
     let _ = need_table(plan, target.table)?

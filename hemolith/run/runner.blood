@@ -315,7 +315,7 @@ priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of
 /// Bytes held by everything that can grow with the number of rows.
 priv fn bytes_held(r: Runner) -> u64 {
     weight(r.short) + weight(r.known_values) + weight(r.keys) + weight(r.out) + r.new_row.len()
-        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.counts.len() * std.mem.size_of<u64>() + r.other_bytes + r.loop_bytes
+        + r.followed.batch.bytes.len() + r.followed.rows.len() * FOLLOWED_EXTRA + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.counts.len() * std.mem.size_of<u64>() + r.other_bytes + r.loop_bytes
         + r.searching.weight
 }
 
@@ -554,6 +554,9 @@ priv struct Followed {
     /// How many bytes to keep for later rows.
     priv most_bytes: u64,
 }
+
+/// What each of these rows takes besides its bytes: its place in the batch, and which row it is.
+priv const FOLLOWED_EXTRA: u64 = ROW_EXTRA + std.mem.size_of<hemolith.value.RowRef>()
 
 priv const PLACES: u64 = 1_024
 /// With this many rows or fewer, it's faster to look at them all.
