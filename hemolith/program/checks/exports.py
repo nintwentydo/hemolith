@@ -268,8 +268,8 @@ def exact(kind, v, is_file):
         assert type(v) is (float if is_file else str) or type(v) is int, f"{v!r} is written the wrong way"
         return float(v)
     if kind.startswith("vector"):
-        assert type(v) is list and len(v) == int(kind[6:]) and all(type(x) in (float, int) for x in v), f"{v!r:.200} is written the wrong way"
-        return tuple(narrow(x) for x in v)
+        assert type(v) is list and len(v) == int(kind[6:]) and all(type(x) in (float if is_file else str, int) for x in v), f"{v!r:.200} is written the wrong way"
+        return tuple(narrow(float(x)) for x in v)
     if kind == "json":
         return json.loads(v) if is_file else v
     if kind == "any":
