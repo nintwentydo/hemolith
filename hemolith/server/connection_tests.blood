@@ -75,6 +75,11 @@ test "what had arrived when the time was up still counts, and nothing after that
         // Three bytes come at a time, and only one or two of the sixth piece had arrived.
         std.test.assert_eq("one byte short", arrive(.Body(17), "xyz", SERVING, 1)?, ("request_too_slow", 6))
         std.test.assert_eq("just enough", arrive(.Body(17), "xyz", SERVING, 2)?, ("whole", 6))
+        // More than one read can take.
+        let piece = "x".repeat(READ_BYTES)
+        for (pieces, want) in [(7u64, "whole"), (8, "request_too_slow")] {
+            std.test.assert_eq("$pieces big pieces", arrive(.Body(pieces * READ_BYTES), piece, SERVING, 2 * READ_BYTES)?, (want.clone(), 7))
+        }
     }
 }
 
