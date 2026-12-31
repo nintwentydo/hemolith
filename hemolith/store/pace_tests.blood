@@ -302,6 +302,33 @@ test "pace: a delete that asks for a moment at a time still gets through, on a f
     }
 }
 
+test "pace: a write that never wants to wait still gets through, with nobody to tidy up" {
+    // With a billionth of a second it's the same: hardly any of that would count.
+    for wait in [0u64, 1] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let keeper = db.open_session()?
+            defer keeper.close()
+            // Somebody promises to look after it, and then never does.
+            keeper.upkeep()?
+            save(keeper, 1, "x", "x".repeat(150_000))?
+            let tries: u64 = 0
+            while tries < 400 {
+                let s = db.open_session()?
+                defer s.close()
+                if save_within(s, "x", "", std.time.nanos(wait), .Frees)? { break }
+                tries += 1
+            }
+            let _ = dbg("with $wait ns, got in after $tries tries, ${db.stats()}")
+            // All of them together waited for the whole second.
+            assert tries >= 199 && tries < 400
+            assert value_of(keeper, 1, "x")? == .None
+        }
+    }
+}
+
 test "pace: only a tidy-up that ends well starts the second again" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         create("/db", small())?
