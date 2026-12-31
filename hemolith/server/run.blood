@@ -177,7 +177,7 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
 }
 
 priv fn out_of_time() -> hemolith.wire.Error {
-    hemolith.wire.Error.new(.Limit, "out_of_time", "This request ran out of time and changed nothing. Set time_limit_ms to give it longer.")
+    hemolith.wire.Error.new(.Limit, "out_of_time", "This try ran out of time and changed nothing. Set time_limit_ms to give it longer.")
 }
 
 /// What the log says about a request that did all its work, and whose client had gone before it had the whole answer.

@@ -140,7 +140,7 @@ priv struct Ready { priv work: Work, priv keep: bool }
 
 priv fn refuse(status: u16, kind: hemolith.wire.Error.Kind, code: str, message: str) -> Stopped { .Refused(refusal(status, kind, code, message)) }
 
-priv fn server_stopping() -> hemolith.wire.Error { hemolith.wire.Error.new(.Busy, "stopping", "The server is stopping. This request changed nothing.") }
+priv fn server_stopping() -> hemolith.wire.Error { hemolith.wire.Error.new(.Busy, "stopping", "The server is stopping. This try changed nothing.") }
 
 /// What to do with a request that has passed every check.
 priv enum Next { Health, Run(Ready), Manage(ReadyToManage) }
@@ -162,7 +162,8 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     let (path, name, password) = match move asked {
         .Health { with_body } => {
             c.rx.consume(end)
-            whole = head.keep_alive && !with_body
+            // Someone who always has the next one ready never waits for one, and only the wait ends by itself when it's time to have logged in.
+            whole = head.keep_alive && !with_body && std.sys.Clock.now() < c.login_by
             return .Health
         },
         .Work { path, name, password } => (path, name, password),
