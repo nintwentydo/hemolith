@@ -637,6 +637,145 @@ def still_sending(server, ann):
     reads_why(s)
 
 
+# A body that no pair of sockets can hold, so a client that sends all of it relies on the server to take it.
+WHOLE_BODY = 12 * MB
+
+
+def early_refusals(ann):
+    """Every way to be refused before the body has all arrived: what, the code, what the client sends first, how long it
+    waits then, and what it sends after that."""
+    def head(*extra, login=ann, size=WHOLE_BODY, **more):
+        return post(login, b"", b"Content-Length: %d" % size, *extra, length=False, **more)
+
+    def chunked(*extra):
+        return post(ann, b"", b"Transfer-Encoding: chunked", *extra, length=False)
+
+    line = lambda text: head(line=text)
+    body = b"x" * WHOLE_BODY
+    chunks = in_chunks(body, MB)
+    return [
+        ("a broken request line", "bad_http", line(b"POST /query HTTP/1.x"), 0, body),
+        ("HTTP/1.0", "http_version", line(b"POST /query HTTP/1.0"), 0, body),
+        ("a head that's too big", "head_too_big", head(b"X-A: " + b"a" * 17_000), 0, body),
+        ("a head that's too slow", "head_too_slow", head()[:-2], 2.2, b"\r\n" + body),
+        ("an unknown Expect", "bad_expectation", head(b"Expect: a-miracle"), 0, body),
+        ("an unknown method", "not_supported", line(b"BREW /query HTTP/1.1"), 0, body),
+        ("a bad name for the request", "bad_request_id", head(b"Hemolith-Request: a b"), 0, body),
+        ("a header twice", "repeated_header", head(b"Authorization: " + ann), 0, body),
+        ("another host", "unknown_host", head(host=b"evil.example"), 0, body),
+        ("a whole address", "bad_target", line(b"POST http://localhost/query HTTP/1.1"), 0, body),
+        ("a page's Origin", "web_page", head(b"Origin: https://example.com"), 0, body),
+        ("another path", "unknown_path", line(b"POST /admin HTTP/1.1"), 0, body),
+        ("PUT", "wrong_method", line(b"PUT /query HTTP/1.1"), 0, body),
+        ("a form", "wrong_content_type", head(kind=b"application/x-www-form-urlencoded"), 0, body),
+        ("a body in gzip", "compressed_body", head(b"Content-Encoding: gzip"), 0, body),
+        ("no login", "not_logged_in", head(login=None), 0, body),
+        ("a login that isn't base64", "bad_login_header", head(login=b"Basic !!!!"), 0, body),
+        ("a bare % in the name", "bad_login_name", head(login=b"Basic MTAwJTpwYXNz"), 0, body),
+        ("a password of 2 KB", "password_too_long", head(login=basic("ann", "x" * 2048).encode()), 0, body),
+        ("the wrong password", "bad_login", head(login=basic("ann", "wrong").encode()), 0, body),
+        ("a body that's too big", "body_too_big", head(size=WHOLE_BODY + 5 * MB), 0, body + b"x" * 5 * MB),
+        ("chunks that are too big together", "body_too_big", chunked() + in_chunks(b"x" * 16 * MB, MB)[:-5], 0, chunks),
+        ("broken chunks", "bad_chunks", chunked() + chunks[:MB + 9], 0, b"zz\r\n" + chunks),
+        ("a chunk size that never ends", "bad_chunks", chunked(), 0, b"1;" + body),
+        ("a body that's too slow", "request_too_slow", head() + body[:MB], 3.2, body[MB:]),
+        # Not a refusal, but the answer is ready before the body as well.
+        ("health with a body", "ok", line(b"GET /health HTTP/1.1"), 0, body),
+    ]
+
+
+def sends_it_all_first(s, first, pause, rest, slowly):
+    """A client that reads nothing until it has sent its whole request, or can't any more. Gives back whether it could,
+    the code in its answer if it got a whole one, how the connection was then, and the seconds since `pause` was over."""
+    s.settimeout(8)
+    started, sent, got, code, end = time.monotonic(), True, b"", None, "open"
+    try:
+        s.sendall(first)
+        time.sleep(pause)
+        started = time.monotonic()
+        # Slowly would take over 9 seconds.
+        for piece in (rest[i:i + 65536] for i in range(0, len(rest), 65536)) if slowly else (rest,):
+            s.sendall(piece)
+            time.sleep(0.05 if slowly else 0)
+    except (BrokenPipeError, ConnectionResetError):
+        sent = False
+    except socket.timeout:
+        return False, None, "stuck while sending", took_since(started)
+    while code is None and end == "open":
+        try:
+            piece = s.recv(65536)
+            got += piece
+            end = "open" if piece else "closed"
+            ((_, _, body),) = answers_in(got)
+            code = code_of(body)
+        except socket.timeout:
+            end = "silent"
+        except ConnectionResetError:
+            end = "reset"
+        except (Wrong, ValueError, KeyError):
+            pass  # nothing yet, or half an answer
+    s.close()
+    return sent, code, end, took_since(started)
+
+
+def refused_before_the_end(server, ann):
+    """However a request is refused before all of it has arrived, a client that sends everything before it reads anything
+    can still read why. If it sends slowly, it's cut off within 4 seconds and can read it then."""
+    kinds = early_refusals(ann)
+    # A new refusal in the code has to be tried here as well, unless it only comes once the whole body is there.
+    later = {"time_limit_too_long", "client_left", "too_busy", "structure_busy", "memory_busy", "answers_busy", "answer_too_big"}
+    tried = {code for _, code, *_ in kinds} | {"too_many_connections", "too_many_bodies", "stopping"}
+    code = "".join((Path(__file__).parents[1] / f"{name}.blood").read_text() for name in ("connection", "head", "room"))
+    new = set(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', code)) - later - tried
+    expect(not new, f"nobody has tried a client that sends everything first with {new}")
+
+    body, jobs = b"x" * WHOLE_BODY, []
+
+    def add(what, want, port, first, pause, rest, before=b""):
+        for slowly in (False, True):
+            s = connect(port)
+            s.sendall(before)
+            jobs.append((what, want, slowly, lambda s=s, slowly=slowly: sends_it_all_first(s, first, pause, rest, slowly)))
+
+    # There's room for one of these bodies at a time, or for many.
+    sizes = {"max_body_bytes": 16 * MB, "max_bodies_bytes": 60 * MB, "idle_time_ms": 60_000, "head_time_ms": 60_000, "request_time_ms": 60_000}
+    with Server(server.program, connections=1) as full, Server(server.program, **sizes) as no_room, Server(server.program, **{**sizes, "max_bodies_bytes": 1024 * MB}) as stopping:
+        head = {s: post(basic("ann", s.passwords["ann"]).encode(), b"", b"Content-Length: %d" % WHOLE_BODY, length=False) for s in (full, no_room, stopping)}
+        first, holds = full.client(), connect(no_room.port)
+        first.value("who")
+        holds.sendall(head[no_room])
+        wait_until_held(no_room, "bodies")
+        # These are open before the server is told to stop, and go on a second later. By then it has seen that.
+        for what, want, before, rest in [("stopping with half a head", "stopping", head[stopping][:60], head[stopping][60:] + body),
+                                         ("stopping with half a body", "stopping", head[stopping] + body[:MB], body[MB:]),
+                                         ("stopping before anything was sent", None, b"", head[stopping] + body)]:
+            add(what, want, stopping.port, b"", 1, rest, before)
+        wait_until_held(stopping, "bodies")
+        for kind in kinds:
+            add(kind[0], kind[1], server.port, *kind[2:])
+        add("no room for the body", "too_many_bodies", no_room.port, head[no_room], 0, body)
+        stopping.process.send_signal(signal.SIGTERM)
+        add("too many connections", "too_many_connections", full.port, head[full], 0, body)
+        results = side_by_side([job for *_, job in jobs], len(jobs))
+        first.close()
+        holds.close()
+
+    wrong = []
+    for (what, want, slowly, _), (sent, code, end, took) in zip(jobs, results, strict=True):
+        # Without an answer, it has to hear while it's still sending. Many clients only read an answer if they could
+        # send everything, so one that's quick has to be able to do that.
+        right = not sent if want is None else sent or slowly
+        if code != want or not right:
+            wrong.append(f"{what}, {'slowly' if slowly else 'at once'}: {'sent it all' if sent else 'cut off'}, then {code}, {end}, after {took:.1f} s")
+    expect(not wrong, "\n         ".join(wrong))
+    in_time(max(took for *_, took in results) < 4, f"the last one took {max(took for *_, took in results):.1f} s")
+    for slowly in (False, True):
+        ends = [(what, sent, code, took) for (what, _, how, _), (sent, code, _, took) in zip(jobs, results) if how == slowly]
+        print(f"      Sent {'slowly' if slowly else 'at once'}: {sum(code is not None for _, _, code, _ in ends)} of {len(ends)} could read the answer, "
+              f"{sum(sent for _, sent, *_ in ends)} of them after sending everything, and it took up to {max(took for *_, took in ends):.1f} s. "
+              f"Only an error: {', '.join(what for what, _, code, _ in ends if code is None)}")
+
+
 def expect_continue(server, ann):
     s = connect(server.port)
     s.sendall(post(ann, b"", b"Expect: 100-continue", b"Content-Length: %d" % len(GOOD_BODY), length=False))
@@ -2727,6 +2866,7 @@ SLOW_ATTACKS = [
     ("a big body before a login", login_before_body, {}, 0),
     ("a refusal to someone still sending", refusal_reaches_a_sender, {}, 0),
     ("still sending when the server closes", still_sending, {}, 0),
+    ("refused before the body has arrived", refused_before_the_end, {"max_body_bytes": 16 * MB, "max_bodies_bytes": 1024 * MB, "idle_time_ms": 60_000}, 0),
     ("asking before sending the body", expect_continue, {}, 0),
     ("600 connections, opened and dropped", dropped, {}, 0),
     ("half a request, then a reset", half_then_reset, {}, 0),
