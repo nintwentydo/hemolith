@@ -92,6 +92,12 @@ priv fn write_in_place(path: str, at: u64, byte: u8) needs { std.sys.Fs } fails 
     let _ = done?
 }
 
+test "check: damage in what's left of a dropped table is said to be there" {
+    assert describe(hemolith.pages.Problem { page: 8, tree: .Some(hemolith.pages.DROPPED), what: .UsedTwice }) == "The data file: in what's left of a dropped table or index, page 8: it's used in two places"
+    assert describe(hemolith.pages.Problem { page: 8, tree: .Some(hemolith.pages.DROPPED - 1), what: .UsedTwice }) == "The data file: tree 9223372036854775807, page 8: it's used in two places"
+    assert describe(hemolith.pages.Problem { page: 8, tree: .None, what: .OnlyInMap }) == "The data file: page 8: the space map says it's in use, but nothing uses it"
+}
+
 test "check: damage in the server's own file is found while the server has it open" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let e = new_server("/server")?

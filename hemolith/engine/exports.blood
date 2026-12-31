@@ -141,7 +141,11 @@ fn Own.find_problems(o: Own) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     [describe(p) for p in found]
 }
 
-priv fn describe(p: hemolith.pages.Problem) -> str { "The data file: $p" }
+/// What's left of a dropped table has a number that nobody knows it by.
+priv fn describe(p: hemolith.pages.Problem) -> str {
+    if p.tree is .Some(tree) && tree >= hemolith.pages.DROPPED { return "The data file: in what's left of a dropped table or index, page ${p.page}: ${p.what}" }
+    "The data file: $p"
+}
 
 priv fn check_opened(o: Opened, name: str) -> Checked needs { std.sys.Fs } {
     let checked = Checked { name: name.clone(), tables: 0, problems: [] }
