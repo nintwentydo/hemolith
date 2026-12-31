@@ -1,6 +1,6 @@
 # A backup, from start to end
 
-Only for the check. The commands that copy are the ones in `docs/server.md`, and `facts.py` compares the two. One of the databases is in another folder, behind a link, as if it was on another disk. The originals are gone before anything is read from the copy.
+Only for the check. The commands that copy are the ones in `docs/server.md`, and `facts.py` compares the two. One of the databases is in another folder, behind a link, as if it was on another disk. The originals are gone before a server starts on the copy.
 
 ```sh
 cd "$(mktemp -d)" &&
@@ -30,7 +30,7 @@ wait $!
 
 ```sh
 cp -aL data copy &&
-find copy -exec sync {} + &&
+find copy -exec sync {} + && sync . &&
 hemolith databases copy
 ```
 
