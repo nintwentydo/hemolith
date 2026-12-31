@@ -1,0 +1,139 @@
+// Requests typed one after another. Nothing that's typed is saved anywhere.
+namespace hemolith.cli
+
+priv const HELP: str = "End a request with ; at the end of a line. It can take several lines. All of it happens, or none does.\n\nOn a line of its own:\n  help   shows this\n  again  sends the last write that may have happened again, to find out. It still only happens once.\n  \\c     forgets the request you're typing\n  exit   leaves, and so does Ctrl-D"
+
+/// The last write that may or may not have happened. `again` is only ever about this one.
+priv enum Unclear {
+    /// Every write so far had a clear ending.
+    Never,
+    Open(Unsettled),
+    /// `again` found out what became of it. Earlier ones may still be unclear.
+    Settled,
+}
+
+priv struct Unsettled { priv query: str, priv lost: Lost }
+
+priv fn run_shell(o: ShellOptions) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
+    let limit = read_time_limit(o.connection)?
+    let db = connect(o.connection)?
+    defer hemolith.client.Client.close(move db)
+    let typing = std.sys.Stdio.is_tty(0)
+    let name = escaped(o.connection.database ?? "")
+    if typing { std.sys.Stdio.eprintln("Type help for help. End a request with ; and leave with exit.") }
+    let input = Input { held: std.bytes.Bytes.new() }
+    let unclear: Unclear = .Never
+    let request = ""
+    let worst = WORKED
+    let broken = false
+    loop {
+        // What's here is never only spaces and comments.
+        if typing { ask_for_more(name, if request.is_empty() { .Empty } else { hemolith.client.progress(request) }) }
+        // Requests may have been sent by now, so this can't end as if none had.
+        let line = next_line(mut input) catch { e => { say(e.text); worst = worse(worst, WRONG_USAGE); broken = true; break } }
+        let .Some(line) = line else { break }
+        let word = line.trim()
+        if request.is_empty() {
+            if word == "exit" || word == "quit" { return if typing { WORKED } else { worst } }
+            if word == "help" { std.sys.Stdio.eprintln(HELP); continue }
+            if word == "again" {
+                let .Some(u) = find_unclear(unclear) else { continue }
+                let ask = hemolith.client.Ask { query: u.query, write_id: .Some(u.lost.id), time_limit_ms: .Some(limit) }
+                let code = send_typed(db, ask, o.connection, mut unclear)
+                worst = worse(worst, code)
+                continue
+            }
+            // There's nothing to forget.
+            if word == "\\c" { continue }
+            if hemolith.client.progress(line) is .Empty { continue }
+        } else if word == "\\c" && !(hemolith.client.progress(request) is .InQuotes) {
+            request = ""
+            continue
+        }
+        if !request.is_empty() { request.push("\n") }
+        request.push(line)
+        // Only a line with a `;` in it can be the last one.
+        if !line.contains(";") || !(hemolith.client.progress(request) is .Ended) { continue }
+        let code = send_typed(db, hemolith.client.Ask { query: request, time_limit_ms: .Some(limit) }, o.connection, mut unclear)
+        worst = worse(worst, code)
+        request = ""
+    }
+    if typing && !broken { std.sys.Stdio.eprintln("") }
+    if !request.is_empty() {
+        say("The last request has no ; at its end, so it wasn't sent.")
+        worst = worse(worst, WRONG_USAGE)
+    }
+    if typing && !broken { WORKED } else { worst }
+}
+
+/// Sends a request. If nobody knows how it ended, `again` can ask.
+priv fn send_typed(db: hemolith.client.Client, ask: hemolith.client.Ask, o: Connection, mut unclear: Unclear) -> u8
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+    let query = ask.query.clone()
+    let was_again = ask.write_id.is_some()
+    let lost: Option<Lost> = .None
+    let code = send(db, ask, false, o, .Shell, mut lost)
+    if lost is .Some(lost) { unclear = .Open(Unsettled { query, lost }) } else if was_again { unclear = .Settled }
+    code
+}
+
+/// The write that `again` should send, or `.None` if there isn't one. It says which one it is, because there
+/// may have been others, and the answer doesn't show that.
+priv fn find_unclear(unclear: Unclear) -> Option<Unsettled> needs { std.sys.Stdio } {
+    let u = match unclear {
+        .Never => { say("There's nothing to ask about, because every write so far has a clear ending."); return .None },
+        .Settled => { say("There's nothing to ask about, because the last write that was unclear is settled now. For an earlier one, use hemolith-cli run with --write-id and its ID."); return .None },
+        .Open(u) => u,
+    }
+    let start = if u.lost.can_ask { "Sending the last unclear write again, to find out what became of it." }
+        else { "The last unclear write can't be asked about, so nothing was sent. The server would only say the same again. Look at the data to see whether it happened." }
+    say_lines([start, "Write ID: ${u.lost.id.text()}", "Request: ${shortened(u.query, 300)}"])
+    if u.lost.can_ask { .Some(Unsettled { query: u.query.clone(), lost: u.lost }) } else { .None }
+}
+
+/// `text`, or its first `most` characters if it's longer.
+priv fn shortened(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == most { return "$out…" }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// The exit code that matters most when there are several. Not knowing is the worst.
+priv fn worse(a: u8, b: u8) -> u8 {
+    for code in [UNKNOWN, WORKED_UNSEEN, NO_ANSWER, REFUSED, WRONG_USAGE] { if a == code || b == code { return code } }
+    WORKED
+}
+
+/// The prompts go to standard error, so that they're not in an answer that's saved to a file.
+priv fn ask_for_more(database: str, so_far: hemolith.client.Progress) needs { std.sys.Stdio } {
+    let end = match so_far { .Empty => "> ", .InQuotes => "'> ", .GoingOn | .Ended => "-> " }
+    std.sys.Stdio.write_err_bytes("$database$end") ?? ()
+}
+
+priv struct Input { priv held: std.bytes.Bytes, priv looked: u64 = 0, priv ended: bool = false }
+
+/// The next line without its ending, or `.None` after the last.
+priv fn next_line(mut input: Input) -> Option<str> needs { std.sys.Stdio } fails { Usage } {
+    loop {
+        let bytes = input.held.view_of()
+        let at = input.looked
+        while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+        let found = at < bytes.len()
+        if found || (input.ended && at > 0) {
+            let line = bytes[0..at].to_str() catch { _ => fail usage("A line isn't valid UTF-8, so the rest wasn't read.") }
+            input.held.consume(if found { at + 1 } else { at })
+            input.looked = 0
+            return .Some(line)
+        }
+        if input.ended { return .None }
+        input.looked = at
+        let n = std.sys.Stdio.read_in_max(mut input.held, 65_536) catch { e => fail usage("Standard input can't be read: ${e.kind.message()}.") }
+        if n == 0 { input.ended = true }
+    }
+}

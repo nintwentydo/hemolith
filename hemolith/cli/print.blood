@@ -1,0 +1,145 @@
+// An answer on its way out, in any format. Rows leave as they come, so an answer of any size works.
+//
+// Whatever marks the end of an answer is only written by `finish`: `(3 rows)` for a table, and
+// `"complete":true` for JSON. CSV has no such mark, so for that there's only the exit code.
+namespace hemolith.cli
+
+/// How much to gather before writing it out.
+priv const OUT_BYTES: u64 = 65_536
+
+priv struct Printer {
+    priv format: Format,
+    /// Whether standard output is a terminal, which could act on what's in a value.
+    priv to_terminal: bool,
+    priv is_write: bool,
+    /// Whether a reader that's gone may end the program. It may not after a write, which has already happened,
+    /// or in the shell, where one may have. That has to be said first.
+    priv may_be_ended: bool,
+    priv out: std.bytes.Bytes,
+    /// For JSON.
+    priv json: hemolith.wire.AnswerWriter,
+    /// For the others: what writes the values of each column.
+    priv cells: Vec<hemolith.wire.AnswerWriter> = [],
+    /// For a table.
+    priv table: Table,
+    priv begun: bool = false,
+    priv rows: u64 = 0,
+    /// Whether anything has been written out.
+    priv shown: bool = false,
+    /// Why something couldn't be.
+    priv trouble: Option<str> = .None,
+}
+
+priv fn new_printer(format: Format, is_write: bool, source: Source) -> Printer needs { std.sys.Stdio } {
+    Printer {
+        format, is_write, may_be_ended: !is_write && source is .Command, to_terminal: std.sys.Stdio.is_tty(1), out: std.bytes.Bytes.new(),
+        json: hemolith.wire.AnswerWriter.new(), table: new_table(),
+    }
+}
+
+priv fn begin(mut p: Printer, columns: [hemolith.wire.Column]) fails { hemolith.wire.Error } {
+    if p.begun { return }
+    p.begun = true
+    if !(p.format is .Json) { for column in columns { p.cells.push(cell_writer(column.kind)?) } }
+    match p.format {
+        .Table => set_columns(mut p.table, columns),
+        .Json => p.json.columns(columns)?,
+        .Csv => {
+            for i in 0..columns.len() {
+                if i > 0 { p.out.push_byte(',') }
+                push_field(mut p.out, .Some(columns[i].name.clone()), p.to_terminal)
+            }
+            p.out.push_str("\r\n")
+        },
+    }
+}
+
+/// Adds one row. It's `.Stop` once there's no use in going on.
+priv fn add_row(mut p: Printer, columns: [hemolith.wire.Column], cells: [hemolith.wire.Cell]) -> hemolith.client.Next needs { std.sys.Stdio } {
+    let added = try push_one(mut p, columns, cells)
+    if added is .Err(e) { p.trouble = .Some(e.message.clone()) }
+    p.rows += 1
+    if p.out.len() >= OUT_BYTES { flush(mut p) }
+    if p.trouble is .Some(_) { .Stop } else { .GoOn }
+}
+
+priv fn push_one(mut p: Printer, columns: [hemolith.wire.Column], cells: [hemolith.wire.Cell]) fails { hemolith.wire.Error } {
+    begin(mut p, columns)?
+    match p.format {
+        .Json => {
+            hemolith.client.write_row(mut p.json, columns, cells)?
+            take_json(mut p)
+        },
+        .Csv => {
+            for i in 0..std.num.min(p.cells.len(), cells.len()) {
+                if i > 0 { p.out.push_byte(',') }
+                push_field(mut p.out, cell_text(mut p.cells[i], columns[i].kind, cells[i])?, p.to_terminal)
+            }
+            p.out.push_str("\r\n")
+        },
+        .Table => {
+            let texts: Vec<str> = []
+            for i in 0..std.num.min(p.cells.len(), cells.len()) { texts.push(escaped(cell_text(mut p.cells[i], columns[i].kind, cells[i])? ?? "null")) }
+            push_row(mut p.table, mut p.out, move texts)
+        },
+    }
+}
+
+priv fn take_json(mut p: Printer) {
+    p.out.push_str(escaped_json(p.json.ready()))
+    p.json.clear_ready()
+}
+
+/// Writes the end of a whole answer. `columns` is `.None` if the request ended in a change.
+priv fn finish(mut p: Printer, columns: Option<[hemolith.wire.Column]>, changed: u64) needs { std.sys.Stdio } {
+    let ended = try push_end(mut p, columns, changed)
+    if ended is .Err(e) { p.trouble = .Some(e.message.clone()) }
+    flush(mut p)
+    // The answer's own rows are all that a CSV file should hold.
+    if p.format is .Csv && p.is_write {
+        let wrote = try std.sys.Stdio.write_err_bytes_no_sigpipe("${one_message(["${rows(changed)} changed."])}\n")
+        if wrote is .Err(e) && p.trouble.is_none() { p.trouble = .Some(e.kind.message()) }
+    }
+}
+
+priv fn push_end(mut p: Printer, columns: Option<[hemolith.wire.Column]>, changed: u64) fails { hemolith.wire.Error } {
+    if columns is .Some(names) { begin(mut p, names)? }
+    match p.format {
+        .Json => {
+            p.json.changed(changed)
+            p.json.finish()?
+            take_json(mut p)
+            p.out.push_str("\n")
+        },
+        .Csv => (),
+        .Table => {
+            if p.begun {
+                lay_out(mut p.table, mut p.out)
+                p.out.push_str("(${rows(p.rows)})\n")
+            }
+            if p.is_write { p.out.push_str("${rows(changed)} changed.\n") }
+        },
+    }
+}
+
+/// Writes out what's been gathered. A reader that has gone, as with `head`, ends a read there and then, the
+/// way it does for any other program.
+priv fn flush(mut p: Printer) needs { std.sys.Stdio } {
+    if p.trouble is .Some(_) || p.out.is_empty() { return }
+    let wrote = if p.may_be_ended { try std.sys.Stdio.write_out(p.out.view_of()) } else { try std.sys.Stdio.write_out_no_sigpipe(p.out.view_of()) }
+    if wrote is .Err(e) { p.trouble = .Some(e.kind.message()) } else { p.shown = true }
+    p.out.clear()
+}
+
+/// One field of a CSV file, as RFC 4180 has it. A missing value is empty, and empty text is `""`, so they can
+/// be told apart.
+priv fn push_field(mut out: std.bytes.Bytes, text: Option<str>, to_terminal: bool) {
+    let .Some(given) = text else { return }
+    let shown = if to_terminal { escaped(given) } else { given }
+    let plain = !shown.is_empty() && !shown.contains("\"") && !shown.contains(",") && !shown.contains("\n") && !shown.contains("\r")
+        && !shown.starts_with(" ") && !shown.ends_with(" ")
+    if plain { out.push_str(shown); return }
+    out.push_str("\"")
+    out.push_str(shown.replace("\"", "\"\""))
+    out.push_str("\"")
+}
