@@ -36,6 +36,7 @@ BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blo
 BLOOD_SOCKET, BLOOD_LINE = ("blood", "hemolith/server/socket_tests.blood"), ("blood", "hemolith/server/log_line_tests.blood")
 BLOOD_REPLY, BLOOD_SCAN = ("blood", "hemolith/server/reply_tests.blood"), ("blood", "hemolith/wire/scan_tests.blood")
 BLOOD_STUCK = ("blood", "hemolith/server/stuck_tests.blood")
+BLOOD_CONNECTION = ("blood", "hemolith/server/connection_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
 BLOOD_TURNS, BLOOD_LOG = ("blood", "hemolith/server/turns_tests.blood"), ("blood", "hemolith/server/log_tests.blood")
 
@@ -64,9 +65,23 @@ MISTAKES = [
     ("a client can take as long as it likes", S + "socket.blood",
      "if now >= until { return .Late }", "if now >= until && false { return .Late }", attack("a body that never comes")),
     ("each byte gets its own time limit", S + "connection.blood",
-     "match receive(fd, mut c, until, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
-     "match receive(fd, mut c, std.sys.Clock.now() + s.head_time_ms * MS, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
+     "match receive_more(fd, mut c, until, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
+     "match receive_more(fd, mut c, std.sys.Clock.now() + s.head_time_ms * MS, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
      attack("a head at one byte a time")),
+    ("a client that never makes a pause can take as long as it likes", S + "connection.blood",
+     "match receive_more(fd, mut c, until, shared) {\n        .More", "match receive(fd, mut c, until, FINISHING, shared) {\n        .More", attack("a body with never a gap")),
+    ("a client that never makes a pause holds up stopping", S + "connection.blood",
+     "match receive_more(fd, mut c, until, shared) {\n        .More", "match receive(fd, mut c, until, FINISHING, shared) {\n        .More", attack("stopping while more of a body comes")),
+    ("nobody looks at the time if more of a request is there", S + "socket.blood",
+     "    if std.sys.Clock.now() >= until { return .Late }\n", "", BLOOD_CONNECTION),
+    ("nobody looks at stopping if more of a request is there", S + "socket.blood",
+     "    if phase(shared) >= FINISHING { return .Stopping }\n", "", BLOOD_CONNECTION),
+    ("a head can take as long as it likes if more of it is there", S + "connection.blood",
+     "match receive_more(fd, mut c, until, shared) {\n            .More", "match receive(fd, mut c, until, FINISHING, shared) {\n            .More", BLOOD_CONNECTION),
+    ("a request that's whole is refused if its time is up by then", S + "socket.blood",
+     "{ return .Late }\n    receive(fd, mut c, until, FINISHING, shared)\n", "{ return .Late }\n    let got = receive(fd, mut c, until, FINISHING, shared)\n    if std.sys.Clock.now() >= until { .Late } else { got }\n", BLOOD_CONNECTION),
+    ("a request that's there when the server begins to stop gets no answer", S + "socket.blood",
+     "{ return .Closed }\n    receive(fd, mut c, until, FINISHING, shared)\n", "{ return .Closed }\n    receive_more(fd, mut c, until, shared)\n", BLOOD_CONNECTION),
     ("there are fewer threads than connections", S + "server.blood",
      ("for number in 0..settings.connections { tasks", "wait_for_threads(shared, settings.connections + OTHER_THREADS)"),
      ("for number in 0..32 { tasks", "wait_for_threads(shared, 32 + OTHER_THREADS)"), attack("busy processors")),

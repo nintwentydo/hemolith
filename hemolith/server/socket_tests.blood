@@ -58,18 +58,8 @@ test "a connection that has had an answer waits before it reads, and any other o
     }
 }
 
-/// For requests that need no login. Nothing here is ever asked.
-priv layer Nobody: Database {
-    fn has_admin() -> bool { true }
-    fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } { fail .BadLogin }
-    fn allowed(by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> { .None }
-    fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { fail server_stopping() }
-    fn upkeep() fails { UpkeepError } { }
-    fn is_whole() -> bool { true }
-}
-
 test "a request waits before it reads if the connection has had an answer, and only then" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Fixed, Nobody, Saves } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Fixed, NoLogins, Saves } {
         let waits = std.sync.Shared.new(std.sync.Atomic.new(0u64))
         defer std.sync.Shared.release(move waits)
         let listener = std.sys.Net.listen(check_settings(Settings {})?.with_port(0), std.sys.ListenOptions { backlog: 1 })?
