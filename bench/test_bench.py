@@ -634,6 +634,41 @@ class Failures(unittest.TestCase):
         b.load()
         self.assertEqual((loaded, asked), (["a"], ["a"] * 3))
 
+    def test_a_whole_run_has_its_folder_to_itself(self):
+        one = bench.claim(self.dir, False)
+        two = bench.claim(self.dir, False)  # separate steps can go side by side
+        self.assertRaises(SystemExit, bench.claim, self.dir, True)
+        one.close()
+        two.close()
+        whole = bench.claim(self.dir, True)
+        self.assertRaises(SystemExit, bench.claim, self.dir, False)
+        self.assertRaises(SystemExit, bench.claim, self.dir, True)
+        whole.close()
+        bench.claim(self.dir, True).close()
+
+    def test_a_container_that_another_run_is_using_is_left_alone(self):
+        b, removed = self.bench(port_shift=0), []
+        db = b.spec["databases"][0]
+        other = subprocess.Popen([sys.executable, "-c", "input()", "bench.py"], stdin=subprocess.PIPE)
+        for name, new in (("remove_containers", lambda *names: removed.extend(names)), ("run", lambda *a, **k: None)):
+            patch = unittest.mock.patch.object(bench, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+        while b"bench.py" not in open(f"/proc/{other.pid}/cmdline", "rb").read():
+            pass
+        with unittest.mock.patch.object(bench, "capture", lambda *a, **k: f"{other.pid}.\n"):
+            with self.assertRaises(bench.Trouble):
+                b.stop(db)
+            self.assertEqual(removed, [])
+            other.communicate(b"\n")
+            b.stop(db)  # that run was cut off, and left it behind
+        self.assertEqual(removed, [b.container(db)])
+        for whose in (".\n", f"{os.getpid()}.\n"):  # one with no label, and one of our own
+            removed.clear()
+            with unittest.mock.patch.object(bench, "capture", lambda *a, **k: whose), unittest.mock.patch.object(bench, "text_of", lambda path: "bench.py"):
+                b.stop(db)
+            self.assertEqual(removed, [b.container(db)])
+
     def runs(self, b, fails):
         """Stand in for the servers. `fails` says which (database, workload) fail, and how."""
         tried = []

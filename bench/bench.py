@@ -377,7 +377,10 @@ class Bench:
 
     def stop(self, db):
         name = self.container(db)
-        if capture(["docker", "ps", "-aq", "--filter", f"name=^{name}$"]).strip():
+        whose = capture(["docker", "ps", "-a", "--filter", f"name=^{name}$", "--format", '{{.Label "baselines.run"}}.']).strip()
+        if whose:
+            if still_going(whose.rstrip(".")):
+                raise Trouble("wasn't tried", f"another run is using {name}. Use another --port-shift")
             run(["docker", "stop", name], stdout=subprocess.DEVNULL, check=False)
             remove_containers(name)
 
@@ -1315,6 +1318,27 @@ def clean_up():
         remove_containers(*left)
 
 
+def still_going(process):
+    """Is that number another run of ours, and not one that was cut off and left its container behind?"""
+    if not process.isdigit() or int(process) == os.getpid():
+        return False
+    with contextlib.suppress(OSError):  # it has ended
+        command = text_of(f"/proc/{process}/cmdline")
+        return "bench.py" in command or "trouble.py" in command
+    return False
+
+
+def claim(work, alone):
+    """A whole run needs its folder to itself, or two would remove each other's data. Returns the claim, which lasts as long as it's kept open."""
+    f = open(os.path.join(work, "in-use"), "a")
+    try:
+        fcntl.flock(f, (fcntl.LOCK_EX if alone else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        raise SystemExit(f"NOT STARTED: another run is using {work}. Wait until it's done, or give this one its own --work") from None
+    return f
+
+
 def remove_containers(*names):
     """Their volumes go too. Some images ask for one that we never use, and it would be left behind, empty."""
     run(["docker", "rm", "-f", "-v", *names], stdout=subprocess.DEVNULL, check=False)
@@ -2219,6 +2243,7 @@ def main():
     os.environ["PORT_SHIFT"] = str(a.port_shift)  # for the driver
     os.makedirs(a.work, exist_ok=True)
     atexit.register(clean_up)
+    claimed = None if a.step == "report" else claim(a.work, a.step == "all")  # noqa: F841, it's let go when this ends
     if a.step == "all":
         if not do_all(a, sizes):
             sys.exit(1)
