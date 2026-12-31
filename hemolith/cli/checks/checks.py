@@ -12,6 +12,7 @@ Usage: checks.py [--tool PATH] [--stand-in PATH] [--only WORDS]
 """
 
 import argparse
+import base64
 import csv
 import http.client
 import io
@@ -785,19 +786,23 @@ def wait_until(ready, seconds=20):
 
 @check
 def ctrl_c_works_with_few_threads(b):
-    """With one CPU it's the same as ever. If no thread can start, it ends without a word, but it still ends."""
+    """With one CPU it's the same as ever. If no thread can start, nobody can watch for Ctrl-C, so nothing is sent."""
     one_cpu = ["taskset", "-c", str(min(os.sched_getaffinity(0)))]
-    for before, codes in ((one_cpu, (4,)), (["bash", "-c", 'ulimit -u 1; exec "$@"', "bash"], (4, -signal.SIGINT))):
+    for before, codes in ((one_cpu, (4,)), (["bash", "-c", 'ulimit -u 1; exec "$@"', "bash"], (3, 4))):     # The limit does nothing for root.
         ends(b.run("run", "change 1"), 0)
         for ask, stdin in ((["run", "add 1"], b""), (["shell"], b"add 1;\n")):
             server = hostile.Server(hostile.silent)
             p = subprocess.Popen([*before, b.tool, *ask, "--password-file", b.other], env=b.env(server.port), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             p.stdin.write(stdin)
             p.stdin.flush()
-            wait_until(lambda: server.seen)
+            if ask == ["shell"] and 3 in codes:
+                p.stdin.close()
+                p.stdin = None
+            wait_until(lambda: server.seen or p.poll() is not None)
             p.send_signal(signal.SIGINT)
             said = p.communicate(timeout=10)[1].decode()
             assert p.returncode in codes and ("Write ID: " in said) == (p.returncode == 4), (before, p.returncode, said)
+            assert p.returncode == 4 or not server.seen and "Nothing was sent. The tool can't keep watch for Ctrl-C here (no second thread could start)" in said, said
 
 
 @check
@@ -853,9 +858,9 @@ def a_stopped_shell_gives_the_whole_command(b):
     long = "add '" + "x" * 120_000 + "';"
     texts = ["add 1;", "add 'it''s' $HOME `id` \\ \\n \"!!\" *;", "add 'two\n lines;\n\n' ;", "add -- a note\n1;", "add 'é日本👩‍👩‍👧 \u202e\x1b[2J\x9b\x7f\t\\'  ;", f"add '{EVERY_UNSAFE[1:]}' ;", "add '\0';", long]
 
-    def one(text):
+    def one(text, user="ann", database="it's a shop"):
         server = hostile.Server(hostile.silent, hostile.reply(hostile.DONE))
-        p = subprocess.Popen([b.tool, "shell", "--password-file", b.other, "--time-limit", "77", "--format", "json", "--database", "it's a shop"],
+        p = subprocess.Popen([b.tool, "shell", "--password-file", b.other, "--time-limit", "77", "--format", "json", f"--user={user}", f"--database={database}"],
                              env=b.env(server.port), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p.stdin.write(text.encode() + b"\n")
         p.stdin.flush()
@@ -872,9 +877,13 @@ def a_stopped_shell_gives_the_whole_command(b):
             ends(as_told(b, said), 0)
         first, second = (json.loads(s[4]) for s in server.seen)
         assert first == second and first["query"].startswith(text[:-1]), f"it sent {second} and not {first}"
+        logins = [re.search(rb"Authorization: Basic (\S+)", s[3])[1] for s in server.seen]
+        assert logins[0] == logins[1] and base64.b64decode(logins[0]).decode().startswith(f"{user}:"), "it wasn't the same login"
 
     for text in texts:
         one(text)
+    for name in ("-panda", "-Sam", "--", "-it's\n"):
+        one("-5;", name, name)
 
 
 # --- The password ---------------------------------------------------------------------------------------

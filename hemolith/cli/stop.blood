@@ -47,10 +47,10 @@ priv fn send_it(db: hemolith.client.Client, what: Sending, source: Source, at: s
 priv fn send_watched(db: hemolith.client.Client, what: Sending, source: Source) -> Ended
     needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
     let at = std.sync.Atomic.new(SENDING)
-    if !has_second_thread() { return send_it(db, what, source, at) }
+    if !has_second_thread() { return say_unwatched("no second thread could start") }
     // Before the thread starts, so that it leaves these signals to this one.
     let opened = try start_watching()
-    let watch = match move opened { .Ok(w) => move w, .Err(_) => return send_it(db, what, source, at) }
+    let watch = match move opened { .Ok(w) => move w, .Err(why) => return say_unwatched(why.kind.message()) }
     let Watch { signals, poll, waker } = move watch
     let leaving: Option<std.sys.Signal> = .None
     let ended = Ended { code: UNKNOWN, lost: .None }
@@ -80,8 +80,14 @@ priv fn send_watched(db: hemolith.client.Client, what: Sending, source: Source) 
     ended
 }
 
+/// Without a watch, a signal would end this without a word, and nobody would know what to look for. So nothing is sent.
+priv fn say_unwatched(reason: str) -> Ended needs { std.sys.Stdio } {
+    say("Nothing was sent. The tool can't keep watch for Ctrl-C here ($reason), and without that it couldn't say whether this happened.")
+    Ended { code: NO_ANSWER, lost: .None }
+}
+
 /// Whether the write can have a thread of its own. The system may refuse one, such as at a limit on processes.
-/// The write would then run in this thread, and nothing would look at the signals until it ended.
+/// The write would then have to run in this thread, and nothing would look at the signals until it ended.
 priv fn has_second_thread() -> bool needs { std.sys.Threads, std.tasks.Tasks } {
     // It's also 1 on a machine with one CPU, and that can still start a thread.
     if std.tasks.Tasks.width() > 1 { return true }
@@ -142,7 +148,7 @@ priv const LONGEST_SHOWN: u64 = 100_000
 /// the last space, so this gives the whole command.
 priv fn add_command(mut lines: Vec<str>, query: str, id: std.Uuid, o: Connection) {
     let command = "hemolith-cli run --write-id ${id.text()}${login_options(o.login)}"
-    if o.database is .Some(name) { command.push(" --database ${quoted(name)}") }
+    if o.database is .Some(name) { command.push(with_value("--database", name)) }
     command.push(" --time-limit ${o.time_limit}")
     let request = quoted(query)
     // A command can't hold a NUL.

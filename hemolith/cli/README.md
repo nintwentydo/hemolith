@@ -134,7 +134,9 @@ The request has to be exactly the same, down to the last space. If it says `writ
 
 **Ctrl-C while a write is on its way ends it at once, with 4 and the write's ID.** It doesn't wait for the server, so the write can still happen after that. Send it again in the same way to find out. If the answer had already come, it says that the write happened, and ends with 5. A program that tells it to end (SIGTERM) gets the same.
 
-Nothing can tell you the ID if the machine stops, or if something kills the tool outright (SIGKILL). The same goes for Ctrl-C if the system won't let the tool start a second thread. If that would matter, make a version 7 UUID yourself, save it, and give it with `--write-id` the first time.
+Nothing can tell you the ID if the machine stops, or if something kills the tool outright (SIGKILL). If that would matter, make a version 7 UUID yourself, save it, and give it with `--write-id` the first time.
+
+If the system won't let the tool keep watch for Ctrl-C, such as by allowing it no second thread, it sends no write and ends with 3.
 
 ## The shell
 
@@ -249,7 +251,7 @@ hemolith-cli: Choose your own new password, with --choose-password or --new-pass
 | `structure` | `--in DATABASE` | Changing the structure of the database |
 | `export` | `--in DATABASE` or `--all-databases` | Exporting it |
 
-`--allow` and `--table` can each be there more than once. `structure` and `export` go further than a table, so they need a command of their own.
+`--allow` can be there more than once, or `--table` can, **but not both in one command.** It wouldn't be clear which belong together, so give the tables one at a time then. `structure` and `export` go further than a table, so they need a command of their own.
 
 ```console
 $ hemolith-cli role revoke orders --allow add --in shop --table Order --password-file password.txt
@@ -284,9 +286,10 @@ These changes have no ID, so the tool never sends one again once it may have hap
 
 - **If nobody else changes the same names, you can run the same command again.** If someone else might, look at the list first.
 - **`name_taken` after `user add`:** the user may be yours from the first time. It shows the command that gets you a password that works.
+- **`user password` for someone else:** run it again. The first request can still arrive after the second one, and then the password you were shown stops working. So log in with it before you hand it out, and if it ever stops working, run the command again.
 - **Your own password:** keep both until you know which one works. It shows the steps.
 
-Ctrl-C while a change is on its way ends in the same way. The change can still happen after that.
+Ctrl-C while a change is on its way ends in the same way. The change can still happen after that. If the tool can't keep watch for Ctrl-C, it sends nothing and ends with 3.
 
 ## Another machine
 

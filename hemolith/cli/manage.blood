@@ -128,11 +128,11 @@ priv struct RemoveDatabase {
 priv struct Permit {
     @cli.Command(positional: true, value_name: "NAME", help: "The role's name")
     name: str,
-    @cli.Command(help: "What it's about. change and delete allow reading too. You can give this more than once", value_name: "WHAT")
+    @cli.Command(help: "What it's about. change and delete allow reading too. You can give this more than once, but not together with more than one --table", value_name: "WHAT")
     allow: Vec<Right>,
     @cli.Command(long: "in", help: "The database", value_name: "DATABASE")
     database: Option<str>,
-    @cli.Command(help: "One table, for read, add, change or delete. You can give this more than once", value_name: "TABLE")
+    @cli.Command(help: "One table, for read, add, change or delete. You can give this more than once, but not together with more than one --allow", value_name: "TABLE")
     table: Vec<str>,
     @cli.Command(help: "Every table in the database, and those made later")
     all_tables: bool,
@@ -211,7 +211,7 @@ priv fn run_database(c: DatabaseCommand) -> u8
 /// Asks for the name of the database again. Where nobody can answer, only `--yes` will do.
 priv fn make_sure(name: str) needs { std.sys.Stdio } fails { Usage } {
     if !std.sys.Stdio.is_tty(0) { fail usage("Removing a database can't be undone, and there's nobody here to ask. If you mean it, add --yes. Nothing was sent.") }
-    std.sys.Stdio.write_err_bytes(one_message(["This removes the database '$name' and everything in it, and it can't be undone.\nType its name to go on: "])) ?? ()
+    std.sys.Stdio.write_err_bytes(one_message(["This removes the database '$name' and everything in it, and it can't be undone.", "Type its name to go on: "])) ?? ()
     let input = Input { held: std.bytes.Bytes.new() }
     let typed = next_line(mut input)? ?? ""
     if typed != name { fail usage("That isn't its name, so nothing was sent.") }
@@ -237,6 +237,10 @@ priv fn read_permissions(o: Permit) -> Vec<hemolith.wire.Permission> fails { Usa
     // With a table beside them, it could look as if these only went that far.
     if wide && (narrow || !o.table.is_empty() || o.all_tables) {
         fail usage("--allow structure and --allow export go further than any table, so give them in a command of their own, without --table or --all-tables.")
+    }
+    // Each would go with each. Whoever typed one table for reading and another for adding would give away both in both.
+    if o.allow.len() > 1 && o.table.len() > 1 {
+        fail usage("With more than one --allow and more than one --table, it isn't clear which belong together. Give the tables one command at a time. Nothing was sent.")
     }
     if o.all_databases {
         if rights != [Right.Export] || o.database.is_some() { fail usage("--all-databases is only for --allow export on its own, without --in.") }
@@ -433,10 +437,12 @@ priv fn how_to_find_out(e: Errand) -> Vec<str> {
     match e.change {
         .ReplacePassword { user, .. } if is_own(user, e.login) => own_password_steps(e, user),
         // No list shows a password.
-        .ReplacePassword { .. } => [
-            if e.from is .Hemolith { "Nobody has the new password, and the old one may not work any more." } else { "The new password may work already, or the old one still may." },
-            "If nobody else changes this user, run the same command again. The last password is the one that works.",
+        .ReplacePassword { .. } if e.from is .Hemolith => [
+            "Nobody has the new password, and the old one may not work any more. If nobody else changes this user, run the same command again.",
+            // Nothing on this side can rule it out, so it can't promise that the last password is the one that works.
+            "The first request can still arrive after that, and then the password you were shown stops working. So log in with it before you hand it out, and if it ever stops working, run the command again.",
         ],
+        .ReplacePassword { .. } => ["The new password may work already, or the old one still may.", "If nobody else changes this user, run the same command again, with the same new password."],
         .CreateUser { user, .. } => [
             look, again,
             "If that says name_taken, the user may be yours from this time. To get a password that works, run: ${command("user password", [user.clone()], e.login)}",
@@ -448,30 +454,36 @@ priv fn how_to_find_out(e: Errand) -> Vec<str> {
 /// Which of two passwords works. The page about the format has the same steps.
 priv fn own_password_steps(e: Errand, user: str) -> Vec<str> {
     let new = Login { password_file: if e.from is .File(path) { .Some(path.clone()) } else { .None }, ..e.login.clone() }
-    let option = if e.from is .File(path) { "--new-password-file ${quoted(path)}" } else { "--choose-password" }
+    let option = if e.from is .File(path) { with_value("--new-password-file", path) } else { " --choose-password" }
     // It's only asked for if nothing else gives one.
     let first = if e.from is .File(_) { command("user list", [], new) } else { "env -u HEMOLITH_PASSWORD ${command("user list", [], new)}" }
     [
         "Keep both passwords until you know which one works.",
         "1. Try the new one. If this works, you're done: $first",
-        "2. If that says bad_login, make the change again with the old one: ${command("user password", [user.clone()], e.login)} $option",
-        "3. If nobody knows how that ended either, wait a second and go back to 1.",
+        "2. If that says bad_login, make the change again with the old one: ${command("user password$option", [user.clone()], e.login)}",
+        // The first change can arrive between the two steps, and then the old one doesn't work any more.
+        "3. If that says bad_login too, or nobody knows how it ended, wait a second and go back to 1.",
     ]
 }
 
-/// A whole command for this server and this login.
+/// A whole command for this server and this login. The names come last, because no option works after a `--`.
 priv fn command(what: str, names: Vec<str>, login: Login) -> str {
     let out = "hemolith-cli $what${login_options(login)}"
     // A name could look like an option.
-    for name in names { out.push(if name.starts_with("-") { " -- ${quoted(name)}" } else { " ${quoted(name)}" }) }
+    for name in names { if name.starts_with("-") { out.push(" --"); break } }
+    for name in names { out.push(" ${quoted(name)}") }
     out
 }
 
+/// One option with its value, for a command. A value that starts with a dash would look like the next option, so it
+/// needs an equals sign.
+priv fn with_value(option: str, value: str) -> str { if value.starts_with("-") { " $option=${quoted(value)}" } else { " $option ${quoted(value)}" } }
+
 /// The options that say which server it is and who's asking.
 priv fn login_options(login: Login) -> str {
-    let out = " --server ${quoted(login.server)}"
-    if login.user is .Some(name) { out.push(" --user ${quoted(name)}") }
-    if login.password_file is .Some(path) { out.push(" --password-file ${quoted(path)}") }
+    let out = with_value("--server", login.server)
+    if login.user is .Some(name) { out.push(with_value("--user", name)) }
+    if login.password_file is .Some(path) { out.push(with_value("--password-file", path)) }
     if login.allow_unprotected { out.push(" --allow-unprotected") }
     out
 }

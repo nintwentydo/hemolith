@@ -258,7 +258,7 @@ def a_lost_change_of_your_own_password_can_be_settled(b):
             relay = hostile.Server(passing(m.server, lambda n: reached if n == 0 else None))
             said = ends(m.run("user", "password", "ann", "--new-password-file", m.new, "--password-file", m.file, port=relay.port, password=False), 4, "Keep both passwords until you know which one works.")[2]
             first = re.search(r"\n1\. Try the new one\. If this works, you're done: (hemolith-cli .*)\n", said)[1]
-            second = re.search(r"\n2\. If that says bad_login, make the change again with the old one: (hemolith-cli .*)\n3\. If nobody knows how that ended either, wait a second and go back to 1\.\n$", said)[1]
+            second = re.search(r"\n2\. If that says bad_login, make the change again with the old one: (hemolith-cli .*)\n3\. If that says bad_login too, or nobody knows how it ended, wait a second and go back to 1\.\n$", said)[1]
             code, _, told = in_bash(m, first)
             assert (code == 0) == reached and (reached or "Code: bad_login" in told), told
             if not reached:
@@ -273,12 +273,100 @@ def a_lost_change_of_your_own_password_can_be_settled(b):
             t.type(MINE + "\n")
         code, shown = t.end()
         first = re.search(r"you're done: (env -u HEMOLITH_PASSWORD hemolith-cli .*)\n", shown)
-        assert code == 4 and first and "--choose-password\n" in shown, shown
+        assert code == 4 and first and "hemolith-cli user password --choose-password --server" in shown, shown
         shell = SimpleNamespace(tool="bash", env=lambda port, **more: {**m.env(m.server.port), "HEMOLITH_PASSWORD": m.password}, home=m.home, search=m.search)
         t = Terminal(shell, "-c", re.sub(r"--server \S+", f"--server 127.0.0.1:{m.server.port}", first[1]).replace("hemolith-cli", m.tool))
         t.wait_for("Password for ann: ")
         t.type(MINE + "\n")
         assert t.end()[0] == 0
+
+
+def deliver(server, sent):
+    """Sends a server a request that got lost on the way before, as if it had only been slow."""
+    login = re.search(rb"Authorization: ([^\r]+)", sent[3])[1].decode()
+    to = checks.http.client.HTTPConnection("127.0.0.1", server.port, timeout=20)
+    to.request("POST", "/manage", sent[4], {"Authorization": login, "Content-Type": "application/json"})
+    got = to.getresponse()
+    body = got.read()
+    to.close()
+    return got.status, body
+
+
+@check
+def the_first_change_can_still_come_last(b):
+    """A request that was given up can arrive after the next one. What the tool says to do still has to end well."""
+    with Own(b, "last") as m:
+        m.root.manage("create_user", user="app", password=OTHER)
+        relay = hostile.Server(passing(m.server, lambda n: False if n == 0 else None))
+        said = ends(m.run("user", "password", "app", "--password-file", m.file, port=relay.port, password=False), 4)[2]
+        assert "The first request can still arrive after that, and then the password you were shown stops working." in said and "if it ever stops working, run the command again" in said, said
+        again = lambda: ends(m.run("user", "password", "app", "--password-file", m.file, port=relay.port, password=False), 0)[1].strip()
+        made = again()
+        assert m.logs_in("app", made)
+        assert deliver(m.server, relay.seen[0])[0] == 200 and not m.logs_in("app", made)
+        assert m.logs_in("app", again())
+    with Own(b, "last own") as m:
+        relay = hostile.Server(passing(m.server, lambda n: False if n == 0 else None))
+        said = ends(m.run("user", "password", "ann", "--new-password-file", m.new, "--password-file", m.file, port=relay.port, password=False), 4)[2]
+        first, second = steps_in(said)
+        assert "Code: bad_login" in ends(in_bash(m, first), 1)[2]
+        assert deliver(m.server, relay.seen[0])[0] == 200
+        assert "Code: bad_login" in ends(in_bash(m, second), 1)[2] and "\n3. If that says bad_login too, " in said
+        ends(in_bash(m, first), 0)
+
+
+def steps_in(said):
+    """The two commands in the steps for your own password."""
+    return re.search(r"\n1\. [^\n]*: ((?:env -u HEMOLITH_PASSWORD )?hemolith-cli .*)\n2\. [^\n]*: (hemolith-cli .*)\n3\. ", said).groups()
+
+
+@check
+def what_it_shows_works_for_names_with_a_dash(b):
+    """Every command that it shows is run just as it is."""
+    for name in ("-Sam", "-panda", "--yes", "--"):
+        with Own(b, f"dash {name}") as m:
+            m.root.manage("create_user", user=name, kind="admin", password=OTHER)
+            m.root.manage("create_user", user=f"{name} app", password=OTHER)
+            as_them = lambda *args, port, code: ends(m.run(*args, port=port, password=False, env={"HEMOLITH_USER": name}), code)
+            lost = lambda: hostile.Server(passing(m.server, lambda n: False if n == 0 else None)).port
+            said = as_them("user", "password", "--new-password-file", m.new, "--password-file", m.newer, "--", name, port=lost(), code=4)[2]
+            first, second = steps_in(said)
+            assert "Code: bad_login" in ends(in_bash(m, first), 1)[2]
+            ends(in_bash(m, second), 0)
+            ends(in_bash(m, first), 0)
+            for args in (["user", "add", "--new-password-file", m.newer, "--", f"{name} new"], ["user", "remove", "--", f"{name} app"], ["role", "add", "--", name], ["database", "add", "--", name]):
+                said = as_them(*args[:2], "--password-file", m.new, *args[2:], port=lost(), code=4)[2]
+                commands = re.findall(r"run: (hemolith-cli .*)\n", said)
+                assert commands, said
+                ends(in_bash(m, commands[0]), 0)
+                if args[1] == "add" and args[0] == "user":
+                    # It never got there, so there's nobody of that name. The command was understood all the same.
+                    assert "Code: unknown_user" in ends(in_bash(m, commands[1]), 1)[2]
+
+
+@check
+def nothing_goes_out_if_nobody_can_watch_for_ctrl_c(b):
+    """With each number of files that it may have open, a change or a write either isn't sent, or Ctrl-C explains it."""
+    found = set()
+    for files in range(4, 13):
+        limited = ["bash", "-c", f'ulimit -n {files}; exec "$@"', "bash", b.tool]
+        for args in (["role", "add", "x"], ["user", "add", "x"], ["run", "add 1"]):
+            server = hostile.Server(hostile.silent)
+            p = subprocess.Popen([*limited, *args, "--password-file", b.other], env=b.env(server.port), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            wait_until(lambda: server.seen or p.poll() is not None)
+            p.send_signal(signal.SIGINT)
+            out, said = (x.decode() for x in p.communicate(timeout=20))
+            if server.seen:
+                assert (p.returncode, out) == (4, "") and "Stopped. This " in said, (files, args, p.returncode, out, said)
+            else:
+                assert p.returncode in (2, 3) and out == "" and said.startswith("hemolith-cli: "), (files, args, p.returncode, out, said)
+            found.add((args[0], "sent" if server.seen else "not watched" if "Nothing was sent. The tool can't keep watch for Ctrl-C here (" in said else "failed"))
+            if "can't keep watch" in said and args[0] == "run":
+                # A read needs nobody to watch over it. With the fewest files, there isn't one left for a connection.
+                read = subprocess.run([*limited, "run", "select rows 1", "--password-file", b.file], env=b.env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+                assert read.returncode == 0 or read.returncode == 3 and b"Can't connect" in read.stderr and b"Too many open files" in read.stderr, (files, read)
+                found.add(("read", "worked" if read.returncode == 0 else "failed"))
+    assert {(what, how) for what in ("role", "user", "run") for how in ("sent", "not watched")} | {("read", "worked")} <= found, found
 
 
 def passing(server, loses):
@@ -340,7 +428,7 @@ def a_lost_change_is_sent_once_and_can_be_settled(b):
                 code, shown, said = in_bash(m, commands[0] + " --format json")
                 assert code == 0 and json.loads(shown) == {**m.root.manage(look.split()[0] == "user" and "list_users" or look.split()[0] == "role" and "list_roles" or "list_databases"), "complete": True}, (shown, said)
             else:
-                assert "The last password is the one that works." in got[2], got[2]
+                assert "If nobody else changes this user, run the same command again" in got[2] and ("log in with it before you hand it out" in got[2]) == (len(args) == 3), got[2]
             if args[:2] == ["user", "add"]:
                 # Its password is lost, so this is the way to one that works.
                 again = m.run(*args, port=relay.port, password=False, env={"HEMOLITH_PASSWORD": m.password})
@@ -377,6 +465,10 @@ def nothing_is_wider_than_what_was_typed(b):
         a("structure"), a("structure") + ["--all-databases"], a("export") + i + ["--all-databases"], a("export", "structure") + ["--all-databases"], a("export", "read") + ["--all-databases"], a("structure") + i + t, a("structure") + i + ["--all-tables"],
         a("export") + i + t, a("read", "structure") + i + t, a("read", "export") + i + ["--all-tables"], a("export") + ["--all-databases", "--all-tables"], a("everything") + i, a("Read,Add") + i + t, a("read", "all") + i + t, a("") + i + t,
     ]
+    # Each table would get each of them, and that's more than some people mean by it.
+    tables = [["--in", "shop", *a("add"), "--table", "Order", *a("read"), "--table", "Secret"], a("read", "add") + i + t + ["--table", "Secret"], ["--table", "Secret"] + a("read") + t + a("delete") + i, a("read", "read") + i + t + t,
+              a("read", "add", "change") + i + t + ["--table", "a", "--table", "b"], a("read", "add") + t + ["--table", "Secret"]]
+    bad += tables
     for action in ("grant", "revoke"):
         reply = hostile.EMPTY if action == "grant" else b'{"still_allowed_by":[],"complete":true}'
         server = hostile.Server(hostile.reply(reply))
@@ -388,6 +480,7 @@ def nothing_is_wider_than_what_was_typed(b):
         for args in bad:
             got = ends(m.run("role", action, "orders", *args, port=server.port), 2)
             assert got[2].count("\n") == 1 and "--" in got[2], got[2]
+            assert args not in tables or "Give the tables one command at a time. Nothing was sent." in got[2], got[2]
         assert not server.seen, f"it sent {bodies(server)}"
 
 
@@ -399,7 +492,7 @@ def a_database_goes_only_if_someone_means_it(b):
         ends(m.run("database", "remove", "farm", stdin=b"farm\n"), 2, "--yes")
         for typed in ("shop\n", "\n", "farm \n", "yes\n", "\x04"):
             t = Terminal(m, "database", "remove", "farm", "--password-file", m.file)
-            assert "This removes the database 'farm' and everything in it, and it can't be undone." in t.wait_for("Type its name to go on: ")
+            assert t.wait_for("Type its name to go on: ").endswith("This removes the database 'farm' and everything in it, and it can't be undone.\n")
             t.type(typed)
             code, shown = t.end()
             assert code == 2 and "That isn't its name, so nothing was sent." in shown, (typed, code, shown)
@@ -451,6 +544,11 @@ def lists_are_what_the_server_says(b):
             assert (code, said) == (0, "") and got == rows, f"the {what}s came out as {got}"
             code, out, said = m.run(what, "list")
             assert (code, said) == (0, "") and not UNSAFE.search(out) and out.endswith(f"\n({len(rows) - 1} rows)\n") and out.count("\n") == len(rows) + 2, out
+            # Each cell is as wide as the widest, so what's in the first one is at the start of its line.
+            lines = out.split("\n")
+            for line, row in zip([lines[0], *lines[2:]], rows):
+                start = " " + as_shown(row[0])
+                assert line.startswith(start) and re.match(r" *( \| |$)", line[len(start):]), f"{row[0]!r} came out as {line!r}"
             for form in ("csv", "json", "table"):
                 code, shown = Terminal(m, what, "list", "--format", form, "--password-file", m.file).end()
                 assert code == 0 and not UNSAFE.search(shown), f"{form} let through {UNSAFE.findall(shown)}"
@@ -463,6 +561,11 @@ def lists_are_what_the_server_says(b):
         assert m.run("role", "list", "--format", "csv", password=False, env={"HEMOLITH_USER": "keeper", "HEMOLITH_PASSWORD": MINE})[1] == "role,allows,reach,database,table\r\n" + next(csv_line(n) for n in names[1:2])
         with open("/dev/full", "wb") as full:
             ends(m.run("user", "list", stdout=full), 3, "The list couldn't be written out")
+
+
+def as_shown(name):
+    """A name as a table shows it."""
+    return re.sub(UNSAFE.pattern[:-1] + "\n]", lambda c: {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(c[0], f"\\u{ord(c[0]):04x}"), name)
 
 
 def csv_line(name):
