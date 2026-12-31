@@ -186,7 +186,7 @@ priv fn save_until_held(db: Store, name: str) -> u64 needs { std.sys.Fs } fails 
 
 /// As if a tidy-up had written this many of its 100 pages. `.None` is as if none was running.
 priv fn pretend(db: Store, done: Option<u64>) {
-    db.core.with_desk { mut d => d.pace = Pace { is_running: done.is_some(), work: 100, done: done ?? 0, is_overdue: false } }
+    db.core.with_desk { mut d => d.pace = Pace { is_running: done.is_some(), work: 100, done: done ?? 0, idle: 0, is_counted: false, is_overdue: false } }
 }
 
 test "pace: while a tidy-up runs, the log grows in step with it, and whoever has waited longest goes first" {
@@ -268,6 +268,108 @@ test "pace: on a full disk with nobody to tidy up, deletes still get through" {
         let _ = dbg("$count saves, $late late, ${db.stats()}")
         assert count > 20 && late == 0
         is_healthy(s)?
+    }
+}
+
+test "pace: a delete that asks for a moment at a time still gets through, on a full disk with nobody to tidy up" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let keeper = db.open_session()?
+        defer keeper.close()
+        // Somebody promises to look after it, and then never does.
+        keeper.upkeep()?
+        save(keeper, 1, "x", "x".repeat(150_000))?
+        Drive.set_faults(Faults { room: used() })
+        // A request asks like this, so that it can look at its time limit in between. None of these waits for long, and each has a session
+        // of its own.
+        let tries: u64 = 0
+        while tries < 60 {
+            let s = db.open_session()?
+            defer s.close()
+            if save_within(s, "x", "", std.time.millis(50), .Frees)? { break }
+            tries += 1
+        }
+        let _ = dbg("got in after $tries tries, ${db.stats()}")
+        // It did have to wait for the whole second. Otherwise this shows nothing.
+        assert tries >= 19 && tries < 60
+        assert value_of(keeper, 1, "x")? == .None
+        // Once there's room and a tidy-up has worked, the next one gets a second again.
+        Drive.set_faults(Faults {})
+        keeper.tidy()?
+        assert db.core.with_desk { mut d => d.pace.idle } == 0
+    }
+}
+
+test "pace: a delete still gets through when the tidy-ups keep failing on a full disk" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        save(s, 1, "x", "x".repeat(150_000))?
+        // As if each tidy-up began and then found no room. It's the same for a write that waits: there never is any more room.
+        let tries: u64 = 0
+        while tries < 120 && !(save_within(s, "x", "", std.time.millis(20), .Frees)?) {
+            db.core.with_desk { mut d => d.pace.is_running = true }
+            assert !(save_within(s, "x", "", std.time.millis(5), .Frees)?)
+            db.core.with_desk { mut d => d.pace.is_running = false; d.pace.is_overdue = false }
+            tries += 1
+        }
+        let _ = dbg("got in after $tries tries, ${db.stats()}")
+        assert tries > 1 && tries < 120
+        assert value_of(s, 1, "x")? == .None
+        // Whoever calls `upkeep` came back once, got nowhere, and is gone for good. Nobody waits for them now, so writes have to do it.
+        db.core.with_desk { mut d => d.pace.idle = OVERDUE; d.pace.is_overdue = false }
+        let before = db.stats().tidied
+        save(s, 1, "y", "y".repeat(150_000))?
+        assert db.stats().tidied == before + 1
+    }
+}
+
+test "pace: a second is a second, however many writes wait for it" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        save(s, 1, "x", "x".repeat(150_000))?
+        // Another write is waiting already, and keeps the count.
+        db.core.with_desk { mut d => d.pace.is_counted = true }
+        assert !(save_within(s, "y", "y", std.time.millis(50), .Ordinary)?)
+        assert db.core.with_desk { mut d => d.pace.idle } == 0
+        // Then it's gone, and this one takes over.
+        db.core.with_desk { mut d => d.pace.is_counted = false }
+        assert !(save_within(s, "y", "y", std.time.millis(50), .Ordinary)?)
+        assert db.core.with_desk { mut d => d.pace.idle } == 50 * MS
+        assert !db.core.with_desk { mut d => d.pace.is_counted }
+    }
+}
+
+test "pace: a write never waits for memory if no tidy-up is due, however little there is" {
+    // From hardly any memory to a little more than that.
+    for i in 0u64..12 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let options = Options { sessions: 1, cache_bytes: 240_000 + i * 45_000, log_limit: 1 << 30, ..small() }
+            create("/db", options)?
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let late: u64 = 0
+            for n in 0u64..40 {
+                // Somebody looks each time, and does a tidy-up if one is due. So there's nothing left to wait for.
+                s.upkeep()?
+                if !(save_within(s, "k$n", "x", std.time.millis(0), .Ordinary)?) { late += 1 }
+            }
+            let _ = dbg("room for ${db.core.most_unwritten} pages: $late of 40 would have had to wait, ${db.stats()}")
+            assert late == 0
+        }
     }
 }
 

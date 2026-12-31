@@ -52,7 +52,7 @@ The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up d
 
 ### When writes come faster than the disk
 
-**Writes slow down a little at a time, so that they never have to stop for a whole tidy-up.** While one runs, the log can only grow in step with it: once a third of the pages are written, writes can use a third of the room. A write that's too early waits before it starts, without its turn. So nobody waits behind it, and `begin_within` can still say `.None` in time.
+**Writes slow down a little at a time, so that they never have to stop for a whole tidy-up.** While one runs, the log can only grow in step with it: once a third of the pages are written, writes can use a third of the room. A write that's too early waits before it starts, without its turn. So nobody waits behind it, and `begin_within` can still give up, if a little late.
 
 - **With room to spare, nobody waits.** That goes for a lone writer, and for a short burst.
 - **Nobody is overtaken for ever.** The last quarter of a limit is only for sessions that have waited, and the longer they have, the more of it they can use.

@@ -260,6 +260,8 @@ priv fn finish_tidy(s: Session, log: hemolith.log.Log, move t: Tidy) needs { std
     let Tidy { switched, state, changes, log_sizes } = move t
     let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes)? }
     if done.is_none() { store.stop(); fail Error.Stopped }
+    // Not after one that failed. On a full disk every tidy-up may fail, and then writes shouldn't wait for the next one all over again.
+    store.with_desk { mut d => d.pace.idle = 0 }
     leave_note(store, log)?
 }
 
@@ -369,7 +371,7 @@ priv const MOST_TIDIES: u64 = 8
 /// Whether it's time for a tidy-up. Either the log has reached its limit, or pages that aren't in the file yet take up three quarters of
 /// the memory that they can have.
 priv fn Session.is_due(s: Session, log: hemolith.log.Log) -> bool {
-    log.used() >= s.store.options.log_limit || s.store.with_desk({ mut d => d.unwritten.len() }) >= s.store.most_unwritten / 4 * 3
+    log.used() >= s.store.options.log_limit || s.store.with_desk({ mut d => d.unwritten.len() }) >= std.num.max(s.store.most_unwritten * 3 / 4, 1)
 }
 
 /// After a write. Does a tidy-up if one is due, nobody is at it, and nobody else is going to.
@@ -387,7 +389,7 @@ fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn Session.has_to_tidy(s: Session, log: hemolith.log.Log) -> bool {
-    s.is_due(log) && (s.store.shown.with({ mut v => v.looks == 0 }) || s.store.with_desk({ mut d => d.pace.is_overdue }))
+    s.is_due(log) && (s.store.shown.with({ mut v => v.looks == 0 }) || s.store.with_desk({ mut d => d.pace.is_overdue || d.pace.idle >= OVERDUE }))
 }
 
 /// `is_behind` counts in steps of a 1024th of the limit, so it can't work with a very small one.
@@ -403,6 +405,9 @@ priv const PATIENCE: u64 = 1_000_000_000
 ///
 /// **Memory:** there's more room after each batch of pages, so writes only have to stop short of the end.
 ///
+/// **If no tidy-up is running, nobody waits unless one is due.** Otherwise nobody would start one. So both limits here have to be above
+/// those in `is_due`, however small they are. And if none has come for `OVERDUE`, there's nothing to wait for.
+///
 /// **Nobody is overtaken for ever.** The last quarter of a limit is only for sessions that have been held back. The longer that was, the more
 /// of it they can use, up to all of it after a second. New writes can't take it from them.
 fn Session.is_behind(s: Session) -> bool {
@@ -414,9 +419,11 @@ fn Session.is_behind(s: Session) -> bool {
     let patience = std.num.min(s.waited.load(.Relaxed), PATIENCE) / (PATIENCE / 1024)
     s.store.with_desk { mut d =>
         let p = d.pace
+        let nobody_comes = p.idle >= OVERDUE && !p.is_running
         let done = std.num.min(p.done, p.work) * 1024 / (p.work + end)
         let most = if p.is_running { limit / 2 + limit / 1024 * done / 4 * 5 } else { limit / 4 * 7 }
-        used > most + limit / 4 / 1024 * patience || d.unwritten.len() > s.store.most_unwritten / 16 * 15 + s.store.most_unwritten / 32 * patience / 1024
+        let is_behind = used > most + limit / 4 / 1024 * patience || d.unwritten.len() > s.store.most_unwritten * 15 / 16 + s.store.most_unwritten * patience / 1024 / 32
+        is_behind && !nobody_comes
     }
 }
 
