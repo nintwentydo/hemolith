@@ -3,7 +3,13 @@
 namespace hemolith.store
 
 @derive(Eq, Copy, Show)
-priv enum PFlaw { Nothing, WaitsWithTheTurn, NoWayPastAQuietKeeper, NeverHeldBack, TidiesTwiceAtOnce, SqueezeKeepsTheFile, EndForgetsToSay, NobodyLooksForAStop }
+priv enum PFlaw {
+    Nothing, WaitsWithTheTurn, NoWayPastAQuietKeeper, NeverHeldBack, TidiesTwiceAtOnce, SqueezeKeepsTheFile, EndForgetsToSay, NobodyLooksForAStop,
+    /// The second that writes wait for a keeper starts again each time somebody asks, or doesn't count for somebody who gives up.
+    EachAskStartsAgain, GivingUpIsntCounted,
+    /// Once writes do the tidy-ups themselves, they still wait for a keeper after each one, or they don't keep in step with one another.
+    WaitsForNobody, OutOfStep,
+}
 
 @derive(Eq, Hash, Copy, Show)
 priv enum PAt {
@@ -37,8 +43,9 @@ priv struct PState {
     priv running: bool,
     priv work: u8,
     priv done: u8,
-    /// Writes waited for a second and no tidy-up came. That's over once one works, and `overdue` is over once the keeper is back.
-    priv late: bool,
+    /// How long writes have waited while no tidy-up was running, up to `P_SECOND`. It starts again once one works.
+    priv idle: u8,
+    /// They waited for all of it. That's over once the keeper is back.
     priv overdue: bool,
     /// The disk went wrong. Nothing gets written after that, and everyone has to hear about it.
     priv stopped: bool,
@@ -61,6 +68,9 @@ priv struct Paced {
     priv pages: u8 = 1,
     /// The disk can go wrong, whenever somebody writes to it.
     priv can_fail: bool = false,
+    /// Writers give up after each short wait and ask again from the start, the way that requests do with `begin_within`. If a tidy-up is running
+    /// or the keeper is prompt, that makes no difference to anyone else, so then they just wait.
+    priv gives_up: bool = false,
 }
 
 @derive(Eq, Copy)
@@ -72,12 +82,20 @@ priv struct PFair { priv who: u8 }
 /// The log's limit, and the most pages that fit in memory and aren't in the file. Every write takes one from the log.
 priv const P_LIMIT: u8 = 2
 priv const P_MOST: u8 = 3
+/// How many short waits make up the second after which a tidy-up is overdue. Two is enough to tell one from all of them.
+priv const P_SECOND: u8 = 2
 
 priv fn p_due(s: PState) -> bool { s.used >= P_LIMIT || s.unwritten >= P_MOST - 1 }
 
-priv fn p_behind(s: PState) -> bool {
+priv fn p_behind(m: Paced, s: PState) -> bool {
     let most = if s.running { P_LIMIT / 2 + 3 * P_LIMIT / 2 * s.done / (s.work + 1) } else { 2 * P_LIMIT }
-    (s.used > most || s.unwritten >= P_MOST) && !(s.late && !s.running)
+    let is_full = s.idle >= P_SECOND
+    let nobody_comes = match m.flaw {
+        .WaitsForNobody => is_full && !s.running,
+        .OutOfStep => is_full || s.overdue,
+        _ => (is_full || s.overdue) && !s.running,
+    }
+    (s.used > most || s.unwritten >= P_MOST) && !nobody_comes
 }
 
 /// Whether this one can do anything now.
@@ -87,7 +105,7 @@ priv fn p_can(m: Paced, s: PState, who: u64) -> bool {
     let hears = s.stopped && m.flaw != .NobodyLooksForAStop
     match w.at {
         .InLine | .Asks => !s.turn,
-        .Naps => hears || !p_behind(s) || !s.running && m.keeper != .Prompt && m.flaw != .NoWayPastAQuietKeeper,
+        .Naps => hears || !p_behind(m, s) || !s.running && m.keeper != .Prompt && m.flaw != .NoWayPastAQuietKeeper,
         .Puts => hears || s.unwritten < P_MOST || s.file == 0,
         .WaitsForFile | .Blocks => s.file == 0,
         .Done => if is_keeper { m.keeper != .Gone && !s.stopped && p_due(s) } else { w.more > 0 },
@@ -117,17 +135,22 @@ priv fn p_go(m: Paced, mut s: PState, who: u64) {
         return
     }
     match w.at {
-        .Start => w.at = .InLine,
+        .Start => { if m.flaw == .EachAskStartsAgain { s.idle = 0 }; w.at = .InLine },
         .InLine => { s.turn = true; w.at = .Checks },
-        .Checks => if !p_behind(s) || m.flaw == .NeverHeldBack { w.pages = m.pages; w.at = .Puts } else { s.turn = false; w.at = .Naps },
-        .Naps => { if p_behind(s) { s.late = true; s.overdue = true }; w.at = .InLine },
+        .Checks => if !p_behind(m, s) || m.flaw == .NeverHeldBack { w.pages = m.pages; w.at = .Puts } else { s.turn = false; w.at = .Naps },
+        // One more short wait is over, and nothing has moved. If the keeper went away, only counting these ever ends it.
+        .Naps => if !p_behind(m, s) { w.at = .InLine } else {
+            if m.flaw != .GivingUpIsntCounted && s.idle < P_SECOND { s.idle += 1 }
+            if s.idle >= P_SECOND { s.overdue = true }
+            if m.gives_up { w.at = .Start }
+        },
         .Puts => if s.unwritten < P_MOST { s.unwritten += 1; w.pages -= 1; if w.pages == 0 { w.at = .Logs } } else { s.file += 1; w.at = .Squeezes },
         .Squeezes => { if !s.stopped { s.unwritten -= 1 }; if m.flaw != .SqueezeKeepsTheFile { s.file -= 1 }; w.at = .Puts },
         .Logs => {
             s.used += 1
             s.turn = false
             w.more -= 1
-            w.at = if (s.overdue || s.late) && p_due(s) { .Asks } else { .Done }
+            w.at = if (s.overdue || s.idle >= P_SECOND) && p_due(s) { .Asks } else { .Done }
         },
         .Asks => {
             if !p_due(s) { w.at = .Done }
@@ -138,7 +161,7 @@ priv fn p_go(m: Paced, mut s: PState, who: u64) {
         .WaitsForFile => w.at = .Asks,
         .Blocks => { p_begin(mut s); w.at = .Writes },
         .Writes => if s.done < s.work && !s.stopped { s.done += 1; if s.unwritten > 0 { s.unwritten -= 1 } } else { w.at = .Ends },
-        .Ends => { s.file -= 1; if m.flaw != .EndForgetsToSay { s.running = false }; if !s.stopped { s.late = false }; w.at = .Done },
+        .Ends => { s.file -= 1; if m.flaw != .EndForgetsToSay { s.running = false }; if !s.stopped { s.idle = 0 }; w.at = .Done },
         .Done => if is_keeper { s.overdue = false; w.at = .Asks } else { w.at = .Start },
     }
     s.all[who] = w
@@ -160,7 +183,7 @@ impl verify.Model<PState, PMove> for Paced {
     fn init(m: Self, mut out: Vec<PState>) {
         let all = [PWho { at: .Start, more: m.each, pages: 0 } for _ in 0u8..m.writers]
         all.push(PWho { at: .Done, more: 0, pages: 0 })
-        out.push(PState { all, turn: false, file: 0, used: 0, unwritten: 0, running: false, work: 0, done: 0, late: false, overdue: false, stopped: false })
+        out.push(PState { all, turn: false, file: 0, used: 0, unwritten: 0, running: false, work: 0, done: 0, idle: 0, overdue: false, stopped: false })
     }
 
     fn actions(m: Self, s: PState, mut out: Vec<PMove>) {
@@ -181,6 +204,14 @@ impl verify.Model<PState, PMove> for Paced {
         // If the keeper went away, everyone who was waiting adds one before the first of them starts a tidy-up. If it's slow, that can happen more than once.
         if m.keeper != .Slow && s.used > 2 * P_LIMIT + (if m.keeper == .Prompt { 1u8 } else { m.writers }) { out.push(verify.FailureId.invariant("log", .Custom("the log is far longer than it should be"))); return }
         for i in 0u64..s.all.len() { if s.all[i].at == .Blocks { out.push(verify.FailureId.invariant("turn", .Custom("someone waits for a tidy-up with the turn"))); return } }
+        // A write that's bigger than memory can't help it. Any other one has to find out before it starts.
+        if m.pages == 1 && s.running && s.unwritten >= P_MOST {
+            for i in 0u64..s.all.len() { if s.all[i].at == .Puts { out.push(verify.FailureId.invariant("room", .Custom("someone waits for memory with the turn, while a tidy-up is running"))); return } }
+        }
+        // Only a write that ends would start one, so if they all wait, nothing moves.
+        if s.overdue && !s.running && !s.stopped && p_behind(m, s) {
+            for i in 0u64..s.all.len() { if s.all[i].at == .Naps { out.push(verify.FailureId.invariant("nobody", .Custom("someone waits for a keeper who's known to be gone"))); return } }
+        }
     }
 }
 
@@ -201,7 +232,7 @@ impl verify.Named<PMove> for Paced {
 priv fn pace_holds(m: Paced) needs { std.test.Asserts } {
     let spec = verify.spec<Paced, PState, PMove>(m)
     let found = spec.try_explore(.{ name: "pace", deadlock: false })
-    let _ = dbg("${m.writers} writers, ${m.each} each, ${m.pages} pages, ${m.keeper} keeper: ${found.space.states_len()} situations")
+    let _ = dbg("${m.writers} writers, ${m.each} each, ${m.pages} pages, ${m.keeper} keeper, gives up ${m.gives_up}: ${found.space.states_len()} situations")
     found.verdict.assert_proved()
     spec.try_liveness(found.space, .{ name: "pace" }).assert_proved()
 }
@@ -213,6 +244,14 @@ test "model of the pace: three writers and a keeper" { pace_holds(Paced { flaw: 
 test "model of the pace: a keeper who's slow, or went away" {
     pace_holds(Paced { flaw: .Nothing, writers: 3, each: 2, keeper: .Slow })
     pace_holds(Paced { flaw: .Nothing, writers: 3, each: 3, keeper: .Gone })
+}
+
+@timeout(ms: 120_000)
+test "model of the pace: writers who give up after a moment and ask again" {
+    pace_holds(Paced { flaw: .Nothing, writers: 3, each: 2, keeper: .Slow, gives_up: true })
+    pace_holds(Paced { flaw: .Nothing, writers: 3, each: 3, keeper: .Gone, gives_up: true })
+    pace_holds(Paced { flaw: .Nothing, writers: 3, each: 2, keeper: .Gone, gives_up: true, can_fail: true })
+    for keeper in [PKeeper.Slow, .Gone] { pace_holds(Paced { flaw: .Nothing, writers: 2, each: 2, keeper, gives_up: true, pages: P_MOST + 1 }) }
 }
 
 @timeout(ms: 120_000)
@@ -234,10 +273,11 @@ test "model of the pace: notices the planted mistakes" {
     let all: Vec<(PFlaw, PKeeper, str)> = [
         (.WaitsWithTheTurn, .Gone, "turn"), (.NeverHeldBack, .Gone, "log"), (.TidiesTwiceAtOnce, .Gone, "file"),
         (.NoWayPastAQuietKeeper, .Gone, ""), (.SqueezeKeepsTheFile, .Gone, ""), (.EndForgetsToSay, .Gone, ""),
-        (.NobodyLooksForAStop, .Gone, ""),
+        (.NobodyLooksForAStop, .Gone, ""), (.EachAskStartsAgain, .Gone, ""), (.GivingUpIsntCounted, .Gone, ""),
+        (.WaitsForNobody, .Gone, "nobody"), (.OutOfStep, .Gone, "room"),
     ]
     for (flaw, keeper, breaks) in all {
-        let spec = verify.spec<Paced, PState, PMove>(Paced { flaw, writers: 3, each: if flaw == .NobodyLooksForAStop { 2u8 } else { 3u8 }, keeper, can_fail: flaw == .NobodyLooksForAStop })
+        let spec = verify.spec<Paced, PState, PMove>(Paced { flaw, writers: 3, each: if flaw == .NobodyLooksForAStop { 2u8 } else { 3u8 }, keeper, can_fail: flaw == .NobodyLooksForAStop, gives_up: flaw is .EachAskStartsAgain | .GivingUpIsntCounted })
         let found = spec.try_explore(.{ name: "pace", deadlock: false })
         if breaks != "" { verify.breaks("$flaw", found.verdict, .{ op: .Some(breaks.clone()) }).assert_caught() } else {
             found.verdict.assert_proved()
