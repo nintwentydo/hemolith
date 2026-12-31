@@ -55,7 +55,7 @@ struct head { uint32_t kind, path_len; uint64_t offset, len, number; };
 
 enum { NONE = 0, FAIL = 1, LOSE = 2, DEAD = 3, FULL = 4, HANG = 5 };
 enum { HANG_WRITE = 1, HANG_FLUSH = 2, HANG_OPEN = 4 };
-enum { DISKS = 3 };
+enum { DISKS = 3, LOGS = 32 };
 enum { NEW_ROOT = 2 };  // what `dirty` says when that was the last thing written to a file, instead of 1
 
 // Everything takes eight bytes, so that Python can read it without knowing C. both.py has the same names in the same order.
@@ -63,8 +63,8 @@ struct disk {
     // Set by the check. The fault begins at step `from`, which counts changes and flushes on every disk.
     // With `only_root`, a flush only fails if the last thing written to its file was a new root.
     volatile uint64_t fault, from, times, room, hangs, only_root;
-    // Set here. `struck` is the first step where the fault did something, and `log_writes` counts writes to a log file.
-    volatile uint64_t steps, flushes, struck, hits, hanging, log_writes;
+    // Set here. `struck` is the first step where the fault did something.
+    volatile uint64_t steps, flushes, struck, hits, hanging;
     volatile double last_hit;  // in seconds, on the clock of Python's time.monotonic()
 };
 struct control {
@@ -72,7 +72,10 @@ struct control {
     // moment from step `stop_both` on when both of them have something in a file that isn't flushed yet. Or when disk `stop_disk` is about to
     // make its step `stop_disk_at`, counted by its `steps`.
     volatile uint64_t stop_at, stop_after, stop_both, stop_disk, stop_disk_at;
-    volatile uint64_t step, stopped_kind, stopped_disk;
+    // `stopped` is the step where one of these stops struck, and 0 if none did.
+    volatile uint64_t step, stopped, stopped_kind, stopped_disk;
+    // Writes that did something to a database's log, or may have, by the database's number. The users are 0, and the last is for numbers past that.
+    volatile uint64_t log_writes[LOGS];
     struct disk disks[DISKS];
     char paths[DISKS][16][240];  // those of disk 0 are looked at first
 };
@@ -211,42 +214,46 @@ static void folder_changed(const char *path) {
     if (!stat(folder, &s)) *dirty(&s) = 1;
 }
 
-static int is_on(struct disk *d, uint64_t fault) { return d->fault == fault && c->step + 1 >= d->from; }
+// Whether this fault has begun for the operation with number `at`.
+static int is_on(struct disk *d, uint64_t fault, uint64_t at) { return d->fault == fault && at >= d->from; }
 
-static void strike(struct disk *d) {
-    if (!d->struck) d->struck = c->step + 1;
+static void strike(struct disk *d, uint64_t at) {
+    if (!d->struck) d->struck = at;
     d->hits++;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     d->last_hit = now.tv_sec + now.tv_nsec / 1e9;
 }
 
-// Whoever is stuck here has nothing locked, so everyone else can go on.
-static void hang(struct disk *d, uint64_t what) {
-    if (!is_on(d, HANG) || !(d->hangs & what)) return;
+// Takes the turn. Whoever is stuck here has given it back, so everyone else can go on. After that it's the turn of whoever comes back from
+// this, and the next step is theirs.
+static void take_turn(struct disk *d, uint64_t what) {
     pthread_mutex_lock(&turn);
-    strike(d);
+    if (!is_on(d, HANG, c->step + 1) || !(d->hangs & what)) return;
+    strike(d, c->step + 1);
     d->hanging++;
-    pthread_mutex_unlock(&turn);
-    while (is_on(d, HANG) && (d->hangs & what)) usleep(500);
-    pthread_mutex_lock(&turn);
+    while (is_on(d, HANG, c->step + 1) && (d->hangs & what)) {
+        pthread_mutex_unlock(&turn);
+        usleep(500);
+        pthread_mutex_lock(&turn);
+    }
     d->hanging--;
-    pthread_mutex_unlock(&turn);
 }
 
-// The caller has the turn. Every change and flush comes through here just before it happens.
-static void step(uint32_t kind, int disk) {
-    c->step++;
+// The caller has the turn. Every change and flush comes through here just before it happens, and gets its number.
+static uint64_t step(uint32_t kind, int disk) {
+    uint64_t at = ++c->step, struck = 0;
     c->disks[disk].steps++;
-    uint64_t struck = 0;
     for (int d = 1; d < DISKS; d++) if (c->disks[d].struck > struck) struck = c->disks[d].struck;
-    if (c->step == c->stop_at || (c->stop_after && struck && c->step >= struck + c->stop_after) ||
-        (c->stop_both && c->step >= c->stop_both && both_have_some()) || (disk && c->stop_disk == (uint64_t)disk && c->disks[disk].steps == c->stop_disk_at)) {
+    if (at == c->stop_at || (c->stop_after && struck && at >= struck + c->stop_after) || (c->stop_both && at >= c->stop_both && both_have_some()) ||
+        (disk && c->stop_disk == (uint64_t)disk && c->disks[disk].steps == c->stop_disk_at)) {
         c->stopped_kind = kind;
         c->stopped_disk = disk;
+        c->stopped = at;
         kill(getpid(), SIGKILL);
         for (;;) pause();
     }
+    return at;
 }
 
 static void note(uint32_t kind, const char *path, uint64_t offset, uint64_t len, const void *rest) {
@@ -265,9 +272,14 @@ static int is_root(const char *path, uint64_t offset) {
 
 static int all_zeros(const char *bytes, size_t len) { return !len || (!bytes[0] && !memcmp(bytes, bytes + 1, len - 1)); }
 
-static int is_log(const char *path) {
+// The place in `log_writes` for a file of a log, which is in a folder with the database's number, or in `users`. -1 for any other file.
+static int log_of(const char *path) {
     const char *name = strrchr(path, '/');
-    return name && (!strcmp(name, "/log0") || !strcmp(name, "/log1"));
+    if (!name || (strcmp(name, "/log0") && strcmp(name, "/log1"))) return -1;
+    while (name > path && name[-1] != '/') name--;
+    if (!strncmp(name, "users/", 6)) return 0;
+    long n = strtol(name, NULL, 10);
+    return n > 0 && n < LOGS ? n : LOGS - 1;
 }
 
 ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
@@ -276,25 +288,26 @@ ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
     if (!is_ours(path)) return REAL(pwrite)(fd, bytes, len, offset);
     int on = disk_of(path);
     struct disk *d = &c->disks[on];
-    if (is_log(path)) __atomic_add_fetch(&d->log_writes, 1, __ATOMIC_SEQ_CST);
-    hang(d, HANG_WRITE);
     char *old = calloc(1, len ? len : 1);
     if (!old) broken("memory");
-    pthread_mutex_lock(&turn);
+    take_turn(d, HANG_WRITE);
     struct stat s;
     if (fstat(fd, &s)) broken("the size of a file");
-    step(WRITE, on);
+    uint64_t at = step(WRITE, on);
     int why = 0;
-    if (is_on(d, DEAD)) { strike(d); why = EIO; }
+    if (is_on(d, DEAD, at)) { strike(d, at); why = EIO; }
     uint64_t size = s.st_size, end = offset + len;
-    if (!why && end > size && is_on(d, FULL)) {
+    if (!why && end > size && is_on(d, FULL, at)) {
         if (end - size > d->room) {
-            strike(d);
+            strike(d, at);
             end = size + d->room;
             if (end <= (uint64_t)offset) why = ENOSPC; else len = end - offset;
         }
         if (!why && end > size) d->room -= end - size;
     }
+    // A program can't know what a write that failed left behind, but one that a full disk refused did nothing.
+    int log = log_of(path);
+    if (log >= 0 && why != ENOSPC) c->log_writes[log]++;
     ssize_t done = -1;
     if (!why) {
         for (size_t got = 0; got < len;) {
@@ -323,19 +336,19 @@ int ftruncate(int fd, off_t to) {
     if (!is_ours(path)) return REAL(ftruncate)(fd, to);
     int on = disk_of(path);
     struct disk *d = &c->disks[on];
-    hang(d, HANG_WRITE);
-    pthread_mutex_lock(&turn);
+    take_turn(d, HANG_WRITE);
     struct stat s;
     if (fstat(fd, &s)) broken("the size of a file");
-    step(SIZE, on);
+    uint64_t at = step(SIZE, on);
     int r = -1, why = 0;
-    if (is_on(d, DEAD)) { strike(d); why = EIO; } else {
+    if (is_on(d, DEAD, at)) { strike(d, at); why = EIO; } else {
         uint64_t now = to;
         note(SIZE, path, s.st_size, sizeof now, &now);
         file_changed(&s, on);
-        if (to < s.st_size && d->fault == FULL) d->room += s.st_size - to;
         r = REAL(ftruncate)(fd, to);
         why = errno;
+        if (r) broken("a new size on the real disk");
+        if (to < s.st_size && is_on(d, FULL, at)) d->room += s.st_size - to;
     }
     pthread_mutex_unlock(&turn);
     errno = why;
@@ -343,10 +356,10 @@ int ftruncate(int fd, off_t to) {
 }
 
 // Whether a change to the names in a folder goes ahead. The caller has the turn, and gives it back if it doesn't.
-static int may_change(struct disk *d, int makes_something) {
-    int why = is_on(d, DEAD) ? EIO : makes_something && is_on(d, FULL) && d->room < 4096 ? ENOSPC : 0;
+static int may_change(struct disk *d, int makes_something, uint64_t at) {
+    int why = is_on(d, DEAD, at) ? EIO : makes_something && is_on(d, FULL, at) && d->room < 4096 ? ENOSPC : 0;
     if (!why) return 1;
-    strike(d);
+    strike(d, at);
     pthread_mutex_unlock(&turn);
     errno = why;
     return 0;
@@ -361,14 +374,12 @@ static int open_file(int dir, const char *name, int flags, mode_t mode) {
     if (flags & O_TRUNC) { errno = ENOSYS; broken("this can't undo O_TRUNC"); }
     int on = disk_of(path);
     struct disk *d = &c->disks[on];
-    hang(d, HANG_OPEN);
-    if (!(flags & O_CREAT)) return REAL(openat)(dir, name, flags, mode);
-    pthread_mutex_lock(&turn);
+    take_turn(d, HANG_OPEN);
+    if (!(flags & O_CREAT)) { pthread_mutex_unlock(&turn); return REAL(openat)(dir, name, flags, mode); }
     struct stat s;
     int is_new = lstat(path, &s) != 0;
     if (is_new) {
-        step(MADE, on);
-        if (!may_change(d, 1)) return -1;
+        if (!may_change(d, 1, step(MADE, on))) return -1;
         note(MADE, path, 0, 0, NULL);
     }
     int fd = REAL(openat)(dir, name, flags, mode), why = errno;
@@ -393,10 +404,8 @@ int mkdirat(int dir, const char *name, mode_t mode) {
     if (!is_ours(path) || !lstat(path, &s)) return REAL(mkdirat)(dir, name, mode);
     int on = disk_of(path);
     struct disk *d = &c->disks[on];
-    hang(d, HANG_WRITE);
-    pthread_mutex_lock(&turn);
-    step(MADE, on);
-    if (!may_change(d, 1)) return -1;
+    take_turn(d, HANG_WRITE);
+    if (!may_change(d, 1, step(MADE, on))) return -1;
     note(MADE, path, 0, 0, NULL);
     int r = REAL(mkdirat)(dir, name, mode), why = errno;
     folder_changed(path);
@@ -414,12 +423,10 @@ int rename(const char *from, const char *to) {
     if (!is_ours(from)) return REAL(rename)(from, to);
     int on = disk_of(from);
     struct disk *d = &c->disks[on];
-    hang(d, HANG_WRITE);
-    pthread_mutex_lock(&turn);
+    take_turn(d, HANG_WRITE);
     struct stat s;
     if (!lstat(to, &s)) { errno = ENOSYS; broken("this can't undo a rename over another file"); }
-    step(RENAMED, on);
-    if (!may_change(d, 0)) return -1;
+    if (!may_change(d, 0, step(RENAMED, on))) return -1;
     note(RENAMED, from, 0, strlen(to), to);
     int r = REAL(rename)(from, to), why = errno;
     folder_changed(to);
@@ -436,18 +443,17 @@ int unlinkat(int dir, const char *name, int flags) {
     if (S_ISDIR(s.st_mode) && !(flags & AT_REMOVEDIR)) return REAL(unlinkat)(dir, name, flags);  // That only ever fails.
     int on = disk_of(path);
     struct disk *d = &c->disks[on];
-    hang(d, HANG_WRITE);
-    pthread_mutex_lock(&turn);
-    step(REMOVED, on);
-    if (!may_change(d, 0)) return -1;
+    take_turn(d, HANG_WRITE);
+    uint64_t at = step(REMOVED, on);
+    if (!may_change(d, 0, at)) return -1;
     if (!(flags & AT_REMOVEDIR)) {
         snprintf(kept, sizeof kept, "%s.kept.%lu", journal_path, (unsigned long)c->step);
         REAL(unlink)(kept);  // from an earlier run with this journal
         if (linkat(AT_FDCWD, path, AT_FDCWD, kept, 0)) broken("keeping a removed file");
-        if (d->fault == FULL) d->room += s.st_size;
     }
     note(REMOVED, path, 0, strlen(kept), kept);
     int r = REAL(unlinkat)(dir, name, flags), why = errno;
+    if (!r && kept[0] && is_on(d, FULL, at)) d->room += s.st_size;
     folder_changed(path);
     pthread_mutex_unlock(&turn);
     errno = why;
@@ -500,8 +506,9 @@ static void lose(int fd, const char *path) {
     struct stat s;
     if (fstat(fd, &s)) broken("the size of a file");
     while (count-- > 0 && all[count].at >= kept) {
-        // Part of it can have been cut off since.
-        uint64_t len = all[count].offset >= (uint64_t)s.st_size ? 0 : all[count].len;
+        // Part of it can have been cut off since, or all of it.
+        if (all[count].offset >= (uint64_t)s.st_size) continue;
+        uint64_t len = all[count].len;
         if (all[count].offset + len > (uint64_t)s.st_size) len = s.st_size - all[count].offset;
         char *old = calloc(1, len ? len : 1);
         if (!old || (all[count].data && pread(journal, old, len, all[count].data) != (ssize_t)len)) broken("reading the journal");
@@ -517,24 +524,23 @@ static int flush(int fd, int (*real)(int)) {
     if (!is_ours(path)) return real(fd);
     int on = disk_of(path);
     struct disk *d = &c->disks[on];
-    hang(d, HANG_FLUSH);
-    pthread_mutex_lock(&turn);
+    take_turn(d, HANG_FLUSH);
     struct stat s;
     if (fstat(fd, &s)) broken("a file to flush");
     int had_some = *dirty(&s);
     *dirty(&s) = 0;
-    step(FLUSH, on);
+    uint64_t at = step(FLUSH, on);
     d->flushes++;
     uint64_t before = journal_len;
-    int fails = is_on(d, DEAD);
+    int fails = is_on(d, DEAD, at);
     uint64_t lost = 0;
-    if (had_some && d->times && (!d->only_root || had_some == NEW_ROOT) && (is_on(d, FAIL) || is_on(d, LOSE))) {
+    if (had_some && d->times && (!d->only_root || had_some == NEW_ROOT) && (is_on(d, FAIL, at) || is_on(d, LOSE, at))) {
         fails = 1;
         d->times--;
         if (d->fault == LOSE && !S_ISDIR(s.st_mode)) { lose(fd, path); lost = 1; }
     }
     if (fails) {
-        strike(d);
+        strike(d, at);
         // A file system that can't write its own journal stops altogether.
         if (S_ISDIR(s.st_mode)) { d->fault = DEAD; d->from = 0; }
         note(FAILED, path, before, sizeof lost, &lost);
