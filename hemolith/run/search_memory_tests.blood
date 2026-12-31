@@ -16,7 +16,13 @@ priv fn store_for(shape: Shape) -> MemoryStore needs { std.sys.Clock, std.sys.Ra
 }
 
 /// The most memory that a request takes, on top of what was there before it. The system says so, and not Blood.
-priv fn real_peak(store: MemoryStore, request: hemolith.query.Request, text: str, params: Params) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+///
+/// It's asked once before it's measured. A process's first requests take up to 200 pages more than the same ones do later, and they don't
+/// hold more: they ask the heap for just as many bytes, in just as many pieces. The heap, the stack and the program's own code are using
+/// some pages for the first time then, and the system leaves those with the process. If the first time did ask for more, that would be
+/// something the request made and left behind, so it's `.None`.
+priv fn real_peak(store: MemoryStore, request: hemolith.query.Request, text: str, params: Params) -> Option<u64> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    let first = asked_for(store, request, text, params)
     let _ = std.mem.trim_heap()
     // This makes the highest mark start again from what's held now.
     let file = std.sys.Fs.open("/proc/self/clear_refs", .Append)?
@@ -24,9 +30,21 @@ priv fn real_peak(store: MemoryStore, request: hemolith.query.Request, text: str
     std.sys.Fs.close_quiet(move file)
     reset?
     let before = std.perf.rss_bytes() ?? 0
+    let second = asked_for(store, request, text, params)
+    let peak = std.perf.peak_rss_bytes() ?? 0
+    if first > second {
+        dbg("it asked the heap for $first bytes the first time, and for $second the second time")
+        return .None
+    }
+    .Some(peak.saturating_sub(before))
+}
+
+/// How many bytes a request asks the heap for, whether or not it gives them back.
+priv fn asked_for(store: MemoryStore, request: hemolith.query.Request, text: str, params: Params) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let before = std.perf.heap_bytes()
     let result = try send(store, request, text, params, Limits { memory: 4_000_000_000, work: 100_000_000, ..PLENTY }, anything)
     if move result is .Err(e) { dbg(error_text(e)) }
-    (std.perf.peak_rss_bytes() ?? 0).saturating_sub(before)
+    std.perf.heap_bytes() - before
 }
 
 /// `count` different searches in one `select`. `make` gives the name and the text of each.
@@ -57,11 +75,11 @@ priv fn shapes(scale: u64) -> Vec<Shape> {
         out.push(Shape { name: "many short ones", setup: TEXTS.clone(), text, params })
     }
     {
-        let (text, params) = searches_over(2 * scale, "matches_all") { i => std.text.join(["w$i$j" for j in 0u64..990], " ") }
+        let (text, params) = searches_over(5 * scale, "matches_all") { i => std.text.join(["w$i$j" for j in 0u64..990], " ") }
         out.push(Shape { name: "different words", setup: TEXTS.clone(), text, params })
     }
     {
-        let (text, params) = searches_over(2 * scale, "matches_all") { i => "w$i ${many_groups()}" }
+        let (text, params) = searches_over(5 * scale, "matches_all") { i => "w$i ${many_groups()}" }
         out.push(Shape { name: "words put together", setup: TEXTS.clone(), text, params })
     }
     // Small searches over a long text.
@@ -118,7 +136,11 @@ test "a request that searches never holds much more than it's counted for" {
             let store = store_for(shape)?
             defer MemoryStore.release(move store)
             let request = hemolith.query.parse(shape.text) catch { _ => { assert false; continue } }
-            let real = real_peak(store, request, shape.text, shape.params)?
+            let .Some(real) = real_peak(store, request, shape.text, shape.params)? else {
+                dbg("${shape.name} left something behind")
+                hidden += 1
+                continue
+            }
             if real > UNCOUNTED { big += 1 }
             if is_hidden(shape.name, real, store, request, shape.text, shape.params) { hidden += 1 }
         }
