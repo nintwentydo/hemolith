@@ -8,12 +8,15 @@ pub struct UpkeepError { pub message: str }
 /// The pause after each call.
 priv const UPKEEP_PAUSE_MS: i64 = 100
 
-/// Calls [[Database.upkeep]] until `over` has something to give, and then once more.
-priv fn keep_up(shared: Shared) needs { Database, std.sys.Clock } {
+/// Calls [[Database.upkeep]] until `over` has something to give, and then once more. Before each call it makes sure that the
+/// users in use are the ones on the disk. After the last one, a restart goes by what's on the disk.
+priv fn keep_up(shared: Shared) needs { Database, Management, std.sys.Clock } {
     shared.started.fetch_add(1, .AcqRel)
     let trouble = Trouble {}
     let last = false
     loop {
+        let sure = settle_users()
+        if last && !sure { say(shared.log, "The disk still fails, so nobody knows whether the last change to users and roles was saved. After a restart it may be there.") }
         let done = try Database.upkeep()
         let failed: Option<str> = match move done { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
         if note(mut trouble, failed, std.sys.Clock.now()) is .Some(line) { say(shared.log, line) }

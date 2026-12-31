@@ -1,0 +1,346 @@
+// One change to users, roles or databases, or a question about them: read by the server, written by the client.
+namespace hemolith.wire
+
+/// The most roles, or the most permissions, that one request can list.
+pub const MAX_LISTED: u64 = 1_000
+
+/// What a request to manage something asks for. Each has one action, and either all of it happens or none.
+///
+/// It has no `Show`, because it can hold a password.
+@derive(Eq)
+pub enum Manage {
+    /// `password` is only there if the sender supplies its own. Otherwise Hemolith makes one.
+    CreateUser { user: str, kind: UserKind, roles: Vec<str>, password: Option<str> },
+    RemoveUser { user: str },
+    /// `password` works as in `CreateUser`.
+    ReplacePassword { user: str, password: Option<str> },
+    GiveRole { user: str, role: str },
+    TakeRole { user: str, role: str },
+    /// Lets a manager hand out this role.
+    AllowHandingOut { user: str, role: str },
+    StopHandingOut { user: str, role: str },
+    CreateRole { role: str },
+    RemoveRole { role: str },
+    Grant { role: str, permissions: Vec<Permission> },
+    Revoke { role: str, permissions: Vec<Permission> },
+    ListUsers,
+    ListRoles,
+    CreateDatabase { database: str },
+    RemoveDatabase { database: str },
+    ListDatabases,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UserKind { Admin, Manager, Ordinary }
+
+/// Something a role can be allowed to do. Databases and tables go by name.
+@derive(Eq, Show)
+pub enum Permission {
+    /// With no `table` it's every table of the database, and those made later too.
+    Rows { action: RowAction, database: str, table: Option<str> },
+    Structure { database: str },
+    /// With no `database` it's every database, and those made later too.
+    Export { database: Option<str> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowAction { Read, Add, Change, Delete }
+
+/// The name of what it asks for, as it's sent. It's one of a fixed few, so it's safe to log.
+pub fn Manage.action(m: Manage) -> str {
+    match m {
+        .CreateUser { .. } => "create_user",
+        .RemoveUser { .. } => "remove_user",
+        .ReplacePassword { .. } => "replace_password",
+        .GiveRole { .. } => "give_role",
+        .TakeRole { .. } => "take_role",
+        .AllowHandingOut { .. } => "allow_handing_out",
+        .StopHandingOut { .. } => "stop_handing_out",
+        .CreateRole { .. } => "create_role",
+        .RemoveRole { .. } => "remove_role",
+        .Grant { .. } => "grant",
+        .Revoke { .. } => "revoke",
+        .ListUsers => "list_users",
+        .ListRoles => "list_roles",
+        .CreateDatabase { .. } => "create_database",
+        .RemoveDatabase { .. } => "remove_database",
+        .ListDatabases => "list_databases",
+    }
+}
+
+pub fn UserKind.name(k: UserKind) -> str { match k { .Admin => "admin", .Manager => "manager", .Ordinary => "ordinary" } }
+
+priv fn kind_from(name: str) -> Option<UserKind> {
+    if name == "admin" { .Some(.Admin) } else if name == "manager" { .Some(.Manager) } else if name == "ordinary" { .Some(.Ordinary) } else { .None }
+}
+
+// --- Reading --------------------------------------------------------------------------------------
+
+/// Every field that some action has. Which ones belong together is only known once they've all been read, because
+/// `action` can come last.
+priv struct Fields {
+    priv action: Option<str> = .None,
+    priv user: Option<str> = .None,
+    priv role: Option<str> = .None,
+    priv database: Option<str> = .None,
+    priv kind: Option<str> = .None,
+    priv password: Option<str> = .None,
+    priv roles: Option<Vec<str>> = .None,
+    priv permissions: Option<Vec<Permission>> = .None,
+}
+
+/// Reads a request to manage something. A field its action doesn't have is refused by name. So is one that comes
+/// twice, and one that's missing. Nothing is assumed, apart from `kind`, which is `ordinary` when it's left out.
+///
+/// No error has a password in it.
+pub fn read_manage(body: [u8]) -> Manage fails { Error } {
+    let s = open_json(body) catch { Trouble { at, kind } => fail bad_manage_body(at, kind) }
+    let f = read_manage_fields(mut s) catch {
+        Trouble { at, kind } => fail bad_manage_body(at, kind),
+        Error { kind, code, message, position, details } => fail Error { kind, code, message, position, details },
+    }
+    f.into_manage()?
+}
+
+priv fn bad_manage_body(at: u64, kind: TroubleKind) -> Error {
+    if kind is .Wrong { return refuse("bad_request_field", "The request has to be a JSON object with an action, at byte $at.") }
+    bad_body(at, kind)
+}
+
+priv fn read_manage_fields(mut s: Scan) -> Fields fails { Trouble, Error } {
+    let f = Fields {}
+    take_byte(mut s, '{')?
+    let first = true
+    while next_key(mut s, mut first)? is .Some(key) {
+        if key == "action" { fill(mut f.action, key, field_text(mut s, key)?)? }
+        else if key == "user" { fill(mut f.user, key, field_text(mut s, key)?)? }
+        else if key == "role" { fill(mut f.role, key, field_text(mut s, key)?)? }
+        else if key == "database" { fill(mut f.database, key, field_text(mut s, key)?)? }
+        else if key == "kind" { fill(mut f.kind, key, field_text(mut s, key)?)? }
+        else if key == "password" { fill(mut f.password, key, field_text(mut s, key)?)? }
+        else if key == "roles" { fill(mut f.roles, key, read_names(mut s, key)?)? }
+        else if key == "permissions" { fill(mut f.permissions, key, read_permissions(mut s, key)?)? }
+        else {
+            let shown = shorten(key)
+            fail refuse("unknown_request_field", "A request to /manage has no '$shown'. It can have action, user, kind, roles, password, role, permissions and database.").with_detail("field", shown)
+        }
+    }
+    check_end(mut s)?
+    f
+}
+
+/// Takes the fields its action needs, one by one. Anything left over doesn't belong.
+priv fn Fields.into_manage(move f: Fields) -> Manage fails { Error } {
+    let .Some(action) = std.mem.take(mut f.action) else { fail missing_field("action") }
+    let m: Manage = if action == "create_user" {
+        let user = needed(mut f.user, "user")?
+        let kind: UserKind = match std.mem.take(mut f.kind) {
+            .None => .Ordinary,
+            .Some(name) => {
+                let .Some(kind) = kind_from(name) else { fail bad_field("kind", "'kind' has to be ordinary, manager or admin.") }
+                kind
+            },
+        }
+        .CreateUser { user, kind, roles: std.mem.take(mut f.roles) ?? [], password: std.mem.take(mut f.password) }
+    }
+    else if action == "remove_user" { .RemoveUser { user: needed(mut f.user, "user")? } }
+    else if action == "replace_password" { .ReplacePassword { user: needed(mut f.user, "user")?, password: std.mem.take(mut f.password) } }
+    else if action == "give_role" { .GiveRole { user: needed(mut f.user, "user")?, role: needed(mut f.role, "role")? } }
+    else if action == "take_role" { .TakeRole { user: needed(mut f.user, "user")?, role: needed(mut f.role, "role")? } }
+    else if action == "allow_handing_out" { .AllowHandingOut { user: needed(mut f.user, "user")?, role: needed(mut f.role, "role")? } }
+    else if action == "stop_handing_out" { .StopHandingOut { user: needed(mut f.user, "user")?, role: needed(mut f.role, "role")? } }
+    else if action == "create_role" { .CreateRole { role: needed(mut f.role, "role")? } }
+    else if action == "remove_role" { .RemoveRole { role: needed(mut f.role, "role")? } }
+    else if action == "grant" { .Grant { role: needed(mut f.role, "role")?, permissions: needed(mut f.permissions, "permissions")? } }
+    else if action == "revoke" { .Revoke { role: needed(mut f.role, "role")?, permissions: needed(mut f.permissions, "permissions")? } }
+    else if action == "list_users" { .ListUsers }
+    else if action == "list_roles" { .ListRoles }
+    else if action == "create_database" { .CreateDatabase { database: needed(mut f.database, "database")? } }
+    else if action == "remove_database" { .RemoveDatabase { database: needed(mut f.database, "database")? } }
+    else if action == "list_databases" { .ListDatabases }
+    else {
+        let shown = shorten(action)
+        fail refuse("unknown_action", "There's no action '$shown'. There's $ACTIONS.").with_detail("action", shown)
+    }
+    let left = f.names_left()
+    if left.len() > 0 { fail refuse("unknown_request_field", "'$action' has no '${left[0]}'.").with_detail("field", left[0]) }
+    m
+}
+
+priv const ACTIONS: str = "create_user, remove_user, replace_password, give_role, take_role, allow_handing_out, stop_handing_out, create_role, remove_role, grant, revoke, list_users, list_roles, create_database, remove_database and list_databases"
+
+/// The fields that nobody took.
+priv fn Fields.names_left(f: Fields) -> Vec<str> {
+    let there = [("user", f.user.is_some()), ("role", f.role.is_some()), ("database", f.database.is_some()), ("kind", f.kind.is_some()),
+        ("password", f.password.is_some()), ("roles", f.roles.is_some()), ("permissions", f.permissions.is_some())]
+    [t.0.clone() for t in there if t.1]
+}
+
+priv fn needed<T: std.Storable>(mut place: Option<T>, name: str) -> T fails { Error } {
+    let .Some(x) = std.mem.take(mut place) else { fail missing_field(name) }
+    x
+}
+
+priv fn read_names(mut s: Scan, field: str) -> Vec<str> fails { Trouble, Error } {
+    if peek(mut s)? != '[' { skip_other(mut s)?; fail bad_field(field, "'$field' has to be a list of names, such as [\"reads\"].") }
+    take_byte(mut s, '[')?
+    let found: Vec<str> = []
+    let first = true
+    while next_item(mut s, mut first)? {
+        check_listed(found.len(), field)?
+        if peek(mut s)? != '"' { skip_other(mut s)?; fail bad_field(field, "Each name in '$field' has to be text.") }
+        found.push(take_text(mut s)?)
+    }
+    found
+}
+
+priv fn check_listed(there: u64, field: str) fails { Error } {
+    if there == MAX_LISTED { fail Error.new(.Limit, "too_many_listed", "'$field' can have up to $MAX_LISTED entries in one request.").with_detail("field", field) }
+}
+
+/// At least one, because granting nothing is surely a mistake.
+priv fn read_permissions(mut s: Scan, field: str) -> Vec<Permission> fails { Trouble, Error } {
+    if peek(mut s)? != '[' { skip_other(mut s)?; fail bad_field(field, "'$field' has to be a list, such as [{\"allow\": \"read\", \"database\": \"shop\", \"all_tables\": true}].") }
+    take_byte(mut s, '[')?
+    let found: Vec<Permission> = []
+    let first = true
+    while next_item(mut s, mut first)? {
+        check_listed(found.len(), field)?
+        found.push(read_permission(mut s)?)
+    }
+    if found.is_empty() { fail bad_field(field, "'$field' has nothing in it.") }
+    found
+}
+
+priv fn read_permission(mut s: Scan) -> Permission fails { Trouble, Error } {
+    let allow: Option<str> = .None
+    let database: Option<str> = .None
+    let table: Option<str> = .None
+    let all_tables: Option<bool> = .None
+    let all_databases: Option<bool> = .None
+    if peek(mut s)? != '{' { skip_other(mut s)?; fail bad_permission("Each has to be an object.") }
+    take_byte(mut s, '{')?
+    let first = true
+    while next_key(mut s, mut first)? is .Some(key) {
+        if key == "allow" { fill(mut allow, key, field_text(mut s, key)?)? }
+        else if key == "database" { fill(mut database, key, field_text(mut s, key)?)? }
+        else if key == "table" { fill(mut table, key, field_text(mut s, key)?)? }
+        else if key == "all_tables" { fill(mut all_tables, key, field_bool(mut s, key)?)? }
+        else if key == "all_databases" { fill(mut all_databases, key, field_bool(mut s, key)?)? }
+        else { fail bad_permission("It has no '${shorten(key)}'.") }
+    }
+    let .Some(allow) = allow else { fail bad_permission("It needs an 'allow'.") }
+    let action: Option<RowAction> = if allow == "read" { .Some(.Read) } else if allow == "add" { .Some(.Add) } else if allow == "change" { .Some(.Change) }
+        else if allow == "delete" { .Some(.Delete) } else { .None }
+    // "Every table" and "every database" always have to be written out. Leaving something off by mistake must never
+    // allow more.
+    if action is .Some(action) {
+        let .Some(database) = database else { fail bad_permission("'$allow' needs a 'database'.") }
+        if all_databases.is_some() { fail bad_permission("'$allow' has no 'all_databases'.") }
+        return match (table, all_tables) {
+            (.Some(table), .None) => .Rows { action, database, table: .Some(table) },
+            (.None, .Some(true)) => .Rows { action, database, table: .None },
+            _ => fail bad_permission("'$allow' needs either a 'table', or 'all_tables' as true."),
+        }
+    }
+    if table.is_some() || all_tables.is_some() { fail bad_permission("Only read, add, change and delete are about tables.") }
+    if allow == "structure" {
+        let .Some(database) = database else { fail bad_permission("'structure' needs a 'database'.") }
+        if all_databases.is_some() { fail bad_permission("'structure' is for one database at a time.") }
+        return .Structure { database }
+    }
+    if allow != "export" { fail bad_permission("'allow' has to be read, add, change, delete, structure or export.") }
+    match (database, all_databases) {
+        (.Some(database), .None) => .Export { database: .Some(database) },
+        (.None, .Some(true)) => .Export { database: .None },
+        _ => fail bad_permission("'export' needs either a 'database', or 'all_databases' as true."),
+    }
+}
+
+priv fn bad_permission(why: str) -> Error {
+    refuse("bad_permission", "That isn't a permission. $why One looks like {\"allow\": \"read\", \"database\": \"shop\", \"table\": \"Order\"}.")
+}
+
+// --- Writing --------------------------------------------------------------------------------------
+
+/// Writes a request that [[read_manage]] reads back the same. Refuses one that it wouldn't.
+pub fn push_manage(mut out: std.bytes.Bytes, m: Manage) fails { Error } {
+    let written = std.bytes.Bytes.with_capacity(128)
+    written.push_str("{\"action\":\"")
+    written.push_str(m.action())
+    written.push_byte('"')
+    match m {
+        .CreateUser { user, kind, roles, password } => {
+            push_field(mut written, "user", user)
+            push_field(mut written, "kind", kind.name())
+            if roles.len() > MAX_LISTED { check_listed(MAX_LISTED, "roles")? }
+            written.push_str(",\"roles\":")
+            push_names(mut written, roles)
+            if password is .Some(text) { push_field(mut written, "password", text) }
+        },
+        .RemoveUser { user } => push_field(mut written, "user", user),
+        .ReplacePassword { user, password } => {
+            push_field(mut written, "user", user)
+            if password is .Some(text) { push_field(mut written, "password", text) }
+        },
+        .GiveRole { user, role } | .TakeRole { user, role } | .AllowHandingOut { user, role } | .StopHandingOut { user, role } => {
+            push_field(mut written, "user", user)
+            push_field(mut written, "role", role)
+        },
+        .CreateRole { role } | .RemoveRole { role } => push_field(mut written, "role", role),
+        .Grant { role, permissions } | .Revoke { role, permissions } => {
+            push_field(mut written, "role", role)
+            if permissions.is_empty() { fail bad_field("permissions", "'permissions' has nothing in it.") }
+            if permissions.len() > MAX_LISTED { check_listed(MAX_LISTED, "permissions")? }
+            written.push_str(",\"permissions\":")
+            push_permissions(mut written, permissions)
+        },
+        .CreateDatabase { database } | .RemoveDatabase { database } => push_field(mut written, "database", database),
+        .ListUsers | .ListRoles | .ListDatabases => (),
+    }
+    written.push_byte('}')
+    out.push_bytes(written.view_of())
+}
+
+/// A comma, the name of a field, and text.
+priv fn push_field(mut out: std.bytes.Bytes, name: str, text: str) {
+    out.push_str(",\"$name\":")
+    std.json.push_str(mut out, text)
+}
+
+priv fn push_names(mut out: std.bytes.Bytes, names: [str]) {
+    out.push_byte('[')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, names[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_permissions(mut out: std.bytes.Bytes, permissions: [Permission]) {
+    out.push_byte('[')
+    for i in 0..permissions.len() {
+        if i > 0 { out.push_byte(',') }
+        push_permission(mut out, permissions[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_permission(mut out: std.bytes.Bytes, p: Permission) {
+    out.push_str("{\"allow\":\"")
+    out.push_str(match p {
+        .Rows { action, .. } => match action { .Read => "read", .Add => "add", .Change => "change", .Delete => "delete" },
+        .Structure { .. } => "structure",
+        .Export { .. } => "export",
+    })
+    out.push_byte('"')
+    match p {
+        .Rows { database, table, .. } => {
+            push_field(mut out, "database", database)
+            if table is .Some(name) { push_field(mut out, "table", name) } else { out.push_str(",\"all_tables\":true") }
+        },
+        .Structure { database } => push_field(mut out, "database", database),
+        .Export { database } => if database is .Some(name) { push_field(mut out, "database", name) } else { out.push_str(",\"all_databases\":true") },
+    }
+    out.push_byte('}')
+}
