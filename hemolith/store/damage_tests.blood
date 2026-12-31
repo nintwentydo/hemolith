@@ -698,8 +698,8 @@ test "damage: a log file that is still growing isn't as long as it looks" {
             while grew.is_none() { grew = save_and_grow(s, count)?; count += 1 }
             let .Some(logged) = grew else { fail Wrong.Unhealthy }
             let .Some(log) = s.log else { fail Wrong.Unhealthy }
-            // Every save makes the file longer from here. The next one has flushed what was there, written the new part, and is about to flush it.
-            Drive.set_faults(Faults { hold: 2 })
+            // Every save makes the file longer from here. The next one has written the new part, and is about to flush it.
+            Drive.set_faults(Faults { hold: 1 })
             let (kept, more, seen) = (false, false, log.sizes())
             let known = seen
             scope {

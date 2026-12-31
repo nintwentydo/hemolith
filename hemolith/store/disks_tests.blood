@@ -89,9 +89,9 @@ priv layer OneElsewhere(which: str, kind: Option<u64>): hemolith.direct.Disk nee
     ..
 }
 
-/// People move part of a database to another disk.
-test "disks: each of a database's files counts" {
-    for (which, kind, is_proven) in [("data", Option<u64>.Some(BTRFS), false), ("log0", .Some(BTRFS), false), ("log1", .Some(BTRFS), false), ("data", .None, false), ("log1", .None, false), ("log1", .Some(hemolith.direct.EXT4), true)] {
+/// People move part of a database to another disk. The folder itself is `.` here.
+test "disks: each of a database's files counts, and its folder" {
+    for (which, kind, is_proven) in [("data", Option<u64>.Some(BTRFS), false), ("log0", .Some(BTRFS), false), ("log1", .Some(BTRFS), false), ("data", .None, false), ("log1", .None, false), (".", .Some(BTRFS), false), ("log1", .Some(hemolith.direct.EXT4), true)] {
         provide { std.sys.MemFs, hemolith.direct.Disk.Plain, OneElsewhere(which, kind) } {
             create("/db", small())?
             assert is_on_proven_disk("/db") == is_proven

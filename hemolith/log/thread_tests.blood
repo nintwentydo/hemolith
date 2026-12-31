@@ -272,8 +272,7 @@ test "threads: an append that finds the disk full says so only if the log carrie
             let a = new_app(1)
             let log = fresh(mut a, small())?
             defer log.close()
-            // The first flush is before the file grows, and the second is after it's been put back.
-            Drive.set_faults(Faults { write: 1, says_full: true, hold: 2 })
+            Drive.set_faults(Faults { write: 1, says_full: true, hold: 1 })
             let heard = ""
             scope {
                 let grower = fork { answer(try log.append(0, Vec.filled<u8>(9 * ROOM, 7).view_of())) }

@@ -68,7 +68,7 @@ To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, 
 
 1. **Copy that folder to another disk.** Go to where you want the copy, and run `cp -aL FOLDER COPY && find COPY -exec sync {} + && sync .`. COPY has to be a name that isn't there yet. If any of it fails, don't trust the copy. [A copy of the folder](#a-copy-of-the-folder) says why each part is there. This time the server can go on running, because it doesn't touch that folder any more. Linux may still have changes in memory that never got to the disk. The copy saves what's left of those, and step 3 takes them away.
 2. **Stop the server, and read its last line.** Another disk may have failed since. If the line names a folder that you haven't copied, copy that one too.
-3. **Restart the computer if you can.** If you only restart the server, Linux still shows what it never saved, and opening the database on top of that is what can lose it.
+3. **Restart the computer if you can,** once the copy is finished. If you only restart the server, Linux still shows what it never saved, and opening the database on top of that is what can lose it. Restarting a container does no more than that. If the server starts by itself when the computer does, that's step 4.
 4. **Start the server, and look at the database before anyone changes it.** Ask it for the last changes that you know of.
 5. **If it doesn't open, or something is missing,** stop the server again. Move the folder somewhere else, and put a copy of your copy in its place, on a disk that works. Then start the server.
 

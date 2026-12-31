@@ -126,8 +126,8 @@ priv enum Step {
     /// Wait for this, then look again. Whoever `leads` has others behind them.
     Wait { gate: std.sync.Shared<std.sync.Latch>, leads: bool },
     Write { turn: Turn },
-    /// Make the file with this generation go from `size` blocks to `want`.
-    Grow { generation: u64, size: u64, want: u64 },
+    /// Make the file with this generation go from `size` blocks to `want`. `has_note` is whether there's a note in it that isn't flushed.
+    Grow { generation: u64, size: u64, want: u64, has_note: bool },
 }
 
 priv fn new_gate() -> std.sync.Shared<std.sync.Latch> { std.sync.Shared.new(std.sync.Latch.new(1)) }
@@ -263,13 +263,13 @@ priv fn run_turn(log: Log, move t: Turn) needs { std.sys.Fs } {
 }
 
 /// Makes a file bigger. False means the disk is full, and nothing changed.
-priv fn run_grow(log: Log, generation: u64, size: u64, want: u64) -> bool needs { std.sys.Fs } {
+priv fn run_grow(log: Log, generation: u64, size: u64, want: u64, has_note: bool) -> bool needs { std.sys.Fs } {
     let fd = file_of(log.files, generation)
     let full = false
     let failed = try {
-        // A note is never flushed. If Linux lost one, it could say so with the next write, as if that had found the disk full. Everything
+        // Nobody flushes a note. If Linux lost one, it could say so with the next write, as if that had found the disk full. Everything
         // after the gap would be lost too. After this flush, "full" can only be about the new blocks.
-        flush(fd)?
+        if has_note { flush(fd)? }
         let wrote = try write_zeros(fd, size, want)
         full = wrote is .Err(e) && is_full(e)
         // A full disk gets back what this took, so the rest of the database can have it.
@@ -308,7 +308,8 @@ priv fn add(log: Log, time: i64, bytes: [u8], kept_back: u64) -> u64 needs { std
             let bigger = size + (want - size + by - 1) / by * by
             if bigger >= s.no_room_for { .Refuse { error: .DiskFull } }
             else if s.busy { line_up(mut s) }
-            else { begin(mut s); .Grow { generation: s.generation, size, want: bigger } }
+            // Nobody has the turn, so every block of records is safe. A note is the only one that can be after those.
+            else { begin(mut s); .Grow { generation: s.generation, size, want: bigger, has_note: s.next_block > s.safe_blocks } }
         } else {
             s.last += 1
             push_record(mut s.pending, s.last, time, bytes)
@@ -330,10 +331,10 @@ priv fn take_turns(log: Log, look: (mut State) -> Step) -> u64 needs { std.sys.F
             .Wait { gate, leads } => { first = leads; wait_at(move gate) },
             // Taking the turn is what the others are waiting for.
             .Write { turn } => { first = false; run_turn(log, move turn) },
-            .Grow { generation, size, want } => {
+            .Grow { generation, size, want, has_note } => {
                 first = false
                 // If the log has stopped as well, looking again says so.
-                if !run_grow(log, generation, size, want) && !is_stopped(log) { fail Error.DiskFull }
+                if !run_grow(log, generation, size, want, has_note) && !is_stopped(log) { fail Error.DiskFull }
             },
         }
     }

@@ -7,19 +7,28 @@ namespace hemolith.store
 
 priv const PROVEN: [u64; 2] = [hemolith.direct.EXT4, hemolith.direct.XFS]
 
-/// What's wrong with the disks of the database in `folder`, if there's something. Each of its files can be on another one.
+/// What's wrong with the disks of the database in `folder`, if there's something. Each of its files can be on another one, and the folder
+/// itself, which has their names, on one more.
 fn doubt_about_files(folder: str) -> Option<Error> needs { hemolith.direct.Disk } {
     for name in ["data", "log0", "log1"] { if doubt_about(folder, name) is .Some(why) { return .Some(why) } }
-    .None
+    // Nobody reads a folder straight from the disk.
+    let kind = kind_of(folder, ".").kind
+    if is_proven(kind) { .None } else { .Some(.UnprovenDisk { kind, reads_directly: true }) }
 }
 
 /// What's wrong with this file system, if there's something. `name` is the file to ask about, in `folder`.
 fn doubt_about(folder: str, name: str) -> Option<Error> needs { hemolith.direct.Disk } {
-    // If Linux can't even say what it is, nobody has tested it.
-    let a = hemolith.direct.Disk.about(folder, name) ?? hemolith.direct.About { kind: 0, reads_directly: .None }
+    let a = kind_of(folder, name)
     // Before 6.1, Linux doesn't say if it can. And some disks have blocks that are larger than a slot. So this also tries. If the file
     // isn't there yet, that shows nothing.
     let refuses = (try hemolith.direct.Disk.read("$folder/$name", 0, hemolith.pages.PAGE)) is .Err(std.sys.IoError { kind: .Invalid, .. })
     let reads_directly = a.reads_directly != .Some(false) && !refuses
-    if reads_directly && PROVEN.any({ k => k == a.kind }) { .None } else { .Some(.UnprovenDisk { kind: a.kind, reads_directly }) }
+    if reads_directly && is_proven(a.kind) { .None } else { .Some(.UnprovenDisk { kind: a.kind, reads_directly }) }
 }
+
+/// What Linux says about a file. If it can't even say what kind of disk that's on, nobody has tested it.
+priv fn kind_of(folder: str, name: str) -> hemolith.direct.About needs { hemolith.direct.Disk } {
+    hemolith.direct.Disk.about(folder, name) ?? hemolith.direct.About { kind: 0, reads_directly: .None }
+}
+
+priv fn is_proven(kind: u64) -> bool { PROVEN.any({ k => k == kind }) }

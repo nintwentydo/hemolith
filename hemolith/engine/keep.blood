@@ -404,28 +404,28 @@ layer FailedSaves(saves: Saves): std.sys.Fs needs { std.sys.Fs } {
     fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
         std.sys.Fs.sync(fd, mode) catch { why => { saves.has_failed.store(true, .Relaxed); fail why } }
     }
-    /// It opens the folder itself, because `sync_dir_os` doesn't say if it was the opening that failed. That says nothing about the disk.
+    /// It opens the folder first, because `sync_dir_os` doesn't say if it was the opening that failed. That says nothing about the disk.
     fn sync_dir_os(folder: std.path.OsPath) fails { std.sys.IoError } {
-        let fd = std.sys.Fs.open_mode_os(folder, .Read, 0)?
-        let done = try std.sys.Fs.sync(fd, .Stable)
-        std.sys.Fs.close_quiet(move fd)
-        // Some file systems can't flush a folder. `sync_dir_os` takes that for done too.
-        if done is .Err(why) { if !cant_flush(why) { saves.has_failed.store(true, .Relaxed); fail why.with_path(folder.display_safe()) } }
+        std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(folder, .Read, 0)?)
+        std.sys.Fs.sync_dir_os(folder) catch { why => { saves.has_failed.store(true, .Relaxed); fail why } }
     }
     ..
 }
-
-priv fn cant_flush(why: std.sys.IoError) -> bool { why.kind == .Invalid || why.kind is .Other { code } && code == std.os.ENOTSUP }
 
 /// Opens a claimed place, and gives up the claim.
 fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } { e.open_and_note(number, Saves.new()) }
 
 priv fn Engine.open_and_note(e: Engine, number: u32, saves: Saves) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } {
     e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number && all[i].health == .Stopped { all[i].health = .Opening } } }
+    // Before anything is written. A disk that has just failed may not even say what it is.
+    let folder = e.database_folder(number)
+    let is_proven = hemolith.store.is_on_proven_disk(folder)
+    // If that disk never answers again, [[Engine.if_it_cant_close]] has to know about it.
+    if !is_proven && (is_there(folder) ?? true) { e.has_unproven.store(true, .Relaxed) }
     match move (provide { FailedSaves(saves) } { try e.open_files(number) }) {
         .Ok(o) => e.put_in_place(number, move o),
         .Err(CantOpen { why, can_pass }) => {
-            if saves.have_failed() && !hemolith.store.is_on_proven_disk(e.database_folder(number)) { return e.leave_shut(number, why, true) }
+            if saves.have_failed() && !is_proven { return e.leave_shut(number, why, true) }
             if !can_pass { return e.leave_shut(number, why, false) }
             let now = std.sys.Clock.now()
             e.places.all.with { mut all =>
@@ -460,8 +460,6 @@ priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, 
     let folder = e.database_folder(number)
     let wrong = CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
     let .Some(d) = e.listed(number) else { fail wrong }
-    // From here on something may be written to a disk that never answers again, and then [[Engine.if_it_cant_close]] has to know what it is.
-    if (is_there(folder) ?? true) && !hemolith.store.is_on_proven_disk(folder) { e.has_unproven.store(true, .Relaxed) }
     if !(is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why${if why is .Disk { kind: .Denied } { e.denied_too(number) } else { "" }}", can_pass: true } }) { fail wrong }
     let opened = open_database(folder, number, e.options_for(d.id)) catch { why => fail CantOpen { why: "$why${if why is .Store { error: .Disk { kind: .Denied } } { e.denied_too(number) } else { "" }}", can_pass: can_pass(why) } }
     e.look_at_disk(opened)

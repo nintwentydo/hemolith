@@ -33,11 +33,13 @@ pub fn load(folder: str, into: str, options: hemolith.tables.Options, memory: u6
     let there = database_files(into)
     if !there.is_empty() { fail trouble(.Exists, "", 0, "There's already something at ${there[0].path}.") }
     let new = hemolith.tables.NewDatabase.create(into, options) catch { e => fail database_trouble(e) }
+    // A disk that has just failed may not even say what it is, so this asks before that.
+    let is_proven = hemolith.store.is_on_proven_disk(into)
     let done = try fill(new, folder, m, schema, memory)
     let is_told = new.close_and_tell()
     done?
     // Whoever called this opens it next. That's only right after a failed flush on a disk where that was tested.
-    if !is_told && !hemolith.store.is_on_proven_disk(into) { fail trouble(.Database, "", 0, "The disk failed while the new database was being finished.") }
+    if !is_told && !is_proven { fail trouble(.Database, "", 0, "The disk failed while the new database was being finished.") }
     m.summary()
 }
 

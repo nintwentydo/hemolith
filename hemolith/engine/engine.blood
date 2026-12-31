@@ -139,8 +139,10 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
     let lock = lock_folder(folder)?
     errdefer std.sys.Fs.close_quiet(move lock)
     let saves = Saves.new()
+    // Before anything is written. A disk that has just failed may not even say what it is.
+    let is_proven = hemolith.store.is_on_proven_disk(own_folder(folder))
     let own = open_first(folder, options, saves) catch { why => {
-        if !saves.have_failed() || hemolith.store.is_on_proven_disk(own_folder(folder)) { fail why }
+        if !saves.have_failed() || is_proven { fail why }
         // Nobody else is going to say it, because the program ends now.
         fail Error.HasToBeCopied { why: "$why" }
     } }
@@ -483,8 +485,9 @@ fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, 
         place.open.push_linear(std.sync.Shared.new(move opened))
     } else {
         // A keeper tries this again, and says what's wrong if it can't be done. But where nobody tested what's left now, nobody may.
+        let is_proven = opened.is_on_proven_disk()
         close_opened(move opened)
-        if saves.have_failed() && !hemolith.store.is_on_proven_disk(folder) { place.leave_shut(DISK_FAILED, true) }
+        if saves.have_failed() && !is_proven { place.leave_shut(DISK_FAILED, true) }
     }
     e.places.all.with { mut all => all.push_linear(move place) }
     e.has_more.store(true, .Release)

@@ -161,9 +161,12 @@ priv layer OneFlushFails(left: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys
     ..
 }
 
-/// Another file system.
-priv layer OnKind(kind: u64): hemolith.direct.Disk needs { hemolith.direct.Disk } {
-    fn about(folder: str, name: str) -> hemolith.direct.About fails { std.sys.IoError } { let _ = folder; let _ = name; hemolith.direct.About { kind, reads_directly: .Some(true) } }
+/// The kind of that disk. Once the flush has failed, the disk is down, and Linux can't say any more what it is.
+priv layer OnKind(kind: u64, left: std.sync.Atomic<u64>): hemolith.direct.Disk needs { hemolith.direct.Disk } {
+    fn about(folder: str, _name: str) -> hemolith.direct.About fails { std.sys.IoError } {
+        if left.load(.Relaxed) == 0 { fail std.sys.io(.Other { code: std.os.EIO }, folder) }
+        hemolith.direct.About { kind, reads_directly: .Some(true) }
+    }
     ..
 }
 
@@ -172,7 +175,7 @@ priv fn load_with_failure(kind: u64, at: u64, left: std.sync.Atomic<u64>) -> (st
     small_export()?
     let options = small()
     options.store.allow_unproven_disk = true
-    provide { OnKind(kind), OneFlushFails(left) } {
+    provide { OnKind(kind, left), OneFlushFails(left) } {
         left.store(at, .Relaxed)
         let said = code_of(try load("/out", "/new", options, MEMORY))
         (said, left.load(.Relaxed) == 0)
