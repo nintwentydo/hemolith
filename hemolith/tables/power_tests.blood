@@ -68,6 +68,8 @@ priv shareable service Disk {
     fn size(file: u64) -> u64
     fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError }
+    /// Only for cutting off zeros. What was flushed there stays in `safe`, so it would come back if the file got longer again and nobody wrote
+    /// there. The store and the log only cut off zeros that they have just written.
     fn truncate(file: u64, len: u64)
     fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError }
     /// Counts from 0 again.
@@ -78,9 +80,10 @@ priv shareable service Disk {
     fn cut(mix: u64)
     /// The program ends without closing anything. The disk still shows every write.
     fn drop_locks()
-    fn wait_for_hold()
+    /// False if nothing has been held after half a minute.
+    fn wait_for_hold() -> bool
     fn let_go()
-    fn wait_for_held_write()
+    fn wait_for_held_write() -> bool
     fn let_write_go()
 }
 
@@ -312,9 +315,9 @@ priv layer DiskState(): Disk {
         }
     }
     fn drop_locks() { std.sync.Shared.with_mutex(disk) { mut d => for f in mut d.files { f.lock = 0 }; d.trouble = Trouble {} } }
-    fn wait_for_hold() { held.wait() }
+    fn wait_for_hold() -> bool { held.wait_timeout(std.time.millis(30_000)) }
     fn let_go() { free.count_down() }
-    fn wait_for_held_write() { held_write.wait() }
+    fn wait_for_held_write() -> bool { held_write.wait_timeout(std.time.millis(30_000)) }
     fn let_write_go() { free_write.count_down() }
 }
 
@@ -1181,12 +1184,12 @@ priv fn one_behind(what: Second, fails: bool, mix: u64) needs { std.sys.Fs, std.
             let db = open("/db", small())?
             defer db.close()
             some_people(db)?
-            Disk.set_trouble(Trouble { hold: 1, flush: if fails { 1 } else { 0 }, shows_lost: mix % 2 == 0 })
+            Disk.set_trouble(Trouble { hold: 1, flush: if fails { 1 } else { 0 }, lands: mix, shows_lost: mix % 2 == 0 })
             let is_early = false
             let has_seen = false
             scope {
                 let a = fork { go_first(db, what == .OldStructure, 0) }
-                Disk.wait_for_hold()
+                assert Disk.wait_for_hold()
                 let b = fork { go_second(db, what, saw, answered) }
                 // A `begin` that's refused says nothing until it's over, so there's only time to go by.
                 has_seen = match what { .OldStructure => true, .JustReads => wait_for(answered), _ => wait_for(saw) }
@@ -1279,22 +1282,22 @@ priv fn wait_until(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
 }
 
 /// How many pages a tidy-up writes before its first flush, with only [[some_people]] there.
-priv fn pages_to_tidy() -> u64 needs { std.sys.Fs } fails { Error, hemolith.run.ChangeError, Wrong } {
+priv fn pages_to_tidy() -> u64 needs { std.sys.Fs } fails { Error, hemolith.run.ChangeError } {
     provide { DiskState, DiskFs, At(MORNING), Drawn(0) } {
         make_it()?
         let db = open("/db", small())?
         defer db.close()
         some_people(db)?
         let written = db.stats().written
-        if !tidies(db) { fail wrong("a tidy-up with nothing going wrong failed") }
+        tidy_with_own_session(db)?
         db.stats().written - written
     }
 }
 
-priv fn tidies(db: Database) -> bool needs { std.sys.Fs } {
-    let s = db.open_session() catch { _ => return false }
+priv fn tidy_with_own_session(db: Database) needs { std.sys.Fs } fails { Error } {
+    let s = db.open_session()?
     defer s.close()
-    (try s.tidy()).is_ok()
+    s.tidy()?
 }
 
 /// The newest root can't count on pages past the end of the file. Opening makes the file longer again if it can, so a database only
@@ -1337,12 +1340,12 @@ priv fn tidy_during_a_flush_that_fails(pages: u64, mix: u64) needs { std.sys.Fs,
             let written = db.stats().written
             let is_ready = false
             scope {
-                let tidy = fork { tidies(db) }
-                Disk.wait_for_held_write()
+                let tidy = fork { (try tidy_with_own_session(db)).is_ok() }
+                is_ready = Disk.wait_for_held_write()
                 let save = fork { go_first(db, false, 0) }
-                Disk.wait_for_hold()
+                is_ready = is_ready && Disk.wait_for_hold()
                 Disk.let_write_go()
-                is_ready = wait_until({ => db.stats().written == written + pages })
+                is_ready = is_ready && wait_until({ => db.stats().written == written + pages })
                 Disk.let_go()
                 heard = std.tasks.Task.join_ok(move save)
                 let _ = std.tasks.Task.join_ok(move tidy)
@@ -1369,11 +1372,11 @@ priv fn save_during_a_tidy_up(at: u64, mix: u64) needs { std.sys.Fs, std.tasks.T
             let pages = db.stats().pages
             let is_ready = false
             scope {
-                let tidy = fork { tidies(db) }
-                Disk.wait_for_hold()
+                let tidy = fork { (try tidy_with_own_session(db)).is_ok() }
+                is_ready = Disk.wait_for_hold()
                 // Once its record is safe, the save has to wait for that flush too.
                 let save = fork { go_first(db, false, 600_000) }
-                is_ready = wait_until({ => db.stats().pages > pages + 30 })
+                is_ready = is_ready && wait_until({ => db.stats().pages > pages + 30 })
                 give_it_time()
                 Disk.set_trouble(Trouble { power: at })
                 Disk.let_go()
@@ -1391,7 +1394,7 @@ priv fn save_during_a_tidy_up(at: u64, mix: u64) needs { std.sys.Fs, std.tasks.T
 @timeout(ms: 60_000)
 test "power: a tidy-up doesn't trust its flush after somebody else's failed" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let pages = pages_to_tidy() catch { Wrong { why } => { say_wrong("before anything fails", why); 0 }, e => fail e }
+        let pages = pages_to_tidy()?
         for mix in 0..16u64 {
             tidy_during_a_flush_that_fails(pages, mix) catch { Wrong { why } => say_wrong("mix $mix", why), e => fail e }
         }
@@ -1565,7 +1568,7 @@ priv fn wait_for_a_turn(fails: bool, turn_ends_first: bool) needs { std.sys.Fs, 
         let first_waited = false
         scope {
             let a = fork { go_first(db, false, 0) }
-            Disk.wait_for_hold()
+            assert Disk.wait_for_hold()
             let b = fork { take_a_turn(db, has_turn, may_go) }
             let _ = wait_for(has_turn)
             let c = fork { std.tasks.par_map(kinds) { what => go_second(db, what, saw, answered) } }

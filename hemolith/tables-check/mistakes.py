@@ -47,7 +47,8 @@ MISTAKES = [
     ("what writes share comes back after the next one has begun", SAVING,
      (FINISH, "    give_common(m, mut d)\n    let done = try w.finish(m.s.inner, now, record, room)\n", "    let done = try w.finish(m.s.inner, now, record, room)\n    give_common(m, mut d)\n")),
 
-    # The store's, about flushes that run beside something else. They only show if a flush saves nothing that came after it began.
+    # The store's, about flushes that run beside something else. The first only shows if a flush that fails also loses what was written while it
+    # ran, and the second if a length that the file reached meanwhile isn't safe.
     ("a tidy-up trusts its flush after somebody else's failed", SAVING,
      (TIDY, "    // Whoever flushed last may have lost some of this caller's pages.\n    if s.is_stopped() { fail Error.Stopped }\n", ""),
      (TIDY, "    // It may have stopped since the last flush, and then nothing more is written.\n    if store.is_stopped() { fail Error.Stopped }\n", "")),
