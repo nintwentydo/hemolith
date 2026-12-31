@@ -96,8 +96,8 @@ Warehouse can't be dropped, because Shipment.origin points to it.
 | `alter table T add from a to b`, `drop from a to b`, and the same with `between` | Not yet |
 | `alter table T set inverse g`, `drop inverse`, for a link that goes both ways | Yes |
 | `create index on T (a, b desc)` | Not yet |
-| `create index quick on T (a)`, `drop index quick` | The same, for an index with a name |
-| `drop index on T (a, b desc)` | Yes |
+| `create index quick on T (a)` | Not yet. This one has a name. |
+| `drop index on T (a, b desc)`, `drop index quick` | Yes |
 | `alter type E rename to F` | Yes |
 | `alter type E add value 'x'`, `rename value 'x' to 'y'` | Yes |
 | `alter type E drop value 'x'` | Not yet, if a table that uses the type has rows |

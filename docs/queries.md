@@ -172,7 +172,7 @@ from Shipment
 
 **A sum skips missing values,** so 100 kg is the weight of four shipments, not six. Compare the two counts when that matters. If every value is missing, the sum is missing too. The sum of no rows at all is 0, and `min`, `max` and `avg` of no rows are missing.
 
-**Most averages of an `int` or a `decimal` are refused,** because Hemolith doesn't round those and most averages never end. Ask for `sum(weight)` and `count(weight)`, and divide in your app. Use the count of that field and not `count(*)`, so that missing values don't pull the average down. The average of a `float` always works.
+**Most averages of an `int` or a `decimal` are refused,** because Hemolith doesn't round those and most averages never end. Ask for `sum(weight)` and `count(weight)`, and divide in your app. Use the count of that field and not `count(*)`, so that missing values don't pull the average down. If that count is 0, there's no average. A `float` does round, so you can ask for its average.
 
 ### In groups
 
@@ -352,9 +352,9 @@ where start.name = 'Melbourne' and end.name = 'Brisbane'
 | --- | --- |
 | ["Melbourne", "Adelaide", "Sydney", "Brisbane"] | 3 |
 
-- **`shortest` and `cheapest` give every route that ties.** If you only want one, add an `order by` and `limit 1`.
+- **`shortest` and `cheapest` give every route that ties,** for each pair of places that `where` lets through. If you only want one route, name both places in `where`, and add an `order by` and `limit 1`.
 - If there's no route, there's no row.
 - A route never uses the same link twice. It can pass through the same place again.
-- `cheapest` needs a required `int` field with a check that keeps it at zero or more.
+- `cheapest` needs a required `int` field with a check such as `cost >= 0`.
 
 **`where` picks from the finished routes.** It can't take a link away before the search. So you can't ask for the cheapest route that avoids a closed road, only whether the cheapest route happens to.

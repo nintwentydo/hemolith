@@ -32,7 +32,7 @@ Send `Content-Type: application/json`, and an object with these fields:
 | `parameters` | no | An object with a value for each `$name` in the text. Leave the `$` off here. |
 | `write_id` | no | A UUIDv7 that makes a change [safe to send again](changes.md#if-you-dont-hear-back) |
 | `time_limit_ms` | no | How long it may take, in milliseconds. That includes waiting for others. |
-| `row_limit` | no | Refuse if the answer has more rows than this. It never cuts an answer short. |
+| `row_limit` | no | Refuse if any `select` in the request gives more rows than this. It never cuts an answer short. |
 | `read_only` | no | `true` refuses the request if anything in it would change data |
 
 <!-- to: /query -->
@@ -107,7 +107,7 @@ Go by these, and not by the HTTP status. Something between you and the server ca
 - **Look at a column's type before you read its values.** In an `int` column, big numbers come as text, and in a `decimal` column all of them do, because many languages would round them.
 - **Dates and times have one form.** Write the seconds even if they're 0, and a `T` between a date and a time. `"09:30"` is refused.
 - If your JSON library turns `12.50` into a `float`, send `{"decimal": "12.50"}`.
-- **Inside a `json` value, numbers come back just as you sent them.** JavaScript and some others round whole numbers past 9,007,199,254,740,991, so put those in quotes. A name can't be there twice in one object, and a number that doesn't fit an `int` or a `float` exactly is refused.
+- **Inside a `json` value, numbers come back just as you sent them.** JavaScript and some others round whole numbers past 9,007,199,254,740,991, so put those in quotes. A name can't be there twice in one object, and a number with more digits than an `int` or a `float` can give back is refused.
 - If you get a type you don't know, stop with a clear message. A newer server can have more types.
 
 All of them at once:

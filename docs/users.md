@@ -48,6 +48,8 @@ Then make a user with that role:
 
 A login that isn't allowed to do something is refused, and nothing in the request happens. It gets `missing_permission`, or `not_allowed` from `/manage`. If it has no permission at all for a table or a database, it's told that there's no such thing.
 
+Two things do show through. A login with `structure` sees the names of all the tables. And a login that can read a reference sees the ID in it, even if it can't read the table that it points at.
+
 ## Permissions
 
 | Permission | What it allows |
@@ -62,7 +64,7 @@ A login that isn't allowed to do something is refused, and nothing in the reques
 - The first four are for one table (`"table": "Shipment"`) or for all of them (`"all_tables": true`). All of them includes tables made later.
 - There are no permissions on single fields or rows. If an app's customers should only see their own orders, that's for the app to look after.
 - **A delete needs permission for every table it could reach,** even if no row there is touched this time. Where a reference says `on delete cascade`, the role needs `delete` for that table too. Where it says `on delete set null`, it needs `change`.
-- A change counts from the next request.
+- A change counts from the next request. If the login sends an earlier change again with the same `write_id`, it can still get its first answer.
 
 ## Admins and managers
 

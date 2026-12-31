@@ -27,8 +27,8 @@ A right query can get these, depending on what's saved. An app should expect the
 | `id_taken` | This table has already used that ID. | Make a new one. |
 | `key_too_long` | A value is too long for an index or a unique rule. | Shorten it. |
 | `number_overflow` | The result of a sum is too big. | Change the sum, or use smaller numbers. |
-| `underflow` | The result is too small for a `float` to hold, and isn't zero. | Change the sum. |
-| `inexact` | The exact result never ends, or has too many digits. `1 / 3` is one. | Do the division in your app. |
+| `underflow` | The result, or a value you sent, is too small for a `float` to hold, and isn't zero. | Change the sum or the value. |
+| `inexact` | The exact result never ends, or has too many digits. `1 / 3` is one. A value you sent can have too many as well. | Do the division in your app, or send fewer digits. |
 | `divide_by_zero` | It divides by zero. | Leave those rows out with `where`. |
 | `structure_changed` | The structure kept changing while the request was starting. | Send the same thing again. |
 
@@ -43,7 +43,8 @@ The same query is refused every time, so fix the query.
 | `unknown_table`, `unknown_field`, `unknown_type` | There's nothing by that name, or this login has no permission for it. | Check the spelling, capitals too. |
 | `unknown_param` | The query has a `$name` that wasn't sent. | Add it to `parameters`. |
 | `unknown_function`, `unknown_source` | There's no such function. | See [totals](queries.md#totals), [related rows](queries.md#related-rows) and [routes](queries.md#routes). |
-| `duplicate_name`, `duplicate_heading` | Two things have the same name. | Give one another name with `as`. |
+| `duplicate_heading` | Two columns of the answer have the same name. | Give one another name with `as`. |
+| `duplicate_name` | Something is named or set twice. | Take one out, or give it another name. |
 | `reserved_word`, `bad_name` | That can't be a name. | Choose another. See [the reserved words](tables.md#a-table). |
 
 ### Rows and values
@@ -73,12 +74,12 @@ The same query is refused every time, so fix the query.
 | `bad_sort` | It sorts or groups by something that's the same for every row. | Use a field or a heading. |
 | `misplaced_order` | `order by` is in a function that has no order. | Only `list` takes it. |
 | `bad_limit`, `bad_count` | `limit`, `offset` or a number of steps isn't a whole number that will do. | Use a plain number or a parameter. |
-| `bad_cost` | `cheapest` can't use that field. | It has to be a required `int` with a check that keeps it at zero or more. |
+| `bad_cost` | `cheapest` can't use that field. | It has to be a required `int` with a check such as `cost >= 0`. |
 | `bad_ends` | The table isn't a link, or its ends don't fit. | See [a table as a link](tables.md#a-table-as-a-link). |
 
 ### Spelling and punctuation
 
-These have a `position`.
+These have a `position`, unless a parameter is to blame. Then `details` has its name, as `parameter`.
 
 | Code | What happened |
 | --- | --- |
@@ -118,19 +119,22 @@ These have a `position`.
 | `same_ends`, `end_not_reference`, `end_several_tables`, `end_optional`, `ends_differ`, `one_end_unique`, `end_inverse`, `not_both_ways` | The two ends can't make that kind of link. | See [a table as a link](tables.md#a-table-as-a-link). |
 | `null_needs_optional` | `on delete set null` is on a field that isn't optional. | Make it `optional`, or choose [another rule](tables.md#what-happens-on-a-delete). |
 | `not_reference` | That only works on a reference. | See [references](tables.md#references). |
-| `cannot_convert`, `converted_twice` | The values can't become the new type. | Add a new field, and copy them across. |
+| `cannot_convert` | The values can't become the new type. | Add a new field, and copy them across. |
+| `converted_twice` | The field is new in this request, or its type has changed in it already. | Give it the right type the first time. |
 | `numbers_ran_out`, `slots_ran_out` | The table or the database has had as many fields or tables as it can. The ones you've dropped count too, and a change of type can use one up. | Make a new one. |
 
 ## The request itself
 
 | Code | What happened | What to do |
 | --- | --- | --- |
-| `bad_json`, `bad_utf8`, `json_too_deep` | The body isn't valid JSON. | Use a JSON library to write it. |
+| `bad_json`, `bad_utf8` | The body isn't valid JSON. | Use a JSON library to write it. |
+| `json_too_deep` | It has too many lists or objects inside each other. | The message says how many it can have. |
 | `missing_request_field`, `unknown_request_field`, `repeated_request_field`, `bad_request_field` | A field of the request is missing, unknown, there twice or of the wrong type. | See [a request](http.md#a-request). |
 | `bad_parameter`, `bad_parameter_name`, `repeated_parameter`, `too_many_parameters` | A parameter isn't written the right way. | See [values](http.md#values). |
 | `wrong_type`, `bad_text`, `overflow`, `out_of_range`, `no_time_zone` | A parameter's value doesn't fit its type. | Fix the value. |
-| `json_name_twice`, `json_int_too_big`, `json_too_many_digits` | A `json` value would change if most programs read it. | Put long numbers in quotes. |
-| `not_read_only` | `read_only` was `true`, and the query changes something. | If it should only read, fix the query. If you do want the change, leave out `read_only`. |
+| `json_name_twice` | An object in a `json` value has the same name twice. | Take one out. |
+| `json_int_too_big`, `json_too_many_digits` | A number in a `json` value has too many digits to keep. | Put it in quotes. |
+| `not_read_only` | `read_only` was `true`, and the query changes something. | If it should only read, fix the query. If you do want the change, leave out `read_only`, and use a new `write_id` if you sent one. |
 | `bad_write_id` | The `write_id` isn't a UUIDv7. | Make one with a library. |
 | `write_id_too_new` | Its time is more than a day ahead. | Check the clock. |
 | `write_id_too_old` | It's so old that the server can't tell whether it came before. **Nobody knows whether the change happened.** | [Look first](changes.md#when-you-cant-ask). |
@@ -149,7 +153,7 @@ These have a `position`.
 | `not_logged_in`, `bad_login_header`, `bad_login_name` | There's no login, or it isn't written the right way. | See [logging in](http.md#logging-in). |
 | `bad_login` | The name or the password is wrong. It doesn't say which. | Check both. |
 | `unknown_database` | There's no such database, or this login can't use it. | Check the name and the roles. |
-| `missing_permission` | This login may not do that. | Give one of its roles the [permission](users.md#permissions). |
+| `missing_permission` | This login may not do that. | If it should, give one of its roles the [permission](users.md#permissions). If it may only read, leave out `write_id`. |
 | `not_allowed` | This login can't manage users or databases that way. | Use an admin. |
 
 ## Managing users
@@ -169,7 +173,7 @@ These have a `position`.
 | --- | --- | --- |
 | `out_of_time` | It ran past its time limit. A change may only have been waiting for others. | Send a longer `time_limit_ms`, or narrow it down, or add an index. A change that had a `write_id` [keeps it](changes.md#adding-a-lot-of-rows). |
 | `work_limit`, `memory_limit` | It needs more work or memory than one request may use. | Narrow it down, or do it in parts. |
-| `too_many_rows` | The answer has more rows than `row_limit` or the server's own limit. | Use `limit`. |
+| `too_many_rows` | A `select` gives more rows than `row_limit` or the server's own limit. | Use `limit`. |
 | `row_too_long` | A row you're saving is only just too big, once its references are counted. One that's further over gets `bad_value`. | See [limits](http.md#limits). Split it over two tables. |
 | `row_too_big`, `reply_too_big` | One row of the answer, or the whole answer to a write with a `write_id`, is too big. | Select less. |
 | `write_too_large` | It changes too much at once. | Do it in parts. |
@@ -196,9 +200,9 @@ Someone has to look at the server, and [its log](server.md#the-log) says more.
 | --- | --- | --- |
 | `database_unavailable` | The database is being opened again, or can't be opened. | Try again in a moment. If it goes on, see [if something goes wrong](server.md#if-something-goes-wrong-with-a-database). |
 | `maybe_saved`, `database_stopped` | The disk failed while a change was being saved. **Nobody knows whether it happened.** | Send it again with the same `write_id`, or look. Then check the disk. |
-| `disk_full` | The disk is full. | Make room on the disk. A small delete may still work. |
+| `disk_full` | The disk is full. | Make room on the disk. A small delete may still work. If `maybe_done` is `true`, find out what became of your change. |
 | `disk_error` | The disk refused something. | Check the disk. |
-| `not_saved` | A change to the users, the roles or the list of databases couldn't be saved. If `maybe_done` is `true`, nobody knows whether it was. | Check the disk, and [look at the lists](users.md#if-you-dont-hear-back) before you send it again. |
+| `not_saved` | A change to the users, the roles or the list of databases couldn't be saved. After that, even a list can get this until the server knows what's on its disk. If `maybe_done` is `true`, nobody knows whether the change was saved. | Check the disk, and [look at the lists](users.md#if-you-dont-hear-back) before you send it again. |
 | `damaged_reply` | A saved answer to an earlier change is damaged. **Nobody knows whether your change happened.** | [Look first](changes.md#when-you-cant-ask). |
 | `damaged`, `damaged_page` | Something that was saved makes no sense any more. | Don't write to it. Keep a copy of the folder. |
 | `saved_without_answer` | **The change happened,** but the server couldn't write its answer. | Don't send it again. |

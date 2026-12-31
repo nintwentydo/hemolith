@@ -19,7 +19,7 @@ Hemolith is made for everyday reading and writing in apps, and for following lin
 | Functions for text, dates and rounding | Do it in your app. To group by day, save the day in a `date` field of its own. |
 | Adding and subtracting dates and times | Save the end as well as the start, and compare them. |
 | Another value in place of a missing one (`coalesce`) | Select both, and choose in your app. |
-| Running totals and ranks (`over`) | Add them up in your app. A rank can be a count of the rows that come before. |
+| Running totals and ranks (`over`) | Add them up in your app. A rank is one more than the number of rows that come before. |
 | Naming the table in an `update` or `delete` with `as`, such as to swap a value between two rows | Read both values, and send them back in one request. Test the old values in each `where`, and use `one`. |
 | Reading through a reference that can point at several tables | [Ask from the other side](tables.md#pointing-at-several-tables). |
 | Leaving out links before a search for a route | Nothing yet. `where` only picks from the finished routes. |
@@ -90,8 +90,8 @@ order by sent desc, name
 | `match p = (a)-[:SHIPMENT*2]->(b)` | `from paths(Shipment, 2)` |
 | `*1..3`, any number of steps in a range | One number of steps for each `paths`. `reachable` goes any distance. |
 | A path can mix kinds of relationship. | A route follows one table. |
-| `shortestPath` gives one route. | `shortest` gives every route that ties. Add `limit 1` for one. |
-| `collect(x)` | `list(x from …)` |
+| `shortestPath` gives one route. | `shortest` gives every route that ties. For one route, name both places and add `limit 1`. |
+| `collect(x)` leaves out nulls. | `list(x from …)` keeps missing values, unless you add `where x is not null`. |
 | `detach delete` | The reference says what happens: refuse, delete too, or clear. |
 
 Where do Sydney's shipments go in two steps?

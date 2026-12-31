@@ -37,9 +37,9 @@ Nothing can be called by one of these words: `select`, `from`, `where`, `having`
 | `timestamp` | An exact moment. It needs a time zone, and is saved as UTC. | `'2026-12-31T09:30:00+11:00'` |
 | `enum('new', 'sent')` | One of the choices you list. They sort in the order you list them. | `'sent'` |
 | `bytes` | Raw bytes, written in hex | `'00ff'` |
-| `json` | JSON, apart from a `null` by itself. You can save it and read it back, but not search or sort by what's in it. A name that's there twice, or a number that most programs would change, is refused. | `'{"a": 1}'` |
+| `json` | JSON, apart from a `null` by itself. You can save it and read it back, but not search or sort by what's in it. A name that's there twice, or a number with too many digits, is refused. | `'{"a": 1}'` |
 
-**Hemolith never rounds to make a value fit.** It refuses the value.
+**Hemolith never rounds an exact number to make it fit.** It refuses the value. Only a `float` rounds: it keeps about 15 digits.
 
 ```sql
 create table Parcel (
@@ -75,7 +75,7 @@ Refused: bad_value
 
 ## Every row has an ID
 
-You don't declare it. Every row has a field called `id`, which never changes and is never used again, even after the row is gone. It's a UUIDv7, so it also shows roughly when it was made.
+You don't declare it. Every row has a field called `id`, which never changes. The table never uses it again, even after the row is gone. It's a UUIDv7, so it also shows roughly when it was made.
 
 Hemolith makes the ID unless you set it yourself in an `insert`. Making it in your app is handy when you need to know it before you've saved the row.
 
@@ -163,7 +163,7 @@ create table Shipment (
 
 Both ends have to be required, and each names one table. A table can have one pair of ends.
 
-To find the cheapest route, the cost has to be a required `int` that a check keeps at zero or more, as `cost` has here.
+To find the cheapest route, the cost has to be a required `int` with a check that keeps it at zero or more. Write the check as plainly as it is here, or Hemolith can't tell.
 
 ### Links that go both ways
 
@@ -194,6 +194,8 @@ select name, list(name from neighbours order by name) as neighbours from Warehou
 | Sydney | ["Melbourne"] |
 
 The road is saved once, and followed from either end. `unique (a, b)` treats both orders as the same pair, so nobody can add it again the other way round.
+
+Both ends point at the same table, and only the pair can have an `inverse`. A unique rule that has one end in it needs the other as well.
 
 You can't read `a` or `b` in a query. If you could, a search on `a` would miss the roads that were saved the other way round. To find one road, and its ID, ask for a route of one step:
 

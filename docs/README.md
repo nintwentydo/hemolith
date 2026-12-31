@@ -57,7 +57,7 @@ order by first.number
 
 A block like the ones above is the text of a request, and the table under it is the answer. The examples on a page go in order, and each one sees what the ones before it changed.
 
-[Start here](start.md) makes its own small database. The other pages use a bigger one, with five warehouses, six shipments and three inspections. To try them yourself:
+[Start here](start.md) makes its own small database. [Tables and links](tables.md) builds one from nothing. The other pages use a bigger one, with five warehouses, six shipments and three inspections. To try those yourself:
 
 1. Make a new database for the page, so that one page's changes don't get in another's way.
 2. Send it the text of [shipments.txt](checks/shipments.txt). It's in parts, with `---` between them. Send every part, each as a request of its own.

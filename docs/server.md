@@ -50,7 +50,9 @@ If all the caches together could take more than the computer or the container ha
 
 A new database takes about 50 MB, even when it's empty. Most of that is two log files and a data file, which start at 16 MB each. They all grow in steps of 16 MB when they need to.
 
-When the disk is full, changes are refused with `disk_full` and reading goes on. A little space is kept back for requests that only delete, so a small delete may still work. A big one can be refused as well. The sure way is to make room on the disk.
+When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
+
+Make room on the disk then. A little space is kept back for requests that only delete, so a small delete may still work, but a big one can be refused as well.
 
 ## The log
 
