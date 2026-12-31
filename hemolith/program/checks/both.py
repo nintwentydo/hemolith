@@ -51,6 +51,8 @@ This can't show everything:
     didn't fit on the disk. Files that move with changes that aren't flushed aren't followed either, and it never does that.
   - Reads and looking up files never hang, and killing the server works at once. With a real disk that hangs, Linux can hold on to it.
 
+If something that has to happen hasn't, such as both disks failing within a few steps, it does up to three more rounds of that kind of case.
+
 `--every 1` tries every step. `--one` runs one case again, with the number that a problem came with. CHECK_FOLDER says where the files go.
 That can be in memory, because what a power cut takes comes from disks.c and not from a real disk. Count on 700 MB there for each case at once.
 """
@@ -1583,6 +1585,21 @@ MUST = {
 }
 
 
+# How many times to go over the work before saying that something in MUST never happened. Where the second fault lands is partly luck.
+ROUNDS = 4
+
+
+def moments(steps, every, seed):
+    """At which steps the cases of each round strike. A later round falls between the steps of the first."""
+    return [range(1 + (seed + every * n // ROUNDS) % every, steps + 1, every) for n in range(ROUNDS)]
+
+
+def missing(kind, split, counts):
+    """What should have happened by now, and hasn't."""
+    wanted = [what.replace("DISK", name) for what in MUST[kind] for name in (SPLITS[split]["names"] if "DISK" in what else ("",))]
+    return [what for what in wanted if not any(k and seen.startswith(what) for seen, k in counts.items())]
+
+
 @contextlib.contextmanager
 def ready(kit, split, kind, number, rng, **settings):
     c = Case(kit, split, kind, number, rng, **settings)
@@ -1753,16 +1770,29 @@ def main():
         kit.shop_roots = {split: [] for split in SPLITS}  # the steps of the work that save a new root of the first database
         try:
             with ThreadPoolExecutor(given.at_once) as pool:
-                jobs = []
+                jobs, rounds, planned = [], {}, collections.Counter()
+
+                def next_round(kind, split):
+                    """The next cases of this kind, if there's a round left."""
+                    numbers = next(rounds[kind, split], ())
+                    planned[kind, split] += len(numbers)
+                    return [(f"{kind}, {split}, number {n}", (kind, split), pool.submit(one, kit, split, kind, n, step, given.seed)) for n, step in numbers]
+
                 for split in splits if kinds else ():
                     opening, steps, roots = measure(kit, split)
                     print(f"{split}: opening takes {opening} steps and the work {steps}, with {sum(roots.values())} new roots. Those of shop come at {kit.shop_roots[split]}", flush=True)
                     for kind, count in kinds.items():
                         every = given.every or max(1, steps // count)
-                        numbers = [(n, step) for n, step in enumerate(range(1 + given.seed % every, steps + 1, every)) if given.one in (None, n)]
-                        if not numbers:
+                        all_rounds = moments(steps, every, given.seed)
+                        numbered = enumerate(itertools.chain(*all_rounds))
+                        if given.one is None:
+                            rounds[kind, split] = iter([list(itertools.islice(numbered, len(r))) for r in all_rounds])
+                        else:
+                            rounds[kind, split] = iter([[(n, step) for n, step in numbered if n == given.one]])
+                        new = next_round(kind, split)
+                        if not new:
                             sys.exit(f"{kind}, {split}: there's no case to do, out of {steps} steps")
-                        jobs += [(f"{kind}, {split}, number {n}", (kind, split), pool.submit(one, kit, split, kind, n, step, given.seed)) for n, step in numbers]
+                        jobs += new
                 jobs += [(check.__name__.replace("_", " "), None, pool.submit(known, check, kit)) for check in checks]
 
                 # If it's stopped, it still says what it did. `timeout` stops the programs that this uses too, so a case that breaks after that shows
@@ -1773,6 +1803,7 @@ def main():
                         job.cancel()
                 for s in (signal.SIGTERM, signal.SIGINT):
                     signal.signal(s, stop)
+                # A kind can get another round while this goes on, and then the list gets longer.
                 for name, key, job in jobs:
                     try:
                         c = job.result()
@@ -1796,6 +1827,11 @@ def main():
                         found[key] += c.found
                         late += c.late
                         cautious += c.cautious
+                        if tried[key] == planned[key] and not stopped and (yet := missing(*key, found[key])):
+                            new = next_round(*key)
+                            if new:
+                                print(f"{', '.join(key)}: {len(new)} more cases, because this hasn't happened yet: {', '.join(yet)}", flush=True)
+                                jobs += new
                     else:
                         print(c, flush=True)
         finally:
@@ -1804,11 +1840,9 @@ def main():
     for (kind, split), n in tried.items():
         counts = found[kind, split]
         print(f"{kind}, {split}: {n} cases. " + ", ".join(f"{what}: {k}" for what, k in sorted(counts.items()) if k))
-        for what in MUST[kind] if is_whole else ():
-            for name in SPLITS[split]["names"] if "DISK" in what else ("",):
-                if not any(k and seen.startswith(what.replace("DISK", name)) for seen, k in counts.items()):
-                    problems += 1
-                    print(f"MISSED   {kind}, {split}: this never happened, so the run shows nothing about it: {what.replace('DISK', name)}")
+        for what in missing(kind, split, counts) if is_whole else ():
+            problems += 1
+            print(f"MISSED   {kind}, {split}: this never happened, so the run shows nothing about it: {what}")
     if late:
         print(f"KNOWN    {len(late)} answers came more than {SLACK:.0f} s after their time limit, because a write waits for a hanging disk without end. The latest took {max(late):.1f} s.")
     if cautious:

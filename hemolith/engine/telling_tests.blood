@@ -25,12 +25,38 @@ test "telling: each of many notes is told, a few at a time and in order" {
     assert listen(mut all) == texts
 }
 
+test "telling: what there's no room for is counted" {
+    let all = notes(MOST_NOTES, "short")
+    let texts = [n.text.clone() for n in all]
+    for i in 0u64..3 { add_note(mut all, "too many $i") }
+    texts.push("3 more things happened, and there was no room to say what.")
+    assert [n.text.clone() for n in all] == texts
+    // Once that has been told, it can't change any more.
+    all[MOST_NOTES].told = .Some(0)
+    add_note(mut all, "too many")
+    assert all.len() == MOST_NOTES + 2
+    assert all[MOST_NOTES + 1].text == "1 more thing happened, and there was no room to say what."
+    all.truncate(MOST_NOTES + 1)
+    all[MOST_NOTES].told = .None
+    assert listen(mut all) == texts
+    add_note(mut all, "there's room again")
+    assert listen(mut all) == ["there's room again"]
+}
+
 test "telling: a note that's too long for the others is told by itself" {
     let all = notes(2, "short")
     all.push(Note { text: "long ".repeat(140), told: .None })
     all.push(Note { text: "last", told: .None })
     let texts = [n.text.clone() for n in all]
     assert listen(mut all) == texts
+}
+
+/// The first time can be too soon after the server's last line, and then the server says nothing.
+test "telling: a note is told a second time, however late that is" {
+    let all = notes(1, "one")
+    assert notes_now(mut all, 0).0.len() == 1
+    assert notes_now(mut all, 60_000 * MS).0.len() == 1
+    assert notes_now(mut all, 60_100 * MS).0.is_empty()
 }
 
 test "telling: a note stays long enough for the server to see it" {
