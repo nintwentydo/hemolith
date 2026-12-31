@@ -22,8 +22,9 @@ FOLDER is where everything is kept. Only one hemolith can use a folder at a time
 struct Failed { text: str }
 
 /// How many threads look after databases. Only a few of them work at once, and the rest take over from any that a disk holds up. So if a disk
-/// hangs, the healthy databases are looked after until it holds up this many.
-priv const KEEPERS: u64 = 16
+/// hangs, the healthy databases are looked after until it holds up this many. On a small machine Blood allows about 250 threads in all, and
+/// each connection needs one, so there shouldn't be many more.
+priv const KEEPERS: u64 = 8
 /// How long the server waits for all of them to be opened before it listens. One that takes longer is opened while the server runs. **Until
 /// it listens, `serve` itself never uses a database's folder,** because the disk might not answer.
 priv const OPEN_NS: u64 = 5_000_000_000

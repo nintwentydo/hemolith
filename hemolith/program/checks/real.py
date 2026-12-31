@@ -1,5 +1,6 @@
 """The real server, for the checks in this folder. The client comes from the server's own checks."""
 
+import http.client
 import os
 import random
 import re
@@ -132,14 +133,34 @@ class Real:
             while not self.is_stuck and (got := os.read(pipe, 4096)):
                 log.write(got)
 
-    def start(self, timeout=60):
+    def start(self, timeout=60, waits=True):
+        """The server waits five seconds for its databases, and then it listens without the ones that aren't open yet. That's only for a disk
+        that doesn't answer, but a very busy machine can be as slow. So this waits for them too, unless `waits` is False."""
+        began = time.monotonic()
         self.begin()
-        until = time.monotonic() + timeout
-        while time.monotonic() < until and self.process.poll() is None:
+        while time.monotonic() < began + timeout and self.process.poll() is None:
             if self.find_port():
+                while waits and time.monotonic() - began > 4.5 and self.is_opening() and time.monotonic() < began + timeout:
+                    time.sleep(0.05)
                 return self
             time.sleep(0.005)
         raise SystemExit(f"The server didn't start:\n{self.log()}")
+
+    def is_opening(self):
+        """Whether some database isn't open yet, as far as ann can tell."""
+        c = self.client()
+        try:
+            for name in c.manage("list_databases")["databases"]:
+                try:
+                    c.ask("select 1 as one", database=name)
+                except Refused as e:
+                    if "is being opened" in e.error["message"]:
+                        return True
+        except (Refused, ConnectionError, Incomplete, http.client.HTTPException):
+            pass  # The check itself finds out what's wrong.
+        finally:
+            c.close()
+        return False
 
     def find_port(self):
         found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
