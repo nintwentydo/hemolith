@@ -260,6 +260,37 @@ test "checking a request looks at the clock and the flag as it goes" {
     }
 }
 
+/// Checks a request like [[check_until]], and gives everything that the refusal says.
+priv fn words_until(known: view Structure, text: str, stop_at: u64, until: u64) -> str {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return "" }
+    let ticks = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    words_stoppable(known, request, text, ticks, stop, stop_at, until)
+}
+
+priv fn words_stoppable(known: view Structure, request: hemolith.query.Request, text: str, ticks: view std.sync.Atomic<u64>, stop: view std.sync.Atomic<bool>, stop_at: u64, until: u64) -> str {
+    let params = Params.new()
+    provide { StoppingClock(ticks, stop, stop_at) } {
+        let _ = check(request, text, known, params, 0, anything, Cutoff { until: .Some(until), stop: .Some(stop) }) catch { e => return error_text(e) }
+    }
+    "fine"
+}
+
+test "a change that's cut short while a saved rule is checked again doesn't blame the rule" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Checking this one again takes most of the looks at the clock.
+        let store = store_with("create table T (n int check (n > 0${" and n > 0".repeat(400)}))")?
+        defer MemoryStore.release(move store)
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        let text = "alter table T add column x int optional"
+        let (said, looks) = check_until(known, text, std.u64.MAX, std.u64.MAX)
+        assert said == "fine" && looks >= 10
+        for at in 1..=looks { assert words_until(known, text, std.u64.MAX, at) == error_text(took_too_long()) }
+        for at in 1..looks { assert words_until(known, text, at, std.u64.MAX) == error_text(was_stopped()) }
+    }
+}
+
 test "statements, expressions and copying all bring the next look at the clock closer" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let fields = std.text.join(["f$i int optional" for i in 0..1_000u64], ", ")

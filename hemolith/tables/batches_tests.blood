@@ -1,0 +1,136 @@
+/// How many entries a walk copies at a time, and batches that fill just as the rows end. Both with everything saved, and with changes that
+/// aren't saved yet.
+namespace hemolith.tables
+
+/// More than one copy has room for.
+priv const ROWS_TO_WALK: u64 = 1100
+
+test "batches: any guess about how many are looked at gives the same entries, wherever the caller stops" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 1..=ROWS_TO_WALK { let _ = put_row(m.schema(), "P", i, [])? }
+                save_it()?
+            }
+        }
+        let m = s.start()?
+        defer m.close()
+        let t = number_of_table(m.schema(), "P")
+        let spot = rows_spot(m.s.plan.with({ p => p.table_at(t) }) ?? 0)
+        for writing in [false, true] {
+            // Not saved: the last hundred are new, and every tenth row before that is gone.
+            let all: Vec<u64> = [i for i in 1..=ROWS_TO_WALK]
+            provide { Tables.Stored(m) } {
+                if writing {
+                    begin_now()?
+                    for i in 1u64..=100 { let _ = put_row(m.schema(), "P", 5000 + i, [])?; all.push(ROWS_TO_WALK + i) }
+                    let gone: Vec<u64> = [i for i in all if i % 10 == 0 && i <= ROWS_TO_WALK]
+                    let cleared: Vec<hemolith.run.RowAt> = []
+                    let _ = hemolith.run.Changes.delete(t, gone, 1000, hemolith.run.Cutoff {}, mut cleared)?
+                    all.retain { i => i % 10 != 0 || i > ROWS_TO_WALK }
+                }
+            let here = stand_at(m)
+            // The way a layer takes the session's desk, and gives it back.
+            let d = m.s.desk.with { mut own => std.mem.replace(mut own, Vec.new_linear<Desk>()) }
+            let wrong = ""
+            let tried: u64 = 0
+            for backwards in [false, true] {
+                let want = all.clone()
+                if backwards { want.reverse() }
+                for looks in [0u64, 1, 2, 3, 63, 64, 65, 66, 320, 321, 1023, 1024, 1025, 5000, std.u64.MAX - 1, std.u64.MAX] {
+                    for first in [0u64, 1, 2, 64, 1024] {
+                        for stop in [1u64, 2, 63, 64, 65, 321, 1024, 1025, 2000] {
+                            let got: Vec<u64> = []
+                            let done = try d[0].trees.walk(here, rows_tree(t), spot, [], .None, if backwards { .Backwards } else { .Forwards }, first, looks) { key, _value =>
+                                got.push(number_in(key) ?? 0)
+                                got.len() < stop
+                            }
+                            tried += 1
+                            if done.is_err() || d[0].trees.part.len() > MOST_COPIED || got.view_of() != want.view_of()[..std.num.min(stop, want.len())] { wrong = "writing $writing, backwards $backwards, looks $looks, first $first, stop $stop: ${got.len()}" }
+                        }
+                    }
+                }
+            }
+            let old = m.s.desk.with { mut own => std.mem.replace(mut own, move d) }
+            for x in move old { drop_desk(m.s.inner, move x) }
+            assert wrong == "" && tried == 1440
+            }
+        }
+    }
+}
+
+test "batches: a batch says there's more only when there is, saved or not" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for n in [1u64, 2, 3, 64, 65, 320, 321] {
+            let o = small()
+            create("/db$n", o)?
+            let db = open("/db$n", o)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            restructure_now(mut s, [new_table("P", [int_field("n")], [], .None), new_table("C", [text_field("a"), int_field("n"), ref_field("p", ["P"], .Restrict)], [], .None), new_index("C", ["n"])])?
+            for saved in [false, true] {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                let (p, c) = (number_of_table(schema, "P"), number_of_table(schema, "C"))
+                let .Some(t) = schema.table_named("C") else { assert false; return }
+                provide { Tables.Stored(m) } {
+                    if !saved {
+                        begin_now()?
+                        for i in 1..=n { let _ = put_row(schema, "P", i, [])? }
+                        // Some rows are long, and some of those so long that they're kept apart.
+                        for i in 1..=n { let _ = put_row(schema, "C", 1000 + i, [("a", .Text("x".repeat([10u64, 1500, 3000][i % 3]))), ("n", .Int((i * 7 % 5).to_i64())), ("p", ref_to(p, 1))])? }
+                    }
+                    let links = index_of(schema, "C", "p")
+                    let rows = hemolith.run.RowBatch.new()
+                    let numbers = hemolith.run.NumberBatch.new()
+                    for room in [0u64, 1, 2, n - 1, n, n + 1, 63, 64, 65, 1024, std.u64.MAX] {
+                        for bytes in [0u64, 1, 5000, 10_000_000] {
+                            let seen: u64 = 0
+                            while true {
+                                rows.reset(room, bytes)
+                                let more = hemolith.run.Rows.scan(c, if seen == 0 { .None } else { .Some(seen) }, mut rows)?
+                                assert rows.len() > 0 && rows.len() <= std.num.max(room, 1)
+                                for i in 0..rows.len() { seen += 1; assert rows.number(i) == seen && rows.row(i).len() > 8 }
+                                assert more == (seen < n)
+                                if !more { break }
+                            }
+                        }
+                        let seen: u64 = 0
+                        while true {
+                            numbers.reset(room)
+                            let more = hemolith.run.Rows.links(links, hemolith.run.RowAt { table: p, number: 1 }, if seen == 0 { .None } else { .Some(seen) }, mut numbers)?
+                            for x in numbers.numbers() { seen += 1; assert x == seen }
+                            assert numbers.len() > 0 && more == (seen < n)
+                            if !more { break }
+                        }
+                        numbers.reset(room)
+                        assert !hemolith.run.Rows.targets(links, p, .None, mut numbers)? && numbers.numbers() == [1u64]
+                        let want: Vec<u64> = []
+                        for v in 0u64..5 { for i in 1..=n { if i * 7 % 5 == v { want.push(i) } } }
+                        for backwards in [false, true] {
+                            let place = hemolith.run.Place {}
+                            let at: u64 = 0
+                            while true {
+                                numbers.reset(room)
+                                let more = hemolith.run.Rows.range(t.indexes[0].number, everything(), backwards, mut place, mut numbers)?
+                                for x in numbers.numbers() { assert x == want[if backwards { n - 1 - at } else { at }]; at += 1 }
+                                assert numbers.len() > 0 && more == (at < n)
+                                if !more { break }
+                            }
+                        }
+                    }
+                    if !saved { save_it()? }
+                }
+            }
+        }
+    }
+}

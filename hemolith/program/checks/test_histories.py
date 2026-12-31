@@ -1520,7 +1520,8 @@ class Recording(unittest.TestCase):
         waits, gone, tough = 'trap "exit 0" TERM; echo; while :; do sleep 0.01; done', "echo; exit 42", 'trap "exit 9" TERM; echo; while :; do sleep 0.01; done'
         for how, script, log, is_right in (("killed", waits, "", True), ("unplugged", waits, "", True), ("stopped", waits, "Stopped\n", True), ("killed", gone, "", False), ("unplugged", gone, "", False),
                                            ("stopped", gone, "Stopped\n", False), ("killed", "echo; exit 0", "", False), ("stopped", "echo; exit 0", "Stopped\n", False), ("stopped", tough, "Stopped\n", False),
-                                           ("stopped", waits, "Stopping\n", False), ("killed", "echo; kill -TERM $$", "", False)):
+                                           ("stopped", waits, "Stopping\n", False), ("killed", "echo; kill -TERM $$", "", False),
+                                           ("stopped", waits, "Stopped\nStopping\n", False), ("stopped", waits, "Stopped", False)):
             with self.subTest(how=how, script=script, log=log):
                 real, before = histories.Real.__new__(histories.Real), self.recorder.problems
                 real.data, real.starts, real.log_path, real.plug = self.folder, 1, self.folder / "log", None

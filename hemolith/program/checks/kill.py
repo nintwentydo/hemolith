@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 
-from real import TROUBLE, Incomplete, Real, Refused, build, uuid7
+from real import NOT_CLOSED, TROUBLE, Incomplete, Real, Refused, build, uuid7
 
 DATABASES = ("one", "two")
 STRUCTURE = """
@@ -79,6 +79,7 @@ class Writer:
     def __init__(self, w, seed, seen):
         self.w, self.random, self.seen = w, random.Random(f"{seed}/{w}"), seen
         self.database = DATABASES[w % len(DATABASES)]
+        self.folder = f"databases/{w % len(DATABASES) + 1}"
         self.next = 1
         self.writes = {}  # number -> "yes", "no" or "maybe"
         self.unanswered = {}  # number -> the body of a write with an ID that nobody has heard back about
@@ -182,6 +183,7 @@ class Writer:
         counter = self.random.choice(COUNTERS)
         given = {"w": self.w, "n": n, "amount": self.random.randint(1, 100), "counter": counter,
                  "pad": "x" * self.random.choice((0, 10, 10, 100, 1000, 9000))}
+        began = client.server.journal_size()
         if self.random.random() < 0.5:
             went, _ = self.send(client, self.body(ADD, given))
             self.writes[n] = went
@@ -191,6 +193,8 @@ class Writer:
             went, reply = self.send(client, body)
             if went == "yes":
                 self.answered(n, body, reply)
+        if went == "yes":
+            client.server.saved(self.folder, began)
         self.counts["add " + went] += 1
 
     def note(self, client):
@@ -290,7 +294,7 @@ def fail_now_and_then(server, ending, rng):
         fails[0] += server.flush_failed()
 
 
-fails = [0]
+fails = [0, 0]  # flushes, and stops once that database worked again
 away = set()  # the writers whose database is away because its disk failed
 
 
@@ -328,6 +332,7 @@ def main():
     options.add_argument("--log-mb", type=int, default=1, help="how big the log gets before its pages are moved. Small means often.")
     options.add_argument("--plug", action="store_true", help="a kill also takes what wasn't flushed")
     options.add_argument("--fail", action="store_true", help="flushes of one database fail now and then")
+    options.add_argument("--stops", type=float, default=20, help="how many in 100 endings are normal stops")
     given = options.parse_args()
     if given.fail:
         failing.add("one")
@@ -363,11 +368,18 @@ def main():
             if not server.alive():
                 problem(f"the server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
                 ending.set()
-            elif rng.random() < 0.2:
-                code = server.stop()
+            elif rng.random() * 100 < given.stops:
+                luck = rng.random() if given.fail else 1
+                if luck < 0.5:
+                    # From here on that disk never works again, so the server can't close this database properly, and has to say so.
+                    server.fail_flush("databases/1/", lose=rng.random() < 0.5, always=100)
+                elif luck < 0.8:
+                    # An old failure is no reason to say that, once the database has been opened again.
+                    fails[1] += server.wait_for_save("databases/1")
+                wrong = server.stop_after_trouble([w.folder for w in writers])
                 endings["stopped"] += 1
-                if code != 0 or not server.log().endswith("Stopped\n"):
-                    problem(f"SIGTERM ended it with {code}: {server.log()[-300:]}")
+                if wrong:
+                    problem(f"SIGTERM: {wrong}")
             else:
                 server.pull_plug(rng) if given.plug else server.stop(signal.SIGKILL)
                 endings["killed"] += 1
@@ -378,7 +390,7 @@ def main():
                     problem("a client is still waiting, a minute after the server went away")
             for line in server.odd_lines():
                 said = TROUBLE.sub("", line)
-                is_known = said.startswith(("Database 1 stopped: ", "Database 1 can't be opened: the disk said: Input/output error")) if said != line else line == "Upkeep works again"
+                is_known = said.startswith(("Database 1 stopped: ", "Database 1 can't be opened: the disk said: Input/output error")) if said != line else line == "Upkeep works again" or line.startswith(("Database 1 stopped: ", NOT_CLOSED + "databases/1. "))
                 if not (given.fail and (line.startswith("plug: failed a flush") or is_known)):
                     problem(f"the server said: {line}")
             (server.folder / "fail").unlink(missing_ok=True)
@@ -406,6 +418,7 @@ def main():
             problem("the power cuts took hardly anything away, so this shows nothing")
     waits = sorted(t for w in writers for t in w.waits)
     if given.fail:
+        print(f"{server.badly_closed} stops couldn't close a database properly, and said so. {fails[1]} came once it worked again after a failure")
         print(f"{fails[0]} flushes failed. Clients waited {waits[len(waits) // 2]:.2f} s for the database, or {waits[-1]:.2f} s at most." if waits else "No flush failed.")
         if not waits:
             problem("no client saw the database go and come back")

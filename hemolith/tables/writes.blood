@@ -58,6 +58,11 @@ struct Work {
     is_limit_new: bool,
     /// The structure has changed in this request, so what an earlier delete did went by other rules.
     is_restructured: bool,
+    /// Changing the structure meant going through every row of a table.
+    is_slow: bool,
+    /// A structure change took a tree away, and one added something or made the structure longer.
+    has_drops: bool,
+    has_additions: bool,
     /// Finished parts of the log record.
     record: Vec<u8>,
     has_inserts: bool,
@@ -73,7 +78,7 @@ priv const KEPT: u64 = 512
 fn Work.new(key: std.crypto.SipKey) -> Work {
     Work {
         key, changed: std.SecureMap.with_key(key), bytes: [], earlier: [], gone: std.SecureMap.with_key(key), gone_ids: std.SecureMap.with_key(key), pending: std.SecureMap.with_key(key),
-        reserves: std.SecureMap.with_key(key), limit: .None, is_limit_new: false, is_restructured: false, record: [], has_inserts: false, has_deletes: false,
+        reserves: std.SecureMap.with_key(key), limit: .None, is_limit_new: false, is_restructured: false, is_slow: false, has_drops: false, has_additions: false, record: [], has_inserts: false, has_deletes: false,
     }
 }
 
@@ -94,6 +99,9 @@ fn Work.clear(mut w: Work) {
     w.limit = .None
     w.is_limit_new = false
     w.is_restructured = false
+    w.is_slow = false
+    w.has_drops = false
+    w.has_additions = false
     w.record.clear()
     w.has_inserts = false
     w.has_deletes = false
@@ -373,7 +381,7 @@ fn find_users(m: Here, plan: Plan, mut d: Desk, i: u64, target: RowKey, cutoff: 
         }
         if !more { return false }
         cutoff.check()?
-        more = d.trees.next_part(m, tree, plan.index_spot(i), d.from, to, .Forwards) catch { e => fail .Failed(e) }
+        more = d.trees.next_part(m, tree, plan.index_spot(i), d.from, to, .Forwards, MOST_COPIED) catch { e => fail .Failed(e) }
     }
 }
 
