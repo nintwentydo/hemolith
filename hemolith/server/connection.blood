@@ -15,6 +15,13 @@ priv fn take_connections(waiting: std.sync.Channel<std.os.Fd>, shared: Shared)
 /// How long a connection that there's no room for gets to send the start of a request.
 priv const FIRST_BYTES_MS: u64 = 100
 
+/// Waits for the first letter of a request, which is enough to know a HEAD by. Empty lines can come before it, up to the size of a head.
+priv fn wait_for_letter(fd: std.os.Fd, mut c: Conn, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + FIRST_BYTES_MS * MS
+    while blank_start(c.rx.view_of()) == c.rx.len() && c.rx.len() < shared.settings.max_head_bytes
+        && receive(fd, mut c, until, STOPPING, shared) == .More {}
+}
+
 /// Tells each connection there's no room for it.
 priv fn turn_away(extra: std.sync.Channel<std.os.Fd>, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let error = hemolith.wire.Error.new(.Busy, "too_many_connections",
@@ -23,8 +30,8 @@ priv fn turn_away(extra: std.sync.Channel<std.os.Fd>, shared: Shared) needs { st
     while true {
         let fd = extra.recv() catch { std.sync.ChannelClosed {} => return }
         with_conn(move fd, shared) { fd, mut c =>
-            // Only a client that has asked by now can hear about a HEAD without a body. For one that hasn't, nobody can know.
-            let _ = receive(fd, mut c, std.sys.Clock.now() + FIRST_BYTES_MS * MS, STOPPING, shared)
+            wait_for_letter(fd, mut c, shared)
+            // If nothing has come by now, nobody can know that a HEAD will.
             c.head_only = asks_for_head(c.rx.view_of())
             put_error(mut c, 503, error, "", false)
             let _ = send_all(fd, mut c, std.sys.Clock.now() + 500 * MS, shared)
