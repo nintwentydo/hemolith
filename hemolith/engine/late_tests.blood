@@ -4,9 +4,9 @@ namespace hemolith.engine
 priv const PASSWORD: str = "long enough for a test"
 
 /// A server with one admin, ann.
-priv fn with_ann() -> (Engine, hemolith.access.Login) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, hemolith.access.Error } {
+priv fn with_ann() -> (Engine, hemolith.access.Login) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error, hemolith.access.Error } {
     let options = Options { database: small_options() }
-    set_up("/srv")?
+    set_up("/srv", options)?
     let state = hemolith.access.State.new()?
     match move state.add_admin_without_login("ann", .Some(PASSWORD))? { .Some(p) => { let _ = hemolith.access.Password.into_text(move p) }, .None => () }
     let first = open("/srv", options)?
@@ -31,7 +31,7 @@ priv fn ask(e: Engine, by: hemolith.access.Login, allowed: hemolith.access.Allow
 }
 
 test "a write for a database that's gone leaves nothing behind in a new one with the same name" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let (e, ann) = with_ann()?
         defer e.close()
         e.create_database("shop")?
@@ -53,7 +53,7 @@ test "a write for a database that's gone leaves nothing behind in a new one with
 }
 
 test "a late request doesn't hear why another database with the same name can't be opened" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let (e, ann) = with_ann()?
         defer e.close()
         e.create_database("shop")?
@@ -70,7 +70,7 @@ test "a late request doesn't hear why another database with the same name can't 
 
 test "closing names the databases that nobody could close properly, and says nothing after a good day" {
     for is_good in [true, false] {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let (e, _) = with_ann()?
             let made = try { e.create_database("shop")?; e.create_database("other")? }
             let numbers: Vec<u32> = e.places.all.with { mut all => [all[i].number for i in 0..all.len_linear()] }
@@ -88,7 +88,7 @@ test "closing names the databases that nobody could close properly, and says not
 }
 
 test "the files of a database that couldn't be made are left to one keeper" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let (e, _) = with_ann()?
         defer e.close()
         let (number, _) = e.take_number()?

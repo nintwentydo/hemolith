@@ -11,11 +11,11 @@ Copy each block into a terminal, in order. You need Linux, [Blood](https://blood
 From the top folder of the repository:
 
 ```sh
-TRIAL=$(realpath "$(mktemp -d)") &&
+TRIAL=$(realpath "$(mktemp -d -p ~)") &&
 blood build hemolith.program.main --release -o "$TRIAL/hemolith"
 ```
 
-`mktemp` makes a new, empty folder for this page, so nothing of yours is touched.
+`mktemp` makes a new, empty folder for this page in your home folder, so nothing of yours is touched. It isn't in `/tmp`, because that's often in memory, and Hemolith only makes databases on [disks it was tested on](server.md#which-disks): ext4 and XFS.
 
 ## Set it up
 

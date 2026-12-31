@@ -46,7 +46,7 @@ priv fn fill_the_log(db: Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Ra
 }
 
 /// Opens the store as usual, and keeps each record that it does again.
-priv fn read_the_log(folder: str, mut records: Vec<Vec<u8>>) needs { std.sys.Fs } fails { hemolith.store.Error } {
+priv fn read_the_log(folder: str, mut records: Vec<Vec<u8>>) needs { std.sys.Fs, hemolith.direct.Disk } fails { hemolith.store.Error } {
     let again = Replay.new()
     let store = hemolith.store.open<hemolith.store.Error>(folder, small().store) { mut w, s, r => records.push(r.bytes.clone()); again.apply(mut w, s, r)? }?
     store.close()
@@ -62,7 +62,7 @@ priv fn is_refused(s: hemolith.store.Session, bytes: [u8]) -> bool needs { std.s
 }
 
 test "log: a damaged record never makes it trap, wherever the damage is" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let records: Vec<Vec<u8>> = []
         // Opening it clears the log once it's done, so what `create` left has to be read first.
@@ -149,7 +149,7 @@ priv fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sy
 @derive(Copy, Eq, Show)
 priv enum Before { JustMade, OnlyInTheLog, OnlyInTheData, InBoth }
 
-priv fn live_before(before: Before) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn live_before(before: Before) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     create("/db", small())?
     if before == .JustMade { return }
     let db = open("/db", small())?
@@ -169,7 +169,7 @@ priv fn live_before(before: Before) needs { std.sys.Fs, std.sys.Clock, std.sys.R
     }
 }
 
-priv fn what_it_has() -> Vec<(u64, u64, u64)> needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.pages.Error } {
+priv fn what_it_has() -> Vec<(u64, u64, u64)> needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.pages.Error } {
     let db = open("/db", small())?
     defer db.close()
     check_database(db)?
@@ -183,7 +183,7 @@ priv fn what_it_has() -> Vec<(u64, u64, u64)> needs { std.sys.Fs, std.sys.Random
 test "log: when a log file is wiped, opening says so or nothing is missing" {
     let (refused_ones, whole_ones) = (0u64, 0u64)
     for before in [Before.JustMade, .OnlyInTheLog, .OnlyInTheData, .InBoth] {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             live_before(before)?
             let good = [whole_file("/db/$name")? for name in ["data", "log0", "log1"]]
             let all = what_it_has()?

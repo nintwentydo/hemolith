@@ -54,7 +54,7 @@ priv fn change_when_full(mut s: Session, changes: [hemolith.schema.Change]) -> s
 }
 
 /// A database with a big table, a tiny one and one that fills the disk. Then there's no room left on it.
-priv fn full_database(room: u64) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn full_database(room: u64) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Disk, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let db = database_of([new_table("Big", [text_field("t"), int_field("n")], [["n"]], .None), new_table("Small", [text_field("t")], [], .None), new_table("Tiny", [int_field("n")], [], .None), new_index("Big", ["t"]), new_index("Tiny", ["n"])])?
     errdefer db.close()
     {
@@ -79,7 +79,7 @@ test "full: a table or an index can be dropped when the disk is full, and then t
     let drops: Vec<(str, hemolith.schema.Change)> = [("a big table", .DropTable("Big")), ("a big index", index_on("Big", "t")), ("a tiny table", .DropTable("Tiny")), ("a tiny index", index_on("Tiny", "n"))]
     for i in 0..drops.len() {
         for room in rooms() {
-            provide { std.sys.MemFs, DiskState, DiskFs, At(MORNING), Drawn(1) } {
+            provide { std.sys.MemFs, DiskState, DiskFs, DiskItself, At(MORNING), Drawn(1) } {
                 let db = full_database(room)?
                 defer db.close()
                 let s = db.open_session()?
@@ -107,7 +107,7 @@ test "full: a request that drops something and adds something else is refused wh
     for i in 0..adds.len() {
         let refused_ones: u64 = 0
         for room in rooms() {
-            provide { std.sys.MemFs, DiskState, DiskFs, At(MORNING), Drawn(1) } {
+            provide { std.sys.MemFs, DiskState, DiskFs, DiskItself, At(MORNING), Drawn(1) } {
                 let db = full_database(room)?
                 defer db.close()
                 let s = db.open_session()?

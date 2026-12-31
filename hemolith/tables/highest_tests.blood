@@ -38,7 +38,7 @@ priv fn add_rows(mut s: Session, ids: [u64]) needs { std.sys.Fs, std.sys.Clock, 
 }
 
 test "reads: the highest row number only changes when the rows do" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         {
             let db = database_of([new_table("T", [text_field("body")], [], .None)])?
             defer db.close()
@@ -137,7 +137,7 @@ priv layer BlindFs: std.sys.Fs needs { std.sys.Fs, Blinder } {
 }
 
 test "reads: a read that fails doesn't make a table look empty" {
-    provide { std.sys.MemFs, Blinding, BlindFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, Blinding, BlindFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         {
             let db = database_of([new_table("T", [text_field("body")], [], .None)])?
             defer db.close()
@@ -171,7 +171,7 @@ test "reads: a read that fails doesn't make a table look empty" {
 }
 
 test "reads: a row or an index entry whose number is damaged is an error" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [["n"]], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -221,7 +221,7 @@ test "reads: a row or an index entry whose number is damaged is an error" {
 }
 
 test "reads: a link whose other end is damaged is an error, and not a link to nothing" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("L", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.Between { a: "a", b: "b" }))])?
         defer db.close()
         let s = db.open_session()?

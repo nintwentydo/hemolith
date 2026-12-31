@@ -10,7 +10,7 @@
 //
 // The server makes a folder only where there's nothing at all, and deletes one only if the file in it says that it may. A folder with
 // two of those files is a mix of two databases, such as when someone copied one folder over another. Nobody can say whose rows are in
-// it, so the server neither opens nor deletes it.
+// it, so the server neither opens nor deletes it. The same goes if the file called `data` has another database's ID in it.
 namespace hemolith.engine
 
 priv fn new_mark(id: std.Uuid) -> str { "new.$id" }
@@ -95,6 +95,9 @@ fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fai
             locks.push_linear(move lock)
             if taken is .Err(why) { if why.kind == .WouldBlock { return .Some("another program has that database open") }; fail disk_error(why) }
         }
+        // Somebody can have put another database's file in here, and it may be the only copy.
+        let whose = hemolith.store.id_in(folder) catch { why => fail disk_error(why) }
+        if whose is .Some(id) { if id != d.id { return .Some("the file called data in there is from another database") } }
         // Once a database has had a name, it has no `data.new` any more. So that one would be someone else's.
         let has_had_name = is_there("$folder/${named_mark(d.id)}")?
         // The mark goes last. Until then, the next start can see that it may go on with this.

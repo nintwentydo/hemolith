@@ -44,6 +44,10 @@ TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
 STARTING = ("blood", "test", "hemolith/engine", "-k", "starting again:")
 USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
 
+# How the store flushes the folders above a new database.
+STORE_NAMES = """        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up)) catch { e => if !(there && e.kind is .Denied | .Invalid | .NotPermitted) { fail disk_error(e) } }
+"""
+
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice. Several pieces of code go in tuples,
 # and so do their files if they aren't all in the same one.
 MISTAKES = [
@@ -87,6 +91,8 @@ MISTAKES = [
     ("links are deleted as if the server had made them", E + "folders.blood", "    there.kind == .File\n", "    there.kind != .Dir\n", ("old_list.py", "--only", "mixed up")),
     ("a folder that's a mix of two databases is used and deleted", E + "folders.blood",
      "        if found.is_some() || !is_plain_file(", "        if !is_plain_file(", ("old_list.py", "--only", "mixed up")),
+    ("a removed database takes another one's data file with it", E + "folders.blood",
+     "if id != d.id { return .Some(", "if false { return .Some(", ("old_list.py", "--only", "mixed up")),
     ("any file whose name starts like a mark counts as one", E + "folders.blood",
      "    (try std.Uuid.parse(id)) is .Ok(_)\n", "    !id.is_empty()\n", ("old_list.py", "--only", "not its own")),
     ("a database's files go while another server uses them", E + "folders.blood",
@@ -108,7 +114,7 @@ MISTAKES = [
      "    let marked = try is_its_own(e.database_folder(number), id)\n", "    let marked: Result<bool, Error> = .Ok(true)\n", ("old_list.py",)),
     ("the number of a folder that's there already is used again", E + "engine.blood",
      "while number < std.u32.MAX && is_there(", "while false && is_there(", ("old_list.py",)),
-    ("a database's ID isn't looked at when it's opened", E + "keep.blood", "    if !is_right {\n", "    if false {\n", ("old_list.py",)),
+    ("a database's ID isn't looked at when it's opened", E + "keep.blood", "{ .Some(d.id) } else { .None },", "{ .Some(d.id) } else { .Some(d.id) },", ("old_list.py",)),
     ("a database that got its name still counts as one that never had one", E + "folders.blood",
      "(d.stage != .BeingMade && mark == named_mark(d.id))", "mark == named_mark(d.id)", ("old_list.py",)),
     ("nobody hears about folders that aren't on the list", E + "folders.blood", "if !is_known { found.push", "if false { found.push", ("old_list.py",)),
@@ -121,9 +127,10 @@ MISTAKES = [
     ("the server doesn't look which list of databases was saved", E + "engine.blood",
      "        if why is .MaybeSaved { e.is_unsure.store(true, .Release) }\n", "", USERS),
     ("a write that nobody knows about sounds like one that failed", E + "words.blood", "    let r = if e.maybe_done && ", "    let r = if false && ", FAIL),
-    ("the names of a new server's folders aren't flushed", E + "own.blood", "    keep_folder(folder)?\n", "", cuts("setting")),
-    ("the name of a new database's folder isn't flushed", E + "engine.blood",
-     "    flush_names(\"${e.folder}/databases\")?\n    open_database(", "    open_database(", ("cuts.py", "--only", "making", "--every", "5")),
+    # The store flushes these names too, and so does the engine when it opens. So all of them have to go.
+    ("the names of a new server's folders aren't flushed", (E + "own.blood", E + "engine.blood", S + "open.blood"), ("    keep_folder(folder)?\n",) * 2 + (STORE_NAMES,), ("",) * 3, cuts("setting")),
+    ("the name of a new database's folder isn't flushed", (E + "engine.blood", S + "open.blood"),
+     ("    flush_names(\"${e.folder}/databases\")?\n    let made = open_database(", STORE_NAMES), ("    let made = open_database(", ""), ("cuts.py", "--only", "making", "--every", "5")),
     # The folder has a lock, and so does the small database in it. Either is enough once there's an admin, so both have to go.
     ("two servers can use one folder", (E + "own.blood", "hemolith/store/open.blood"),
      ("    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { std.sys.IoError { kind: .WouldBlock, .. } => fail Error.InUse, e => fail disk_error(e) }\n",) * 2,
@@ -216,6 +223,8 @@ MISTAKES = [
      "    push_varint(mut r, steps.len())\n    for step in steps {", "    push_varint(mut r, 0)\n    for step in steps[..0] {", structure("cuts")),
     ("a new structure is answered before it's in the log", S + "write.blood",
      "    if (try log.wait(logged)).is_err() {", "    if logged < 6 && (try log.wait(logged)).is_err() {", structure("cuts")),
+    ("the server opens a data file from another database", E + "place.blood", "hemolith.store.Options { id: .Some(id), ..o.store.clone() }", "o.store.clone()",
+     ("blood", "test", "hemolith/engine", "-k", "opening: a data file")),
     ("a long line about folders that stay is cut off", E + "keep.blood",
      "if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }", "if false { break }", TELLING),
     ("what happened is forgotten if it didn't fit", E + "keep.blood",

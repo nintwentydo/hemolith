@@ -77,7 +77,7 @@ priv fn wanted(args: Vec<str>) -> Wanted fails { Broken } {
     w
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, hemolith.store.Error, Broken } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, hemolith.direct.Disk } fails { std.sys.IoError, hemolith.store.Error, Broken } {
     let args = std.os.args()
     if args.len() < 2 { std.sys.Stdio.eprintln("usage: store_check create|cramped|run|show|load|save|order|read|long|fill|open|idle|check FOLDER [name=number...]"); return 2 }
     let folder = args[1].clone()

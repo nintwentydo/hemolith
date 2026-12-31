@@ -33,7 +33,7 @@ priv fn saved_at(s: Session, tree: u64, key: [u8]) -> Vec<u8> needs { std.sys.Fs
 }
 
 test "check: it names every kind of damage" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([
             new_table("P", [int_field("n")], [["n"]], .None),
             new_table("L", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.Between { a: "a", b: "b" })),
@@ -158,7 +158,7 @@ test "check: it names every kind of damage" {
 }
 
 test "check: a row that's found by an ID has to have that ID" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -191,7 +191,7 @@ test "check: a row that's found by an ID has to have that ID" {
 
 /// The settings that have to be there, and what each is allowed to say.
 test "check: it looks at every setting" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -282,7 +282,7 @@ priv fn settings_said(mut s: Session) -> Vec<str> needs { std.sys.Fs } fails { E
 }
 
 test "check: it never gives more problems than it was asked for" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [["n"]], .None), new_index("P", ["n"])])?
         defer db.close()
         let s = db.open_session()?
