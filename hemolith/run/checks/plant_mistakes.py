@@ -26,6 +26,8 @@ PACKAGE = Path("hemolith/run")
 
 # What goes wrong, the file, the code as it is, and the broken version.
 MISTAKES = [
+    ("a row that has been deleted is still found where it was", "runner.blood",
+     "    for i in 0..r.spots.len() { r.spots[i] = EMPTY_SPOT }\n", ""),
     ("a walk stops one step early", "walks.blood",
      "let last = if found.hops[i].included { n } else { n.saturating_sub(1) }", "let last = n.saturating_sub(1)"),
     ("a row that isn't there is taken for the first one", "evaluate.blood",
@@ -80,6 +82,22 @@ MISTAKES = [
      "if same_field(c.plan, field, wanted) { .Row(level) } else { return .None }", ".Row(level)"),
     ("a filter that can be refused is skipped", "lead.blood",
      "        if !safe[i] { return .None }\n", "        if !safe[i] { continue }\n"),
+    ("a request is refused for what a shortcut tried", "turns.blood",
+     "    r.work_left = t.left\n    r.spare", "    r.spare"),
+    ("a shortcut that has everything that's left and runs out ends the request", "turns.blood",
+     "(no_work && (led || t.given < t.left))", "(no_work && t.given < t.left)"),
+    ("a shortcut that needs too much memory ends the request", "turns.blood",
+     "!(no_memory && led)", "true"),
+    ("a lost turn keeps its memory", "turns.blood",
+     "    drop_buffers(mut r, t)\n    r.work_left", "    r.work_left"),
+    ("there's no end to what shortcuts can waste", "turns.blood",
+     "    if t.given > r.spare {", "    if t.given > r.spare && r.states.is_empty() {"),
+    ("only the shortcut gets a longer turn", "turns.blood",
+     "begin_turn(mut r, mut t, if led { .Plainly } else { .ByLead })", "begin_turn(mut r, mut t, .ByLead)"),
+    ("only the plain way gets a longer turn", "turns.blood",
+     "begin_turn(mut r, mut t, if led { .Plainly } else { .ByLead })", "begin_turn(mut r, mut t, .Plainly)"),
+    ("the groups of a lost turn stay", "select.blood",
+     "        r.adders.clear()\n        empty_held(mut r.keys)\n    }\n    fail", "    }\n    fail"),
 ]
 
 
@@ -120,8 +138,11 @@ def try_one(folder, mistake, always_random):
                 return False, "it doesn't build"
             code, said = run(folder, 100, sys.executable, str(folder / PACKAGE / "checks/shortcuts.py"), "./planted", "--count", "1000000", "--seconds", "50",
                              "--quick", "--stop-after", "1", "--seed", "7")
-            if code != 0:
-                by.append("the random requests" if code else "the random requests, by never ending")
+            # Only a difference counts. If the check itself broke or never ended, that proves nothing.
+            if code == 1 and "\nFirst: " in "\n" + said:
+                by.append("the random requests")
+            elif code != 0:
+                return False, "the random requests " + ("never ended" if code is None else f"broke: {said[-300:]}")
         return bool(by), " and ".join(by) or "nothing noticed"
     finally:
         path.write_text(text)

@@ -6,19 +6,26 @@ priv fn small_answer(p: Plan, mut r: Runner, number: u32, node: Node) -> Cell ne
     let fixed = node.reads == NOTHING
     if fixed { if r.known[number.to_u64()] is .Some(cell) { return cell } }
     let s: view Small = p.smalls[number.to_u64()]
-    let found = match s.work {
-        .Exists => exists_answer(p, mut r, s)?,
-        .One => one_answer(p, mut r, s, node.at)?,
-        .CountRows => count_answer(p, mut r, s)?,
-        .List => list_answer(p, mut r, s)?,
-        .Total { what, kind, places } => added_answer(p, mut r, s, what, kind, places, node.at)?,
-    }
+    let turns = first_turn(p, mut r, s.body)
+    let result = try small_once(p, mut r, s, node.at)
+    while another_turn(mut r, mut turns, result.is_err()) { result = try small_once(p, mut r, s, node.at) }
+    let found = result?
     if fixed {
         let kept = keep(p, mut r, found, .Known)?
         r.known[number.to_u64()] = .Some(kept)
         return kept
     }
     found
+}
+
+priv fn small_once(p: Plan, mut r: Runner, s: Small, at: hemolith.query.Span) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    match s.work {
+        .Exists => exists_answer(p, mut r, s)?,
+        .One => one_answer(p, mut r, s, at)?,
+        .CountRows => count_answer(p, mut r, s)?,
+        .List => list_answer(p, mut r, s)?,
+        .Total { what, kind, places } => added_answer(p, mut r, s, what, kind, places, at)?,
+    }
 }
 
 priv fn exists_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {

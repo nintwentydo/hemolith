@@ -100,12 +100,10 @@ priv fn most_hops(p: Plan, mut r: Runner, l: Loop, found: Routes) -> u64 needs {
 
 priv fn pinned(p: Plan, mut r: Runner, loop_number: u32) -> hemolith.graph.Pin needs { Rows, std.sys.Clock } fails { Stop } {
     if loop_number == NOTHING { return .Any }
-    let rows: Vec<u64> = []
-    start(p, mut r, loop_number)?
-    while next(p, mut r, loop_number)? {
-        rows.push(r.spots[0].number)
-        hold_other(mut r, 8)?
-    }
+    let turns = first_turn(p, mut r, loop_number)
+    let result = try numbers_found(p, mut r, loop_number)
+    while another_turn(mut r, mut turns, result.is_err()) { result = try numbers_found(p, mut r, loop_number) }
+    let rows = result?
     // The walk sorts them too, but nothing can stop it. Once they're in order, that takes no time.
     let cutoff = r.cutoff
     let compared: u64 = 0
@@ -115,6 +113,17 @@ priv fn pinned(p: Plan, mut r: Runner, loop_number: u32) -> hemolith.graph.Pin n
         a.cmp(b)
     } catch { e => fail cut_off(mut r, e) }
     .Rows(rows)
+}
+
+/// The number of every row that a loop finds.
+priv fn numbers_found(p: Plan, mut r: Runner, n: u32) -> Vec<u64> needs { Rows, std.sys.Clock } fails { Stop } {
+    let numbers: Vec<u64> = []
+    start(p, mut r, n)?
+    while next(p, mut r, n)? {
+        numbers.push(r.spots[0].number)
+        hold_other(mut r, 8)?
+    }
+    numbers
 }
 
 /// Copies the next routes out of the walk. Gives false if there are none.

@@ -42,6 +42,8 @@ priv struct Runner {
     /// Why it was refused. Every function passes back a [[Stop]], and this is what it means.
     priv problem: Option<Error>,
     priv work_left: u64,
+    /// What shortcuts can still waste, which `work_left` doesn't pay for. See `turns.blood`.
+    priv spare: u64,
     /// Bytes that haven't added up to a unit of work yet.
     priv unpaid: u64,
     /// The most bytes it may hold.
@@ -57,6 +59,8 @@ priv struct Runner {
     priv shortcuts: bool,
     /// On for tests, which need to see what happens when it gives up on a shortcut. See [[check_warily]].
     priv wary: bool,
+    /// Both, except for tests.
+    priv allowed: Allowed,
     /// Whether this request has changed any rows. If so, a reference can point at a row that's gone.
     priv changed: bool,
     /// Keeps anyone from choosing values that make a set slow.
@@ -109,6 +113,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         route_loop: NOTHING,
         problem: .None,
         work_left: limits.work,
+        spare: limits.work,
         unpaid: 0,
         memory: std.num.min(limits.memory, MOST_MEMORY),
         other_bytes: 0,
@@ -117,6 +122,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         next_look: 0,
         shortcuts: r.shortcuts,
         wary: r.wary,
+        allowed: r.allowed,
         changed: false,
         hash_key,
     }

@@ -21,6 +21,7 @@ import argparse
 import collections
 import json
 import random
+import re
 import subprocess
 import sys
 import time
@@ -185,7 +186,7 @@ class Shapes:
     def request(self):
         self.params = {}
         make = self.pick(self.of_friends, self.of_friends, self.joined, self.joined, self.reaching, self.feed, self.feed, self.feed, self.newest, self.newest, self.pair_of_ends,
-                         self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards)
+                         self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted)
         text = make()
         return tuple(t.parse(text))
 
@@ -337,6 +338,43 @@ class Shapes:
         seen = self.pick("select id as i, n from Person", "select id as i, score, at from Post", self.of_friends(), self.feed(), self.joined())
         return "; ".join(x for x in (breaks[0], looks, breaks[1], seen) if x)
 
+    def deleted(self):
+        """Deletes some rows in one of many ways, and goes on to use the same IDs. Until the request ends, other rows can still point at them."""
+        table, uses = self.pick(
+            ("Person", [("Post", "author"), ("Post", "author"), ("Post", "about"), ("Link", "a"), ("Link", "b"), ("Link", "by"), ("Person", "boss"), ("Liked", "person")]),
+            ("Post", [("Liked", "post")]))
+        gone = self.rng.choice(self.rows[table])["id"] if self.rows[table] else row_id(9_999)
+        other = self.rng.choice(self.rows[table])["id"] if self.rows[table] else row_id(9_999)
+        gone, other = f"'{gone}'", f"'{other}'"
+        field = {"Post": "score", "Link": "w", "Person": "n", "Liked": "m"}
+        smalls = {"Person": [("posts", "Post", "author"), ("staff", "Person", "boss"), ("liked", "Liked", "person")], "Post": [("likes", "Liked", "post")]}[table]
+        small, inner, back = self.rng.choice(smalls)
+        beside = [x["id"] for x in self.rows[inner] if x[back] and f"'{x[back]}'" == gone]
+        ways = [f"id = {gone}", f"id = {gone} or id = {other}", self.simple("n" if table == "Person" else "score")]
+        if beside:
+            ways += [f"exists({small} where id = '{self.rng.choice(beside)}')"] * 3
+        if table == "Person":
+            ways += [f"exists({self.linked('')})", f"name = {self.pick(repr('ann'), repr('bob'), repr('p2'))}"]
+        steps = [f"delete from {table} where {self.rng.choice(ways)}"]
+        if self.chance(0.04):
+            steps.append(f"insert into Person set id = {gone}, name = 'again'" if table == "Person" else f"insert into Post set id = {gone}, author = {self.id_of('Person')}, at = 1, kind = 'x'")
+
+        def follow(name, to):
+            where = f"{to} = {gone}"
+            if self.chance(0.2):
+                where = self.wheres(where, likely=0.5, extra=[lambda: self.simple(field[name])])
+            return self.pick(f"update {name} set {field[name]} = 4 where {where}", f"update {name} set {to} = {other} where {where}", f"delete from {name} where {where}",
+                             f"update {name} set {field[name]} = 4 where {where}")
+        for name, to in self.rng.sample(uses, min(len(uses), self.pick(1, 1, 2, 3))):
+            steps.append(follow(name, to))
+        # Most requests that leave something pointing at a row that's gone are refused, and then there's little to compare.
+        if self.chance(0.75):
+            for name, to in dict.fromkeys(uses):
+                steps.append(self.pick(f"update {name} set {to} = {other} where true", f"update {name} set {to} = {other} where true", f"delete from {name} where true"))
+        name, to = self.rng.choice(uses)
+        steps.append(self.pick(f"select id as i, {field[name]} as x, {to}.id as t from {name}", f"select count(*) as n from {name} where {to} = {gone}", self.joined()))
+        return "; ".join(steps)
+
 
 SAID = ("columns", "rows", "changed")
 
@@ -355,6 +393,28 @@ def with_fitting_indexes(case):
     return replace(case, tables=tuple(x for x in case.tables if not isinstance(x, t.CreateIndex) or {f.split()[0] for f in x.fields} <= fields.get(x.table, set())))
 
 
+# What has to be in a request before it can be refused for each reason that depends on the rows. `any-one-error` in
+# `conformance/readings.md` lets a request that breaks two rules be refused for either, but not for one that it couldn't break.
+COULD_BE = {
+    "not_one": r"\bone\b",
+    "divide_by_zero": r"[/%]",
+    "inexact": r"[/*]|\bavg\b|\bsum\b",
+    "underflow": r"[*/]|\b(sum|avg)\b",
+    "number_overflow": r"[-+*/%]|\b(sum|avg|cheapest)\b",
+    "missing_row": r"\bdelete\b|\binsert\b|\bupdate\b",
+    "delete_blocked": r"\bdelete\b",
+    "unique_clash": r"\b(insert|update)\b",
+    "check_failed": r"\b(insert|update)\b",
+    "needs_value": r"\b(insert|update|delete)\b",
+    "id_taken": r"\binsert\b",
+}
+
+
+def could_be(code, text):
+    words = re.sub(r"'(?:[^']|'')*'", "''", text)
+    return code in COULD_BE and re.search(COULD_BE[code], words) is not None
+
+
 def only_reads(case):
     return all(isinstance(s, t.Select) for s in case.request)
 
@@ -364,23 +424,31 @@ class Kept:
     none of those reads changed anything."""
 
     def __init__(self, program):
-        self.program, self.schema, self.rows, self.held, self.reads = program, None, None, None, False
+        self.program, self.schema, self.rows, self.held, self.reads, self.last = program, None, None, None, False, {}
 
     def open(self, schema, rows):
         if rows is self.rows and schema == self.schema:
             return None
-        if self.held is not None and self.program.dump() != self.held:
-            self.rows = self.held = None
-            raise Trouble("One of the last few requests changed something, and all of them only read.")
+        self.confirm()
         self.rows = self.held = None
         refused = self.program.open(schema, rows)
         if not refused:
             self.schema, self.rows = schema, rows
         return refused
 
+    def confirm(self):
+        """The rows are looked at after the first read. This looks again, after the last one."""
+        held, self.held = self.held, None
+        if held is not None and self.program.dump() != held:
+            self.rows = None
+            raise Different("One of the last few requests changed something, and all of them only read.")
+
     def ask(self, text, params):
         try:
-            return self.program.ask(text, params)
+            if not self.reads:
+                self.confirm()
+            self.last = self.program.ask(text, params)
+            return self.last
         except Trouble:
             self.rows = self.held = None
             raise
@@ -407,11 +475,28 @@ class Two(Checks):
         for checks in (self, self.plain, self.wary):
             checks.program = Kept(checks.program)
         self.reference = (None, None, None, None, None)
+        self.troubles = []
 
     def close(self):
         super().close()
         self.plain.close()
         self.wary.close()
+
+    def confirm(self):
+        for checks in (self, self.plain, self.wary):
+            checks.program.confirm()
+
+    def compare_one(self, how, checks, case, asked):
+        """Compares one of the three with the reference. If it's refused for another reason, that has to be one it could have."""
+        try:
+            found = checks.compare_program(case, asked)
+        except Different as error:
+            raise Different(f"{how}: {error}") from None
+        if found.startswith("refused for another reason"):
+            code = code_of(checks.program.last)
+            if not any(could_be(x, case.text) for x in self.codes.meanings(code)):
+                raise Different(f"{how}: the reference gives {asked.code}, and nothing in the request could give {code}.")
+        return found
 
     def ask(self, case, text=None, rows=None):
         """The reference has no use for an index, and can't read one that goes backwards. It gets more room than usual."""
@@ -439,7 +524,8 @@ class Two(Checks):
                     return self.check(case)
                 reply = checks.program.ask(case.text, case.params)
                 said.append((([reply.get(k) for k in SAID], code_of(reply)), checks.program.dump()))
-            except Trouble:
+            except Trouble as error:
+                self.troubles.append(str(error).splitlines()[0])
                 return self.check(case)
         if any(what != said[0] for what in said):
             return self.check(case)
@@ -452,18 +538,9 @@ class Two(Checks):
             return "too much for the reference"
         for checks in (self, self.plain, self.wary):
             checks.program.reads = only_reads(case)
-        try:
-            found = self.compare_program(case, asked)
-        except Different as error:
-            raise Different(f"With shortcuts: {error}") from None
-        try:
-            plainly = self.plain.compare_program(case, asked)
-        except Different as error:
-            raise Different(f"Without shortcuts: {error}") from None
-        try:
-            warily = self.wary.compare_program(case, asked)
-        except Different as error:
-            raise Different(f"Giving up on shortcuts: {error}") from None
+        found = self.compare_one("With shortcuts", self, case, asked)
+        plainly = self.compare_one("Without shortcuts", self.plain, case, asked)
+        warily = self.compare_one("Giving up on shortcuts", self.wary, case, asked)
         # A request can break two rules at once, and which one it meets first depends on the order it reads rows in. Either will do, as
         # `any-one-error` in `conformance/readings.md` says. Each has already been held against the reference.
         if len({"refused" if x.startswith("refused") else x for x in (found, plainly, warily)}) > 1:
@@ -518,9 +595,16 @@ def main():
                 print(as_question(without_indexes(case), why or str(error), options.seed), "\n# Indexes:", "; ".join(indexes) or "none", "\n", flush=True)
                 if found >= options.stop_after:
                     break
+        try:
+            checks.confirm()
+        except Different as error:
+            found += 1
+            print(f"First: {error}")
     finally:
         checks.close()
     print(f"{outcomes.total()} requests in {time.time() - began:.0f} s: {dict(outcomes)}")
+    if checks.troubles:
+        print(f"{len(checks.troubles)} were asked twice, because the program broke the first time: {collections.Counter(checks.troubles)}")
     print(f"Of every tenth one, {filled} gave rows. Refusals: {dict(codes)}")
     return 1 if found else 0
 
