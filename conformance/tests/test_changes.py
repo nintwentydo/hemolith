@@ -259,6 +259,22 @@ class WithPostgres(unittest.TestCase):
             side.try_insert(table, t.parse("insert into Shop set up = $p")[0], {"p": {"table": "Item", "id": generate.row_id(1)}})
         self.assertEqual(sent, [])
 
+    def test_a_delete_that_reaches_a_link_to_several_tables_is_skipped(self):
+        """There's no foreign key for one, so nothing in Postgres blocks the delete. It might only be reached by a cascade."""
+        schema = "create table Item (n int); create table Person (item references Item on delete {}, up references Item | Person optional)"
+        first, second, item, other = map(generate.row_id, range(1, 5))
+        rows = {"Item": [{"id": item, "n": 1}, {"id": other, "n": 2}],
+                "Person": [{"id": first, "item": item, "up": None}, {"id": second, "item": other, "up": {"table": "Person", "id": first}}]}
+        for schema in (schema.format("cascade"), schema.format("cascade").replace("Item | Person", "Box | Person") + "; create table Box (n int)"):
+            side, _ = self.side()
+            shape = Shape.of(t.parse(schema))
+            side.db = opened(shape, rows)
+            request = tuple(t.parse("delete from Item where n = 1"))
+            asked = side.so_far(request, {})
+            self.assertEqual(asked.code, "delete_blocked")
+            with self.assertRaisesRegex(Skip, "no reference to several tables"):
+                side.row_statement(shape, request, request[0], asked, {})
+
     def test_a_request_runs_again_without_unique_rules_if_one_has_to_wait(self):
         """Postgres won't change a table while it still has to look at one of its rules. Without them, it gets them at the end."""
         side, sent = self.side()

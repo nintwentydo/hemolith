@@ -314,7 +314,11 @@ class Side:
         found = self.so_far((*earlier, find), params)
         if found.code or after.code and after.code != "delete_blocked":
             raise Skip("a refused delete only goes to Postgres if a link blocks it")
-        if any(len(kind[1]) > 1 and table.name in kind[1] for x in shape.tables.values() for kind in x.fields.values() if kind[0] == "row"):
+        links = [(x, f, kind[1]) for x in shape.tables.values() for f, kind in x.fields.items() if kind[0] == "row"]
+        reached = {table.name}
+        while more := {x.name for x, f, targets in links if x.on_delete[f] == "cascade" and reached & set(targets)} - reached:
+            reached |= more
+        if any(len(targets) > 1 and reached & set(targets) for _, _, targets in links):
             if after.code:
                 raise Skip("Postgres has no reference to several tables, so nothing blocks the delete")
             return self.patch(shape, before, after.dump)
