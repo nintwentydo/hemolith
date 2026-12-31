@@ -82,11 +82,15 @@ priv fn receive_more(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> 
     if std.sys.Clock.now() < until { return receive(fd, mut c, until, FINISHING, shared) }
     let left = if c.passed == until { c.overtime } else { std.sys.Net.readable(fd) ?? 0 }
     if left == 0 { return .Late }
-    let before = c.rx.len()
-    let got = receive(fd, mut c, until, FINISHING, shared)
-    c.passed = until
-    c.overtime = left.saturating_sub(c.rx.len() - before)
-    got
+    let got = try std.sys.Net.recv_upto(fd, mut c.rx, std.num.min(left, READ_BYTES))
+    match got {
+        .Ok(n) => {
+            c.passed = until
+            c.overtime = left.saturating_sub(n)
+            if n == 0 { .Closed } else { .More }
+        },
+        .Err(e) => if is_early(e) { .Late } else { .Closed },
+    }
 }
 
 /// Whether trying again may work: nothing was ready, or a signal got in the way.
