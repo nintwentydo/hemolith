@@ -406,6 +406,8 @@ func (c *pgClient) write(ctx context.Context, f func() error) error {
 			}
 		case code == "23503":
 			return errNoCustomer
+		case code == "23505":
+			return errIDTaken
 		case code != "":
 			return err // the server refused it, so nothing was saved
 		default:

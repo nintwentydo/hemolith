@@ -1471,6 +1471,28 @@ create text index one on Note (body); drop index two; select n from Note where m
 --- changed 0
 --- after
 
+=== A text index can't share a name either, even in the middle of a list
+why: Both kinds of index get their names from one lot, and a drop by name would have to guess. The name has to be free when its turn comes.
+reading: text-index-changes structure-in-turn
+--- schema
+create table Note (n int, body text, tag text); create text index words on Note (body); create table Other (n int, t text)
+--- ask
+create index quick on Note (n); create text index quick on Note (tag); drop index on Note (n)
+--- refuse duplicate_name
+--- ask
+create text index quick on Note (tag); create index quick on Other (n); drop text index on Note (tag)
+--- refuse duplicate_name
+--- ask
+create text index quick on Note (tag); create text index quick on Other (t); drop table Other
+--- refuse duplicate_name
+--- ask
+create index words on Other (n); drop text index on Note (body)
+--- refuse duplicate_name
+--- ask
+drop index words; create index words on Note (n); drop index words; create text index words on Other (t)
+--- changed 0
+--- after
+
 === A new text field can be searched straight away
 why: The rows that were there have the default, and so has the row that doesn't say. An index that's dropped and made again has every row.
 reading: text-index-changes new-field-rows
