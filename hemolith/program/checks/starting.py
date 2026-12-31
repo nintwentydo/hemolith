@@ -78,7 +78,7 @@ def start_on_hanging_disk(h, databases):
     need(h.server.stop() == 0, "it didn't stop cleanly on a healthy disk")
     h.hang(ALL)
     began = time.monotonic()
-    h.server.start()
+    h.server.start(waits=False)
     took = time.monotonic() - began
     h.need_hanging(databases)
     need(OPEN - 0.1 < took < OPEN + SLACK, f"it took {took:.1f} s until the server listened, and it should give the disk {OPEN:.0f} s")
@@ -199,7 +199,7 @@ def one_start(base, program, passwords, n, how=signal.SIGKILL):
     server = Real(program, there=(folder, passwords), cache_mb=8, log_mb=4)
     try:
         began = time.monotonic()
-        server.start()
+        server.start(waits=False)
         listened = time.monotonic() - began
         c = server.client(timeout=60)
         while health(server) != (200, b'{"status":"up"}'):
@@ -263,7 +263,7 @@ def need_rows(server, databases, count, when):
 
 def work_to_open(server):
     """Starts it, and gives the processor time that it needed until every database could be used. A busy machine doesn't change that much."""
-    server.start()
+    server.start(waits=False)
     until = time.monotonic() + 60
     while health(server) != (200, b'{"status":"up"}'):
         need(time.monotonic() < until, f"a minute after the start, some database still can't be used: {server.log()[-600:]}")

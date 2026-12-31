@@ -940,22 +940,12 @@ class Case:
     def start(self):
         self.disks.forget()
         self.is_ending = False
-        self.server.start()
-        # It waits five seconds for its databases, and on a busy machine that can be too short. Then it listens without them.
-        c, until = self.server.client(), time.monotonic() + 60
-        while self.health() != UP and not self.disks.struck((0, 1, 2)) and self.is_opening(c):
+        self.server.start(waits=False)
+        # On a busy machine it can listen before every database is open.
+        until = time.monotonic() + 60
+        while self.health() != UP and not self.disks.struck((0, 1, 2)) and self.server.is_opening():
             need(time.monotonic() < until, f"no disk has failed, and after a minute it's still opening a database: {self.server.log()[-600:]}")
             time.sleep(0.02)
-        c.close()
-
-    def is_opening(self, client):
-        for name in client.manage("list_databases")["databases"]:
-            try:
-                client.ask("select 1 as one", database=name)
-            except Refused as e:
-                if "is being opened" in e.error["message"]:
-                    return True
-        return False
 
     def break_after(self, steps, i, fault, **how):
         self.disks.break_it(i, fault, start=self.disks.all.step + steps, **how)
