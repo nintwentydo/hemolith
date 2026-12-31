@@ -113,7 +113,7 @@ fn read_in_order(m: Here, plan: Plan, mut d: Desk, table: u32, ids: hemolith.run
     if ids.to is .Some(last) { if !(ids.from < last) { return false } }
     let way: hemolith.pages.Direction = if backwards { .Backwards } else { .Forwards }
     let is_first = true
-    let more = d.trees.first_part(m, ids_tree(table), ids_spot(t), from, to, way, A_FEW)?
+    let more = d.trees.first_part(m, ids_tree(table), ids_spot(t), from, to, way, std.num.min(A_FEW, batch.room().saturating_add(1)))?
     while true {
         for i in 0..d.trees.part.len() {
             // Before asking for room, because the next batch starts after the last row and would jump over some damage.
@@ -124,7 +124,7 @@ fn read_in_order(m: Here, plan: Plan, mut d: Desk, table: u32, ids: hemolith.run
             is_first = false
         }
         if !more { return false }
-        more = d.trees.next_part(m, ids_tree(table), ids_spot(t), from, to, way)?
+        more = d.trees.next_part(m, ids_tree(table), ids_spot(t), from, to, way, batch.room().saturating_add(1))?
     }
     false
 }
