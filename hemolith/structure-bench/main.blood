@@ -8,7 +8,7 @@
 /// before it left.
 namespace hemolith.structure_bench
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { hemolith.direct.Disk } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() < 2 { std.sys.Stdio.eprintln("usage: structure_bench NEW_FOLDER ROWS [CACHE_MB]"); return 2 }
@@ -44,7 +44,7 @@ priv const CHANGES: [(str, str); 10] = [
 
 priv fn options(cache: u64) -> hemolith.tables.Options { hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: cache } } }
 
-priv fn run(folder: str, rows: u64, cache: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn run(folder: str, rows: u64, cache: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Trouble } {
     hemolith.tables.create(folder, options(cache)) catch { e => fail Trouble { what: "make a database", why: "$e" } }
     let db = hemolith.tables.open(folder, options(cache)) catch { e => fail Trouble { what: "open it", why: "$e" } }
     defer db.close()

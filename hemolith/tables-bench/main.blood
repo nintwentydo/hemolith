@@ -7,7 +7,7 @@
 /// and follows those, and reads parcels in the order they're stored in. Then it puts entries of about the same size into as many trees of a store with nothing above it, so the difference is what this layer costs.
 namespace hemolith.tables_bench
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.tables.Error, hemolith.store.Error, hemolith.pages.Error, hemolith.schema.Error, hemolith.value.Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
+pub fn main() -> u8 needs { hemolith.direct.Disk } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.tables.Error, hemolith.store.Error, hemolith.pages.Error, hemolith.schema.Error, hemolith.value.Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() < 3 { std.sys.Stdio.eprintln("usage: tables_bench NEW_FOLDER ROWS EACH"); return 2 }
@@ -95,7 +95,7 @@ priv fn add_parcels(mut s: hemolith.tables.Session, from: u64, n: u64, places: [
     spent.making += t2 - t1
 }
 
-priv fn time_tables(folder: str, rows: u64, each: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hemolith.tables.Error, hemolith.schema.Error, hemolith.value.Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
+priv fn time_tables(folder: str, rows: u64, each: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { std.sys.IoError, hemolith.tables.Error, hemolith.schema.Error, hemolith.value.Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
     let o = hemolith.tables.Options { store: options() }
     hemolith.tables.create(folder, o)?
     let db = hemolith.tables.open(folder, o)?
@@ -259,7 +259,7 @@ priv fn time_starts(mut s: hemolith.tables.Session) needs { std.sys.Fs, std.sys.
 }
 
 /// The same seven entries for each parcel, put straight into seven trees.
-priv fn time_store(folder: str, rows: u64, each: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.store.Error, hemolith.pages.Error } {
+priv fn time_store(folder: str, rows: u64, each: u64) needs { std.sys.Fs, std.sys.Stdio, hemolith.direct.Disk } fails { std.sys.IoError, hemolith.store.Error, hemolith.pages.Error } {
     hemolith.store.create(folder, options())?
     let db = hemolith.store.open<hemolith.store.Error>(folder, options(), nothing)?
     defer db.close()

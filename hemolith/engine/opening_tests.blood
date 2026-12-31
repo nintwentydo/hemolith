@@ -18,7 +18,7 @@ priv fn small_options() -> hemolith.tables.Options {
 }
 
 /// Opens and closes a database. Gives the error if it can't be opened.
-priv fn open_once(options: hemolith.tables.Options) -> Option<hemolith.tables.Error> needs { std.sys.Fs, std.sys.Random } {
+priv fn open_once(options: hemolith.tables.Options) -> Option<hemolith.tables.Error> needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } {
     match move (try hemolith.tables.open("/db", options)) {
         .Ok(db) => { db.close(); .None },
         .Err(e) => .Some(e),
@@ -30,7 +30,7 @@ priv fn open_with_bad_read(options: hemolith.tables.Options, count: std.sync.Ato
 }
 
 test "opening: a read that fails once is always worth another try" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let options = small_options()
         hemolith.tables.create("/db", options)?
         let given_up: Vec<str> = []
@@ -89,7 +89,7 @@ test "opening: a data file that was copied here from another database is refused
 
 /// Real damage never gets better, so nobody may think that waiting helps.
 test "opening: damage isn't worth another try" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let options = small_options()
         let refused: Vec<str> = []
         for name in ["data", "log0"] {

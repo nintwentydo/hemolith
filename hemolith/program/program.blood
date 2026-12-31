@@ -34,7 +34,7 @@ priv const OPEN_NS: u64 = 5_000_000_000
 /// How many folders that nobody knows about are named, at most.
 priv const MOST_NAMES: u64 = 20
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process } {
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, hemolith.direct.Disk } {
     let ended = provide { std.tasks.PoolTasks, hemolith.server.Malloc } { try start() }
     if ended is .Err(why) {
         // For the server, this can go to a log that nobody reads.
@@ -44,7 +44,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, st
 }
 
 priv fn start()
-    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, hemolith.direct.Disk } fails { Failed } {
     let (.Some(verb), .Some(folder)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else { fail Failed { text: USAGE } }
     if folder.contains("\u{fffd}") { fail Failed { text: "The folder's name has to be UTF-8." } }
     if verb == "serve" { return serve(folder)? }
@@ -110,7 +110,7 @@ priv fn close_after(move e: hemolith.engine.Engine) needs { std.sys.Fs, std.sys.
     if e.close_and_tell() is .Some(text) { std.sys.Stdio.eprintln(text) }
 }
 
-priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks, hemolith.direct.Disk } fails { Failed } {
     let e = hemolith.engine.open(folder, options) catch { why => fail cant_open(folder, why) }
     if about_unknown(folder, e) is .Some(text) { hemolith.server.say_last(text) }
     e
@@ -137,14 +137,14 @@ priv fn about_unknown(folder: str, e: hemolith.engine.Engine) -> Option<str> nee
     .Some("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
 }
 
-priv fn set_up(folder: str, name: str, options: hemolith.engine.Options) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+priv fn set_up(folder: str, name: str, options: hemolith.engine.Options) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks, hemolith.direct.Disk } fails { Failed } {
     hemolith.engine.set_up(folder, options) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
     let e = open_folder(folder, options)?
     defer close_after(move e)
     provide { hemolith.engine.SetupUsers(e) } { hemolith.server.set_up_admin(name) catch { why => fail Failed { text: why.message } } }
 }
 
-priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks, hemolith.direct.Disk } fails { Failed } {
     let e = open_folder(folder, hemolith.engine.Options {})?
     defer close_after(move e)
     let (all, unusable) = (e.databases(), 0u64)
@@ -222,7 +222,7 @@ priv fn close_all(end: hemolith.server.LogEnd, move shared: std.sync.Shared<hemo
 }
 
 priv fn serve(folder: str)
-    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, hemolith.direct.Disk } fails { Failed } {
     let (settings, options) = read_settings(folder)?
     let e = hemolith.engine.open_for_keepers(folder, options) catch { why => fail cant_open(folder, why) }
     settings.other_files = e.more_files()

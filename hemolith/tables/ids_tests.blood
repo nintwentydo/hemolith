@@ -36,7 +36,7 @@ priv fn make_some(mut s: Session, count: u64, last: std.Uuid, is_kept: bool) -> 
 }
 
 test "ids: every ID is new, whatever the clock does and however requests end" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         provide { At(NOON) } { create("/db", small())? }
         let last = std.Uuid.nil()
         for round in 0u64..3 {
@@ -60,7 +60,7 @@ test "ids: every ID is new, whatever the clock does and however requests end" {
 }
 
 test "ids: one that was used in a table can't be given to it again" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let ours = std.Uuid.nil()
         for round in 0u64..3 {
@@ -133,7 +133,7 @@ test "ids: an old key only counts for IDs from while it was used" {
 }
 
 test "ids: one that's only in a kept refusal is never made again" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed } {
         provide { At(NOON) } { create("/db", small())? }
         let last = std.Uuid.nil()
         let before: Vec<(u64, u64, u64)> = []
