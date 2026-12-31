@@ -18,6 +18,7 @@ priv fn call_inside(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Foun
             .One { .. } => "one",
             .List { .. } => "list",
             .Total { of, .. } => total_word(of),
+            .Search { of, .. } => of.name(),
             _ => "count",
         }
         fail not_in_rule(mut c, name, at)
@@ -57,6 +58,7 @@ priv fn call_inside(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Foun
             }
             total(mut c, q, at, of, repeats, value)?
         },
+        .Search { of, field, with } => search(mut c, q, at, of, field, with)?,
         _ => fail refuse(mut c, .Unsupported, at, "That can't be used here."),
     }
 }
@@ -139,7 +141,7 @@ priv fn total_type(mut c: Checker, q: Asked, at: hemolith.query.Span, of: hemoli
     match of {
         .Count => {
             if repeats is .Distinct {
-                if f.kind is .List(_) | .Json {
+                if f.kind is .List(_) | .Json | .Vector(_) {
                     fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, and distinct can't compare one.")
                 }
             } else if f.kind is .Row(_) {
@@ -278,6 +280,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     }
     let nodes: Vec<u32> = []
     let fails_itself = false
+    let oldest_first = false
     let (work, kind): (SmallWork, Type) = match ask.work {
         .Exists => (.Exists, .Bool),
         .CountRows => (.CountRows, .Int),
@@ -294,6 +297,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
                 nodes.push(shown_node(mut c, args[i]))
             }
             if ask.distinct { selected_only(mut c, q, order, nodes)? }
+            if table.source is .Table(_) | .Back { .. } { oldest_first = by_search(c.plan, order, []) }
             (.List, .List(move items))
         },
         .Total { of, repeats } => {
@@ -325,10 +329,12 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
         reads_rows = reads_rows || reads_level(c.plan, inside[i], level)
     }
     if reads != NOTHING && reads >= level { reads = NOTHING }
+    if oldest_first { settle_ties(mut c, mut order, level, at) }
     let lazy = c.shortcuts && work is .List && !ask.distinct && can_be_lazy(c.plan, order, nodes, limit.is_some(), c.changed)
     let can_stop = limit.is_some()
     for i in 0..nodes.len() { if c.plan.nodes[nodes[i].to_u64()].can_fail { can_stop = false } }
     let wanted = if work is .List { wanted_order(c.plan, order, [], level, can_stop, lazy) } else { any_order() }
+    wanted.by_age = oldest_first && ask.distinct
     let body = add_loop(mut c, q, level, move table.source, move filters, [], wanted, reads_rows)?
     let number = c.plan.smalls.len().to_u32()
     let words = if work is .One { said(q, at) } else { "" }

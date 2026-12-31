@@ -87,6 +87,7 @@ priv fn real_depth(r: Request) -> u64 {
             .IsNull { value, .. } => depths[value.at.to_u64()],
             .Math { left, right, .. } => std.num.max(depths[left.at.to_u64()], depths[right.at.to_u64()]),
             .Compare { left, right, .. } => std.num.max(depths[left.at.to_u64()], depths[right.at.to_u64()]),
+            .Search { field, with, .. } => std.num.max(depths[field.at.to_u64()], depths[with.at.to_u64()]),
             .And(parts) | .Or(parts) => deepest_of(depths, r.list(parts)),
             .Exists(rows) => rows_depth(depths, rows),
             .One { rows, .. } => rows_depth(depths, rows),

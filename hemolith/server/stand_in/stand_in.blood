@@ -691,6 +691,8 @@ priv fn type_of(g: hemolith.wire.Given) -> hemolith.wire.ColumnType {
             .Time(_) => .Time,
             .Timestamp(_) => .Timestamp,
             .Reference(_) => .Id,
+            // A request can't send one yet.
+            .Vector(_) => .Json,
         },
     }
 }

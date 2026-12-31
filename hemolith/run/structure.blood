@@ -36,7 +36,7 @@ priv fn copy_effort(s: hemolith.schema.Schema) -> u64 {
     let parts: u64 = 0
     let bytes: u64 = 0
     for t in s.tables() {
-        parts += t.fields.len() + t.indexes.len() + t.uniques.len() + t.checks.len()
+        parts += t.fields.len() + t.indexes.len() + t.text_indexes.len() + t.uniques.len() + t.checks.len()
         for f in t.fields {
             bytes += long_bytes(f.before)
             if f.default is .Some(.Value(v)) { bytes += long_bytes(v) }
@@ -198,7 +198,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
                     unsaid.push(Unsaid { table: step.table, what: lost_thing(a.changes[step.change]), at: a.places[step.change] })
                 }
             },
-            .BuildIndex { .. } | .BuildUnique { .. } | .NeedsNoRows | .Rewrite { .. } => {},
+            .BuildIndex { .. } | .BuildUnique { .. } | .BuildText { .. } | .NeedsNoRows | .Rewrite { .. } => {},
         }
     }
     let Asking { places, .. } = move a
@@ -363,6 +363,8 @@ priv fn ask(mut c: Checker, q: Asked, mut a: Asking, s: hemolith.query.Statement
         .CreateIndex { name, table, fields } => {
             add(mut a, .CreateIndex { table: table.text.clone(), index: hemolith.schema.NewIndex { name: optional_text(name), fields: index_fields(fields) } }, table.span)
         },
+        .CreateTextIndex { name, table, field } => add(mut a, .CreateTextIndex { table: table.text.clone(), name: optional_text(name), field: field.text.clone() }, field.span),
+        .DropTextIndex { table, field } => add(mut a, .DropTextIndex { table: table.text.clone(), field: field.text.clone() }, field.span),
         .DropIndex(.Named(name)) => add(mut a, .DropIndex(.Named(name.text.clone())), name.span),
         .DropIndex(.On { table, fields }) => add(mut a, .DropIndex(.On { table: table.text.clone(), fields: index_fields(fields) }), table.span),
         .CreateType { name, values } => {
@@ -478,12 +480,22 @@ priv fn value_kind(v: hemolith.query.ValueType) -> hemolith.schema.NewType {
         .Date => .Date,
         .Time => .Time,
         .Timestamp => .Timestamp,
+        // The schema refuses a length that's too long, and no length that doesn't fit here is short enough.
+        .Vector { length, measure } => .Vector { length: std.num.min(length, std.u32.MAX.to_u64()).to_u32(), measure: same_measure(measure) },
         .Named(name) => .Enum(name.text.clone()),
     }
 }
 
+priv fn same_measure(m: hemolith.query.Measure) -> hemolith.value.Measure {
+    match m {
+        .Cosine => .Cosine,
+        .Euclidean => .Euclidean,
+        .Dot => .Dot,
+    }
+}
+
 /// The field type that a starting value is read as. `.None` for an enum or a reference, whose text the
-/// schema reads itself.
+/// schema reads itself, and for a vector, which can't have one.
 priv fn plain_kind(k: hemolith.schema.NewType) -> Option<hemolith.value.FieldType> {
     match k {
         .Text => .Some(.Text),
@@ -496,7 +508,7 @@ priv fn plain_kind(k: hemolith.schema.NewType) -> Option<hemolith.value.FieldTyp
         .Date => .Some(.Date),
         .Time => .Some(.Time),
         .Timestamp => .Some(.Timestamp),
-        .Choices(_) | .Enum(_) | .Reference(_) => .None,
+        .Choices(_) | .Enum(_) | .Reference(_) | .Vector { .. } => .None,
     }
 }
 
@@ -553,6 +565,7 @@ priv fn value_of(h: Held, cell: Cell) -> Option<hemolith.value.Value> {
         .Text(at) => .Text(std.text.from_utf8_lossy(lend(h, at))),
         .Bytes(at) => .Bytes(lend(h, at).to_vec()),
         .Json(at) => return (try hemolith.value.read_json(std.text.from_utf8_lossy(lend(h, at)))).ok(),
+        .Vector(at) => .Vector(hemolith.value.vector_numbers(lend(h, at))),
     })
 }
 
@@ -654,7 +667,7 @@ priv fn kind_so_far(q: Asked, a: Asking, table: str, field: str) -> Option<hemol
     let .Some(t) = q.everything.table_named(owner) else { return .None }
     let .Some(f) = t.field_named(name) else { return .None }
     match f.kind {
-        .Enum(_) | .Reference(_) => .None,
+        .Enum(_) | .Reference(_) | .Vector { .. } => .None,
         _ => .Some(f.kind.clone()),
     }
 }

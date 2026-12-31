@@ -143,8 +143,12 @@ priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Ve
             for k in 0..t.fields.len() { names.push(t.fields[k].name.clone()) }
             fail refuse(mut c, .UnknownField, name.span, "${t.name} has no '${name.text}'. ${suggest(name.text, names)}")
         }
-        let found = if f.kind is .Json { for_json(mut c, q, sets[i].value)? } else { loose_expression(mut c, q, sets[i].value)? }
-        values[f.slot.to_u64()] = fit(mut c, q, move found, type_of(f.kind), "${t.name}.${f.name}")?
+        values[f.slot.to_u64()] = if f.kind is .Vector { length, measure } {
+            vector_for(mut c, q, sets[i].value, length, measure, "${t.name}.${f.name}")?
+        } else {
+            let found = if f.kind is .Json { for_json(mut c, q, sets[i].value)? } else { loose_expression(mut c, q, sets[i].value)? }
+            fit(mut c, q, move found, type_of(f.kind), "${t.name}.${f.name}")?
+        }
         order.push(f.slot.to_u32())
     }
     (id, values, order)
@@ -280,7 +284,7 @@ priv fn new_table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> Ta
         let condition = rule(mut c, Asked { request, text, everything: q.everything, hidden: q.hidden, may_restructure: q.may_restructure, params: q.params, now: q.now }, t, id)?
         checks.push(PlanCheck { condition, text: text.to_owned() })
     }
-    TablePlan { number: t.number, name: t.name.clone(), version: t.version, slots, before, starts, required, checks }
+    TablePlan { number: t.number, name: t.name.clone(), version: t.version, slots, before, starts, required, checks, searched: [x.field for x in t.text_indexes] }
 }
 
 /// Checks a `check`, which is a condition on one row of its table and nothing else.

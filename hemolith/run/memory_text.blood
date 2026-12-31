@@ -1,0 +1,385 @@
+// The text indexes of a [[MemoryStore]].
+//
+// A long text can have hundreds of thousands of words, and each has entries of its own. So when a row
+// changes, [[mem_set_row]] only notes what its text was and is. [[mem_catch_up]] does the words before the
+// call ends, a few at a time, and lets go of the lock in between. Blood 0.0.27 can't look at a clock while
+// the lock is held, and this way it gets to look often.
+//
+// Until every word is done, the store counts as failed. If a request gives up part way, the text it was at
+// is put back as it was, and an undo deals with the rest.
+namespace hemolith.run
+
+priv struct MemText {
+    number: u32,
+    table: u32,
+    part: MemPart,
+    entries: MemWords,
+    /// How many of the table's rows have been looked at, while it's new. `.None` once they all have.
+    looked_at: Option<u64>,
+}
+
+priv struct MemWord { key: Vec<u8>, value: Vec<u8> }
+
+/// The entries of one text index, in order of key. No list is empty, and none is longer than
+/// [[MEM_LIST_MOST]].
+priv struct MemWords { lists: Vec<Vec<MemWord>> }
+
+/// A text that has changed, whose words haven't been done yet. `.None` is a missing text, or no row.
+priv struct MemDue { index: u32, row: u64, was: Option<str>, now: Option<str> }
+
+/// The rows' texts that still have to be done, oldest change first.
+priv struct MemQueue {
+    items: Vec<MemDue>,
+    /// The first that's left.
+    next: u64,
+}
+
+priv fn mem_no_queue() -> MemQueue { MemQueue { items: [], next: 0 } }
+
+/// How many entries change before the lock is let go.
+priv const MEM_WORDS_AT_ONCE: u64 = 4_096
+
+/// How many changes that are done are let go of in one go.
+priv const MEM_FREED_AT_ONCE: u64 = 65_536
+
+/// How many rows of a new index are looked at in one go, and about how much text.
+priv const MEM_ROWS_AT_ONCE: u64 = 1_024
+priv const MEM_TEXT_AT_ONCE: u64 = 65_536
+
+// --- The indexes themselves ---
+
+/// Every text index a schema has, with nothing in them yet, in order of their numbers.
+priv fn mem_texts_of(schema: hemolith.schema.Schema) -> Vec<MemText> {
+    let all: Vec<MemText> = []
+    for t in schema.tables() {
+        for x in t.text_indexes {
+            let .Some(f) = t.field(x.field) else { continue }
+            all.push(MemText { number: x.number, table: t.number, part: mem_part(f, false), entries: mem_first_words(), looked_at: .Some(0) })
+        }
+    }
+    all.sort_by { a, b => a.number.cmp(b.number) }
+    all
+}
+
+/// What an index with no rows has.
+priv fn mem_first_words() -> MemWords {
+    let first = hemolith.search.first_change()
+    let value = first.action.result(.None) catch { hemolith.search.Error { .. } => return MemWords { lists: [] } }
+    let words = MemWords { lists: [] }
+    let _ = mem_put_word(mut words, first.key, move value)
+    words
+}
+
+priv fn mem_text_at(s: MemState, number: u32) -> Option<u64> {
+    let at = std.slice.partition_point(s.texts) { t => t.number < number }
+    if at < s.texts.len() && s.texts[at].number == number { .Some(at) } else { .None }
+}
+
+/// Makes the list of text indexes match the schema, as [[mem_match_indexes]] does. Gives the ones the schema
+/// doesn't have. New ones get their rows from [[mem_catch_up]].
+priv fn mem_match_texts(mut s: MemState) -> Vec<MemText> {
+    let old = std.mem.take(mut s.texts)
+    s.texts = mem_texts_of(s.schema)
+    let gone: Vec<MemText> = []
+    for t in move old {
+        match mem_text_at(s, t.number) {
+            .Some(at) => {
+                let MemText { entries, looked_at, .. } = move t
+                s.texts[at].entries = entries
+                s.texts[at].looked_at = looked_at
+            },
+            .None => gone.push(move t),
+        }
+    }
+    gone
+}
+
+// --- Noting what changed ---
+
+/// A row's text in one text index. `.None` if there's no row or no text.
+priv fn mem_text_of(part: MemPart, bytes: [u8]) -> Option<str> fails { ReadError } {
+    if bytes.is_empty() { return .None }
+    let .Some(row) = hemolith.value.Row.open(bytes) else { fail mem_damaged(0) }
+    match mem_value(row, part)? {
+        .Text(text) => .Some(text),
+        .Missing => .None,
+        _ => fail mem_damaged(part.slot.to_u64()),
+    }
+}
+
+/// What to note when a row's bytes change. It changes nothing itself.
+priv fn mem_texts_due(s: MemState, table: u32, row: u64, before: [u8], after: [u8]) -> Vec<MemDue> fails { ReadError } {
+    let out: Vec<MemDue> = []
+    for t in s.texts {
+        if t.table != table { continue }
+        let was = mem_text_of(t.part, before)?
+        let now = mem_text_of(t.part, after)?
+        if was != now { out.push(MemDue { index: t.number, row, was, now }) }
+    }
+    out
+}
+
+priv fn mem_note_texts(mut s: MemState, move all: Vec<MemDue>) {
+    for due in move all {
+        // An undo goes back through the changes one by one, so what was never done cancels out.
+        if s.due.items.len() > s.due.next {
+            let last: view MemDue = s.due.items[s.due.items.len() - 1]
+            if last.index == due.index && last.row == due.row && last.was == due.now && last.now == due.was {
+                s.due.items.truncate(s.due.items.len() - 1)
+                continue
+            }
+        }
+        s.due.items.push(move due)
+    }
+}
+
+/// Whether any text still has to be done.
+priv fn mem_is_behind(s: MemState) -> bool {
+    if s.due.items.len() > s.due.next { return true }
+    for t in s.texts { if t.looked_at is .Some(_) { return true } }
+    false
+}
+
+/// Takes the next text to do. `.None` if they're all done.
+priv fn mem_take_due(mut s: MemState) -> Option<MemDue> fails { ReadError } {
+    while s.due.next == s.due.items.len() {
+        s.due = mem_no_queue()
+        if !mem_queue_rows(mut s)? { return .None }
+    }
+    let i = s.due.next
+    s.due.next += 1
+    .Some(std.mem.replace(mut s.due.items[i], MemDue { index: 0, row: 0, was: .None, now: .None }))
+}
+
+/// Queues the next few rows of an index that's still being built. Gives false if there's no such index.
+priv fn mem_queue_rows(mut s: MemState) -> bool fails { ReadError } {
+    for i in 0..s.texts.len() {
+        let .Some(from) = s.texts[i].looked_at else { continue }
+        let .Some(t) = mem_table_at(s, s.texts[i].table) else { fail mem_fault("no_such_table", s.texts[i].table.to_u64()) }
+        let end = std.num.min(from + MEM_ROWS_AT_ONCE, s.tables[t].rows.len())
+        let at = from
+        let size: u64 = 0
+        while at < end && size < MEM_TEXT_AT_ONCE {
+            let now = mem_text_of(s.texts[i].part, s.tables[t].rows[at].bytes)?
+            at += 1
+            if now is .Some(text) {
+                size += text.len()
+                s.due.items.push(MemDue { index: s.texts[i].number, row: at, was: .None, now })
+            }
+        }
+        s.texts[i].looked_at = if at == s.tables[t].rows.len() { .None } else { .Some(at) }
+        return true
+    }
+    false
+}
+
+// --- Doing the words ---
+
+/// One text's changes to one index, and how many of them have been made.
+priv struct MemTextWork {
+    due: MemDue,
+    changes: Vec<hemolith.search.Change>,
+    done: u64,
+    /// What each entry was before the changes that are done, for putting them back.
+    before: Vec<Option<Vec<u8>>>,
+}
+
+/// Works out which entries a text changes. `.None` if `give_up` said so.
+priv fn mem_split_due(due: MemDue, give_up: () -> bool) -> Option<Vec<hemolith.search.Change>> {
+    let was: Option<hemolith.search.CountedWords> = .None
+    if due.was is .Some(text) { was = .Some(hemolith.search.count_words_until(text, give_up)?) }
+    let now: Option<hemolith.search.CountedWords> = .None
+    if due.now is .Some(text) { now = .Some(hemolith.search.count_words_until(text, give_up)?) }
+    hemolith.search.index_changes_until(due.row, if was is .Some(w) { .Some(w) } else { .None }, if now is .Some(w) { .Some(w) } else { .None }, give_up)
+}
+
+/// Makes the next `most` changes. Gives false if the index can't have been right before.
+priv fn mem_do_words(mut s: MemState, mut w: MemTextWork, most: u64) -> bool {
+    let .Some(i) = mem_text_at(s, w.due.index) else {
+        // An undo can take the index away before it gets to this.
+        w.done = w.changes.len()
+        return true
+    }
+    let end = std.num.min(w.done + most, w.changes.len())
+    while w.done < end {
+        let change: view hemolith.search.Change = w.changes[w.done]
+        let made = try change.action.result(mem_word(s.texts[i].entries, change.key))
+        let .Ok(now) = move made else { return false }
+        let was = mem_put_word(mut s.texts[i].entries, change.key, move now)
+        w.before.push(move was)
+        w.done += 1
+    }
+    true
+}
+
+/// Takes back the changes that were made for a text, and puts it at the front of the queue again.
+priv fn mem_put_back(mut s: MemState, mut w: MemTextWork) {
+    if mem_text_at(s, w.due.index) is .Some(i) {
+        while w.before.try_pop() is .Some(was) {
+            w.done -= 1
+            let _ = mem_put_word(mut s.texts[i].entries, w.changes[w.done].key, was)
+        }
+    }
+    if s.due.next == 0 { return }
+    s.due.next -= 1
+    s.due.items[s.due.next] = std.mem.replace(mut w.due, MemDue { index: 0, row: 0, was: .None, now: .None })
+}
+
+@cold
+priv fn mem_bad_text_index(index: u32) -> ReadError { mem_fault("damaged_text_index", index.to_u64()) }
+
+/// Brings the text indexes up to date after a call that changed rows. If it has to give up, or can't do it,
+/// the store has failed, and only an undo helps.
+priv fn mem_catch_up(store: MemoryStore, cutoff: Cutoff) needs { std.sys.Clock } fails { ChangeError } {
+    let behind = std.sync.Shared.with_mutex(store.state) { mut s =>
+        let is_behind = mem_is_behind(s)
+        if is_behind { s.phase = .Failed }
+        is_behind
+    }
+    if !behind { return }
+    while true {
+        cutoff.check()?
+        let next = std.sync.Shared.with_mutex(store.state) { mut s => try mem_take_due(mut s) }
+        let taken = match move next {
+            .Ok(found) => move found,
+            .Err(e) => fail .Failed(e),
+        }
+        let .Some(due) = move taken else { break }
+        let split = mem_split_due(due) { => is_stopped(cutoff) || is_late(cutoff) }
+        let gave_up = split.is_none()
+        let work = MemTextWork { due, changes: move split ?? [], done: 0, before: [] }
+        let refused: Option<ChangeError> = .None
+        while (gave_up || work.done < work.changes.len()) && refused.is_none() {
+            // If the splitting gave up, this says why.
+            refused = (try cutoff.check()).err()
+            if refused.is_some() { break }
+            if gave_up { refused = .Some(.OutOfTime) }
+            let done = refused.is_some() || std.sync.Shared.with_mutex(store.state) { mut s => mem_do_words(mut s, mut work, MEM_WORDS_AT_ONCE) }
+            if !done { refused = .Some(.Failed(mem_bad_text_index(work.due.index))) }
+        }
+        if move refused is .Some(why) {
+            std.sync.Shared.with_mutex(store.state) { mut s => mem_put_back(mut s, mut work) }
+            fail why
+        }
+        // Even letting go of this many takes a while.
+        while !work.changes.is_empty() {
+            let left = work.changes.len().saturating_sub(MEM_FREED_AT_ONCE)
+            work.changes.truncate(left)
+            work.before.truncate(left)
+            cutoff.check()?
+        }
+    }
+    std.sync.Shared.with_mutex(store.state) { mut s => s.phase = .Open }
+}
+
+/// The same for an undo, which can't give up. Gives false if it doesn't work, which can only be a mistake in
+/// this layer.
+priv fn mem_catch_up_now(mut s: MemState) -> bool {
+    while true {
+        let next = try mem_take_due(mut s)
+        let .Ok(taken) = move next else { return false }
+        let .Some(due) = move taken else { return true }
+        let .Some(changes) = mem_split_due(due) { => false } else { return false }
+        let work = MemTextWork { due, changes, done: 0, before: [] }
+        if !mem_do_words(mut s, mut work, u64.MAX) { return false }
+    }
+    false
+}
+
+// --- Entries ---
+
+/// The first entry that isn't before a key.
+priv fn mem_seek_word(e: MemWords, key: [u8]) -> MemSpot {
+    let after = std.slice.partition_point(e.lists) { list => std.bytes.cmp(list[0].key, key) is .Less }
+    if after == 0 { return MemSpot { list: 0, at: 0 } }
+    let at = std.slice.partition_point(e.lists[after - 1]) { x => std.bytes.cmp(x.key, key) is .Less }
+    if at == e.lists[after - 1].len() { MemSpot { list: after, at: 0 } } else { MemSpot { list: after - 1, at } }
+}
+
+priv fn mem_word_at(e: MemWords, spot: MemSpot) -> Option<view MemWord> from { e } {
+    if spot.list >= e.lists.len() { return .None }
+    e.lists[spot.list].get_view(spot.at)
+}
+
+/// The value under a key.
+priv fn mem_word(e: MemWords, key: [u8]) -> Option<[u8]> from { e } {
+    let found = mem_word_at(e, mem_seek_word(e, key))?
+    if std.bytes.eq(found.key, key) { .Some(found.value) } else { .None }
+}
+
+/// Changes, adds or takes away the entry with a key, and gives what its value was.
+priv fn mem_put_word(mut e: MemWords, key: [u8], move now: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let spot = mem_seek_word(e, key)
+    let is_there = if mem_word_at(e, spot) is .Some(found) { std.bytes.eq(found.key, key) } else { false }
+    let .Some(value) = move now else {
+        if !is_there { return .None }
+        let old = std.mem.take(mut e.lists[spot.list][spot.at].value)
+        let _ = e.lists[spot.list].try_remove(spot.at)
+        if e.lists[spot.list].is_empty() { let _ = e.lists.try_remove(spot.list) }
+        return .Some(old)
+    }
+    if is_there { return .Some(std.mem.replace(mut e.lists[spot.list][spot.at].value, value)) }
+    let entry = MemWord { key: key.to_vec(), value }
+    if e.lists.is_empty() {
+        e.lists.push([entry])
+        return .None
+    }
+    // One that comes before a list's first entry goes at the end of the list before.
+    let (list, at): (u64, u64) = if spot.at == 0 && spot.list > 0 { (spot.list - 1, e.lists[spot.list - 1].len()) } else { (spot.list, spot.at) }
+    mem_put_in(mut e.lists[list], at, move entry)
+    if e.lists[list].len() <= MEM_LIST_MOST { return .None }
+    let upper: Vec<MemWord> = Vec.with_capacity(MEM_LIST_MOST)
+    while e.lists[list].len() > MEM_LIST_MOST / 2 {
+        let last = e.lists[list].pop() catch { NotFound => break }
+        upper.push(move last)
+    }
+    upper.reverse()
+    mem_put_in(mut e.lists, list + 1, move upper)
+    .None
+}
+
+// --- What `Rows` asks for ---
+
+priv fn mem_need_text(s: MemState, index: u32) -> u64 fails { ReadError } {
+    if s.phase is .Lost { fail mem_fault("undo_failed", 0) }
+    // A request that gave up part way has only an undo left. What's here now would be a wrong answer.
+    if mem_is_behind(s) { fail mem_fault("must_undo", index.to_u64()) }
+    mem_text_at(s, index) ?? fail mem_fault("no_such_index", index.to_u64())
+}
+
+priv fn mem_text_entry(s: MemState, index: u32, key: [u8], mut value: Vec<u8>) -> bool fails { ReadError } {
+    let i = mem_need_text(s, index)?
+    value.clear()
+    let .Some(found) = mem_word(s.texts[i].entries, key) else { return false }
+    value.push_bytes(found)
+    true
+}
+
+priv fn mem_text_entries(s: MemState, index: u32, keys: KeyList, from: u64, mut batch: EntryBatch) fails { ReadError } {
+    let i = mem_need_text(s, index)?
+    for at in from..keys.len() {
+        if at > from && !batch.has_room() { return }
+        if mem_word(s.texts[i].entries, keys.key(at)) is .Some(value) { batch.add(keys.key(at), value) } else { batch.add_absent() }
+    }
+}
+
+priv fn mem_text_range(s: MemState, index: u32, keys: KeyRange, mut batch: EntryBatch) -> bool fails { ReadError } {
+    let i = mem_need_text(s, index)?
+    let e: view MemWords = s.texts[i].entries
+    let spot = mem_seek_word(e, keys.from)
+    let is_first = true
+    while spot.list < e.lists.len() {
+        let list: view Vec<MemWord> = e.lists[spot.list]
+        if spot.at >= list.len() {
+            spot = MemSpot { list: spot.list + 1, at: 0 }
+            continue
+        }
+        let entry: view MemWord = list[spot.at]
+        if keys.to is .Some(to) { if !(std.bytes.cmp(entry.key, to) is .Less) { return false } }
+        if !is_first && !batch.has_room() { return true }
+        batch.add(entry.key, entry.value)
+        is_first = false
+        spot.at += 1
+    }
+    false
+}

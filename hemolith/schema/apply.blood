@@ -149,6 +149,19 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
             d.schema.tables[at].indexes.push(Index { number, name: index.name.clone(), fields })
         },
         .DropIndex(name) => drop_index(mut d.schema, name)?,
+        .CreateTextIndex { table, name, field } => {
+            let at = find_table(d.schema, table)?
+            let slot = find_text(d.schema.tables[at], field)?
+            let number = next_number(mut d)?
+            d.schema.tables[at].text_indexes.push(TextIndex { number, name: name.clone(), field: slot })
+        },
+        .DropTextIndex { table, field } => {
+            let at = find_table(d.schema, table)?
+            let slot = find_text(d.schema.tables[at], field)?
+            let i = text_index_at(d.schema.tables[at], slot)
+            if i == d.schema.tables[at].text_indexes.len() { fail about(.UnknownIndex, "", text_index_text(d.schema.tables[at], slot)) }
+            let _ = d.schema.tables[at].text_indexes.try_remove(i)
+        },
         .CreateType { name, choices } => {
             check_type_name(name)?
             check_not_taken(d, name)?
@@ -233,6 +246,19 @@ priv fn find_reference(t: Table, name: str) -> u64 fails { Error } {
 priv fn find_slot(t: Table, name: str) -> u16 fails { Error } {
     let at = find_field(t, name)?
     t.fields[at].slot
+}
+
+/// The slot of a text field. Every row has an ID, but it isn't a field and it isn't text.
+priv fn find_text(t: Table, name: str) -> u16 fails { Error } {
+    if name == ROW_ID { fail about(.NotText, t.name, name) }
+    let at = find_field(t, name)?
+    if !(t.fields[at].kind is .Text) { fail about(.NotText, t.name, name) }
+    t.fields[at].slot
+}
+
+priv fn text_index_at(t: Table, slot: u16) -> u64 {
+    for i in 0..t.text_indexes.len() { if t.text_indexes[i].field == slot { return i } }
+    t.text_indexes.len()
 }
 
 priv fn find_slots(t: Table, names: Vec<str>) -> Vec<u16> fails { Error } {
@@ -336,7 +362,7 @@ priv fn create_table(mut d: Draft, table: NewTable) fails { Error } {
 /// Adds a table with no fields, and gives its place.
 priv fn empty_table(mut d: Draft, name: str) -> u64 fails { Error } {
     let number = next_number(mut d)?
-    d.schema.tables.push(Table { number, name: name.clone(), version: 0, fields: [], next_slot: 0, ends: .None, uniques: [], checks: [], indexes: [], named_by: .None })
+    d.schema.tables.push(Table { number, name: name.clone(), version: 0, fields: [], next_slot: 0, ends: .None, uniques: [], checks: [], indexes: [], text_indexes: [], named_by: .None })
     d.schema.tables.len() - 1
 }
 
@@ -396,6 +422,7 @@ priv fn new_kind(mut d: Draft, at: u64, slot: u16, kind: NewType) -> hemolith.va
         .Date => .Date,
         .Time => .Time,
         .Timestamp => .Timestamp,
+        .Vector { length, measure } => .Vector { length, measure },
         .Choices(choices) => .Enum(add_enum(mut d.schema, .None, choices)?),
         .Enum(name) => {
             let e = find_enum(d.schema, .Named(name.clone()))?
@@ -433,7 +460,7 @@ priv fn new_default(s: Schema, table: str, field: str, kind: hemolith.value.Fiel
             .Some(.Now)
         },
         .Some(.Value(v)) => {
-            if v.is_missing() || kind is .Reference(_) { fail about(.DefaultNotAllowed, table, field) }
+            if v.is_missing() || kind is .Reference(_) | .Vector { .. } { fail about(.DefaultNotAllowed, table, field) }
             if kind is .Enum(number) {
                 if v is .Text(text) {
                     let choice = s.choice(number, text) catch { e => fail Error { owner: "$table.$field", ..e } }
@@ -486,6 +513,7 @@ priv fn user_of(t: Table, at: u64) -> Option<str> {
     }
     for i in 0..t.uniques.len() { if t.uniques[i].fields.contains(slot) { return .Some(unique_text(t, t.uniques[i])) } }
     for i in 0..t.indexes.len() { if index_uses(t.indexes[i], slot) { return .Some(index_text(t, t.indexes[i])) } }
+    if t.text_index(slot).is_some() { return .Some(text_index_text(t, slot)) }
     if t.named_by == .Some(slot) { return .Some("named by ${t.fields[at].name}") }
     check_using(t, t.fields[at].name)
 }
@@ -558,6 +586,7 @@ priv fn try_in_place(mut d: Draft, at: u64, f: u64, kind: NewType) -> bool fails
         .Time => was is .Time,
         .Timestamp => was is .Timestamp,
         .Decimal(places) => was == .Decimal(places),
+        .Vector { length, measure } => was == .Vector { length, measure },
         .Enum(name) => {
             let e = find_enum(d.schema, .Named(name.clone()))?
             was == .Enum(d.schema.enums[e].number)
@@ -754,10 +783,17 @@ priv fn drop_index(mut s: Schema, name: IndexName) fails { Error } {
                         return
                     }
                 }
+                for j in 0..s.tables[i].text_indexes.len() {
+                    if s.tables[i].text_indexes[j].name == .Some(wanted.clone()) {
+                        let _ = s.tables[i].text_indexes.try_remove(j)
+                        return
+                    }
+                }
             }
             let names: Vec<str> = []
             for i in 0..s.tables.len() {
                 for j in 0..s.tables[i].indexes.len() { if s.tables[i].indexes[j].name is .Some(own) { names.push(own.clone()) } }
+                for j in 0..s.tables[i].text_indexes.len() { if s.tables[i].text_indexes[j].name is .Some(own) { names.push(own.clone()) } }
             }
             fail unknown(.UnknownIndex, "", wanted, names)
         },

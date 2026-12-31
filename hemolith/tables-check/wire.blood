@@ -10,6 +10,7 @@
 //   float                          its 64 bits as a whole number
 //   enum                           the choice
 //   reference                      the table's number, a slash, and the row's ID
+//   vector                         the 32 bits of each number, in hex
 namespace hemolith.tables_check
 
 @derive(std.Json)
@@ -75,9 +76,9 @@ priv enum Change {
 @derive(std.Json)
 priv struct Field { name: str, kind: Kind, optional: bool, default: Option<str>, on_delete: Option<str> }
 
-/// `name` is the type's own name. `list` has the choices of an enum, or the tables of a reference.
+/// `name` is the type's own name. `list` has the choices of an enum, or the tables of a reference. `length` and `measure` are for vectors.
 @derive(std.Json)
-priv struct Kind { name: str, places: u8 = 0, list: Vec<str> = [] }
+priv struct Kind { name: str, places: u8 = 0, list: Vec<str> = [], length: u32 = 0, measure: str = "" }
 
 @derive(std.Json)
 priv struct Ends { first: str, second: str, both_ways: bool }

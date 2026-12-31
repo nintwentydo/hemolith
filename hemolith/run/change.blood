@@ -80,8 +80,10 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
     }
     write_row(mut r, t, values, s.at)?
     r.other_bytes = held
+    let splitting = cost_to_split(t, [], r.new_row)
+    pay_for_bytes(mut r, splitting)?
     spend(mut r, 1)?
-    let made = Changes.insert(t.number, id, r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    let made = Changes.insert(t.number, id, r.new_row, r.cutoff) catch { e => fail change_refused(mut r, e, schema, s.at) }
     mark_changed(mut r)
     check_new_row(p, mut r, t, made.number, made.id)?
 }
@@ -178,7 +180,7 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         check_new_row(p, mut r, t, numbers[i], ids[i])?
         spend(mut r, 1)?
         check_time(mut r, 1)?
-        Changes.update(t.number, numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+        Changes.update(t.number, numbers[i], r.new_row, r.cutoff) catch { e => fail change_refused(mut r, e, schema, s.at) }
     }
     let_go(mut r, bytes.len() + ends.len() * 32)
     if !numbers.is_empty() { mark_changed(mut r) }
@@ -236,6 +238,8 @@ priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan, spot: S
     }
     write_row(mut r, t, values, s.at)?
     r.other_bytes = held
+    let splitting = cost_to_split(t, row_at(r, spot.buffer, spot.item), r.new_row)
+    pay_for_bytes(mut r, splitting)?
 }
 
 priv fn old_value(r: Runner, t: TablePlan, spot: Spot, slot: u64) -> hemolith.value.Read<hemolith.value.Value> {

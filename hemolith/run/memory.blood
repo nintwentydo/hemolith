@@ -8,6 +8,7 @@
 // | `memory_changes.blood` | inserts, deletes, and what [[Changes.finish]] looks at |
 // | `memory_structure.blood` | moving to a new schema |
 // | `memory_entries.blood` | the entries of one index, in order |
+// | `memory_text.blood` | the text indexes |
 namespace hemolith.run
 
 /// A database in memory. It lives until [[MemoryStore.release]], however many requests come and go.
@@ -50,6 +51,10 @@ priv struct MemState {
     tables: Vec<MemTable>,
     /// In order of their numbers.
     indexes: Vec<MemIndex>,
+    /// In order of their numbers.
+    texts: Vec<MemText>,
+    /// Texts that have changed, whose words aren't in `texts` yet.
+    due: MemQueue,
     replies: std.SecureMap<MemId, MemReply>,
     /// The newest write ID whose reply is gone. Any ID up to this one could have had a reply.
     newest_gone: Option<std.Uuid>,
@@ -129,6 +134,8 @@ priv fn mem_empty(key: std.crypto.SipKey, now: i64, opened: u64) -> MemState {
         last_structure: 1,
         tables: [],
         indexes: [],
+        texts: [],
+        due: mem_no_queue(),
         replies: std.SecureMap.with_key(key),
         newest_gone: .None,
         ids: hemolith.value.IdMaker.new(),
@@ -210,7 +217,8 @@ priv fn mem_leave(store: MemoryStore, is_ours: bool) {
 /// - Time only moves when someone calls [[MemoryStore.read_clock]]. That's for the age of saved replies. A
 ///   [[Cutoff]] goes by the clock itself.
 /// - A long call looks at a cutoff's flag all the way through, but at the clock only as it starts. Blood
-///   0.0.27 can't use a service while the store is locked.
+///   0.0.27 can't use a service while the store is locked. The words of long texts are done with the store
+///   unlocked in between, so that part looks at both.
 pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clock } {
     let is_ours: bool = mem_enter(store)
     defer mem_leave(store, is_ours)
@@ -271,6 +279,24 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
         std.sync.Shared.with_mutex(store.state) { mut s => mem_highest(s, table) }
     }
 
+    fn text_entry(index: u32, key: [u8], mut value: Vec<u8>) -> bool fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_text_entry(s, index, key, mut value) }
+        r?
+    }
+
+    fn text_entries(index: u32, keys: KeyList, from: u64, mut batch: EntryBatch) fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_text_entries(s, index, keys, from, mut batch) }
+        r?
+    }
+
+    fn text_range(index: u32, keys: KeyRange, mut batch: EntryBatch) -> bool fails { ReadError } {
+        if !is_ours { fail mem_busy() }
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_text_range(s, index, keys, mut batch) }
+        r?
+    }
+
     fn begin(structure: StructureId, cutoff: Cutoff) fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
         let seen = mem_look(cutoff)
@@ -284,16 +310,19 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
         r?
     }
 
-    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } {
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8], cutoff: Cutoff) -> NewRow fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
         let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_insert(mut s, table, id, row) }
-        r?
+        let made = r?
+        mem_catch_up(store, cutoff)?
+        made
     }
 
-    fn update(table: u32, number: u64, row: [u8]) fails { ChangeError } {
+    fn update(table: u32, number: u64, row: [u8], cutoff: Cutoff) fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
         let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_update(mut s, table, number, row) }
         r?
+        mem_catch_up(store, cutoff)?
     }
 
     fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError } {
@@ -301,6 +330,7 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
         let seen = mem_look(cutoff)
         let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_delete(mut s, table, numbers, most, seen) }
         let done = r?
+        mem_catch_up(store, cutoff)?
         cleared.append_copy(done.cleared)
         done.removed
     }
@@ -310,6 +340,7 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
         let seen = mem_look(cutoff)
         let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_restructure(mut s, next, steps, seen) }
         r?
+        mem_catch_up(store, cutoff)?
     }
 
     fn finish(reply: Option<SavedReply>, cutoff: Cutoff) fails { ChangeError } {
@@ -463,5 +494,6 @@ priv fn mem_undo(mut s: MemState) {
             return
         }
     }
+    if !mem_catch_up_now(mut s) { s.phase = .Lost }
     if !(s.phase is .Lost) { s.phase = .Idle }
 }

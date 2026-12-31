@@ -91,6 +91,7 @@ priv fn check_table(s: Schema, t: Table) fails { Error } {
     if t.ends is .Some(ends) { check_ends(t, ends)? }
     check_table_rules(t)?
     check_indexes(t)?
+    check_text_indexes(t)?
     if t.named_by is .Some(slot) { if t.field(slot).is_none() { fail impossible("the field a row goes by") } }
 }
 
@@ -107,6 +108,7 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
                 seen.insert(targets[i], true)
             }
         },
+        .Vector { length, .. } => if length == 0 || length.to_u64() > hemolith.value.MAX_VECTOR { fail about(.BadLength, t.name, f.name) },
         _ => {},
     }
     if f.kind is .Reference(_) {
@@ -120,13 +122,13 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
         .None => {},
         .Some(.Now) => if !(f.kind is .Timestamp) { fail about(.NowNeedsTimestamp, t.name, f.name) },
         .Some(.Value(v)) => {
-            if v.is_missing() || f.kind is .Reference(_) { fail about(.DefaultNotAllowed, t.name, f.name) }
+            if v.is_missing() || f.kind is .Reference(_) | .Vector { .. } { fail about(.DefaultNotAllowed, t.name, f.name) }
             check_constant(s, t, f, v)?
             if v is .Enum(choice) { if s.choice_text(choice).is_none() { fail impossible("a choice that isn't there") } }
         },
     }
     if !f.before.is_missing() {
-        if f.kind is .Reference(_) { fail impossible("what a reference was before it was added") }
+        if f.kind is .Reference(_) | .Vector { .. } { fail impossible("what a field was before it was added, when it can't have a default") }
         check_constant(s, t, f, f.before)?
         // The choice can have been dropped since, but it has to be one that was there.
         if f.before is .Enum(choice) {
@@ -257,7 +259,17 @@ priv fn check_key_fields(t: Table, slots: Vec<u16>) fails { Error } {
         let .Some(f) = t.field(slots[i]) else { fail impossible("a rule on no field") }
         if seen.contains(slots[i].to_u32()) { fail about(.FieldTwice, t.name, f.name) }
         seen.insert(slots[i].to_u32(), true)
-        if f.kind is .Json { fail about(.NotComparable, t.name, f.name) }
+        if f.kind is .Json { fail clash(.NotComparable, t.name, f.name, "JSON") }
+        if f.kind is .Vector { .. } { fail clash(.NotComparable, t.name, f.name, "a vector") }
+    }
+}
+
+priv fn check_text_indexes(t: Table) fails { Error } {
+    for i in 0..t.text_indexes.len() {
+        let slot = t.text_indexes[i].field
+        let .Some(f) = t.field(slot) else { fail impossible("a text index on no field") }
+        if !(f.kind is .Text) { fail about(.NotText, t.name, f.name) }
+        for j in 0..i { if t.text_indexes[j].field == slot { fail about(.IndexTwice, t.name, text_index_text(t, slot)) } }
     }
 }
 
@@ -326,6 +338,10 @@ priv fn check_numbers(s: Schema) fails { Error } {
             use_number(mut seen, s, t.indexes[j].number)?
             if t.indexes[j].name is .Some(own) { check_index_name(own)? }
             claim(mut names, t.indexes[j].name, .IndexTaken, "")?
+        }
+        for j in 0..t.text_indexes.len() {
+            use_number(mut seen, s, t.text_indexes[j].number)?
+            claim(mut names, t.text_indexes[j].name, .IndexTaken, "")?
         }
     }
 }

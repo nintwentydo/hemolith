@@ -50,8 +50,9 @@ If you want to keep the check apart from the run, use `check`, then `read` or `c
   same, so an error can't tell a login what it isn't allowed to know.
   A request is only checked as its own login sees it, so a refusal takes as long either way.
 - **A plan never changes an answer.** `check_plainly` makes a request that looks at
-  every row and takes no shortcuts. Its answers are the same, in the same order
-  wherever the request asks for one. Without `order by`, rows can come in any order.
+  every row and takes no shortcuts. Its answers are the same, in the order that the
+  request asks for. Rows that tie can come in any order, unless they tie on a score or
+  a distance in a plain table. Without `order by`, all of them can come in any order.
   `check_warily` takes the shortcuts, but gives each one up as soon as it can, and
   `check_stubbornly` sticks to every one. All three are for tests.
 - **`error.code()` never changes.** The message can.
@@ -139,6 +140,26 @@ measured takes 2 to 3 seconds: dropping 1,600 tables from a database with 50,000
 A short request can finish just after its time is up, because it never got as far as
 looking at the clock.
 
+A request that's given up still has to undo what it changed, and that can't be stopped.
+It's quick, except for very long text in a text index. A megabyte of Chinese or Korean
+can take more than a second.
+
+## Search text and compare vectors
+
+- `matches` and `matches_all` use a text index to find rows when that's less work than
+  reading them all. If that leaves a request short of work or memory, it starts over and
+  reads them all. The answer is the same either way.
+- Rows that tie on a score or a distance come back oldest first, and so do rows that tie on
+  something worked out from one.
+- What to look for can be 64 KiB of text at most.
+- A vector can be sent as `Param.Text` or `Param.Json`, which take the type of the field
+  they meet, or as `Param.Exact(.Vector(numbers))`. A long one is read once, however
+  often the request names it.
+- A layer without text indexes can leave out `text_entry`, `text_entries` and
+  `text_range`. A request that needs them then fails, and never gets a partial answer.
+  Tables on the disk are like that for now. They refuse `create text index` too, with
+  `no_text_indexes`.
+
 ## Limits
 
 **Work** is one unit for each of these:
@@ -148,12 +169,22 @@ looking at the clock.
 - every 1,024 bytes that are read as text, copied, compared or hashed, and that includes
   each comparison while sorting
 - every 64 parts of an expression that are worked out
+- every 64 bytes of text that are split into words, to search a row or to save one that
+  has a text index
+- every 64 steps through the words of a search, for each row
+- every 16 numbers of a vector that are compared
 
 Looking for rows costs at least one, even if there are none.
 
 **Memory** is the bytes that this request holds at once. Rows that belong to the
 database don't count, and neither does anything another request holds. A delete needs
 room for 16 bytes for each row that it removes or clears.
+
+What a request looks for and compares with counts from the start, even if there are no
+rows to read. A search also needs room to split the longest text that it reads. That's once for each
+request, however many searches it has. For ordinary text it's about the size of the
+text. It's about three times that for one long run of Chinese, Korean or Thai, and up
+to 15 times for a text that's nothing but accents and other marks.
 
 Set both to fixed numbers, never to what the server can spare just then. Otherwise a
 write could be refused for good because of what someone else was doing.
@@ -163,6 +194,10 @@ only matters for requests that are made to be slow, such as thousands of inserts
 table with thousands of fields, or a request that keeps changing the structure of a very
 large database. They're refused with `work_limit`. The memory that checking takes isn't in
 the memory limit. The most we know of is about 330 MB.
+
+Splitting what a request looks for into words is part of checking it. About 300 different
+searches of 64 KiB each are the most that one request can have, wherever the text comes
+from. The memory limit does count while that happens.
 
 ## Speed
 
@@ -195,6 +230,7 @@ blood bench hemolith/run
 | `run.blood` | the calls above, in the right order |
 | `services.blood` | what a layer has to do |
 | `checker.blood`, `names.blood`, `expressions.blood`, `calls.blood`, `reads.blood`, `writes.blood`, `structure.blood` | checking a request |
+| `searches.blood`, `searching.blood` | checking searches and distances, and running them |
 | `sight.blood` | what a login can see |
 | `ready.blood`, `plan.blood` | a request that has been checked |
 | `choose.blood`, `lead.blood`, `explain.blood` | choosing how to read, and saying so in words |

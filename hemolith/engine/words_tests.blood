@@ -42,6 +42,17 @@ test "a change that isn't built yet says so, and doesn't blame the disk" {
     assert e.kind == .BadRequest
     assert !e.maybe_done()
     assert !e.message.contains("storage")
+    let words = a_refusal(.Storage("no_text_indexes"), false)
+    assert words.code == "no_text_indexes" && words.kind == .BadRequest && !words.maybe_done()
+    assert !words.message.contains("storage")
+}
+
+test "a vector is refused wherever it is in an answer, because nothing says how to send one yet" {
+    let vector: hemolith.run.Type = .Vector(3)
+    for kind in [vector.clone(), .List([.Text, vector.clone()]), .List([.List([vector.clone()])])] {
+        assert (try column_type(kind)) is .Err(e) && e.code == "not_supported"
+    }
+    assert (try column_type(.List([.Text, .Int]))) is .Ok(.List(kinds)) && kinds.len() == 2
 }
 
 test "short rows go out sixteen at a time, and long ones as soon as a megabyte is waiting" {

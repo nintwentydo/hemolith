@@ -262,22 +262,22 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
-    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> hemolith.run.NewRow fails { hemolith.run.ChangeError } {
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8], cutoff: hemolith.run.Cutoff) -> hemolith.run.NewRow fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
-        let done = try { start_change(mut d[0])?; insert_row(here, pick(own, here.s.plan), mut d[0], table, id, row)? }
+        let done = try { start_change(mut d[0])?; insert_row(here, pick(own, here.s.plan), mut d[0], table, id, row, cutoff)? }
         if done.is_ok() { d[0].phase = .Open }
         d[0].plan = own
         here.give_desk(move d)
         done?
     }
 
-    fn update(table: u32, number: u64, row: [u8]) fails { hemolith.run.ChangeError } {
+    fn update(table: u32, number: u64, row: [u8], cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
-        let done = try { start_change(mut d[0])?; update_row(here, pick(own, here.s.plan), mut d[0], table, number, row)? }
+        let done = try { start_change(mut d[0])?; update_row(here, pick(own, here.s.plan), mut d[0], table, number, row, cutoff)? }
         if done.is_ok() { d[0].phase = .Open }
         d[0].plan = own
         here.give_desk(move d)

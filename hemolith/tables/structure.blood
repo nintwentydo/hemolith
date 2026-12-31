@@ -78,8 +78,10 @@ priv fn unmatched(plan: Plan, other: Plan) -> Vec<u64> {
     out
 }
 
-/// Refuses a change that needs to look at every row of a table that has some. It changes nothing.
+/// Refuses a change that needs to look at every row of a table that has some, and any text index. It changes nothing.
 priv fn check_quick(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    // Nothing here saves an index of words with its rows yet, and a search would miss them.
+    if steps.any({ x => x.work is .BuildText { .. } }) { fail .Failed(hemolith.run.ReadError { code: "no_text_indexes", at: 0, detail: "Tables on the disk can't have a text index yet." }) }
     for i in 0..steps.len() {
         if !(steps[i].work is .NeedsNoRows) { continue }
         let rows = w.entries(s, rows_tree(steps[i].table)) catch { e => fail page_refusal(e) }

@@ -8,12 +8,13 @@ from dataclasses import dataclass, field, replace
 from difflib import get_close_matches
 from fractions import Fraction
 
+from . import search
 from . import text as t
 from .errors import Refused
 from .schema import NOW, Declarer
 from .values import (ANY_DECIMAL, BOOLEAN, FLOAT, ID, INT, MOST_DIGITS, MOST_PLACES, NULL, SIMPLE, SORTABLE, TEXT,
                      Ref, Type, Unkept, check_json, check_text, decimal, fits_decimal, read_decimal, read_int, read_number,
-                     read_text_as, shorten, to_float)
+                     read_text_as, read_vector, shorten, to_float)
 
 
 # What a request means
@@ -106,6 +107,14 @@ class Turn(Node):
 
 
 @dataclass(frozen=True)
+class Search(Node):
+    """matches, matches_all, score or distance. `wanted` is the words as they were written, or a vector."""
+    function: str
+    field: Node
+    wanted: Value
+
+
+@dataclass(frozen=True)
 class Local(Node):
     """A function over a small table."""
     function: str
@@ -155,6 +164,7 @@ class Read:
     columns: tuple
     distinct: bool
     order: tuple        # (node, whether it's desc)
+    oldest: bool        # whether rows that tie come back oldest first
     limit: int | None
     offset: int
 
@@ -179,6 +189,8 @@ def parts(node):
     match node:
         case Get() | Back():
             return (node.base,)
+        case Search():
+            return (node.field,)
         case Sum():
             return (node.first, *(n for _, n, _ in node.rest))
         case Minus() | Missing() | Opposite() | Turn():
@@ -198,6 +210,12 @@ def everything(node):
     yield node
     for part in parts(node):
         yield from everything(part)
+
+
+def ranks(node, columns):
+    """Whether a sort key uses a score or a distance, perhaps through a heading."""
+    return any(isinstance(n, Search) and n.function in ("score", "distance")
+               or isinstance(n, Heading) and ranks(columns[n.index], ()) for n in everything(node))
 
 
 def outer_levels(node):
@@ -595,7 +613,7 @@ class Checker:
                           "it with as and say which one.", tree.at)
         left, right = self.meet(left, right), self.meet(right, left)
         for node in (left, right):
-            if node.type.name in ("list", "json", "route"):
+            if node.type.name in ("list", "json", "route", "vector"):
                 raise Refused("type_mismatch", f"{node.said!r} is {self.a(node.type)}, which can't be compared.", node.at)
         if not self.comparable(left.type, right.type) or all(getattr(n, "soft", "") == "named" for n in (left, right)):
             raise Refused("type_mismatch", f"Can't compare {left.said!r}, which is {self.a(left.type)}, with "
@@ -628,9 +646,11 @@ class Checker:
                           "parameter.", tree.at)
         if tree.name in t.ROUTES:
             raise Refused("unsupported", f"{tree.name}(…) only works straight after from.", tree.at)
+        if tree.name in t.SEARCH:
+            return self.search(tree, scope)
         if tree.name not in t.SMALL:
             raise Refused("unknown_function", f"There's no function called {tree.name!r}. "
-                          + self.suggest(tree.name, t.SMALL), tree.at)
+                          + self.suggest(tree.name, (*t.SMALL, *t.SEARCH)), tree.at)
         if tree.how == "distinct" and tree.name in ("sum", "avg"):
             raise Refused("distinct_total", f"{tree.name}(distinct …) would drop equal amounts from different rows. "
                           "Start from the rows you want to add.", tree.at)
@@ -656,6 +676,60 @@ class Checker:
         if tree.name in ("sum", "avg"):
             node = self.number(node, tree.name)
         return Total(type, tree.at, self.said(tree), tree.name, tree.how, node)
+
+    def search(self, tree, scope):
+        """What to look for is settled here, before any row is read. A name in the brackets is never a heading."""
+        first, second = tree.args
+        kind = "vector" if tree.name == "distance" else "text"
+        wrong = Refused("type_mismatch", f"{tree.name} needs a {kind} field first, and {self.said(first)!r} isn't one.", first.at)
+        if not isinstance(first, (t.Name, t.Dot)):
+            raise wrong
+        field = self.expression(first, replace(scope, headings=None))
+        if not isinstance(field, Get) or field.type.name != kind:
+            raise wrong
+        if kind == "vector":
+            wanted = self.vector(second, field.type)
+            if wanted is None or wanted.value is None:
+                raise self.not_fixed(tree, second) if wanted is None else Refused(
+                    "bad_value", f"{wanted.said} is missing, so there's nothing to measure from.", wanted.at)
+            return Search(FLOAT, tree.at, self.said(tree), tree.name, field, wanted)
+        table = self.schema.tables[field.base.type.tables[0]]
+        if field.name not in table.searched:
+            raise Refused("no_text_index", f"{table.name}.{field.name} has no text index, so it can't be searched. Make one "
+                          f"with create text index on {table.name} ({field.name}).", field.at)
+        wanted = self.words(tree, second)
+        return Search(FLOAT if tree.name == "score" else BOOLEAN, tree.at, self.said(tree), tree.name, field, wanted)
+
+    def not_fixed(self, tree, second):
+        return Refused("type_mismatch", f"What {tree.name} looks for is quoted text or a parameter, and "
+                       f"{self.said(second)!r} is neither.", second.at)
+
+    def words(self, tree, second):
+        node = self.param(second) if isinstance(second, t.Param) else self.literal(second) if isinstance(second, t.Literal) else None
+        if node is None or node.type not in (TEXT, NULL):
+            raise self.not_fixed(tree, second)
+        size = len((node.value or "").encode())
+        if size > search.MOST_TEXT:
+            raise Refused("too_many_words", f"A search can have {search.MOST_TEXT:,} bytes of text, and this one has {size:,}.", node.at)
+        words = search.count_words(node.value or "")
+        if not words:
+            raise Refused("no_words", f"{node.said} has no words in it, so there's nothing to look for.", node.at)
+        if len(words) > search.MOST_WORDS:
+            raise Refused("too_many_words", f"A search can have {search.MOST_WORDS:,} different words, and this one has "
+                          f"{len(words):,}.", node.at)
+        return node
+
+    def vector(self, tree, type):
+        """A list in a parameter or in text, read as the vector it meets. Gives None for anything else that's written.
+        A parameter is looked at as it was sent, because a vector can take numbers that JSON can't keep."""
+        at, said = tree.at, self.said(tree)
+        if isinstance(tree, t.Param) and isinstance(found := self.params.get(tree.name), list):
+            return Value(type, at, said, "vector", read_vector(found, type, at))
+        node = self.param(tree) if isinstance(tree, t.Param) else self.literal(tree) if isinstance(tree, t.Literal) else None
+        if node is None or node.type not in (TEXT, NULL):
+            return None
+        return node if node.type == NULL else replace(node, type=type, kind="vector", soft="",
+                                                      value=read_text_as(node.value, type, at))
 
     def rows(self, tree, scope):
         """The small table a tree names, or None if it's something else."""
@@ -718,7 +792,7 @@ class Checker:
         if name == "count":
             self.one_value(arg)
             if tree.how:
-                if arg.type.name in ("list", "json"):
+                if arg.type.name in ("list", "json", "vector"):
                     raise Refused("type_mismatch", f"{arg.said!r} is {self.a(arg.type)}, and distinct can't compare "
                                   "one.", arg.at)
             elif arg.type.name == "row":
@@ -825,8 +899,9 @@ class Checker:
                 self.fixed(node, group)
         if s.distinct:
             self.selected_only(order, columns)
-        return Read(source, where, total, group, having, tuple(headings), tuple(columns), s.distinct, order, limit,
-                    offset)
+        oldest = isinstance(source, All) and not total and not s.distinct and any(ranks(n, columns) for n, _ in order)
+        return Read(source, where, total, group, having, tuple(headings), tuple(columns), s.distinct, order, oldest,
+                    limit, offset)
 
     def group_key(self, tree, scope):
         node = self.one_value(self.expression(tree, scope))
@@ -932,7 +1007,8 @@ class Checker:
             if name != "id" and name not in table.fields:
                 raise self.no_field(table.name, name, ["id", *table.fields], at)
             wanted = Type("id", tables=(table.name,)) if name == "id" else table.fields[name].type
-            sets.append((name, self.fit(self.new_value(tree, wanted, scope), wanted, f"{table.name}.{name}")))
+            node = self.vector(tree, wanted) if wanted.name == "vector" else None
+            sets.append((name, node or self.fit(self.new_value(tree, wanted, scope), wanted, f"{table.name}.{name}")))
         return Change(action, table.name, action != "insert" and s.one, tuple(sets), where, s.at)
 
     def fit(self, node, type, where):
@@ -962,6 +1038,9 @@ class Checker:
                 return Turn(type, node.at, node.said, node)
         elif node.type.name == "row":
             self.plain(node, where)
+        elif type.name == node.type.name == "vector":       # Another field's, so its zeros can't be looked for yet.
+            if node.type.length == type.length:
+                return Turn(type, node.at, node.said, node)
         elif node.type.name == type.name and self.comparable(node.type, type) or node.type == type:
             return node
         raise Refused("type_mismatch", f"{where} is {self.a(type)}, and {node.said!r} is {self.a(node.type)}.", node.at)
@@ -983,6 +1062,10 @@ class Checker:
 
     def starting_value(self, new, f):
         tree, where = new.default, f"The starting value of {f.name!r}"
+        if isinstance(tree, t.Call) and tree.name in t.SEARCH:
+            raise Refused("bad_rule", f"{where} can't come from a search, because there's no row to look in yet.", tree.at)
+        if f.type.name == "vector":
+            raise Refused("bad_rule", f"{where} isn't possible. A vector can't have one.", tree.at)
         if isinstance(tree, t.Call):
             if f.type.name != "timestamp":
                 raise Refused("bad_rule", f"{where} can't be now(), because it's {self.a(f.type)}, not a timestamp.",

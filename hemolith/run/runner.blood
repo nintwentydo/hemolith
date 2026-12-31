@@ -65,6 +65,7 @@ priv struct Runner {
     priv changed: bool,
     /// Keeps anyone from choosing values that make a set slow.
     priv hash_key: std.crypto.SipKey,
+    priv searching: Searching,
 }
 
 /// The row at a level: which one it is, and where its bytes are.
@@ -88,7 +89,8 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
     }
     let states: Vec<LoopState> = Vec.with_capacity(r.plan.loops.len())
     for _ in 0..r.plan.loops.len() { states.push(new_state()) }
-    Runner {
+    let searching = new_searching(r.plan)?
+    let made = Runner {
         spots: Vec.filled(r.levels, EMPTY_SPOT),
         unseen: r.unseen.clone(),
         states,
@@ -125,7 +127,11 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         allowed: r.allowed,
         changed: false,
         hash_key,
+        searching,
     }
+    // Searches hold memory already, and nothing else looks if there turn out to be no rows.
+    check_memory(mut made) catch { _ => fail reason(move made) }
+    made
 }
 
 // --- Refusing ---
@@ -254,6 +260,8 @@ priv fn check_time(mut r: Runner, rows: u64) needs { std.sys.Clock } fails { Sto
     }
     r.next_look = ROWS_PER_LOOK
     if is_late(r.cutoff) { fail out_of_time(mut r) }
+    // This could be the last look of all, so it also sees a stop that came during it.
+    if is_stopped(r.cutoff) { fail give_way(mut r) }
 }
 
 /// For what [[Cutoff.check]] fails with.
@@ -284,7 +292,7 @@ priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of
 /// Bytes held by everything that can grow with the number of rows.
 priv fn bytes_held(r: Runner) -> u64 {
     weight(r.short) + weight(r.known_values) + weight(r.keys) + weight(r.out) + r.new_row.len()
-        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes + r.loop_bytes
+        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes + r.loop_bytes + r.searching.weight
 }
 
 @inline
@@ -294,8 +302,12 @@ priv fn check_memory(mut r: Runner) fails { Stop } {
 
 @cold
 priv fn out_of_memory(mut r: Runner) -> Stop {
-    stop(mut r, .MemoryLimit, NOWHERE, "This request needs too much memory. Nothing was changed or returned. Ask for fewer rows at once.")
+    r.problem = .Some(too_much_memory())
+    .Refused
 }
+
+@cold
+priv fn too_much_memory() -> Error { refusal(.MemoryLimit, .None, "This request needs too much memory. Nothing was changed or returned. Ask for fewer rows at once.") }
 
 /// Counts bytes that something else holds, such as a list of rows being sorted.
 priv fn hold_other(mut r: Runner, bytes: u64) fails { Stop } {
@@ -314,6 +326,7 @@ priv fn bytes_of(p: Plan, r: Runner, cell: Cell) -> [u8] from { p, r } {
         .Text(at) => stretch(p, r, at),
         .Bytes(at) => stretch(p, r, at),
         .Json(at) => stretch(p, r, at),
+        .Vector(at) => stretch(p, r, at),
         _ => r.identity[0..0],
     }
 }
@@ -395,6 +408,11 @@ priv fn cell_in(bytes: [u8], f: PlanField, slot: u64, at: Stretch, mut looked_at
             if read is .Here(b) { looked_at = b.len() }
             read.map { _ => Cell.Json(at) }
         },
+        .Vector { length, measure } => {
+            let read = row.vector(slot, length, measure)
+            if read is .Here(b) { looked_at = b.len() }
+            read.map { _ => Cell.Vector(at) }
+        },
     }
 }
 
@@ -409,6 +427,7 @@ priv fn keep(p: Plan, mut r: Runner, cell: Cell, place: Keep) -> Cell needs { st
         .Text(at) => .Text(keep_bytes(p, mut r, at, place)?),
         .Bytes(at) => .Bytes(keep_bytes(p, mut r, at, place)?),
         .Json(at) => .Json(keep_bytes(p, mut r, at, place)?),
+        .Vector(at) => .Vector(keep_bytes(p, mut r, at, place)?),
         .List(at) => .List(keep_list(p, mut r, at, place)?),
         // Only a group's key can wait to be looked up.
         .At(_) => if place is .Keys { cell } else { fail wrong_kind(mut r) },
@@ -629,6 +648,7 @@ priv fn end_step(mut r: Runner) {
     }
     r.loop_bytes = 0
     end_walk(mut r.routes)
+    forget_scores(mut r.searching)
     drop_adders(mut r)
     for i in 0..r.known.len() { r.known[i] = .None }
     empty_held(mut r.known_values)

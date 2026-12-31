@@ -131,6 +131,7 @@ priv fn tell_way(p: Plan, t: Telling, table: u32, way: Way) -> str {
             let order: str = if w.backwards && !part.is_empty() { "$part, read backwards" } else { part }
             "$found$order, from ${index_words(t, table, w.index)}."
         },
+        .ByWords { index, filter } => "the rows where ${words(t, p, filter)}, oldest first, from ${text_index_words(t, table, index)}.",
         .Lead(x) => if x.field == NOTHING { "the rows that this leads to." } else { "the rows that this leads to through ${told_field(p, t, x.field)}." },
         .Each(x) => "for each row that this finds, ${tell_way(p, t, table, p.ways[x.inner.to_u64()])}",
     }
@@ -247,6 +248,13 @@ priv fn link_words(t: Telling, table: u32, index: u32) -> str {
         for i in 0..found.fields.len() { if found.fields[i].index is .Some(n) { if n == index { return found.fields[i].name.clone() } } }
     }
     "index $index"
+}
+
+priv fn text_index_words(t: Telling, table: u32, index: u32) -> str {
+    if table_of(t, table) is .Some(found) {
+        for x in found.text_indexes { if x.number == index { return "the text index on (${slot_words(found, x.field)})" } }
+    }
+    "text index $index"
 }
 
 priv fn index_words(t: Telling, table: u32, index: u32) -> str {

@@ -30,6 +30,9 @@
 /// | `record.blood` | what goes in the log, and doing it again |
 /// | `structure.blood` | moving to a new schema |
 /// | `check.blood` | the full check |
+///
+/// **It can't have a text index yet.** `create text index` is refused with `no_text_indexes`, and changes nothing. Nothing here saves an index of
+/// words with its rows, so a search would miss some of them. Vectors are saved like any other value.
 namespace hemolith.tables
 
 pub struct Options {

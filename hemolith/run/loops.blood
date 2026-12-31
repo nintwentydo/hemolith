@@ -349,6 +349,10 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
             reset(mut r, n, table, .InHand)
             if !start_index(p, mut r, n, l, w, table)? { reset(mut r, n, table, .Scan) }
         },
+        .ByWords { index, filter } => {
+            reset(mut r, n, table, .InHand)
+            if !start_words(p, mut r, n, index, filter)? { reset(mut r, n, table, .Scan) }
+        },
         .Lead(x) => {
             if r.states[n.to_u64()].going is .ByLead {
                 if start_lead(p, mut r, n, table, x)? { return }
@@ -459,6 +463,7 @@ priv fn cell_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.Fiel
         .Ref(x) => .Reference(x),
         .Text(place) => .Text(std.text.from_utf8_lossy(stretch(p, r, place))),
         .Bytes(place) => .Bytes(stretch(p, r, place).to_vec()),
+        .Vector(place) => .Vector(hemolith.value.vector_numbers(stretch(p, r, place))),
         .Json(place) => {
             let text = std.text.from_utf8_lossy(stretch(p, r, place))
             hemolith.value.read_json(text) catch { e => fail stop(mut r, .BadValue, at, "This has some JSON that can't be saved. ${e.message()}") }

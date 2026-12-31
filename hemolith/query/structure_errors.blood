@@ -21,11 +21,16 @@ priv fn bad_create(mut p: Parser) -> Stop {
         || text == "schema" || text == "database" || text == "sequence" || text == "extension" || text == "temporary" || text == "temp" {
         return stop(mut p, .NotSupported, span, "Hemolith can only create a table, an index or a type here.", .None)
     }
+    if other_index(mut p, .Some("text index")) is .Some(found) { return found }
     unexpected(mut p, "table, index or type", [.Table, .Index, .Type])
 }
 
 @cold
-priv fn bad_drop(mut p: Parser) -> Stop { unexpected(mut p, "table, index or type", [.Table, .Index, .Type]) }
+priv fn bad_drop(mut p: Parser) -> Stop {
+    // Its name is all it takes, whatever kind of index it is.
+    if other_index(mut p, .Some("index")) is .Some(found) { return found }
+    unexpected(mut p, "table, index or type", [.Table, .Index, .Type])
+}
 
 /// Whether `if exists` or `if not exists` comes next. A table or field can still be called `if`,
 /// because nothing that starts with `exists` or `not` can come after its name.
@@ -215,6 +220,7 @@ priv fn bad_option(mut p: Parser, is_reference: bool) -> Stop {
     let span = span_of(token)
     if starts_key(p) { return no_key(mut p) }
     if zone_words(mut p) is .Some(found) { return found }
+    if fulltext_line(mut p) is .Some(found) { return found }
     if token.word == .Not && look(p, 1).word == .Null {
         let both = joined(span, span_of(look(p, 1)))
         return stop(mut p, .NotSupported, both, "A field always has to have a value unless it's marked optional. Leave this out.", if says_optional(p) || follows_default(p) { .None } else { .Some("") })
@@ -304,7 +310,7 @@ priv fn no_key_column(mut p: Parser) -> Stop {
 
 /// Types from other databases. Each has its name, what it's called here, or an empty text if there's no
 /// such type, and what to say about it, if that isn't simply its name here.
-priv const OTHER_TYPES: [(str, str, str); 63] = [
+priv const OTHER_TYPES: [(str, str, str); 62] = [
     ("integer", "int", ""), ("bigint", "int", ""), ("smallint", "int", ""), ("tinyint", "int", ""), ("mediumint", "int", ""), ("int2", "int", ""),
     ("int4", "int", ""), ("int8", "int", ""),
     ("number", "", "Use int for whole numbers, decimal(2) for exact ones with two places, or float for approximate ones."),
@@ -331,8 +337,7 @@ priv const OTHER_TYPES: [(str, str, str); 63] = [
     ("interval", "", "Hemolith has no lengths of time yet. Use an int, and put the unit in the field's name."),
     ("array", "", "A field holds one value. Make a table for the list, with a reference back to this one."),
     ("set", "", "A field holds one value. Make a table for the list, with a reference back to this one."),
-    ("vector", "", "Hemolith has no vectors yet."),
-    ("tsvector", "", "Hemolith has no text search yet."),
+    ("tsvector", "", "Hemolith keeps no field for this. After this command, write create text index on the table, with the text field in brackets."),
     ("xml", "", "Hemolith has no XML type. Use text."),
     ("inet", "", "Hemolith has no type for network addresses. Use text."),
     ("cidr", "", "Hemolith has no type for network addresses. Use text."),
@@ -370,6 +375,7 @@ priv fn bad_type(mut p: Parser) -> Stop {
     let token = peek(p)
     let before = lower(p, previous(p))
     if (before == "index" || before == "key") && token.kind == .Open { return index_apart(mut p, previous(p)) }
+    if fulltext_line(mut p) is .Some(found) { return found }
     if before == "primary" || before == "foreign" {
         p.at -= 1
         if starts_key(p) { return no_key(mut p) }
@@ -384,7 +390,7 @@ priv fn bad_type(mut p: Parser) -> Stop {
     if token.kind == .Quoted { return wrong_quotes(mut p, .Name) }
     if recognised(mut p, []) is .Some(found) { return found }
     let name = shown(p, token)
-    stop(mut p, .UnknownType, span_of(token), "Write a type here, not $name. It can be text, boolean, bytes, json, enum, int, decimal, float, date, time, timestamp, references, or the name of a type you made.", .None)
+    stop(mut p, .UnknownType, span_of(token), "Write a type here, not $name. It can be text, boolean, bytes, json, enum, int, decimal, float, date, time, timestamp, vector, references, or the name of a type you made.", .None)
 }
 
 /// Nothing where a type should be, as in `create table T (a, b int)`.
@@ -446,6 +452,7 @@ priv fn named_type_takes_nothing(mut p: Parser) -> Stop {
     // There's always a token before it, because a statement starts with a keyword.
     let field = p.tokens[p.at - std.num.min(p.at, 2)]
     let before = lower(p, field)
+    if fulltext_line(mut p) is .Some(found) { return found }
     if before == "index" || before == "key" { return index_apart(mut p, field) }
     let sized: [Word; 2] = [.Decimal, .Enum]
     for word in sized {
@@ -455,7 +462,7 @@ priv fn named_type_takes_nothing(mut p: Parser) -> Stop {
     }
     let open = peek(p)
     let last = if closing_bracket(p, p.at) is .Some(close) { p.tokens[close] } else { open }
-    stop(mut p, .UnknownType, joined(span_of(open), span_of(last)), "The name of a type has nothing in brackets after it. Only decimal and enum do.", .None)
+    stop(mut p, .UnknownType, joined(span_of(open), span_of(last)), "The name of a type has nothing in brackets after it. Only decimal, enum and vector do.", .None)
 }
 
 /// A name that a new type can't have.
@@ -465,7 +472,7 @@ priv fn bad_type_name(mut p: Parser) -> Stop {
     let text = lower(p, token)
     let message = if token.word is .Optional | .Default | .Inverse | .On | .By || text == "key" {
         "A type can't be called $text, because of what that means in create table. Give this one another name."
-    } else if is_type_word(token.word) {
+    } else if is_type_word(token.word) || is_vector(p, token) {
         "Hemolith already has a type called $text. Give this one another name."
     } else {
         "A type can't be called $text, because other databases have a type called that and people would mix them up. Give this one another name."
@@ -589,6 +596,7 @@ priv fn no_using(mut p: Parser) -> Stop {
     let span = if kind.kind == .Word { joined(span_of(peek(p)), span_of(kind)) } else { span_of(peek(p)) }
     let text = lower(p, kind)
     // The others find things an ordinary index can't.
+    if other_kind_of_index(text) is .Some(message) { return stop(mut p, .NotSupported, span, message, .None) }
     let is_plain = text == "btree" || text == "hash"
     stop(mut p, .NotSupported, span, "Hemolith has one kind of index, which finds and sorts by value. Leave this out if that's what you want.", if is_plain { .Some("") } else { .None })
 }
@@ -596,6 +604,9 @@ priv fn no_using(mut p: Parser) -> Stop {
 /// Something after a field of an index that isn't a comma or `)`.
 @cold
 priv fn bad_index_field(mut p: Parser) -> Stop {
+    if at_kind(p, .Open) && is_word_function(lower(p, previous(p))) {
+        return stop(mut p, .NotSupported, span_of(previous(p)), "To index the words of a field, write create text index on the table, with only the field in brackets.", .None)
+    }
     if at_kind(p, .Open) { return stop(mut p, .NotSupported, span_of(previous(p)), "An index is on fields. Hemolith can't index anything worked out from them yet.", .None) }
     not_closed(mut p, "a comma or )")
 }

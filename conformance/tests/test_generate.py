@@ -14,6 +14,7 @@ import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from fractions import Fraction
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ from conformance.compare import Loose, right_in_another_order, rows_fit
 from conformance.databases import SQLite, tables_from
 from conformance.generate import Case, Checks, Different, Maker, as_question, features, read_back, shrink, write
 from conformance.reader import Reader, known_codes
-from conformance.reference import check, text as t
+from conformance.reference import check, evaluate, text as t
 from conformance.reference.evaluate import Ranked
 from conformance.tests.liar import LIES, TRUE
 from conformance.to_sql import Disagree, Skip, translate
@@ -273,7 +274,28 @@ class Making(unittest.TestCase):
                           "count(distinct rows …)", "group by an expression", "a check between fields", "int default", "decimal default",
                           "float default", "text default", "boolean default", "date default", "time default", "timestamp default",
                           "enum default", "json default", "bytes default", "date '…'", "time '…'", "timestamp '…'", "bytes '…'",
-                          "uuid '…'", "an exponent", "create index", "a heading inside a sort key"} - used, set())
+                          "uuid '…'", "an exponent", "create index", "create text index", "matches(…)", "matches_all(…)",
+                          "score(…)", "distance(…)", "a heading inside a sort key"} - used, set())
+
+    def test_the_numbers_in_its_vectors_add_up_exactly(self):
+        """Two rows tie if the reference finds the same distance. Any program finds that too, but only while no sum has to round."""
+        maker, made = Maker(1), set()
+        for length in (1, 2, 3):
+            made |= {tuple(maker.value(("vector", (length, "dot")))) for _ in range(3000)}
+        self.assertGreater(len(made), 500)
+        some = made | {tuple(v) for c in self.cases for table in c.tables if isinstance(table, t.Create)
+                       for f in table.fields if f.type == "vector" for row in c.rows[table.table] if (v := row[f.name])}
+        numbers = sorted({float(x) for v in some for x in v})
+        self.assertEqual(numbers, sorted({float(x) for x in generate.STEPS}))
+        products = {x * y for x in numbers for y in numbers} | {(x - y) ** 2 for x in numbers for y in numbers}
+        self.assertTrue(all(Fraction(x) * Fraction(y) in products and (Fraction(x) - Fraction(y)) ** 2 in products for x in numbers for y in numbers))
+        for found in itertools.product(products, repeat=max(map(len, some))):
+            self.assertEqual(sum(found), sum(map(Fraction, found)))
+
+    def test_rows_are_sorted_by_things_made_from_a_score_or_a_distance(self):
+        found = {type(k).__name__ for c in self.cases for s in c.request if isinstance(s, t.Select) for k, _ in s.order
+                 if not isinstance(k, t.Name) and generate.bare_names(k) & {x.heading for x in s.columns if generate.is_measured(x.value)}}
+        self.assertEqual({"Arithmetic", "Negative", "IsNull"} - found, set())
 
     def test_a_cost_is_checked_in_several_ways(self):
         beside, alone = set(), set()
@@ -759,6 +781,330 @@ class Noticing(unittest.TestCase):
         with self.assertRaisesRegex(Different, "has ties of"):
             checks.check(case("select cost from Shop order by cost"))
 
+    SPOTS = "create table Spot (n int, v vector(2) optional)"
+    NEAR = {"Spot": [{"id": generate.row_id(n), "n": n, "v": v} for n, v in enumerate([None, [3, 3], [1, 1], [1, 1], [1, 0], None], 1)]}
+
+    def test_scores_that_are_only_just_apart_tie_inside_a_sum_too(self):
+        """Spots 2, 3 and 4 are in one direction, and their distances are a hair apart. 3 and 4 have the same vector, so 2 can't
+        come between them."""
+        for key in ("d", "-d desc", "d + 0.5", "1 - d desc", "0.5 + 2 * d", "d + d"):
+            asked = Checks(None).ask(case(f"select n, distance(v, '[1, 0]') as d from Spot order by {key}", schema=self.SPOTS, rows=self.NEAR))
+            (members, _), = asked.answer.rows.groups
+            found = {tuple(members[n][0] for which, _ in order for n in which) for order in members.orders}
+            self.assertEqual(found, {(5, 2, 3, 4, 1, 6), (5, 3, 4, 2, 1, 6)}, key)
+        # Without 2 beside them there's only one right order.
+        asked = Checks(None).ask(case("select n, distance(v, '[1, 0]') as d from Spot where n > 2 order by d + 1, n", schema=self.SPOTS, rows=self.NEAR))
+        self.assertEqual([len(members) for members, _ in asked.answer.rows.groups], [1] * 4)
+
+    def test_sql_can_give_tied_rows_in_any_order_and_no_others(self):
+        """SQL has no rule about the oldest row. Everything that the request does settle still has to be right."""
+        def swapped(text, change, target):
+            """Runs a request, and lets `change` move the rows that come back."""
+            checks = Checks(target)
+            self.addCleanup(checks.close)
+            holder, name = (checks.program, "ask") if checks.program else (checks.engine, "run")
+            honest = getattr(holder, name)
+
+            def answer(*args):
+                got = honest(*args)
+                if checks.program:
+                    return got | {"rows": change(got["rows"])}
+                return got if "rank()" in args[0] else change(got)
+            setattr(holder, name, answer)
+            return self.differs(checks, case(text, schema=self.SPOTS, rows=self.NEAR))
+        liar = f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing"
+        near = "select n, distance(v, '[1, 0]') as d from Spot order by "
+        def swap(i, j):
+            return lambda rows: [rows[{i: j, j: i}.get(k, k)] for k in range(len(rows))]
+        # The distances go 5, then 2, 3 and 4, then the missing ones, which are 1 and 6.
+        for key in ("d", "d + 1", "-d desc", "distance(v, '[1, 0]')"):
+            for i, j, tied in [(0, 0, True), (4, 5, True), (2, 3, True), (0, 1, False), (3, 4, False)]:
+                why = swapped(near + key, swap(i, j), "sqlite")
+                self.assertEqual(why is None, tied, (key, i, j, why))
+            # A program has to follow the rule.
+            self.assertIsNone(swapped(near + key, swap(0, 0), liar))
+            self.assertRegex(swapped(near + key, swap(4, 5), liar) or "nothing", "should be|can't come in this order")
+        self.assertIsNotNone(swapped(near + "d, n", swap(4, 5), "sqlite"))
+        self.assertIsNone(swapped("select n, distance(v, '[1, 0]') as d from Spot", swap(0, 5), "sqlite"))
+
+        def lists(key, change):
+            text = f"select list(n from Spot order by {key}) as l, distance(v, '[1, 0]') as d from Spot where n = 1"
+            return swapped(text, lambda rows: [[json.dumps(change(json.loads(rows[0][0]))), *rows[0][1:]]], "sqlite")
+        self.assertIsNone(lists("n", list))
+        self.assertIsNotNone(lists("n", swap(4, 5)))
+        self.assertIsNone(lists("distance(v, '[1, 0]')", swap(4, 5)))
+        self.assertIsNotNone(lists("distance(v, '[1, 0]')", swap(0, 5)))
+
+    LIAR = f"{sys.executable} {Path(__file__).with_name('liar.py')} "
+
+    @staticmethod
+    def looked(keys, values, measure="euclidean", tail="", shown=None):
+        """A read of rows that hold these texts or vectors, numbered from 1, with `d` for the score or the distance."""
+        text = isinstance(values[0], str)
+        kind, d = ("text", "score(v, 'red')") if text else (f"vector({len(values[0])}, {measure})", f"distance(v, '{[0] * len(values[0])}')")
+        if measure == "cosine":
+            d = d.replace("[0", "[1")
+        schema = f"create table T (n int, v {kind} optional)" + ("; create text index on T (v)" if text else "")
+        rows = {"T": [{"id": generate.row_id(n), "n": n, "v": v} for n, v in enumerate(values, 1)]}
+        return case(f"select n, {shown or d} as d from T order by {keys}{tail}", schema=schema, rows=rows)
+
+    def given(self, target, c, numbers):
+        """What the checks say if the rows with these numbers come back, in this order."""
+        if target not in self.targets:
+            self.targets[target] = Checks(target, timeout=60)
+            self.addCleanup(self.targets[target].close)
+        checks = self.targets[target]
+        if checks.program:
+            whole = replace(c, request=(replace(c.request[0], limit=None, offset=None),)).text
+            honest, holder, name = checks.program.ask, checks.program, "ask"
+
+            def answer(text, params):
+                got = honest(whole, params)
+                return got | {"rows": [next(r for r in got["rows"] if r[0] == n) for n in numbers]}
+        else:
+            honest, holder, name = checks.engine.run, checks.engine, "run"
+
+            def answer(query):
+                got = honest(query if "rank()" in query else re.sub(r" limit -?\d+( offset \d+)?$", "", query))
+                return got if "rank()" in query else [next(r for r in got if r[0] == n) for n in numbers]
+        with mock.patch.object(holder, name, answer):
+            return self.differs(checks, c)
+
+    def setUp(self):
+        self.targets = {}
+
+    def test_rows_that_are_sure_to_tie_have_one_order(self):
+        """Their texts or vectors aren't the same, and every program still has to give them the same sort key."""
+        for keys, values, measure, right, wrong in [
+                ("d * 0", [[3, 4], [1, 0]], "euclidean", [1, 2], [2, 1]),               # Nothing times 0 can move.
+                ("d * 0", ["red", "blue"], "", [1, 2], [2, 1]),
+                ("d * 0", [[1, 2], [3, 4], [1, 1]], "dot", [1, 2, 3], [2, 1, 3]),
+                ("d + 1", [[3, 4], [0, -5]], "euclidean", [1, 2], [2, 1]),              # Both are the root of 25.
+                ("-d", [[1, 2], [2, 1]], "dot", [1, 2], [2, 1]),
+                ("1 - d", [[2], [3], [0.5]], "cosine", [1, 2, 3], [1, 3, 2]),           # One number has only two directions.
+                ("d + d desc", [[3, 4], [4, 3], [0.5, 1]], "euclidean", [1, 2, 3], [2, 1, 3]),
+                ("-d", ["blue", "green"], "", [1, 2], [2, 1]),                          # Neither has the word.
+                ("0.5 - d desc", ["blue", "red green", "green red"], "", [1, 2, 3], [1, 3, 2]),
+                ("d + 1", [[3, 4], [0, 5], [0, 5]], "euclidean", [1, 2, 3], [1, 3, 2]), # The first one hides nothing about the others.
+                ("d * 0", [[3, 4], [0, 5], [0, 5]], "euclidean", [1, 2, 3], [1, 3, 2]),
+                ("d is null", ["red", "blue", None, None], "", [1, 2, 3, 4], [2, 1, 3, 4])]:
+            for more in ("", ", n"):        # Either way, the first row is 1. If the next key says so, SQL has to agree.
+                c = self.looked(keys + more, values, measure)
+                with self.subTest(c.text, values=values):
+                    self.assertIsNone(self.given(self.LIAR + "nothing", c, right))
+                    self.assertIn("should be", self.given(self.LIAR + "nothing", c, wrong) or "nothing")
+                    if not isinstance(values[0], str):
+                        self.assertIsNone(self.given("sqlite", c, right))
+                        self.assertEqual(self.given("sqlite", c, wrong) is None, not more)
+        # The same, when only the first one is asked for.
+        for keys, values in [("d * 0", [[3, 4], [1, 0]]), ("d + 1", [[3, 4], [0, 5]]), ("d + 1", [[3, 4], [3, 4]]), ("d * 0, n", [[3, 4], [1, 0]])]:
+            c = self.looked(keys, values, tail=" limit 1")
+            self.assertIsNone(self.given(self.LIAR + "nothing", c, [1]))
+            self.assertIn("should be", self.given(self.LIAR + "nothing", c, [2]) or "nothing", c.text)
+            self.assertEqual(self.given("sqlite", c, [2]) is None, ", n" not in keys, c.text)
+
+    def test_scores_that_come_out_the_same_are_sure_to_tie(self):
+        """Their parts are different, and they still tie. So the next key decides, and then the oldest is first."""
+        across, both = [[0, 1, 1], [0, 1, 0]], "score(v, 'red') + score(v, 'blue')"
+        made = [self.looked(keys, across, "cosine") for keys in ("d", "d + 1", "-d desc", "d, n", "d + 1, n")]
+        made += [self.looked(keys, ["red", "red red blue"]) for keys in ("d - d", "d - d, n")]
+        made += [self.looked(keys, ["red", "red red blue"], shown="score(v, 'red') - score(v, 'red')") for keys in ("d", "d, n")]
+        made += [self.looked(keys, ["red", "blue"], shown=both) for keys in ("d", "d, n", "d + 1")]
+        notes = "create table Writer (n int); create table Note (writer references Writer inverse notes, v text optional); create text index on Note (v)"
+        for total, texts in [("avg", ["red", "red"]), ("sum", ["red", "blue"])]:
+            rows = {"Writer": [{"id": generate.row_id(n), "n": n} for n in (1, 2)],
+                    "Note": [{"id": generate.row_id(9 + n), "writer": generate.row_id(1 + (n > 0)), "v": v} for n, v in enumerate(["red", *texts])]}
+            made.append(case(f"select n, {total}(score(v, 'red') from notes) as d from Writer order by d, n", schema=notes, rows=rows))
+        for c in made:
+            with self.subTest(c.text):
+                self.assertEqual(self.orders(self.LIAR + "nothing", c, of=2), {"12"})
+        for keys, tail, right in [("d", " limit 1", "1"), ("d", " limit 1 offset 1", "2"), ("d, n", " limit 1", "1")]:
+            self.assertEqual(self.orders(self.LIAR + "nothing", self.looked(keys, across, "cosine", tail), 1, of=2), {right})
+
+    def test_a_grouped_average_that_comes_out_the_same_is_sure_to_tie(self):
+        rows = {"T": [{"id": generate.row_id(m), "n": n, "v": "red"} for m, n in enumerate((1, 2, 2), 1)]}
+        c = case("select n, avg(score(v, 'red')) as d from T group by n order by d, n", schema="create table T (n int, v text); create text index on T (v)", rows=rows)
+        self.assertEqual(self.orders(self.LIAR + "nothing", c, of=2), {"12"})
+
+    def test_a_programs_own_numbers_have_to_be_in_order(self):
+        """These distances are a last digit apart, so they could go either way. The answer shows them, so it has to agree with itself."""
+        slope = [[1, 1], [3, 3], None]
+        for target in (self.LIAR + "nothing", "sqlite"):        # The missing one is always last.
+            for keys, right in [("d", "213"), ("d, n", "213"), ("d desc", "123")]:
+                self.assertEqual(self.orders(target, self.looked(keys, slope, "cosine")), {right}, keys)
+            self.assertEqual(self.orders(target, self.looked("distance(v, '[1, 0]')", slope, "cosine")), {"123", "213"})
+        checks = Checks(self.LIAR + "nothing", timeout=60)
+        self.addCleanup(checks.close)
+        less, more = 0.2928932188134524, 0.29289321881345254
+        for keys, rows, fine in [("d", [[1, less], [2, more]], True), ("d", [[1, less], [2, less]], True),
+                                 ("d desc", [[1, less], [2, more]], False), ("d desc", [[2, more], [1, less]], True), ("d", [[2, more], [1, less]], False)]:
+            with mock.patch.object(checks.program, "ask", lambda *_: {"columns": [["n", "int"], ["d", "float"]], "rows": rows, "changed": 0}):
+                why = self.differs(checks, self.looked(keys, slope[:2], "cosine"))
+            self.assertEqual(why is None, fine, (keys, rows, why))
+
+    def test_two_rows_keep_their_order_from_one_group_to_the_next(self):
+        rows = {"T": [{"id": generate.row_id(n), "n": n, "b": (n + 1) // 2, "v": [[3, 3], [1, 1]][n % 2]} for n in (1, 2, 3, 4)]}
+        c = case("select n from T order by b, distance(v, '[1, 0]')", schema="create table T (n int, b int, v vector(2, cosine))", rows=rows)
+        self.assertEqual(self.orders(self.LIAR + "nothing", c, of=4), {"1234", "2143"})
+        self.assertEqual(self.orders("sqlite", c, of=4), {"1234", "2143", "1243", "2134"})      # If they tie, SQL can give either one first.
+
+    def orders(self, target, c, take=None, of=3):
+        """Every order of some rows, or of a few of them, that the checks accept."""
+        found = itertools.permutations(range(1, of + 1), take or of)
+        return {"".join(map(str, numbers)) for numbers in found if self.given(target, c, numbers) is None}
+
+    def test_only_rows_that_are_close_themselves_can_swap(self):
+        """Row 2 is close to 1 and to 3, and those two are further apart than the limit. So 1 always comes before 3."""
+        chain = [[0, 0], [2**-40, 0], [2**-39, 0]]
+        for keys, close in [("d + 1", {"123", "213", "132"}), ("1 - d desc", {"123", "213", "132"}), ("-d", {"321", "312", "231"})]:
+            for target in (self.LIAR + "nothing", "sqlite"):
+                self.assertEqual(self.orders(target, self.looked(keys, chain)), close, keys)
+        for target in (self.LIAR + "nothing", "sqlite"):
+            self.assertEqual(self.orders(target, self.looked("d + 1", chain, tail=" limit 1"), 1), {"1", "2"})
+            self.assertEqual(self.orders(target, self.looked("d + 1", chain, tail=" limit 1 offset 1"), 1), {"1", "2", "3"})
+            self.assertEqual(self.orders(target, self.looked("d + 1", chain, tail=" limit 2"), 2), {"12", "21", "13"})
+            self.assertEqual(self.orders(target, self.looked("d + 1", chain, tail=" limit 2 offset 1"), 2), {"23", "32", "13"})
+            hidden = self.looked("d + 1", chain)       # It's the same if the answer doesn't show the distance.
+            hidden = replace(hidden, request=tuple(t.parse(hidden.text.replace(", distance(v, '[0, 0]') as d", "").replace("d + 1", "distance(v, '[0, 0]')"))))
+            self.assertEqual(self.orders(target, hidden), {"123", "213", "132"}, hidden.text)
+        # Without row 2, or with one that's further away, nothing can swap.
+        self.assertEqual(self.orders(self.LIAR + "nothing", self.looked("d + 1", [[0, 0], [2**-39, 0], [2**-38, 0]])), {"123"})
+        # Two vectors that are the same have the same distance. If 1 comes between them, then it ties with both, and it's the oldest.
+        same = self.looked("distance(v, '[1, 0]')", [[3, 3], [1, 1], [1, 1]], "cosine")
+        self.assertEqual(self.orders(self.LIAR + "nothing", same), {"123", "231"})
+        self.assertEqual(self.orders("sqlite", same), {"123", "132", "213", "231", "312", "321"})
+        later = self.looked("d + 1, n desc", [[0, 0], [2**-40, 0], [2**-39, 0]])        # If they do tie, the last comes first.
+        self.assertEqual(self.orders(self.LIAR + "nothing", later), {"123", "213", "132"})
+
+    def test_only_items_that_are_close_themselves_can_swap_in_a_list(self):
+        checks = Checks(self.LIAR + "nothing", timeout=60)
+        self.addCleanup(checks.close)
+        for values, tail, fine in [([[0, 0], [2**-40, 0], [2**-39, 0]], "", {"123", "213", "132"}),
+                                   ([[0, 0], [2**-40, 0], [2**-39, 0]], " limit 1", {"1", "2"}),
+                                   ([[0, 0], [2**-40, 0], [2**-39, 0]], " limit 1 offset 2", {"2", "3"}),
+                                   ([[3, 4], [0, 5], [5, 1]], "", {"123", "213"})]:     # In a list, the oldest needn't come first.
+            made = self.looked("d", values)
+            made = replace(made, request=tuple(t.parse(f"select list(n from T order by distance(v, '[0, 0]') + 1{tail}) as l from T limit 1")))
+            found, size = set(), len(min(fine))
+            for numbers in itertools.permutations((1, 2, 3), size):
+                with mock.patch.object(checks.program, "ask", lambda *_: {"columns": [["l", "list(int)"]], "rows": [[list(numbers)]], "changed": 0}):
+                    if self.differs(checks, made) is None:
+                        found.add("".join(map(str, numbers)))
+            self.assertEqual(found, fine, (values, tail))
+
+    def test_the_right_orders_are_the_ones_that_some_values_give(self):
+        """Moves every score by up to 1 either way, in halves, sorts the rows, and expects the same orders. The same score always moves the same way."""
+        rng, several = random.Random(19), 0
+        for _ in range(150):
+            order = [(rng.random() < 0.8, rng.random() < 0.5) for _ in range(rng.choice([1, 2]))]
+            some = [rng.sample(range(4), 3) + [None] for _ in order]
+            rows, oldest = [tuple(map(rng.choice, some)) for _ in range(rng.choice([2, 3, 3, 4]))], rng.random() < 0.5
+            keys = [(at, v) for at, (rough, _) in enumerate(order) for v in {row[at] for row in rows} - {None}]
+            wanted = set()
+            for moved in itertools.product(*([-1, -0.5, 0, 0.5, 1] if order[at][0] else [0] for at, _ in keys)):
+                value = {(at, v): v + by for (at, v), by in zip(keys, moved)}
+                place = [tuple((v is None, value.get((at, v), 0) * (-1 if down else 1)) for at, (v, (_, down)) in enumerate(zip(row, order))) for row in rows]
+                found = sorted(range(len(rows)), key=lambda age: (place[age], age))
+                wanted.add(tuple((age,) for age in found) if oldest else tuple(tuple(same) for _, same in itertools.groupby(found, place.__getitem__)))
+            with mock.patch.object(generate, "reach", lambda v: (v - 1, v + 1)):
+                given = generate.right_orders(rows, order, oldest)
+            self.assertEqual(set(given), wanted, (rows, order, oldest))
+            several += len(wanted) > 1
+        self.assertGreater(several, 50)
+
+    def test_totals_of_scores_are_as_close_as_their_parts(self):
+        """At first, two writers' notes are 5 and 1 away, and the third's are 6 and 0. All three totals are the same."""
+        def orders(key, notes):
+            writers = [{"id": generate.row_id(n), "n": n} for n in range(1, 4)]
+            rows = {"Writer": writers, "Note": [{"id": generate.row_id(10 * n + m), "writer": generate.row_id(n), "v": v} for n, found in enumerate(notes, 1)
+                                                for m, v in enumerate(found)]}
+            c = case(f"select n from Writer order by {key}", rows=rows, schema="create table Writer (n int); "
+                     "create table Note (writer references Writer inverse notes, v vector(2, euclidean) optional)")
+            return self.orders(self.LIAR + "nothing", c)
+        far = "distance(v, '[0, 0]')"
+        self.assertEqual(orders(f"sum({far} from notes)", [[[3, 4], [1, 0]], [[0, -1], [5, 0]], [[6, 0], [0, 0]]]), {"123"})
+        self.assertEqual(orders(f"sum({far} from notes)", [[[2**-40, 0], [1, 0]], [[1, 0]], [[2, 0]]]), {"123", "213"})
+        self.assertEqual(orders(f"max({far} from notes) + 1", [[[3, 4], [1, 0]], [[5, 0], [5, 0]], [[1, 1]]]), {"312"})
+        self.assertEqual(orders(f"min({far} from notes) desc", [[[3, 4], None], [None], [[5, 0]]]), {"132"})
+        self.assertEqual(orders(f"count({far} from notes)", [[[0, 0], [2**-40, 0]], [[0, 0], [1, 0]], [[1, 0], None]]), {"312"})
+
+    def test_a_wrong_order_in_the_reference_is_found(self):
+        """Its own scores say which orders are right, so it doesn't take another program to notice."""
+        c = self.looked("d + 1", [[3, 4], [0, -5], [1, 0]])
+        self.assertIsNone(self.differs(Checks(None), c))
+        with mock.patch.object(evaluate.Evaluator, "keys", lambda self, order: [(partial(lambda n, f: self.value(n, f), n), not down) for n, down in order]):
+            self.assertIn("don't allow the order", self.differs(Checks(None), c) or "nothing")
+        table = evaluate.Evaluator.table
+        with mock.patch.object(evaluate.Evaluator, "table", lambda self, name: table(self, name)[::-1]):     # So the newest comes first.
+            self.assertIn("don't allow the order", self.differs(Checks(None), c) or "nothing")
+            self.assertIn("don't allow the order", self.differs(Checks(None), self.looked("d * 0", ["red", "blue"])) or "nothing")
+
+    def test_it_says_what_it_could_not_check(self):
+        close = self.looked("d + 1", [[0, 0], [2**-40, 0], [2**-39, 0]])
+        checks = Checks("sqlite")
+        self.addCleanup(checks.close)
+        self.assertEqual(checks.check(close), "agreed")
+        self.assertRegex(" ".join(checks.notes), "more than one order was right")
+        checks.notes.clear()
+        self.assertEqual(checks.check(self.looked("d", [[3, 4], [0, 5]])), "agreed")
+        self.assertRegex(" ".join(checks.notes), "oldest first, which SQL has no rule about")
+        checks.notes.clear()
+        self.assertEqual(checks.check(self.looked("d, n", [[3, 4], [0, 5]])), "agreed")
+        self.assertFalse(checks.notes)
+        # Ten distances that are all within the limit could come in millions of orders.
+        many = self.looked("d", [[n * 2**-44, 0] for n in range(10)])
+        self.assertRegex(checks.check(many), "skipped because too many rows are too close")
+        # Each list is checked by itself, so two of them can have the same rows in opposite orders. That's counted too.
+        lists = self.looked("n", [[0, 0], [2**-40, 0]])
+        lists = replace(lists, request=tuple(t.parse("select list(n from T order by distance(v, '[0, 0]'), n) as l from T")))
+        self.assertEqual(checks.check(lists), "agreed")
+        self.assertRegex(" ".join(checks.notes), "more than one order was right")
+
+    def test_it_counts_the_extra_checks_that_were_left_out(self):
+        rows = {"T": [{"id": generate.row_id(n + 1), "n": n} for n in (0, 2)]}
+        checks = Checks(None)
+        half = case("update T set n = 1 where n = 0; select n from T where 1 / n > 0 order by n", schema="create table T (n int)", rows=rows)
+        self.assertEqual(checks.check(half), "agreed")      # Before the update, that where divides by zero.
+        self.assertRegex(" ".join(checks.notes), "where split in three")
+        checks.notes.clear()
+        self.assertEqual(checks.check(replace(half, request=half.request[1:])), "refused")
+        self.assertFalse(checks.notes)      # There's no answer that went without.
+        whole, honest = case("select n from T where n > 0", schema="create table T (n int)", rows=rows), Checks.ask
+        self.assertEqual(checks.check(whole), "agreed")
+        self.assertFalse(checks.notes)
+        with mock.patch.object(Checks, "ask", lambda self, c, *a, rows=None, **k: generate.Asked("work_limit") if rows else honest(self, c, *a, **k)):
+            self.assertEqual(checks.check(whole), "agreed")
+        self.assertRegex(" ".join(checks.notes), "stored in another order, because the reference ran out of steps")
+
+    def test_only_rows_that_do_tie_count_as_tied(self):
+        checks = Checks("sqlite")
+        self.addCleanup(checks.close)
+        chain = [[0, 0], [2**-40, 0], [2**-39, 0]]
+        for values, tail, tied in [(chain, "", False), ([*chain, [3, 4], [0, 5]], "", True), ([*chain, [3, 4], [0, 5]], " limit 3", False),
+                                   ([[3, 4], [0, 5]], " limit 1", True), ([[3, 4], [0, 5], [6, 0]], " limit 1 offset 2", False)]:
+            checks.notes.clear()
+            self.assertEqual(checks.check(self.looked("d + 1", values, tail=tail)), "agreed")
+            self.assertEqual("oldest first" in " ".join(checks.notes), tied, (values, tail))
+
+    def test_the_reference_does_not_run_out_of_steps_by_looking_again(self):
+        """Its keys are looked at twice, and only the first time is work that the request asked for."""
+        rows = {"T": [{"id": generate.row_id(n), "n": n, "v": [n, 0]} for n in range(1, 41)]}
+        for key in ("-k, n", "d + 1, -k", "count(* from T) + n", "-d, count(* from T)"):
+            c = case("; ".join([f"select n, count(* from T) as k, distance(v, '[0, 0]') as d from T order by {key} limit 1"] * 2),
+                     schema="create table T (n int, v vector(2, euclidean))", rows=rows)
+
+            def fits(steps, evaluator):
+                db = generate.Database(steps)
+                db.evaluator = evaluator
+                db.open(c.schema, c.rows)
+                try:
+                    return bool(db.ask(c.text, {}))
+                except generate.Refused as error:
+                    self.assertEqual(error.code, "work_limit")
+            enough = next(n for n in range(6_000, 15_000, 40) if fits(n, evaluate.Evaluator))
+            self.assertTrue(fits(enough, generate.Near), key)
+            self.assertFalse(fits(enough - 40, generate.Near), key)     # The second read doesn't get any for free.
+
     def test_every_kind_of_lie_from_a_program_is_found(self):
         only_the_runner = {"nothing", "vague-message", "another-row-changes", "a-row-goes", "a-table-goes", "a-field-goes",
                            "a-new-id-is-random"}
@@ -846,6 +1192,9 @@ class Noticing(unittest.TestCase):
         self.assertEqual(generate.saved({"Shop": [{"rate": 5}]}, floats), generate.saved({"Shop": [{"rate": 5.0}]}, floats))
         self.assertNotEqual(generate.saved({"Trip": [{"rate": 5}]}, floats), generate.saved({"Trip": [{"rate": 5.0}]}, floats))
         self.assertNotEqual(generate.saved({"Shop": [{"n": 5}]}, floats), generate.saved({"Shop": [{"n": 5.0}]}, floats))
+        self.assertEqual(generate.saved({"Shop": [{"rate": [5, 1.5]}]}, floats), generate.saved({"Shop": [{"rate": [5.0, 1.5]}]}, floats))
+        for wrong in ([5, 1.25], [1.5, 5], [5], [5, 1.5, 0], [5, "1.5"], "[5,1.5]", None):
+            self.assertNotEqual(generate.saved({"Shop": [{"rate": [5, 1.5]}]}, floats), generate.saved({"Shop": [{"rate": wrong}]}, floats))
 
     @staticmethod
     def run_against(lie, *args):
@@ -924,6 +1273,138 @@ class Noticing(unittest.TestCase):
                     self.assertRaises(Different, checks.compare_program, made, asked)
                 else:
                     self.assertEqual(checks.compare_program(made, asked), said)
+
+    def test_a_closer_look_still_allows_close_scores(self):
+        """Going from 1 to 2 and from 1 to 3 takes one hop each, and their distances are a hair apart. From 2 to 4 is far away. If the
+        total of 1 to 4 is too big, nobody can say which pairs come before the limit."""
+        ids = [generate.row_id(n) for n in range(8)]
+        schema = ("create table Place (n int, v vector(2, euclidean)); "
+                  "create table Road (a references Place, b references Place, cost int check (cost >= 0), from a to b)")
+        checks, text = Checks(None), "select end.n as e from cheapest(Road, cost) where start.n = 1 order by distance(end.v, '[0, 0]') limit 2"
+        for cost, wanted in [(1, {(2, 3): None, (3, 2): None, (2, 4): Different, (4, 2): Different, (2, 2): Different}), (2**63 - 1, {(2, 3): Skip, (4, 2): Skip})]:
+            rows = {"Place": [{"id": i, "n": n, "v": v} for n, i, v in zip((1, 2, 3, 4), ids, ([9, 0], [2**-40, 0], [0, 0], [5, 0]))],
+                    "Road": [{"id": ids[4 + n], "a": ids[a - 1], "b": ids[b - 1], "cost": c} for n, (a, b, c) in enumerate([(1, 2, 1), (1, 3, 1), (2, 4, cost)])]}
+            made = case(text, None, schema, rows)
+            with mock.patch.object(Checks, "steps", 2):     # So it always takes the closer look.
+                asked = checks.ask(made)
+            for ends, wrong in wanted.items():
+                reply = {"columns": [["e", "int"]], "rows": [[n] for n in ends], "changed": 0}
+                checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: reply, dump=lambda: asked.dump)
+                with self.subTest(cost=cost, ends=ends):
+                    if wrong:
+                        self.assertRaises(wrong, checks.compare_program, made, asked)
+                    else:
+                        self.assertEqual(checks.compare_program(made, asked), "agreed")
+
+    def test_a_wrong_order_of_close_scores_has_a_kind_of_its_own(self):
+        c = self.looked("d + 1", [[0, 0], [2**-40, 0], [2**-39, 0]])
+        answer = Checks(None).ask(c).answer
+        for numbers, kind in [((3, 2, 1), "another order"), ((3, 1, 2), "another order"), ((1, 2, 4), "another value"), ((1, 2), "too few rows")]:
+            given = {"columns": [["n", "int"], ["d", "float"]], "rows": [[n, (n - 1) * 2**-40] for n in numbers]}
+            self.assertEqual(generate.difference(generate.columns(answer), generate.loose(answer), given).kind, kind, numbers)
+
+    def test_a_smaller_insert_still_shows_the_real_difference(self):
+        """Without its ID, each run makes an ID from the clock. Then no two runs save the same thing, and that hides the real difference."""
+        class Odd:
+            def check(self, c):
+                first, second = (Checks(None).ask(c).dump for _ in range(2))
+                if first != second:
+                    raise Different("Two runs saved different IDs.")
+                if any(row["cost"] == 5 for row in first["Shop"]):
+                    raise Different("The real difference.")
+        made = case(f"insert into Shop set name = 'q', id = '{generate.row_id(9)}', cost = 2 + 3; select name from Shop where cost > 1",
+                    rows=ROWS | {"Shop": [row | {"cost": 1} for row in ROWS["Shop"]]})
+        found, why = shrink(made, Odd())
+        self.assertEqual(why, "The real difference.")
+        self.assertIn(f"id = '{generate.row_id(9)}'", found.text)
+        self.assertLess(len(found.text), len(made.text))
+
+    def test_a_smaller_case_shows_the_same_mistake(self):
+        """A cut can make another mistake. Then the one that was found is lost."""
+        class Odd:
+            def check(self, c):
+                asked = Checks(None).ask(c)
+                if asked.code is None and "limit" in c.text:
+                    raise Different("The reference answers, and the program says work_limit.", ("code", None, "work_limit"))
+                if asked.code:      # Such as a column that a cut took away.
+                    raise Different(f"The reference says {asked.code}.", ("code", asked.code, None))
+        found, why = shrink(case("select name, cost from Shop where cost > 1 order by name limit 2"), Odd())
+        self.assertEqual(why, "The reference answers, and the program says work_limit.")
+        self.assertIn("limit", found.text)
+        self.assertLess(len(found.text), 40)
+        # Cutting the table away makes the reference complain about that instead.
+        checks = Checks(self.LIAR + "nothing", codes={"dot_not_allowed": "type_mismatch"})
+        self.addCleanup(checks.close)
+        checks.program.ask = lambda *_: {"error": {"code": "dot_not_allowed", "message": "No."}}
+        made = case("select missing from Shop limit 2")
+        self.assertIn("The reference gives unknown_field", self.differs(checks, made) or "nothing")
+        self.assertIn("The reference gives unknown_field", shrink(made, checks)[1])
+        # If it doesn't happen again, there's nothing to go by, so the case stays whole.
+        self.assertEqual(shrink(made, Checks(None)), (made, None))
+
+    def test_a_better_engine_can_answer_when_the_reference_cannot(self):
+        trips = [{"id": generate.row_id(10 + i), "src": generate.row_id(1), "dst": generate.row_id(1), "toll": i} for i in range(6)]
+        c = case("select hops from cheapest(Trip, toll)", rows=ROWS | {"Trip": trips})
+        for steps in ("steps", "more_steps"):
+            self.spoil(Checks, steps, lambda old: 300)
+        self.assertEqual(Checks(None).work_out(c).code, "work_limit")
+        for target in (None, "sqlite", self.LIAR + "nothing"):
+            checks = Checks(target)
+            self.addCleanup(checks.close)
+            self.assertRegex(checks.check(c), "skipped because the reference ran out of steps", target)
+        honest = checks.program.ask
+        for code, expected in [("divide_by_zero", "skipped"), ("work_limit", "refused"), ("unknown_field", "The reference gives work_limit")]:
+            checks.program.ask = lambda *_, code=code: {"error": {"code": code, "message": "No."}}
+            with self.subTest(code):
+                self.assertIn(expected, self.differs(checks, c) or checks.check(c))
+        checks.program.ask = honest
+
+    def test_the_reference_gets_more_steps_before_it_gives_up(self):
+        def loops(n):       # Each order of the links is a route, and the reference tries them all.
+            trips = [{"id": generate.row_id(10 + i), "src": generate.row_id(1), "dst": generate.row_id(1), "toll": i} for i in range(n)]
+            return case("select hops from cheapest(Trip, toll)", rows=ROWS | {"Trip": trips})
+        self.assertEqual(Checks(None).ask(loops(7)).code, "work_limit")     # So this does need more than the first try allows.
+        self.assertEqual(Checks(None).work_out(loops(7)).answer.rows.first(), [[1]])
+        self.assertEqual(Checks(None).work_out(loops(9)).code, "work_limit")
+
+    def test_it_prints_what_it_could_not_check(self):
+        """Each reason has a line of its own. A smaller version of a case isn't one more request, so it doesn't count."""
+        made = [self.looked("d + 1", [[0, 0], [2**-40, 0], [2**-39, 0]]), self.looked("d", [[n * 2**-44, 0] for n in range(10)]),
+                self.looked("d", [[3, 4], [0, 5]])]
+
+        class Three:
+            params = {}
+
+            def __init__(self, *_, **more):
+                self.left = iter(made * 8)      # The tables only change after every eighth request.
+
+            def data(self):
+                self.now = next(self.left)
+                return self.now.tables, self.now.rows
+
+            def chance(self, x):
+                return False
+
+            def request(self):
+                return self.now.request
+        output = io.StringIO()
+        with mock.patch.object(generate, "Maker", Three), contextlib.redirect_stdout(output):
+            generate.main(["--count", "24", "--against", "sqlite"])
+        for line in ("24 requests, 16 agreed, 0 differed, 0 refused", "  8 skipped because too many rows are too close to say what order they come in",
+                     "  8 of the ones that agreed had rows with scores only just apart, so more than one order was right",
+                     "  8 of the ones that agreed had tied rows that should come oldest first, which SQL has no rule about"):
+            self.assertIn(line + "\n", output.getvalue())
+
+        def wrong(old):
+            def compare(self, c, asked):
+                self.notes["was compared"] += 1
+                raise Different("It isn't the same.", "answer")
+            return compare
+        self.spoil(Checks, "compare_sql", wrong)
+        output = io.StringIO()
+        with mock.patch.object(generate, "Maker", Three), contextlib.redirect_stdout(output):
+            generate.main(["--count", "1", "--against", "sqlite"])
+        self.assertIn("  1 of the ones that agreed was compared\n", output.getvalue())
 
     def test_a_crash_is_made_smaller(self):
         output = io.StringIO()

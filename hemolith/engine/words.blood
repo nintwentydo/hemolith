@@ -17,7 +17,7 @@ priv fn read_param(given: hemolith.wire.Given) -> hemolith.run.Param {
     }
 }
 
-priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType {
+priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType fails { hemolith.wire.Error } {
     match t {
         .Null => .Null,
         .Text => .Text,
@@ -34,7 +34,12 @@ priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType {
         // `run` never gives a whole row as a column.
         .Id(_) | .Row(_) => .Id,
         .TableAndId(_) => .TableAndId,
-        .List(items) => .List([column_type(item) for item in items]),
+        .Vector(_) => fail hemolith.wire.no_vectors(),
+        .List(items) => {
+            let kinds: Vec<hemolith.wire.ColumnType> = []
+            for item in items { kinds.push(column_type(item)?) }
+            .List(move kinds)
+        },
     }
 }
 
@@ -52,7 +57,8 @@ fn is_time_to_send(row: u64, waiting_bytes: u64) -> bool {
 
 /// Writes every row. `after_some` is called now and then, and stops it by giving an error.
 priv fn write_rows(a: hemolith.run.Answer, mut w: hemolith.wire.AnswerWriter, after_some: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
-    let columns = [hemolith.wire.Column { name: c.heading.clone(), kind: column_type(c.kind) } for c in a.columns]
+    let columns: Vec<hemolith.wire.Column> = []
+    for c in a.columns { columns.push(hemolith.wire.Column { name: c.heading.clone(), kind: column_type(c.kind)? }) }
     w.columns(columns)?
     for row in 0..a.row_count() {
         w.begin_row()?
@@ -72,6 +78,7 @@ priv fn write_shown(mut w: hemolith.wire.AnswerWriter, a: hemolith.run.Answer, s
         .Choice(x) => w.choice(x)?,
         .Json(x) => w.json(x)?,
         .Bytes(x) => w.bytes(x)?,
+        .Vector(_) => fail hemolith.wire.no_vectors(),
         .Bool(x) => w.bool(x)?,
         .Int(x) => w.int(x)?,
         .Decimal(x) => w.decimal(x)?,
@@ -144,6 +151,7 @@ priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolit
             "write_too_large" => hemolith.wire.Error.new(.Limit, code, message),
             "database_stopped" => shut_for_now("This database"),
             "change_needs_every_row" => hemolith.wire.Error.new(.BadRequest, code, "This has to read every row of a table that already has some, and Hemolith can't do that yet. Nothing was changed."),
+            "no_text_indexes" => hemolith.wire.Error.new(.BadRequest, code, "Databases on this server can't have a text index yet. Nothing was changed."),
             _ => hemolith.wire.Error.new(.Broken, code, message),
         },
         _ => hemolith.wire.Error.new(kind_of(e.kind), e.code(), message),

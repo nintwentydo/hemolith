@@ -139,6 +139,26 @@ Someone building an app would run into these before the rest. The tables further
 | --- | --- |
 | `heading-text` | Without `as`, a column that's only a field, or only a dotted name such as `origin.name`, uses its last name. So does a dotted name after a function: `one(T).n` becomes `n`. Anything else uses its text exactly as written, however long it is. Brackets are part of the text, so `(n)` stays `(n)`. |
 
+## Search
+
+[search.md](search.md) has each of these in full.
+
+| Name | What the reference does |
+| --- | --- |
+| `search-words` | A word is letters and digits. Case and accents don't matter. `SKU-1042` is found by `sku`, `1042` and `sku1042`. Scripts without spaces, and Korean, go by single letters and pairs. |
+| `search-any-word` | `matches` finds rows with any of the words, and `matches_all` finds rows with all of them. |
+| `search-index-first` | Searching a field needs a text index on it. Without one it's `no_text_index`, and never a slow search. |
+| `search-needs-words` | A search with no words in it is refused (`no_words`), and so is a missing parameter. It isn't an empty answer. |
+| `search-fixed` | What to look for is quoted text or a parameter. It can't come from a field, so one search can't look for something different in each row. |
+| `search-word-limit` | A search has at most 1,000 different words and 65,536 bytes of text (`too_many_words`). |
+| `score-whole-table` | `score` counts words across the whole table, whatever the request filters out. It sees changes that earlier statements in the request made. |
+| `score-missing` | `score` is 0 for a text that doesn't match, and missing for a missing text. |
+| `search-ties` | Rows that tie on `score` or `distance` come back oldest first. |
+| `vector-rounding` | A vector's numbers are kept as 32-bit floats, and come back as the shortest decimal that gives the same one. `0.1` comes back as `0.1`. A number with more digits than that comes back shorter. |
+| `vector-refused` | `bad_value` for the wrong length, a number that's too big, or all zeros with cosine. A missing vector to compare with is `bad_value` too. |
+| `vector-opaque` | A vector can't be compared, sorted, grouped, made unique or given a starting value. |
+| `vector-measure` | The field says how `distance` measures, and cosine is the default. |
+
 ## Left out
 
 The design mentions these but gives no spelling or rule, so there are no questions about them yet: changing a table after it's made, showing the first few rows that block a delete, naming the field a row goes by, previewing a delete, filtering links before a search, and joining tables that have no reference.

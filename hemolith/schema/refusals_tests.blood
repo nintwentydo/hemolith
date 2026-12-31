@@ -591,6 +591,7 @@ priv fn work_name(work: Work) -> str {
     match work {
         .LosesData => "loses data",
         .BuildIndex { .. } => "build index",
+        .BuildText { .. } => "build text",
         .CheckRows => "check rows",
         .BuildUnique { .. } => "build unique",
         .NeedsNoRows => "needs no rows",

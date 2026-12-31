@@ -40,7 +40,7 @@ pub fn changes_anything(request: hemolith.query.Request) -> bool {
 /// as the rows. `may` says what the login behind the request is allowed to do, as in [[check]].
 pub fn read_request(q: Question, mut known: Structure, may: Need -> bool) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
     look_up(mut known)?
-    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?
+    let ready = check_within(q, known, may)?
     read_until(ready, q.limits, q.stop)?
 }
 
@@ -70,7 +70,7 @@ pub fn change_request<T>(q: Question, mut known: Structure, may: Need -> bool, e
     while true {
         tries += 1
         look_up(mut known)?
-        let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?
+        let ready = check_within(q, known, may)?
         match (try change_until(ready, q.limits, q.stop, encode)) {
             .Ok(reply) => return move reply,
             .Err(e) => if !(e.kind is .SchemaChanged) || tries >= MOST_TRIES { fail e },
@@ -117,7 +117,7 @@ pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may
 }
 
 priv fn check_and_change(q: Question, key: WriteKey, known: view Structure, may: Need -> bool, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
-    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q)) catch { e => {
+    let ready = check_within(q, known, may) catch { e => {
         // Nothing has asked yet whether this write came before.
         if e.kind is .TimeLimit | .Stopped { fail nobody_knows(e, true) }
         return refuse_write(key, e, encode)?

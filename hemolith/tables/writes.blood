@@ -122,7 +122,7 @@ priv fn check_new_row(t: TablePlan, bytes: [u8]) fails { hemolith.run.ChangeErro
     if row.slots != t.slots.len() { fail refused("bad_row", row.slots) }
 }
 
-fn insert_row(m: Here, plan: Plan, mut d: Desk, table: u32, id: Option<std.Uuid>, row: [u8]) -> hemolith.run.NewRow needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.run.ChangeError } {
+fn insert_row(m: Here, plan: Plan, mut d: Desk, table: u32, id: Option<std.Uuid>, row: [u8], cutoff: hemolith.run.Cutoff) -> hemolith.run.NewRow needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.run.ChangeError } {
     let t = table_for(plan, table)?
     check_new_row(plan.tables[t], row)?
     let own = match id {
@@ -297,7 +297,7 @@ fn load_old(m: Here, mut d: Desk, t: u64, row: RowKey) -> bool needs { std.sys.F
     d.trees.get(m, rows_tree(row.table), rows_spot(t), key, mut d.old) catch { e => fail .Failed(e) }
 }
 
-fn update_row(m: Here, plan: Plan, mut d: Desk, table: u32, number: u64, row: [u8]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+fn update_row(m: Here, plan: Plan, mut d: Desk, table: u32, number: u64, row: [u8], cutoff: hemolith.run.Cutoff) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     let t = table_for(plan, table)?
     check_new_row(plan.tables[t], row)?
     if !load_old(m, mut d, t, RowKey { table, number })? { fail refused("no_such_row", number) }

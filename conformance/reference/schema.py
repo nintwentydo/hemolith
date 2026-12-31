@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field, replace
 
 from .errors import Refused
-from .values import MOST_PLACES, SIMPLE, SORTABLE, Type, decimal, read_int
+from .values import MOST_LENGTH, MOST_PLACES, SIMPLE, SORTABLE, Type, decimal, read_int
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,7 @@ class Table:
     checks: list = field(default_factory=list)      # (checked condition, its text)
     ends: Ends | None = None
     indexes: list = field(default_factory=list)     # (name or None, field names)
+    searched: dict = field(default_factory=dict)    # a field with a text index, to the index's name or None
 
 
 NOW = object()      # a starting value of now()
@@ -52,7 +53,7 @@ class Schema:
 
     def copy(self):
         """A copy that can gain tables, ways back and indexes without touching this one."""
-        return Schema(replace(t, ways=dict(t.ways), indexes=list(t.indexes)) for t in self.tables.values())
+        return Schema(replace(t, ways=dict(t.ways), indexes=list(t.indexes), searched=dict(t.searched)) for t in self.tables.values())
 
     def references(self):
         """Every reference in the database, as (table, field)."""
@@ -103,16 +104,32 @@ class Declarer:
         return table
 
     def index(self, new):
-        """An index only makes a query quicker, so nothing here reads one. It still has to make sense."""
+        """An index only makes a query quicker, so nothing here reads one. It still has to make sense.
+        A text index is what lets a field be searched."""
         table = self.checker.table(new.table, new.table_at)
-        self.rule_fields(table, new.fields, new.table_at, "An index")
+        if new.text:
+            self.text_field(table, new.fields[0], new.table_at)
+        else:
+            self.rule_fields(table, new.fields, new.table_at, "An index")
         others = [i for t in self.schema.tables.values() for i in t.indexes]
+        others += [(name, None) for t in self.schema.tables.values() for name in t.searched.values()]
         if new.name and any(name == new.name for name, _ in others):
             raise Refused("duplicate_name", f"There's already an index called {new.name!r}.", new.name_at)
+        if new.text:
+            table.searched[new.fields[0]] = new.name
+            return table
         if any(fields == new.fields for _, fields in table.indexes):
             raise Refused("bad_rule", f"{table.name} already has an index on {', '.join(new.fields)}.", new.table_at)
         table.indexes.append((new.name, new.fields))
         return table
+
+    def text_field(self, table, name, at):
+        if name != "id" and name not in table.fields:
+            raise self.checker.no_field(table.name, name, table.fields, at)
+        if name == "id" or table.fields[name].type.name != "text":
+            raise Refused("bad_rule", f"A text index needs a text field, and {name!r} isn't one.", at)
+        if name in table.searched:
+            raise Refused("bad_rule", f"{table.name}.{name} already has a text index.", at)
 
     def type(self, f):
         if f.type in SIMPLE:
@@ -123,6 +140,12 @@ class Declarer:
             if places is None or places > MOST_PLACES:
                 raise Refused("bad_rule", f"A decimal can have 0 to {MOST_PLACES} places.", at)
             return decimal(places)
+        if f.type == "vector":
+            digits, at, measure = f.details
+            length = read_int(digits)
+            if length is None or not 1 <= length <= MOST_LENGTH:
+                raise Refused("bad_rule", f"A vector can have 1 to {MOST_LENGTH:,} numbers.", at)
+            return Type("vector", length=length, measure=measure)
         names = []
         for name, at in f.details:
             if name in names:

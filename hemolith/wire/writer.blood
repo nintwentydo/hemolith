@@ -276,6 +276,7 @@ pub fn AnswerWriter.value(mut w: AnswerWriter, v: hemolith.value.Value) fails { 
         .Timestamp(x) => w.timestamp(x)?,
         .Enum(_) => fail broken("an enum's choice needs its name"),
         .Reference(_) => fail broken("a reference needs its row's ID, and maybe its table"),
+        .Vector(_) => fail no_vectors(),
     }
 }
 

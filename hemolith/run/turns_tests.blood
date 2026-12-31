@@ -174,6 +174,38 @@ test "shortcuts: a turn that's lost gives back everything it held" {
     }
 }
 
+/// Two functions that look for the same words share the text they read, and the room it took to split it. A turn can be lost before either is
+/// counted, and the next one finds the text already read.
+test "shortcuts: a text that was read in a lost turn is still counted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Person (name text unique); create table Post (author references Person, body text); create text index on Post (body);
+            insert into Person set name = 'p3'; insert into Post set author = one(Person where name = 'p3'), body = '${"word ".repeat(1_200)}'")?
+        defer MemoryStore.release(move store)
+        let text = "select matches(body, 'word') as f, matches_all(body, 'word') as g from Post where author.name = 'p3'"
+        let request = hemolith.query.parse(text)?
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            Rows.structure(mut known)?
+            let ready = check(request, text, known, Params.new(), 0, anything)?
+            let kept: u64 = 0
+            for work in 0..160u64 {
+                for allowed in [Allowed.LeadCutAt(work), .PlainCutAt(work)] {
+                    ready.allowed = allowed
+                    let r = new_runner(ready, PLENTY, .None)?
+                    assert answer_text(run_reads(ready, mut r, PLENTY)?) == "f, g | true, true"
+                    assert r.searching.room_counted >= r.searching.room.weight()
+                    for t in r.searching.readers {
+                        assert t.counted >= t.last.cap()
+                        kept += t.last.cap()
+                    }
+                }
+            }
+            // Otherwise there was nothing to count.
+            assert kept > 0
+        }
+    }
+}
+
 /// The same for a change. Each row changes once, and only the rows it's about.
 test "shortcuts: a change can start over at any point, and still happens once" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
@@ -374,8 +406,8 @@ priv layer SentTwice(count: std.sync.Atomic<u64>, nth: u64, text: str, key: Writ
         Changes.begin(structure, cutoff)?
     }
     fn earlier(write: WriteKey) -> Earlier fails { ChangeError } { Changes.earlier(write)? }
-    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } { Changes.insert(table, id, row)? }
-    fn update(table: u32, number: u64, row: [u8]) fails { ChangeError } { Changes.update(table, number, row)? }
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8], cutoff: Cutoff) -> NewRow fails { ChangeError } { Changes.insert(table, id, row, cutoff)? }
+    fn update(table: u32, number: u64, row: [u8], cutoff: Cutoff) fails { ChangeError } { Changes.update(table, number, row, cutoff)? }
     fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError } { Changes.delete(table, numbers, most, cutoff, mut cleared)? }
     fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError } { Changes.restructure(next, steps, cutoff)? }
     fn finish(reply: Option<SavedReply>, cutoff: Cutoff) fails { ChangeError } { Changes.finish(reply, cutoff)? }
@@ -457,5 +489,37 @@ test "shortcuts: an index that gives the start of an order never gets a request 
         }
         if again < 8 { dbg("Only $again of them started over") }
         assert again >= 8
+    }
+}
+
+/// A text index finds the rows with some words, and then they have to be read as well. If nearly every row has them, or the first few are enough,
+/// it's less work to look at the rows and nothing else.
+test "shortcuts: a text index never gets a request refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Post (body text, at int); create text index on Post (body)"]
+        for i in 0..300u64 { parts.push("insert into Post set id = ${crowd_id(100 + i)}, body = '${if i % 100 == 7 { "bird" } else { "cat" }}', at = $i") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        for (text, again) in [
+            ("select at from Post where matches(body, 'cat') limit 3", true),
+            ("select at from Post where matches(body, 'cat') and at = 5", true),
+            ("select count(*) as n from Post where matches_all(body, 'cat')", true),
+            // The index is less work here.
+            ("select at from Post where matches(body, 'bird')", false),
+        ] {
+            let work = enough_plainly(store, watch, text, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })
+            let memory = enough_plainly(store, watch, text, 1_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+            let whole = going(store, watch, text, .OnlyPlainly, PLENTY).0
+            assert whole.contains(" | ")
+            for limits in [Limits { work, ..PLENTY }, Limits { work: work * 2, ..PLENTY }, Limits { memory, ..PLENTY }, Limits { memory: memory + 200, ..PLENTY }] {
+                let said = going(store, watch, text, .Both, limits).0
+                if said != whole { dbg("$text with ${limits.work} and ${limits.memory}: $said, not $whole") }
+                assert said == whole
+            }
+            // Reading the index has to be too much at first, or this shows nothing.
+            assert (went(store, watch, text, .Both, Limits { work, ..PLENTY })?.said == "work_limit") == again
+        }
     }
 }

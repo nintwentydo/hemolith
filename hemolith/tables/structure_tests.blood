@@ -191,6 +191,33 @@ test "structure: a change that has to read every row is refused with one code, a
     }
 }
 
+test "structure: a text index is refused, because nothing would keep it in step with its rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = two_rows()?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let before = fingerprint(mut s)?
+        let words: hemolith.schema.Change = .CreateTextIndex { table: "A", name: .None, field: "t" }
+        let quick: hemolith.schema.Change = .DropIndex(.On { table: "A", fields: [hemolith.schema.NewIndexField { name: "n" }] })
+        let tries: Vec<Vec<hemolith.schema.Change>> = [[words.clone()], [quick, words]]
+        for changes in tries {
+            let m = s.start()?
+            defer m.close()
+            let applied = hemolith.schema.apply(m.schema(), changes, 777)?
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})) is .Err(.Failed(e)) && e.code == "no_text_indexes"
+                assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(refused("must_undo", 0))
+                hemolith.run.Changes.undo()
+                hemolith.run.Changes.settle()?
+            }
+        }
+        assert fingerprint(mut s)? == before
+        check_all_is_well(mut s)?
+    }
+}
+
 test "structure: the same changes work once a table is empty, even if its rows went a moment ago" {
     for i in 0..slow_ones().len() {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {

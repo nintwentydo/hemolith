@@ -39,6 +39,16 @@ pub enum Error.Kind {
     Damaged,
     IdsExhausted,
     NoRandomness,
+    /// A vector type with a length that's 0 or more than [[MAX_VECTOR]].
+    BadLength,
+    /// A vector has to be a list of numbers.
+    BadVector,
+    /// `length` is how many numbers there have to be.
+    VectorLength { length: u32, found: u64 },
+    /// Reading stops at the first number past `length`, so nobody knows how many there are.
+    VectorTooLong { length: u32 },
+    VectorOverflow,
+    VectorAllZeros,
 }
 
 /// A short code that never changes, for programs to act on.
@@ -69,6 +79,11 @@ pub fn Error.code(e: Error) -> str {
         .Damaged => "damaged",
         .IdsExhausted => "ids_exhausted",
         .NoRandomness => "no_randomness",
+        .BadLength => "bad_length",
+        .BadVector => "bad_vector",
+        .VectorLength { .. } | .VectorTooLong { .. } => "vector_length",
+        .VectorOverflow => "vector_overflow",
+        .VectorAllZeros => "vector_all_zeros",
     }
 }
 
@@ -83,7 +98,7 @@ pub fn Error.message(e: Error) -> str {
         .WrongTable => "That row is in a table this reference can't point to.",
         .NotComparable => "These two types can't be compared.",
         .NotFinite => "A float can't be infinite or \"not a number\".",
-        .NoKey => "JSON can't be used in a unique rule, an index or a sort.",
+        .NoKey => "JSON and vectors can't be used in a unique rule, an index or a sort.",
         .BadPlaces => "A decimal can have 0 to 28 places.",
         .BadText => "This isn't written the way its type has to be.",
         .BadDate => "Write a date as a year, a month and a day, like 2026-12-31.",
@@ -103,6 +118,12 @@ pub fn Error.message(e: Error) -> str {
         .Damaged => "These bytes are damaged, or weren't written by Hemolith.",
         .IdsExhausted => "There are no row IDs left after the last one.",
         .NoRandomness => "The system didn't give any randomness for a new row ID.",
+        .BadLength => "A vector can have 1 to $MAX_VECTOR numbers.",
+        .BadVector => "A vector is a list of numbers, such as [0.1, -2, 3e-5].",
+        .VectorLength { length, found } => "This vector has $found number${if found == 1 { "" } else { "s" }}, and it needs $length.",
+        .VectorTooLong { length } => "This vector has more than $length number${if length == 1 { "" } else { "s" }}, and it needs $length.",
+        .VectorOverflow => "This vector has a number that's too big for a 32-bit float.",
+        .VectorAllZeros => "A vector of zeros points nowhere, so cosine can't compare it.",
     }
 }
 

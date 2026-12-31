@@ -12,9 +12,11 @@
 // 2. The index or unique rule with the most fields that have to equal something.
 // 3. If that's a tie, one with a range on its next field, then one that gives the order asked for.
 // 4. A reference's own index.
-// 5. The rows that a filter leads to from the other side. See `lead.blood`.
-// 6. With a `limit`, an index that gives the order asked for, or the start of it, so it can stop early.
-// 7. Every row.
+// 5. The text index that a `matches` or `matches_all` is about.
+// 6. The rows that a filter leads to from the other side. See `lead.blood`.
+// 7. A range on the first field of an index.
+// 8. With a `limit`, an index that gives the order asked for, or the start of it, so it can stop early.
+// 9. Every row.
 namespace hemolith.run
 
 /// The order a loop's rows are wanted in.
@@ -25,6 +27,8 @@ priv struct Order {
     priv limited: bool,
     /// Whether that's everything to sort by. Something that an index can't have, such as an ID, might come after them.
     priv whole: bool,
+    /// Whether rows have to be found oldest first.
+    priv by_age: bool = false,
 }
 
 @derive(Copy)
@@ -111,7 +115,7 @@ priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move
     let written = filters.clone()
     if c.shortcuts {
         // If a filter can refuse the request, every row has to be looked at, however few are wanted.
-        let possible = Order { keys: wanted.keys.clone(), limited: wanted.limited && all_safe, whole: wanted.whole }
+        let possible = Order { keys: wanted.keys.clone(), limited: wanted.limited && all_safe, whole: wanted.whole, by_age: wanted.by_age }
         way = choose(mut c, q, level, source, filters, safe, all_safe, possible)?
         // It looks for the row that the reference has to point at.
         if way is .ByLink { index, .. } { for table in index_targets(q, source, index) { might_name(mut c, table) } }
@@ -134,6 +138,7 @@ priv fn is_safe(p: Plan, id: u32, changed: bool) -> bool {
     match node.op {
         .Small(s) => return node.reads == NOTHING && p.smalls[s.to_u64()].work is .One,
         .Compare { .. } | .IsNull { .. } | .Not(_) | .Every { .. } | .Either { .. } | .WithTable(_) => {},
+        .Matches { .. } | .Score { .. } | .Distance { .. } => {},
         .Through { .. } | .ThroughId(_) => if changed { return false },
         _ => return false,
     }
@@ -143,8 +148,8 @@ priv fn is_safe(p: Plan, id: u32, changed: bool) -> bool {
     true
 }
 
-/// Moves filters that only look at the row itself ahead of ones that follow a reference, and those
-/// ahead of small tables. A filter never moves past one that could be refused.
+/// Moves filters that only look at the row itself ahead of ones that follow a reference or search, and
+/// those ahead of small tables. A filter never moves past one that could be refused.
 priv fn cheap_first(p: Plan, move filters: Vec<u32>, safe: Vec<bool>) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(filters.len())
     let from: u64 = 0
@@ -160,13 +165,15 @@ priv fn cheap_first(p: Plan, move filters: Vec<u32>, safe: Vec<bool>) -> Vec<u32
     out
 }
 
-/// 0 for the row's own fields, 1 for following a reference, 2 for a small table.
+/// 0 for the row's own fields, 1 for following a reference or searching, 2 for a small table.
 priv fn effort_of(p: Plan, id: u32) -> u64 {
     let node = p.nodes[id.to_u64()]
     if node.reads == NOTHING { return 0 }
     let most: u64 = match node.op {
         .Small(_) => return 2,
         .Through { .. } | .ThroughId(_) => 1,
+        // Splitting a text or comparing a vector takes far longer than comparing two values.
+        .Matches { .. } | .Score { .. } | .Distance { .. } => 1,
         _ => 0,
     }
     let inside: Vec<u32> = []
@@ -259,6 +266,9 @@ priv fn choose(mut c: Checker, q: Asked, level: u32, source: Source, filters: Ve
     let .Some(t) = seen_table(q, table) else { return .All }
     let on = clues_by_slot(c.plan, known)
     let way = along_index(c.plan, t, known, on, link, wanted)
+    // A text index finds fewer rows than a range or an order does.
+    let has_key = match way { .All => false, .ByIndex(w) => !w.equal.is_empty(), _ => true }
+    if link is .None && !has_key { if by_words(c.plan, q, level, t, filters, safe, all_safe) is .Some(found) { return found } }
     let is_a_chance = if way is .ByIndex(w) { w.leading > 0 && !w.sorted } else { false }
     if is_a_chance {
         // The start of an order can end a read early, or cost more than it saves.
@@ -349,6 +359,8 @@ priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemol
         at += 1
     }
     if link is .Some(_) && !has_link { return (0, way) }
+    // Rows only come out oldest first if every field of the key is the same.
+    if wanted.by_age && at < fields.len() { return (0, way) }
     let score = at * ONE_FIELD
     if at < fields.len() {
         if on.lookup(fields[at].slot) is .Some(clues) {

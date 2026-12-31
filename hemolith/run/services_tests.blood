@@ -28,7 +28,7 @@ priv layer ToyTables: Rows, Changes {
     fn targets(_index: u32, _table: u32, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
 
     fn begin(_structure: StructureId, _cutoff: Cutoff) fails { ChangeError } { }
-    fn insert(_table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } {
+    fn insert(_table: u32, id: Option<std.Uuid>, row: [u8], _cutoff: Cutoff) -> NewRow fails { ChangeError } {
         let number: u64 = 0
         std.sync.Shared.with_mutex<Toy, ()>(toy) { mut t =>
             t.rows.push(row.to_vec())
@@ -36,7 +36,7 @@ priv layer ToyTables: Rows, Changes {
         }
         NewRow { id: id ?? std.Uuid.nil(), number }
     }
-    fn update(_table: u32, _number: u64, _row: [u8]) fails { ChangeError } { }
+    fn update(_table: u32, _number: u64, _row: [u8], _cutoff: Cutoff) fails { ChangeError } { }
     fn delete(_table: u32, _numbers: [u64], _most: u64, _cutoff: Cutoff, mut _cleared: Vec<RowAt>) -> u64 fails { ChangeError } { fail .TooManyRows }
     fn restructure(_next: hemolith.schema.Schema, _steps: [hemolith.schema.Step], _cutoff: Cutoff) fails { ChangeError } { }
     fn earlier(_write: WriteKey) -> Earlier fails { ChangeError } { .New }

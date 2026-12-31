@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from conformance import run
-from conformance.compare import key
+from conformance.compare import Loose, difference, key, problem
 from conformance.reader import Codes, Reader, Step
 from conformance.run import Wrong, check_reply
 from conformance.targets import Program, Trouble
@@ -340,6 +340,108 @@ class Replies(unittest.TestCase):
         for error in ('{"code": "syntax", "message": {"cost": 1}}', '{"code": "syntax", "message": null}', '"syntax"', "[]", "{}", "false", "null", '{"code": 5}', '{"code": null}'):
             with self.assertRaisesRegex(Trouble, "with a code"):
                 self.reply(f'{{"error": {error}}}')
+
+
+def nearly(rate="0", spot="null"):
+    """A question about scores, beside a float and a vector that both have to be exact."""
+    return f"""=== A score in a list, beside a place
+why: Both notes have the one word, and nothing else, so each scores ln(1 + 0.5 / 2.5) = 0.1823215567939546.
+reading: search-ties
+--- schema
+create table Note (n int, body text, rate float, rank float optional, spot vector(2) optional); create text index on Note (body)
+--- rows
+table Note n body rate spot
+a [1, "red", {rate}, {spot}]
+b [2, "red", 0, null]
+--- ask
+select n, score(body, 'red') as score, list(score(body, 'red') from Note) as every, rate, spot from Note order by score desc
+--- answer
+{{"n": "int", "score": "float~", "every": "list(float~)", "rate": "float", "spot": "vector(2)"}}
+[1, 0.1823215567939546, [0.1823215567939546, 0.1823215567939546], {rate}, {spot}]
+[2, 0.1823215567939546, [0.1823215567939546, 0.1823215567939546], 0, null]
+"""
+
+
+SAVED = nearly().split("--- ask")[0] + """--- ask
+update Note set rank = score(body, 'red') where n = 1; insert into Note set n = 3, body = 'x', rate = 0, rank = score(one(Note where n = 1).body, 'red')
+--- changed 2
+--- after
+~ a {"rank~": 0.1823215567939546}
++ Note {"n": 3, "body": "x", "rate": 0, "rank~": 0.1823215567939546}
+--- ask
+select rank from Note where n = 1
+--- answer
+{"rank": "float~"}
+[0.1823215567939546]
+"""
+
+
+class Closeness(unittest.TestCase):
+    """`~` lets a score be a hair out. It can't hide a mistake, and nothing else gets any closer to passing."""
+
+    def ask(self, lie, text):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "questions").mkdir()
+            Path(folder, "questions", "near.txt").write_text(text)
+            return liar(lie, folder=folder)
+
+    def passes(self, lie, text):
+        code, out = self.ask(lie, text)
+        self.assertEqual(code, 0, out)
+
+    def fails(self, lie, text, word):
+        code, out = self.ask(lie, text)
+        self.assertEqual(code, 1, out)
+        self.assertIn(word, out)
+
+    def test_only_a_marked_column_can_be_a_hair_out(self):
+        for text in (nearly(), nearly("0.7", "[0.1, 2]"), SAVED):
+            self.passes("nothing", text)
+        self.passes("a-hair-out", nearly())
+        self.fails("a-billionth-less", nearly(), "'score' should be 0.1823215567939546")
+        self.fails("a-billionth-out", nearly(), "'score' should be 0.1823215567939546")
+        self.fails("a-hair-out", nearly().replace('"score": "float~"', '"score": "float"'), "'score' should be 0.1823215567939546")
+        self.fails("a-hair-out", nearly().replace("list(float~)", "list(float)"), "'every' should be")
+        self.fails("a-hair-out", nearly(rate="0.7"), "'rate' should be 0.7")
+        self.fails("a-hair-out", nearly(spot="[0.1, 2]"), "'spot' should be [0.1, 2]")
+
+    def test_a_saved_score_can_be_a_hair_out_too(self):
+        self.passes("a-hair-out", SAVED)
+        self.fails("a-billionth-less", SAVED, "should have")
+        self.fails("a-hair-out", SAVED.replace('~ a {"rank~"', '~ a {"rank"'), "should have rank = 0.1823215567939546")
+        self.fails("a-hair-out", SAVED.replace('"rate": 0, "rank~"', '"rate": 0, "rank"'), "new row")
+        self.fails("nothing", SAVED.replace('"rate": 0, "rank~": 0.1823215567939546', '"rate": 0, "rank~": 0.1823215577939546'), "new row")
+        for wrong in ('{"n~": 1}', '{"rank~": null}', '{"rank~": 1, "rank": 1}', '{"id~": "x"}', '{"spot~": [1, 2]}'):
+            self.fails("nothing", SAVED.replace('~ a {"rank~": 0.1823215567939546}', "~ a " + wrong), "--- after")
+
+    def test_how_close_is_close_enough(self):
+        def fits(expected, actual, type="float~", said="float"):
+            return difference([("x", type)], Loose.in_order([[expected]]), {"columns": [["x", said]], "rows": [[actual]]}) is None
+        for a, b, fine in [(1.0, 1 + 9e-13, True), (1.0, 1 + 2e-12, False), (1e6, 1e6 + 9e-7, True), (1e6, 1e6 + 2e-6, False), (0.0, 9e-13, True),
+                           (0.0, 2e-12, False), (0.25, 0.25 + 1e-9, False), (5.0, 5, True), (None, None, True), (0.0, None, False), (None, 0.0, False),
+                           (1.0, "1.0", False), (1.0, True, False), (0.0, False, False), (0.0, -0.0, False), (0.5, -0.5, False), (1e300, 10**400, False),
+                           (1.0, [1.0], False)]:
+            with self.subTest(a=a, b=b):
+                self.assertEqual(fits(a, b), fine)
+        self.assertFalse(fits(1.0, 1 + 1e-15, "float"))
+        self.assertFalse(fits(1.0, 1.0, "float~", "float~"))
+        self.assertFalse(fits(1.0, 1.0, "float~", "decimal"))
+        self.assertTrue(fits([1.0, None], [1 + 1e-15, None], "list(float~)", "list(float)"))
+        self.assertTrue(fits(Loose.any_order([1.0, 2.0]), [2 + 1e-15, 1.0], "list(float~)", "list(float)"))
+        self.assertFalse(fits(Loose.any_order([1.0, 1.0]), [1.0, 2.0], "list(float~)", "list(float)"))
+        self.assertFalse(fits([[1, 1.0]], [[2, 1.0]], "list(int, float~)", "list(int, float)"))
+        self.assertTrue(fits([[1, 1.0]], [[1, 1 + 1e-15]], "list(int, float~)", "list(int, float)"))
+        self.assertIsNotNone(problem("int~", 1))
+
+    def test_a_vector_is_exact(self):
+        self.assertEqual(key("vector(2)", [5, 0.1]), key("vector(2)", [5.0, 0.1]))
+        for other in ([5, 0.10000000000000002], [0.1, 5], [5], ["5", 0.1], [5, -0.1], None, [-0.0, 0.1]):
+            self.assertNotEqual(key("vector(2)", [5, 0.1]), key("vector(2)", other))
+        for type, value in [("vector(2)", [1]), ("vector(2)", 1), ("vector(1)", [None]), ("vector(1)", [True]), ("vector(1)", ["1"]), ("vector(1)", [0.1234567891]),
+                            ("vector(1)", [1e39]), ("vector", [1]), ("vector(0)", []), ("vector(2, dot)", [1, 2])]:
+            self.assertIsNotNone(problem(type, value), (type, value))
+        self.assertIsNone(problem("vector(3)", [0.12345679, -5, 1e-45]))
+        self.assertIsNone(problem("list(vector(2), int)", [[[1, 2], 5]]))
 
 
 class Filters(unittest.TestCase):

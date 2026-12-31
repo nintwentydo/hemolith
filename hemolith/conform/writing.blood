@@ -37,6 +37,7 @@ priv fn write_shown(mut w: std.json.Writer, a: hemolith.run.Answer, shown: hemol
         .Missing => w.null(),
         .Text(x) | .Choice(x) => w.str(utf8(x)?),
         .Json(x) => write_json(mut w, utf8(x)?)?,
+        .Vector(x) => write_vector(mut w, hemolith.value.vector_numbers(x))?,
         .Bytes(x) => w.str(std.enc.hex_str(x)),
         .Bool(x) => w.bool(x),
         .Int(x) => write_int(mut w, x),
@@ -92,6 +93,7 @@ priv fn write_value(mut w: std.json.Writer, schema: hemolith.schema.Schema, kind
         .Float(x) => w.f64(x),
         .Bool(x) => w.bool(x),
         .Json(x) => write_json(mut w, x.text())?,
+        .Vector(x) => write_vector(mut w, x)?,
         .Enum(x) => w.str(schema.choice_text(x) ?? fail damaged()),
         .Reference(to) => {
             if !(kind is .Reference(targets) && targets.len() > 1) {
@@ -117,6 +119,13 @@ priv fn write_int(mut w: std.json.Writer, x: i64) { if x > SAFE_INT || x < -SAFE
 
 /// JSON goes out as it was saved, so its numbers keep every digit.
 priv fn write_json(mut w: std.json.Writer, text: str) fails { Refusal } { w.raw(text) catch { std.json.Bad { .. } => fail damaged() } }
+
+/// A vector's own text is a JSON list already, with the shortest number that gives each float.
+priv fn write_vector(mut w: std.json.Writer, numbers: [f32]) fails { Refusal } {
+    let text: Vec<u8> = []
+    hemolith.value.push_vector(mut text, numbers) catch { hemolith.value.Error { .. } => fail damaged() }
+    write_json(mut w, utf8(text)?)?
+}
 
 priv fn utf8(bytes: [u8]) -> str fails { Refusal } { bytes.to_str() catch { std.Malformed { .. } => fail damaged() } }
 
