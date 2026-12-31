@@ -572,20 +572,23 @@ def what_stays(program):
 
 
 def last_words(program):
-    """The same, and then the server stops or is killed a moment later. After a stop, somebody has said about each folder why it stays. A
-    killed server can take a reason with it, but the next command names the folder then, and gives the reason for each one that it gets to."""
-    names, explained = [f"d{i}" for i in range(8)], 0
+    """The same, and then the server stops a moment later, or it's killed before it could finish any of them and a command does the rest.
+    Somebody has said about each folder why it stays."""
+    names = [f"d{i}" for i in range(8)]
     for how in ("a stop", "a kill and a command"):
-        # After a kill, the command should have most of the work left. So the server is slow with its list.
-        with Real(program, names, slow=(20 if how == "a stop" else 400, "users/"), cache_mb=8) as server:
+        is_stopped = how == "a stop"
+        with Real(program, names, plug=not is_stopped, slow=(20, "users/") if is_stopped else None, cache_mb=8) as server:
             folders = [server.data / "databases" / str(i + 1) for i in range(len(names))]
             for folder in folders:
                 (folder / "notes.txt").write_text("mine")
             server.start()
             c = server.client()
+            if not is_stopped:
+                # The server flushes a folder before it takes its mark away. So it can't finish any, however fast it is.
+                server.fail_flush(f"{server.data}/databases", always=100)
             for name in names[:-1]:
                 c.manage("remove_database", database=name)
-            if how == "a stop":
+            if is_stopped:
                 time.sleep(0.3)
                 c.manage("remove_database", database=names[-1])
                 check(server.stop() == 0, "it didn't stop")
@@ -595,14 +598,9 @@ def last_words(program):
                 said += server.log()
             else:
                 server.stop(9)
-                by_command = server.command("remove-database", server.data, names[-1]).stderr
-                said = server.log() + by_command
-                explained += by_command.count(" stays, because ")
-            unknown = re.search(r"don't belong to any database on the server's list: ([\d, ]+)", said)
-            named = set(unknown[1].split(", ")) if unknown and how != "a stop" else set()
-            missing = [f.name for f in folders if f"databases/{f.name} stays, because" not in said and f.name not in named]
+                said = server.command("remove-database", server.data, names[-1]).stderr
+            missing = [f.name for f in folders if f"databases/{f.name} stays, because" not in said]
             check(not missing, f"after {how}, nobody said why these stay: {missing}. It said: {said[-1500:]}")
-    check(explained >= 5, f"the command only had {explained} folders to explain, and that always fits")
 
 
 def busy_disk(program):

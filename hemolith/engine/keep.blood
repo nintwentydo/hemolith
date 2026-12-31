@@ -297,7 +297,7 @@ fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock
             e.save_list(next)?
         }
     }
-    if done is .Err(why) { e.note("Not everything of removed database $number is gone yet, and the next start of the server tries again: $why.") }
+    if done is .Err(why) { e.note("Something went wrong while removing database $number: $why. The next start retries any removal that isn't finished.") }
     let gone = e.places.all.with { mut all =>
         let gone = Vec.new_linear<Place>()
         for p in move std.mem.replace(mut all, Vec.new_linear<Place>()) { if p.number == number { gone.push_linear(move p) } else { all.push_linear(move p) } }

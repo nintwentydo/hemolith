@@ -130,7 +130,7 @@ shipping
 - **Stop the server first.** The files change while it runs, and a copy made then may be no good.
 - **If a database is on another disk, make sure that the disk is there.** Without it, the copy can have an older version of the database, or none.
 - **Don't leave out `sync`.** Until both have finished, a power cut can still take the copy. The `.` is the folder that the copy is in, so change it if you copy to somewhere else. If any of the commands fails, don't trust the copy.
-- **Read the whole list.** If a database can't be used, the list says so, and the command still ends as if all was well.
+- **Read the whole list.** If a database can't be used, the list says why. The command still prints all of it, and then ends with 1, so a script can tell.
 - **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out.
 - **Copy to a name that isn't there yet.** If `copy` is there already, `cp` puts the new one inside it, and you'd be looking at the old one.
 - **Copy all of it, and put all of it back.** The list of databases and the users are in `users`, and the rows are in `databases`. An older `users` doesn't know the databases that were made after it.
