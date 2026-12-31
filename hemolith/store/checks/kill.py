@@ -2,7 +2,7 @@
 
 Build the program first, from the workspace root:
     blood build hemolith.store_check.main --release -o ./store_check
-Run: python3 hemolith/store/checks/kill.py ./store_check KILLS FOLDER...   (one empty folder on each disk to test, all on ext4 or XFS)
+Run: python3 hemolith/store/checks/kill.py ./store_check KILLS FOLDER...   (one empty folder on each disk to test)
 
 After each kill it works out what the database holds from the bytes of the data file and the log, and compares that with everything
 the program had told anyone, with what that many writes should have made, and with what the store itself shows afterwards. It also

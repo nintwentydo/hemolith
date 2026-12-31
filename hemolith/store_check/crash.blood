@@ -13,7 +13,7 @@ priv const COPIED: [u8; 1] = [99]
 /// Small enough that memory fills up and tidy-ups come often.
 priv fn cramped(callers: u64) -> hemolith.store.Options {
     hemolith.store.Options {
-        cache_bytes: 90_000 * (callers + 5) + 2_000_000, sessions: callers + 4, write_bytes: 1_048_576, step: 1_048_576, kept_back: 262_144, log_limit: 1_048_576,
+        cache_bytes: 90_000 * (callers + 5) + 2_000_000, sessions: callers + 4, allow_unproven_disk: true, write_bytes: 1_048_576, step: 1_048_576, kept_back: 262_144, log_limit: 1_048_576,
         log: hemolith.log.Options { first_size: 262_144, step: 262_144, kept_back: 65_536, pending_limit: 4_194_304 },
     }
 }

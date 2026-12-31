@@ -4,7 +4,7 @@ namespace hemolith.store_check
 priv const MB: u64 = 1_048_576
 
 priv fn options_for(w: Wanted) -> hemolith.store.Options {
-    hemolith.store.Options { cache_bytes: w.cache * MB, log_limit: w.log * MB, sessions: w.callers + w.readers + 4 }
+    hemolith.store.Options { cache_bytes: w.cache * MB, log_limit: w.log * MB, sessions: w.callers + w.readers + 4, allow_unproven_disk: true }
 }
 
 priv fn micros(from: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1000 }

@@ -42,7 +42,7 @@ priv const CHANGES: [(str, str); 10] = [
     ("drop the table", "drop table Item with data"),
 ]
 
-priv fn options(cache: u64) -> hemolith.tables.Options { hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: cache } } }
+priv fn options(cache: u64) -> hemolith.tables.Options { hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: cache, allow_unproven_disk: true } } }
 
 priv fn run(folder: str, rows: u64, cache: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Trouble } {
     hemolith.tables.create(folder, options(cache)) catch { e => fail Trouble { what: "make a database", why: "$e" } }
