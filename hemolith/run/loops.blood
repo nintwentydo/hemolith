@@ -29,6 +29,23 @@ priv struct LoopState {
     priv target_id: hemolith.value.RowRef,
     /// How many followed rows there were when it started. Those might still be in use.
     priv kept: u64,
+    /// The links of a row that keeps coming up. See [[start_between]].
+    priv near: Near,
+    /// See [[start_each]]: the rows that this loop's rows can point at, which one is next, and how many rows are wanted altogether.
+    priv led: Led,
+    /// See [[first_turn]]: which way to go, whether the other table led to too many rows, and which way finished last time.
+    priv going: Going,
+    priv declined: bool,
+    priv last_best: Option<Going>,
+    priv members: Vec<Member>,
+    priv member: u64,
+    priv wants: u64,
+    /// See [[may_give_up]].
+    priv may_give_up: bool,
+    priv gave_up: bool,
+    /// How many more rows it reads before it gives up, or before it finds out how many are too many.
+    priv left: u64,
+    priv room_known: bool,
     /// How much of its buffers the memory limit has been told about.
     priv counted: u64,
 }
@@ -44,6 +61,8 @@ priv enum Coming {
     /// The other ends of the links that `target` has.
     PairLinks,
     PairScan { rows: u32, a: u32, b: u32 },
+    /// The row at `target`, this many times: once for each link it has with another row.
+    Between(u64),
     Range,
     Routes,
 }
@@ -70,6 +89,18 @@ priv fn new_state() -> LoopState {
         target: RowAt { table: 0, number: 0 },
         target_id: hemolith.value.RowRef { table: 0, id: std.Uuid { hi: 0, lo: 0 } },
         kept: 0,
+        near: Near {},
+        led: .No,
+        going: .ByLead,
+        declined: false,
+        last_best: .None,
+        members: [],
+        member: 0,
+        wants: 0,
+        may_give_up: false,
+        gave_up: false,
+        left: 0,
+        room_known: false,
         counted: 0,
     }
 }
@@ -78,7 +109,8 @@ priv fn new_state() -> LoopState {
 priv fn count_buffers(mut r: Runner, n: u32) fails { Stop } {
     let s: view LoopState = r.states[n.to_u64()]
     let keys = s.keys.from.len() + s.place.bytes.len() + if s.keys.to is .Some(to) { to.len() } else { 0 }
-    let size = s.batch.bytes.len() + s.batch.len() * ROW_EXTRA + s.numbers.len() * ROW_EXTRA + keys
+    let size = s.batch.bytes.len() + s.batch.len() * ROW_EXTRA + s.numbers.len() * ROW_EXTRA
+        + s.near.others.len() * 8 + s.members.len() * std.mem.size_of<Member>() + keys
     let counted = s.counted
     if size <= counted { return }
     if counted == 0 { r.counted.push(n) }
@@ -93,20 +125,32 @@ priv const ROW_EXTRA: u64 = 32
 /// Makes a loop ready for its first row.
 priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fails { Stop } {
     let l: view Loop = p.loops[n.to_u64()]
+    let way = plain_of(p, r, l.way)
     match l.source {
-        .Table(t) => start_table(p, mut r, n, l, t)?,
+        .Table(t) => start_table(p, mut r, n, l, way, t)?,
         .Back { target, table, field, index } => {
-            let found = eval(p, mut r, target)?
+            let found = loose(p, mut r, target)?
             reset(mut r, n, table, .InHand)
-            let .Ref(to) = found else { return }
+            if found is .At(row) && !(way is .ByIndex(_) | .ById(_)) {
+                aim(mut r.states[n.to_u64()], .Links, index, row)
+                return
+            }
+            let .Ref(to) = settle(mut r, found)? else { return }
             still_there(p, mut r, target, to)?
             r.states[n.to_u64()].target_id = to
-            if l.way is .ByIndex(w) { if start_index(p, mut r, n, l, w, table)? { return } }
+            if way is .ById(value) { if start_one_back(p, mut r, n, l, table, field, value)? { return } }
+            if way is .ByIndex(w) { if start_index(p, mut r, n, l, w, table)? { return } }
             start_links(mut r, n, to, index, table, .ScanFor(field))?
         },
-        .Pair { target, table, a, b, index, rows } => {
-            let found = eval(p, mut r, target)?
+        .Pair { target, table, a, b, index, rows, .. } => {
+            let found = loose(p, mut r, target)?
             reset(mut r, n, rows, .InHand)
+            if table_in(found) != rows { return }
+            if way is .ById(value) && !r.changed { if start_between(p, mut r, n, l, found, value)? { return } }
+            if found is .At(row) {
+                aim(mut r.states[n.to_u64()], .PairLinks, index, row)
+                return
+            }
             let .Ref(to) = found else { return }
             still_there(p, mut r, target, to)?
             r.states[n.to_u64()].target_id = to
@@ -120,11 +164,71 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
         .Edges { table, .. } => start_on_route(mut r, n, table, false)?,
         .Nodes { table, .. } => start_on_route(mut r, n, table, true)?,
         .Routes(found) => {
-            start_routes(p, mut r, found)?
+            start_routes(p, mut r, l, found)?
             r.route_loop = n
             reset(mut r, n, found.table, .Routes)
         },
     }
+}
+
+/// Whether an index gives a loop's rows in the order asked for, and if not, how many of the sort keys it gives them in order of.
+/// It's only known once the loop has started.
+///
+/// Part of an order is only good for leaving out the rows after the last one that's wanted. [[add_loop]] never plans one if a filter could
+/// refuse the request because of those.
+priv fn order_given(p: Plan, r: Runner, n: u32) -> (bool, u64) {
+    let .ByIndex(w) = way_used(p, r, n) else { return (false, 0) }
+    // Each list is in order by itself, and then the next one starts again.
+    if r.states[n.to_u64()].led is .ByEach { return (false, w.leading) }
+    (w.sorted, if w.sorted { 0 } else { w.leading })
+}
+
+/// Lets a loop give up on an index that only gives an order, once it has read a good part of the table without finding enough rows. Each row
+/// that an index leads to is read on its own, which takes several times as long as going through them all.
+///
+/// [[next]] says there are no more rows when that happens. Whoever calls this has to ask [[gave_up]] then, and start over.
+priv fn may_give_up(p: Plan, mut r: Runner, n: u32) {
+    let .ByIndex(w) = way_used(p, r, n) else { return }
+    if !w.equal.is_empty() || w.above.is_some() || w.below.is_some() || !(r.states[n.to_u64()].coming is .Range) { return }
+    r.states[n.to_u64()].left = if r.wary { 1 } else { GIVE_UP_LEAST }
+    r.states[n.to_u64()].may_give_up = true
+}
+
+/// How many rows it reads through an index before it looks at how many there are.
+priv const GIVE_UP_LEAST: u64 = 1_024
+/// It gives up after one row in this many.
+priv const GIVE_UP_SHARE: u64 = 16
+
+priv fn gave_up(r: Runner, n: u32) -> bool { r.states[n.to_u64()].gave_up }
+
+priv fn scan_instead(p: Plan, mut r: Runner, n: u32) {
+    if p.loops[n.to_u64()].source is .Table(t) { reset(mut r, n, t, .Scan) }
+}
+
+/// Counts rows that an index led to, and gives up on it if they're too many.
+priv fn count_down(mut r: Runner, n: u32, got: u64) -> bool needs { Rows } fails { Stop } {
+    let i = n.to_u64()
+    if got <= r.states[i].left {
+        r.states[i].left -= got
+        return false
+    }
+    // The first time, it finds out how big the table is.
+    if r.states[i].room_known { return leave_index(mut r.states[i]) }
+    if r.wary { return leave_index(mut r.states[i]) }
+    r.states[i].room_known = true
+    let highest = Rows.highest(r.states[i].table) catch { e => fail read_failed(mut r, e) }
+    let share: u64 = if highest is .Some(number) { number / GIVE_UP_SHARE } else { std.u64.MAX }
+    if share < GIVE_UP_LEAST + got { return leave_index(mut r.states[i]) }
+    r.states[i].left = share - GIVE_UP_LEAST - got
+    false
+}
+
+priv fn leave_index(mut s: LoopState) -> bool {
+    s.gave_up = true
+    s.more = false
+    s.batch.reset(0, 0)
+    s.numbers.reset(0)
+    true
 }
 
 /// Points a loop at the links or the rows of the route in hand. That copies all their numbers, whether or not
@@ -156,7 +260,8 @@ priv fn pay_for_batch(mut r: Runner, n: u32, rows: u64) needs { std.sys.Clock } 
 priv fn expect(p: Plan, mut r: Runner, n: u32, rows: u64) {
     let l: view Loop = p.loops[n.to_u64()]
     // When every row has to be looked at, there's no telling how many it takes to find some.
-    if l.source is .Table(_) && l.way is .All && !l.filters.is_empty() { return }
+    if l.source is .Table(_) && way_used(p, r, n) is .All && !l.filters.is_empty() { return }
+    r.states[n.to_u64()].wants = rows
     r.states[n.to_u64()].room = std.num.clamp(rows, 1, MOST_ROWS)
 }
 
@@ -173,6 +278,10 @@ priv fn reset_state(mut s: LoopState, kept: u64, table: u32, coming: Coming) {
     s.more = !(coming is .InHand)
     s.room = FIRST_ROWS
     s.place.bytes.clear()
+    s.led = .No
+    s.may_give_up = false
+    s.gave_up = false
+    s.room_known = false
     s.kept = kept
 }
 
@@ -203,37 +312,27 @@ priv fn row_number(mut r: Runner, to: hemolith.value.RowRef) -> Option<u64> need
 /// The rows that point at one row. Without shortcuts, or if that row has gone, it looks at all of them.
 ///
 /// If this login can't read that row's table, it mustn't learn whether the row is there from how much work this
-/// takes. So the work is the same either way.
+/// takes, or how long. So it does the same either way.
 priv fn start_links(mut r: Runner, n: u32, to: hemolith.value.RowRef, index: u32, table: u32, instead: Coming) needs { Rows, std.sys.Clock } fails { Stop } {
     let look = r.shortcuts && !(r.changed && has_number(r.unseen, to.table))
     let number: Option<u64> = if look { row_number(mut r, to)? } else { .None }
-    if number is .Some(row) {
-        aim(mut r.states[n.to_u64()], .Links, index, RowAt { table: to.table, number: row })
-    } else if !r.shortcuts || r.changed {
+    if number is .None && (!r.shortcuts || r.changed) {
         // A row that's gone can only have anything pointing at it part way through a request.
         reset(mut r, n, table, instead)
     } else {
-        // What it costs to find that nothing points at a row that's there.
-        pay_for(mut r, 1)?
+        // No row has the number 0, so nothing points at it. Looking for that costs as much as for any other.
+        aim(mut r.states[n.to_u64()], .Links, index, RowAt { table: to.table, number: number ?? 0 })
     }
 }
 
-priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32) needs { Rows, std.sys.Clock } fails { Stop } {
-    match l.way {
+priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u32) needs { Rows, std.sys.Clock } fails { Stop } {
+    match way {
         .All => reset(mut r, n, table, .Scan),
         .ById(value) => {
             let found = eval(p, mut r, value)?
             reset(mut r, n, table, .InHand)
             match found {
-                .Ref(to) => {
-                    if to.table != table { return }
-                    r.states[n.to_u64()].batch.reset(1, BATCH_BYTES)
-                    Rows.find(table, [to.id], mut r.states[n.to_u64()].batch) catch { e => fail read_failed(mut r, e) }
-                    if r.states[n.to_u64()].batch.len() != 1 { fail broken_storage(mut r) }
-                    count_buffers(mut r, n)?
-                    pay_for_batch(mut r, n, 1)?
-                    if !r.states[n.to_u64()].batch.is_here(0) { cut(mut r.states[n.to_u64()].batch, 0) }
-                },
+                .Ref(to) => find_one(mut r, n, table, to)?,
                 // It equals nothing, but every row still has to be asked the other questions.
                 _ => if !l.all_safe { reset(mut r, n, table, .Scan) },
             }
@@ -250,12 +349,29 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32) needs {
             reset(mut r, n, table, .InHand)
             if !start_index(p, mut r, n, l, w, table)? { reset(mut r, n, table, .Scan) }
         },
+        .Lead(x) => {
+            if r.states[n.to_u64()].going is .ByLead {
+                if start_lead(p, mut r, n, table, x)? { return }
+                r.states[n.to_u64()].declined = true
+            }
+            reset(mut r, n, table, .InHand)
+            start_table(p, mut r, n, l, plain_of(p, r, p.ways[x.otherwise.to_u64()]), table)?
+        },
+        .Each(x) => {
+            if r.states[n.to_u64()].going is .ByLead {
+                if start_each(p, mut r, n, l, table, x)? { return }
+                r.states[n.to_u64()].declined = true
+            }
+            reset(mut r, n, table, .InHand)
+            start_table(p, mut r, n, l, plain_of(p, r, p.ways[x.otherwise.to_u64()]), table)?
+        },
     }
 }
 
 /// Points a loop at a stretch of an index. Gives false if a value is missing and the rows still have to
 /// be asked about something else. None of them will pass, so their order doesn't matter.
 priv fn start_index(p: Plan, mut r: Runner, n: u32, l: Loop, w: IndexWay, table: u32) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    if w.plain != NOTHING { r.took_a_chance = true }
     let from: Vec<u8> = std.mem.replace(mut r.states[n.to_u64()].keys.from, [])
     from.clear()
     for i in 0..w.equal.len() {
@@ -331,7 +447,7 @@ priv fn cell_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.Fiel
     pay_for_bytes(mut r, size)?
     match cell {
         .Missing => .Missing,
-        .List(_) | .Named(_) => fail wrong_kind(mut r),
+        .List(_) | .At(_) | .Named(_) => fail wrong_kind(mut r),
         .Bool(x) => .Bool(x),
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),
@@ -353,8 +469,11 @@ priv fn cell_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.Fiel
 /// Moves to the next row that passes the loop's filters. Gives false when there are no more.
 priv fn next(p: Plan, mut r: Runner, n: u32) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
     let l: view Loop = p.loops[n.to_u64()]
-    while advance(p, mut r, n, l)? {
-        if l.filters.is_empty() || passes(p, mut r, l)? { return true }
+    while true {
+        while advance(p, mut r, n, l)? {
+            if l.rest.is_empty() || passes(p, mut r, l)? { return true }
+        }
+        if !next_member(p, mut r, n, l)? { return false }
     }
     false
 }
@@ -366,7 +485,11 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
     while true {
         let i = r.states[n.to_u64()].at
         let coming = r.states[n.to_u64()].coming
-        let ready = if coming is .Routes { r.routes.count } else { in_hand(r.states[n.to_u64()], l.reads_rows) }
+        let ready = match coming {
+            .Routes => r.routes.count,
+            .Between(count) => count,
+            _ => in_hand(r.states[n.to_u64()], l.reads_rows),
+        }
         if i >= ready {
             if !refill(p, mut r, n, l)? { return false }
             continue
@@ -375,6 +498,11 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
         match coming {
             .Routes => {
                 r.routes.current = i
+                return true
+            },
+            .Between(_) => {
+                let s: view LoopState = r.states[n.to_u64()]
+                r.spots[l.level.to_u64()] = Spot { table: s.table, number: s.target.number, id: s.target_id.id, buffer: NOTHING, item: 0 }
                 return true
             },
             .PairScan { rows, a, b } => {
@@ -395,8 +523,8 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
                 if !r.changed { fail damaged(mut r) }
                 continue
             }
-            // Only how many there are matters, so there's nothing to know about the row but its number.
-            let number = r.states[n.to_u64()].number_at(i)
+            // Nothing looks inside the row, so there's nothing to know about it but its number.
+            let number = if coming is .PairLinks { r.states[n.to_u64()].numbers.others()[i] } else { r.states[n.to_u64()].number_at(i) }
             r.spots[l.level.to_u64()] = Spot { table, number, ..EMPTY_SPOT }
             return true
         }
@@ -449,6 +577,7 @@ priv fn refill(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, st
     if coming is .PairLinks && r.states[n.to_u64()].numbers.others().len() != got { fail broken_storage(mut r) }
     count_buffers(mut r, n)?
     pay_for_batch(mut r, n, got)?
+    if r.states[n.to_u64()].may_give_up { if count_down(mut r, n, got)? { return false } }
     got > 0
 }
 
@@ -456,7 +585,7 @@ priv fn refill(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, st
 priv fn read_more(mut s: LoopState) -> u64 needs { Rows } fails { ReadError } {
     s.at = 0
     match s.coming {
-        .InHand | .Routes => return 0,
+        .InHand | .Routes | .Between(_) => return 0,
         .Scan | .ScanFor(_) | .PairScan { .. } => {
             s.batch.reset(s.room, BATCH_BYTES)
             s.more = Rows.scan(s.table, s.after, mut s.batch)?
