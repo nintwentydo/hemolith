@@ -98,11 +98,13 @@ MISTAKES = [
     ("20. says a structure change is done too early", 'power: any', '0:16', [
         (ROOTS, ROOT_FLUSH, ''), (TIDY, 'let marked = mark_root(store, log) catch { _ => { store.stop(); fail Error.Stopped } }', 'let marked = state.logged')]),
     ('21. a refusal goes out before the flush under it', 'threads: a refusal', '', [(WRITE, '    s.wait_for(logged)?\n    answer\n', '    answer\n')]),
-    ('21. the same, when the flush under it fails', 'threads: a write or flush', '', [(WRITE, '    s.wait_for(logged)?\n    answer\n', '    answer\n')]),
+    # For this one, two threads have to meet. On a busy machine that has taken 15 tries, so it gets far more.
+    ('21. the same, when the flush under it fails', 'threads: a write or flush', '0:100', [(WRITE, '    s.wait_for(logged)?\n    answer\n', '    answer\n')]),
 
     # A failed flush.
     ("carries on after a failed log flush", 'errors: each', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { return }\n')]),
-    ("shows readers what a failed flush lost", 'threads: a write or flush', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
+    # Nobody can read once the database has stopped, so a reader has to come in the moment before that.
+    ("shows readers what a failed flush lost", 'threads: a write or flush', '0:100', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
     ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, 'mark, log_sizes)? }\n    if done.is_none() { store.stop(); fail Error.Stopped }\n', 'mark, log_sizes)? }\n    if done.is_none() { return }\n')]),
     ("doesn't flush how long the data file is", 'power: a root never', '', [(TIDY, DATA_FLUSH, DATA_FLUSH.replace('.Stable', '.Ordered'))]),
     ("uses the pages of older roots before its own first root is safe", "damage: a root that can't be read for", '', [(OPEN, '        core.save_for_opening()?\n', '')]),
