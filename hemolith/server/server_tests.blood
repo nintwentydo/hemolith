@@ -15,6 +15,7 @@ test "settings that make no sense are refused by name" {
         (Settings { reading_bytes_per_byte: 0 }, "reading_bytes_per_byte"),
         (Settings { time_limit_ms: 700_000 }, "time_limit_ms"),
         (Settings { idle_time_ms: 0 }, "idle_time_ms"),
+        (Settings { login_time_ms: 0 }, "login_time_ms"),
         (Settings { stop_time_ms: 100_000_000_000 }, "stop_time_ms"),
         (Settings { first_piece_bytes: 0 }, "first_piece_bytes"),
         (Settings { host_names: ["db.example.com:80"] }, "The setting host_name is"),

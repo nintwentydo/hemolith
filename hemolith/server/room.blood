@@ -142,7 +142,7 @@ priv fn hold_answer(mut room: Room, bytes: u64, shared: Shared) -> bool {
 priv fn no_room_for_answer(bytes: u64, s: Settings) -> hemolith.wire.Error {
     if bytes.saturating_sub(UNCOUNTED_BYTES) > s.max_answers_bytes {
         return hemolith.wire.Error.new(.Limit, "answer_too_big",
-            "Part of this answer has to go out at once, and takes more than the ${s.max_answers_bytes} bytes there are for all answers. This request changed nothing. Select less in each row, or raise the server's max_answers_bytes.")
+            "Part of this answer has to go out at once, and takes more than the ${s.max_answers_bytes} bytes there are for all answers. This try changed nothing. Select less in each row, or raise the server's max_answers_bytes.")
     }
     busy("answers_busy", "Answers that other clients haven't read yet are using too much memory.")
 }

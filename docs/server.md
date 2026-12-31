@@ -47,7 +47,7 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `host_name` | none | A name that the server can be reached by. You can give it more than once. See [other computers](#other-computers). |
 | `unprotected_address` | none | Another address to listen on, in place of `127.0.0.1`. See [other computers](#other-computers). |
 
-These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`, `max_body_bytes`, `max_structure_body_bytes`, `max_manage_body_bytes`, `max_bodies_bytes`, `max_answers_bytes`, `structures_running`, `max_reading_bytes`, `reading_bytes_per_byte`, `query_reading_bytes`, `structure_reading_bytes`, `small_reading_bytes`, `head_time_ms`, `request_time_ms`, `idle_time_ms`, `first_piece_bytes`, `piece_bytes` and `stop_time_ms`. `hemolith/server/settings.blood` says what each one does.
+These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`, `max_body_bytes`, `max_structure_body_bytes`, `max_manage_body_bytes`, `max_bodies_bytes`, `max_answers_bytes`, `structures_running`, `max_reading_bytes`, `reading_bytes_per_byte`, `query_reading_bytes`, `structure_reading_bytes`, `small_reading_bytes`, `head_time_ms`, `request_time_ms`, `idle_time_ms`, `login_time_ms`, `first_piece_bytes`, `piece_bytes` and `stop_time_ms`. `hemolith/server/settings.blood` says what each one does.
 
 ### A bigger log
 

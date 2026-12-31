@@ -108,7 +108,7 @@ priv fn hear(settings: Settings, at: u32, said: str, piece: str = "") -> (str, u
     defer std.sync.Shared.release(move sent)
     let shared = shared_for(settings, at)
     if piece.is_empty() { with_conn(move fd, shared) { fd, mut c => let _ = one_request(fd, mut c, shared) } }
-    else { provide { AlwaysMore(piece, 0, sent), SecondForEach(sent) } { with_conn(move fd, shared) { fd, mut c => let _ = one_request(fd, mut c, shared) } } }
+    else { provide { AlwaysMore(piece, piece.len(), sent), SecondForEach(sent) } { with_conn(move fd, shared) { fd, mut c => let _ = one_request(fd, mut c, shared) } } }
     end_shared(move shared)
     let got = std.bytes.Bytes.new()
     let _ = std.sys.Net.recv_upto(client, mut got, 1000)?
@@ -123,13 +123,39 @@ test "a request that's there when the server begins to stop still gets an answer
     }
 }
 
+// Waiting for a request ends when it's time to have logged in. Someone who always has the next one ready never waits.
+test "a connection that hasn't logged in by then is closed after its next answer" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Fixed, NoLogins, Saves } {
+        let address = check_settings(Settings {})?
+        let listener = std.sys.Net.listen(address.with_port(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(address.with_port(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(3))?
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let shared = shared_for(Settings {}, SERVING)
+        with_conn(move fd, shared) { fd, mut c =>
+            c.login_by = std.u64.MAX
+            assert one_request(fd, mut c, shared)
+            c.login_by = std.sys.Clock.now()
+            assert !one_request(fd, mut c, shared)
+        }
+        end_shared(move shared)
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(client, mut got, 10_000)?
+        // It hears that before it's closed.
+        assert std.text.from_utf8_lossy(got.view_of()).contains("Connection: close")
+    }
+}
+
 test "a head can't take longer than the whole request may" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Fixed, NoLogins, Saves } {
         for (head, all, limit) in [(10_000u64, 3_000u64, 3u64), (3_000, 10_000, 3)] {
             let (heard, pieces) = hear(Settings { head_time_ms: head, request_time_ms: all }, SERVING, "", "a")?
             assert heard.contains("head_too_slow") && heard.contains("within ${limit * 1000} ms")
-            // The time counts from the first piece. After the refusal, what still comes is dropped for a moment.
-            std.test.assert_eq("a head of $head ms, and $all in all", pieces, 1 + limit + LINGER_MS / 1000)
+            // The time counts from the first piece, and the one that's there when it's up still counts. After the refusal, what still comes is
+            // dropped for a moment. The last one is left unread, so that Linux tells the client that nobody is there.
+            std.test.assert_eq("a head of $head ms, and $all in all", pieces, 1 + limit + 1 + LINGER_MS / 1000)
         }
     }
 }

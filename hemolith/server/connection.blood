@@ -10,6 +10,7 @@ priv fn take_connections(waiting: std.sync.Channel<Option<std.os.Fd>>, number: u
         let .Some(fd) = next_connection(waiting, shared.takers[number]) else { return }
         with_conn(move fd, shared) { fd, mut c =>
             c.thread = number
+            c.login_by = std.sys.Clock.now() + shared.settings.login_time_ms * MS
             note_socket(shared.progress[number], fd)
             while one_request(fd, mut c, shared) {}
         }
@@ -139,7 +140,7 @@ priv struct Ready { priv work: Work, priv keep: bool }
 
 priv fn refuse(status: u16, kind: hemolith.wire.Error.Kind, code: str, message: str) -> Stopped { .Refused(refusal(status, kind, code, message)) }
 
-priv fn server_stopping() -> hemolith.wire.Error { hemolith.wire.Error.new(.Busy, "stopping", "The server is stopping. This request changed nothing.") }
+priv fn server_stopping() -> hemolith.wire.Error { hemolith.wire.Error.new(.Busy, "stopping", "The server is stopping. This try changed nothing.") }
 
 /// What to do with a request that has passed every check.
 priv enum Next { Health, Run(Ready), Manage(ReadyToManage) }
@@ -149,7 +150,7 @@ priv enum Next { Health, Run(Ready), Manage(ReadyToManage) }
 priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut whole: bool, mut outcome: Outcome, shared: Shared) -> Next
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
     let settings = shared.settings
-    let read = try read_head(fd, mut c, started + head_ms(settings) * MS, shared)
+    let read = try read_head(fd, mut c, std.num.min(started + head_ms(settings) * MS, c.login_by), shared)
     // Before anything is refused, a bad head included.
     c.head_only = asks_for_head(c.rx.view_of())
     let (head, end) = read?
@@ -161,7 +162,8 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     let (path, name, password) = match move asked {
         .Health { with_body } => {
             c.rx.consume(end)
-            whole = head.keep_alive && !with_body
+            // Someone who always has the next one ready never waits for one, and only the wait ends by itself when it's time to have logged in.
+            whole = head.keep_alive && !with_body && std.sys.Clock.now() < c.login_by
             return .Health
         },
         .Work { path, name, password } => (path, name, password),
@@ -170,6 +172,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     let tried = inside(shared.progress[c.thread], IN_LOG_IN) { try Database.log_in(name, password) }
     let .Ok(login) = tried else { fail .Refused(bad_login()) }
     outcome.user = .Some(name)
+    c.login_by = std.u64.MAX
     c.rx.consume(end)
     let until = started + settings.request_time_ms * MS
     if head.expect_continue && (head.chunked || c.rx.len() < head.content_length) {
@@ -226,7 +229,9 @@ priv fn read_head(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> (ht
         match receive_more(fd, mut c, until, shared) {
             .More => (),
             .Closed => fail .Left,
-            .Late => fail refuse(408, .Limit, "head_too_slow", "The headers have to arrive within ${head_ms(s)} ms."),
+            .Late => fail refuse(408, .Limit, "head_too_slow", if until == c.login_by {
+                "The headers of a request with a right name and password have to arrive within ${s.login_time_ms} ms of opening the connection."
+            } else { "The headers have to arrive within ${head_ms(s)} ms." }),
             .Stopping => fail .Refused(Refusal { status: 503, error: server_stopping() }),
         }
     }

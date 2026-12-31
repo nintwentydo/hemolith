@@ -37,7 +37,9 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Hemolith-Request` | A new name for each request, of 1 to 64 letters, digits or hyphens. The answer has the same one. You can leave it out, but **don't send a write without one**. See [below](#naming-a-request). The examples leave it out to stay short. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
+- **Open a connection when you have something to send, not ahead of time.** A quiet one gets closed after 60 seconds. If the headers of a request with a right name and password haven't arrived within 10 seconds of opening it, it's closed then, whatever else it did.
 - **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request when it notices, and then you get no answer. A quick read may be answered before that, and a change may still have happened.
+- **Look for an answer while you send a long body.** A refusal can come before all of it has gone. If one does, stop sending, read it, and don't use that connection again. If you go on, the server closes it within a few seconds, and on some systems you lose the answer then.
 - **Wait for the answer before you send the next request.** If you send 64 KB or more after a request to `/manage`, the server also takes it that you've left.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
@@ -428,7 +430,7 @@ These come from the server itself, from reading the request and from opening or 
 | 404 | `unknown_role` | There's no role of that name that this login can hand out. | fix it |
 | 404 | `unknown_path` | There's no such path. | fix it |
 | 405 | `wrong_method` | The path doesn't take this method. See `Allow`. | fix it |
-| 408 | `head_too_slow` | The headers took over 10 seconds to arrive. | soon |
+| 408 | `head_too_slow` | The headers took over 10 seconds to arrive, or weren't there 10 seconds after the connection was opened. | soon |
 | 408 | `request_too_slow` | The whole request took over 30 seconds to arrive. | soon |
 | 409 | `write_id_too_old` | The `write_id` is from so long ago that the server has forgotten it. | look first |
 | 409 | `write_id_reused` | The `write_id` came before with something else: another query, parameters, database or login. That write may have happened. | look first |
@@ -467,7 +469,7 @@ These come from the server itself, from reading the request and from opening or 
 | 503 | `cache_busy` | Every page of the database that's in memory is being used. If it goes on, the server needs more memory. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
-| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. Or it's a kind of disk where the server doesn't make databases, and then the words say so. This request changed nothing. | fix it |
+| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. Or it's a kind of disk where the server doesn't make databases, and then the words say so. This try changed nothing. | fix it |
 | 503 | `ids_run_out` | The server has used every number it has for users and roles. | fix it |
 | 503 | `random_failed` | The server's machine gave no random numbers to make a password from. | fix it |
 | 503 | `no_users` | The server couldn't get at its users. That's a mistake in Hemolith. | fix it |
