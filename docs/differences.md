@@ -23,7 +23,7 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 | A route can take many times longer to find if the same request changed something first. | Ask in a request of its own, if it doesn't matter that others can change something in between. |
 | The server only listens once it has tried to open every database. That can take a while, and not only after a crash. | Wait. The log says when it's listening. |
 | A long read goes on after its client has left. | Wait for its time limit, or [stop the server](server.md#the-commands). |
-| A few refusals have the wrong code. With more than 32 lists inside each other, you get `broken_answer`, or `reply_too_big` if the request has a `write_id`. A row that's only just too big gets `row_too_long`, with a 503. | Use fewer lists, or a smaller row. Trying again doesn't help. |
+| With more than 32 lists inside each other, you get the wrong code: `broken_answer`, or `reply_too_big` if the request has a `write_id`. | Use fewer lists. Trying again doesn't help. |
 | Two `enum` fields with the same choices can't always be compared, if one of them once had a choice taken out of the middle. You get `type_mismatch`. | [Give the choices a name](structure.md#enum-types-with-a-name), and use it for both fields. |
 
 ## Not there yet
