@@ -48,8 +48,9 @@ priv fn call(ask: Ask, cuts: Cuts, mut c: Caller) -> Answer needs { hemolith.run
         },
         .Delete { table, numbers, most } => {
             let cleared: Vec<hemolith.run.RowAt> = []
-            match (try hemolith.run.Changes.delete(table, numbers, most, cuts.cutoff(), mut cleared)) {
-                .Ok(removed) => .Deleted { removed, cleared: [Spot { table: r.table, number: r.number } for r in cleared] },
+            let pointed_from: Vec<u32> = []
+            match (try hemolith.run.Changes.delete(table, numbers, most, cuts.cutoff(), mut cleared, mut pointed_from)) {
+                .Ok(removed) => .Deleted { removed, cleared: [Spot { table: r.table, number: r.number } for r in cleared], pointed_from },
                 .Err(e) => .Refused { why: say_refusal(e) },
             }
         },

@@ -392,7 +392,7 @@ priv fn clear_finds(toy: Toy, file: std.os.Fd, tree: u64, twice: u32) needs { st
     // Nothing was let go of more than once on the way.
     assert w.replaced.len() < 40
     let w = Write.begin(s, toy.names, 6)
-    let space = Space.new()
+    let space = Space.new(TIGHT)
     let pages: Vec<NewPage> = []
     let loaded = small_load(w, mut space, mut pages)?
     assert (try w.adopt(tree, move loaded)) == .Err(damaged(twice))

@@ -276,8 +276,8 @@ test "the header and the root slots are never taken for a tree's pages" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
-        for page in [1u32, 8, 9] {
-            let fine = page == 9
+        for page in [1u32, FIRST_FREE.to_u32() - 1, FIRST_FREE.to_u32()] {
+            let fine = page.to_u64() == FIRST_FREE
             let at = PageRef { page, sum: 1 }
             let bytes: Vec<u8> = []
             Root { at, level: 0, entries: 1 }.push_to(mut bytes)
@@ -301,9 +301,10 @@ test "the header and the root slots are never taken for a tree's pages" {
         }
         // A whole tree that's in a root slot.
         let toy = Toy.new()
-        let names = toy.place(8, names_page(5, [(1, Root { at: toy.place(10, leaf(5, [1u8])), level: 0, entries: 1 })]))
+        let slot = FIRST_FREE.to_u32() - 1
+        let names = toy.place(slot, names_page(5, [(1, Root { at: toy.place(10, leaf(5, [1u8])), level: 0, entries: 1 })]))
         let found = check_space(OnShelf { shelf: toy.shelf, file }, toy.space, Root { at: names, level: 0, entries: 1 }, [])
-        assert found.len() > 0 && found[0].page == 8 && found[0].what == .UsedTwice
+        assert found.len() > 0 && found[0].page == slot && found[0].what == .UsedTwice
     }
 }
 

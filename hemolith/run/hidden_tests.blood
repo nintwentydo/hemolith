@@ -564,14 +564,14 @@ priv fn work_to_refuse(known: Structure, text: str, params: Params, seen: [u32])
     let _ = check_as(request, text, known, params, 0, true, { need =>
         let _ = asked.fetch_add(1, .Relaxed)
         is_one_of(seen, need.table)
-    }, Cutoff {}, mut effort) catch { e => return (effort, asked.load(.Relaxed), "${e.code()} ${e.message}") }
+    }, Cutoff {}, NO_MEMORY_LIMIT, mut effort) catch { e => return (effort, asked.load(.Relaxed), "${e.code()} ${e.message}") }
     (effort, asked.load(.Relaxed), "")
 }
 
 /// Nobody has to see the refusal to learn from it: how long it takes says something too. So this counts the work.
 test "refusing a hidden table takes the same work as refusing one that isn't there" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let store = store_with("create table Person (name text); create table Shop (name text); create table Secret (n int, person references Person inverse pay); create table Pair (a references Person, b references Person, between a and b inverse friends); create table Last (n int)")?
+        let store = store_with("create table Person (name text); create table Shop (name text); create table Secret (n int, clue text optional, spot vector(4000) optional, person references Person inverse pay); create table Pair (a references Person, b references Person, between a and b inverse friends); create table Last (n int); create text index on Secret (clue)")?
         defer MemoryStore.release(move store)
         let seen = [number_of_table(store.schema(), "Person"), number_of_table(store.schema(), "Shop"), number_of_table(store.schema(), "Last")]
         let known = Structure.unknown()
@@ -580,6 +580,8 @@ test "refusing a hidden table takes the same work as refusing one that isn't the
         let params = Params.new()
         params.set("hidden_row", .Row { table: .Some("Secret"), id: uid(1) })
         params.set("absent_row", .Row { table: .Some("Sacret"), id: uid(1) })
+        params.set("long", .Text("[${std.text.join(["0.5" for _ in 0..4_000], ",")}]"))
+        params.set("words", .Text(many_words(8_000)))
         for (text, there, gone) in [
             ("select 1 as x from TABLE where false$many", "Secret", "Sacret"),
             ("select 1 as x from paths(TABLE, 1) where false$many", "Pair", "Pare"),
@@ -591,6 +593,9 @@ test "refusing a hidden table takes the same work as refusing one that isn't the
             ("select 1 as x from Person where exists(TABLE)$many", "friends", "fronds"),
             ("select 1 as x from Person where $$TABLE is null$many", "hidden_row", "absent_row"),
             ("select 1 as x from Person; drop table TABLE", "Secret", "Sacret"),
+            ("select distance(spot, $$long) as x from TABLE", "Secret", "Sacret"),
+            ("update TABLE set spot = $$long where true", "Secret", "Sacret"),
+            ("select score(clue, $$words) as x from TABLE", "Secret", "Sacret"),
         ] {
             let (effort, asked, said) = work_to_refuse(known, text.replace("TABLE", there), params, seen)
             let (plain_effort, plain_asked, plain_said) = work_to_refuse(known, text.replace("TABLE", gone), params, seen)
@@ -659,6 +664,23 @@ test "how much a delete counts says nothing about hidden tables" {
         assert effort_of_delete(secret, ["S1", "S2", "S3"])? == plain
         // The same tables do count for someone who can see them.
         assert effort_of_delete(secret, [])? > plain
+    }
+}
+
+test "shortcuts: what a login can't read stays out of a refusal, whatever order the tables are named in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(std.text.join(["create table $t (n int unique); insert into $t set n = 1" for t in ["A", "B", "C", "D", "E"]], "; "))?
+        defer MemoryStore.release(move store)
+        for order in [["A", "B", "C", "D", "E"], ["E", "D", "C", "B", "A"], ["C", "E", "A", "D", "B"], ["D", "A", "E", "B", "C"], ["B", "C", "D", "E", "A"]] {
+            for clash in order {
+                let text = std.text.join(["insert into $t set n = ${if t == clash { 1u64 } else { 2 }}" for t in order], "; ")
+                // Only someone who can read them hears what's the same and which row has it.
+                assert say(store, text, Params.new(), anything).contains("Another $clash already has the same n, 1, which has to be unique: ")
+                let said = say(store, text, Params.new(), { need => need.action is .Add })
+                if !said.contains("Two rows of $clash have the same n, which has to be unique.") { dbg("$text: $said") }
+                assert said.contains("Two rows of $clash have the same n, which has to be unique.") && !said.contains("already")
+            }
+        }
     }
 }
 

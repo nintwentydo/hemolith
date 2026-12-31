@@ -40,7 +40,7 @@ pub fn changes_anything(request: hemolith.query.Request) -> bool {
 /// as the rows. `may` says what the login behind the request is allowed to do, as in [[check]].
 pub fn read_request(q: Question, mut known: Structure, may: Need -> bool) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
     look_up(mut known)?
-    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?
+    let ready = check_within(q, known, may)?
     read_until(ready, q.limits, q.stop)?
 }
 
@@ -63,30 +63,21 @@ priv fn look_up(mut known: Structure) needs { Rows } fails { Error } {
 /// when the answer is too long, it gives `.None`. Then nothing is changed, and the request fails with `Stopped`.
 /// Nothing it made can be sent until this function gives it back, because the save can still fail.
 ///
-/// If someone changes the structure between the check and the run, it starts again from the check. `may` is
-/// asked every time, because a new structure can change which tables the request touches.
+/// If someone changes the structure between the check and the run, it fails with `SchemaChanged`, and nothing was
+/// changed. Start again then, with [[Rows]] and [[Changes]] from a new moment. The ones it had never get a newer
+/// structure, so it doesn't try them twice.
 pub fn change_request<T>(q: Question, mut known: Structure, may: Need -> bool, encode: (move Done) -> Option<T>) -> T needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
-    let tries: u64 = 0
-    while true {
-        tries += 1
-        look_up(mut known)?
-        let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q))?
-        match (try change_until(ready, q.limits, q.stop, encode)) {
-            .Ok(reply) => return move reply,
-            .Err(e) => if !(e.kind is .SchemaChanged) || tries >= MOST_TRIES { fail e },
-        }
-    }
-    fail refusal(.SchemaChanged, .None, "The structure of the database keeps changing. Nothing was changed. Try again.")
+    look_up(mut known)?
+    let ready = check_within(q, known, may)?
+    change_until(ready, q.limits, q.stop, encode)?
 }
-
-/// How many times a request is checked again because the structure keeps changing.
-priv const MOST_TRIES: u64 = 5
 
 /// [[change_request]] for a write that has an ID, so that sending it again gives the first reply and
 /// doesn't repeat the write. `encode` turns the result into the reply's bytes, refusals included.
 ///
 /// It gives back the bytes to send, and those are saved. It fails if nothing was saved: when time ran out, when
-/// someone stopped it, or when the storage couldn't do its part. The write wasn't refused then, only cut short.
+/// someone stopped it, when the structure had changed, or when the storage couldn't do its part. The write wasn't
+/// refused then, only cut short.
 /// So send the error, but never save it, and sending the write again with the same ID can still work.
 ///
 /// `maybe_done` in that error is false only if the storage has said that no copy of this write came
@@ -104,20 +95,8 @@ priv const MOST_TRIES: u64 = 5
 /// if the login can see less by then. It isn't news to that login, and nobody else can get it, because
 /// the fingerprint in `key` has to cover the login.
 pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may: Need -> bool, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
-    let tries: u64 = 0
-    while true {
-        tries += 1
-        look_up(mut known) catch { e => fail nobody_knows(e, true) }
-        match (try check_and_change(q, key, known, may, encode)) {
-            .Ok(bytes) => return bytes,
-            .Err(e) => if !(e.kind is .SchemaChanged) || tries >= MOST_TRIES { fail e },
-        }
-    }
-    fail nobody_knows(refusal(.SchemaChanged, .None, ""), true)
-}
-
-priv fn check_and_change(q: Question, key: WriteKey, known: view Structure, may: Need -> bool, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
-    let ready = check(q.request, q.text, known, q.params, q.now, may, cutoff_of(q)) catch { e => {
+    look_up(mut known) catch { e => fail nobody_knows(e, true) }
+    let ready = check_within(q, known, may) catch { e => {
         // Nothing has asked yet whether this write came before.
         if e.kind is .TimeLimit | .Stopped { fail nobody_knows(e, true) }
         return refuse_write(key, e, encode)?
@@ -129,23 +108,28 @@ priv fn check_and_change(q: Question, key: WriteKey, known: view Structure, may:
 pub fn read(ready: Ready, limits: Limits) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } { read_until(ready, limits, .None)? }
 
 priv fn read_until(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
-    let is_short = false
-    match (try read_once(ready, limits, stop, ready.allowed, mut is_short)) {
-        .Ok(answer) => return move answer,
-        .Err(e) => if !is_short { fail e },
+    let allowed = ready.allowed
+    loop {
+        let again: Option<Allowed> = .None
+        match (try read_once(ready, limits, stop, allowed, mut again)) {
+            .Ok(answer) => return move answer,
+            .Err(e) => {
+                let .Some(next) = again else { fail e }
+                allowed = next
+            },
+        }
     }
-    read_once(ready, limits, stop, .OnlyPlainly, mut is_short)?
 }
 
-/// Reads everything from the start. `is_short` turns true if it failed and has to go the plain way. See [[ran_short]].
-priv fn read_once(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, allowed: Allowed, mut is_short: bool) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
+/// Reads everything from the start. `again` says how to read it again, if it has to be. By then it holds nothing any more. See [[next_try]].
+priv fn read_once(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, allowed: Allowed, mut again: Option<Allowed>) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
     let r = new_runner(ready, limits, stop)?
     r.allowed = allowed
     let result = try run_reads(ready, mut r, limits)
     match move result {
         .Ok(answer) => move answer,
         .Err(_) => {
-            is_short = ran_short(r)
+            again = next_try(r)
             fail reason(move r)
         },
     }
@@ -173,7 +157,7 @@ priv fn reason(move r: Runner) -> Error {
 
 /// Runs a request that changes something: all of it, or none. It fails with `SchemaChanged` before it
 /// does anything if the structure isn't the one that `ready` was checked against. [[change_request]]
-/// deals with that, and says what `encode` is for.
+/// says what to do then, and what `encode` is for.
 pub fn change<T>(ready: Ready, limits: Limits, encode: (move Done) -> Option<T>) -> T needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } { change_until(ready, limits, .None, encode)? }
 
 priv fn change_until<T>(ready: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>, encode: (move Done) -> Option<T>) -> T needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {

@@ -11,6 +11,7 @@
 namespace hemolith.run
 
 /// Whether rows may be picked, and how many went each way. Tests turn it off, and count.
+@derive(Copy)
 priv struct Picking { priv on: bool, priv picked: u64 = 0, priv others: u64 = 0 }
 
 /// The fields to pick, and what the row in hand has in them.
@@ -111,7 +112,7 @@ priv fn identify(p: Plan, r: Runner, row: hemolith.value.Row, mut x: Picks) -> b
 /// What [[bytes_of]] gives, without opening the row again.
 @inline
 priv fn picked_bytes(p: Plan, r: Runner, row: hemolith.value.Row, cell: Cell) -> [u8] from { p, r, row } {
-    let at = match cell { .Text(at) => at, .Bytes(at) => at, _ => return r.identity[0..0] }
+    let at = match cell { .Text(at) | .Bytes(at) | .Json(at) | .Vector(at) => at, _ => return r.identity[0..0] }
     // A row that's older than the field has a constant.
     if at.buffer >= CONSTANTS { return stretch(p, r, at) }
     match row.bytes(at.end.to_u64()) { .Here(b) => b, _ => r.identity[0..0] }

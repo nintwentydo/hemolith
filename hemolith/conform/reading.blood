@@ -184,6 +184,9 @@ priv fn read_value(schema: hemolith.schema.Schema, kind: hemolith.value.FieldTyp
             if !(read_number(number) is .Int(_)) { fail refusal("bad_value", "$what needs a decimal as text, not $number.") }
             number
         },
+        // It's always a list here, so that a text that only looks like one is caught.
+        (.Vector { .. }, .Array) => raw_text(c)?,
+        (.Vector { .. }, _) => fail refusal("bad_value", "$what needs a list of numbers."),
         (.Reference(targets), .Object) if targets.len() > 1 => return read_reference(schema, targets, c, what)?,
         (.Json | .Bool | .Float, _) => fail refusal("bad_value", "$what has a value of the wrong type."),
         (_, .Str) => read_str(c)?,

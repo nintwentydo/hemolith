@@ -125,6 +125,7 @@ priv fn kinds_of_field() -> Vec<KindOfField> {
         KindOfField { name: "rate", kind: "float", low: "-0.5", high: "2.25", adds: true },
         KindOfField { name: "raw", kind: "bytes", low: "''", high: "'00ff'" },
         KindOfField { name: "data", kind: "json", low: "'[]'", high: "'{\"a\": 1}'", sorts: false },
+        KindOfField { name: "near", kind: "vector(2, euclidean)", low: "'[1, 0]'", high: "'[0, 2.5]'", sorts: false },
     ]
 }
 
@@ -139,8 +140,8 @@ priv fn kinds_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fai
     let parts: Vec<str> = ["create type Colour as enum ('red', 'green', 'blue')", "create table Other (n int)", "create table Every ($columns)",
         "insert into Other set n = 1", "insert into Other set n = 2", "insert into Every set words = 'first'"]
     for i in 1..OLDER_ROWS { parts.push("insert into Every set ${std.text.join([value_of_kind(kinds[j], "", i + j) for j in 0..kinds.len()], ", ")}") }
-    // A reference can't have a default, so older rows have nothing in that one.
-    let late = std.text.join(["add column late_${k.name} ${k.kind} optional${if k.kind.starts_with("references") { "" } else { " default ${k.high}" }}" for k in kinds], ", ")
+    // References and vectors can't have a default, so older rows have nothing in those.
+    let late = std.text.join(["add column late_${k.name} ${k.kind} optional${if k.kind.starts_with("references") || k.kind.starts_with("vector") { "" } else { " default ${k.high}" }}" for k in kinds], ", ")
     parts.push("alter table Every $late")
     for i in OLDER_ROWS..EVERY_ROWS { parts.push("insert into Every set ${std.text.join([value_of_kind(kinds[j], "late_", i + j) for j in 0..kinds.len()], ", ")}") }
     store_with(std.text.join(parts, "; "))?
@@ -159,11 +160,12 @@ test "shortcuts: a row is opened once for every kind of field, as a key and in e
         let asked: u64 = 0
         for k in kinds_of_field() {
             for name in [k.name.clone(), "late_${k.name}"] {
-                let is_json = k.kind == "json"
+                // Nothing can compare two of these, so all that can be asked is how many there are.
+                let is_only_counted = k.kind == "json" || k.kind.starts_with("vector")
                 let is_row = k.kind.starts_with("references")
                 let totals: Vec<str> = []
                 if !is_row { totals.push("count($name)") }
-                if !is_json { totals.push("count(distinct $name)") }
+                if !is_only_counted { totals.push("count(distinct $name)") }
                 if k.sorts { for total in ["min($name)", "max($name)"] { totals.push(total.clone()) } }
                 if k.adds { for total in ["sum($name)", "avg($name)"] { totals.push(total.clone()) } }
                 // What the totals have to be, found without adding anything up. The rows only have a few different values, and one of them has nothing.
@@ -176,7 +178,7 @@ test "shortcuts: a row is opened once for every kind of field, as a key and in e
                 }
                 // The low one and the high one. There's a third text, 'first', in the row that the references point at.
                 let different: u64 = if name == "words" { 3 } else { 2 }
-                if !is_json { assert both_ways(store, "select count(distinct $name) as x from Every", EVERY_ROWS, 0) == "x | $different" }
+                if !is_only_counted { assert both_ways(store, "select count(distinct $name) as x from Every", EVERY_ROWS, 0) == "x | $different" }
                 for (total, other) in wanted {
                     let found = both_ways(store, "select $total as x from Every", EVERY_ROWS, 0)
                     let same = say(store, other, Params.new(), anything)
@@ -193,7 +195,7 @@ test "shortcuts: a row is opened once for every kind of field, as a key and in e
                         asked += 1
                     }
                 }
-                if is_json { continue }
+                if is_only_counted { continue }
                 let groups = both_ways(store, "select count(*) as n from Every group by $name", EVERY_ROWS, 0)
                 // One more is for the missing ones, and one line is the heading.
                 assert std.text.split(groups, " | ").len() == different + 2
@@ -728,6 +730,35 @@ test "shortcuts: rows are picked however they were found, and whatever the reque
         let (said, none, routes) = same_both_ways(store, "select end.name as e, max(hops) as far, count(*) as c from paths(Knows, 2) where start.name = 'p1' group by end")
         if said.contains(" at ") { dbg("$said") }
         assert !said.contains(" at ") && none == 0 && routes > 0
+    }
+}
+
+/// A search says which rows are wanted. After that they're like any others. What it works out for a row, such as a score, isn't in the row.
+test "shortcuts: rows that a search finds are picked, and a score, a match or a distance is worked out as usual" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let words: [str] = ["cat", "dog", "cat dog", "cat cat bird", "fish"]
+        let fill: Vec<str> = ["insert into T set kind = 'k${i % 3}', n = $i, near = '[${i % 4}, 0]'${if i % 6 == 5 { "" } else { ", words = '${words[i % 5]}'" }}" for i in 0..30u64]
+        let store = store_with("create table T (kind text, n int, words text optional, near vector(2, euclidean)); create text index on T (words); ${std.text.join(fill, "; ")}")?
+        defer MemoryStore.release(move store)
+        for (text, picked, others) in [
+            // 15 rows have a cat in them, and 23 are close enough.
+            ("select kind, count(*) as c, sum(n) as s from T where matches(words, 'cat') group by kind", 15u64, 0u64),
+            ("select count(*) as c, max(words) as w from T where matches(words, 'cat') and n > 4", 12, 0),
+            ("select kind, count(*) as c from T where distance(near, '[0, 0]') < 3 group by kind", 23, 0),
+            // Beside a field, only the search goes the long way.
+            ("select kind, max(score(words, 'cat')) as best, sum(n) as s from T where matches(words, 'cat') group by kind", 15, 0),
+            ("select kind, min(distance(near, '[0, 0]')) as d, count(near) as c from T group by kind", 30, 0),
+            // By itself, there's nothing to pick. The same if it's a key.
+            ("select max(score(words, 'cat')) as best from T where matches(words, 'cat')", 0, 15),
+            ("select matches(words, 'cat') as m, count(*) as c from T group by matches(words, 'cat')", 0, 30),
+            ("select kind, score(words, 'cat dog') as x, count(*) as c from T group by kind, score(words, 'cat dog')", 0, 30),
+            ("select count(*) as c from T group by distance(near, '[0, 0]')", 0, 30),
+        ] {
+            let said = both_ways(store, text, picked, others)
+            if said.contains(" at ") || !said.contains(" | ") { dbg("$text: $said") }
+            assert !said.contains(" at ") && said.contains(" | ")
+        }
+        assert same_at_every_limit(store, "select kind, max(score(words, 'cat')) as best, sum(n) as s from T where matches(words, 'cat') group by kind") > 0
     }
 }
 

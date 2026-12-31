@@ -263,33 +263,33 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
-    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> hemolith.run.NewRow fails { hemolith.run.ChangeError } {
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8], cutoff: hemolith.run.Cutoff) -> hemolith.run.NewRow fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
-        let done = here.with_plan(own) { plan => try { start_change(mut d[0])?; insert_row(here, plan, mut d[0], table, id, row)? } }
+        let done = here.with_plan(own) { plan => try { start_change(mut d[0])?; insert_row(here, plan, mut d[0], table, id, row, cutoff)? } }
         if done.is_ok() { d[0].phase = .Open }
         d[0].plan = own
         here.give_desk(move d)
         done?
     }
 
-    fn update(table: u32, number: u64, row: [u8]) fails { hemolith.run.ChangeError } {
+    fn update(table: u32, number: u64, row: [u8], cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
-        let done = here.with_plan(own) { plan => try { start_change(mut d[0])?; update_row(here, plan, mut d[0], table, number, row)? } }
+        let done = here.with_plan(own) { plan => try { start_change(mut d[0])?; update_row(here, plan, mut d[0], table, number, row, cutoff)? } }
         if done.is_ok() { d[0].phase = .Open }
         d[0].plan = own
         here.give_desk(move d)
         done?
     }
 
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) -> u64 fails { hemolith.run.ChangeError } {
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>, mut pointed_from: Vec<u32>) -> u64 fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
-        let done = here.with_plan(own) { plan => try { start_change(mut d[0])?; delete_rows(here, plan, mut d[0], table, numbers, most, cutoff, mut cleared)? } }
+        let done = here.with_plan(own) { plan => try { start_change(mut d[0])?; delete_rows(here, plan, mut d[0], table, numbers, most, cutoff, mut cleared, mut pointed_from)? } }
         if done.is_ok() { d[0].phase = .Open }
         d[0].plan = own
         here.give_desk(move d)

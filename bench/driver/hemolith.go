@@ -43,14 +43,16 @@ func init() {
 		// Files here, and not folders as in the others. The server keeps its users in a database of its own.
 		LogDirs:   []string{"server/databases/*/log?", "server/users/log?"},
 		Cannot:    map[string]string{"filtered_route": "a search can't leave out links yet"},
-		Isolation: "serialisable (the only one it has)",
+		Asked:     "It gets the text of each question every time, with the values beside it",
+		Isolation: "serialisable (the only one it has), which is stricter than read committed",
 		Notes: []string{"Each request goes over HTTP, as JSON, with a password.",
 			"It clears its log at 256 MB (`log_mb`). **That isn't its default, which is 64.** Postgres has 8 GB here (`max_wal_size`). We loaded further from a " +
 				"copy with 18.5 million rows, two servers side by side for five minutes: 64 MB saved 0.73 million rows and 1,024 MB saved 2.30 million. " +
 				"In a second pair, 256 MB saved 3.39 million and 4,096 MB saved 3.34 million. The disk was much busier during the first pair, so the " +
 				"two pairs can't be compared with each other.",
 			"It has no way to turn saving off, so the safety check can't be shown one that does.",
-			"`friend_feed` is one request for the 10 newest posts of each friend. The client then picks the 10 newest of them all, and that's in the time."},
+			"`friend_feed` is one request that gives the 10 posts. Until 31 December 2026 it asked for the 10 newest of each friend, and the client picked from " +
+				"those. So older figures for it can't be compared with newer ones."},
 	}, openHemolith)
 }
 
@@ -71,11 +73,11 @@ func openHemolith(_ context.Context, c Config) (DB, error) {
 		q[fmt.Sprintf("place_order_%d", items)] = placeOrderText(items)
 	}
 	switch c.Options["feed"] {
-	case "", "client": // the driver does the last step
-	case "plain":
-		q["friend_feed"] = q["friend_feed_plain"]
+	case "", "plain":
+	case "client": // the driver does the last step
+		q["friend_feed"] = q["friend_feed_each"]
 	default:
-		return nil, fmt.Errorf("feed is client or plain, not %q", c.Options["feed"])
+		return nil, fmt.Errorf("feed is plain or client, not %q", c.Options["feed"])
 	}
 	batch := usualLoadBatch
 	if text, given := c.Options["batch"]; given {
@@ -152,7 +154,7 @@ type hemolithAnswer struct {
 type hemolithError struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
-	MaybeDone bool   `json:"maybe_done"`
+	MaybeDone *bool  `json:"maybe_done"` // if it isn't there, nobody knows either
 }
 
 func (e *hemolithError) Error() string { return "hemolith: " + e.Code + ": " + e.Message }
@@ -161,11 +163,14 @@ type hemolithRow []json.RawMessage
 
 func (r hemolithRow) read(into ...any) error {
 	if len(r) != len(into) {
-		return fmt.Errorf("expected %d columns, got %d", len(into), len(r))
+		return fmt.Errorf("%w: expected %d columns, got %d", errBadAnswer, len(into), len(r))
 	}
 	for i, v := range r {
+		if string(v) == "null" { // nothing we ask for can be missing, and Go would leave a 0 there
+			return fmt.Errorf("%w: column %d has nothing in it", errBadAnswer, i+1)
+		}
 		if err := json.Unmarshal(v, into[i]); err != nil {
-			return err
+			return fmt.Errorf("%w: column %d: %w", errBadAnswer, i+1, err)
 		}
 	}
 	return nil
@@ -279,7 +284,7 @@ func (c *hemolithClient) ask(ctx context.Context, r hemolithRequest) (hemolithAn
 		return a, fmt.Errorf("%w: status %d, %.300s: %w", errUnknown, resp.StatusCode, raw, err)
 	}
 	switch {
-	case a.Error != nil && a.Error.MaybeDone:
+	case a.Error != nil && (a.Error.MaybeDone == nil || *a.Error.MaybeDone):
 		return a, fmt.Errorf("%w: %w", errUnknown, a.Error)
 	case a.Error != nil:
 		return a, a.Error
@@ -319,7 +324,12 @@ func (d *hemolithDB) Settings(ctx context.Context) (map[string]string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	return map[string]string{"saves writes": "always, before it answers"}, nil
+	// A workload's name here says in which way it was asked. bench.py only compares figures for it if that's the same.
+	feed := "one request that gives the 10 posts"
+	if d.cfg.Options["feed"] == "client" {
+		feed = "the client picks from the 10 newest of each friend"
+	}
+	return map[string]string{"saves writes": "always, before it answers", "friend_feed": feed}, nil
 }
 
 // Rows go in with ordinary requests, because Hemolith has no faster way yet. This many are in each, unless `--opt batch=` says otherwise.
@@ -602,6 +612,27 @@ func (d *hemolithDB) count(ctx context.Context, changes bool) (map[string]int64,
 	return out, failed
 }
 
+func (d *hemolithDB) Rows(ctx context.Context, stock func(product, left int64), line func(order, number, product, quantity, price int64)) error {
+	c := d.client()
+	defer c.Close()
+	var order, product asNumber
+	var number, n, price int64
+	err := c.eachRowOf(ctx, hemolithRequest{Query: "select id, stock from Product", TimeLimit: longestRequest}, func(r hemolithRow) error {
+		err := r.read(&product, &n)
+		stock(int64(product), n)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return c.eachRowOf(ctx, hemolithRequest{Query: "select order.id as order, line, product.id as product, quantity, price from Line where order.id >= '" +
+		hemolithID(newOrderBase) + "'", TimeLimit: longestRequest}, func(r hemolithRow) error {
+		err := r.read(&order, &number, &product, &n, &price)
+		line(int64(order), number, int64(product), n, price)
+		return err
+	})
+}
+
 // ------------------------------------------------------------ the questions
 
 func (c *hemolithClient) Close() error { c.http.CloseIdleConnections(); return nil }
@@ -614,7 +645,7 @@ func (a hemolithAnswer) one(into ...any) (bool, error) {
 	case 1:
 		return true, a.Rows[0].read(into...)
 	}
-	return false, fmt.Errorf("expected one row, got %d", len(a.Rows))
+	return false, fmt.Errorf("%w: expected one row, got %d", errBadAnswer, len(a.Rows))
 }
 
 func (c *hemolithClient) OrderByID(ctx context.Context, id int64) (Order, bool, error) {
@@ -729,8 +760,12 @@ func (c *hemolithClient) FriendsOfFriends(ctx context.Context, person int64) ([]
 
 func (c *hemolithClient) Reachable3(ctx context.Context, person int64) (n int64, err error) {
 	a, err := c.named(ctx, "reachable_3", values{"id": hemolithID(person)})
-	if err == nil {
-		_, err = a.one(&n)
+	if err != nil {
+		return 0, err
+	}
+	there, err := a.one(&n)
+	if err == nil && !there {
+		err = fmt.Errorf("%w: there's no row with the count in it", errBadAnswer)
 	}
 	return n, err
 }
@@ -759,7 +794,7 @@ func (c *hemolithClient) FilteredRoute(context.Context, int64, int64, int64) ([]
 func (c *hemolithClient) FriendFeed(ctx context.Context, person int64) ([]FeedItem, error) {
 	a, err := c.named(ctx, "friend_feed", values{"id": hemolithID(person)})
 	var out []FeedItem
-	if c.db.cfg.Options["feed"] == "plain" {
+	if c.db.cfg.Options["feed"] != "client" {
 		for _, r := range a.Rows {
 			var f FeedItem
 			if err == nil {

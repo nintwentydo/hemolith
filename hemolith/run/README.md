@@ -54,8 +54,9 @@ If you want to keep the check apart from the run, use `check`, then `read` or `c
 - **A login that can change a table can find out how long its rows are**, even if it can't
   read them. Rows count towards the limits, and one that gets too long is refused.
 - **A plan never changes an answer.** `check_plainly` makes a request that looks at
-  every row and takes no shortcuts. Its answers are the same, in the same order
-  wherever the request asks for one. Without `order by`, rows can come in any order.
+  every row and takes no shortcuts. Its answers are the same, in the order that the
+  request asks for. Rows that tie can come in any order, unless they tie on a score or
+  a distance in a plain table. Without `order by`, all of them can come in any order.
   `check_warily` takes the shortcuts, but gives each one up as soon as it can, and
   `check_stubbornly` sticks to every one. All three are for tests.
 - **`error.code()` never changes.** The message can.
@@ -76,6 +77,9 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
   reads the newest few of each friend and stops when no other post can be newer.
 - **A list that's the same for every row** is read once and kept.
 - **A walk of up to three steps** (`where hops <= 3`) never takes a fourth.
+- **Counting routes by where they end.** People who share the most friends with you are
+  `group by end` with `count(*)`, over thousands of routes. It counts them by row number,
+  and only reads the people whose count is high enough to be in the answer.
 
 Each one only chooses which rows to read. Every condition is still checked on every row,
 so a shortcut can find a row too many without harm, but never one too few. These are easy
@@ -88,9 +92,12 @@ to get wrong:
   has a second plan without those shortcuts, and `change.blood` decides which one runs:
   - An insert or an update looks up the rows it points at, if a later step has a shortcut
     to lose. If they're all there, the shortcuts stay.
-  - A delete ends them if another table refuses to lose the row (`on delete restrict`, which
-    is the default). So does a change to the structure. Both are quick to tell, but they can
-    be wrong about it: the rows after them are read the slow way for nothing.
+  - A delete ends them if something still points at a row that it took. `Changes.delete` says
+    so, because it has to look for that anyway.
+    A row in a table that the login can't read doesn't count, or the work would say that it's
+    there. Nothing that this login can ask goes through its links, so no answer depends on it.
+  - A change to the structure always ends them, even if every row is there. Then the rows
+    after it are read the slow way for nothing.
   - Once they've ended, they stay ended for the rest of the request.
   - Some loops have the same plan either way and still run slower while a reference could
     point at a missing row. `runs_slower` in `choose.blood` has to know about each of them,
@@ -103,8 +110,9 @@ to get wrong:
   leaves the request short of work or memory, it starts over and only goes the plain way.
   The start of an order is given up like that too. So neither can get a request refused, and
   neither makes one do more than twice the work it's allowed. If a second plan falls short,
-  the request first starts over without those, so then it's three times. `turns.blood` has
-  the details.
+  or going through routes in batches does, the request first starts over without those, so
+  then it's three times. Its time limit still counts for all of it together. `turns.blood`
+  has the details.
 - **An index isn't given up.** Finding the rows that point at one person costs a lookup and
   two units for each row, where looking at the whole table costs one for each. If nearly
   every row is wanted, a request can need up to about twice the limit that `check_plainly`
@@ -144,6 +152,8 @@ This is what happens to a row that's out of the ordinary:
 | The login can't read the row's table | neither | The request is refused before it runs. A reference that's used as a key is only an ID, so the row it points at isn't read. |
 | Nobody has read the row's bytes yet | the long way | The long way fetches them when it needs them. |
 | A total has failed already, by dividing by zero for example | that part goes the long way | Only something that's worked out can fail. A total of a plain field can't, so there's nothing to check for one that's picked. |
+| A search found the row, with `matches` for example | picked | A search only says which rows are wanted. Then they're read like any others. |
+| A key or a total is a score, a match or a distance | that part goes the long way | It isn't in the row, so it has to be worked out. If it's a key, all the keys go the long way. |
 | The same request changed the row earlier | picked | The storage gives the row as it is now, and nothing is remembered from one statement to the next. |
 | A key or a total is more than a field, such as `sum(a * b)`, `author.name` or `id` | that part goes the long way | The plain totals beside it are still picked. If one key isn't plain, all the keys go the long way. |
 
@@ -202,6 +212,26 @@ measured takes 2 to 3 seconds: dropping 1,600 tables from a database with 50,000
 A short request can finish just after its time is up, because it never got as far as
 looking at the clock.
 
+A request that's given up still has to undo what it changed, and that can't be stopped.
+It's quick, except for very long text in a text index. A megabyte of Chinese or Korean
+can take more than a second.
+
+## Search text and compare vectors
+
+- `matches` and `matches_all` use a text index to find rows when that's less work than
+  reading them all. If that leaves a request short of work or memory, it starts over and
+  reads them all. The answer is the same either way.
+- Rows that tie on a score or a distance come back oldest first, and so do rows that tie on
+  something worked out from one.
+- What to look for can be 64 KiB of text at most.
+- A vector can be sent as `Param.Text` or `Param.Json`, which take the type of the field
+  they meet, or as `Param.Exact(.Vector(numbers))`. A long one is read once, however
+  often the request names it.
+- A layer without text indexes can leave out `text_entry`, `text_entries` and
+  `text_range`. A request that needs them then fails, and never gets a partial answer.
+  Tables on the disk are like that for now. They refuse `create text index` too, with
+  `no_text_indexes`.
+
 ## Limits
 
 **Work** is one unit for each of these:
@@ -211,6 +241,10 @@ looking at the clock.
 - every 1,024 bytes that are read as text, copied, compared or hashed, and that includes
   each comparison while sorting
 - every 64 parts of an expression that are worked out
+- every 64 bytes of text that are split into words, to search a row or to save one that
+  has a text index
+- every 64 steps through the words of a search, for each row
+- every 16 numbers of a vector that are compared
 
 Looking for rows costs at least one, even if there are none. A change to the structure
 looks at the rows that are there already, and those don't count, because nobody could ask
@@ -219,6 +253,12 @@ for less of that.
 **Memory** is the bytes that this request holds at once. Rows that belong to the
 database don't count, and neither does anything another request holds. A delete needs
 room for 16 bytes for each row that it removes or clears.
+
+What a request looks for and compares with counts from the start, even if there are no
+rows to read. A search also needs room to split the longest text that it reads. That's once for each
+request, however many searches it has. For ordinary text it's about the size of the
+text. It's about three times that for one long run of Chinese, Korean or Thai, and up
+to 15 times for a text that's nothing but accents and other marks.
 
 Set both to fixed numbers, never to what the server can spare just then. Otherwise a
 write could be refused for good because of what someone else was doing.
@@ -230,6 +270,10 @@ large database. They're refused with `work_limit`. A field that loses a choice i
 and a request can have about 400,000 of those. A field that loses a table it could point
 at counts twice. The memory that checking takes isn't in the memory limit. The most we
 know of is about 330 MB.
+
+Splitting what a request looks for into words is part of checking it. About 300 different
+searches of 64 KiB each are the most that one request can have, wherever the text comes
+from. The memory limit does count while that happens.
 
 ## Speed
 
@@ -262,6 +306,7 @@ blood bench hemolith/run
 | `run.blood` | the calls above, in the right order |
 | `services.blood` | what a layer has to do |
 | `checker.blood`, `names.blood`, `expressions.blood`, `calls.blood`, `reads.blood`, `writes.blood`, `structure.blood` | checking a request |
+| `searches.blood`, `searching.blood` | checking searches and distances, and running them |
 | `sight.blood` | what a login can see |
 | `ready.blood`, `plan.blood` | a request that has been checked |
 | `choose.blood`, `lead.blood`, `explain.blood` | choosing how to read, and saying so in words |

@@ -46,7 +46,7 @@ priv fn fill_the_log(db: Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Ra
 }
 
 /// Opens the store as usual, and keeps each record that it does again.
-priv fn read_the_log(folder: str, mut records: Vec<Vec<u8>>) needs { std.sys.Fs } fails { hemolith.store.Error } {
+priv fn read_the_log(folder: str, mut records: Vec<Vec<u8>>) needs { std.sys.Fs, hemolith.direct.Disk } fails { hemolith.store.Error } {
     let again = Replay.new()
     let store = hemolith.store.open<hemolith.store.Error>(folder, small().store) { mut w, s, r => records.push(r.bytes.clone()); again.apply(mut w, s, r)? }?
     store.close()
@@ -61,8 +61,46 @@ priv fn is_refused(s: hemolith.store.Session, bytes: [u8]) -> bool needs { std.s
     done.is_err()
 }
 
+/// Where each kind of step is in the list below. A new kind doesn't compile until it has a place here.
+priv fn kind_at(work: hemolith.schema.Work) -> u64 {
+    match work {
+        .LosesData => 0,
+        .BuildIndex { .. } => 1,
+        .BuildText { .. } => 2,
+        .CheckRows { .. } => 3,
+        .BuildUnique { .. } => 4,
+        .NeedsNoRows => 5,
+        .Rewrite { .. } => 6,
+    }
+}
+
+test "each kind of step has a number of its own in the log, and comes back as it was" {
+    let kinds: Vec<hemolith.schema.Work> = [
+        .LosesData, .BuildIndex { index: 1 }, .BuildText { index: 300 }, .CheckRows { why: .Choice { slot: 7, choice: 300 } }, .BuildUnique { index: 4_000_000_000 }, .NeedsNoRows,
+        .Rewrite { from: 7, to: 65_535, choices: [hemolith.schema.ChoiceMove { from: 0, to: 2 }] },
+    ]
+    assert [kind_at(work) for work in kinds] == [i for i in 0..kinds.len()]
+    let steps = [hemolith.schema.Step { change: i, table: 9, work: kinds[i].clone() } for i in 0..kinds.len()]
+    let record: Vec<u8> = []
+    push_structure(mut record, 5, [1, 2, 3], steps)
+    let at: u64 = 1
+    assert next_number(record, mut at, std.u64.MAX)? == 5 && next_long(record, mut at)? == [1, 2, 3]
+    assert next_steps(record, mut at)? == steps && at == record.len()
+    // These are in logs that are already there, so they can never change.
+    let numbers: Vec<u8> = []
+    for step in steps {
+        let alone: Vec<u8> = []
+        push_structure(mut alone, 5, [], [step.clone()])
+        // After the record's own number and the structure, there's how many steps there are, and then the change and the table.
+        let at: u64 = 1
+        for _ in 0u64..5 { let _ = next_number(alone, mut at, std.u64.MAX)? }
+        numbers.push(alone[at])
+    }
+    assert numbers == [0u8, 1, 7, 6, 3, 4, 5]
+}
+
 test "log: a damaged record never makes it trap, wherever the damage is" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let records: Vec<Vec<u8>> = []
         // Opening it clears the log once it's done, so what `create` left has to be read first.
@@ -149,7 +187,7 @@ priv fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sy
 @derive(Copy, Eq, Show)
 priv enum Before { JustMade, OnlyInTheLog, OnlyInTheData, InBoth }
 
-priv fn live_before(before: Before) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn live_before(before: Before) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     create("/db", small())?
     if before == .JustMade { return }
     let db = open("/db", small())?
@@ -169,7 +207,7 @@ priv fn live_before(before: Before) needs { std.sys.Fs, std.sys.Clock, std.sys.R
     }
 }
 
-priv fn what_it_has() -> Vec<(u64, u64, u64)> needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.pages.Error } {
+priv fn what_it_has() -> Vec<(u64, u64, u64)> needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.pages.Error } {
     let db = open("/db", small())?
     defer db.close()
     check_database(db)?
@@ -183,7 +221,7 @@ priv fn what_it_has() -> Vec<(u64, u64, u64)> needs { std.sys.Fs, std.sys.Random
 test "log: when a log file is wiped, opening says so or nothing is missing" {
     let (refused_ones, whole_ones) = (0u64, 0u64)
     for before in [Before.JustMade, .OnlyInTheLog, .OnlyInTheData, .InBoth] {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             live_before(before)?
             let good = [whole_file("/db/$name")? for name in ["data", "log0", "log1"]]
             let all = what_it_has()?

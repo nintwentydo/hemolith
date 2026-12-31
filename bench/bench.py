@@ -43,8 +43,9 @@ PRESETS = {
 }
 # What the others do when there are figures from before: a read, a write and a question about friends, spread over the run.
 A_FEW = ["order_by_id", "insert_order", "friends_of_friends"]
-# Two equal runs were up to this far apart, so less than that means nothing. The first results say how that was measured.
+# Two figures that are closer than this say nothing. It's a rule of thumb, and the page says where it comes from.
 MEANS_NOTHING = {"reads": 0.20, "writes": 0.50}
+MOST_FAILED = 0.001  # if more of its requests failed than that, a figure is void
 # If any of these isn't the same before and now, no two figures can be compared.
 SAME = {"size": "size of the data", "data": "data", "questions": "questions", "limit": "time limit for a request", "server_cores": "server cores", "client_cores": "client cores"}
 LONGEST_TURN = 290  # seconds. The timing lock may be held for five minutes at most
@@ -75,7 +76,8 @@ class Trouble(Exception):
 STARTED = {}  # every program we started, with a handle that stays its own, and the name of the container it asked Docker for
 RUN = os.urandom(8).hex()  # what our containers are labelled with. Our process number won't do, because Linux gives those out again
 MINE = {}  # the working folders that this run made, each with a handle that stays its own, also if somebody puts another folder in its place
-TOLD = []  # the signals that told us to stop
+STOPS = signal.SIGTERM, signal.SIGINT, signal.SIGHUP
+TOLD = []  # the ones that told us to stop
 BUSY = []  # while this has something in it, stopping has to wait: a program is being started and we don't know which yet, or results are being saved
 
 
@@ -421,7 +423,7 @@ class Bench:
             self.run["wanted"][db["name"]] = [w for w in asked if w not in (db.get("cannot") or {}) and (not few or w in A_FEW)]
             if not self.run["wanted"][db["name"]]:
                 raise SystemExit(f"NOT STARTED: {db['label']} can't do any of that, so there's nothing to time")
-            self.run["databases"][db["name"]] = {k: db.get(k) for k in ("label", "notes", "cannot", "embedded")} | {
+            self.run["databases"][db["name"]] = {k: db.get(k) for k in ("label", "notes", "cannot", "embedded", "asked", "isolation")} | {
                 "image": db.get("image") or capture(image).strip(), "settings_files": folder_id(os.path.join(self.tools, "settings", db["name"]))}  # SQLite is in the tools image
         if OURS in chosen:
             self.run["program"] = self.build_server()
@@ -696,9 +698,9 @@ class Bench:
         self.run["results"] += found
 
     def balance(self, db, data, ledger):
-        """After writing: do the counts and sums match what the client was told, and can every row be read back?"""
+        """After writing: do the counts, the sums, each product's stock and each new line match what the client was told, and can a sample be read back?"""
         quick = self.args.size == "large"  # adding up every loaded row again would take too long there, so only count those and add up the new ones
-        got = self.ask(db, "changes" if quick else "totals", data=data, cores=self.args.work_cores)
+        got = {k: v for what in ("changes" if quick else "totals", "rows") for k, v in self.ask(db, what, data=data, cores=self.args.work_cores).items()}
         want = json.loads(capture(["taskset", "-c", self.args.work_cores, "python3", os.path.join(self.tools, "oracle.py"), "after", "--csv", self.csv, "--pool", self.pool, "--ledger", ledger,
                                    *(["--changes"] if quick else [])], seconds=MOST_SECONDS[self.size]))
         back = self.ask(db, "readback", "-ledger", ledger, data=data)
@@ -771,12 +773,28 @@ def still_climbing(settling):
     return bool(before) and (best(last, "cpu_us") < 0.95 * best(before, "cpu_us") or best(last, "reads") < min(0.95 * best(before, "reads"), best(before, "reads") - 0.05))
 
 
+def failures(m):
+    """How many requests failed while it was timed, and while it warmed up. And their share of all, in the worse of the two."""
+    warm = m.get("warming") or {"errors": 0, "timeouts": 0, "requests": 0}  # older results only have it in the client's output
+    timed, before = (max(x["errors"], x["timeouts"]) for x in (m, warm))
+    answered = sum(r["requests"] for r in m["repeats"] + (m.get("thrown_away") or []))
+    return timed, before, max(n / max(1, n + good) for n, good in ((timed, answered), (before, warm["requests"])))
+
+
 def why_void(m, balance):
     """Why nobody may use a figure. A mistake in our own client can do any of these too."""
     silent = sum(r["requests"] == 0 for r in m["repeats"] + (m.get("thrown_away") or []))
     out = [f"{m['wrong']} wrong answers"] if m["wrong"] else []
+    out += [f"{wrong} wrong answers while it warmed up"] if (wrong := (m.get("warming") or {}).get("wrong")) else []
+    timed, before, share = failures(m)
+    out += [f"{timed} requests failed, and {before} while it warmed up, which is more than one in a thousand"] if share > MOST_FAILED else []
     if balance:
-        out += [f"counts are off by {balance['off_by']}"] if balance["off_by"] else []
+        off = dict(balance["off_by"])
+        out += ["some new order line isn't what was ordered"] if off.pop("line_marks", 0) else []  # that number says nothing by itself
+        stock = [k.removeprefix("stock of ") for k in off if k.startswith("stock of ")]
+        out += [f"{len(stock)} products have the wrong stock, such as number {stock[0]}"] if stock else []
+        off = {k: n for k, n in off.items() if not k.startswith("stock of ")}
+        out += [f"counts are off by {off}"] if off else []
         out += [f"{balance['wrong_rows']} rows were wrong when they were read back"] if balance["wrong_rows"] else []
         out += [f"nobody knows what became of {balance['unknown']} writes"] if balance["unknown"] else []
     out += ["it ran out of orders to delete before one whole repeat"] if not m["repeats"] else []
@@ -789,8 +807,11 @@ def notes_on(m):
         return []
     most = lambda *keys: max(sum(r.get(k) or 0 for k in keys) for r in m["repeats"])
     settled, out = m.get("settling") or [], []
-    if m["errors"] or m["timeouts"]:
-        out.append(f"{max(m['errors'], m['timeouts'])} requests failed, and {m['timeouts']} of them had no answer in time")
+    timed, before, _ = failures(m)
+    if timed:
+        out.append(f"{timed} requests failed, and {m['timeouts']} of them had no answer in time")
+    if before:
+        out.append(f"{before} requests failed while it warmed up")
     # Its cores can also be full of other programs' work. SQLite's own work is in the client's figure
     if m["client_cores_allowed"] and max(most("client_cores"), most("client_cores_busy")) > 0.8 * m["client_cores_allowed"] and m["database"] != "sqlite":
         out.append("the client's cores were full, so it may have been the limit")
@@ -814,13 +835,13 @@ def notes_on(m):
     return out
 
 
-def waiting(m):
-    """The longest wait in a measurement, and the stretches of a second or more in which nobody got an answer. One slow client waits that long every
-    time, so for one it has to be ten times the usual."""
+def writing(m):
+    """How many orders there were when a write's timing began, its longest wait, and the stretches of a second or more in which nobody got an answer. One slow
+    client waits that long every time, so for one it has to be ten times the usual."""
     if m is None or m["void"]:
-        return "–", "–"
+        return "–", "–", "–"
     long, measured = [s["seconds"] for s in m.get("stops") or [] if m["clients"] > 1 or s["seconds"] * 1e6 >= 10 * m["p50_us"]], sum(r["seconds"] for r in m["repeats"])
-    return f"{m['slowest_us'] / 1e6:.2f} s", (f"{sum(long):.1f} s in {len(long)}, of {measured:.0f} s" if long else
+    return f"{m['orders']:,}" if "orders" in m else "nobody counted", duration(m["slowest_us"]), (f"{sum(long):.1f} s in {len(long)}, of {measured:.0f} s" if long else
                                              "nobody counted" if m.get("stops") is None and m["slowest_us"] >= 1e6 else f"none in {measured:.0f} s")
 
 
@@ -845,6 +866,10 @@ def earlier(path):
 
 def rate(v):
     return f"{v:,.0f}" if v >= 100 else f"{v:,.1f}"
+
+
+def duration(us):
+    return f"{us / 1e6:.2f} s" if us >= 1e6 else f"{us / 1000:.0f} ms" if us >= 1e4 else f"{us / 1000:.1f} ms"
 
 
 def clients(counts):
@@ -874,9 +899,14 @@ def cell(m):
     return "–" if m is None else "void" if m["void"] else rate(speed(m)) + ("~" if m["notes"] else "")
 
 
+def way(m):
+    """How a question was asked, if it has been asked in more than one way. The client says so beside the settings. Older results don't, so they never match newer ones."""
+    return (m.get("settings") or {}).get(m["workload"])
+
+
 def change(old, new, write_):
-    """How much faster or slower, and a word for it if that's more than chance."""
-    if not old or not new or old["void"] or new["void"] or not speed(old) or not speed(new):
+    """How much faster or slower, and a word for it if that's enough to say something. A request that failed may have been a quick one, so then nobody can say."""
+    if not old or not new or old["void"] or new["void"] or not speed(old) or not speed(new) or way(old) != way(new) or any(failures(old) + failures(new)):
         return "–", ""
     x, y = speed(old), speed(new)
     word = "" if max(x, y) / min(x, y) - 1 <= MEANS_NOTHING["writes" if write_ else "reads"] else "faster" if y > x else "SLOWER"
@@ -899,11 +929,16 @@ def missing(run, counts, wanted, when):
 
 
 def page(run, before=None):
-    """The page for a run, and whether every figure that was asked for is there and can be used, also in the earlier run."""
+    """The page for a run, and whether every figure that was asked for is there and can be used, also in the earlier run, and can be compared with it."""
     counts, dbs, writes, asked = run["clients"], run["databases"], run["writes"], list(dict.fromkeys(w for ws in run["wanted"].values() for w in ws))
     new, old = ({(m["database"], m["workload"], m["clients"]): m for m in r["results"]} for r in (run, before or {"results": []}))
     bad = missing(run, counts, run["wanted"], "") + (missing(before, counts, run["wanted"], "before: ") if before else [])
+    bad += dict.fromkeys(f"{db}: {w} can't be compared, because it was asked in another way. Before: {way(old[db, w, n]) or 'nobody kept a note'}. Now: {way(x) or 'nobody kept a note'}"
+                         for (db, w, n), x in new.items() if (db, w, n) in old and way(old[db, w, n]) != way(x))
     out = ["# Hemolith timed again" if before else "# How fast each database is", ""]
+    if before:
+        out += ["**This isn't a comparison of databases.** It shows what has changed between two runs of Hemolith. The others only did a few things now, and their older figures may "
+                "come from another day and other settings.", ""]
     if run["preset"] == "try":
         out += ["**This is a rehearsal, to see that everything works. Don't use its figures.**", ""]
     if not run["finished"]:
@@ -918,7 +953,7 @@ def page(run, before=None):
     if bad:
         out += ["**What went wrong or is missing:**", "", *(f"- {x}" for x in bad), ""]
     shown = [db for db in dict.fromkeys([OURS, *dbs, *(before["databases"] if before else ())]) if db in dbs or before and db in before["databases"]]
-    header, rows, changes = [""], [], {db: [] for db in shown}
+    header, rows, changes, unsure = [""], [], {db: [] for db in shown}, []
     for db in shown:
         label = (dbs.get(db) or before["databases"][db])["label"]
         header += [label, "ms"] if not before else [f"{label} before", "now", "change", ""] if db in dbs else [f"{label} before"]
@@ -934,6 +969,7 @@ def page(run, before=None):
                 by, word = change(o, x, w in writes)
                 rows[-1] += [cell(o), cell(x), by, word]
                 changes[db] += [(f"{db} {w} with {clients([n])} {by}", word)] if by != "–" else []
+                unsure += [f"{db} {w} with {clients([n])}"] if o and x and not o["void"] and not x["void"] and any(failures(o) + failures(x)) else []
     if before:
         theirs, mine = ((r["databases"].get(OURS) or {}) for r in (before, run))
         if other := [words for k, words in (("image", "base image"), ("settings_files", "settings or queries")) if theirs.get(k) != mine.get(k)] + (["options"] if before["options"] != run["options"] else []):
@@ -943,19 +979,31 @@ def page(run, before=None):
         if moved := [text for db in shown if db != OURS for text, word in changes[db] if word]:
             out += [f"**Careful: the machine or the client isn't as it was.** The other databases haven't changed, and there was {', '.join(moved)}.", ""]
         words = [word for _, word in changes.get(OURS, [])]
-        out += [f"Of {len(words)} speeds, {words.count('faster')} are faster and {words.count('SLOWER')} are slower by more than chance.", ""]
+        out += [f"Of {len(words)} speeds, {words.count('faster')} are faster and {words.count('SLOWER')} are slower by enough to say something. Under the table is how much that is.", ""]
+        if unsure:
+            out += [f"**Not compared, because requests failed before or now:** {', '.join(unsure)}.", ""]
     out += [f"Requests a second, with {clients(counts)}" + ("" if before else ", and the median time of one request") + ":", "", *table(header, rows)]
-    out += ["`~` means that there's something to know about the figure. The notes below say what." + (
-        " For the older figures, and why one of them is void, see the page of that run. A change has a word beside it only if it's more than two equal runs were apart: "
-        f"{100 * MEANS_NOTHING['reads']:.0f}% for reads and {100 * MEANS_NOTHING['writes']:.0f}% for writes." if before else ""), ""]
+    apart = [1 + MEANS_NOTHING[kind] for kind in ("reads", "writes")]
+    out += ["`~` means that there's something to know about the figure. The notes below say what." + (" For the older figures, and why one of them is void, see the page of that run." if before else ""), "",
+            f"**When two figures are too close to say anything:** if the faster one isn't at least {apart[0]:g} times the other for reads, or {apart[1]:g} times for writes. "
+            + (f"So only a change of more than that has a word beside it, and for a read, {100 / apart[0] - 100:.0f}% is enough. " if before else "") +
+            "That's a rule of thumb, and no proof. It comes from one pair of short, equal runs on 31 December 2026. They were up to 15% apart for `order_by_id`, and up to 47% for `insert_order`. "
+            "Nobody has tried the other workloads twice.", "",
+            "**What the times are:** what an app sees, with the client's own work in them.", "",
+            *(f"- {d['label']}: {d['asked']}. Isolation: {d['isolation']}." for d in dbs.values()), ""]
+    if routes := [w for w in asked if w.endswith("_route")]:
+        out += [f"**What isn't checked while timing:** for {' and '.join(f'`{w}`' for w in routes)}, only the length of each route and both its ends. Every step was checked before the timing.", ""]
+    if frozen := {db: n for db in dbs if (n := sum(len(m.get("thrown_away") or []) for m in run["results"] if m["database"] == db))}:
+        out += [f"**Thrown away and done again, because the whole machine stood still:** {', '.join(f'{n} of the repeats of {db}' for db, n in frozen.items())}.", ""]
     waits = []
     for w, db, n in itertools.product([w for w in asked if w in writes], dbs, counts):
         if w in run["wanted"][db]:
-            waits.append([f"{db} {w}, {n}", *(x for r in ([old, new] if before else [new]) for x in waiting(r.get((db, w, n))))])
+            waits.append([f"{db} {w}, {n}", *(x for r in ([old, new] if before else [new]) for x in writing(r.get((db, w, n))))])
     if waits:
-        out += ["**The longest waits for a write.** A stop is a second or more in which no client got an answer. With one client, it only counts if it's ten times the usual wait.", "",
-                *table(["", "slowest before", "stops before", "slowest now", "stops now"] if before else ["", "slowest", "stops"], waits)]
-    loads = [(f"{db}{when}", r["databases"][db]["load"]) for db in dbs for when, r in ((" before", before), (" now", run)) if r and (r["databases"].get(db) or {}).get("load")]
+        out += ["**The writes: how many orders there were when the timing began, and the longest waits.** Each database had already written for as long as it took to warm up, and a "
+                "faster one also writes more while it's timed. So the writes are drawn in the same way for all, but the IDs, times and statuses differ, and so does the number of orders. A stop is a second or more in which no client got an answer. With one client, it only counts if it's ten times the usual wait.", "",
+                *table(["", *(name + when for when in ((" before", " now") if before else ("",)) for name in ("orders", "slowest", "stops"))], waits)]
+    loads = [(f"{db}{when}", r["databases"][db]["load"]) for db in dbs for when, r in ((" before", before), (" now" if before else "", run)) if r and (r["databases"].get(db) or {}).get("load")]
     if loads:
         out += ["**Loading.** Other programs may have been busy, so this is only a rough guide.", "",
                 *table(["", "seconds", "MB on disk", "stops of a second or more", "seconds to start again"],
@@ -967,6 +1015,9 @@ def page(run, before=None):
         out += [f"- {d['label']}: `{w}` is left out, because {why}." for w, why in (d["cannot"] or {}).items()] + [f"- {d['label']}: {note}" for note in d["notes"] or []]
         if d.get("check") and d.get("flushes"):
             out.append(f"- {d['label']}, before its timings: every answer it gave was right, {d['check']['refused']} orders that must be refused were, and Linux saw {d['flushes']['flushes']} flushes for {d['flushes']['commits']} commits.")
+    if any(d.get("flushes") for d in dbs.values()):
+        out += ["", "**What the flushes show:** that a database doesn't skip saving. They don't show which flush belongs to which commit, so others could hide one that's missing. "
+                "This page doesn't show either that nothing is lost in a crash. For Hemolith, other tests in this repository try that."]
     said = {}
     for (db, w, n), m in new.items():
         for note in m["notes"] if not m["void"] else ():
@@ -982,7 +1033,7 @@ def options():
     p.add_argument("--wait", action="store_true", help="before the first timing, wait for a file called go in that folder. The machine only has to be quiet from then on")
     p.add_argument("--db", default="hemolith,postgres", help="also neo4j and sqlite")
     p.add_argument("--size", default="small", choices=list(MOST_SECONDS))
-    p.add_argument("--preset", default="again", choices=list(PRESETS), help="again takes about 45 minutes with --before. final measures for longer, and try is only a rehearsal")
+    p.add_argument("--preset", default="again", choices=list(PRESETS), help="again takes about 45 minutes with --before, and about 80 without. final measures for longer, and try is only a rehearsal")
     p.add_argument("--workloads", default="", help="only these, with commas between them")
     p.add_argument("--clients", default=[1, 8, 32], type=lambda text: sorted({int(n) for n in text.split(",")}))
     p.add_argument("--opt", action="append", default=[], help="NAME=VALUE for the client, or for a setting that the server starts with, such as log_mb=64")
@@ -1002,7 +1053,7 @@ def main(argv=None):
     args = options().parse_args(argv)
     args.out, began = os.path.realpath(args.out), time.time()
     os.environ["PORT_SHIFT"] = str(args.port_shift)  # for the client
-    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for number in STOPS:
         signal.signal(number, told_to_stop)
     try:
         os.mkdir(args.out)  # a new one, so there's nothing in it that another run made
@@ -1022,6 +1073,8 @@ def main(argv=None):
             delete(folder)
         with contextlib.suppress(OSError):  # only if there's nothing in it
             os.rmdir(args.out)
+        for number in STOPS:  # it's all cleared up. Python drops our way of taking these when it closes down, and then a second one would change how we end
+            signal.signal(number, signal.SIG_IGN)
     page_ = os.path.join(args.out, "page.md")
     if os.path.exists(page_):
         print("\n" + text_of(page_))

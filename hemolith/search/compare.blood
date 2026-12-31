@@ -117,7 +117,9 @@ priv fn or_zero(xs: [f32], at: u64) -> f64 { if at < xs.len() { xs[at].to_f64() 
 
 /// A vector to compare others with, with zeros added until its length is a multiple of 16.
 priv fn widened(numbers: [f32]) -> Vec<f64> {
-    let out = [x.to_f64() for x in numbers]
+    // All the room at once. Adding a zero to a full list would double it.
+    let out: Vec<f64> = Vec.with_capacity((numbers.len() + LANES - 1) / LANES * LANES)
+    for x in numbers { out.push(x.to_f64()) }
     while out.len() % LANES != 0 { out.push(0.0) }
     out
 }

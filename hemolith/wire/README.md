@@ -113,6 +113,7 @@ A field that's unknown, or there twice, is refused.
 | `json` | `{"a": [1, 2]}` | `{"json": {"a": [1, 2]}}` |
 | `id` | `"019b7e00-0000-7000-8000-000000000001"` | `{"id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `table_and_id` | `{"table":"Post","id":"019b7e00-0000-7000-8000-000000000001"}` | `{"table": "Post", "id": "019b7e00-0000-7000-8000-000000000001"}` |
+| `vector(3)` | `[0.1,-2.0,3e-5]` | `"[0.1, -2, 3e-5]"` |
 | `null` | `null` | `null` |
 
 **In a parameter:**
@@ -121,7 +122,8 @@ A field that's unknown, or there twice, is refused.
 - A number with a point or an exponent is a `decimal`, read exactly as it's written. If your JSON library only writes floats, send `{"decimal": "12.50"}`.
 - **`-0.0` loses its minus sign,** as a `decimal` and as a `float`. `{"json": -0.0}` keeps it.
 - **Dates and times have one form.** Write seconds even if they're 0, put a `T` between a date and a time, and give a time zone as `Z` or like `+11:00`. So `"09:30"` is refused, and `"09:30:00"` is right.
-- A list or any other object is refused. To send JSON, use `{"json": …}`.
+- **A vector goes as plain text, in quotes.** It's read as one where it meets a vector field: when it's saved, or in `distance`. Each number is read as a 64-bit float, and then rounded to a 32-bit one. Minus zero becomes zero, and so does a number that's too close to zero for 32 bits.
+- A list or any other object is refused. To send JSON, use `{"json": …}`. That's never a vector.
 - **JSON comes back exactly as you sent it, or it's refused.** It's refused if most programs would lose part of it: a name that's there twice in one object, or a number with more digits than an `int` or a `float` can keep. Put such a number in quotes.
 
 **In an answer:**
@@ -129,6 +131,7 @@ A field that's unknown, or there twice, is refused.
 - **Look at the column's type before you read a value.** An `int` past 9,007,199,254,740,991 either way comes as text, because many languages would round it. A `decimal` always comes as text.
 - A missing value is `null`, whatever the column's type.
 - `decimal(2)` means every value has 2 places. Plain `decimal` means each has as many as it needs.
+- `vector(3)` means every value is a list of 3 numbers. Each is the shortest decimal that gives its 32-bit float. **Read it as a 64-bit float first, and then round it to 32 bits.** Sending back what you got changes nothing.
 - Timestamps come in UTC. Times and timestamps go down to a microsecond, and leave out a fraction that's 0.
 - An `id` is always text. A `table_and_id` is always an object, for a reference that could be to several tables.
 - **`{"table":null,"id":"…"}` means that the row is in a table this login can't see.** The answer doesn't say which. This login can't send that reference back as a parameter, because a reference to several tables has to name its table.
@@ -463,7 +466,7 @@ These come from the server itself, from reading the request and from opening or 
 | 503 | `too_busy` | Too many requests are running, or this database has as many as one database may have. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
-| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. This request changed nothing. | fix it |
+| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. Or it's a kind of disk where the server doesn't make databases, and then the words say so. This request changed nothing. | fix it |
 | 503 | `ids_run_out` | The server has used every number it has for users and roles. | fix it |
 | 503 | `random_failed` | The server's machine gave no random numbers to make a password from. | fix it |
 | 503 | `no_users` | The server couldn't get at its users. That's a mistake in Hemolith. | fix it |

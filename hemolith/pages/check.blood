@@ -61,7 +61,7 @@ impl Show for Problem {
 /// all of it is right.
 ///
 /// Every page is read through `s`. To check what's on the disk and not what's in memory, use `Uncached`.
-pub fn check_saved<S: PageReader + std.Copy>(s: S, root: SavedRoot) -> Vec<Problem> needs { std.sys.Fs } {
+pub fn check_saved<S: PageReader + std.Copy>(s: S, layout: Layout, root: SavedRoot) -> Vec<Problem> needs { std.sys.Fs } {
     let k = Checker { seen: Bits.new(), problems: [] }
     k.names(s, root.names, root.number)
     let trees = std.mem.replace(mut k.seen, Bits.new())
@@ -69,7 +69,7 @@ pub fn check_saved<S: PageReader + std.Copy>(s: S, root: SavedRoot) -> Vec<Probl
     k.seen.add_all(trees)
     let none: Vec<Named> = []
     k.tree(s, .None, root.map, root.number, false, mut none)
-    match (try read_map(s, root)) {
+    match (try read_map(s, layout, root)) {
         .Err(e) => k.report(root.map.at.page, .None, .Unreadable { error: e }),
         .Ok(pair) => {
             let (listed, _) = pair

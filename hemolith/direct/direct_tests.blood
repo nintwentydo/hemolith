@@ -1,0 +1,86 @@
+/// These need a real disk, so they run in `/var/tmp`, because `/tmp` is often only memory. On a file system that
+/// can't read straight from the disk, they check that this says so.
+namespace hemolith.direct
+
+/// How much this thread has made the disk read. Linux doesn't count what it had in memory.
+priv fn from_disk() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for line in std.sys.Fs.read_text("/proc/thread-self/io")?.lines() { if line.starts_with("read_bytes: ") { return std.num.parse_u64(line[12..line.len()])? } }
+    0
+}
+
+/// Every byte says where it is.
+priv fn marked(len: u64) -> Vec<u8> { [((i / BLOCK * 31 + i) % 251).to_u8() for i in 0u64..len] }
+
+test "a file is read as it is, from any block and past its end" {
+    provide { std.sys.Host, std.os.Libc, Disk.Linux } {
+        let dir = std.test.TempDir.new_in("/var/tmp", "hemolith-direct-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/file"
+        let want = marked(5 * BLOCK + 700)
+        std.sys.Fs.write(path, want)?
+        for (at, len) in [(0u64, BLOCK), (0, 2 * BLOCK), (BLOCK, BLOCK), (3 * BLOCK, 2 * BLOCK), (4 * BLOCK, 8 * BLOCK), (5 * BLOCK, BLOCK), (6 * BLOCK, BLOCK), (900 * BLOCK, BLOCK)] {
+            match (try Disk.read(path, at, len)) {
+                .Ok(b) => assert b == want.slice(std.num.min(at, want.len()), std.num.min(at + len, want.len())),
+                .Err(e) => assert e.kind == .Invalid && Disk.about(dir.path(), "file")?.reads_directly != .Some(true),
+            }
+        }
+    }
+}
+
+/// Without Linux's flag for it, everything else here would still pass.
+test "each read goes to the disk, also when Linux has it in memory" {
+    provide { std.sys.Host, std.os.Libc, Disk.Linux } {
+        let dir = std.test.TempDir.new_in("/var/tmp", "hemolith-direct-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/file", marked(4 * BLOCK))?
+        if Disk.about(dir.path(), "file")?.reads_directly != .Some(true) { return }
+        let _ = Disk.read("${dir.path()}/file", 0, 4 * BLOCK)?
+        for _ in 0..3 {
+            let before = from_disk()?
+            let _ = std.sys.Fs.read("${dir.path()}/file")?
+            let between = from_disk()?
+            let _ = Disk.read("${dir.path()}/file", 0, 4 * BLOCK)?
+            assert between == before && from_disk()? == between + 4 * BLOCK
+        }
+    }
+}
+
+priv fn refusal(path: str, at: u64, len: u64) -> Option<std.sys.IoKind> needs { Disk } { match (try Disk.read(path, at, len)) { .Ok(_) => .None, .Err(e) => .Some(e.kind) } }
+
+test "what can't be read says why" {
+    provide { std.sys.Host, std.os.Libc, Disk.Linux } {
+        let dir = std.test.TempDir.new_in("/var/tmp", "hemolith-direct-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/file", marked(2 * BLOCK))?
+        assert refusal("${dir.path()}/none", 0, BLOCK) == .Some(.NotFound)
+        for at in [std.u64.MAX, std.u64.MAX - BLOCK + 1, 1u64 << 63, (1u64 << 48) + BLOCK] { assert refusal("${dir.path()}/file", at, BLOCK) == .Some(.Invalid) }
+        assert refusal("${dir.path()}/file", 0, std.u64.MAX) == .Some(.Invalid)
+        assert (try Disk.about("${dir.path()}/none", "file")).is_err()
+    }
+}
+
+test "the kinds of file system that we know have their names, and others have their number" {
+    assert name_of(0xEF53) == "ext4" && name_of(0x5846_5342) == "xfs" && name_of(0x9123_683E) == "btrfs" && name_of(0x2FC1_2FC1) == "zfs"
+    assert name_of(0x9FA0) == "0x9fa0" && name_of(0) == "0x0"
+    provide { std.os.Libc, Disk.Linux } { assert Disk.about("/proc", "version")?.kind == 0x9FA0 && Disk.about("/proc", "version")?.reads_directly != .Some(true) }
+}
+
+test "since 6.1, Linux says whether ext4 and XFS can do it" {
+    provide { std.sys.Host, std.os.Libc, Disk.Linux } {
+        let version = std.sys.Fs.read_text("/proc/sys/kernel/osrelease")?.split(".")
+        let (major, minor) = (std.num.parse_u64(version[0])?, std.num.parse_u64(version[1])?)
+        let dir = std.test.TempDir.new_in("/var/tmp", "hemolith-direct-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/file", marked(BLOCK))?
+        let a = Disk.about(dir.path(), "file")?
+        if (a.kind == EXT4 || a.kind == XFS) && (major > 6 || (major == 6 && minor >= 1)) { assert a.reads_directly.is_some() }
+    }
+}
+
+test "a disk that keeps nothing back is read the ordinary way" {
+    provide { std.sys.MemFs, Disk.Plain } {
+        std.sys.Fs.write("/file", marked(BLOCK + 10))?
+        assert Disk.read("/file", 0, BLOCK)? == marked(BLOCK) && Disk.read("/file", BLOCK, BLOCK)?.len() == 10 && Disk.read("/file", 5 * BLOCK, BLOCK)?.is_empty()
+        assert Disk.about("/", "file")? == About { kind: EXT4, reads_directly: .Some(true) }
+    }
+}

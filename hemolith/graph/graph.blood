@@ -65,6 +65,8 @@ pub struct Walk {
 
     priv plan: Plan,
     priv stage: Stage,
+    /// Whether [[Walk.answer]] has something to say.
+    priv has_answer: bool,
     priv failed: Option<Stop>,
 
     priv paths: Paths,
@@ -150,6 +152,7 @@ priv fn new_walk(ask: Ask, move starts: Pin, move ends: Pin, limits: Limits) -> 
         next_anchor: 0,
         plan: Plan { anchor: 0, way: .Out, from_end, both_ways: false, others: 0, other: 0, home: false },
         stage: if empty { .Finished } else { .New },
+        has_answer: false,
         failed: .None,
         paths: new_paths(steps),
         exact: new_exact(steps),
@@ -193,12 +196,13 @@ pub fn Walk.next(mut w: Walk) -> bool needs { Links } fails { Error } {
         },
     }
     if !found { w.stage = .Finished }
+    w.has_answer = found
     found
 }
 
 /// The answer that the last [[Walk.next]] found, or `.None` if it didn't find one.
 pub fn Walk.answer(w: Walk) -> Option<Answer> {
-    if w.stage != .Open { return .None }
+    if w.stage != .Open || !w.has_answer { return .None }
     let found = w.kit.found
     let (start, end) = if w.from_end { (found.far, found.near) } else { (found.near, found.far) }
     let links = route_links(w.kit.route)
@@ -215,19 +219,7 @@ pub fn Walk.left(w: Walk) -> Limits {
 }
 
 priv fn Walk.find_next(mut w: Walk) -> bool needs { Links } fails { Stop } {
-    if w.stage == .New {
-        w.plan.both_ways = Links.both_ways()
-        w.plan.way = if w.from_end { .In } else { .Out }
-        if Links.highest_row() is .Some(highest) { w.tell_highest(highest) }
-        w.stage = .Between
-    }
-    while w.stage != .Finished {
-        if w.stage == .Between {
-            if !w.pick_anchor()? { return false }
-            w.make_plan()?
-            w.open()?
-            w.stage = .Open
-        }
+    while w.set_out()? {
         let found = match w.ask {
             .Paths { .. } => {
                 if w.far.any {
@@ -241,6 +233,78 @@ priv fn Walk.find_next(mut w: Walk) -> bool needs { Links } fails { Stop } {
             .Cheapest => next_best(mut w.costs, mut w.kit, w.plan, w.far)?,
         }
         if found { return true }
+        w.stage = .Between
+    }
+    false
+}
+
+/// Moves to the next anchor, if this one has no more answers. Returns false after the last one.
+@inline
+priv fn Walk.set_out(mut w: Walk) -> bool needs { Links } fails { Stop } {
+    if w.stage == .Open { return true }
+    if w.stage == .New {
+        w.plan.both_ways = Links.both_ways()
+        w.plan.way = if w.from_end { .In } else { .Out }
+        if Links.highest_row() is .Some(highest) { w.tell_highest(highest) }
+        w.stage = .Between
+    }
+    if w.stage == .Finished || !w.pick_anchor()? { return false }
+    w.make_plan()?
+    w.open()?
+    w.stage = .Open
+    true
+}
+
+/// Where some answers start and end, and how many steps each takes. The three lists have the same length.
+pub struct EndPoints {
+    pub starts: Vec<u64>,
+    pub ends: Vec<u64>,
+    pub hops: Vec<u64>,
+}
+
+pub fn EndPoints.new() -> EndPoints { EndPoints { starts: [], ends: [], hops: [] } }
+
+/// Finds more answers in the order [[Walk.next]] gives them, but only says where they start and end. That's far quicker when a lot of routes
+/// differ only in their last step. It adds between one and `most` of them, or returns false when there are no more.
+///
+/// It leaves out what an answer costs, and [[Walk.answer]] has nothing to say afterwards. Room for the answers isn't counted.
+pub fn Walk.next_ends(mut w: Walk, most: u64, mut into: EndPoints) -> bool needs { Links } fails { Error } {
+    if w.failed is .Some(stop) { fail error_from(stop, w.kit.source_error) }
+    let found = try { w.find_ends(std.num.max(most, 1), mut into)? } catch {
+        stop => {
+            w.failed = .Some(stop)
+            w.stage = .Finished
+            // It can stop part way through a list of ends.
+            into.starts.truncate(into.hops.len())
+            into.ends.truncate(into.hops.len())
+            fail error_from(stop, w.kit.source_error)
+        },
+    }
+    if !found { w.stage = .Finished }
+    w.has_answer = false
+    found
+}
+
+priv fn Walk.find_ends(mut w: Walk, most: u64, mut into: EndPoints) -> bool needs { Links } fails { Stop } {
+    if !(w.ask is .Paths { .. }) || !w.far.any {
+        if !w.find_next()? { return false }
+        let found = w.kit.found
+        into.starts.push(if w.from_end { found.far } else { found.near })
+        into.ends.push(if w.from_end { found.near } else { found.far })
+        into.hops.push(found.hops)
+        return true
+    }
+    while w.set_out()? {
+        let count = if w.from_end {
+            next_last_steps(mut w.paths, mut w.kit, w.plan, most, mut into.starts)?
+        } else {
+            next_last_steps(mut w.paths, mut w.kit, w.plan, most, mut into.ends)?
+        }
+        if count > 0 {
+            for _ in 0..count { if w.from_end { into.ends.push(w.plan.anchor) } else { into.starts.push(w.plan.anchor) } }
+            for _ in 0..count { into.hops.push(w.paths.steps) }
+            return true
+        }
         w.stage = .Between
     }
     false

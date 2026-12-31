@@ -6,7 +6,7 @@ namespace hemolith.tables
 priv const ROWS_TO_WALK: u64 = 1100
 
 test "batches: any guess about how many are looked at gives the same entries, wherever the caller stops" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -33,7 +33,7 @@ test "batches: any guess about how many are looked at gives the same entries, wh
                     for i in 1u64..=100 { let _ = put_row(m.schema(), "P", 5000 + i, [])?; all.push(ROWS_TO_WALK + i) }
                     let gone: Vec<u64> = [i for i in all if i % 10 == 0 && i <= ROWS_TO_WALK]
                     let cleared: Vec<hemolith.run.RowAt> = []
-                    let _ = hemolith.run.Changes.delete(t, gone, 1000, hemolith.run.Cutoff {}, mut cleared)?
+                    let _ = hemolith.run.Changes.delete(t, gone, 1000, hemolith.run.Cutoff {}, mut cleared, mut [])?
                     all.retain { i => i % 10 != 0 || i > ROWS_TO_WALK }
                 }
             let here = stand_at(m)
@@ -67,7 +67,7 @@ test "batches: any guess about how many are looked at gives the same entries, wh
 }
 
 test "batches: a batch says there's more only when there is, saved or not" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for n in [1u64, 2, 3, 64, 65, 320, 321] {
             let o = small()
             create("/db$n", o)?

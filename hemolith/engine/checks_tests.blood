@@ -1,0 +1,199 @@
+/// A check of a server's own files. What matters is that it never says that all is well when an answer could be wrong.
+namespace hemolith.engine
+
+/// What the files of the only database have in them, by way of an export.
+priv fn rows_of(e: Engine, to: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let _ = e.export_database("shop", to)?
+    let all = [(f.0[to.len()..].clone(), f.1.clone()) for f in files_under(to)? if f.0.contains("/rows/")]
+    std.sys.Fs.remove_tree(to)?
+    all
+}
+
+priv fn has_any(block: [u8]) -> bool {
+    for b in block { if b != 0 { return true } }
+    false
+}
+
+priv fn a_shop() -> str {
+    let text = "create table P (name text, note text optional, unique (name)); create table L (a references P, b references P, from a to b);"
+    for i in 0u64..60 { text.push(" insert into P set name = 'n$i', note = '${"x".repeat(i * 40)}';") }
+    for i in 0u64..40 { text.push(" insert into L set a = one(P where name = 'n$i'), b = one(P where name = 'n${i + 7}');") }
+    text
+}
+
+/// How the damage was noticed, for one changed byte at a time.
+@derive(Copy)
+priv struct Noticed { refused: u64 = 0, found: u64 = 0, same: u64 = 0, in_pages: u64 = 0 }
+
+/// Changes a byte in a server's files, one at a time, and fails if that made a difference that nobody noticed. With `is_moved`, all that's in
+/// the logs has been moved to the data files first.
+priv fn change_bytes(is_moved: bool) -> Noticed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.tables.Error, std.sys.IoError } {
+    let before = {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("shop")?
+        let made = a_shop()
+        for each in made.split(";") { if !each.trim().is_empty() { tell_it(e, "shop", each)? } }
+        if is_moved { let _ = e.check_databases(.None)? }
+        rows_of(e, "/before")?
+    }
+    assert before.len() == 2
+    let files = files_under("/server")?
+    let all = Noticed {}
+    let n: u64 = 0
+    for (path, bytes) in files {
+        // One byte in each block that's in use, but not in more than 40 of them.
+        let used = [at for at in 0..bytes.len() / 4_096 if has_any(bytes[at * 4_096..(at + 1) * 4_096])]
+        for i in 0..std.num.min(used.len(), 40) {
+            n += 1
+            let changed = bytes.clone()
+            let at = used[i * used.len() / std.num.min(used.len(), 40)] * 4_096 + n * 1_217 % 4_096
+            changed[at] ^= 1 << (n % 8).to_u8()
+            std.sys.Fs.remove_tree("/server")?
+            for f in files { std.sys.Fs.make_dir_all(parent_of(f.0))?; if f.0 == path { std.sys.Fs.write(f.0, changed)? } else { std.sys.Fs.write(f.0, f.1)? } }
+            match move (try open("/server", small())) {
+                .Err(_) => all.refused += 1,
+                .Ok(e) => {
+                    defer e.close()
+                    let found = e.check_databases(.None)?
+                    assert found.len() == 2
+                    for p in found[1].problems { if p.starts_with("The data file: ") { all.in_pages += 1; break } }
+                    if !found[0].problems.is_empty() || !found[1].problems.is_empty() { all.found += 1 } else {
+                        all.same += 1
+                        if rows_of(e, "/after")? != before { let _ = dbg((path.clone(), at)); assert false }
+                    }
+                },
+            }
+        }
+    }
+    let _ = dbg((all.refused, all.found, all.same, all.in_pages))
+    all
+}
+
+test "check: a changed byte in a server's files is noticed, or it makes no difference" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let all = change_bytes(false)?
+        assert all.refused > 0 && all.found > 5
+    }
+}
+
+test "check: a changed byte in the data files is noticed, and the pages are looked at by themselves too" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let all = change_bytes(true)?
+        assert all.found > 5 && all.in_pages > 0
+    }
+}
+
+/// Changes a byte of a file that something else has open.
+priv fn write_in_place(path: str, at: u64, byte: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let done = try std.sys.Fs.write_at(fd, at, [byte])
+    std.sys.Fs.close_quiet(move fd)
+    let _ = done?
+}
+
+test "check: damage in the server's own file is found while the server has it open" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("shop")?
+        let path = "/server/users/data"
+        assert e.check_databases(.None)?[0].problems.is_empty()
+        let bytes = std.sys.Fs.read(path)?
+        let found: u64 = 0
+        for block in 0..bytes.len() / 4_096 {
+            if !has_any(bytes[block * 4_096..(block + 1) * 4_096]) { continue }
+            let at = block * 4_096 + 100
+            write_in_place(path, at, bytes[at] ^ 1)?
+            let all = e.check_databases(.None)?
+            if !all[0].problems.is_empty() { found += 1 }
+            assert all[1].problems.is_empty()
+            write_in_place(path, at, bytes[at])?
+        }
+        assert found > 0 && e.check_databases(.None)?[0].problems.is_empty()
+    }
+}
+
+/// Takes a whole tree out of a database, behind the back of everything above the store.
+priv fn lose_a_tree(folder: str, tree: u64) needs { std.sys.Fs, hemolith.direct.Disk } fails { hemolith.store.Error } {
+    let store = hemolith.store.open<hemolith.store.Error>(folder, small().database.store) { mut _w, _s, _r => }?
+    defer store.close()
+    let s = store.open_session()?
+    defer s.close()
+    let w = s.begin()?
+    let done = try w.drop_tree(s, tree)
+    if done is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish_without_log(s)?
+}
+
+test "check: it goes through the tables and their indexes too, and not only the pages" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let e = new_server("/server")?
+            defer e.close()
+            e.create_database("shop")?
+            e.create_database("other")?
+            tell_it(e, "shop", "create table T (n int)")?
+            tell_it(e, "shop", "insert into T set n = 1")?
+            // This also moves everything from the log to the data file.
+            for c in e.check_databases(.None)? { assert c.problems.is_empty() }
+        }
+        // The tree that finds the rows of the first table by their ID goes, and every page is still sound.
+        lose_a_tree("/server/databases/1", 4 << 32 | 1)?
+        let e = open("/server", small())?
+        defer e.close()
+        let found = e.check_databases(.None)?
+        assert [(c.name.clone(), c.problems.is_empty()) for c in found] == [("", true), ("other", true), ("shop", false)]
+        assert found[2].problems[0].contains("In T, row 1")
+        assert e.check_databases(.Some("other"))?.len() == 1 && e.check_databases(.Some("shop"))?[0].problems.len() > 0
+        assert (try e.check_databases(.Some("shops"))) is .Err(.UnknownDatabase { .. })
+    }
+}
+
+/// A disk that can't read any more after some reads.
+priv layer StopsReading(count: std.sync.Atomic<u64>, after: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if count.fetch_add(1, .Relaxed) >= after { fail std.sys.io(.Other { code: 5 }, "read") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv fn check_until(e: Engine, count: std.sync.Atomic<u64>, after: u64) -> Vec<Checked> needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
+    // A direct read has to go through the same disk, or it would still work after this one stops.
+    provide { StopsReading(count, after), hemolith.direct.Disk.Plain } { e.check_databases(.None)? }
+}
+
+/// Checks a server that was only just opened, so that nothing is in memory yet. It says whether a read failed, and what the check found.
+priv fn check_once(after: u64) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error } {
+    let e = open("/server", small())?
+    defer e.close()
+    { let o = e.get_hold_of("shop")?; let_go(move o) }
+    let count = std.sync.Atomic.new(0u64)
+    let all: Vec<str> = []
+    for c in check_until(e, count, after)? { for p in c.problems { all.push(p.clone()) } }
+    (count.load(.Relaxed) > after, all)
+}
+
+test "check: files that can't be read any more are never called sound" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let e = new_server("/server")?
+            defer e.close()
+            e.create_database("shop")?
+            let made = a_shop()
+            for each in made.split(";") { if !each.trim().is_empty() { tell_it(e, "shop", each)? } }
+            for c in e.check_databases(.None)? { assert c.problems.is_empty() }
+        }
+        // How often it was one of the pages, and how often there was nothing on the list and it stopped instead.
+        let (by_page, by_stopping): (u64, u64) = (0, 0)
+        for after in 0u64..10_000 {
+            let (has_failed, found) = check_once(after)?
+            if found.is_empty() == has_failed { let _ = dbg((after, has_failed, found.clone())); assert false }
+            if !has_failed { break }
+            for p in found { if p.starts_with("It can't be read: ") { by_stopping += 1 } else { by_page += 1 } }
+        }
+        let _ = dbg((by_page, by_stopping))
+        assert by_page > 0 && by_stopping > 0
+    }
+}

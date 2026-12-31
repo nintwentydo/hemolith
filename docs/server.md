@@ -2,19 +2,17 @@
 
 One program, one folder. Everything the server keeps is in the folder you give it, and one program uses that folder at a time.
 
-> There's no release yet, and a newer version doesn't have to open an older one's files. It also has [known faults](differences.md#known-faults), so never keep your only copy of anything in Hemolith.
+> There's no release yet, and a newer version doesn't have to open an older one's files. [An export](#an-export) moves your data to it. It also has [known faults](differences.md#known-faults), so never keep your only copy of anything in Hemolith.
 
 ## The commands
 
 | Command | What it does |
 | --- | --- |
-| `hemolith setup FOLDER NAME` | Makes the folder if there isn't one, and an admin. Shows the password once. |
+| `hemolith setup FOLDER NAME` | Makes the folder if there isn't one, and an admin. Shows the password once. See [which disks](#which-disks) will do. |
 | `hemolith create-database FOLDER NAME` | Makes an empty database |
 | `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
 | `hemolith databases FOLDER` | Lists the databases, one on each line. If one can't be used, it says why and ends with 1 |
 | `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
-
-**Only give `setup` a new folder, or one that Hemolith made.** Anywhere else it can replace files of yours that are called `data.new`, `log0` or `log1`, in a folder called `users`. If the first setup was stopped partway, start again with a new folder.
 
 Stop the server before you run any of the others. While it's running, you can make, remove and list databases [over HTTP](users.md#every-action).
 
@@ -45,6 +43,7 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `work` | `1000000000` | The most work that one request can do. Each row, link or index entry it reads counts as one. |
 | `rows` | `10000000` | The most rows in one answer |
 | `log_mb` | `64 MB` | How big each database's log gets before the server clears it. At most 16384. See [below](#a-bigger-log). |
+| `allow_unproven_disk` | none | `1` makes databases on any file system. See [which disks](#which-disks). |
 | `host_name` | none | A name that the server can be reached by. You can give it more than once. See [other computers](#other-computers). |
 | `unprotected_address` | none | Another address to listen on, in place of `127.0.0.1`. See [other computers](#other-computers). |
 
@@ -58,6 +57,14 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 - **Time to start after a crash.** The server goes through the whole log of a database before it can be used.
 
 `hemolith/program/README.md` says what was measured.
+
+## Which disks
+
+**Use ext4 or XFS.** On those we tested what's left after a disk has failed to save something. On any other file system, such as btrfs or ZFS, Hemolith refuses to make a database. If the disk fails to save something there, a database could be lost the next time it's opened, and the server opens it again by itself. So keep backups.
+
+To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning.
+
+With Docker, keep the folder in a volume. What's outside one is usually on `overlayfs`, and that's refused too.
 
 ## Memory
 
@@ -114,22 +121,64 @@ The log never has a password, a value or the text of a query in it. If the log c
 
 ## After a crash
 
-**If the disk gave errors, [copy the folder](#backups) to another disk before you start the server again.** Keep your last good copy as well.
+**If the disk gave errors, [copy the folder](#a-copy-of-the-folder) to another disk before you start the server again.** Keep your last good copy as well.
 
 Then start the server. It finishes what was saved but not yet tidied up, and then it listens. If that takes a database more than 5 seconds, the server listens without it. Until that one is ready, requests to it get `database_unavailable`, so send them again in a moment.
 
-- **If you got a whole answer with `"complete":true`, the change is still there,** apart from what's in [known faults](differences.md#known-faults). The server only answers once the change is on the disk. An error [says what it means](changes.md#what-an-error-tells-you).
+- **If you got a whole answer with `"complete":true`, the change is still there,** apart from what's in [known faults](differences.md#known-faults) and, if you don't use ext4 or XFS, in [which disks](#which-disks). The server only answers once the change is on the disk. An error [says what it means](changes.md#what-an-error-tells-you).
 - A change that wasn't answered happened as a whole, or not at all. If it had a [`write_id`](changes.md#if-you-dont-hear-back), send it again to find out which.
 
 ## Backups
 
-**For now, the only backup is a copy of the folder, made while the server is stopped.** To try it, with `hemolith` on your `PATH`, make a folder with a database in it:
+**For now, stop the server before you make one.** There are two kinds:
+
+| | [An export](#an-export) | [A copy of the folder](#a-copy-of-the-folder) |
+| --- | --- | --- |
+| What you get | Plain files that anyone can read. Each database has its own, and so do the users. | Everything, the way Hemolith keeps it |
+| Which version can use it | The same one, or a newer one | Only one that uses the same files |
+| How to check it | One command compares every row | Start a server on it |
+| When to use it | For backups, and to move to a newer version | After a disk error |
+
+To try them, with `hemolith` on your `PATH`, make a folder in your home folder, with a database in it:
 
 ```sh
-cd "$(mktemp -d)" &&
+cd "$(mktemp -d -p ~)" &&
 PASSWORD=$(hemolith setup data ann) &&
 hemolith create-database data shipping
 ```
+
+### An export
+
+This writes the database to a new folder called `monday`. Then it loads that into a throwaway database and compares every row. The users and roles belong to the whole server, so they go in a file of their own:
+
+```sh
+hemolith export data shipping monday &&
+hemolith full-check monday &&
+hemolith export-users data monday-users.json
+```
+
+This makes a second server from them, as you would for a newer version:
+
+```sh
+hemolith load new shipping monday &&
+hemolith load-users new monday-users.json &&
+hemolith databases new
+```
+
+```text
+shipping
+```
+
+- **Export every database.** `hemolith databases data` lists them.
+- **If any of the commands fails, don't trust the backup.** It says what's wrong and ends with 1, so a script can tell.
+- **Keep the files as private as the server.** They have every row, and a hash of everybody's password.
+- **Keep them on another computer or disk, and check them there** with `hemolith quick-check monday`. It reads all of them, and finds any that are missing or damaged.
+- **Load every database first, under its old name, and then the users.** Users can't be added to a server that has some already.
+- **Don't send a change from before the export to the new server.** It can't tell whether the export has that change. With a [`write_id`](changes.md#if-you-dont-hear-back), it's refused with `write_id_too_old`, so [look first](changes.md#when-you-cant-ask). Without one, it can happen twice.
+
+[Exports](../hemolith/export/README.md) has what's in each file, what each check finds, and how to read an export in Python or Postgres.
+
+### A copy of the folder
 
 This copies the folder, waits until the copy is on its disk, and lists what's in it:
 
@@ -147,7 +196,7 @@ shipping
 - **If a database is on another disk, make sure that the disk is there.** Without it, the copy can have an older version of the database, or none.
 - **Don't leave out `sync`.** Until both have finished, a power cut can still take the copy. The `.` is the folder that the copy is in, so change it if you copy to somewhere else. If any of the commands fails, don't trust the copy.
 - **Read the whole list.** If a database can't be used, the list says why. The command still prints all of it, and then ends with 1, so a script can tell.
-- **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out.
+- **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out. Both servers would then use the same files.
 - **Copy to a name that isn't there yet.** If `copy` is there already, `cp` puts the new one inside it, and you'd be looking at the old one.
 - **Copy all of it, and put all of it back.** The list of databases and the users are in `users`, and the rows are in `databases`. An older `users` doesn't know the databases that were made after it.
 - **Check the copy by starting a server on it,** on another port. Ask each database for something that you changed just before the copy. `hemolith databases` only shows that the files open.

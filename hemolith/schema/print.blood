@@ -44,6 +44,18 @@ pub fn print(s: Schema) -> str fails { Error } {
             put_index_fields(mut out, s.tables[i], s.tables[i].indexes[j])
             out.push(";\n")
         }
+        for j in 0..s.tables[i].text_indexes.len() {
+            out.push("create text index ")
+            if s.tables[i].text_indexes[j].name is .Some(name) {
+                out.push(name)
+                out.push(" ")
+            }
+            out.push("on ")
+            out.push(s.tables[i].name)
+            out.push(" (")
+            put_field_name(mut out, s.tables[i], s.tables[i].text_indexes[j].field)
+            out.push(");\n")
+        }
     }
     out
 }
@@ -169,6 +181,8 @@ priv fn put_kind(mut out: str, s: Schema, kind: hemolith.value.FieldType) {
                 if s.table(targets[i]) is .Some(target) { out.push(target.name) }
             }
         },
+        // Cosine goes without saying.
+        .Vector { length, measure } => out.push(if measure is .Cosine { "vector($length)" } else { "vector($length, ${measure.name()})" }),
     }
 }
 
@@ -198,7 +212,7 @@ priv fn put_quoted(mut out: str, text: str) {
 /// A constant the way the query language writes one.
 priv fn put_constant(mut out: str, s: Schema, v: hemolith.value.Value) fails { Error } {
     match v {
-        .Missing | .Reference(_) => fail impossible("a default that can't be written"),
+        .Missing | .Reference(_) | .Vector(_) => fail impossible("a default that can't be written"),
         .Text(x) => put_quoted(mut out, x),
         .Json(x) => {
             out.push("json ")
@@ -293,6 +307,15 @@ priv fn index_text(t: Table, index: Index) -> str {
     out.push(t.name)
     out.push(" ")
     put_index_fields(mut out, t, index)
+    out
+}
+
+priv fn text_index_text(t: Table, slot: u16) -> str {
+    let out: str = "text index on "
+    out.push(t.name)
+    out.push(" (")
+    put_field_name(mut out, t, slot)
+    out.push(")")
     out
 }
 

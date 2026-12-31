@@ -67,6 +67,8 @@ priv shareable service Disk {
     fn unlock(number: u64)
     fn size(file: u64) -> u64
     fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64
+    /// What the disk has once it's written what was waiting for it.
+    fn read_directly(file: u64, at: u64, len: u64) -> Vec<u8>
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError }
     /// Only for cutting off zeros. What was flushed there stays in `safe`, so it would come back if the file got longer again and nobody wrote
     /// there. The store and the log only cut off zeros that they have just written.
@@ -90,7 +92,7 @@ priv shareable service Disk {
 priv fn scramble(n: u64) -> u64 { let d = Dice { state: n }; d.pick(1 << 40) }
 
 priv fn paste(mut v: Vec<u8>, at: u64, bytes: [u8]) {
-    if v.len() < at + bytes.len { v.append_move(Vec.filled<u8>(at + bytes.len - v.len(), 0)) }
+    if v.len() < at + bytes.len { v.resize_u8(at + bytes.len, 0) }
     v.copy_from_slice(at, bytes, 0, bytes.len)
 }
 
@@ -248,6 +250,19 @@ priv layer DiskState(): Disk {
         into.push_bytes(part.view_of())
         part.len()
     }
+    fn read_directly(file: u64, at: u64, len: u64) -> Vec<u8> {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            let size = d.files[file].now.len()
+            let (from, to) = (std.num.min(at, size), std.num.min(at.saturating_add(len), size))
+            let there = d.files[file].safe.slice(std.num.min(from, d.files[file].safe.len()), std.num.min(to, d.files[file].safe.len()))
+            there.resize_u8(to - from, 0)
+            for g in d.files[file].going {
+                let (first, end) = (std.num.max(g.at, from), std.num.min(g.at + g.bytes.len(), to))
+                if first < end { there.copy_from_slice(first - from, g.bytes.view_of(), first - g.at, end - first) }
+            }
+            there
+        }
+    }
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         // It isn't counted until it goes on, and only one can be held.
         let is_held = std.sync.Shared.with_mutex(disk) { mut d =>
@@ -327,6 +342,10 @@ priv fn open_number(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64
 priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Disk } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(Disk.open(path, how is .ReadWriteCreate | .ReadWriteCreateNew, how is .ReadWriteCreateNew)?) }
     fn exists(path: str) -> bool fails { std.sys.IoError } { Disk.find(path).is_some() }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let .Some(file) = Disk.find(path) else { fail std.sys.io(.NotFound, path) }
+        std.sys.Stat { kind: .File, len: Disk.size(file), modified: std.time.Timestamp { ns: 0 }, inode: file }
+    }
     fn remove(path: str) fails { std.sys.IoError } { Disk.change_folder(.Some(path.clone()), .None)? }
     fn rename(from: str, to: str) fails { std.sys.IoError } { Disk.change_folder(.Some(from.clone()), .Some(to.clone()))? }
     fn make_dir_all(_path: str) fails { std.sys.IoError } {}
@@ -339,6 +358,16 @@ priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Disk } {
     fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } { Disk.flush_folder()? }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } { Disk.unlock(open_number(fd)); let _ = std.os.into_raw(move fd) }
     ..
+}
+
+/// What a direct read gives. Linux writes what's waiting for that part of the file first. So this has what a power cut could still take,
+/// but nothing that a failed flush has lost.
+priv layer DiskItself: hemolith.direct.Disk needs { Disk } {
+    fn read(path: str, at: u64, len: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let .Some(file) = Disk.find(path) else { fail std.sys.io(.NotFound, path) }
+        Disk.read_directly(file, at, len)
+    }
+    fn about(_folder: str, _name: str) -> hemolith.direct.About fails { std.sys.IoError } { hemolith.direct.About { kind: hemolith.direct.EXT4, reads_directly: .Some(true) } }
 }
 
 /// Randomness that's the same each time for one seed, and different each time it's asked.
@@ -463,6 +492,9 @@ priv fn refusal_name(e: hemolith.run.ChangeError) -> str {
     }
 }
 
+/// How many tables the first request of a day makes.
+priv const DAY_TABLES: u64 = 4
+
 /// What a request does. The same day, request and rows always give the same thing. The first one makes the tables.
 priv fn work(schema: hemolith.schema.Schema, day: u64, i: u64) -> str needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
     let now = schema.clone()
@@ -473,14 +505,44 @@ priv fn work(schema: hemolith.schema.Schema, day: u64, i: u64) -> str needs { he
             new_table("Task", [text_field("title"), ref_field("owner", ["Person"], .Restrict), int_field("state")], [], .None),
             new_index("Task", ["state", "-title"]),
             new_table("Friends", [end_field("a", "Person", .Cascade), end_field("b", "Person", .Cascade), int_field("since")], [["a", "b"]], ends),
+            new_table("Badge", [ref_field("owner", ["Person"], .Restrict)], [], .None),
         ])?
         return "made the tables"
     }
+    if i % 9 == 5 { return badge_moves_on(now, i)? }
+    if i > 9 && i % 9 == 1 { return badge_left_behind(now, i)? }
     let d = Dice { state: day * 10_007 + i }
     let said = ""
     let detail = ""
     for step in 0..1 + d.pick(4) { do_step(mut now, mut d, i * 10 + step, mut said, mut detail)? }
     "$said|$detail"
+}
+
+/// Somebody new comes, and whoever came nine requests ago leaves while their badge still points at them. Before the request ends, the badge
+/// gets the new owner, or goes too. So the delete is fine, but only at the end.
+priv fn badge_moves_on(now: hemolith.schema.Schema, i: u64) -> str needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let new = ref_to(number_of_table(now, "Person"), 2000 + i)
+    let _ = put_row(now, "Person", 2000 + i, [("name", .Text("badge $i")), ("note", .Missing), ("boss", .Missing)])?
+    if i > 9 {
+        let badge = badge_of_last(now, i - 9)?
+        if i % 2 == 0 { change_it(now, "Badge", badge, [("owner", new.clone())])? } else { let _ = remove(now, "Badge", [badge], 1000)? }
+    }
+    if i % 2 == 1 { let _ = put_row(now, "Badge", 2000 + i, [("owner", new)])? }
+    if i > 9 { "a badge moved on" } else { "the first badge" }
+}
+
+/// The same, but nobody deals with the badge, so this is refused.
+priv fn badge_left_behind(now: hemolith.schema.Schema, i: u64) -> str needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let _ = badge_of_last(now, i - 5)?
+    "a badge was left behind"
+}
+
+/// Deletes the person who came with request `i`, and gives the number of the badge that still points at them. Whoever came with an even one
+/// got the badge from the person before them.
+priv fn badge_of_last(now: hemolith.schema.Schema, i: u64) -> u64 needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let badge = number_here(now, "Badge", 2000 + if i % 2 == 0 { i - 9 } else { i })?
+    let _ = remove(now, "Person", [number_here(now, "Person", 2000 + i)?], 1000)?
+    badge
 }
 
 priv fn reshape(mut now: hemolith.schema.Schema, changes: [hemolith.schema.Change]) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
@@ -607,11 +669,11 @@ priv struct Quiet { day: u64, heard: Vec<Heard>, pictures: Vec<str>, prints: Vec
 
 priv fn send_at(mut s: Session, day: u64, i: u64) -> Heard needs { std.sys.Fs, std.sys.Random } { provide { At(hour(i)) } { send(mut s, .Day { day, i }) } }
 
-priv fn make_it() needs { std.sys.Fs, std.sys.Random } fails { Error } { provide { At(MORNING) } { create("/db", small())? } }
+priv fn make_it() needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error } { provide { At(MORNING) } { create("/db", small())? } }
 
 priv fn quiet_day(day: u64) -> Quiet needs { std.sys.Fs } fails { Error, hemolith.pages.Error, hemolith.run.ReadError } {
     let q = Quiet { day, heard: [], pictures: [], prints: [], done: Done {}, empty: 0, used: 0 }
-    provide { DiskState, DiskFs, Drawn(day) } {
+    provide { DiskState, DiskFs, DiskItself, Drawn(day) } {
         make_it()?
         q.empty = Disk.used()
         Disk.set_trouble(Trouble {})
@@ -629,7 +691,7 @@ priv fn quiet_day(day: u64) -> Quiet needs { std.sys.Fs } fails { Error, hemolit
         q.used = Disk.used()
     }
     // Looking around costs the disk nothing, but it draws randomness and takes time, so it's a day of its own.
-    provide { DiskState, DiskFs, Drawn(day) } {
+    provide { DiskState, DiskFs, DiskItself, Drawn(day) } {
         make_it()?
         let db = open("/db", small())?
         defer db.close()
@@ -671,7 +733,7 @@ priv fn picture_now(mut s: Session) -> str needs { std.sys.Fs, std.sys.Random } 
 }
 
 /// Sends the day's requests until one fails. Gives what each one heard, the one that failed included.
-priv fn until_trouble(day: u64) -> Vec<Heard> needs { std.sys.Fs, std.sys.Random } fails { Wrong } {
+priv fn until_trouble(day: u64) -> Vec<Heard> needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Wrong } {
     let heard: Vec<Heard> = []
     let .Ok(db) = move (try open("/db", small())) else { return heard }
     defer db.close()
@@ -694,7 +756,7 @@ priv fn check_everything(mut s: Session) needs { std.sys.Fs } fails { Wrong } {
 }
 
 /// Opens the database after the trouble, and holds it to what the app heard. `mix` is for another power cut at the end.
-priv fn after_trouble(q: Quiet, heard: Vec<Heard>, mix: u64) needs { std.sys.Fs, std.sys.Random, Disk } fails { Wrong } {
+priv fn after_trouble(q: Quiet, heard: Vec<Heard>, mix: u64) needs { std.sys.Fs, std.sys.Random, Disk, hemolith.direct.Disk } fails { Wrong } {
     let last: Vec<(u64, u64, u64)> = []
     {
         let db = ok(try open("/db", small()))?
@@ -750,7 +812,7 @@ priv fn send_all_again(q: Quiet, replies: Vec<str>, mut s: Session, k: u64) need
 
 /// Runs the day until the trouble, cuts the power, and looks at what's left.
 priv fn one_cut(q: Quiet, t: Trouble, mix: u64) -> Option<Wrong> needs { std.sys.Fs } {
-    provide { DiskState, DiskFs, Drawn(q.day) } {
+    provide { DiskState, DiskFs, DiskItself, Drawn(q.day) } {
         try {
             ok(try make_it())?
             Disk.set_trouble(t)
@@ -787,7 +849,7 @@ priv fn Fate.add(mut a: Fate, b: Fate) { a = Fate { failed: a.failed + b.failed,
 /// trouble was a full disk, the third try has room.
 priv fn one_failure(q: Quiet, t: Trouble, mix: u64) -> Fate needs { std.sys.Fs } fails { Wrong } {
     let fate = Fate {}
-    provide { DiskState, DiskFs, Drawn(q.day) } {
+    provide { DiskState, DiskFs, DiskItself, Drawn(q.day) } {
         ok(try make_it())?
         Disk.set_trouble(t)
         let replies: Vec<str> = []
@@ -819,7 +881,7 @@ priv fn one_failure(q: Quiet, t: Trouble, mix: u64) -> Fate needs { std.sys.Fs }
 }
 
 /// Sends the day's requests, and notes every reply. True if it ended with a request that nobody knows about.
-priv fn send_through_trouble(q: Quiet, t: Trouble, mut replies: Vec<str>, mut fate: Fate) -> bool needs { std.sys.Fs, std.sys.Random, Disk } fails { Wrong } {
+priv fn send_through_trouble(q: Quiet, t: Trouble, mut replies: Vec<str>, mut fate: Fate) -> bool needs { std.sys.Fs, std.sys.Random, Disk, hemolith.direct.Disk } fails { Wrong } {
     let .Ok(db) = move (try open("/db", small())) else { return false }
     defer db.close()
     let s = ok(try db.open_session())?
@@ -870,8 +932,10 @@ test "power: the made-up day does enough" (seed: u64) {
         let yes = q.heard.count({ h => h is .Yes(_) })
         let no = q.heard.count({ h => h is .No(_) })
         let _ = dbg("day $seed: $yes done, $no refused, ${q.done.edges} writes and flushes, ${q.used} bytes")
-        assert yes + no == DAY_REQUESTS && yes > DAY_REQUESTS / 3 && no > 2
+        assert yes + no == DAY_REQUESTS && yes > DAY_REQUESTS / 3 && no > 5
         assert q.done.edges > DAY_REQUESTS * 2
+        assert q.heard.count({ h => if h is .Yes(said) { said == "a badge moved on" } else { false } }) == 3
+        assert q.heard.count({ h => if h is .No(said) { said.starts_with("no, delete_blocked") } else { false } }) >= 3
     }
 }
 
@@ -930,7 +994,7 @@ test "power: a full disk saves nothing" (seed: u64) {
 
 /// The request's write is over by then, and the moment has nothing of what it did.
 test "power: nothing can be read between a save that failed and its undo" {
-    provide { std.sys.MemFs, DiskState, DiskFs, At(MORNING), Drawn(1) } {
+    provide { std.sys.MemFs, DiskState, DiskFs, DiskItself, At(MORNING), Drawn(1) } {
         make_it()?
         let db = open("/db", small())?
         defer db.close()
@@ -969,18 +1033,20 @@ test "power: nothing can be read between a save that failed and its undo" {
 
 /// Nothing but asking the disk again can show that there's room now.
 test "power: a disk that was full works again once there's room, without opening it again" {
-    provide { std.sys.MemFs, DiskState, DiskFs, Drawn(1) } {
+    provide { std.sys.MemFs, DiskState, DiskFs, DiskItself, Drawn(1) } {
         make_it()?
         let db = open("/db", small())?
         defer db.close()
         let s = db.open_session()?
         defer s.close()
         Disk.set_trouble(Trouble { room: Disk.used() })
-        let full = send_at(mut s, 1, 0)
-        assert full is .Failed(_)
+        // The first few may still fit in what the files have already.
+        let next: u64 = 0
+        while next < DAY_REQUESTS && send_at(mut s, 1, next) is .Yes(_) { next += 1 }
+        assert next < DAY_REQUESTS && send_at(mut s, 1, next) is .Failed(_)
         Disk.set_trouble(Trouble {})
         s.tidy()?
-        assert send_at(mut s, 1, 0) is .Yes(_)
+        assert send_at(mut s, 1, next) is .Yes(_)
     }
 }
 
@@ -1174,7 +1240,7 @@ priv fn what_is_there(db: Database) -> (str, u64, Vec<str>) needs { std.sys.Fs, 
 
 /// Holds the first request's flush, sends the second, and then lets the flush work or fail.
 priv fn one_behind(what: Second, fails: bool, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
-    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+    provide { DiskState, DiskFs, DiskItself, At(MORNING), Drawn(mix) } {
         make_it()?
         let saw = std.sync.Atomic.new<u64>(0)
         let answered = std.sync.Atomic.new<u64>(0)
@@ -1210,7 +1276,7 @@ priv fn one_behind(what: Second, fails: bool, mix: u64) needs { std.sys.Fs, std.
         check_database(db)?
         let (name, tables, writes) = what_is_there(db)?
         let has_first = writes[0] == "${Heard.Again("first")}"
-        if has_first != (name != "") || what == .OldStructure && has_first != (tables == 4) { fail wrong("the first request is partly there: $name, $tables tables, ${writes[0]}") }
+        if has_first != (name != "") || what == .OldStructure && has_first != (tables == DAY_TABLES + 1) { fail wrong("the first request is partly there: $name, $tables tables, ${writes[0]}") }
         if !fails && !has_first { fail wrong("the first request was told it was saved, and it's gone") }
         let has_second = !writes[1].contains("new") || !writes[2].contains("new")
         if has_second && !has_first { fail wrong("the second request is there without the first: $writes") }
@@ -1236,7 +1302,7 @@ priv fn check_answers(db: Database, what: Second, fails: bool, first: Heard, sec
     if !is_right_answer(what, second) { fail wrong("the second request heard $second") }
     // Whoever was told about it has to be able to see it.
     let (name, tables, _) = what_is_there(db)?
-    if name == "" || what == .OldStructure && tables != 4 { fail wrong("a new request doesn't see what the first one did") }
+    if name == "" || what == .OldStructure && tables != DAY_TABLES + 1 { fail wrong("a new request doesn't see what the first one did") }
 }
 
 /// Whether this is what the second request should hear once the first one is safe.
@@ -1283,7 +1349,7 @@ priv fn wait_until(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
 
 /// How many pages a tidy-up writes before its first flush, with only [[some_people]] there.
 priv fn pages_to_tidy() -> u64 needs { std.sys.Fs } fails { Error, hemolith.run.ChangeError } {
-    provide { DiskState, DiskFs, At(MORNING), Drawn(0) } {
+    provide { DiskState, DiskFs, DiskItself, At(MORNING), Drawn(0) } {
         make_it()?
         let db = open("/db", small())?
         defer db.close()
@@ -1306,14 +1372,15 @@ priv fn check_length() needs { std.sys.Fs } fails { Wrong } {
     let data = std.sys.Fs.open("/db/data", .Read) catch { _ => fail wrong("the data file can't be opened") }
     defer std.sys.Fs.close_quiet(move data)
     let size = std.sys.Fs.size(data) catch { _ => fail wrong("the data file has no size") }
-    let slots = hemolith.pages.read_slots(data) catch { _ => fail wrong("the roots can't be read") }
+    let (_, layout) = hemolith.pages.read_header(data) catch { _ => fail wrong("the data file has no header") }
+    let slots = hemolith.pages.read_slots(data, layout) catch { _ => fail wrong("the roots can't be read") }
     let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail wrong("there's no root") }
     let .Valid { root } = slots[newest] else { fail wrong("the newest root isn't whole") }
     if root.pages * hemolith.pages.PAGE > size { fail wrong("the newest root counts ${root.pages} pages, and the file has ${size / hemolith.pages.PAGE}") }
 }
 
 /// Looks at the database after a tidy-up and a save. `heard` is what the save was told.
-priv fn after_both(heard: Heard) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+priv fn after_both(heard: Heard) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
     check_length()?
     let db = ok(try open("/db", small()))?
     defer db.close()
@@ -1328,7 +1395,7 @@ priv fn after_both(heard: Heard) needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
 /// A save flushes the data file, and a tidy-up writes its pages meanwhile. That flush fails, so the pages are lost. The tidy-up's own flush
 /// would look fine after that, because the disk only says once that it lost something.
 priv fn tidy_during_a_flush_that_fails(pages: u64, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
-    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+    provide { DiskState, DiskFs, DiskItself, At(MORNING), Drawn(mix) } {
         make_it()?
         let heard = Heard.TooOld
         {
@@ -1361,7 +1428,7 @@ priv fn tidy_during_a_flush_that_fails(pages: u64, mix: u64) needs { std.sys.Fs,
 /// A tidy-up flushes its pages, and a save makes the data file longer meanwhile. The flush says nothing about the new length, so the root
 /// can't count on it. The power goes at write or flush `at` after that. The first is the root, and the second makes it safe.
 priv fn save_during_a_tidy_up(at: u64, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
-    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+    provide { DiskState, DiskFs, DiskItself, At(MORNING), Drawn(mix) } {
         make_it()?
         let heard = Heard.TooOld
         {
@@ -1452,7 +1519,7 @@ priv fn one_of_the_crowd(db: Database, who: u64) -> Vec<Heard> needs { std.sys.F
 /// Everyone sends at once, with or without something going wrong. Gives how many requests nobody knew about.
 priv fn crowd(t: Option<Trouble>, mix: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
     let maybe: u64 = 0
-    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+    provide { DiskState, DiskFs, DiskItself, At(MORNING), Drawn(mix) } {
         make_it()?
         let heard: Vec<Vec<Heard>> = []
         {
@@ -1550,7 +1617,7 @@ test "power: everyone who waits for a turn gets the right answer" {
 }
 
 priv fn wait_for_a_turn(fails: bool, turn_ends_first: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, Wrong } {
-    provide { DiskState, DiskFs, At(MORNING), Drawn(1) } {
+    provide { DiskState, DiskFs, DiskItself, At(MORNING), Drawn(1) } {
         make_it()?
         let db = open("/db", small())?
         defer db.close()

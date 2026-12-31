@@ -204,7 +204,7 @@ test "a page with two neighbours swapped, or a branch that leads to a page with 
                 }
                 for i in 0u64..h.count {
                     let .Some(e) = entry_of(Plain { bytes: b }, h, i) else { std.test.fail_msg("not an entry"); return }
-                    for page in [0u32, 8] {
+                    for page in [0u32, FIRST_FREE.to_u32() - 1] {
                         let elsewhere = b.clone()
                         elsewhere.put_u32_le(e.val, page)
                         // In a leaf that's a value like any other.

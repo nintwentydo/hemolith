@@ -34,6 +34,10 @@ def cuts(words):
     return ("cuts.py", "--only", words, "--every", "20", "--at-once", "1")
 
 
+def exporting(words):
+    return ("blood", "test", "hemolith/export", "-k", words)
+
+
 def structure(words):
     return ("structure.py", "--only", words, "--rows", "20000", "--cuts", "24")
 
@@ -41,8 +45,14 @@ def structure(words):
 # Blood's own tests, for what can't be brought about from outside.
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
 TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
+FOLDERS = ("blood", "test", "hemolith/engine", "-k", "folders:")
+MAIN = "        let main = if is_there(\"$folder/${named_mark(d.id)}\")? || is_there(\"$folder/data\")? { \"data\" } else { \"data.new\" }\n"
 STARTING = ("blood", "test", "hemolith/engine", "-k", "starting again:")
 USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
+
+# How the store flushes the folders above a new database.
+STORE_NAMES = """        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up)) catch { e => if !(there && e.kind is .Denied | .Invalid | .NotPermitted) { fail disk_error(e) } }
+"""
 
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice. Several pieces of code go in tuples,
 # and so do their files if they aren't all in the same one.
@@ -77,18 +87,66 @@ MISTAKES = [
     ("the list can't be read while a database is being made", E + "list.blood",
      "if (len == 0) != (stage == .BeingMade) || len > MAX_NAME_BYTES", "if len == 0 || len > MAX_NAME_BYTES", cuts("making")),
     ("whatever is in the folder of a removed or unfinished database is deleted", E + "folders.blood",
-     "    let is_ours = is_as_listed(folder, d)?\n", "    let is_ours = true\n", ("old_list.py",)),
+     # It looks at the mark again before each file, so taking out only one of the two does no harm.
+     ("    let is_ours = is_as_listed(folder, d)?\n", "            if !is_as_listed(folder, d)? { return .Some(NOT_SURE) }\n"), ("    let is_ours = true\n", ""), ("old_list.py",)),
     ("a file or a link where a database's folder should be is followed or deleted", E + "folders.blood",
-     "    if there.kind != .Dir {", "    if false {", ("old_list.py", "--only", "not its own")),
+     "    if !is_folder(folder)? {", "    if false {", ("old_list.py", "--only", "not its own")),
     ("a file that someone put beside a database's own goes with it", E + "folders.blood",
-     "        for name in hemolith.store.FILES { if name != \"data.new\" || !has_had_name { delete_file(\"$folder/$name\")? } }\n", "        std.sys.Fs.remove_tree(folder) catch { why => fail disk_error(why) }\n        return .None\n", ("old_list.py", "--only", "not its own")),
-    ("someone's file goes because it has the name of one that the server uses", E + "folders.blood",
-     "if name != \"data.new\" || !has_had_name {", "if true {", ("old_list.py", "--only", "mixed up")),
+     MAIN, "        if true { std.sys.Fs.remove_tree(folder) catch { why => fail disk_error(why) }; return .None }\n" + MAIN, ("old_list.py", "--only", "not its own")),
+    ("someone's copy of a database's own data file goes with it", E + "folders.blood",
+     "            if name.starts_with(\"data\") && name != main { continue }\n", "", FOLDERS),
+    ("someone's file beside an unfinished database goes because of its name", E + "folders.blood",
+     "            if is_likely_own(", "            if !is_there(\"$folder/${named_mark(d.id)}\")? || is_likely_own(", FOLDERS),
+    ("someone's file goes because it's where a removed database had one", E + "folders.blood",
+     "            if is_likely_own(", "            if is_there(\"$folder/${named_mark(d.id)}\")? || is_likely_own(", FOLDERS),
+    ("any file called data.new counts as the server's", S + "open.blood",
+     "    hemolith.pages.has_id(b, ", "    name == \"data.new\" || hemolith.pages.has_id(b, ", FOLDERS),
+    ("any database's data file counts as this one's", "hemolith/pages/file.blood", " && b[16..32] == id }", " && std.bytes.load_u64_le(b, 0) == MAGIC }", FOLDERS),
+    ("any log counts as the server's", S + "open.blood",
+     "b.len >= 8 && std.bytes.load_u32_le(b, 4) == hemolith.log.MAGIC", "b.len >= 8", FOLDERS),
+    ("someone's lock counts as the server's", S + "open.blood", "    if name == \"lock\" { return is_our_lock(file)? }", "    if name == \"lock\" { return true }", FOLDERS),
+    ("a lock stays for ever because of what the server wrote in it", S + "open.blood", "    if name == \"lock\" { return is_our_lock(file)? }", "    if name == \"lock\" { return there.len == 0 }", FOLDERS),
+    ("a file that starts with zeros counts as the server's", S + "open.blood", "        if had == 0 { return", "        if had == 0 || bytes.view_of()[0] == 0 { return", FOLDERS),
+    ("half-made files are taken for someone else's", S + "open.blood", "        if had == 0 { return true }", "        if had == 0 { return false }", FOLDERS),
+    ("a log that lost its first block stays for ever", S + "open.blood", "b[i / LOG_BLOCK * LOG_BLOCK..]", "b", FOLDERS),
+    ("one file that can't be read keeps all the others there", S + "open.blood", "std.sys.IoError { kind: .Denied, .. } => { return false }, ", "", FOLDERS),
+    ("removing a database in a copy of the server takes the first one's files", E + "folders.blood", "    if !is_folder(databases)? {", "    if false {", FOLDERS),
+    ("removing a database in a server with the same list takes the first one's files", E + "folders.blood", "    if !is_folder(users)? {", "    if false {", FOLDERS),
+    ("a database goes although another server holds a lock that's somewhere else", E + "folders.blood", "        if is_there(\"$folder/lock\")? && !is_plain_file(", "        if false && !is_plain_file(", FOLDERS),
+    ("someone's copy of a data file goes with the server's own", E + "folders.blood", " || is_there(\"$folder/data\")? {", " {", FOLDERS),
+    ("someone's copy of a data file goes from a folder that's half removed", E + "folders.blood", "is_there(\"$folder/${named_mark(d.id)}\")? || is_there(\"$folder/data\")? {", "is_there(\"$folder/data\")? {", FOLDERS),
+    ("the same with files that both servers have under names of their own", E + "folders.blood", "        if there.nlink > 1 {", "        if false {", FOLDERS),
+    ("the same if only the file with the list is a link", E + "folders.blood", "        if there.kind != .File { return .Some(\"`users", "        if false { return .Some(\"`users", FOLDERS),
+    ("only the list is looked at, and not its logs", E + "folders.blood", "    for name in [\"data\", \"log0\", \"log1\"] {\n        let there", "    for name in [\"data\"] {\n        let there", FOLDERS),
+    ("a removal goes on in another database's folder", E + "folders.blood", "            if !is_as_listed(folder, d)? { return .Some(NOT_SURE) }\n", "", FOLDERS),
+    ("unfinished databases stay for ever behind a link", E + "folders.blood", "    if d.stage == .BeingRemoved { if what_is_shared(", "    if true { if what_is_shared(", FOLDERS),
+    ("someone's links go as if the server had made them", (S + "open.blood", E + "folders.blood"), ("    if there.kind != .File { return false }\n", "    there.kind == .File\n"), ("", "    there.kind != .Dir\n"), FOLDERS),
+    ("a folder with the name of a server's file stops the clean-up", S + "open.blood", "    if there.kind != .File { return false }\n", "", FOLDERS),
+    ("a tiny file stops the server", "hemolith/pages/file.blood", "{ b.len >= HEADER && b[16..32]", "{ b[16..32]", FOLDERS),
+    ("making a database again takes someone's log", S + "open.blood", " && !(was_left && is_likely_own(folder, name, std.Uuid.nil())?) {", " && !was_left {", ("blood", "test", "hemolith/store/odd_tests.blood")),
+    ("the mark goes before it's certain that the files have", E + "folders.blood", "        flush_names(folder)?\n        // The mark goes last.", "        // The mark goes last.", FOLDERS),
+    ("someone's file called sort goes after a load that never finished", E + "folders.blood",
+     "        delete_file(\"$folder/${sort_name(d.id)}\")?\n", "        delete_file(\"$folder/${sort_name(d.id)}\")?\n        delete_file(\"$folder/sort\")?\n", FOLDERS),
+    ("the file that a load sorts in is never cleared up", E + "folders.blood", "        delete_file(\"$folder/${sort_name(d.id)}\")?\n", "", FOLDERS),
+    ("a load takes a structure with a text index, and builds none", "hemolith/tables/load.blood",
+     "if !t.text_indexes.is_empty() { fail", "if false { fail", exporting("hostile:")),
+    ("a text index that's lost on the way isn't noticed", "hemolith/export/same.blood", "        for x in t.text_indexes { all.push(", "        for x in t.text_indexes { if true { continue }; all.push(", exporting("same:")),
+    ("a vector that's compared in another way isn't noticed", "hemolith/export/same.blood",
+     "other => \"$other\" }", ".Vector { length, .. } => \"vector $length\", other => \"$other\" }", exporting("same:")),
+    ("an export has a vector's numbers as 64-bit floats", "hemolith/export/lines.blood", "        .Float(_) | .Vector(_) => ",
+     "        .Vector(x) => { let first = true; for n in x { out.push(if first { '[' } else { ',' }); first = false; hemolith.value.push_float(mut out, n.to_f64()) catch { _ => {} } }; out.push(']') },\n        .Float(_) => ", exporting("lines:")),
+    ("a vector is text in an export", "hemolith/export/lines.blood",
+     ("        .Float(_) | .Vector(_) => ", "        .Decimal(_) | .Date(_)"), ("        .Float(_) => ", "        .Vector(_) | .Decimal(_) | .Date(_)"), exporting("lines:")),
+    ("export.json doesn't say how a vector is compared", "hemolith/export/manifest.blood", "\"vector($length, ${measure.name()})\"", "\"vector($length)\"", ("exports.py", "--only", "files", "--rows", "50")),
     ("links are deleted as if the server had made them", E + "folders.blood", "    there.kind == .File\n", "    there.kind != .Dir\n", ("old_list.py", "--only", "mixed up")),
     ("a folder that's a mix of two databases is used and deleted", E + "folders.blood",
      "        if found.is_some() || !is_plain_file(", "        if !is_plain_file(", ("old_list.py", "--only", "mixed up")),
+    ("a removed database takes another one's data file with it", E + "folders.blood",
+     "        if is_there(\"$folder/$main\")? && !is_likely_own(", "        if false && !is_likely_own(", ("old_list.py", "--only", "mixed up")),
+    ("someone's logs go because their data file isn't this database's", E + "folders.blood",
+     "        if is_there(\"$folder/$main\")? && !is_likely_own(", "        if false && !is_likely_own(", FOLDERS),
     ("any file whose name starts like a mark counts as one", E + "folders.blood",
-     "    (try std.Uuid.parse(id)) is .Ok(_)\n", "    !id.is_empty()\n", ("old_list.py", "--only", "not its own")),
+     "{ return (try std.Uuid.parse(name[word.len()..])) is .Ok(_) }", "{ return name.len() > word.len() }", ("old_list.py", "--only", "not its own")),
     ("a database's files go while another server uses them", E + "folders.blood",
      "if why.kind == .WouldBlock { return .Some(\"another program has that database open\") }; fail disk_error(why)", "let _ = why", ("old_list.py", "--only", "mixed up")),
     ("rows can be saved in a database that may be gone already", E + "place.blood", "    if p.is_in_doubt {", "    if false {", databases("removal_in_doubt")),
@@ -108,12 +166,12 @@ MISTAKES = [
      "    let marked = try is_its_own(e.database_folder(number), id)\n", "    let marked: Result<bool, Error> = .Ok(true)\n", ("old_list.py",)),
     ("the number of a folder that's there already is used again", E + "engine.blood",
      "while number < std.u32.MAX && is_there(", "while false && is_there(", ("old_list.py",)),
-    ("a database's ID isn't looked at when it's opened", E + "keep.blood", "    if !is_right {\n", "    if false {\n", ("old_list.py",)),
+    ("a database's ID isn't looked at when it's opened", E + "keep.blood", "    if !(is_its_own(", "    if false && !(is_its_own(", ("old_list.py",)),
     ("a database that got its name still counts as one that never had one", E + "folders.blood",
      "(d.stage != .BeingMade && mark == named_mark(d.id))", "mark == named_mark(d.id)", ("old_list.py",)),
     ("nobody hears about folders that aren't on the list", E + "folders.blood", "if !is_known { found.push", "if false { found.push", ("old_list.py",)),
     ("the mark in a removed database's folder goes first", E + "folders.blood",
-     "        // The mark goes last.", "        delete_file(\"$folder/${new_mark(d.id)}\")?\n        delete_file(\"$folder/${named_mark(d.id)}\")?\n        flush_names(folder)?\n        // The mark goes last.", ("cuts.py", "--only", "removing", "--every", "2")),
+     MAIN, MAIN + "        for mark in [new_mark(d.id), named_mark(d.id)] { delete_file(\"$folder/$mark\")? }\n        flush_names(folder)?\n", ("cuts.py", "--only", "removing", "--every", "2")),
     ("the small database is opened over and over while its disk fails", E + "engine.blood",
      "    if now < next { fail Error.OwnWaiting }\n", "    let _ = next\n", ("users.py", "--only", "no rush")),
     ("after a failed save, the list of databases sounds certain", E + "layer.blood",
@@ -121,9 +179,10 @@ MISTAKES = [
     ("the server doesn't look which list of databases was saved", E + "engine.blood",
      "        if why is .MaybeSaved { e.is_unsure.store(true, .Release) }\n", "", USERS),
     ("a write that nobody knows about sounds like one that failed", E + "words.blood", "    let r = if e.maybe_done && ", "    let r = if false && ", FAIL),
-    ("the names of a new server's folders aren't flushed", E + "own.blood", "    keep_folder(folder)?\n", "", cuts("setting")),
-    ("the name of a new database's folder isn't flushed", E + "engine.blood",
-     "    flush_names(\"${e.folder}/databases\")?\n    open_database(", "    open_database(", ("cuts.py", "--only", "making", "--every", "5")),
+    # The store flushes these names too, and so does the engine when it opens. So all of them have to go.
+    ("the names of a new server's folders aren't flushed", (E + "own.blood", E + "engine.blood", S + "open.blood"), ("    keep_folder(folder)?\n",) * 2 + (STORE_NAMES,), ("",) * 3, cuts("setting")),
+    ("the name of a new database's folder isn't flushed", (E + "engine.blood", S + "open.blood"),
+     ("    flush_names(\"${e.folder}/databases\")?\n    let made = open_database(", STORE_NAMES), ("    let made = open_database(", ""), ("cuts.py", "--only", "making", "--every", "5")),
     # The folder has a lock, and so does the small database in it. Either is enough once there's an admin, so both have to go.
     ("two servers can use one folder", (E + "own.blood", "hemolith/store/open.blood"),
      ("    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { std.sys.IoError { kind: .WouldBlock, .. } => fail Error.InUse, e => fail disk_error(e) }\n",) * 2,
@@ -151,6 +210,9 @@ MISTAKES = [
      ".Value(v) => .Exact(v.clone()),", ".Value(v) => if v is .Date(_) { .Text(hemolith.value.to_text(v) ?? \"\") } else { .Exact(v.clone()) },", ("params.py",)),
     ("an enum's choice goes in as text", E + "words.blood",
      ".Choice(text) => .Choice(text.clone()),", ".Choice(text) => .Text(text.clone()),", ("params.py",)),
+    ("a vector's column is called JSON", E + "words.blood", "        .Vector(length) => .Vector(length),\n", "        .Vector(_) => .Json,\n", ("params.py",)),
+    ("the two floats whose shortest text isn't the usual one are written as usual", "hemolith/value/vector.blood",
+     "    if bits == ROUNDS_UP || bits == TAKES_ITS_TEXT {\n", "    if bits == 0 && (bits == ROUNDS_UP || bits == TAKES_ITS_TEXT) {\n", ("params.py",)),
     ("a row loses the name of its table", E + "words.blood",
      ".Row { table, id } => .Row { table: table.clone(), id },", ".Row { id, .. } => .Row { table: .None, id },", ("params.py",)),
     ("a parameter can name a table that's hidden", "hemolith/run/sight.blood",
@@ -216,6 +278,12 @@ MISTAKES = [
      "    push_varint(mut r, steps.len())\n    for step in steps {", "    push_varint(mut r, 0)\n    for step in steps[..0] {", structure("cuts")),
     ("a new structure is answered before it's in the log", S + "write.blood",
      "    if (try log.wait(logged)).is_err() {", "    if logged < 6 && (try log.wait(logged)).is_err() {", structure("cuts")),
+    ("a load that fails also clears up other databases that wait for it", E + "exports.blood", "e.finish_removal(.Some(number))", "e.finish_removals()",
+     ("blood", "test", "hemolith/engine", "-k", "a load that fails")),
+    ("a disk that won't do still gets half a server", E + "engine.blood", "    if !is_there(\"${own_folder(folder)}/data\")? { hemolith.store.check_disk(", "    if false { hemolith.store.check_disk(",
+     ("blood", "test", "hemolith/engine", "-k", "disks:")),
+    ("the server opens a data file from another database", E + "place.blood", "hemolith.store.Options { id: .Some(id), ..o.store.clone() }", "o.store.clone()",
+     ("blood", "test", "hemolith/engine", "-k", "opening: a data file")),
     ("a long line about folders that stay is cut off", E + "keep.blood",
      "if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }", "if false { break }", TELLING),
     ("what happened is forgotten if it didn't fit", E + "keep.blood",

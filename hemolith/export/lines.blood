@@ -1,0 +1,356 @@
+// One row as a line of JSON, and a line as a row.
+//
+// There's only one way to write a row. [[Columns.read]] makes a row from a line, writes that row out again and compares the two, so
+// a line that was read wrongly can't go in, whatever the mistake was.
+namespace hemolith.export
+
+/// The longest a line can be. A row is at most `MAX_ROW_BYTES`, and a byte of text takes up to six in JSON, as `\u0001` does. That's
+/// 6.7 MB. A field also has its name, and a choice of an enum is a short number in a row and up to 255 bytes of text here. That's another
+/// 6.6 MB for 4096 fields.
+priv const MAX_LINE: u64 = 16 << 20
+
+/// The fields of one table, with what's the same in every line already worked out.
+struct Columns {
+    table: u32,
+    version: u32,
+    all: Vec<Column>,
+    /// By slot, the way a row wants them.
+    types: Vec<Option<hemolith.value.FieldType>>,
+    /// The most that a row can grow by when every field that it's older than gets a value, and it's saved again. It's a generous guess.
+    grows: u64,
+}
+
+struct Column {
+    name: str,
+    /// `,"name":`
+    label: Vec<u8>,
+    slot: u16,
+    kind: hemolith.value.FieldType,
+    is_optional: bool,
+    /// What a row has if it's older than the field.
+    before: hemolith.value.Value,
+}
+
+/// Something in a row or a line that makes no sense. `field` is empty if it isn't about one.
+struct Bad { field: str, why: str }
+
+priv fn bad(field: str, why: str) -> Bad { Bad { field: field.clone(), why: why.clone() } }
+
+/// In words, for whoever has to find it.
+fn Bad.text(b: Bad) -> str { if b.field.is_empty() { b.why.clone() } else { "'${b.field}' ${b.why}" } }
+
+fn Columns.of(t: hemolith.schema.Table) -> Columns {
+    let all: Vec<Column> = []
+    // The start of a row, and what's saved after one.
+    let grows: u64 = 100
+    for f in t.fields {
+        grows += 40 + (match f.before { .Text(x) => x.len(), .Bytes(x) => x.len(), .Json(x) => x.text().len(), _ => 0 })
+        let label: Vec<u8> = [',']
+        push_string(mut label, f.name)
+        label.push(':')
+        all.push(Column { name: f.name.clone(), label, slot: f.slot, kind: f.kind.clone(), is_optional: f.optional, before: f.before.clone() })
+    }
+    Columns { table: t.number, version: t.version, all, types: t.slots(), grows: grows + 5 * t.next_slot.to_u64() }
+}
+
+/// Whether a row is from before a field was added, and is so long that it might not fit with that field.
+fn Columns.may_outgrow(c: Columns, bytes: [u8]) -> bool {
+    if bytes.len + c.grows <= hemolith.value.MAX_ROW_BYTES { return false }
+    hemolith.value.Row.open(bytes) is .Some(row) && row.slots < c.types.len()
+}
+
+/// Adds the line for a row, without the end of the line. It fails if the row is damaged.
+fn Columns.push_line(c: Columns, mut out: Vec<u8>, s: hemolith.schema.Schema, id: std.Uuid, bytes: [u8]) fails { Bad } {
+    let .Some(row) = hemolith.value.Row.open(bytes) else { fail bad("", "The row is damaged.") }
+    out.push_bytes(b"{\"id\":\"")
+    push_uuid(mut out, id)
+    out.push('"')
+    for each in c.all {
+        out.push_bytes(each.label)
+        let slot = each.slot.to_u64()
+        let is_there = push_field(mut out, s, row, slot, each.kind) catch { e => fail bad(each.name, e.why) }
+        if is_there { continue }
+        // It's missing, or the row is from before the field was added.
+        let old = slot >= row.slots && !each.before.is_missing()
+        if old { push_value(mut out, s, each.before, each.kind) catch { e => fail bad(each.name, e.why) } }
+        else if each.is_optional { out.push_bytes(b"null") }
+        else { fail bad(each.name, "has no value, and it has to have one.") }
+    }
+    out.push('}')
+}
+
+/// Adds the value in a slot. If there isn't one, it adds nothing and says so.
+///
+/// The kinds that rows have most of are read straight out of the row, without making a [[hemolith.value.Value]].
+priv fn push_field(mut out: Vec<u8>, s: hemolith.schema.Schema, row: hemolith.value.Row, slot: u64, kind: hemolith.value.FieldType) -> bool fails { Bad } {
+    match kind {
+        .Text => match row.text(slot) {
+            .Here(x) => { push_string(mut out, x); true },
+            .Missing | .NotYet => false,
+            .Damaged => fail bad("", "is damaged."),
+        },
+        .Bytes => match row.bytes(slot) {
+            .Here(x) => { push_hex(mut out, x); true },
+            .Missing | .NotYet => false,
+            .Damaged => fail bad("", "is damaged."),
+        },
+        _ => match row.value(slot, kind) {
+            .Here(x) => { push_value(mut out, s, x, kind)?; true },
+            .Missing | .NotYet => false,
+            .Damaged => fail bad("", "is damaged."),
+        },
+    }
+}
+
+/// Adds a value that isn't missing.
+priv fn push_value(mut out: Vec<u8>, s: hemolith.schema.Schema, v: hemolith.value.Value, kind: hemolith.value.FieldType) fails { Bad } {
+    match v {
+        .Missing => fail bad("", "is missing."),
+        .Text(x) => push_string(mut out, x),
+        .Json(x) => push_string(mut out, x.text()),
+        .Bytes(x) => push_hex(mut out, x),
+        .Bool(x) => out.push_str(if x { "true" } else { "false" }),
+        .Int(x) => push_int(mut out, x),
+        .Enum(choice) => {
+            let .Some(text) = s.choice_text(choice) else { fail bad("", "has a choice that isn't one of its own.") }
+            push_string(mut out, text)
+        },
+        .Float(_) | .Vector(_) => hemolith.value.push_text(mut out, v) catch { e => fail bad("", e.message()) },
+        .Decimal(_) | .Date(_) | .Time(_) | .Timestamp(_) => {
+            out.push('"')
+            hemolith.value.push_text(mut out, v) catch { e => fail bad("", e.message()) }
+            out.push('"')
+        },
+        .Reference(to) => {
+            let .Reference(targets) = kind else { fail bad("", "isn't a reference.") }
+            if targets.len() == 1 {
+                out.push('"')
+                push_uuid(mut out, to.id)
+                out.push('"')
+                return
+            }
+            let .Some(t) = s.table(to.table) else { fail bad("", "points at a table that isn't there.") }
+            out.push_bytes(b"{\"table\":")
+            push_string(mut out, t.name)
+            out.push_bytes(b",\"id\":\"")
+            push_uuid(mut out, to.id)
+            out.push_bytes(b"\"}")
+        },
+    }
+}
+
+/// The biggest whole number that every reader of JSON gets right: 2^53 - 1. Past that, many of them round.
+priv const MOST_PLAIN: i64 = 9_007_199_254_740_991
+
+/// A whole number, as text if a reader might round it.
+priv fn push_int(mut out: Vec<u8>, x: i64) {
+    let is_plain = x >= -MOST_PLAIN && x <= MOST_PLAIN
+    if !is_plain { out.push('"') }
+    out.push_i64(x)
+    if !is_plain { out.push('"') }
+}
+
+priv fn push_hex(mut out: Vec<u8>, bytes: [u8]) {
+    out.reserve(bytes.len * 2 + 2)
+    out.push('"')
+    for b in bytes {
+        out.push(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out.push('"')
+}
+
+priv fn push_uuid(mut out: Vec<u8>, id: std.Uuid) {
+    let places: [u64; 5] = [8, 4, 4, 4, 12]
+    let done: u64 = 0
+    for part in 0u64..5 {
+        if part > 0 { out.push('-') }
+        for _ in 0..places[part] {
+            let half = if done < 16 { id.hi >> (60 - done * 4) } else { id.lo >> (124 - done * 4) }
+            out.push(std.enc.hex_digit_lower(half & 15))
+            done += 1
+        }
+    }
+}
+
+/// Text in quotes, escaping only what JSON says has to be. It's what Python's `json.dumps(text, ensure_ascii=False)` gives.
+priv fn push_string(mut out: Vec<u8>, text: [u8]) {
+    out.push('"')
+    let from: u64 = 0
+    while true {
+        let to = std.json.find_escape(text, from)
+        out.push_bytes(text[from..to])
+        if to >= text.len { break }
+        push_escape(mut out, text[to])
+        from = to + 1
+    }
+    out.push('"')
+}
+
+priv fn push_escape(mut out: Vec<u8>, c: u8) {
+    out.push('\\')
+    match c {
+        '"' => out.push('"'),
+        '\\' => out.push('\\'),
+        '\n' => out.push('n'),
+        '\r' => out.push('r'),
+        '\t' => out.push('t'),
+        8 => out.push('b'),
+        12 => out.push('f'),
+        _ => {
+            out.push_bytes(b"u00")
+            out.push(std.enc.hex_digit_lower((c >> 4).to_u64()))
+            out.push(std.enc.hex_digit_lower((c & 15).to_u64()))
+        },
+    }
+}
+
+/// What reading lines needs, kept from one line to the next so that its memory is only asked for once.
+struct Reading { row: Vec<u8>, again: Vec<u8>, values: Vec<hemolith.value.Value> }
+
+fn Reading.new() -> Reading { Reading { row: [], again: [], values: [] } }
+
+/// Reads just the ID at the start of a line.
+fn read_id(line: [u8]) -> std.Uuid fails { Bad } {
+    let at: u64 = 0
+    take(line, mut at, b"{\"id\":")?
+    take_uuid(line, mut at)?
+}
+
+/// Reads a line into `r.row`, in row form, and gives the row's ID.
+fn Columns.read(c: Columns, mut r: Reading, s: hemolith.schema.Schema, line: [u8]) -> std.Uuid fails { Bad } {
+    let at: u64 = 0
+    take(line, mut at, b"{\"id\":")?
+    let id = take_uuid(line, mut at)?
+    r.values.clear()
+    for _ in c.types { r.values.push(.Missing) }
+    for each in c.all {
+        take(line, mut at, each.label) catch { _ => fail bad("", "The field '${each.name}' should come next, and it doesn't.") }
+        r.values[each.slot.to_u64()] = take_value(line, mut at, s, each.kind) catch { e => fail bad(each.name, e.why) }
+    }
+    take(line, mut at, b"}")?
+    if at != line.len { fail bad("", "There's something after the end of the row.") }
+    r.row.clear()
+    hemolith.value.push_row(mut r.row, c.version, c.types, r.values) catch { e => fail bad("", "The row can't be saved: ${e.message()}.") }
+    r.again.clear()
+    c.push_line(mut r.again, s, id, r.row)?
+    if !std.bytes.eq(r.again, line) { fail bad("", "The row isn't written the way Hemolith writes it.") }
+    id
+}
+
+/// Steps over these bytes, which have to come next.
+priv fn take(line: [u8], mut at: u64, want: [u8]) fails { Bad } {
+    if line.len - at < want.len || !std.bytes.eq(line[at..at + want.len], want) { fail bad("", "It isn't a row of this table.") }
+    at += want.len
+}
+
+priv fn next_is(line: [u8], at: u64, want: [u8]) -> bool { line.len - at >= want.len && std.bytes.eq(line[at..at + want.len], want) }
+
+priv fn take_value(line: [u8], mut at: u64, s: hemolith.schema.Schema, kind: hemolith.value.FieldType) -> hemolith.value.Value fails { Bad } {
+    if next_is(line, at, b"null") {
+        at += 4
+        return .Missing
+    }
+    match kind {
+        .Bool => {
+            if next_is(line, at, b"true") { at += 4; return .Bool(true) }
+            if next_is(line, at, b"false") { at += 5; return .Bool(false) }
+            fail bad("", "isn't true or false.")
+        },
+        .Reference(targets) if targets.len() > 1 => {
+            take(line, mut at, b"{\"table\":") catch { _ => fail bad("", "should say which table it points at.") }
+            let name = take_text(line, mut at)?
+            take(line, mut at, b",\"id\":") catch { _ => fail bad("", "should say which row it points at.") }
+            let id = take_uuid(line, mut at)?
+            take(line, mut at, b"}") catch { _ => fail bad("", "isn't a table and an ID.") }
+            let .Some(t) = s.table_named(name) else { fail bad("", "points at a table that isn't there.") }
+            .Reference(hemolith.value.RowRef { table: t.number, id })
+        },
+        // These two are plain in JSON, unless a whole number is so big that it's written as text.
+        .Float => read_value(s, take_number(line, mut at)?, kind)?,
+        .Vector { .. } => read_value(s, take_list(line, mut at)?, kind)?,
+        .Int => {
+            let text = if next_is(line, at, b"\"") { take_text(line, mut at)? } else { take_number(line, mut at)? }
+            read_value(s, text, kind)?
+        },
+        _ => read_value(s, take_text(line, mut at)?, kind)?,
+    }
+}
+
+priv fn read_value(s: hemolith.schema.Schema, move text: str, kind: hemolith.value.FieldType) -> hemolith.value.Value fails { Bad } {
+    // Text is the only kind that there's nothing to read in, and it can be long.
+    if kind is .Text && text.len() <= hemolith.value.MAX_VALUE_BYTES { return .Text(text) }
+    // No request can save this one, because it would look like a missing value in an answer.
+    if kind is .Json && text.trim() == "null" { fail bad("", "is JSON that's only a null.") }
+    s.read_text(text, kind) catch { e => fail bad("", "can't be read: ${e.message()}.") }
+}
+
+priv fn take_uuid(line: [u8], mut at: u64) -> std.Uuid fails { Bad } {
+    let text = take_text(line, mut at)?
+    hemolith.value.read_uuid(text) catch { _ => fail bad("", "It has something else where an ID should be.") }
+}
+
+/// Everything up to the next comma or bracket.
+priv fn take_number(line: [u8], mut at: u64) -> str fails { Bad } {
+    let from = at
+    while at < line.len && line[at] != ',' && line[at] != '}' { at += 1 }
+    // A number never has this many digits.
+    if at == from || at - from > 400 { fail bad("", "isn't a number.") }
+    to_text(line[from..at])?
+}
+
+/// Everything up to the end of a list of numbers.
+priv fn take_list(line: [u8], mut at: u64) -> str fails { Bad } {
+    let from = at
+    if !next_is(line, at, b"[") { fail bad("", "should be a list of numbers.") }
+    while at < line.len && line[at] != ']' { at += 1 }
+    if at == line.len { fail bad("", "has a list that never ends.") }
+    at += 1
+    to_text(line[from..at])?
+}
+
+priv fn to_text(bytes: [u8]) -> str fails { Bad } { std.text.from_utf8_slice(bytes) catch { _ => fail bad("", "isn't UTF-8 text.") } }
+
+/// Text in quotes. It only knows the escapes that [[push_escape]] makes.
+priv fn take_text(line: [u8], mut at: u64) -> str fails { Bad } {
+    if at >= line.len || line[at] != '"' { fail bad("", "should be text in quotes.") }
+    let from = at + 1
+    let to = std.json.find_escape(line, from)
+    // Most text has nothing to undo.
+    if to < line.len && line[to] == '"' {
+        at = to + 1
+        return to_text(line[from..to])?
+    }
+    let out: Vec<u8> = []
+    while true {
+        out.push_bytes(line[from..to])
+        if to >= line.len { fail bad("", "has text that never ends.") }
+        if line[to] == '"' { break }
+        if line[to] != '\\' { fail bad("", "has a control character that isn't escaped.") }
+        let (c, size) = read_escape(line[to..])?
+        out.push(c)
+        from = to + size
+        to = std.json.find_escape(line, from)
+    }
+    at = to + 1
+    out.into_str() catch { _ => fail bad("", "isn't UTF-8 text.") }
+}
+
+/// The byte that an escape stands for, and how long the escape is.
+priv fn read_escape(from: [u8]) -> (u8, u64) fails { Bad } {
+    let kind = if from.len > 1 { from[1] } else { 0 }
+    match kind {
+        '"' => ('"', 2),
+        '\\' => ('\\', 2),
+        'n' => ('\n', 2),
+        'r' => ('\r', 2),
+        't' => ('\t', 2),
+        'b' => (8, 2),
+        'f' => (12, 2),
+        'u' if from.len >= 6 && from[2] == '0' && from[3] == '0' => {
+            let (.Some(high), .Some(low)) = (std.enc.hex_nibble(from[4]), std.enc.hex_nibble(from[5])) else { fail bad("", "has an escape that Hemolith doesn't write.") }
+            ((high << 4) | low, 6)
+        },
+        _ => fail bad("", "has an escape that Hemolith doesn't write."),
+    }
+}

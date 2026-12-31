@@ -180,6 +180,37 @@ END
 {"columns":[{"name":"shipments","type":"list(int)"},{"name":"cost","type":"int"}],"rows":[[[1,4],1900],[[2,4],1600],[[3,5],2000]],"changed":0,"complete":true}
 ```
 
+## Keep a copy
+
+An export is the whole database as plain files that anyone can read. Stop the server, write one, and check that it gives back every row. The users have a file of their own.
+
+```sh
+kill $!
+wait $!
+./hemolith export data shipping monday
+./hemolith full-check monday
+./hemolith export-users data monday-users.json
+```
+
+Now make a second server from it, as you would on a new computer or for a new version:
+
+```sh
+./hemolith load copy shipping monday
+./hemolith load-users copy monday-users.json
+./hemolith serve copy &
+curl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:7654/health && echo
+ask <<'END'
+{"database": "shipping", "query": "select number, cost, destination.name from Shipment order by number limit 2"}
+END
+```
+
+```json
+{"status":"up"}
+{"columns":[{"name":"number","type":"int"},{"name":"cost","type":"int"},{"name":"name","type":"text"}],"rows":[[1,800,"B"],[2,500,"B"]],"changed":0,"complete":true}
+```
+
+Ann's password still works, and so would everyone else's. [Exports](../export/README.md) has the form of the files, what each check finds, and how to read them in Python or Postgres.
+
 Stop it properly, and remove the example:
 
 ```sh
@@ -197,9 +228,18 @@ rm -r ~/hemolith-trial
 | `hemolith create-database FOLDER NAME` | Makes an empty database |
 | `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
 | `hemolith databases FOLDER` | Lists the databases. If one can't be used, it says why and ends with 1 |
+| `hemolith check FOLDER [NAME]` | Looks for damage in the files of every database, or of one |
+| `hemolith export FOLDER NAME EXPORT` | Writes a whole database to a new folder called `EXPORT`, and checks the files |
+| `hemolith quick-check EXPORT` | Looks for damage in an export, or in a file of users |
+| `hemolith full-check EXPORT [WORK]` | Loads an export into a throwaway database and compares every row. That goes in `WORK`, or beside the export, and is removed. |
+| `hemolith load FOLDER NAME EXPORT` | Makes a new database from an export, and the folder if there isn't one |
+| `hemolith export-users FOLDER FILE` | Writes every user, role, permission and password hash to a new file |
+| `hemolith load-users FOLDER FILE` | Puts them in a server that has none |
 | `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
 
 Everything in the folder can only be read by the user who ran `setup`. One program uses a folder at a time, so stop the server before you run any of the others. A second one is refused.
+
+**The folder has to be on ext4 or XFS.** Anywhere else, `setup`, `create-database`, `load` and `load-users` refuse, because nobody has tested what's left there after a disk has failed to save something. `allow_unproven_disk=1` at the end of any of them makes it go ahead. `serve` takes it too, for databases that are made over HTTP. It then warns about the disk each time it starts.
 
 `settings.blood` has every setting. The ones you're most likely to want:
 
@@ -253,7 +293,7 @@ A service manager has to allow for all that. With systemd and up to 20 databases
 
 One database in trouble doesn't stop the others.
 
-- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the server's log says why. The server tries again after 1, 10 and 60 seconds, then leaves it until the next start.
+- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the server's log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or files from another database, it doesn't try again.
 - **Its disk fails while it's running.** The server closes it and opens it again by itself. A write that was cut off gets an error with `"maybe_done": true`. Send it again with the same write ID to find out what happened. It won't happen twice.
 - **Its disk doesn't answer at all.** Linux can't tell a disk to give up, so a request that waits for it waits as long as the disk does, whatever its time limit. Those requests can hold 65 of the 86 places that requests run in, so the other databases carry on, as long as there are connections left for them. New requests to that database soon get `too_busy`. If the server starts while the disk of a database is like that, it waits 5 seconds for it, then runs without that database. Requests to it are refused with `database_unavailable`, and the log says that it's still being opened. Once the disk answers, the database opens by itself. If four or more databases are on that disk, a healthy one can take 10 seconds or more to open. If eight or more are, the healthy ones may have to wait until it answers.
 
@@ -261,12 +301,19 @@ The users, the roles and the list of databases are in a small database of their 
 
 If that disk fails just as you remove a database, the answer has `"maybe_done": true`, because nobody knows whether the removal was saved. Nobody can use that database until the server has found out. Then it's either there with everything in it, or gone.
 
-**If the disk keeps failing,** the server refuses to open a database at all, and says that changes keep failing to reach the disk. That's to protect what was saved. There's no way past it yet, so keep a copy of the folder.
+**If the disk keeps failing,** trying again does no harm on ext4 or XFS, however often a database fails to open. On any other file system [it can lose the database](../../docs/server.md#which-disks). The server tries by itself, at once the first time, so there you need backups. Once the disk works, the database opens with everything that was saved. If the server says that the start of the data file or the log is damaged, opening it could mean losing something without anyone knowing. That can also come from a place that the disk can't read just now, so start the server again before you restore a backup.
 
 **If you put back a copy of the folder,** put back all of it: `users` and `databases` together, both from the same time. The list of databases is in `users`, so an older `users` doesn't know the databases that were made after it. Then:
 
 - The server names every folder in `databases` that isn't on its list, each time it starts. It never uses one, deletes one or gives its number to a new database.
-- A database whose folder is from another one isn't opened, and neither is one whose folder is a mix of two. The log says which. So empty a folder before you copy another one there.
-- To get such a database back, stop the server and put back the `users` that goes with it.
+- A database whose folder or `data` file is from another one isn't opened. The log says which. **But nothing notices if only `log0` and `log1` are from another one,** and that ruins the database. So empty a folder before you copy another one there, and always copy all of it.
+- To get a database back that isn't on the list, stop the server and put back the `users` that goes with it. If its files are mixed up, put back a whole copy of the folder, `users` and `databases` together.
 
-**Removing a database only deletes files that the server made.** If you put a file of your own in its folder, or moved part of it to another disk and left a link, those stay. The log says which folder still has something in it.
+**Removing a database only deletes files that the server made.** Whatever else is in its folder stays, and so does the folder. The log says what's left and where, and you can delete it yourself. That's also what happens if:
+
+- you moved something to another disk and left a link, and it was the database, part of it, all of `databases` or `users`, or a file in `users`. A copy of the server can have the same link, and still need the files.
+- the `data` file in there isn't this database's, such as one that you copied there from another. Then nothing in the folder goes, because the log files beside it could belong with it.
+- a log file is damaged at its start, so it doesn't look like the server's any more.
+- the disk can't read the start of a file. The server tries again at each start, and its log says so each time. Once you're sure that you don't need the database, delete its folder yourself.
+
+**Never give two servers the same files.** If you attach one disk or folder to both, the server can't tell, and removing a database from one takes it from the other too.

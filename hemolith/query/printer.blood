@@ -79,6 +79,18 @@ priv fn put_statement(mut out: str, r: Request, statement: Statement) {
                 .Value(value) => put_value_change(mut out, value),
             }
         },
+        .CreateTextIndex { name, table, field } => {
+            out.push("create text index ")
+            if name is .Some(own) {
+                out.push(own.text)
+                out.push(" ")
+            }
+            put_text_indexed(mut out, table, field)
+        },
+        .DropTextIndex { table, field } => {
+            out.push("drop text index ")
+            put_text_indexed(mut out, table, field)
+        },
         .DropType { name } => put_words(mut out, "drop type ", name),
     }
 }
@@ -276,6 +288,14 @@ priv fn put_expr(mut out: str, r: Request, id: ExprId, min: u8) {
                 out.push(".")
                 put_path(mut out, r, path)
             }
+        },
+        .Search { of, field, with } => {
+            out.push(of.name())
+            out.push("(")
+            put_expr(mut out, r, field, OR)
+            out.push(", ")
+            put_expr(mut out, r, with, OR)
+            out.push(")")
         },
         .CountAll => out.push("count(*)"),
         .CountRows { distinct, from } => {

@@ -32,6 +32,7 @@ class Sql:
     choices: tuple = ()             # for an enum
     tables: tuple = ()              # for a row or an id
     items: tuple = ()               # for a list
+    vector: tuple = ()              # a length and a measure
     raw: object = None              # the value of a literal or parameter that can still change type
     soft: str = ""                  # quoted, param, number or uuid
     alias: str = ""                 # for a row that's already in the from clause
@@ -40,6 +41,8 @@ class Sql:
     def type(self):
         if self.kind == "decimal" and self.places is not None:
             return f"decimal({self.places})"
+        if self.kind == "vector":
+            return f"vector({self.vector[0]})"
         return f"list({', '.join(self.items)})" if self.kind == "list" else self.kind
 
 
@@ -317,7 +320,7 @@ class Translator:
         if word == "id":
             return Sql(code, "id", tables=details)
         return Sql(code, word, places=details if word == "decimal" else None,
-                   choices=details if word == "enum" else ())
+                   choices=details if word == "enum" else (), vector=details if word == "vector" else ())
 
     def way(self, base, table, name):
         """The rows that point back at `base`, or the ones at the other end of a two-way link."""
@@ -487,6 +490,10 @@ class Translator:
     # Functions
 
     def call(self, tree, scope):
+        if tree.name == "distance":
+            return self.distance(tree, scope)
+        if tree.name in t.SEARCH:
+            raise Skip("SQL doesn't split text into words the same way")
         tree = self.counted(tree, scope)
         return self.local(tree, scope, self.rows(tree.small.source, scope)) if tree.small else self.total(tree, scope)
 
@@ -496,6 +503,29 @@ class Translator:
             if self.rows(tree.args[0], scope.ungrouped, quiet=True):
                 return replace(tree, args=(t.Star(0, 0),), small=t.Small(0, 0, tree.args[0]))
         return tree
+
+    def distance(self, tree, scope):
+        """A vector is kept as JSON text, so this takes its numbers out and does the sum with them."""
+        field = self.value(tree.args[0], replace(scope, headings={}))
+        if field.kind != "vector":
+            raise Disagree(f"The reference measured the distance from {field.kind}.")
+        length, measure = field.vector
+        near = self.params[tree.args[1].name] if isinstance(tree.args[1], t.Param) else tree.args[1].value
+        near = [repr(float(v)) for v in (json.loads(near) if isinstance(near, str) else near)]
+        if len(near) != length:
+            raise Disagree("The reference measured the distance between vectors of different lengths.")
+        a = [self.pick(f"json_extract({field.code}, '$[{i}]')", f"(({field.code})::json->>{i})::float8") for i in range(length)]
+        b = [self.pick(f"({v})", f"'{v}'::float8") for v in near]
+
+        def dot(x, y):
+            return "(" + " + ".join(f"{i} * {j}" for i, j in zip(x, y)) + ")"
+        if measure == "euclidean":
+            apart = [f"({i} - {j})" for i, j in zip(a, b)]
+            return Sql(f"sqrt({dot(apart, apart)})", "float")
+        if measure == "dot":
+            return Sql(f"(0.0 - {dot(a, b)})", "float")
+        plain = f"(1.0 - {dot(a, b)} / sqrt({dot(a, a)} * {dot(b, b)}))"
+        return Sql(f"(case when {plain} < 0 then 0.0 when {plain} > 2 then 2.0 else {plain} end)", "float")
 
     def rows(self, tree, scope, quiet=False):
         found = None
@@ -623,8 +653,10 @@ class Translator:
             raise Skip("SQLite writes floats in JSON with too few digits")
         if a.kind == "bytes" and self.lite:
             return f"lower(hex({a.code}))" if a.code == "null" else f"case when {a.code} is null then null else lower(hex({a.code})) end"
-        if a.kind in ("json", "list") and self.lite:
+        if a.kind in ("json", "list", "vector") and self.lite:
             return f"json({a.code})"
+        if a.kind == "vector":
+            return f"({a.code})::json"
         return self.pick("null", "null::json") if a.kind == "null" else a.code
 
     def list(self, tree, scope, rows, source):
@@ -654,7 +686,7 @@ class Translator:
         codes = [f"x.v{i}" for i in range(1, len(values) + 1)]
         if tree.how or self.lite:
             # Through a subquery, SQLite forgets that text is JSON.
-            codes = [self.in_json(replace(v, code=c)) if tree.how or v.kind in ("json", "list") else c
+            codes = [self.in_json(replace(v, code=c)) if tree.how or v.kind in ("json", "list", "vector") else c
                      for v, c in zip(values, codes)]
         item = codes[0] if len(codes) == 1 else f"{self.pick('json_array', 'json_build_array')}({', '.join(codes)})"
         ordering = f" order by {ordering}" if ordering else ""

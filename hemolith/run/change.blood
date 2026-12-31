@@ -119,8 +119,10 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
     for i in 0..values.len() { look_for(mut r, mut targets, values[i])? }
     write_row(mut r, t, values, s.at)?
     r.other_bytes = held
+    let splitting = cost_to_split(t, [], r.new_row)
+    pay_for_bytes(mut r, splitting)?
     spend(mut r, 1)?
-    let made = Changes.insert(t.number, id, r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    let made = Changes.insert(t.number, id, r.new_row, r.cutoff) catch { e => fail change_refused(mut r, e, schema, s.at) }
     mark_changed(mut r, targets.all_there)
     if !r.first_new.contains(t.number) { r.first_new.insert(t.number, made.number) }
     check_new_row(p, mut r, t, made.number, made.id)?
@@ -231,7 +233,7 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         check_new_row(p, mut r, t, numbers[i], ids[i])?
         spend(mut r, 1)?
         check_time(mut r, 1)?
-        Changes.update(t.number, numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+        Changes.update(t.number, numbers[i], r.new_row, r.cutoff) catch { e => fail change_refused(mut r, e, schema, s.at) }
     }
     let_go(mut r, bytes.len() + ends.len() * 32)
     if !numbers.is_empty() { mark_changed(mut r, targets.all_there) }
@@ -290,6 +292,8 @@ priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan, spot: S
     }
     write_row(mut r, t, values, s.at)?
     r.other_bytes = held
+    let splitting = cost_to_split(t, row_at(r, spot.buffer, spot.item), r.new_row)
+    pay_for_bytes(mut r, splitting)?
 }
 
 priv fn old_value(r: Runner, t: TablePlan, spot: Spot, slot: u64) -> hemolith.value.Read<hemolith.value.Value> {
@@ -310,7 +314,8 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     // All of the rows could be ones that only have a reference cleared, and those come back as a list.
     let room = r.memory.saturating_sub(bytes_held(r)) / std.mem.size_of<RowAt>()
     let most = std.num.min(r.work_left, room)
-    let removed = Changes.delete(s.table, numbers, most, r.cutoff, mut cleared) catch {
+    let pointed_from: Vec<u32> = []
+    let removed = Changes.delete(s.table, numbers, most, r.cutoff, mut cleared, mut pointed_from) catch {
         e => {
             if e is .TooManyRows && room < r.work_left { fail out_of_memory(mut r) }
             fail change_refused(mut r, e, schema, s.at)
@@ -318,7 +323,9 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     }
     let_go(mut r, numbers.len() * 8)
     spend(mut r, removed.saturating_add(cleared.len()))?
-    mark_changed(mut r, look && !s.leaves_links)
+    // Nothing that this login can ask goes through a link from a table that it can't read. So one from there makes no difference, or the work would
+    // say that it's there.
+    mark_changed(mut r, look && !pointed_from.any({ t => !has_number(r.unseen, t) }))
     let list = cleared.len() * std.mem.size_of<RowAt>()
     hold_other(mut r, list)?
     check_cleared(p, mut r, s, cleared)?
@@ -672,7 +679,7 @@ priv fn value_words(schema: hemolith.schema.Schema, t: hemolith.schema.Table, sl
     match v {
         .Text(text) => .Some(in_quotes(shorten(text))),
         .Enum(choice) => .Some(in_quotes(schema.choice_text(choice)?)),
-        .Missing | .Json(_) | .Bytes(_) | .Reference(_) => .None,
+        .Missing | .Json(_) | .Bytes(_) | .Reference(_) | .Vector(_) => .None,
         _ => (try hemolith.value.to_text(v)).ok(),
     }
 }
