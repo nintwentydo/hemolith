@@ -80,6 +80,21 @@ test "a 64 MB cache takes memory as its frames are used, and never more than its
     }
 }
 
+test "a 64 MB cache stays small while ten pages are written 10,000 times" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let page = page_words(1, 1)?
+        let _ = taken()?
+        let before = taken()?
+        let heap = std.perf.heap_bytes()
+        let c = Cache.new(Config { bytes: 64 * 1024 * 1024, seats: 8 })?
+        defer Cache.close(move c)
+        let others = std.perf.heap_bytes() - heap - c.stats().frames * hemolith.pages.PAGE
+        for n in 0u32..10_000 { assert c.written(c.put(at(n % 10, n), page.as_view())?) }
+        weigh("ten pages written 10,000 times", before, 11 * hemolith.pages.PAGE, others + 11 * hemolith.pages.PAGE)?
+        assert touched(c) == 11
+    }
+}
+
 /// How a few pages come to be written again and again.
 @derive(Copy, Eq, Show)
 priv enum Habit {
