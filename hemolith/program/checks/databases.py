@@ -452,6 +452,28 @@ def one_at_a_time(program):
             check(ran.returncode == 1 and "Make its first admin" in ran.stderr and not (server.folder / folder).exists(), f"{folder}: {ran.stderr}")
 
 
+def private_folders(program):
+    """Everyone's password hashes are in `users`. If that folder was there before, and others can look inside, setup has to say so."""
+    with Real(program, ()) as server:
+        for mode, is_link in ((0o755, False), (0o750, False), (0o755, True), (0o700, False), (0o700, True)):
+            data = server.folder / f"made before {mode:o} {is_link}"
+            users = server.folder / f"elsewhere {mode:o}" if is_link else data / "users"
+            data.mkdir()
+            users.mkdir()
+            users.chmod(mode)
+            if is_link:
+                (data / "users").symlink_to(users)
+            ran = server.command("setup", data, "ann", works=False)
+            what = f"{mode:o}{' through a link' if is_link else ''}"
+            if mode == 0o700:
+                check(ran.returncode == 0, f"setup refused a private folder, {what}: {ran.stderr}")
+            else:
+                check(ran.returncode == 1 and "chmod 700" in ran.stderr, f"setup with a folder that others can look inside, {what}, ended with {ran.returncode}: {ran.stderr}")
+                check(not list(users.iterdir()), f"setup left {sorted(p.name for p in users.iterdir())} in a folder that others can look inside")
+        others = [str(p.relative_to(server.data)) for p in server.data.rglob("*") if p.is_dir() and p.stat().st_mode & 0o077]
+        check(not others, f"others can look inside these: {others}")
+
+
 def odd_names(program):
     """A name can be any text, and is never a file name."""
     names = ["../../escaped", "a/b", "/etc/passwd", ".", "..", "new\nline", "nul\0byte", "Ω" * 64, " ", "shop", "Shop", "'; drop", "con", "🦀" * 32]
@@ -593,7 +615,7 @@ def room_for_files(program):
         check(each == 4, "place.blood says that it's 4")
         for there in rooms:
             # 40 for everything else, and 72 for the connections that wait to hear that there's no room.
-            need = 2 * connections + 40 + 72 + int(each) * (there + new)
+            need = 3 * connections + 40 + 72 + int(each) * (there + new)
             check(rooms[there] >= need, f"with {there} databases there's room for {rooms[there]} files, and it can need {need}")
 
 
@@ -698,7 +720,34 @@ def removal_in_doubt(program):
             if not listed:
                 break
         check(sure > 0, "no removal was in doubt, so this shows nothing")
-        print(f"  {sure} removals were in doubt")
+        # The same while one is being made. Whoever wants to know what became of it can't be told that it isn't there.
+        make_user(server, c, "bob")
+        made, kept = 0, 0
+        # Its number is saved first, and its name later. So the disk stops working after each number of flushes.
+        for turn in range(10):
+            # A new start, because after many failures in a row the server waits a minute before it tries that disk again.
+            check(server.stop() == 0, "it didn't stop")
+            server.start()
+            c, bob, name = server.client(), server.client("bob"), f"new {turn}"
+            server.fail_flush("/users/", lose=turn % 2 == 0, always=100, after=turn // 2)
+            try:
+                c.manage("create_database", database=name)
+            except Refused as e:
+                if e.maybe_done:
+                    made += 1
+                    check((got := refusal(c.ask, "create table T (n int)", database=name)) == "database_unavailable", f"nobody knows whether this database was made, and a request in it got {got or 'done'}")
+                    check((got := refusal(bob.ask, "create table T (n int)", database=name)) == "unknown_database", f"someone who may not see it got {got or 'done'}")
+            server.mend()
+            until = time.monotonic() + 90
+            while ((got := refusal(c.ask, "create table T (n int)", database=name)) == "database_unavailable" or refusal(c.manage, "list_databases")) and time.monotonic() < until:
+                time.sleep(0.05)
+            listed = name in c.manage("list_databases")["databases"]
+            check(listed == (got is None), f"with {got or 'an answer'} from it, the list says {listed}")
+            kept += listed
+        check(made > 0, "no new database was in doubt, so this shows nothing")
+        print(f"  {sure} removals were in doubt, and {made} new databases. {kept} of those were there afterwards")
+        time.sleep(2)
+        check(" stays" not in server.log(), f"the files of a database that never came to be are still there: {server.odd_lines()[-3:]}")
         check(server.stop() == 0, "it didn't stop")
     # The commands have to say it too, wherever in their work the disk stops working.
     for action, name, done in (("remove-database", "shop", "Removed"), ("create-database", "new", "Made")):
@@ -725,6 +774,37 @@ def removal_in_doubt(program):
         else:
             check(False, f"{action} still fails after {works} flushes")
         check(unsure > 0, f"{action} was never in doubt, so this shows nothing")
+
+
+def while_making(program):
+    """While a database is being made, the save of another change fails, so the server reads its list again. The new one is on it, and
+    only half made. It mustn't be taken for what's left of one that nobody finished."""
+    with Real(program, ("one",), plug=True) as server:
+        server.env["PLUG_SLOW"] = f"200 {server.data}/databases/2"
+        server.start()
+        c, got = server.client(timeout=60), []
+        making = threading.Thread(target=lambda: got.append(refusal(server.client(timeout=60).manage, "create_database", database="two")))
+        making.start()
+        until = time.monotonic() + 30
+        while not (server.data / "databases/2/data.new").exists() and time.monotonic() < until:
+            time.sleep(0.005)
+        server.fail_flush("/users/log")
+        failed = refusal(c.manage, "remove_database", database="one")
+        server.mend()
+        while refusal(c.manage, "list_databases") and time.monotonic() < until:
+            time.sleep(0.02)
+        check(failed is not None and making.is_alive(), "nothing failed while the database was being made, so this shows nothing")
+        making.join()
+        check(got == [None], f"making a database got {got[0]}, because another change failed meanwhile")
+        for again in (False, True):
+            if again:
+                check(server.stop() == 0, "it didn't stop")
+                server.start()
+                c = server.client()
+            else:
+                check((code := refusal(c.ask, "create table T (n int); insert into T set n = 7", database="two")) is None, f"a write in the new database got {code}")
+            code = refusal(c.ask, "select n from T", database="two")
+            check(code is None and c.value("select n from T", database="two") == 7, f"{'after a restart' if again else 'at first'} the row in the new database is gone: {code}")
 
 
 def another_list(program):
@@ -787,7 +867,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, another_list, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, odd_settings]
 
 
 def main():

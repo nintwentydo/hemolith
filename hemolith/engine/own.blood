@@ -43,6 +43,14 @@ fn private_folder(folder: str) needs { std.sys.Fs } fails { Error } {
     if made is .Err(e) { if e.kind != .Exists { fail disk_error(e) } }
 }
 
+/// Fails if anyone but the owner can look inside. Someone can have made the folder themselves, or it's a link to one.
+priv fn check_private(folder: str) needs { std.sys.Fs } fails { Error } {
+    let there = std.sys.Fs.open(folder, .Read) catch { e => fail disk_error(e) }
+    defer std.sys.Fs.close_quiet(move there)
+    let mode = (std.sys.Fs.stat_fd(there) catch { e => fail disk_error(e) }).mode
+    if mode & 0o077 != 0 { fail Error.OpenToOthers { folder: folder.clone() } }
+}
+
 /// Flushes a folder and every one that it's inside, so that all of them are still there after a power cut.
 ///
 /// Any of those could be new. This try can have made them, or an earlier one that stopped before it got here.
@@ -53,11 +61,9 @@ priv fn keep_folder(folder: str) needs { std.sys.Fs } fails { Error } {
     loop {
         let up = parent_of(at)
         if up == at { return }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up)) catch {
-            // Further up, a folder can be someone else's, or on a disk that can't do this. Then nothing in it was made here.
-            std.sys.IoError { kind: .Denied | .Invalid | .NotPermitted, .. } => {},
-            e => fail disk_error(e),
-        }
+        let flushed = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up))
+        // Further up, a folder can be someone else's, or on a disk that can't do this. Then nothing in it was made here.
+        if flushed is .Err(e) { if !(e.kind is .Denied | .Invalid | .NotPermitted) { fail disk_error(e) } }
         at = up
     }
 }

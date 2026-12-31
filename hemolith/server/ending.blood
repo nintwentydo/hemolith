@@ -46,6 +46,8 @@ priv fn requests(n: u64) -> str { if n == 1 { "1 request" } else { "$n requests"
 
 /// Writes a line to standard error when the server's log isn't there, before the start or after the end. If nobody reads it, the line is
 /// left out after a second. If it's a file on a disk that doesn't answer, this ends the program with an error after two.
+///
+/// It starts a thread. So a program that serves can only use it after [[get_ready]], or when it's about to end anyway.
 pub fn say_last(line: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let log = new_log()
     let started = std.sync.Atomic.new(0u64)

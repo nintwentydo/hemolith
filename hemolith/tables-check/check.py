@@ -29,14 +29,16 @@ from pathlib import Path
 from histories import Histories
 from language import Language
 from overlaps import SCRIPTS, Script
-from runner import INSIDE, Runner, Wrong
+from runner import INSIDE, WENT_BACK, Runner, Wrong
 from stories import STORIES
 from talk import Crashed, Program
 
 # What each layer promises beyond the services.
 LAYERS = {
-    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False, "slow_changes": True, "gives_up": False},
-    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True, "slow_changes": False, "gives_up": True},
+    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False, "slow_changes": True, "gives_up": False,
+               "knows_highest": False, "reads_after_failure": True},
+    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True, "slow_changes": False, "gives_up": True,
+               "knows_highest": True, "reads_after_failure": False},
 }
 
 
@@ -48,7 +50,8 @@ REQUIRED = {"answered by the reference too", "looks in the middle of a request",
                 "rows, then structure", "structure, then rows", "rows on both sides of a structure change", "two structure changes or more",
                 "ended with everything saved", "ended with unique_clash", "ended with delete_blocked", "ended with missing_row")),
             *(f"structure changed {what}" for problem in ("unique_clash", "delete_blocked", "missing_row")
-              for what in (f"with {problem} waiting", f"so that {problem} went away"))}
+              for what in (f"with {problem} waiting", f"so that {problem} went away")),
+            *(f"random histories: {what}" for what in WENT_BACK)}
 # What has to come up as well, if a layer can change the structure of a table with rows in it, or if it can't.
 SLOW = {True: {"refused: does_not_fit"}, False: {"refused: change_needs_every_row"}}
 # And what has to come up if a layer gives up when it's told to.
@@ -77,6 +80,8 @@ def attempt(options, seed, events=None, requests=0, shrinking=False, blind=False
         if events is None:
             Histories(random.Random(seed), runner, mixed=seed % 2 == 0 or options.mixed).run(requests)
             runner.check_files()
+            # A story raises these too, and that would hide it if no random history ever did.
+            runner.counts.update({f"random histories: {what}": runner.counts[what] for what in WENT_BACK})
         else:
             for event in events:
                 could = not runner.counts["refused: change_needs_every_row"]
@@ -211,6 +216,8 @@ def main():
         print(f"{n:8} {name}")
     print(f"{len(seeds)} histories, {faults} with a difference")
     required = REQUIRED | SLOW[layer["slow_changes"]] | (GIVES_UP if layer["gives_up"] else set())
+    if not layer["reads_after_failure"]:
+        required |= {"nothing could be read between a failure and the undo"}
     never = sorted(required - {name for name, n in counts.items() if n}) if options.stories is None else []
     if never:
         print("These never came up, so nothing was learned about them: " + ", ".join(never))

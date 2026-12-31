@@ -1,0 +1,85 @@
+/// The server's clock going back. A write that was saved stays saved, so an app that sends it again must never hear that its ID is no
+/// good. It would follow the advice, make a new ID, and do the write twice.
+namespace hemolith.tables
+
+/// Every way to ask about a write that has nothing left to do. `again` is what it hears, and `why` is what a second reply is refused with.
+/// Nothing that's kept may change.
+priv fn never_twice(mut s: Session, hour: u64, write: hemolith.run.WriteKey, again: hemolith.run.Earlier, why: str) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.run.ChangeError } { provide { At(hour * HOUR) } { never_twice_now(mut s, write, again, why)? } }
+
+priv fn never_twice_now(mut s: Session, write: hemolith.run.WriteKey, again: hemolith.run.Earlier, why: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    assert standing_now(mut s, write)? == again
+    let second = hemolith.run.SavedReply { write, reply: [99] }
+    {
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            assert (try hemolith.run.Changes.finish(.Some(second.clone()), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(refused(why, 0))
+            hemolith.run.Changes.undo()
+            assert hemolith.run.Changes.keep_refusal(second)? == again
+        }
+    }
+    assert standing_now(mut s, write)? == again
+}
+
+/// A new ID from more than a day ahead is no good, whoever asks.
+priv fn too_far_ahead(mut s: Session, hour: u64, write: hemolith.run.WriteKey) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.run.ChangeError } { provide { At(hour * HOUR) } { too_far_ahead_now(mut s, write)? } }
+
+priv fn too_far_ahead_now(mut s: Session, write: hemolith.run.WriteKey) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let reply = hemolith.run.SavedReply { write, reply: [99] }
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        assert (try hemolith.run.Changes.earlier(write)) == Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(.BadWriteId)
+        assert (try hemolith.run.Changes.finish(.Some(reply.clone()), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(.BadWriteId)
+        hemolith.run.Changes.undo()
+        assert (try hemolith.run.Changes.keep_refusal(reply)) == Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(.BadWriteId)
+    }
+}
+
+test "clock: a saved write is still found when the server's clock has gone back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { At(100 * HOUR) } { create("/db", small())? }
+        let write = write_key(110, 1, 1)
+        for is_new in [true, false] {
+            let db = provide { At(85 * HOUR) } { open("/db", small())? }
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if is_new { keep(mut s, 100 * HOUR, write, 7)? }
+            // At 85, its ID is from 25 hours ahead.
+            for hour in [100u64, 86, 85, 1] {
+                never_twice(mut s, hour, write, .Same([7]), "write_id_used")?
+                never_twice(mut s, hour, write_key(110, 1, 2), .Different, "write_id_used")?
+            }
+            // Nobody has sent these.
+            assert standing(mut s, 86 * HOUR, write_key(110, 2, 1))? == .New
+            for n in [0u64, 2] { too_far_ahead(mut s, 85, write_key(110, n, 1))? }
+            check_all_is_well(mut s)?
+        }
+    }
+}
+
+test "clock: a write whose reply has gone is still refused when the server's clock has gone back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { At(100 * HOUR) } { create("/db", small())? }
+        let write = write_key(110, 1, 1)
+        for is_new in [true, false] {
+            let db = provide { At(85 * HOUR) } { open("/db", small())? }
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if is_new {
+                keep(mut s, 100 * HOUR, write, 7)?
+                // More than a day after its ID, so this one clears it away.
+                keep(mut s, 135 * HOUR, write_key(135, 1, 1), 8)?
+            }
+            for hour in [135u64, 110, 85, 1] { never_twice(mut s, hour, write, .Expired, "write_id_expired")? }
+            // Nobody has sent these. The first is below the one that went, so nobody can tell.
+            never_twice(mut s, 85, write_key(110, 0, 1), .Expired, "write_id_expired")?
+            too_far_ahead(mut s, 85, write_key(110, 2, 1))?
+            check_all_is_well(mut s)?
+        }
+    }
+}

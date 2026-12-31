@@ -105,7 +105,7 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.A
 }
 
 /// See `hemolith.server.Management.databases`.
-fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if e.is_unsure.load(.Acquire) {
         e.turn.acquire(1)
         defer e.turn.release(1)

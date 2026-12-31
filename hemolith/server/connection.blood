@@ -7,7 +7,7 @@ priv fn take_connections(waiting: std.sync.Channel<std.os.Fd>, shared: Shared)
     shared.started.fetch_add(1, .AcqRel)
     while true {
         let fd = waiting.recv() catch { std.sync.ChannelClosed {} => return }
-        with_conn(move fd) { fd, mut c => while one_request(fd, mut c, shared) {} }
+        with_conn(move fd, shared) { fd, mut c => while one_request(fd, mut c, shared) {} }
         shared.open.fetch_sub(1, .AcqRel)
     }
 }
@@ -21,7 +21,7 @@ priv fn turn_away(extra: std.sync.Channel<std.os.Fd>, shared: Shared) needs { st
         let fd = extra.recv() catch { std.sync.ChannelClosed {} => return }
         // Nobody waits for a goodbye once everything has to stop.
         if phase(shared) >= STOPPING { std.sys.Net.close_quiet(move fd); continue }
-        with_conn(move fd) { fd, mut c =>
+        with_conn(move fd, shared) { fd, mut c =>
             put_error(mut c, 503, error, "", false)
             let _ = send_all(fd, mut c, std.sys.Clock.now() + 500 * MS, shared)
             linger(fd, mut c, 500, shared)
@@ -30,12 +30,13 @@ priv fn turn_away(extra: std.sync.Channel<std.os.Fd>, shared: Shared) needs { st
 }
 
 /// Runs `body` with what a connection needs, then closes it. If the machine is out of open files the
-/// connection is closed straight away.
-priv fn with_conn(move fd: std.os.Fd, body: |std.os.Fd, mut Conn| -> ()) needs { std.sys.Net, std.sys.Poll } {
+/// connection is closed straight away, and the log says why.
+priv fn with_conn(move fd: std.os.Fd, shared: Shared, body: |std.os.Fd, mut Conn| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move fd)
-    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
+    let poll = std.sys.Poll.open() catch { e => { note_taking(shared, .Some(e.kind.message())); return } }
     let watched = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
     let c = Conn { poll, rx: std.bytes.Bytes.with_capacity(4096), tx: std.bytes.Bytes.with_capacity(4096) }
+    note_taking(shared, match watched { .Ok(_) => .None, .Err(e) => .Some(e.kind.message()) })
     if watched is .Ok(_) { body(fd, mut c) }
     std.sys.Poll.close(mut c.poll) ?? ()
 }

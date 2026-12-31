@@ -11,13 +11,14 @@ Each mistake goes into a copy of the workspace, so nothing here changes your fil
 The tests written by hand go first. The random ones only run for a mistake that those miss, unless you ask for --everything, which
 lists every test that notices each mistake.
 
-Usage: plant_mistakes.py [--only WORDS]... [--at-once N] [--everything]
+Usage: plant_mistakes.py [--only WORDS]... [--at-once N] [--everything] [--through COMMAND]
 """
 
 import argparse
 import json
 import os
 import queue
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,8 +29,11 @@ from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 PACKAGE = Path("hemolith/tables")
-BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "structure:", "check:", "log:", "stopping:", "whole:")
+BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "clock:", "structure:", "check:", "log:", "stopping:", "whole:")
 THE_REST = ("random:", "compare:", "saving:", "power:")
+
+# What runs each `blood` command, if there is anything.
+THROUGH = []
 
 # The end of the store's `Write.finish`, and a start for it that also finds out if this save had the root written again.
 LAST_OF_A_SAVE = """    s.wait_for(done?)?
@@ -40,9 +44,29 @@ LOOKS_AT_THE_ROOT = """    let before = s.store.with_desk { mut d => d.saved.gen
     s.wait_for(done?)?
     let again = s.store.with_desk({ mut d => d.saved.generation }) != before
 """
+TOO_FAR_AHEAD = "    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }\n"
 
 # What goes wrong, the file, the code as it is, and the broken version.
 MISTAKES = [
+    # The highest row number, and how many rows a delete removed
+    ("an error while finding the highest row counts as no answer", "layer.blood",
+     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n        done?",
+     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n"
+     "        match done { .Ok(last) => last, .Err(_) => .None }"),
+    ("only a disk that fails counts as no answer", "layer.blood",
+     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n        done?",
+     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n"
+     "        if done is .Err(e) && e.code == \"disk_error\" { return .None }\n        done?"),
+    ("a damaged highest row counts as no answer", "reads.blood", "    if is_bad { fail damaged_row(0) }\n    last\n", "    last\n"),
+    ("the highest row number isn't given once the request has changed the table", "reads.blood",
+     "    let last: Option<u64> = .None\n    let is_bad",
+     "    if d.work.changed.keys_view().any({ r => r.table == table }) { return .None }\n    let last: Option<u64> = .None\n    let is_bad"),
+    ("a damaged entry of a unique rule counts as no row", "finish.blood",
+     "    if is_bad { fail .Failed(fault(\"damaged_entry\", plan.indexes[i].tree)) }\n", ""),
+    ("a delete leaves the rows it cascades to out of its count", "writes.blood",
+     "    doomed.len()\n}", "    std.num.min(doomed.len(), numbers.len)\n}"),
+    ("a delete counts the rows it cleared", "writes.blood", "    doomed.len()\n}", "    doomed.len() + cleared.len()\n}"),
+
     # What belongs in a tree
     ("a link that goes both ways is only found from one end", "entries.blood",
      "    if far != 0 { push_link(mut p, at, far, number, Across { other: near, side: BOTH_SIDES - points.side }) }\n", ""),
@@ -153,19 +177,27 @@ MISTAKES = [
     ("an old write ID with no record can run", "replies.blood",
      "    if time_of(write.id) + m.s.db.keep_ms < ms { return .Expired }\n", ""),
     ("a write ID below the floor can run", "replies.blood",
-     "    if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", ""),
+     "        if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", ""),
     ("a damaged floor is used as it is", "replies.blood",
-     "    if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) { fail read_refusal(bad_meta(7)) }\n", ""),
+     "        if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) { fail read_refusal(bad_meta(7)) }\n", ""),
     ("a reply is saved by a later time than it was checked by", "finish.blood",
      "    save_request(m, plan, mut d, reply, now, cutoff)?\n", "    save_request(m, plan, mut d, reply, std.sys.Clock.wall().ns, cutoff)?\n"),
     ("a refusal is saved by a later time than it was checked by", "replies.blood",
      "save_one_reply(m, mut d, r, now)? }", "save_one_reply(m, mut d, r, std.sys.Clock.wall().ns)? }"),
     ("a write ID can be from next week", "replies.blood",
-     " || time_of(write.id) > ms + MOST_AHEAD", ""),
+     TOO_FAR_AHEAD, ""),
+    ("a saved write is refused if the clock has gone back past its ID", "replies.blood",
+     "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n", TOO_FAR_AHEAD + "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n"),
+    ("a write whose reply has gone is refused if the clock has gone back past its ID", "replies.blood",
+     "    let floor: Vec<u8> = []\n", TOO_FAR_AHEAD + "    let floor: Vec<u8> = []\n"),
     ("a reply is cleared too soon", "replies.blood",
      "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {"),
     ("saving a reply doesn't look for one that's there", "replies.blood",
      "    match look_earlier(m, mut w, r.write, now)? {\n", "    if true { return }\n    match look_earlier(m, mut w, r.write, now)? {\n"),
+    ("finish replaces a reply that's there", "replies.blood",
+     "        .Same(_) | .Different => fail refused(\"write_id_used\", 0),\n", "        .Same(_) | .Different => {},\n"),
+    ("finish keeps a reply for a write that's too old", "replies.blood",
+     "        .Expired => fail refused(\"write_id_expired\", 0),\n", "        .Expired => {},\n"),
     ("a refusal replaces a reply that's there", "replies.blood",
      "        if earlier is .New { save_one_reply(m, mut d, r, now)? }", "        save_one_reply(m, mut d, r, now)?"),
     ("a reply isn't in the log", "finish.blood",
@@ -250,7 +282,7 @@ MISTAKES = [
     ("after a change that failed, reads can see half of it", "layer.blood",
      "    if d.phase is .Failed { fail fault(\"must_undo\", 0) }\n", ""),
     ("a damaged floor is used if it's as long as an ID", "replies.blood",
-     "    if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) {", "    if floor.len() != 16 {"),
+     "        if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) {", "        if floor.len() != 16 {"),
     ("a tidy-up that fails after the first save since the last one says that nobody knows", "../store/write.blood", LAST_OF_A_SAVE,
      LOOKS_AT_THE_ROOT + "    if again { s.tidy_if_due()? } else { s.tidy_if_due() ?? {} }\n"),
     ("a tidy-up that fails after a later save says that nobody knows", "../store/write.blood", LAST_OF_A_SAVE,
@@ -367,13 +399,38 @@ MISTAKES = [
      "        width *= 2\n", "        width *= 4\n"),
     ("a big sort never looks", "finish.blood",
      "                if sorted.len() % SORTED_AT_ONCE == 0 { cutoff.check()? }\n", ""),
+    # What the third review found that no test noticed
+    ("`finish` never looks between one reference and the next", "finish.blood",
+     "    for i in 0..plan.indexes.len() {\n        cutoff.check()?\n        let .Points(points)", "    for i in 0..plan.indexes.len() {\n        let .Points(points)"),
+    ("`delete` never looks while it reads the rows it was given", "writes.blood",
+     "    for number in numbers {\n        cutoff.check()?\n        let row = RowKey", "    for number in numbers {\n        let row = RowKey"),
+    ("after a save that nobody knows about, reads come from before it", "layer.blood",
+     "        if done is .Ok(_) | .Err(.MaybeSaved(_)) {\n            d[0].phase = .Idle\n            d[0].is_over = true\n        } else { d[0].plan = own }",
+     "        if done is .Ok(_) {\n            d[0].phase = .Idle\n            d[0].is_over = true\n        } else if done is .Err(.MaybeSaved(_)) { d[0].phase = .Idle } else { d[0].plan = own }"),
+    ("a refusal that's kept while a request is open waits for that request's turn", "replies.blood",
+     "    if d.phase is .Open | .Failed { fail refused(\"already_begun\", 0) }\n", ""),
+    ("the full check takes any 16 bytes as a write ID", "check.blood",
+     "value.len() < FINGERPRINT || !hemolith.value.is_v7(id_at(key, 0)) {", "value.len() < FINGERPRINT {"),
+    ("the full check doesn't look at which version of its table a row is from", "check.blood",
+     "    if row.version > t.version || form.is_err() {", "    if form.is_err() {"),
+    ("the full check doesn't look at the form of a row's values", "check.blood",
+     "    if row.version > t.version || form.is_err() {", "    if row.version > t.version {"),
+    ("the full check doesn't look at what's kept with an ID that's been used up", "check.blood",
+     "if key.len() != 16 || !is_empty { c.report(\"bad_used_id\"", "if key.len() != 16 { c.report(\"bad_used_id\""),
+    ("a damaged link is read as a link to nothing", "reads.blood",
+     "        let .Some(across) = across_in(bytes) else { is_bad = true; return false }\n        batch.add_link(",
+     "        let across = across_in(bytes) ?? Across { other: 0, side: 1 }\n        batch.add_link("),
+    # The saving test used to let this one through. Saves would save the root again for nothing, and if that failed, an app would hear that
+    # nobody knows about a write that was safe.
+    ("the store forgets that a tidy-up has told the root how long the log's files are", "../store/tidy.blood",
+     "        d.unsure = 0\n        d.known = known\n", "        d.unsure = 0\n        d.known = Known { sizes: d.known.sizes, reached: known.reached }\n"),
 ]
 
 
 def test(folder, names):
     """Runs the tests with these words in their names, and answers with Blood's own report."""
     env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS=os.environ.get("BLOOD_JOBS", "4"), BLOOD_TEST_TIMEOUT_MS="90000")
-    command = ["blood", "--db", str(folder / "cache"), "--json", "test", str(PACKAGE)]
+    command = [*THROUGH, "blood", "--db", str(folder / "cache"), "--json", "test", str(PACKAGE)]
     for name in names:
         command += ["-k", f"hemolith.tables.{name}"]
     run = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
@@ -433,7 +490,9 @@ def main():
     args.add_argument("--only", action="append", help="plant only the mistakes with these words in their description")
     args.add_argument("--at-once", type=int, default=6, help="how many to run at the same time")
     args.add_argument("--everything", action="store_true", help="run every test for every mistake")
+    args.add_argument("--through", default="", help="a command that runs each `blood` command, such as one that waits for free memory")
     args = args.parse_args()
+    THROUGH[:] = shlex.split(args.through)
     chosen = [m for m in MISTAKES if not args.only or any(words in m[0] for words in args.only)]
     for what, file, old, _ in chosen:
         count = (WORKSPACE / PACKAGE / file).read_text().count(old)

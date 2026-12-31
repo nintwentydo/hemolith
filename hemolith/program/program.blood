@@ -165,7 +165,7 @@ priv fn serve(folder: str)
     let e = hemolith.engine.open_for_keepers(folder, options) catch { why => fail cant_open(folder, why) }
     settings.other_files = e.more_files()
     let shared = std.sync.Shared.new(move e)
-    // This has to come before the keepers start.
+    // This has to come before any thread starts, and so before anything is said. Otherwise SIGTERM could end the program there and then.
     let ready = try hemolith.server.get_ready(settings)
     let signals = match move ready {
         .Ok(signals) => signals,
@@ -211,7 +211,6 @@ priv fn serve(folder: str)
         for k in move keepers { std.tasks.Task.join_ok(move k) }
         kept.release(1)
         std.tasks.Task.join_ok(move watcher)
-        if shared.with({ e => e.last_notes() }) is .Some(text) { hemolith.server.say_last(text) }
     }
     let _ = std.sync.Mutex.into_inner(move unknown)
     close_all(move shared, until)

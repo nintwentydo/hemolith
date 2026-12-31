@@ -94,7 +94,7 @@ On a busy computer that shares its disk with other work, where a plain 4 KB writ
 - **With many callers, it's the turn.** An order has it for about 200 µs, and only one write has it at a time.
 - **Reading** does 1.2 million lookups a second with one reader and 9.3 million with eight, when everything fits in memory. A write going on at the same time makes no difference that we could measure.
 - **Changes all over a big table are limited by memory.** With 4 million rows, each changed row costs one 8 KB page written with 64 MB of memory, and between 0.03 and 0.4 with 1 GB.
-- **Opening after a crash** takes about 46 µs for each write in the log. So 200,000 one-row saves take about 9 seconds, and a log of 64 MB with 100 rows to a write takes about 2. A smaller `log_limit` makes the worst case shorter.
+- **Opening after a crash** takes about 46 µs for each write in the log. So 200,000 one-row saves take about 9 seconds. Bigger writes take longer each: 5,300 writes of 100 rows, which is 59 MB of log, took about 6 when the computer was busier. A smaller `log_limit` makes the worst case shorter.
 
 ## Checking it
 

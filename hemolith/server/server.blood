@@ -180,6 +180,8 @@ priv struct Shared {
     priv stopping: std.sync.Semaphore,
     priv stopped: std.sync.Semaphore,
     priv log: Log,
+    /// Whether new connections can be taken.
+    priv taking: std.sync.Mutex<Trouble>,
     priv free: Free,
 }
 
@@ -214,7 +216,7 @@ pub fn serve(settings: Settings)
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
         over: std.sync.Semaphore.new(0), stopping: std.sync.Semaphore.new(0), stopped: std.sync.Semaphore.new(0),
-        log: new_log(), free: all_free(settings),
+        log: new_log(), taking: new_taking(), free: all_free(settings),
     }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
@@ -260,8 +262,9 @@ pub fn serve(settings: Settings)
     }
     std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
-    let Shared { log, free, .. } = move shared
+    let Shared { log, taking, free, .. } = move shared
     end_log(move log)
+    let _ = std.sync.Mutex.into_inner(move taking)
     end_free(move free)
     if !all_started {
         fail StartError { message: "This machine didn't start the ${settings.connections + OTHER_THREADS} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
@@ -293,8 +296,8 @@ pub fn get_ready(settings: Settings) -> std.sys.SignalWatcher needs { std.sys.Po
 /// meanwhile, accepting connections included. That took up to 9 seconds on a busy machine. The table never
 /// gets shorter, so this makes it long enough before there's anyone to keep waiting.
 priv fn make_room_for_files(settings: Settings) needs { std.sys.Poll } fails { StartError } {
-    // Each connection has the connection itself, and what watches it.
-    let wanted = 2 * settings.connections + settings.other_files
+    // Each connection has the connection itself, what watches it, and a file that Blood wakes that with.
+    let wanted = 3 * settings.connections + settings.other_files
     let open: Vec<std.sys.Poller> = []
     let stopped: Option<std.sys.IoError> = .None
     while open.len() < wanted && stopped.is_none() {
@@ -338,7 +341,7 @@ priv fn cannot(what: str, e: std.sys.IoError) -> StartError { StartError { messa
 /// connection, or with accepting, ends this.
 priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
                           extra: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
@@ -358,10 +361,10 @@ priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, w
                 if in_a_row % ACCEPT_IN_A_ROW == 0 && must_stop(std.sys.Signals.wait(signals, .Some(0)) ?? .None, shared) { return }
                 continue
             },
-            .Err(e) => if is_early(e) { 0 } else { ACCEPT_PAUSE_NS },
+            .Err(e) => if is_early(e) { 0 } else { note_taking(shared, .Some(e.kind.message())); ACCEPT_PAUSE_NS },
         }
-        // Too many files are open, or a client left before it was accepted. A new connection would wake
-        // the poller straight away, so this waits on the signals alone.
+        // Too many files are open, most likely. The connection that's waiting would wake the poller straight
+        // away, so this waits on the signals alone.
         if pause == 0 { let _ = std.sys.Poll.wait(mut poll, mut events, .Some(LOOK_NS)) ?? 0 }
         if must_stop(std.sys.Signals.wait(signals, .Some(pause)) ?? .None, shared) { return }
     }
@@ -374,6 +377,15 @@ priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool {
         .Some(_) => true,
         .None => false,
     }
+}
+
+/// Thousands of connections can come and go in a second, so it takes a second without a failure before it's over.
+priv fn new_taking() -> std.sync.Mutex<Trouble> { std.sync.Mutex.new(Trouble { what: "Taking connections", calm_ns: ANOTHER_NS }) }
+
+/// Takes in whether a connection could be taken, or why not, and logs it if that's news.
+priv fn note_taking(shared: Shared, failed: Option<str>) needs { std.sys.Clock } {
+    // The line goes in while nobody else can add theirs, so the last one is always the newest.
+    shared.taking.with() { mut t => if note(mut t, failed, std.sys.Clock.now()) is .Some(line) { say(shared.log, line) } }
 }
 
 /// How many connections are accepted before it looks for a signal.
