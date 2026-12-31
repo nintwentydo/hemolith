@@ -8,5 +8,7 @@ Package {
         // Only its functions on bytes are used. Blood wants everything the whole package can reach.
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
+    // Only to say how much freed memory may stay with the program. See heap.blood.
+    ffi: Ffi { symbols: ["mallopt"] }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

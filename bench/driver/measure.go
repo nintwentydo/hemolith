@@ -283,6 +283,21 @@ func (t *tally) example(s string) {
 	}
 }
 
+// Short requests have no limit of their own, so these are for all of a burst. No request that works is still waiting lateAfter its end. Then the
+// runner looks at what the server is doing, and has lookFor to do it. After that the request counts as timed out.
+var lateAfter, lookFor = 15 * time.Second, 15 * time.Second
+
+// stillThere asks the server something small on another connection. If it answers, only the request that's late is in trouble.
+func (b *Bench) stillThere(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, lookFor)
+	defer cancel()
+	began := time.Now()
+	if _, err := b.db.Settings(ctx); err != nil {
+		return fmt.Sprintf("and another connection got no answer in %.1f s: %v", time.Since(began).Seconds(), err)
+	}
+	return fmt.Sprintf("but another connection got its answer in %.3f s", time.Since(began).Seconds())
+}
+
 // burst runs one workload with n clients for a while, and returns what each saw.
 func (b *Bench) burst(ctx context.Context, workload string, n int, length time.Duration) ([]tally, time.Time, error) {
 	clients, err := b.connect(ctx, n)
@@ -294,6 +309,14 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 	tallies := make([]tally, n)
 	var wg sync.WaitGroup
 	var fatal atomic.Pointer[error]
+	bctx, giveUp := context.WithCancel(ctx)
+	defer giveUp()
+	late := time.AfterFunc(length+lateAfter, func() {
+		fmt.Printf("LATE %s with %d clients\n", workload, n)
+		time.AfterFunc(lookFor, giveUp)
+		fmt.Printf("LATE %s\n", b.stillThere(ctx))
+	})
+	defer late.Stop()
 	watchdog := time.AfterFunc(length+60*time.Second, func() {
 		fmt.Fprintf(os.Stderr, "%s with %d clients hung for a minute past its end\n", workload, n)
 		os.Exit(3)
@@ -308,16 +331,16 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 			t.took = &times{}
 			before := time.Now()
 			for before.Before(end) {
-				rctx, cancel := ctx, context.CancelFunc(nil)
+				rctx, cancel := bctx, context.CancelFunc(nil)
 				if limited {
-					rctx, cancel = context.WithTimeout(ctx, b.limit)
+					rctx, cancel = context.WithTimeout(bctx, b.limit)
 				}
 				wrong, err := w.do(rctx, workload)
 				after := time.Now()
+				if err != nil && rctx.Err() != nil {
+					t.timeouts++
+				}
 				if cancel != nil {
-					if err != nil && rctx.Err() != nil {
-						t.timeouts++
-					}
 					cancel()
 				}
 				switch {

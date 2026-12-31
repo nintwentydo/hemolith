@@ -36,7 +36,7 @@ func isWrite(w string) bool {
 }
 
 // slowKind says whether a workload gets a time limit on every request. The point reads and writes skip it,
-// because setting one costs a good part of what they take. A watchdog stops the whole run if one of those hangs.
+// because setting one costs a good part of what they take. If one of those hangs, the end of its burst sets a limit instead. See lateAfter.
 func slowKind(w string) bool {
 	switch w {
 	case "products_by_category", "friends_of_friends", "reachable_3", "shortest_route", "filtered_route", "friend_feed":

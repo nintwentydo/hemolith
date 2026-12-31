@@ -16,7 +16,7 @@ import (
 	"github.com/neo4j/neo4j-go-driver/v6/neo4j/config"
 )
 
-var neoPort = port(47687)
+var neoPort = port(27687)
 
 func init() {
 	register(Spec{
