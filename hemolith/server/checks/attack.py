@@ -2355,7 +2355,7 @@ class Hanging:
     """Has things hang in the server, and notes each line about that with when it came."""
 
     def __init__(self, server):
-        self.server, self.lines, self.got, self.threads, self.planned = server, [], {}, [], None
+        self.server, self.lines, self.got, self.threads, self.ends, self.gaps = server, [], {}, [], None, []
         self.started = time.monotonic()
 
     def now(self):
@@ -2394,14 +2394,16 @@ class Hanging:
             self.file(place, "go").touch()
 
     def watch(self, until, lines=0):
-        """Looks at the log until then, or a bit longer if the machine stood still or there aren't as many lines yet.
-
-        With each line goes when somebody meant to stop looking for it. What's there at the first look came after the end of the watch before."""
-        begun, planned = self.now(), self.planned or until
+        """Looks at the log until then, or a bit longer if the machine stood still or there aren't as many lines yet."""
+        begun = self.now()
+        # What a check does between two watches should come right after the first. If it came late, the server may have said one more thing
+        # by then, or be about to.
+        if self.ends is not None and begun - self.ends > 0.5:
+            self.gaps.append((self.ends, begun + 5))
+        self.ends = until
         while (now := self.now() - self.frozen(begun)) < until or len(self.lines) < lines and now < until + 8:
             found = re.findall(r"^((?:Request \d+ |Upkeep has been ).*)$", self.server.log(), re.M)
-            self.lines += [(self.now(), self.frozen(0), line, planned) for line in found[len(self.lines):]]
-            planned = self.planned = until
+            self.lines += [(self.now(), self.frozen(0), line) for line in found[len(self.lines):]]
             time.sleep(0.02)
 
     def check(self, *wanted):
@@ -2416,16 +2418,16 @@ class Hanging:
             least = [int(n) for n in re.findall(r"\((\d+)\)", want)]
             pattern = re.sub(r"\\\(\d+\\\)", r"(\\d+)", re.escape(want))
             here = []
-            for at, frozen, line, planned in left:
+            for at, frozen, line in left:
                 if found := re.fullmatch(pattern + LATE, line):
                     *numbers, late = (int(n or 0) for n in found.groups())
                     more = frozen + late
                     if first + after <= at <= last + after + 5 + more and all(n - (last - first) <= m <= n + 4 + more for n, m in zip(least, numbers)):
-                        here.append((at, frozen, line, planned))
+                        here.append((at, frozen, line))
             expect(here, f"no line like {want!r} {after} s after something between {first:.1f} and {last:.1f} s. These came: {self.lines}")
             left.remove(here[0])
-        # One that came after the planned end can be the next reminder, if this script stood still and so looked for longer.
-        left = [(at, frozen, line) for at, frozen, line, planned in left if at <= planned]
+        # One that came after the last watch should have ended, or in such a gap, can be the next reminder.
+        left = [(at, frozen, line) for at, frozen, line in left if at <= self.ends and not any(a < at < b for a, b in self.gaps)]
         expect(not left, f"these lines shouldn't be there: {left}")
 
     def finish(self):
@@ -2509,12 +2511,17 @@ def users_lock_hangs(server, ann):
     h.wait_until("the last one never got its turn", lambda: "has the turn" in h.got and server.held()["running"] == 1)
     waited = (before, h.now())
     h.watch(waited[1] + 8 + LAST_PIECE + LINGER + PAST + 2.5, 3)
-    h.check((nowhere, 1 + LAST_PIECE + LINGER + PAST, "Request 3 to /query has been going for (18) s. It has been in Management.with_users for (17) s."),
-            (nowhere, 1 + LAST_PIECE + LINGER + PAST + PAUSE, "Request 3 to /query has been going for (28) s. It has been in Management.with_users for (27) s."),
-            (waited, 8 + LAST_PIECE + LINGER + PAST, "Request 4 to /query is (17) s past its time limit. It has been in Management.with_users for (24) s."))
     h.let_go("users_lock")
     h.finish()
     expect(h.got == {"has the turn": "yes", "no such database": "unknown_database", "waited": "out_of_time"}, f"got {h.got}")
+    # A request gets its number when the server reads its first byte, and the last one can be sooner there. Its own line says which it was.
+    # That line can come a moment after the answer.
+    numbers = lambda: [n for code in ("unknown_database", "out_of_time") for n in re.findall(rf" request=(\d+) status=\d+ code={code} ", server.log())]
+    h.wait_until("those two have no line of their own", lambda: len(numbers()) == 2)
+    first, last = numbers()
+    h.check((nowhere, 1 + LAST_PIECE + LINGER + PAST, f"Request {first} to /query has been going for (18) s. It has been in Management.with_users for (17) s."),
+            (nowhere, 1 + LAST_PIECE + LINGER + PAST + PAUSE, f"Request {first} to /query has been going for (28) s. It has been in Management.with_users for (27) s."),
+            (waited, 8 + LAST_PIECE + LINGER + PAST, f"Request {last} to /query is (17) s past its time limit. It has been in Management.with_users for (24) s."))
 
 
 def upkeep_hangs(server, ann):
@@ -2571,7 +2578,8 @@ def stop_while_things_hang(server, ann):
     began = (before, h.wait_for("run"))
     # The server isn't told to give up on anything before this has ended.
     h.ask("all of its time", lambda: server.client(timeout=90).value("wait 90000", time_limit_ms=68_000))
-    h.watch(1)
+    h.wait_until("the last request never began", lambda: server.held()["running"] == 2)
+    h.watch(h.now() + 1)
     server.process.send_signal(signal.SIGTERM)
     h.watch(began[1] + 20.5, 1)
     h.let_go("run")
