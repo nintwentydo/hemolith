@@ -182,7 +182,7 @@ test "a rule that a change breaks is named, with what's wrong and no place in th
         defer MemoryStore.release(move store)
         for (text, wanted) in [
             ("alter table T alter column a type float", "The rule check (a < b) on T doesn't work after this change. Can't compare 'a', which is a float, with 'b', which is an int."),
-            ("alter table T alter column x drop value 'b'", "The rule check (x > y) on T doesn't work after this change. Can't compare 'x', which is an enum, with 'y', which is an enum."),
+            ("alter table T alter column x drop value 'b'", "The rule check (x > y) on T doesn't work after this change. Can't compare 'x' with 'y'. They're enums that don't have the same choices in the same order."),
         ] {
             let said = say(store, text, Params.new(), anything)
             assert said == "type_mismatch at nowhere: $wanted []"
@@ -907,6 +907,8 @@ test "a type with thousands of choices doesn't get in the way of a small change"
         let store = store_with("create type Big as enum (${choice_list(12_000)}); create type E as enum ('a', 'b'); create type F as enum ('a', 'b', 'c');
             create table Other (k Big optional); create table T (n int, e E optional, own enum ('a', 'b') optional); insert into T set n = 1, e = 'a', own = 'b'")?
         defer MemoryStore.release(move store)
+        // Any change copies the whole structure first.
+        let copying = copy_effort(structure_of(store)?)
         for (text, said) in [
             ("alter table T add column x int optional", "changed 0 "),
             ("alter table T alter column e type F", "changed 0 "),
@@ -916,7 +918,7 @@ test "a type with thousands of choices doesn't get in the way of a small change"
             ("alter table Other alter column k type F", "changed 0 "),
         ] {
             let (effort, _) = checking_effort(store, text.clone(), Params.new())?
-            assert effort < MOST_EFFORT / 100
+            assert effort < copying + MOST_EFFORT / 100
             assert say(store, text.clone(), Params.new(), anything) == said
         }
     }
@@ -944,8 +946,9 @@ test "a type that a request makes counts for the changes that come after it" {
         let drops: Vec<str> = ["alter type E drop value 'c$i'" for i in 0..5_000u64]
         let (alone, _) = checking_effort(store, make, Params.new())?
         let (both, _) = checking_effort(store, "$make; ${std.text.join(drops, "; ")}", Params.new())?
-        // Each of them is looked for among all the choices there are.
-        assert both - alone >= 5_000 * 6_000 / NAMES_PER_EFFORT
+        // Each of them is looked for among the choices that are still there: 6,000 for the first one, and 1,001 for the last.
+        let looks: u64 = 5_000 * (6_000 + 1_001) / 2
+        assert both - alone >= looks / NAMES_PER_EFFORT && both - alone < 2 * looks / NAMES_PER_EFFORT
     }
 }
 

@@ -544,12 +544,13 @@ test "every copy of a long value counts while a request is checked" {
         let (once, _) = checking_effort(kinds, "select k from T where k = 'c5'", Params.new())?
         let (often, _) = checking_effort(kinds, "select k from T where k = 'c5'${" or k = 'c5'".repeat(9)}", Params.new())?
         assert often - once >= 9 * 1_600 / CHOICES_PER_EFFORT
-        // Making a type compares its choices with each other, however it's written.
+        // Making a type compares each of its choices with the ones before it, however it's written.
         let many = std.text.join(["'c$i'" for i in 0..800u64], ", ")
         for text in ["create type K as enum ($many)", "create table K (k enum ($many))", "alter table A add column k enum ($many) optional", "alter table E alter column k type enum ($many)"] {
             let (effort, _) = checking_effort(store, text, Params.new())?
-            if effort < 800 * 800 / 8 { dbg("${text[..30]}: $effort") }
-            assert effort >= 800 * 800 / 8
+            let pairs: u64 = 800 * 799 / 2
+            if effort < pairs / NAMES_PER_EFFORT { dbg("${text[..30]}: $effort") }
+            assert effort >= pairs / NAMES_PER_EFFORT
         }
         // So the places of all of them fit in 32 bits, whatever a request holds.
         assert MOST_EFFORT * (BYTES_PER_EFFORT + 1) < MOST_HELD_BYTES
