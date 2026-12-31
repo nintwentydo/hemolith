@@ -79,6 +79,8 @@ MISTAKES = [
     ("links are deleted as if the server had made them", E + "folders.blood", "    there.kind == .File\n", "    there.kind != .Dir\n", ("old_list.py", "--only", "mixed up")),
     ("a folder that's a mix of two databases is used and deleted", E + "folders.blood",
      "        if found.is_some() || !is_plain_file(", "        if !is_plain_file(", ("old_list.py", "--only", "mixed up")),
+    ("any file whose name starts like a mark counts as one", E + "folders.blood",
+     "    (try std.Uuid.parse(id)) is .Ok(_)\n", "    !id.is_empty()\n", ("old_list.py", "--only", "not its own")),
     ("a database's files go while another server uses them", E + "folders.blood",
      "if why.kind == .WouldBlock { return .Some(\"another program has that database open\") }; fail disk_error(why)", "let _ = why", ("old_list.py", "--only", "mixed up")),
     ("rows can be saved in a database that may be gone already", E + "place.blood", "    if p.is_in_doubt {", "    if false {", databases("removal_in_doubt")),
