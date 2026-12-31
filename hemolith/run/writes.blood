@@ -277,7 +277,13 @@ priv fn new_table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> Ta
         take_effort(mut c, text.len(), NOWHERE)?
         let .Some(request) = parse_condition(text) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
         let .Some(id) = only_filter(request) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
-        let condition = rule(mut c, Asked { request, text, everything: q.everything, hidden: q.hidden, may_restructure: q.may_restructure, params: q.params, now: q.now }, t, id)?
+        let condition = rule(mut c, Asked { request, text: as_request(text), everything: q.everything, hidden: q.hidden, may_restructure: q.may_restructure, params: q.params, now: q.now }, t, id) catch { stop => {
+            // Only a change to the structure can do this to a rule. The place is one in the rule and not in the request.
+            if c.problem is .Some(why) {
+                if !(why.kind is .WorkLimit) { c.problem = .Some(refusal(why.kind, .None, "The rule check ($text) on ${t.name} doesn't work after this change. ${why.message}")) }
+            }
+            fail stop
+        } }
         checks.push(PlanCheck { condition, text: text.to_owned() })
     }
     TablePlan { number: t.number, name: t.name.clone(), version: t.version, slots, before, starts, required, checks }

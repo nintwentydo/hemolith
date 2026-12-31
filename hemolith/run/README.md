@@ -149,7 +149,9 @@ looking at the clock.
   each comparison while sorting
 - every 64 parts of an expression that are worked out
 
-Looking for rows costs at least one, even if there are none.
+Looking for rows costs at least one, even if there are none. A change to the structure
+looks at the rows that are there already, and those don't count, because nobody could ask
+for less of that.
 
 **Memory** is the bytes that this request holds at once. Rows that belong to the
 database don't count, and neither does anything another request holds. A delete needs
