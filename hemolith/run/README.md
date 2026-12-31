@@ -78,7 +78,7 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
 - **A walk of up to three steps** (`where hops <= 3`) never takes a fourth.
 
 Each one only chooses which rows to read. Every condition is still checked on every row,
-so a shortcut can find a row too many without harm, but never one too few. Four rules
+so a shortcut can find a row too many without harm, but never one too few. Five rules
 are easy to break:
 
 - **A row past the limit can still refuse the request**, by dividing by zero for
@@ -92,6 +92,11 @@ are easy to break:
     is the default). So does a change to the structure. Both are quick to tell, but they can
     be wrong about it: the rows after them are read the slow way for nothing.
   - Once they've ended, they stay ended for the rest of the request.
+  - Some loops have the same plan either way and still run slower while a reference could
+    point at a missing row. `runs_slower` in `choose.blood` has to know about each of them,
+    or nothing finds out that every row is there.
+- **A unique rule only has to hold once the request ends.** Until then, two people can have
+  a hundred links between them where the rule says one.
 - **A shortcut that turns out to be no help is given up.** Starting from another table is
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that

@@ -11,7 +11,9 @@ priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { R
         answer = .None
         let schema: view hemolith.schema.Schema = schema_before(ready, i)
         // Once nothing after it can use the answer, a step doesn't find out whether every row is there.
-        let look = !(r.allowed is .OnlyPlainly) && !ready.quicker.is_empty() && i < ready.quicker[ready.quicker.len() - 1].at
+        let look = !r.may_miss && !(r.allowed is .OnlyPlainly) && !ready.quicker.is_empty() && i < ready.quicker[ready.quicker.len() - 1].at
+        // With next to no rows, a shortcut can take a little more than looking at all of them. If that's too much, the request starts over without.
+        if !r.may_miss && quicker_for(ready, i).is_some() { r.took_a_chance = true }
         match step_at(ready, i, r.may_miss) {
             .Read(s) => {
                 let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?

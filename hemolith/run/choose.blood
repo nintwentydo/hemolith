@@ -115,6 +115,7 @@ priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move
         way = choose(mut c, q, level, source, filters, safe, all_safe, possible)?
         // It looks for the row that the reference has to point at.
         if way is .ByLink { index, .. } { for table in index_targets(q, source, index) { might_name(mut c, table) } }
+        if c.may_miss && runs_slower(c.plan, source, way) { c.lost_shortcut = true }
         filters = cheap_first(c.plan, move filters, safe)
         // Moving them only happens among the safe ones, so this list still matches.
     }
@@ -126,6 +127,18 @@ priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move
     number
 }
 
+/// Whether a loop takes longer to run while a reference could point at a missing row, though its plan is the same. See [[Runner.may_miss]].
+priv fn runs_slower(p: Plan, source: Source, way: Way) -> bool {
+    match way {
+        // If there's no such row, or the login can't know, it looks at every row that could point at it.
+        .ByLink { target, .. } => !is_found(p, target),
+        // Both ends are known. See `between.blood`.
+        .ById(_) => source is .Pair { .. },
+        // A walk looks up each row that it goes through.
+        _ => source is .Routes(_),
+    }
+}
+
 /// Whether working something out for one row more, or one row fewer, could change whether the request
 /// is refused. A `one` that's the same for every row has been looked up by then, so it's safe.
 priv fn is_safe(p: Plan, id: u32, may_miss: bool) -> bool {
@@ -134,7 +147,7 @@ priv fn is_safe(p: Plan, id: u32, may_miss: bool) -> bool {
     match node.op {
         .Small(s) => return node.reads == NOTHING && p.smalls[s.to_u64()].work is .One,
         .Compare { .. } | .IsNull { .. } | .Not(_) | .Every { .. } | .Either { .. } | .WithTable(_) => {},
-        .Through { .. } | .ThroughId(_) => if may_miss { return false },
+        .Through { base, .. } | .ThroughId(base) => if may_miss && !is_found(p, base) { return false },
         _ => return false,
     }
     let inside: Vec<u32> = []
