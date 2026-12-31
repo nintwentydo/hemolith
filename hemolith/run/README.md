@@ -72,6 +72,8 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
   the shorter list ends.
 - **The start of an order.** If an index gives rows in order of `at`, a request for the
   newest ten by `at, id` reads a few rows, sorts the ones that tie, and stops.
+- **A page in order of ID.** With a `limit`, `where id > $last order by id` goes straight
+  to that row and reads on from there, forwards or backwards.
 - **The newest few of several groups.** For the newest posts by a person's friends, it
   reads the newest few of each friend and stops when no other post can be newer.
 - **A list that's the same for every row** is read once and kept.
@@ -89,9 +91,9 @@ are easy to break:
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that
   leaves the request short of work or memory, it starts over and only goes the plain way.
-  The start of an order is given up like that too. So a shortcut can never get a request
-  refused, and it never makes one do more than twice the work it's allowed. `turns.blood`
-  has the details.
+  The start of an order and the order of ID are given up like that too. So a shortcut can
+  never get a request refused, and it never makes one do more than twice the work it's
+  allowed. `turns.blood` has the details.
 - **A request never starts from a table that its login can't read.** It can name a row
   there, as in `author.id = $x`, without asking for that right. If it read the table
   anyway, the work and the time would say whether the row is there.

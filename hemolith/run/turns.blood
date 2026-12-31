@@ -13,7 +13,7 @@
 // memory. Then the whole request starts over, and this time every loop goes the plain way. That run says whether it's refused. So a shortcut can never
 // get a request refused, and it never makes one do more than twice the work it's allowed. See [[ran_short]].
 //
-// The same goes for an index that only gives the start of an order, though that takes no turns. It can cost more than it saves too.
+// The same goes for an index that only gives the start of an order, and for the order of ID, though those take no turns. They can cost more than they save too.
 //
 // **A turn that's lost leaves nothing half done.** What it was working on is dropped. What it found out is kept if it's just as true for the other way,
 // such as what a small table says that's the same for every row.

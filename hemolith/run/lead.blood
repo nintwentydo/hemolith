@@ -58,6 +58,7 @@ priv fn narrows(way: Way) -> bool {
     match way {
         .All => false,
         .ByIndex(w) => !w.equal.is_empty() || w.above.is_some() || w.below.is_some(),
+        .InOrder(w) => w.above.is_some() || w.below.is_some(),
         .ById(_) | .ByLink { .. } | .Lead(_) | .Each(_) => true,
     }
 }
@@ -66,7 +67,7 @@ priv fn narrows(way: Way) -> bool {
 priv fn is_tight(p: Plan, t: hemolith.schema.Table, way: Way) -> bool {
     match way {
         .ById(_) | .ByLink { .. } => return true,
-        .All | .Lead(_) | .Each(_) => return false,
+        .All | .InOrder(_) | .Lead(_) | .Each(_) => return false,
         .ByIndex(w) => {
             for i in 0..w.equal.len() { if p.fields[w.equal[i].field.to_u64()].kind is .Reference(_) { return true } }
             for i in 0..t.uniques.len() { if t.uniques[i].number == w.index { return t.uniques[i].fields.len() == w.equal.len() } }
@@ -242,8 +243,9 @@ priv fn way_used(p: Plan, r: Runner, n: u32) -> view Way from { p } {
 /// The way to go instead of this one, if a request may only go the plain way.
 @inline
 priv fn plain_of(p: Plan, r: Runner, way: view Way) -> view Way from { p, way } {
-    if r.allowed is .OnlyPlainly { if way is .ByIndex(w) { if w.plain != NOTHING { return p.ways[w.plain.to_u64()] } } }
-    way
+    if !(r.allowed is .OnlyPlainly) { return way }
+    let plain: u32 = match way { .ByIndex(w) => w.plain, .InOrder(w) => w.plain, _ => NOTHING }
+    if plain == NOTHING { way } else { p.ways[plain.to_u64()] }
 }
 
 /// Finds the rows that another loop leads to, and gives this loop their numbers. Gives false if there are too many for that to pay.

@@ -22,6 +22,8 @@ priv struct LoopState {
     priv room: u64,
     priv keys: KeyRange,
     priv place: Place,
+    /// What's left of a stretch of IDs.
+    priv ids: IdRange,
     priv backwards: bool,
     priv index: u32,
     /// The row that a small table hangs off.
@@ -64,12 +66,15 @@ priv enum Coming {
     /// The row at `target`, this many times: once for each link it has with another row.
     Between(u64),
     Range,
+    InOrder,
     Routes,
 }
 
 priv const FIRST_ROWS: u64 = 16
 priv const MOST_ROWS: u64 = 256
 priv const BATCH_BYTES: u64 = 65_536
+
+priv const EVERY_ID: IdRange = IdRange { from: std.Uuid { hi: 0, lo: 0 }, to: .None }
 
 priv fn new_state() -> LoopState {
     LoopState {
@@ -84,6 +89,7 @@ priv fn new_state() -> LoopState {
         room: FIRST_ROWS,
         keys: KeyRange { from: [], to: .None },
         place: Place { bytes: [] },
+        ids: EVERY_ID,
         backwards: false,
         index: 0,
         target: RowAt { table: 0, number: 0 },
@@ -177,19 +183,26 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
 /// Part of an order is only good for leaving out the rows after the last one that's wanted. [[add_loop]] never plans one if a filter could
 /// refuse the request because of those.
 priv fn order_given(p: Plan, r: Runner, n: u32) -> (bool, u64) {
-    let .ByIndex(w) = way_used(p, r, n) else { return (false, 0) }
+    let way = way_used(p, r, n)
+    if way is .InOrder(_) { return (true, 0) }
+    let .ByIndex(w) = way else { return (false, 0) }
     // Each list is in order by itself, and then the next one starts again.
     if r.states[n.to_u64()].led is .ByEach { return (false, w.leading) }
     (w.sorted, if w.sorted { 0 } else { w.leading })
 }
 
-/// Lets a loop give up on an index that only gives an order, once it has read a good part of the table without finding enough rows. Each row
-/// that an index leads to is read on its own, which takes several times as long as going through them all.
+/// Lets a loop give up on an index that only gives an order, or on the order of ID, once it has read a good part of the table without finding
+/// enough rows. Each of those is read on its own, which takes several times as long as going through them all.
 ///
 /// [[next]] says there are no more rows when that happens. Whoever calls this has to ask [[gave_up]] then, and start over.
 priv fn may_give_up(p: Plan, mut r: Runner, n: u32) {
-    let .ByIndex(w) = way_used(p, r, n) else { return }
-    if !w.equal.is_empty() || w.above.is_some() || w.below.is_some() || !(r.states[n.to_u64()].coming is .Range) { return }
+    let coming = r.states[n.to_u64()].coming
+    match way_used(p, r, n) {
+        .ByIndex(w) => if !w.equal.is_empty() || w.above.is_some() || w.below.is_some() || !(coming is .Range) { return },
+        // A filter can say where to begin and still leave most of the table.
+        .InOrder(_) => if !(coming is .InOrder) { return },
+        _ => return,
+    }
     r.states[n.to_u64()].left = if r.wary { 1 } else { GIVE_UP_LEAST }
     r.states[n.to_u64()].may_give_up = true
 }
@@ -349,6 +362,10 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
             reset(mut r, n, table, .InHand)
             if !start_index(p, mut r, n, l, w, table)? { reset(mut r, n, table, .Scan) }
         },
+        .InOrder(w) => {
+            reset(mut r, n, table, .InHand)
+            start_in_order(p, mut r, n, w, table)?
+        },
         .Lead(x) => {
             if r.states[n.to_u64()].going is .ByLead {
                 if start_lead(p, mut r, n, table, x)? { return }
@@ -366,6 +383,44 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
             start_table(p, mut r, n, l, plain_of(p, r, p.ways[x.otherwise.to_u64()]), table)?
         },
     }
+}
+
+/// Points a loop at its rows in order of ID, or at the stretch of them that its filters leave. All of those are safe, so it reads nothing if one of
+/// them can't be true for any row.
+priv fn start_in_order(p: Plan, mut r: Runner, n: u32, w: OrderWay, table: u32) needs { Rows, std.sys.Clock } fails { Stop } {
+    r.took_a_chance = true
+    let ids = EVERY_ID
+    if w.above is .Some(edge) {
+        match eval(p, mut r, edge.value)? {
+            .Missing => return,
+            .Ref(to) if to.table == table => {
+                let first: Option<std.Uuid> = if edge.included { .Some(to.id) } else { next_id(to.id) }
+                if first is .Some(id) { ids.from = id } else { return }
+            },
+            _ => {},
+        }
+    }
+    if w.below is .Some(edge) {
+        match eval(p, mut r, edge.value)? {
+            .Missing => return,
+            .Ref(to) if to.table == table => ids.to = if edge.included { next_id(to.id) } else { .Some(to.id) },
+            _ => {},
+        }
+    }
+    set_ids(mut r.states[n.to_u64()], ids, w.backwards)
+}
+
+priv fn set_ids(mut s: LoopState, ids: IdRange, backwards: bool) {
+    s.coming = .InOrder
+    s.more = true
+    s.ids = ids
+    s.backwards = backwards
+}
+
+/// The very next ID, or `.None` after the last one. `std.Uuid.after` goes back to the start there.
+priv fn next_id(id: std.Uuid) -> Option<std.Uuid> {
+    if id.lo < std.u64.MAX { return .Some(std.Uuid { hi: id.hi, lo: id.lo + 1 }) }
+    if id.hi < std.u64.MAX { .Some(std.Uuid { hi: id.hi + 1, lo: 0 }) } else { .None }
 }
 
 /// Points a loop at a stretch of an index. Gives false if a value is missing and the rows still have to
@@ -603,6 +658,15 @@ priv fn read_more(mut s: LoopState) -> u64 needs { Rows } fails { ReadError } {
             s.numbers.reset(s.room)
             s.batch.reset(0, 0)
             s.more = Rows.range(s.index, s.keys, s.backwards, mut s.place, mut s.numbers)?
+        },
+        .InOrder => {
+            s.batch.reset(s.room, BATCH_BYTES)
+            s.more = Rows.in_order(s.table, s.ids, s.backwards, mut s.batch)?
+            let got = s.batch.len()
+            if s.more && got > 0 {
+                let last = s.batch.id(got - 1)
+                if s.backwards { s.ids.to = .Some(last) } else if next_id(last) is .Some(next) { s.ids.from = next } else { s.more = false }
+            }
         },
     }
     s.fetched = 0

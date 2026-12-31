@@ -104,7 +104,7 @@ priv fn read_plainly(store: MemoryStore, watch: TablesWatch, text: str) needs { 
 
 priv fn rows_seen(watch: TablesWatch) -> u64 {
     let looks: u64 = 0
-    for op in [TablesOp.Scan, .Get, .Find, .Range, .Links, .Targets] { looks += rows_of(watch, op) }
+    for op in [TablesOp.Scan, .Get, .Find, .InOrder, .Range, .Links, .Targets] { looks += rows_of(watch, op) }
     looks
 }
 
@@ -472,6 +472,9 @@ priv fn quick_requests() -> Vec<str> {
         "select count(*) as n from Post where author.boss = $hub",
         "select id, at from Post order by score, at desc, id limit 20",
         "select id, list(at from posts order by at desc, id limit 2) as x from Person where n = 3",
+        "select id, at from Post order by id desc limit 200",
+        "select id, at from Post where id > ${crowd_id(1_700)} and at < 40 order by id, at limit 12",
+        "select id, list(name from Person where id >= p.boss.id and n = 1 order by id limit 2) as x from Person as p where n = 3 order by id limit 3",
     ]
 }
 

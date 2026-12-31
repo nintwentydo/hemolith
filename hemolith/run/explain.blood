@@ -131,6 +131,13 @@ priv fn tell_way(p: Plan, t: Telling, table: u32, way: Way) -> str {
             let order: str = if w.backwards && !part.is_empty() { "$part, read backwards" } else { part }
             "$found$order, from ${index_words(t, table, w.index)}."
         },
+        .InOrder(w) => {
+            let parts: Vec<str> = []
+            if w.above is .Some(edge) { parts.push("id ${if edge.included { ">=" } else { ">" }} ${words(t, p, edge.value)}") }
+            if w.below is .Some(edge) { parts.push("id ${if edge.included { "<=" } else { "<" }} ${words(t, p, edge.value)}") }
+            let found = if parts.is_empty() { "every row" } else { "the rows with ${std.text.join(parts, " and ")}" }
+            "$found, in order of ID${if w.backwards { ", read backwards" } else { "" }}."
+        },
         .Lead(x) => if x.field == NOTHING { "the rows that this leads to." } else { "the rows that this leads to through ${told_field(p, t, x.field)}." },
         .Each(x) => "for each row that this finds, ${tell_way(p, t, table, p.ways[x.inner.to_u64()])}",
     }
@@ -193,7 +200,7 @@ priv fn tell_small(p: Plan, t: Telling, mut out: Vec<u8>, id: u32, depth: u64, v
 }
 
 priv fn already_sorted(p: Plan, body: u32) -> bool {
-    if p.loops[body.to_u64()].way is .ByIndex(w) { w.sorted } else { false }
+    match p.loops[body.to_u64()].way { .ByIndex(w) => w.sorted, .InOrder(_) => true, _ => false }
 }
 
 /// Sorting, skipping and stopping.
