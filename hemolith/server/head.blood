@@ -66,7 +66,7 @@ priv fn check_head(rx: [u8], head: http.RequestHead, h: Headers, settings: Setti
     let host = h.host ?? b""
     if !host_allowed(host, settings.host_names) {
         fail refusal(403, .NotAllowed, "unknown_host",
-            "This server isn't known by the name in the Host header. Use an IP address or localhost, or add the name to the server's host_names.")
+            "This server isn't known by the name in the Host header. Use an IP address or localhost, or give the server this name with its host_name setting.")
     }
     let target = piece(rx, head.target)
     if head.authority.len > 0 { fail refusal(400, .BadRequest, "bad_target", "Ask for a path such as /query, not a whole address.") }

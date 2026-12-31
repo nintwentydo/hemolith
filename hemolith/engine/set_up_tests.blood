@@ -1,0 +1,29 @@
+/// What a power cut can take while a server's folder is being made.
+///
+/// Blood's own disk for tests never forgets a folder, so this looks at what was flushed.
+namespace hemolith.engine
+
+/// Notes the name of every folder that's flushed, in `/flushed`.
+priv layer Noting(): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        let all = std.sys.Fs.read("/flushed")?
+        all.push_str("${dir.to_str_lossy()}\n")
+        std.sys.Fs.write("/flushed", all)?
+    }
+    ..
+}
+
+test "setting up: every folder that has a new one in it is flushed, however many are new" {
+    provide { std.sys.MemFs } {
+        for (folder, above) in [("/one", "/"), ("/a/two", "/a /"), ("/b/c//d/three/", "/b/c//d /b/c /b /"), ("four", "."), ("e/five", "e .")] {
+            // An earlier try can have made the folders, and stopped before it flushed any of them.
+            for _ in 0u64..2 {
+                std.sys.Fs.write("/flushed", [])?
+                provide { Noting() } { set_up(folder)? }
+                let flushed = std.sys.Fs.read_text("/flushed")?.split("\n")
+                for each in above.split(" ") { if !flushed.contains(each) { let _ = dbg((folder.clone(), each.clone(), flushed.clone())); assert false } }
+            }
+        }
+    }
+}

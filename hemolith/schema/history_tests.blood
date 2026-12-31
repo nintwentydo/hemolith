@@ -608,6 +608,8 @@ test "damaged bytes are refused, or are another good schema" (seed: u64) {
             let change = p.change(s, kind)
             if (try apply(s, [change], 0)) is .Ok(applied) { s = applied.schema.clone() }
         }
+        // Half of them are from the middle of a request, and have a table that's still to be made.
+        if p.pick(2) == 0 { s = apply(s, [.ExpectTable("StillToCome")], 0)?.schema }
         let good = save(s)?
         for _ in 0..400 {
             let bytes = p.damage(good)
@@ -869,6 +871,7 @@ priv fn Model.make(mut m: Model, change: Change, at: u64) {
         // None of these change what a row shows.
         .SetDefault { .. } | .SetOnDelete { .. } | .SetInverse { .. } | .AddUnique { .. } | .AddCheck { .. } | .DropRule { .. } => {},
         .SetEnds { .. } | .SetPairInverse { .. } | .SetNamedBy { .. } | .CreateIndex { .. } | .DropIndex(_) => {},
+        .ExpectTable(_) => {},
     }
 }
 

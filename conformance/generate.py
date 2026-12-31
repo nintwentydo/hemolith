@@ -210,7 +210,9 @@ VALUES = {
     "date": ["2026-01-31", "2026-02-28", "2024-02-29", "0001-01-01", "9999-12-31"],
     "time": ["09:30:00", "09:30:00.5", "00:00:00", "23:59:59.999999"],
     "timestamp": ["2026-01-31T09:30:00Z", "2026-01-31T09:30:00.25Z", "2025-12-31T23:59:59Z", "9999-12-31T23:59:59.999999Z"],
-    "json": [{"a": 1}, [], [1, None, "x"], "text", 5, False, {"b": {"c": [1.5]}}],
+    "json": [{"a": 1}, [], [1, None, "x"], "text", 5, False, {"b": {"c": [1.5]}},
+             # In a JSON field these say nothing about a row, so it doesn't matter that there's no such table or ID.
+             {"table": "Nothing", "id": "019b0000-0000-7000-8000-000000000001"}, {"table": "Shop", "id": "x"}],
 }
 RARE = {"int": ["9223372036854775807", "-9223372036854775808", 9007199254740991, "9007199254740992", "-9007199254740992"],
         "float": [0.1, 0.2, 0.7, 1e300, -1e300, 5e-324]}
@@ -477,6 +479,8 @@ class Maker:
             seen = [row[f] for table in self.model.values() for f, k in table.fields.items() if k == kind
                     for row in self.rows[table.name] if row[f] is not None]
             value = self.pick(seen) if seen and self.chance(0.75) else self.value(kind)
+            if word == "json" and self.chance(0.3):
+                value = self.pick(VALUES["json"][-2:])
         else:
             rows = self.rows.get(details[0], ())
             value = self.pick(rows)["id"] if rows else row_id(999)
@@ -502,6 +506,11 @@ class Maker:
         rows = self.rows.get(table, ())
         id = self.pick(rows)["id"] if rows and self.chance(0.9) else row_id(self.pick([1, 2, 999]))
         return self.param({"table": table, "id": id.upper() if self.chance(0.1) else id})
+
+    def any_row(self):
+        """A parameter that says a table and an ID, with nothing beside it that asks for a row."""
+        table = self.pick(self.model)
+        return self.table_and_id((table,)), ("table_and_id", (table,))
 
     def param(self, value):
         word = f"p{len(self.params) + 1}"
@@ -590,7 +599,7 @@ class Maker:
         if kind[0] == "boolean" and self.chance(0.6):
             return tree
         if roll < 0.65 or kind[0] == "json":
-            return t.IsNull(0, 0, tree, self.chance(0.5))
+            return t.IsNull(0, 0, self.any_row()[0] if self.chance(0.05) else tree, self.chance(0.5))
         sign = self.pick(["=", "="] + ["!=", "<", "<=", ">", ">="] * (kind[0] in ORDERED) + ["!="])
         plain = self.plain(tree, place)
         same = [x for x, k in paths if self.meets(kind, k, sign) and self.plain(x, place) != plain]
@@ -649,6 +658,8 @@ class Maker:
             table = self.pick(self.model)
             w, kind = self.pick([x for x in self.fields(table) if x[0] not in self.hidden(table) and x[1][0] != "row"])
             return dot(self.only_one(table, place), w), kind
+        if self.chance(0.04):
+            return self.any_row()
         both = [(x, k) for x, k in paths if k[0] == "table_and_id"]      # Few tables have one, so pick it more often.
         return self.pick(both if both and self.chance(0.25) else paths) if paths else (lit("number", "1"), ("int", ()))
 
@@ -658,6 +669,7 @@ class Maker:
         how = "distinct" if self.chance(0.2) else ""
         paths = self.paths(inner)
         pool = [x for x, k in paths if k[0] != "row" and (not how or k[0] in DIFFERENT) for _ in range(5 if k[0] == "table_and_id" else 1)]
+        pool += [self.any_row()[0]] if self.chance(0.1) else []
         args = tuple(self.pick(pool) if self.chance(0.85) or how else self.list(inner, depth - 1) if depth > 1 else self.number(inner, 0)
                      for _ in range(self.pick([1, 1, 1, 2])))
         order = ()
@@ -777,7 +789,7 @@ class Maker:
         fn = self.pick(["count", "count", "sum", "sum", "min", "max", "avg"])
         paths = self.paths(place)
         if fn == "count":
-            tree, kind = self.pick([(t.Star(0, 0), ("star", ())), *paths])
+            tree, kind = self.any_row() if self.chance(0.05) else self.pick([(t.Star(0, 0), ("star", ())), *paths])
             how = "distinct" if kind[0] == "row" or kind[0] not in ("json", "star") and self.chance(0.5) else ""
             return t.Call(0, 0, fn, how, (tree,), None)
         if fn in ("min", "max"):

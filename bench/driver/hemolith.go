@@ -1,77 +1,661 @@
 package main
 
-// A place for Hemolith, which can't be measured yet. Every method says "not built yet", and nothing registers it, so `all` leaves it out.
-//
-// To fill it in, once Hemolith has a server and its HTTP format is settled:
-//   - Add an init function that calls register with a Spec: the container to run, how to prepare its folder, where its logs are, and which
-//     arguments turn saving off, so that the safety check can prove it notices. postgres.go is a full example, and httpstub.go is a small one.
-//   - Give hemolithDB whatever it needs to connect, and give each hemolithClient a connection of its own.
-//   - Turn our whole-number IDs into UUIDv7 on the way in, and back again on the way out. The same number must always give the same UUID,
-//     and a higher number must give a higher UUID, because the rules for ties go by ID.
-//   - Return errUnknown for a write that may have been saved, and errNoCustomer for an order from a customer that doesn't exist.
-//   - Then run `all --size tiny --db hemolith --no-lock`. It checks every answer and plants every mistake.
-
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
 )
 
-var errNotBuilt = errors.New("hemolith: not built yet")
+var hemolithPort = port(17654)
 
-type hemolithDB struct{}
+const hemolithDatabase = "bench"
 
-type hemolithClient struct{}
-
-// These two lines stop the build if the contract in adapter.go changes and this file doesn't.
-var (
-	_ DB     = hemolithDB{}
-	_ Client = hemolithClient{}
-)
-
-func (hemolithDB) Client(context.Context) (Client, error)           { return nil, errNotBuilt }
-func (hemolithDB) Load(context.Context, string) error               { return errNotBuilt }
-func (hemolithDB) Totals(context.Context) (map[string]int64, error) { return nil, errNotBuilt }
-func (hemolithDB) Changes(context.Context) (map[string]int64, error) {
-	return nil, errNotBuilt
-}
-func (hemolithDB) Settings(context.Context) (map[string]string, error) { return nil, errNotBuilt }
-func (hemolithDB) Retries() int64                                      { return 0 }
-func (hemolithDB) Close() error                                        { return errNotBuilt }
-
-func (hemolithClient) OrderByID(context.Context, int64) (Order, bool, error) {
-	return Order{}, false, errNotBuilt
-}
-func (hemolithClient) CustomerByEmail(context.Context, string) (Customer, bool, error) {
-	return Customer{}, false, errNotBuilt
-}
-func (hemolithClient) CustomerOrders(context.Context, int64) (CustomerOrders, bool, error) {
-	return CustomerOrders{}, false, errNotBuilt
-}
-func (hemolithClient) ProductsByCategory(context.Context) ([]Category, error) {
-	return nil, errNotBuilt
+func init() {
+	register(Spec{
+		Name: "hemolith", Label: "Hemolith", IsDatabase: true,
+		Image:   "debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979",
+		Program: "hemolith.program.main", PasswordFile: "password",
+		// `setup` makes up the admin's password and prints it once.
+		Prepare: []Step{{Entrypoint: "sh", Args: []string{"-c",
+			"/program setup /data/server bench > /data/password && /program create-database /data/server bench"}}},
+		Entrypoint: "/program",
+		// 2 GB of the 3 GB for pages, as Hemolith keeps its own instead of leaving it to Linux. The other limits only make room for adding
+		// everything up after a run, which goes through every row in one request.
+		Args:      []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "work=1000000000", "memory_mb=512", "rows=100000000"},
+		LoadFiles: []string{"schema.txt"},
+		Cannot:    map[string]string{"filtered_route": "a search can't leave out links yet"},
+		Isolation: "serialisable (the only one it has)",
+		Notes:     []string{"Each request goes over HTTP, as JSON, with a password.", "It has no way to turn saving off, so the safety check can't be shown one that does."},
+	}, openHemolith)
 }
 
-func (hemolithClient) InsertOrder(context.Context, Order) error { return errNotBuilt }
-func (hemolithClient) PlaceOrder(context.Context, Order, []Item) (int64, bool, error) {
-	return 0, false, errNotBuilt
-}
-func (hemolithClient) UpdateOrder(context.Context, int64, string) (bool, error) {
-	return false, errNotBuilt
-}
-func (hemolithClient) DeleteOrder(context.Context, int64) (bool, error) { return false, errNotBuilt }
-
-func (hemolithClient) FriendsOfFriends(context.Context, int64) ([]Suggestion, error) {
-	return nil, errNotBuilt
-}
-func (hemolithClient) Reachable3(context.Context, int64) (int64, error) { return 0, errNotBuilt }
-func (hemolithClient) ShortestRoute(context.Context, int64, int64) ([]int64, error) {
-	return nil, errNotBuilt
-}
-func (hemolithClient) FilteredRoute(context.Context, int64, int64, int64) ([]int64, error) {
-	return nil, errNotBuilt
-}
-func (hemolithClient) FriendFeed(context.Context, int64) ([]FeedItem, error) {
-	return nil, errNotBuilt
+type hemolithDB struct {
+	cfg     Config
+	queries map[string]string
+	login   string
 }
 
-func (hemolithClient) Close() error { return errNotBuilt }
+func openHemolith(_ context.Context, c Config) (DB, error) {
+	q, err := readQueries(filepath.Join(c.Settings, "hemolith", "queries.txt"), "-- name: ")
+	if err != nil {
+		return nil, err
+	}
+	for items := 1; items <= 5; items++ {
+		q[fmt.Sprintf("place_order_%d", items)] = placeOrderText(items)
+	}
+	switch c.Options["feed"] {
+	case "", "client": // the driver does the last step
+	case "plain":
+		q["friend_feed"] = q["friend_feed_plain"]
+	default:
+		return nil, fmt.Errorf("feed is client or plain, not %q", c.Options["feed"])
+	}
+	return &hemolithDB{cfg: c, queries: q, login: "Basic " + base64.StdEncoding.EncodeToString([]byte("bench:"+os.Getenv("BENCH_PASSWORD")))}, nil
+}
+
+// placeOrderText is one request, so all of it happens or none of it does. `update one` refuses if the product is short.
+func placeOrderText(items int) string {
+	var take, lines, total []string
+	for i := 1; i <= items; i++ {
+		take = append(take, fmt.Sprintf("update one Product set stock = stock - $q%d where id = $p%d and stock >= $q%d", i, i, i))
+		total = append(total, fmt.Sprintf("one(Product where id = $p%d).price * $q%d", i, i))
+		lines = append(lines, fmt.Sprintf("insert into Line set order = $id, line = %d, product = $p%d, quantity = $q%d, price = one(Product where id = $p%d).price", i, i, i, i))
+	}
+	order := "insert into Order set id = $id, customer = $customer, placed_at = $placed_at, status = $status, note = $note, total = " + strings.Join(total, " + ")
+	return strings.Join(slices.Concat(take, []string{order}, lines, []string{"select total from Order where id = $id"}), ";\n")
+}
+
+// ------------------------------------------------------------ IDs
+
+// Our numbers as UUIDv7. The time in each is a moment in 2026 plus the number, so a higher number gives a higher ID. The rest looks random, as
+// it would in an app.
+const firstMoment = int64(1_767_225_600_000)
+
+func hemolithID(n int64) string {
+	x := uint64(n) + 0x9e3779b97f4a7c15
+	x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
+	x = (x ^ x>>27) * 0x94d049bb133111eb
+	x ^= x >> 31
+	ms := uint64(firstMoment + n)
+	return fmt.Sprintf("%08x-%04x-7%03x-%04x-%012x", ms>>16, ms&0xffff, x>>52, 0x8000|x>>38&0x3fff, (x*0xd6e8feb86659fd93)>>16)
+}
+
+// asNumber reads an ID back as our number.
+type asNumber int64
+
+func (n *asNumber) UnmarshalJSON(b []byte) error {
+	if len(b) != 38 || b[0] != '"' || b[9] != '-' {
+		return fmt.Errorf("%s isn't an ID", b)
+	}
+	high, err1 := strconv.ParseInt(string(b[1:9]), 16, 64)
+	low, err2 := strconv.ParseInt(string(b[10:14]), 16, 64)
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
+	*n = asNumber(high<<16 + low - firstMoment)
+	// The rest of the ID follows from the number too. If it's anything else, the server mixed up two rows.
+	if want := hemolithID(int64(*n)); string(b[1:37]) != want {
+		return fmt.Errorf("%s isn't one of ours. %d is %s", b, *n, want)
+	}
+	return nil
+}
+
+// ------------------------------------------------------------ requests
+
+type hemolithRequest struct {
+	Database   string         `json:"database"`
+	Query      string         `json:"query"`
+	Parameters map[string]any `json:"parameters,omitempty"`
+	TimeLimit  int64          `json:"time_limit_ms,omitempty"`
+}
+
+type hemolithAnswer struct {
+	Rows     []hemolithRow  `json:"rows"`
+	Changed  int64          `json:"changed"`
+	Complete bool           `json:"complete"`
+	Error    *hemolithError `json:"error"`
+}
+
+type hemolithError struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	MaybeDone bool   `json:"maybe_done"`
+}
+
+func (e *hemolithError) Error() string { return "hemolith: " + e.Code + ": " + e.Message }
+
+type hemolithRow []json.RawMessage
+
+func (r hemolithRow) read(into ...any) error {
+	if len(r) != len(into) {
+		return fmt.Errorf("expected %d columns, got %d", len(into), len(r))
+	}
+	for i, v := range r {
+		if err := json.Unmarshal(v, into[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type hemolithClient struct {
+	db   *hemolithDB
+	http *http.Client
+}
+
+func (d *hemolithDB) client() *hemolithClient {
+	t := &http.Transport{MaxIdleConnsPerHost: 1, DisableCompression: true, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext}
+	return &hemolithClient{db: d, http: &http.Client{Transport: t}}
+}
+
+type values = map[string]any
+
+// ask sends one request. If it's a write and the answer never comes, the error is errUnknown.
+func (c *hemolithClient) ask(ctx context.Context, r hemolithRequest) (hemolithAnswer, error) {
+	var a hemolithAnswer
+	r.Database = hemolithDatabase
+	body, err := json.Marshal(r)
+	if err != nil {
+		return a, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+hemolithPort+"/query", bytes.NewReader(body))
+	if err != nil {
+		return a, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", c.db.login)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return a, fmt.Errorf("%w: %w", errUnknown, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return a, fmt.Errorf("%w: %w", errUnknown, err)
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return a, fmt.Errorf("%w: status %d, %.300s: %w", errUnknown, resp.StatusCode, raw, err)
+	}
+	switch {
+	case a.Error != nil && a.Error.MaybeDone:
+		return a, fmt.Errorf("%w: %w", errUnknown, a.Error)
+	case a.Error != nil:
+		return a, a.Error
+	case resp.StatusCode != http.StatusOK || !a.Complete:
+		return a, fmt.Errorf("%w: status %d, and the answer wasn't whole", errUnknown, resp.StatusCode)
+	}
+	return a, nil
+}
+
+func (c *hemolithClient) named(ctx context.Context, name string, v values) (hemolithAnswer, error) {
+	return c.ask(ctx, hemolithRequest{Query: c.db.queries[name], Parameters: v})
+}
+
+func refusedWith(err error, code string) bool {
+	var e *hemolithError
+	return errors.As(err, &e) && e.Code == code
+}
+
+// ------------------------------------------------------------ the database
+
+func (d *hemolithDB) Client(context.Context) (Client, error) { return d.client(), nil }
+func (d *hemolithDB) Retries() int64                         { return 0 } // one write runs at a time, so none has to be run again
+func (d *hemolithDB) Close() error                           { return nil }
+
+func (d *hemolithDB) Settings(ctx context.Context) (map[string]string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:"+hemolithPort+"/health", nil)
+	if err != nil {
+		return nil, err
+	}
+	c := d.client() // so that it's a new connection
+	defer c.Close()
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return map[string]string{"saves writes": "always, before it answers"}, nil
+}
+
+// Rows go in with ordinary requests, because Hemolith has no faster way yet. This many are in each.
+const loadBatch = 250
+
+type hemolithTable struct {
+	file, insert string
+	ids          []int // which CSV columns are IDs
+}
+
+var hemolithTables = [][]hemolithTable{
+	{
+		{"customers", "insert into Customer set id = $, email = $, name = $, city = $, joined = $, note = $", []int{0}},
+		{"products", "insert into Product set id = $, sku = $, name = $, category = $, price = $, stock = $", []int{0}},
+		{"people", "insert into Person set id = $, name = $, city = $, joined = $", []int{0}},
+	}, {
+		{"orders", "insert into Order set id = $, customer = $, placed_at = $, status = $, total = $, note = $", []int{0, 1}},
+		{"friendships", "insert into Friendship set a = $, b = $, since = $", []int{0, 1}},
+		{"posts", "insert into Post set id = $, author = $, created_at = $, text = $", []int{0, 1}},
+	}, {
+		{"order_lines", "insert into Line set order = $, line = $, product = $, quantity = $, price = $", []int{0, 2}},
+		{"likes", "insert into Liked set person = $, post = $, at = $", []int{0, 1}},
+	},
+}
+
+func (d *hemolithDB) Load(ctx context.Context, csvDir string) error {
+	schema, err := os.ReadFile(filepath.Join(d.cfg.Settings, "hemolith", "schema.txt"))
+	if err != nil {
+		return err
+	}
+	c := d.client()
+	defer c.Close()
+	if _, err := c.ask(ctx, hemolithRequest{Query: string(schema)}); err != nil {
+		return err
+	}
+	for _, group := range hemolithTables {
+		var wg sync.WaitGroup
+		errs := make(chan error, len(group))
+		for _, t := range group {
+			wg.Go(func() { errs <- d.loadTable(ctx, csvDir, t) })
+		}
+		wg.Wait()
+		close(errs)
+		var all []error
+		for e := range errs {
+			all = append(all, e)
+		}
+		if err := errors.Join(all...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTable) error {
+	began := time.Now()
+	parts := strings.Split(t.insert, "$")
+	width := len(parts) - 1
+	text := func(rows int) string {
+		var s strings.Builder
+		for r := range rows {
+			if r > 0 {
+				s.WriteString("; ")
+			}
+			for i, p := range parts {
+				s.WriteString(p)
+				if i < width {
+					fmt.Fprintf(&s, "$v%d", r*width+i)
+				}
+			}
+		}
+		return s.String()
+	}
+	whole := text(loadBatch)
+	names := make([]string, loadBatch*width)
+	for i := range names {
+		names[i] = fmt.Sprintf("v%d", i)
+	}
+
+	batches := make(chan values, 8)
+	errs := make(chan error, 5)
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			c := d.client()
+			defer c.Close()
+			for v := range batches {
+				q := whole
+				if len(v) < len(names) {
+					q = text(len(v) / width)
+				}
+				if _, err := c.ask(ctx, hemolithRequest{Query: q, Parameters: v}); err != nil {
+					errs <- fmt.Errorf("%s: %w", t.file, err)
+					stop()
+					return
+				}
+			}
+		})
+	}
+	isText := textColumns[t.file]
+	v, rows := values{}, 0
+	send := func() error {
+		select {
+		case batches <- v:
+			v = values{}
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	err := eachRow(filepath.Join(csvDir, t.file+".csv"), func(cols [][]byte) error {
+		for i, col := range cols {
+			name := names[len(v)]
+			if isText != nil && isText[i] {
+				v[name] = string(col)
+				continue
+			}
+			n, err := strconv.ParseInt(string(col), 10, 64)
+			if err != nil {
+				return err
+			}
+			if slices.Contains(t.ids, i) {
+				v[name] = hemolithID(n)
+			} else {
+				v[name] = n
+			}
+		}
+		rows++
+		if len(v) == len(names) {
+			return send()
+		}
+		return nil
+	})
+	if err == nil && len(v) > 0 {
+		err = send()
+	}
+	close(batches)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		return e // why it stopped, which `err` doesn't know
+	}
+	if err == nil {
+		took := time.Since(began)
+		fmt.Fprintf(os.Stderr, "  %s: %d rows in %.1f s, %.0f a second\n", t.file, rows, took.Seconds(), float64(rows)/took.Seconds())
+	}
+	return err
+}
+
+func (d *hemolithDB) Totals(ctx context.Context) (map[string]int64, error) {
+	return d.count(ctx, false)
+}
+
+func (d *hemolithDB) Changes(ctx context.Context) (map[string]int64, error) {
+	return d.count(ctx, true)
+}
+
+// count reads every row that it adds up. The sums that need our own numbers are done here, because Hemolith only has the IDs we made from them.
+func (d *hemolithDB) count(ctx context.Context, changes bool) (map[string]int64, error) {
+	c := d.client()
+	defer c.Close()
+	out := map[string]int64{}
+	var failed error
+	each := func(query string, row func(hemolithRow) error) {
+		if failed != nil {
+			return
+		}
+		a, err := c.ask(ctx, hemolithRequest{Query: query, TimeLimit: 600_000})
+		for _, r := range a.Rows {
+			if err == nil {
+				err = row(r)
+			}
+		}
+		if err != nil {
+			failed = fmt.Errorf("%s: %w", query, err)
+		}
+	}
+	sums := func(query string, names ...string) {
+		each(query, func(r hemolithRow) error {
+			for i, name := range names {
+				var n int64
+				if err := json.Unmarshal(r[i], &n); err != nil {
+					return err
+				}
+				out[name] = n
+			}
+			return nil
+		})
+	}
+	if changes {
+		for _, n := range []string{"new_orders", "new_order_total", "new_order_lines", "new_line_quantity", "new_line_value", "new_line_products"} {
+			out[n] = 0
+		}
+		sums("select count(*) as n from Order", "orders")
+		sums("select count(*) as n from Line", "order_lines")
+		sums("select sum(stock) as n from Product", "stock")
+	} else {
+		out["line_products"], out["friend_since_seconds"] = 0, 0
+		sums("select count(*) as n from Customer", "customers")
+		sums("select count(*) as n, sum(stock) as s from Product", "products", "stock")
+		sums("select count(*) as n, sum(total) as s from Order", "orders", "order_total")
+		sums("select count(*) as n, sum(quantity) as q, sum(quantity * price) as v from Line", "order_lines", "line_quantity", "line_value")
+		each("select product.id as product, sum(quantity) as n from Line group by product", func(r hemolithRow) error {
+			var product asNumber
+			var n int64
+			err := r.read(&product, &n)
+			out["line_products"] += int64(product) * n
+			return err
+		})
+		sums("select count(*) as n from Person", "people")
+		sums("select count(*) as n from Friendship", "friendships")
+		each("select since from Friendship", func(r hemolithRow) error {
+			var since int64
+			err := r.read(&since)
+			out["friend_since_seconds"] += since / 1000
+			return err
+		})
+		sums("select count(*) as n from Post", "posts")
+		sums("select count(*) as n from Liked", "likes")
+	}
+	each("select id, status, total from Order", func(r hemolithRow) error {
+		var id asNumber
+		var status string
+		var total int64
+		err := r.read(&id, &status, &total)
+		addStatus(out, status, 1, int64(id))
+		if changes && int64(id) >= newOrderBase {
+			out["new_orders"]++
+			out["new_order_total"] += total
+		}
+		return err
+	})
+	if changes {
+		each("select product.id as product, quantity, price from Line where order.id >= '"+hemolithID(newOrderBase)+"'", func(r hemolithRow) error {
+			var product asNumber
+			var quantity, price int64
+			err := r.read(&product, &quantity, &price)
+			out["new_order_lines"]++
+			out["new_line_quantity"] += quantity
+			out["new_line_value"] += quantity * price
+			out["new_line_products"] += quantity * int64(product)
+			return err
+		})
+	}
+	return out, failed
+}
+
+// ------------------------------------------------------------ the questions
+
+func (c *hemolithClient) Close() error { c.http.CloseIdleConnections(); return nil }
+
+// one reads the only row, if there is one.
+func (a hemolithAnswer) one(into ...any) (bool, error) {
+	switch len(a.Rows) {
+	case 0:
+		return false, nil
+	case 1:
+		return true, a.Rows[0].read(into...)
+	}
+	return false, fmt.Errorf("expected one row, got %d", len(a.Rows))
+}
+
+func (c *hemolithClient) OrderByID(ctx context.Context, id int64) (Order, bool, error) {
+	o := Order{ID: id}
+	a, err := c.named(ctx, "order_by_id", values{"id": hemolithID(id)})
+	if err != nil {
+		return o, false, err
+	}
+	ok, err := a.one((*asNumber)(&o.Customer), &o.PlacedAt, &o.Status, &o.Total, &o.Note)
+	return o, ok, err
+}
+
+func (c *hemolithClient) CustomerByEmail(ctx context.Context, email string) (Customer, bool, error) {
+	u := Customer{Email: email}
+	a, err := c.named(ctx, "customer_by_email", values{"email": email})
+	if err != nil {
+		return u, false, err
+	}
+	ok, err := a.one((*asNumber)(&u.ID), &u.Name, &u.City, &u.Joined, &u.Note)
+	return u, ok, err
+}
+
+func (c *hemolithClient) CustomerOrders(ctx context.Context, id int64) (CustomerOrders, bool, error) {
+	var out CustomerOrders
+	a, err := c.named(ctx, "customer_orders", values{"id": hemolithID(id)})
+	if err != nil {
+		return out, false, err
+	}
+	var newest []hemolithRow
+	ok, err := a.one(&out.Name, &newest)
+	for _, r := range newest {
+		var o OrderBrief
+		if err == nil {
+			err = r.read((*asNumber)(&o.ID), &o.PlacedAt, &o.Status, &o.Total)
+		}
+		out.Orders = append(out.Orders, o)
+	}
+	return out, ok, err
+}
+
+func (c *hemolithClient) ProductsByCategory(ctx context.Context) ([]Category, error) {
+	a, err := c.named(ctx, "products_by_category", nil)
+	out := make([]Category, len(a.Rows))
+	for i, r := range a.Rows {
+		if err == nil {
+			err = r.read(&out[i].Name, &out[i].Products, &out[i].Stock, &out[i].Lowest, &out[i].Highest)
+		}
+	}
+	return out, err
+}
+
+func (c *hemolithClient) InsertOrder(ctx context.Context, o Order) error {
+	_, err := c.named(ctx, "insert_order", values{"id": hemolithID(o.ID), "customer": hemolithID(o.Customer), "placed_at": o.PlacedAt,
+		"status": o.Status, "total": o.Total, "note": o.Note})
+	if refusedWith(err, "missing_row") {
+		return errNoCustomer
+	}
+	return err
+}
+
+func (c *hemolithClient) PlaceOrder(ctx context.Context, o Order, items []Item) (int64, bool, error) {
+	v := values{"id": hemolithID(o.ID), "customer": hemolithID(o.Customer), "placed_at": o.PlacedAt, "status": o.Status, "note": o.Note}
+	for i, it := range items {
+		n := strconv.Itoa(i + 1)
+		v["p"+n], v["q"+n] = hemolithID(it.Product), it.Quantity
+	}
+	a, err := c.named(ctx, fmt.Sprintf("place_order_%d", len(items)), v)
+	switch {
+	case refusedWith(err, "not_one"):
+		return 0, false, nil
+	case refusedWith(err, "missing_row"):
+		return 0, false, errNoCustomer
+	case err != nil:
+		return 0, false, err
+	}
+	var total int64
+	ok, err := a.one(&total)
+	return total, ok, err
+}
+
+func (c *hemolithClient) UpdateOrder(ctx context.Context, id int64, status string) (bool, error) {
+	a, err := c.named(ctx, "update_order", values{"id": hemolithID(id), "status": status})
+	return a.Changed > 0, err
+}
+
+func (c *hemolithClient) DeleteOrder(ctx context.Context, id int64) (bool, error) {
+	a, err := c.named(ctx, "delete_order", values{"id": hemolithID(id)})
+	return a.Changed > 0, err
+}
+
+func (c *hemolithClient) FriendsOfFriends(ctx context.Context, person int64) ([]Suggestion, error) {
+	a, err := c.named(ctx, "friends_of_friends", values{"id": hemolithID(person)})
+	var out []Suggestion
+	for _, r := range a.Rows {
+		var s Suggestion
+		if err == nil {
+			err = r.read((*asNumber)(&s.Person), &s.Shared)
+		}
+		out = append(out, s)
+	}
+	return out, err
+}
+
+func (c *hemolithClient) Reachable3(ctx context.Context, person int64) (n int64, err error) {
+	a, err := c.named(ctx, "reachable_3", values{"id": hemolithID(person)})
+	if err == nil {
+		_, err = a.one(&n)
+	}
+	return n, err
+}
+
+func (c *hemolithClient) ShortestRoute(ctx context.Context, from, to int64) ([]int64, error) {
+	a, err := c.named(ctx, "shortest_route", values{"from": hemolithID(from), "to": hemolithID(to)})
+	if err != nil {
+		return nil, err
+	}
+	var route []asNumber
+	if _, err := a.one(&route); err != nil {
+		return nil, err
+	}
+	var out []int64
+	for _, n := range route {
+		out = append(out, int64(n))
+	}
+	return out, nil
+}
+
+// FilteredRoute isn't asked: a query can choose among the routes a search finds, but not which links it may use.
+func (c *hemolithClient) FilteredRoute(context.Context, int64, int64, int64) ([]int64, error) {
+	return nil, errors.New("hemolith: a search can't leave out links yet")
+}
+
+func (c *hemolithClient) FriendFeed(ctx context.Context, person int64) ([]FeedItem, error) {
+	a, err := c.named(ctx, "friend_feed", values{"id": hemolithID(person)})
+	var out []FeedItem
+	if c.db.cfg.Options["feed"] == "plain" {
+		for _, r := range a.Rows {
+			var f FeedItem
+			if err == nil {
+				err = r.read((*asNumber)(&f.Post), &f.CreatedAt, (*asNumber)(&f.Author), &f.AuthorName, &f.Text, &f.Likes)
+			}
+			out = append(out, f)
+		}
+		return out, err
+	}
+	for _, r := range a.Rows {
+		var author asNumber
+		var name string
+		var posts []hemolithRow
+		if err == nil {
+			err = r.read(&author, &name, &posts)
+		}
+		for _, p := range posts {
+			f := FeedItem{Author: int64(author), AuthorName: name}
+			if err == nil {
+				err = p.read((*asNumber)(&f.Post), &f.CreatedAt, &f.Text, &f.Likes)
+			}
+			out = append(out, f)
+		}
+	}
+	slices.SortFunc(out, func(a, b FeedItem) int {
+		return cmp.Or(cmp.Compare(b.CreatedAt, a.CreatedAt), cmp.Compare(b.Post, a.Post))
+	})
+	return out[:min(len(out), 10)], err
+}

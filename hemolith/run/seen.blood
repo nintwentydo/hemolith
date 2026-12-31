@@ -50,6 +50,12 @@ priv fn grow_seen(mut s: Seen) {
 
 /// Puts some cells in as one thing.
 priv fn place_cells(p: Plan, mut r: Runner, mut s: Seen, cells: [Cell]) -> (u64, bool) needs { std.sys.Clock } fails { Stop } {
+    // One long parameter can be in thousands of columns, so there has to be room before it's copied: once to look for it
+    // and once to keep it.
+    let long: u64 = 0
+    for i in 0..cells.len() { long += bytes_of(p, r, cells[i]).len() }
+    if bytes_held(r) + 2 * long > r.memory { fail out_of_memory(mut r) }
+    pay_for_bytes(mut r, long)?
     // Taken out while it's filled, because the bytes come from elsewhere in the runner.
     let identity = std.mem.replace(mut r.identity, [])
     identity.clear()
@@ -58,11 +64,15 @@ priv fn place_cells(p: Plan, mut r: Runner, mut s: Seen, cells: [Cell]) -> (u64,
     }
     let (number, is_new) = place(mut s, r.hash_key, identity)
     let size = identity.len()
-    r.identity = move identity
-    pay_for_bytes(mut r, size)?
+    // This buffer isn't counted, so a big one isn't kept.
+    if size <= MOST_UNCOUNTED { r.identity = move identity }
+    pay_for_bytes(mut r, size - long)?
     if is_new { hold_other(mut r, size + SEEN_EXTRA)? }
     (number, is_new)
 }
+
+/// The most that's kept to make the next entry in.
+priv const MOST_UNCOUNTED: u64 = 65_536
 
 /// What one entry takes besides its bytes: its end, its hash and about three slots.
 priv const SEEN_EXTRA: u64 = 28

@@ -1,0 +1,18 @@
+Package {
+    name: "hemolith.engine"
+    // `hemolith.server` needs the network, and Blood wants everything a package can reach through another.
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "hemolith.value", caps: [] },
+        Dep { name: "hemolith.schema", caps: [] },
+        Dep { name: "hemolith.query", caps: [] },
+        Dep { name: "hemolith.run", caps: [.Clock] },
+        Dep { name: "hemolith.pages", caps: [.Fs] },
+        Dep { name: "hemolith.log", caps: [.Fs] },
+        Dep { name: "hemolith.store", caps: [.Fs, .Scheduler] },
+        Dep { name: "hemolith.tables", caps: [.Fs, .Clock, .Random, .Scheduler] },
+        Dep { name: "hemolith.access", caps: [.Random] },
+        Dep { name: "hemolith.wire", caps: [] },
+        Dep { name: "hemolith.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true },
+    ]
+}

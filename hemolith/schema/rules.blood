@@ -27,10 +27,18 @@ priv fn check_schema(s: Schema) fails { Error } {
         if names.contains_str(s.tables[i].name) { fail about(.TableTaken, "", s.tables[i].name) }
         names.insert(s.tables[i].name.clone(), i)
     }
-    for i in 0..s.tables.len() { check_table(s, s.tables[i])? }
+    for i in 0..s.tables.len() {
+        if is_expected(s.tables[i]) { continue }
+        check_table(s, s.tables[i])?
+    }
     check_inverses(s)?
     check_numbers(s)?
     check_enum_owners(s)?
+}
+
+/// Whether this is only a name and a number, kept by `Change.ExpectTable`. A table with anything in it has a version.
+priv fn is_expected(t: Table) -> bool {
+    t.version == 0 && t.next_slot == 0 && t.fields.is_empty() && t.uniques.is_empty() && t.checks.is_empty() && t.indexes.is_empty() && t.ends.is_none() && t.named_by.is_none()
 }
 
 priv fn impossible(what: str) -> Error { about(.Impossible, "", what) }

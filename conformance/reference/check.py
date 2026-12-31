@@ -30,7 +30,7 @@ class Value(Node):
     """A literal or a parameter. `soft` says it can still take the type of what it meets."""
     kind: str
     value: object
-    soft: str = field(default="", compare=False)      # quoted, param or number
+    soft: str = field(default="", compare=False)      # quoted, param, number or named
     param: str = ""     # the parameter's name. Two that hold the same value now aren't the same expression.
 
 
@@ -476,7 +476,26 @@ class Checker:
             raise Refused("bad_value", f"The value of ${tree.name} {value.why}.", at)
         if isinstance(value, int):
             return Value(INT, at, said, "int", value, "number")
-        return Value(Type("json"), at, said, "json", check_json(value, at), "param")
+        return self.reference(tree) if self.names_a_row(tree) else self.json_param(tree)
+
+    def json_param(self, tree):
+        return Value(Type("json"), tree.at, self.said(tree), "json", check_json(self.params[tree.name], tree.at), "param", tree.name)
+
+    def names_a_row(self, tree):
+        """Whether this is a parameter such as {"table": "Post", "id": "…"}. An object with anything else in it is JSON."""
+        said = isinstance(tree, t.Param) and self.params.get(tree.name)
+        return isinstance(said, dict) and set(said) == {"table", "id"} and all(isinstance(v, str) for v in said.values())
+
+    def reference(self, tree):
+        """A parameter that says which row it means, and in which table."""
+        said, at = self.params[tree.name], tree.at
+        table = self.table(said["table"], at).name
+        return Value(Type("table_and_id", tables=(table,)), at, self.said(tree), "table_and_id",
+                     Ref(table, read_text_as(said["id"], ID, at)), "named")
+
+    def new_value(self, tree, wanted, scope):
+        """What a field is set to. In a JSON field, an object that could name a row is only JSON."""
+        return self.json_param(tree) if wanted.name == "json" and self.names_a_row(tree) else self.expression(tree, scope)
 
     def meet(self, node, other):
         """Lets a quoted literal, a parameter or a number literal take the type of what it meets."""
@@ -485,8 +504,8 @@ class Checker:
         soft, kind = getattr(node, "soft", "number"), other.type.name
         if soft == "uuid" and kind in ("id", "row") and len(other.type.tables) == 1:
             return self.meet(replace(node, type=TEXT, soft="quoted"), other)
-        if soft == "param" and node.type.name == "json" and kind in ("row", "id", "table_and_id"):
-            return self.reference(node, "row" if kind == "row" else "table_and_id")
+        if soft == "named" and kind == "row":
+            return replace(node, type=replace(node.type, name="row"), kind="row")
         if node.type == TEXT:
             if kind in ("date", "time", "timestamp", "enum", "bytes", "id") or kind == "row" and len(other.type.tables) == 1:
                 return replace(node, type=other.type, kind=str(other.type), soft="",
@@ -496,14 +515,6 @@ class Checker:
         if kind == "float" and node.type.name in ("int", "decimal") and soft == "number":
             return Turn(FLOAT, node.at, node.said, node)
         return node
-
-    def reference(self, node, kind):
-        """A parameter such as {"table": "Post", "id": "…"} says which row it means. Anything else stays JSON."""
-        said = node.value
-        if not (isinstance(said, dict) and set(said) == {"table", "id"} and all(isinstance(v, str) for v in said.values())):
-            return node
-        table = self.table(said["table"], node.at).name
-        return replace(node, type=Type(kind, tables=(table,)), kind=kind, value=Ref(table, read_text_as(said["id"], ID, node.at)), soft="")
 
     def only_numbers(self, node):
         """Whether an expression is made of nothing but number literals and parameters."""
@@ -586,7 +597,7 @@ class Checker:
         for node in (left, right):
             if node.type.name in ("list", "json", "route"):
                 raise Refused("type_mismatch", f"{node.said!r} is {self.a(node.type)}, which can't be compared.", node.at)
-        if not self.comparable(left.type, right.type):
+        if not self.comparable(left.type, right.type) or all(getattr(n, "soft", "") == "named" for n in (left, right)):
             raise Refused("type_mismatch", f"Can't compare {left.said!r}, which is {self.a(left.type)}, with "
                           f"{right.said!r}, which is {self.a(right.type)}.", tree.at)
         if tree.sign not in ("=", "!="):
@@ -760,7 +771,7 @@ class Checker:
         if isinstance(tree, t.Literal):
             value = read_int(tree.value)
         else:
-            node = self.param(tree)
+            node = self.json_param(tree) if self.names_a_row(tree) else self.param(tree)
             value = read_int(node.value) if node.type == TEXT else node.value if node.type == INT else None
         if value is None or value < least:
             raise Refused("bad_count", f"{what} needs a whole number, {least} or more.", tree.at)
@@ -921,7 +932,7 @@ class Checker:
             if name != "id" and name not in table.fields:
                 raise self.no_field(table.name, name, ["id", *table.fields], at)
             wanted = Type("id", tables=(table.name,)) if name == "id" else table.fields[name].type
-            sets.append((name, self.fit(self.expression(tree, scope), wanted, f"{table.name}.{name}")))
+            sets.append((name, self.fit(self.new_value(tree, wanted, scope), wanted, f"{table.name}.{name}")))
         return Change(action, table.name, action != "insert" and s.one, tuple(sets), where, s.at)
 
     def fit(self, node, type, where):

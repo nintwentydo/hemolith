@@ -6,6 +6,8 @@
   - every row of the table of types is sent as a parameter, and has to come back as it says
   - every action in the table of actions is sent twice, with and without each field
   - the table of codes has to have exactly the codes and statuses that are in the source
+  - each refusal that it says can't name the request has to come without the name, and the ones that sometimes can't
+    have to come both ways
 
 Usage: readme.py [--program STAND_IN]
 """
@@ -14,12 +16,13 @@ import argparse
 import json
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from client import Server, build
+from client import Server, basic, build
 
 HEMOLITH = Path(__file__).resolve().parents[2]
 STATUS = {"BadRequest": 400, "NotAllowed": 403, "NotFound": 404, "Conflict": 409, "Limit": 422, "Busy": 503, "Broken": 503, "Full": 507}
@@ -150,6 +153,93 @@ def check_types(text, server):
     print(f"      {sent} parameters sent, of {len(seen)} types")
 
 
+def wait_for(what, ready):
+    """A fixed wait is too short on a busy machine."""
+    until = time.monotonic() + 10
+    while not ready():
+        if time.monotonic() > until:
+            raise AssertionError(f"waited 10 seconds for {what}")
+        time.sleep(0.01)
+
+
+def all_read(port, s):
+    """Whether the server has read everything that was sent on this connection, from Linux's table of connections."""
+    ends = f":{port:04X}", f":{s.getsockname()[1]:04X}"
+    waiting = {}
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        _, local, remote, _, queues, *_ = line.split()
+        waiting[local[-5:], remote[-5:]] = [int(bytes_, 16) for bytes_ in queues.split(":")]
+    return waiting[ends][1] == 0 and waiting[ends[::-1]][0] == 0
+
+
+def check_names(text, program):
+    """Which refusals come without the name that the request had."""
+    never, sometimes = set(), set()
+    for codes, why in rows_under(text, "### Naming a request"):
+        (sometimes if "Sometimes" in why else never).update(re.findall(r"`(\w+)`", codes))
+    came = {}
+    with Server(program, head_time_ms=1000) as server:
+        login = "Authorization: " + basic("ann", server.passwords["ann"])
+
+        def ask(first="POST /query HTTP/1.1", *more, name="r-1", end="\r\n\r\n", before_reading=lambda s: None):
+            s = socket.create_connection(("127.0.0.1", server.port), 10)
+            s.sendall("\r\n".join([first, "Host: localhost", f"Hemolith-Request: {name}", login, "Content-Type: application/json", *more]).encode() + end.encode())
+            before_reading(s)
+            got = b""
+            while b"\r\n\r\n" not in got or not got.endswith(b"}"):
+                piece = s.recv(65536)
+                if not piece:
+                    break
+                got += piece
+            s.close()
+            head, _, body = got.partition(b"\r\n\r\n")
+            names = [value.strip().decode() for key, _, value in (line.partition(b":") for line in head.split(b"\r\n")) if key.lower() == b"hemolith-request"]
+            check(names in ([], [name]), f"a refusal of a request called {name} is called {names}")
+            came.setdefault(json.loads(body)["error"]["code"], set()).add(any(names))
+
+        ask("POST /query")
+        ask("POST /query HTTP/1.1", "X: " + "x" * 20_000)
+        ask("POST /query HTTP/1.1", "Content-Length: 2", end="\r\n")
+        ask("POST /query HTTP/1.1", "Expect: 200-ok", "Content-Length: 2")
+        ask(name="a_b")
+        for version in ("HTTP/1.0", "HTTP/3.0"):
+            ask(f"POST /query {version}", "Content-Length: 2")
+        for length in (10_000_000, 2**64 - 1, 2**64):
+            ask("POST /query HTTP/1.1", f"Content-Length: {length}")
+        ask("POST /query HTTP/1.1", "Transfer-Encoding: gzip, chunked")
+        body = '{"database":"shop","query":"who","transaction":"a-name"}'
+        ask("POST /query HTTP/1.1", f"Content-Length: {len(body)}", end="\r\n\r\n" + body)
+    # With a server of its own, so that no connection from before can still be open and take one of the four.
+    with Server(program, connections=4) as server:
+        login = "Authorization: " + basic("ann", server.passwords["ann"])
+        full = [server.client() for _ in range(4)]
+        for c in full:
+            c.value("who")
+        ask()
+        for c in full:
+            c.close()
+    # Once while the headers arrive, and once while the body does.
+    for end in ("\r\n", "\r\n\r\n"):
+        with Server(program) as server:
+            login = "Authorization: " + basic("ann", server.passwords["ann"])
+
+            def stop(s):
+                if end == "\r\n":
+                    wait_for("the server to read the first headers", lambda: all_read(server.port, s))
+                else:
+                    wait_for("the server to hold the body", lambda: server.held()["bodies"] > 0)
+                server.process.send_signal(signal.SIGTERM)
+
+            ask("POST /query HTTP/1.1", "Content-Length: 5", end=end, before_reading=stop)
+    for code in never:
+        check(came.get(code) == {False}, f"the README says that {code} never has the name, and it came {came.get(code, 'never')}")
+    for code in sometimes:
+        check(came.get(code) == {False, True}, f"the README says that {code} has the name now and then, and it came {came.get(code, 'never')}")
+    without = {code for code, named in came.items() if False in named}
+    check(without == never | sometimes, f"the README doesn't say that {without - never - sometimes} can come without the name")
+    print(f"      {len(without)} refusals can come without the name")
+
+
 PERMISSIONS = [{"allow": "read", "database": "shop", "all_tables": True}]
 # What to send for each action, once `check_actions` has made what they need.
 SAMPLES = {
@@ -203,7 +293,9 @@ def main():
     signal.alarm(60)
     text = (HEMOLITH / "wire/README.md").read_text()
     check_codes(text)
-    with Server(a.program or build(), ("ann", "sales:east")) as server:
+    program = a.program or build()
+    check_names(text, program)
+    with Server(program, ("ann", "sales:east")) as server:
         check_examples(text, server)
         check_types(text, server)
         check_actions(text, server)

@@ -3,7 +3,11 @@ namespace hemolith.server
 
 /// Why [[Database.upkeep]] failed. The message goes in the log, so it can't quote any data.
 @derive(Show)
-pub struct UpkeepError { pub message: str }
+pub struct UpkeepError {
+    pub message: str,
+    /// Nothing failed, and the message is only a warning. It's logged each time, so give each one once.
+    pub is_warning: bool = false,
+}
 
 /// The pause after each call.
 priv const UPKEEP_PAUSE_MS: i64 = 100
@@ -13,13 +17,14 @@ priv const UPKEEP_PAUSE_MS: i64 = 100
 priv fn keep_up(shared: Shared) needs { Database, Management, std.sys.Clock } {
     shared.started.fetch_add(1, .AcqRel)
     let trouble = Trouble { what: "Upkeep" }
+    let trimmed_at: u64 = 0
     let last = false
     loop {
         let sure = settle_users()
         if last && !sure { say(shared.log, "The disk still fails, so nobody knows whether the last change to users and roles was saved. After a restart it may be there.") }
         let done = try Database.upkeep()
-        let failed: Option<str> = match move done { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
-        if note(mut trouble, failed, std.sys.Clock.now()) is .Some(line) { say(shared.log, line) }
+        if line_for(mut trouble, done, std.sys.Clock.now()) is .Some(line) { say(shared.log, line) }
+        trim(shared, mut trimmed_at)
         if last { return }
         last = shared.over.acquire_timeout(1, std.time.millis(UPKEEP_PAUSE_MS))
     }
@@ -52,6 +57,17 @@ priv const GOOD_AGAIN: u64 = 5
 /// How much of a message is logged.
 priv const MAX_MESSAGE_BYTES: u64 = 1_000
 
+/// The line to log after a call, if there's one. A warning says nothing about whether the last failure is over.
+priv fn line_for(mut t: Trouble, done: Result<(), UpkeepError>, now: u64) -> Option<str> {
+    match done {
+        .Ok(_) => note(mut t, .None, now),
+        .Err(e) => if e.is_warning { .Some("Warning: ${shown_part(e.message)}") } else { note(mut t, .Some(e.message.clone()), now) },
+    }
+}
+
+/// As much of a message as goes in the log.
+priv fn shown_part(message: str) -> str { escaped(message[0..message.floor_char_boundary(std.num.min(message.len(), MAX_MESSAGE_BYTES))]) }
+
 /// Takes in how a call went, and gives the line to log, if there's one.
 priv fn note(mut t: Trouble, failed: Option<str>, now: u64) -> Option<str> {
     let .Some(message) = failed else {
@@ -63,7 +79,7 @@ priv fn note(mut t: Trouble, failed: Option<str>, now: u64) -> Option<str> {
     }
     t.good = 0
     t.failed_at = now
-    let shown = escaped(message[0..message.floor_char_boundary(std.num.min(message.len(), MAX_MESSAGE_BYTES))])
+    let shown = shown_part(message)
     if t.said is .Some(before) {
         let pause = if before == shown { SAME_AGAIN_NS } else { ANOTHER_NS }
         if now.saturating_sub(t.said_at) < pause { t.more += 1; return .None }
