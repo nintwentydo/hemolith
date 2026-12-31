@@ -57,10 +57,11 @@ priv fn Engine.clear_logs(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     while true {
         let next: Option<(u32, std.sync.Shared<Opened>)> = e.places.all.with { mut all =>
             // Whoever changes this holds the same lock, so it can't change between here and the claim.
-            if std.sys.Clock.now() >= e.clear_until.load(.Acquire) { return .None }
+            let now = std.sys.Clock.now()
+            if now >= e.clear_until.load(.Acquire) { return .None }
             for i in 0..all.len_linear() {
                 if all[i].is_claimed || all[i].is_cleared || all[i].is_removed || all[i].open.len_linear() == 0 { continue }
-                all[i].claim(std.sys.Clock.now())
+                all[i].claim(now)
                 all[i].is_cleared = true
                 return .Some((all[i].number, all[i].open[0].share()))
             }

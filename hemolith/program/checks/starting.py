@@ -192,9 +192,9 @@ def twenty(base, program, against):
     for n in range(TIMES):
         for name, which in programs if n % 2 else reversed(programs):
             found[name].append(one_start(base, which, passwords, f"{n}-{name[:4].strip()}"))
-    # Each connection needs 2 files, and the server keeps room for 144, 4 for each database and 48 more databases. That has to be enough.
+    # The server makes room for 3 files for each connection, 144 more, 4 for each database and 48 more databases. That has to be enough.
     few = base / "few-files"
-    few.write_text(f"#!/bin/sh\nexec prlimit --nofile={2 * 200 + 144 + 4 * (MANY + 48) + 40} {program} \"$@\"\n")
+    few.write_text(f"#!/bin/sh\nexec prlimit --nofile={3 * 200 + 144 + 4 * (MANY + 48) + 40} {program} \"$@\"\n")
     few.chmod(0o755)
     one_start(base, few, passwords, "few", signal.SIGTERM)
     middle = {name: tuple(statistics.median(x) for x in zip(*all_of)) for name, all_of in found.items()}
@@ -250,8 +250,7 @@ def faster(program, _):
     databases, rows = ("one", "two", "three", "four"), 20_000
     with with_table(program, databases, plug=True) as server:
         add(server, databases, 0, rows)
-        server.process.kill()
-        server.process.wait()
+        need(server.stop(signal.SIGKILL) == -signal.SIGKILL, "it ended by itself before it was killed")
         after_kill = work_to_open(server)
         need_rows(server, databases, rows, "after a kill")
         add(server, databases, rows, rows)
@@ -292,16 +291,21 @@ class Clearing:
         folder = self.h.folder / "disks/data/databases"
         return {name: [(f.name, f.stat().st_mtime_ns) for f in sorted((folder / str(i + 1)).glob("log*"))] for i, name in enumerate(self.names)}
 
-    def cleared(self):
-        """The databases that had their logs cleared since the last rows. That leaves a note in the log, and closing one doesn't touch it."""
+    def cleared(self, written=()):
+        """The databases that had their logs cleared since the last rows. That leaves a note in the log file that wasn't used before, and closing
+        a database doesn't touch either. Those in `written` had another write since, so one of their two files has changed anyway."""
         now = self.logs()
-        need(all(now.values()), "there are no log files to look at")
-        return [name for name in self.names if now[name] != self.before[name]]
+        need(all(len(files) == 2 for files in now.values()), f"there should be two log files for each database: {now}")
+        changed = {name: sum(a != b for a, b in zip(now[name], self.before[name])) for name in self.names}
+        return [name for name in self.names if changed[name] > (name in written)]
+
+    def wait(self, when):
+        need(hanging.until(lambda: health(self.h.server) == (200, b'{"status":"up"}'), 60), f"{when}, some database still couldn't be used a minute after the start: {self.h.server.log()[-600:]}")
 
     def start(self, when):
         self.h.disks.forget()
         self.h.server.start()
-        need(hanging.until(lambda: health(self.h.server) == (200, b'{"status":"up"}'), 60), f"{when}, some database still couldn't be used a minute after the start: {self.h.server.log()[-600:]}")
+        self.wait(when)
         for name in self.names:
             got = [n for (n,) in self.h.client(name).ask("select n from T order by n", database=name)["rows"]]
             lost, extra = sorted(set(self.rows[name]) - set(got)), sorted(set(got) - set(self.rows[name]))
@@ -354,15 +358,17 @@ def hurry(h, _):
         write = before()
         h.disks.mend()
         k.end(0, what)
-        done = k.cleared()
+        done = k.cleared(("one",) if write else ())
         need(least <= len(done) <= most, f"{what}, the logs of {len(done)} databases were cleared, and that should be {least} to {most} of {len(k.names)}: {done}")
         said.append(f"{what}, {len(done)}")
         if write:
             write[0].join(30)
+            need(not write[0].is_alive() and write[1].code and not write[1].trouble, f"{what}, the write that waited for the disk got {write[1].trouble or 'no end at all'}")
             # Nobody may have heard whether it's there.
             row, could = write[1].n, write[1].could
             h.disks.forget()
             h.server.start()
+            k.wait(what)
             got = h.client("one").value("select count(*) as n from T where n = $n", {"n": row}, database="one")
             need(got in could, f"{what}, the write that waited for the disk got '{write[1].code}', and it's there {got} times")
             if got:
@@ -393,7 +399,8 @@ def hurry(h, _):
         t.start()
         h.need_hanging(1)
         k.tell()
-        time.sleep(0.5)
+        # Linux makes one signal out of two that nobody has read yet.
+        need(hanging.until(lambda: "Stopping" in h.server.log()), "the server doesn't say that it's stopping")
         k.tell()
         time.sleep(0.5)
         return t, write
@@ -401,7 +408,7 @@ def hurry(h, _):
     one("after one signal", once, 12, 12)
     one("after a second signal", twice, 1, KEEPERS)
     one(f"after more than {CLEAR:.0f} s", late, 1, KEEPERS)
-    one("after two signals during a request", with_a_request, 0, 1)
+    one("after two signals during a request", with_a_request, 0, 0)
     need(h.server.stop() == 0, "it didn't stop cleanly at the end")
     return f"of {len(k.names)} databases, this many had their logs cleared: " + "; ".join(said)
 

@@ -102,7 +102,7 @@ MISTAKES = [
     ("the server forgets a second SIGTERM that came during a request",
      [("hemolith/server/server.blood", "{ is_hurried = true; break }", "{ break }")], starting("hurry"), "after two signals during a request, the logs of"),
     ("the logs are cleared for as long as it takes",
-     [("hemolith/engine/keep.blood", "if std.sys.Clock.now() >= e.clear_until.load(.Acquire) { return .None }", "if e.clear_until.load(.Acquire) == 0 { return .None }")],
+     [("hemolith/engine/keep.blood", "if now >= e.clear_until.load(.Acquire) { return .None }", "if e.clear_until.load(.Acquire) == 0 { return .None }")],
      starting("hurry"), "after more than 10 s, the logs of"),
 ]
 
@@ -127,6 +127,8 @@ def plant(source, base, number, mistake, given, running):
         running.append(check)
         try:
             out, err = check.communicate(timeout=600)
+        except subprocess.TimeoutExpired:
+            return f"{script} hadn't ended after ten minutes", ""
         finally:
             check.kill()
             check.wait()

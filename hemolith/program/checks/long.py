@@ -49,8 +49,10 @@ create table Purchase (number int unique, customer references Customer inverse p
 create table Line (number int unique, purchase references Purchase inverse lines on delete cascade, quantity int, pad text);
 create table Place (number int unique);
 create table Road (number int unique, origin references Place inverse ways_out on delete cascade, destination references Place inverse ways_in on delete cascade, from origin to destination);
-create index on Customer (region)
+create index on Customer (region);
+create table Text (number int unique, words text)
 """
+LONG = 400_000  # bytes
 PLACES = 40
 TOTALS = "select number, total, sum(quantity from lines) as there from Purchase"
 REGIONS = "select purchase.customer.region, sum(quantity) as n from Line group by purchase.customer.region"
@@ -351,6 +353,46 @@ def leave(server, login, body, after):
         time.sleep(after)
 
 
+class Rewriter(Person):
+    """Writes one long text over and over, about four times a second. That's megabytes in the log, however slow the machine is, so a log
+    that nobody tidies up shows. After a kill, the text is the old one or the new one, and never some of each."""
+
+    def __init__(self, everyone, seed):
+        super().__init__(everyone, "rewriter", seed)
+        self.could = [0]  # which of its texts can be there
+
+    @staticmethod
+    def text(n):
+        return (f"{n} " * (LONG // len(f"{n} ") + 1))[:LONG]
+
+    def back(self):
+        rows = self.client.ask("select number, words from Text")["rows"]
+        there = [n for n in self.could if rows == [[1, self.text(n)]]]
+        if not there:
+            problem(f"{self.name}: it should have one of its texts {self.could}, and there's {[(number, len(words), words[:20], words[-20:]) for number, words in rows][:3]}")
+            there = self.could[-1:]
+        self.could = there
+
+    compare = back
+
+    def work(self):
+        if self.random.random() < 0.1:
+            self.compare()
+        now = self.could[-1]
+        self.could = [now, now + 1]
+        try:
+            changed = self.client.ask("update Text set words = $words where number = 1", {"words": self.text(now + 1)})["changed"]
+        except Refused as e:
+            if e.maybe_done is False:
+                self.could = [now]
+            raise
+        if changed != 1:
+            problem(f"{self.name}: it says it changed {changed} rows, and there's one")
+        self.could = [now + 1]
+        self.counts["long texts"] += 1
+        time.sleep(0.2)
+
+
 class Reader(Person):
     def work(self):
         r, ask = self.random, self.client.ask
@@ -550,10 +592,11 @@ def growing(looks):
 def too_big(looks, given):
     """What takes more of the disk than it ever should, however steady it is. A file grows 16 MiB at a time, so one that grows slowly
     stands still for minutes in between, and `growing` can't see it. `shop` has two log files, each of which can get to twice the limit
-    before a write waits, and the small database's log stays under 20 MB. The rows are about as many all the time and fit in one step. The
-    IDs of writes are kept for a day, so they get a little room for each second."""
+    before a write waits, and the small database's log stays under 20 MB. The rows are about as many all the time and fit in one step. What
+    a slow reader still needs of the long texts takes a few more. The IDs of writes are kept for a day, so they get a little room for each
+    second."""
     step = 16.8
-    most = {"log files MB": 2 * step * math.ceil(2 * given.log_mb / 16) + 20, "data files MB": 3 * step + 0.01 * given.seconds}
+    most = {"log files MB": 2 * step * math.ceil(2 * given.log_mb / 16) + 20, "data files MB": 4 * step + 0.01 * given.seconds}
     return [f"{what}: {max(look[what] for look in looks):.0f}, and {limit:.0f} is plenty" for what, limit in most.items() if looks and max(look[what] for look in looks) > limit]
 
 
@@ -622,7 +665,7 @@ class Everyone:
         self.life = 0  # It's odd from just before the server is told to end until it has started again.
         self.machine.start()
         self.sellers = [Seller(self, i + 1, seed) for i in range(given.clients)]
-        self.people = [*self.sellers, *(Reader(self, f"reader {i}", seed) for i in range(3)), *(Slow(self, f"slow {i}", seed) for i in range(4)), Manager(self, seed)]
+        self.people = [*self.sellers, *(Reader(self, f"reader {i}", seed) for i in range(3)), *(Slow(self, f"slow {i}", seed) for i in range(4)), Rewriter(self, seed), Manager(self, seed)]
         self.threads = [threading.Thread(target=p.run, daemon=True) for p in self.people]
 
     def commits(self):
@@ -699,6 +742,7 @@ def run(server, given, seed):
     c.ask(STRUCTURE)
     c.ask("; ".join(f"insert into Place set number = {i}" for i in range(PLACES)))
     c.ask("; ".join(f"insert into Road set number = {i * 2 + k}, origin = one(Place where number = {i}), destination = one(Place where number = {(i + 1 + k) % PLACES})" for i in range(PLACES) for k in (0, 1)))
+    c.ask("insert into Text set number = 1, words = $words", {"words": Rewriter.text(0)})
     c.close()
     everyone = Everyone(server, given, seed)
     for t in everyone.threads:
@@ -709,7 +753,8 @@ def run(server, given, seed):
         looks, last = [], None
         while len(looks) < rounds or growing(looks) and len(looks) < 2 * rounds:
             before()
-            if not server.alive() or len(problems) >= 20:
+            # A server that never gets quiet again takes half a minute at each look, and two of those say enough.
+            if not server.alive() or len(problems) >= 20 or sum("after everyone stopped" in p for p in problems) >= 2:
                 break
             now, last = everyone.rest()
             looks.append(now)
@@ -739,7 +784,7 @@ def run(server, given, seed):
         return problem(f"the server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
     # Twice, because the last things that were saved have to be there after another start too.
     for is_again in (False, True):
-        for p in (*everyone.sellers, everyone.people[-1]):
+        for p in (*everyone.sellers, *everyone.people[-2:]):
             p.life, p.client = everyone.life, server.client(timeout=PATIENCE)
             p.back()
             p.compare()
@@ -752,7 +797,7 @@ def run(server, given, seed):
             server.start()
     counts = sum((p.counts for p in everyone.people), collections.Counter())
     print("  " + ", ".join(f"{k}: {n}" for k, n in sorted(counts.items())))
-    wanted = ["added", "deleted", "changed", "moved", "read", "slow while others write", "half a body", "users", "databases"]
+    wanted = ["added", "deleted", "changed", "moved", "read", "slow while others write", "half a body", "users", "databases", "long texts"]
     wanted += ["left, and sent it again"] if given.ids else []
     wanted += ["cut off", "settled after a kill"] if given.kills >= 3 else []
     for what in wanted:
