@@ -132,6 +132,10 @@ MISTAKES = [
     ("a saved write is refused if the clock has gone back past its ID", ROWS, (REPLIES, "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n",
                                                                               TOO_FAR_AHEAD + "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n")),
     ("a write whose reply has gone is refused if the clock has gone back past its ID", ROWS, (REPLIES, "    let floor: Vec<u8> = []\n", TOO_FAR_AHEAD + "    let floor: Vec<u8> = []\n")),
+    ("only the last write whose reply went is known to have gone, if the clock has gone back past it", ROWS,
+     (REPLIES, "        if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n",
+      "        let side = std.bytes.cmp(key, floor)\n        if side is .Equal { return .Expired }\n" + TOO_FAR_AHEAD.replace("    if", "        if", 1)
+      + "        if side is .Less { return .Expired }\n")),
     ("replies are never cleared", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep >= ms || old.len() < CLEARED {")),
     ("a reply that isn't old goes too", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {")),
     ("finish doesn't look at the reply before it keeps it", ROWS, (FINISH, "    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }\n", "")),

@@ -74,7 +74,8 @@ priv fn read_fields(mut s: Scan) -> Request fails { Trouble, Error } {
         else if key == "transaction" { fill(mut transaction, key, field_text(mut s, key)?)? }
         else {
             let shown = shorten(key)
-            fail refuse("unknown_request_field", "A request has no '$shown'. It can have database, query, parameters, write_id, time_limit_ms, row_limit, read_only and transaction.").with_detail("field", shown)
+            // Only the ones that work. The server still refuses every request with a transaction.
+            fail refuse("unknown_request_field", "A request has no '$shown'. It can have database, query, parameters, write_id, time_limit_ms, row_limit and read_only.").with_detail("field", shown)
         }
     }
     check_end(mut s)?

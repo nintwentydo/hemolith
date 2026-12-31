@@ -37,6 +37,10 @@ MISTAKES = [
     ("limit can't name a field", "text.py", "select from where having", "select from where limit having"),
     ("nesting goes to 129 levels", "text.py", "MOST_LEVELS = 128", "MOST_LEVELS = 129"),
     ("nesting stops at 127 levels", "text.py", "MOST_LEVELS = 128", "MOST_LEVELS = 127"),
+    ("lists go 33 deep", "check.py", "MOST_LISTS = 32 ", "MOST_LISTS = 33 "),
+    ("lists stop at 31 deep", "check.py", "MOST_LISTS = 32 ", "MOST_LISTS = 31 "),
+    ("only the first thing in a list can make it deeper", "check.py", "max(map(lists_deep, type.items), default=0)", "max(map(lists_deep, type.items[:1]), default=0)"),
+    ("every thing in a list makes it deeper", "check.py", "max(map(lists_deep, type.items), default=0)", "sum(map(lists_deep, type.items))"),
     ("a long sum is one level", "text.py", "found = max(found, depth(value)) + 1\n            return found", "found = max(found, depth(value))\n            return found + 1"),
     ("each and is a level", "text.py", "            inside = tree.parts\n", "            return len(tree.parts) + max(map(depth, tree.parts))\n"),
     ("a dot can follow anything", "text.py", "            if not (isinstance(value, (Name, Dot)) or isinstance(value, Call) and value.name == \"one\"):", "            if False:"),
@@ -252,8 +256,8 @@ MISTAKES = [
      "            order = [(plan.columns[n.index] if isinstance(n, Heading) else n, down) for n, down in plan.order]\n            if plan.limit and len(order) < 2 and all(isinstance(n, Get) for n in (*plan.columns, *(n for n, _ in order))) and not (plan.total or plan.distinct):\n                rows, frames = [f for tied in rank(frames, self.keys(order)) for f in tied], []\n                for f in rows:\n                    if len(frames) < plan.offset + plan.limit and self.value(plan.where, f) is True:\n                        frames.append(f)\n            else:\n                frames = [f for f in frames if self.value(plan.where, f) is True]\n        if plan.total:"),
     ("a limit of 0 skips the columns and the sort", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
      "        if plan.limit == 0:\n            frames = []\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
-    ("one row isn't sorted", "evaluate.py", "        groups = [[f.out for f in g] for g in rank(frames, self.keys(plan.order))]",
-     "        groups = [[f.out for f in g] for g in ([frames] if len(frames) == 1 else rank(frames, self.keys(plan.order)))]"),
+    ("one row isn't sorted", "evaluate.py", "        if plan.distinct:\n            frames = self.different(frames)\n",
+     "        if plan.distinct:\n            frames = self.different(frames)\n        if len(frames) == 1:\n            plan = __import__(\"dataclasses\").replace(plan, order=())\n"),
     ("select distinct stops at the limit", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
      "        if plan.distinct and plan.limit is not None and not plan.order:\n            some = []\n            for f in frames:\n                try:\n                    f.out = [self.value(c, f) for c in plan.columns]\n                    some.append(f)\n                except Refused:\n                    if len(self.different(some)) < plan.offset + plan.limit:\n                        raise\n            frames = some\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
     ("having stops at the limit", "evaluate.py", "            frames = [f for f in frames if self.value(plan.having, f) is True]\n        for f in frames:",
@@ -266,8 +270,8 @@ MISTAKES = [
      "        if node.where and node.function == \"list\" and node.limit and not node.how and all(isinstance(n, Get) for n in (*node.args, *(n for n, _ in node.order))):\n            rows, frames = [f for tied in rank(frames, self.keys(node.order)) for f in tied], []\n            for f in rows:\n                if len(frames) < node.offset + node.limit and self.value(node.where, f) is True:\n                    frames.append(f)\n        elif node.where:\n            frames = [f for f in frames if self.value(node.where, f) is True]\n        match"),
     ("a list with a limit of 0 skips its values and its sort", "evaluate.py", "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]",
      "        if node.limit == 0:\n            return cut([], 0, 0)\n        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
-    ("a list of one row isn't sorted", "evaluate.py", "        if node.order:\n            groups = rank(frames, self.keys(node.order))",
-     "        if node.order:\n            groups = [frames] if len(frames) == 1 else rank(frames, self.keys(node.order))"),
+    ("a list of one row isn't sorted", "evaluate.py", "            frames = self.different(frames)\n        if node.order:\n",
+     "            frames = self.different(frames)\n        if node.order and len(frames) != 1:\n"),
     ("list(distinct …) stops at the limit", "evaluate.py", "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]",
      "        if node.how and node.limit is not None and not node.order:\n            some = []\n            for f in frames:\n                try:\n                    f.out = [self.value(a, f) for a in node.args]\n                    some.append(f)\n                except Refused:\n                    if len(self.different(some)) < node.offset + node.limit:\n                        raise\n            frames = some\n        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
     ("later sort keys are only worked out for ties", "evaluate.py", "    values = [[read(unit) for read, _ in keys] for unit in units]\n",
@@ -300,6 +304,8 @@ MISTAKES = [
     ("a list ignores its limit", "evaluate.py", "return cut(groups, node.limit, node.offset)", "return cut(groups, None, node.offset)"),
     ("a list of one value isn't a list", "evaluate.py", "return [show(v, type.items[0]) for v in value.first()]",
      "return [show(v, type.items[0]) for v in value.first()] if len(value.first()) != 1 else show(value.first()[0], type.items[0])"),
+    ("a change looks for rows through the row they point at", "database.py", "        rows = [r for r in self.evaluator.table(plan.table)\n                if self.evaluator.value(plan.where, Frame({0: r})) is True]\n",
+     "        rows = [r for r in self.evaluator.table(plan.table)\n                if self.evaluator.value(plan.where, Frame({0: r})) is True]\n        ref = getattr(getattr(plan.where, \"right\", None), \"value\", None)\n        if isinstance(ref, Ref) and plan.where.sign == \"=\" and ref.id not in self.state.rows.get(ref.table, ()):\n            rows = []\n"),
     # Graph sources
     ("a link can be used again", "evaluate.py", "if link in edges:", "if link in edges[-1:]:"),
     ("a route can't come back to a place", "evaluate.py", "if link in edges:", "if link in edges or end in nodes:"),
@@ -582,6 +588,112 @@ MISTAKES = [
     ("a parameter keeps its capitals", "check.py", 'Ref(table, read_text_as(said["id"], ID, at))', 'Ref(table, said["id"] if read_text_as(said["id"], ID, at) else "")'),
     ("an ID can be read before one of its tables is made", "check.py", "                for table in type.tables:\n                    self.table(table, tree.at)\n", ""),
 ]
+
+# Reads and lists that do two of their steps in the wrong order. Each mistake swaps the usual code for STAGES, which does the
+# steps in whatever order it's given. In the right order it passes every question (test_generate.py checks some of them).
+STEPS = "where", "group", "having", "columns", "distinct", "order", "offset", "limit"
+FEWER = tuple(s for s in STEPS if s not in ("group", "having"))     # what a list has, and a read with no totals
+STAGES = '''
+        def in_stages(groups, plan, columns, distinct, total=False, having=None, one=lambda f: f.out):
+            stages = STAGES_HERE if total == GROUPED else STAGES_ELSEWHERE
+
+            class Late(dict):       # Works a column out when something first asks for it, so a sort key needs only its own.
+                def __init__(late, f):
+                    late.f = f
+
+                def __missing__(late, i):
+                    late[i] = self.value(columns[i], late.f)
+                    return late[i]
+
+            def late(f):
+                f.out = f.out if isinstance(f.out, Late) else Late(f)
+                return f.out
+
+            def out(f):
+                return tuple(late(f)[i] for i in range(len(columns)))
+
+            def only(test):
+                return [kept for g in groups if (kept := [f for f in g if test(f)])]
+
+            def key(node):
+                return lambda f: (late(f), self.value(node, f))[1]
+
+            for i, stage in enumerate(stages):
+                flat, seen = [f for g in groups for f in g], set()
+                if stage == "where" and plan.where and total and "group" in stages[:i]:     # Take rows out of the groups.
+                    left = [(f, [r for r in f.group if self.value(plan.where, r) is True]) for f in flat]
+                    groups = [[Frame(kept[0].rows if kept else {}, kept, f.out) for f, kept in left if kept or not plan.group]]
+                elif stage == "where" and plan.where:
+                    groups = only(lambda f: self.value(plan.where, f) is True)
+                elif stage == "group" and total:
+                    groups = [self.gather(plan, flat)]
+                elif stage == "having" and having:
+                    groups = only(lambda f: self.value(having, f) is True)
+                elif stage == "columns":
+                    groups = only(lambda f: out(f) is not None)
+                elif stage == "distinct" and distinct:
+                    groups = only(lambda f: not (out(f) in seen or seen.add(out(f))))
+                elif stage == "order" and plan.order:
+                    groups = rank(flat, [(key(n), down) for n, down in plan.order])
+                    if getattr(plan, "oldest", False):
+                        groups = [[f] for g in groups for f in g]
+                elif stage == "offset" and stages[-2:] == ("offset", "limit"):
+                    break       # Nothing comes after these two, so cut() can do them and keep the ties.
+                elif stage == "offset" and plan.offset:
+                    groups = [[f] for f in flat[plan.offset:]]
+                elif stage == "limit" and plan.limit is not None:
+                    groups = [[f] for f in flat[:plan.limit]]
+            cuts = (plan.limit, plan.offset) if stages[-2:] == ("offset", "limit") else (None, 0)
+            for f in (f for g in groups for f in g):
+                f.out = list(out(f))
+            return cut([[one(f) for f in g] for g in groups], *cuts)
+'''
+
+
+def in_stages(kind, stages):
+    """The mistake that does the steps of a "plain read", a "grouped read" or a "list" in this order, without its name."""
+    grouped = kind == "grouped read"
+    body = STAGES.replace("STAGES_HERE", repr(tuple(stages))).replace("STAGES_ELSEWHERE", repr(STEPS)).replace("GROUPED", repr(grouped))
+    if kind == "list":
+        old = "        if node.where:\n            frames = [f for f in frames if self.value(node.where, f) is True]\n"
+        return "evaluate.py", old, body + (
+            "        if node.function == \"list\":\n"
+            "            groups = [[f] for f in frames] if isinstance(node.source, Get) else [frames] if frames else []\n"
+            "            return in_stages(groups, node, node.args, node.how, one=lambda f: f.out[0] if len(node.args) == 1 else tuple(f.out))\n") + old
+    old = "        frames = [Frame({0: row}) for row in source]\n"
+    return "evaluate.py", old, old + body + (
+        "        return Answer(plan.headings, tuple(c.type for c in plan.columns),\n"
+        "                      in_stages([frames] if frames else [], plan, plan.columns, plan.distinct, bool(plan.total), plan.having))\n")
+
+
+# Swaps that change nothing, so no question could notice them.
+SAME = {
+    "distinct before columns": "it has to work the columns out to compare them",
+    "order before columns": "both look at every row, and any-one-error allows either error",
+    "columns after order": "both look at every row, and any-one-error allows either error",
+    "order before distinct": "with distinct, a sort key has to be one of the columns, so rows that repeat are together",
+}
+
+
+def possible(stages):
+    """Everything that can read a total needs the groups to be there."""
+    return "group" not in stages or set(stages[:stages.index("group")]) <= {"where", "offset", "limit"}
+
+
+def swaps(kind):
+    """Every pair of steps the wrong way round: the later one moved up, then the earlier one moved down if that's different."""
+    steps = STEPS if kind == "grouped read" else FEWER
+    for i, first in enumerate(steps):
+        for j in range(i + 1, len(steps)):
+            up = *steps[:i], steps[j], *steps[i:j], *steps[j + 1:]
+            down = *steps[:i], *steps[i + 1:j + 1], first, *steps[j + 1:]
+            yield f"{steps[j]} before {first}", up
+            if down != up:
+                yield f"{first} after {steps[j]}", down
+
+
+MISTAKES += [(f"in a {kind}, {name}", *in_stages(kind, stages)) for kind in ("plain read", "grouped read", "list")
+             for name, stages in swaps(kind) if name not in SAME and possible(stages)]
 
 
 def plant(folder, file, old, new):

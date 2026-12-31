@@ -4,6 +4,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from functools import partial
 
 
 @dataclass(frozen=True)
@@ -192,16 +193,98 @@ def show(value):
     return json.dumps(value, ensure_ascii=False)
 
 
+class Difference(str):
+    """How an answer differs, in words. `kind` is the same for two answers that are wrong in the same way. It's only worked
+    out when it's asked for, because pairing up a long answer is slow."""
+    def __new__(cls, text, kind):
+        made = super().__new__(cls, text)
+        made.work_out = kind
+        return made
+
+    @property
+    def kind(self):
+        return self.work_out()
+
+
 def difference(columns, loose, actual):
     """Says how an answer differs, as briefly as it can, or gives None if it's right."""
     if not isinstance(actual.get("columns"), list) or not isinstance(actual.get("rows"), list):
-        return "The reply has no columns or no rows."
+        return Difference("The reply has no columns or no rows.", lambda: "no rows")
     if actual["columns"] != [list(c) for c in columns]:
-        return f"The columns should be {show(columns)}, and they are {show(actual['columns'])}."
+        return Difference(f"The columns should be {show(columns)}, and they are {show(actual['columns'])}.", lambda: "other columns")
     types, rows = [t for _, t in columns], actual["rows"]
     if rows_fit(types, loose, rows):
         return None
-    wanted, at = sum(take for _, take in loose.groups), 0
+    return Difference(in_words(columns, loose, rows), lambda: kind_of_rows(types, loose, rows))
+
+
+def kind_of_rows(types, loose, rows):
+    wanted = sum(take for _, take in loose.groups)
+    if len(rows) != wanted:
+        return "too few rows" if len(rows) < wanted else "too many rows"
+    if right_in_another_order(types, loose, rows):
+        return "another order"
+    return next(wrong_values(types, loose, rows), "other rows")
+
+
+def one_way(value):
+    """A loose value with its lists in one of the orders they can have."""
+    if isinstance(value, Loose):
+        return [one_way(m) for members, take in value.groups for m in members[:take]]
+    return [one_way(v) for v in value] if isinstance(value, (list, tuple)) else value
+
+
+def right_in_another_order(types, loose, rows):
+    """Whether these rows only need sorting. There are enough of them, but each tie has to give its share. It counts each different
+    row, because pairing them up would take too much memory. A limit and an offset can cut through two ties at most."""
+    everyone = [m for members, _ in loose.groups for m in members]
+    if len(loose.groups) < 2 or not all(isinstance(r, list) for r in rows):
+        return False        # One tie can come in any order.
+    which = partial(row_key, types)
+    if any(map(is_loose, everyone)):
+        forms = {show(m): m for m in everyone}
+        if len(forms) * len(everyone) > 100_000:
+            return False    # It would take too long, only to find a better name.
+
+        def which(row):     # The first member it could be, so two that say the same thing count as one.
+            return next((form for form, m in forms.items() if same_row(types, m, row)), None)
+    left, cut = Counter(map(which, rows)), []
+    for members, take in loose.groups:
+        tie = Counter(which(one_way(m)) for m in members)
+        if take < len(members):
+            cut.append((tie, take))
+        elif tie - left:
+            return False
+        else:
+            left -= tie
+    if len(cut) != 2:
+        return len(cut) < 2 and not left - (cut[0][0] if cut else Counter())
+    (first, take), (last, _) = cut
+    return not left - (first + last) and (left - last).total() <= take <= (left & first).total()
+
+
+def wrong_values(types, loose, rows):
+    """What sort of value is wrong, for each row that can't be where it is."""
+    at = 0
+    for members, take in loose.groups:
+        spare = list(members)
+        for row in rows[at:at + take]:
+            hit = next((m for m in spare if same_row(types, m, row)), None)
+            if hit is not None:
+                spare.remove(hit)
+            elif not isinstance(row, list) or len(row) != len(types):
+                yield "another shape"
+            else:
+                for type, value, wanted in zip(types, row, zip(*spare)):
+                    if not any(same(type, w, value) for w in wanted):
+                        missing = [w is None for w in wanted]
+                        yield ("a value is missing" if value is None else "a value that should be missing" if all(missing) else "another value")
+                yield "other values together"
+        at += take
+
+
+def in_words(columns, loose, rows):
+    types, wanted, at = [t for _, t in columns], sum(take for _, take in loose.groups), 0
     count = "" if len(rows) == wanted else f" It should have {wanted} row{'s' * (wanted != 1)}, and it has {len(rows)}."
     for members, take in loose.groups:
         part = rows[at:at + take]

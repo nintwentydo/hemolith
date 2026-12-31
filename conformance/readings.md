@@ -111,6 +111,7 @@ Someone building an app would run into these before the rest. The tables further
 | `limit-forms` | `limit`, `offset` and the steps in `paths` take a whole number or a parameter, not a sum. |
 | `list-only-tail` | Only `list` takes `order by`, `limit` and `offset`. `one`, `exists`, `count` and the other totals don't. |
 | `list-distinct` | `list(distinct …)` works like `select distinct`. |
+| `lists-in-lists` | Lists can go 32 deep, one inside another. One more is `too_deep` before anything runs, even if there are no rows to put in it. |
 | `list-opaque` | A list can't be compared, sorted, grouped or used with `distinct`. |
 
 ## Graph sources
@@ -118,7 +119,7 @@ Someone building an app would run into these before the rest. The tables further
 | Name | What the reference does |
 | --- | --- |
 | `cost-rule` | `cheapest` needs a required `int` field with a check that keeps it at zero or more, such as `check (cost >= 0)`, `check (0 <= cost)` or `check (cost > -1)`. That can be seen before reading any rows. |
-| `cost-overflow` | Only the least total has to fit an `int`. A dearer route that doesn't fit changes nothing. The reference refuses even if `where` would drop that pair. A program that never looks at the pair can answer, and no question tests that. |
+| `cost-overflow` | Only the least total has to fit an `int`. A dearer route that doesn't fit changes nothing. The reference refuses even if `where` would drop that pair, or `limit` would cut it. A program that never looks at the pair can answer, whichever of the two is the reason, and no question tests that. It can only stop early if nothing in the request could fail on a route it hasn't reached, because `errors-before-limit` covers those. |
 | `steps-from-one` | `paths(Shipment, 0)` is refused. |
 | `two-way-loop` | A two-way link from a row to itself is one step, not two. |
 

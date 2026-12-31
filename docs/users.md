@@ -137,6 +137,7 @@ For an admin, `list_roles` shows every role with its permissions, and `list_data
 | `create_database`, `remove_database` | `database` | |
 
 - Each request makes one change.
+- **Once you have the answer to `replace_password` or `remove_user`, the old password doesn't let anything new in.** A request that had already begun to run goes on to its end, and can still save what it changes.
 - **Removing a database can't be undone.** It deletes the files that the server made. If you put something else in the database's folder, that stays, and the log says so.
 
 ### If you don't hear back

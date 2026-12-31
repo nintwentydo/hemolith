@@ -142,6 +142,7 @@ def cut(groups, limit, offset):
 
 class Evaluator:
     """Reads one version of the data. `state.rows` holds every row, by table and then by ID."""
+    any_total = False       # generate.py has an evaluator that looks at totals an int can't hold.
 
     def __init__(self, state, most_work=MOST_WORK):
         self.state, self.left, self.ones = state, most_work, {}
@@ -358,7 +359,7 @@ class Evaluator:
                     best[pair] = size, []
                 if size == best[pair][0]:
                     best[pair][1].append((nodes, edges))
-        for size, _ in best.values():
+        for size, _ in () if self.any_total else best.values():
             exact(size, INT, source.at)
         if source.kind == "reachable":
             return [Route({"start": a, "end": b, "hops": size}) for (a, b), (size, _) in best.items()]

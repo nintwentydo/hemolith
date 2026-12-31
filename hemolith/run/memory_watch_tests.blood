@@ -261,6 +261,7 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         Changes.finish(reply, cutoff)?
         note_saved(watch)
     }
+    fn refused_rows(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError } { Changes.refused_rows(table, ids, mut batch)? }
     fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } {
         note_change(watch, .KeepRefusal)?
         Changes.keep_refusal(reply)?

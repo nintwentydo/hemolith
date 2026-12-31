@@ -1,0 +1,73 @@
+/// Requests that change more pages than one write may.
+namespace hemolith.tables
+
+priv fn too_large_options(is_small: bool) -> Options {
+    let options = roomy()
+    if is_small { options.store.write_bytes = 1_048_576 }
+    options
+}
+
+/// Deletes the row that everything else points at, and says whether that worked.
+priv fn cascade_from_one(mut s: Session) -> Result<(), hemolith.run.ChangeError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let done = try { let _ = remove(m.schema(), "P", [1], 100_000)?; save_it()? }
+        if done.is_err() { hemolith.run.Changes.undo() }
+        done
+    }
+}
+
+test "large: a cascade that's too large for one write changes nothing, and can be done with more room" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", roomy())?
+        let before: Vec<(u64, u64, u64)> = []
+        {
+            let db = open("/db", roomy())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            restructure_now(mut s, [new_table("P", [int_field("n")], [], .None), new_table("C", [text_field("t"), ref_field("p", ["P"], .Cascade)], [], .None), new_index("C", ["t"])])?
+            for part in 0u64..6 {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                let p = number_of_table(schema, "P")
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    if part == 0 { let _ = put_row(schema, "P", 1, [("n", .Int(1))])? }
+                    for i in 0u64..500 { let _ = put_row(schema, "C", 1000 + part * 500 + i, [("t", .Text("$i$part".repeat(100))), ("p", ref_to(p, 1))])? }
+                    save_it()?
+                }
+            }
+            check_all_is_well(mut s)?
+            before = fingerprint(mut s)?
+        }
+        {
+            let db = open("/db", too_large_options(true))?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for _ in 0u64..2 {
+                let .Err(.Failed(why)) = cascade_from_one(mut s)? else { assert false; return }
+                assert why.code == "write_too_large" && fingerprint(mut s)? == before
+                check_all_is_well(mut s)?
+            }
+            // A small one still works after it.
+            restructure_now(mut s, [new_table("Later", [int_field("n")], [], .None)])?
+            check_all_is_well(mut s)?
+        }
+        let db = open("/db", too_large_options(false))?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        assert cascade_from_one(mut s)?.is_ok()
+        {
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } { for table in ["P", "C"] { assert rows_text(m.schema(), table)?.is_empty() } }
+        }
+        check_all_is_well(mut s)?
+    }
+}
