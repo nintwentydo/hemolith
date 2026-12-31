@@ -217,6 +217,12 @@ To choose a number, take the memory you can spare, leave a good part of it for t
 
 If the caches of all the databases could take more than the computer or the container has, the server warns about it in its log, with both figures. It does that when it starts and when a database is made, and it goes on working.
 
+**With 20 databases or more, let the server open more files.** Each database keeps 4 files open, and each connection up to 3. Many systems stop a program at 1,024 open files. The server works out what it could need, and if that's too much, it says so and doesn't start. This raises the limit for whatever you start in the same terminal:
+
+```text
+ulimit -n 65536
+```
+
 ## If something goes wrong with a database
 
 One database in trouble doesn't stop the others.
