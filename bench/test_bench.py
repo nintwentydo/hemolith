@@ -299,18 +299,20 @@ class Runner(unittest.TestCase):
         self.assertIn("too briefly", bench.verdict(measurement([9000, 9000], settling=None), None))
 
     def test_compare_marks_real_changes_and_skips_void_ones(self):
+        made = {"data": "d", "answers": "q"}
+
         def folder(d, speed, notes="", options=()):
             for w, n in (("order_by_id", ""), ("mixed", notes)):
                 m = measurement([speed, speed]) | {"clients": 1, "notes": n, "wrong": 3 if n else 0}
-                write = {"size": "small", "workload": w, "database": "postgres", "options": list(options), "measurements": [m]}
+                write = {"size": "small", "workload": w, "database": "postgres", "options": list(options), "measurements": [m], "depends_on": made, "balance": {"ok": True}}
                 os.makedirs(os.path.join(d, "small"), exist_ok=True)
                 with open(os.path.join(d, "small", f"time-postgres{len(options)}-{w}.json"), "w") as f:
                     json.dump(write, f)
 
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
             for d in (a, b):
-                bench.write_json(os.path.join(d, "small", "check-postgres.json"), {"wrong": False})
-                bench.write_json(os.path.join(d, "small", "safety-postgres.json"), {"ok": True})
+                bench.write_json(os.path.join(d, "small", "check-postgres.json"), {"wrong": False, "depends_on": made})
+                bench.write_json(os.path.join(d, "small", "safety-postgres.json"), {"ok": True, "depends_on": made})
             folder(a, 300)
             folder(b, 100, "void: 3 wrong answers")
             folder(b, 900, options=["isolation=serializable"])
@@ -726,9 +728,12 @@ class Failures(unittest.TestCase):
         self.assertEqual((b.changed("answers"), b.changed("check", db), b.stands(db, "order_by_id")), ([], [], True))
         questions(1)
         self.assertEqual((b.changed("answers"), b.changed("check", db), b.stands(db, "order_by_id")), (["questions"], ["answers"], False))
-        # An older result never kept which questions it was asked, so its check has to vouch for them
-        bench.write_json(b.result_path(db, "order_by_id"), {"depends_on": {k: v for k, v in made.items() if k != "answers"}, "measurements": []})
-        self.assertTrue(b.stands(db, "order_by_id"))
+        # An older result never kept which questions it was asked. A check from before it can say so, but not one from after the questions were made again
+        old = {k: v for k, v in b.depends_on("time", db).items() if k != "answers"}
+        for started, right in (("2099-01-01T00:00:00Z", True), ("2020-01-01T00:00:00Z", False)):
+            b.mark("check", db, result={})
+            bench.write_json(b.result_path(db, "order_by_id"), {"depends_on": old, "measurements": [{"started": started, "notes": ""}]})
+            self.assertEqual((b.stands(db, "order_by_id"), b.timed(db, "order_by_id")), (right, right))
         self.assertEqual(bench.other_way({"depends_on": made}, {"depends_on": b.depends_on("check", db)}, "its answers were checked"),
                          ["void: its answers were checked with different questions"])
 
@@ -797,6 +802,19 @@ class Failures(unittest.TestCase):
         b.time()
         self.assertEqual(glob.glob(os.path.join(self.dir, "small", "failed-*")), [])
 
+    def test_only_a_server_that_cannot_read_it_costs_a_load(self):
+        b = self.loaded(self.bench(quiet_client_cores="0"))
+        db = b.spec["databases"][0]
+        b.program_made, b.why_not_even_empty, b.server = lambda db: {"id": "new"}, lambda db: None, lambda *a, **k: contextlib.nullcontext()
+        b.fresh, b.remove = lambda *a: self.dir, lambda path: None
+        cant = "CAN'T products_by_category: products_by_category: question 1: a: {}: words\n"
+        for out, err, keep in (("", "mkdir answers: no space left on device\n", True), (cant.format("disk_full"), "products_by_category couldn't be answered\n", True),
+                               ("CAN'T products_by_category: question 1: dial tcp 127.0.0.1: connection refused\n", "products_by_category couldn't be answered\n", True), ("", "", True),
+                               (cant.format("database_unavailable"), "products_by_category couldn't be answered\n", False), (cant.format("damaged_page"), "", False),
+                               ("  products_by_category 1 asked, 1 wrong, 0.1 s x\n", "1 wrong answers\n", False)):
+            b.within = lambda *a, **k: argparse.Namespace(returncode=1, stdout=out, stderr=err)
+            self.assertEqual(b.can_still_read(db), keep, (out, err))
+
     def test_a_full_disk_does_not_make_us_load_again(self):
         b = self.loaded(self.bench())
         db = b.spec["databases"][0]
@@ -818,18 +836,20 @@ if sys.argv[1] == "run":
     if os.fork() == 0:  # Docker's own service, which nobody can stop
         os.setsid()
         time.sleep(1)
-        open(made, "w").close()
+        with open(made + ".part", "w") as f:
+            f.write(sys.argv[sys.argv.index("--label") + 1].split("=")[1])
+        os.rename(made + ".part", made)
         os._exit(0)
     time.sleep(60)
-elif sys.argv[1] == "ps" and os.path.exists(made) and "name=" in sys.argv[-1]:  # not every container of ours has our label
-    print("abc")
-elif sys.argv[1] == "rm":
+elif sys.argv[1] == "ps" and os.path.exists(made) and "--format" in sys.argv:
+    print("abc", open(made).read())
+elif sys.argv[1] == "rm" and sys.argv[-1] == "abc":
     os.unlink(made)
 """)
         os.chmod(os.path.join(folder, "docker"), 0o755)
         for told_while_waiting in (False, True):  # then `wait_for` is where it ends, and it mustn't stop Docker's own command yet
             with unittest.mock.patch.dict(os.environ, {"PATH": folder + os.pathsep + os.environ["PATH"]}):
-                p = bench.begin(["docker", "run", "--name", "x"])
+                p = bench.begin(["docker", "run", "--name", "x", "--label", f"baselines.run={os.getpid()}"])
                 time.sleep(0.3)
                 if told_while_waiting:
                     with unittest.mock.patch.object(p, "communicate", side_effect=bench.Stopped("told to stop")), self.assertRaises(bench.Stopped):
@@ -838,6 +858,24 @@ elif sys.argv[1] == "rm":
                 self.assertEqual(p.wait(5), -9)
             time.sleep(1.2)
             self.assertFalse(os.path.exists(os.path.join(self.dir, "made")))
+
+    def test_stopping_never_removes_what_another_run_made(self):
+        # Both found the name free, and the other one was quicker. Docker refuses ours, or hasn't answered yet
+        removed, name = [], "baselines-a"
+        for whose, gone in ((os.getpid() + 1, []), ("", []), (os.getpid(), ["abc"])):
+            with unittest.mock.patch.object(bench, "capture", lambda command, **k: f"abc {whose}\n" if "--format" in command else ""), \
+                    unittest.mock.patch.object(bench, "remove_containers", lambda *names: removed.extend(names)):
+                p = bench.begin([sys.executable, "-c", "import time; time.sleep(0.5)"])
+                bench.ASKED_FOR[p] = name
+                bench.clean_up()
+                p.wait(5)
+                self.assertEqual(removed, gone)
+                removed.clear()
+                for late in (lambda: bench.Guard(argparse.Namespace(kill=lambda: None), 60, name).stop(),
+                             lambda: bench.Run.give_up(argparse.Namespace(embedded=True, client=name, proc=argparse.Namespace(kill=lambda: None)), "it's late")):
+                    late()
+                    self.assertEqual(removed, gone)
+                    removed.clear()
 
     def test_a_database_that_is_not_loaded_is_not_tried(self):
         b = self.bench()
@@ -1415,7 +1453,7 @@ class Page(unittest.TestCase):
         self.dir = d.name
         bench.write_json(self.path("machine.json"), {"processor": "x", "cores": 8, "memory_gb": 9, "kernel": "k", "file_system": "xfs", "server_cores": "0-3",
                                                      "client_cores": "4-7", "memory_cap_bytes": 3 << 30})
-        self.made = {"data": "d", "preset": {"repeats": 5, "seconds": 10, "warm": 5, "settle": 240}, "settings": "s", "loading": "l", "image": "i", "options": []}
+        self.made = {"data": "d", "answers": "q", "preset": {"repeats": 5, "seconds": 10, "warm": 5, "settle": 240}, "settings": "s", "loading": "l", "image": "i", "options": []}
         for db in "ab":
             self.checked(db)
             self.flushed(db)
@@ -1581,6 +1619,28 @@ class Page(unittest.TestCase):
         self.assertEqual(self.row("insert_order"), ("1,234", "1,234"))
         os.unlink(self.path("small", "safety-a.json"))
         only_the_write_is_void("nobody counted whether every commit was flushed")
+        self.flushed("a", settings={"synchronous": "0", "address": "x:1234"}, depends_on=None)  # it doesn't say what it was made with
+        only_the_write_is_void("nobody kept a note of how its flushes were counted")
+        self.flushed("a", settings={"synchronous": "0", "address": "x:1234"})
+        self.assertEqual(self.row("insert_order"), ("1,234", "1,234"))
+        self.timed("a", "insert_order", balance=None)
+        only_the_write_is_void("nobody checked its counts and sums after it wrote")
+        self.flushed("a", ok=False)
+        self.assertEqual(self.row("insert_order"), ("void", "1,234"))
+
+    def test_a_check_that_does_not_say_what_it_checked_proves_nothing(self):
+        self.checked("a", depends_on=None)
+        self.assertEqual(self.row("order_by_id"), ("void", "1,234"))
+        self.assertIn("void: nobody kept a note of how its answers were checked", self.page())
+        self.assertIn("2 results can be used", bench.outcome(self.dir)[0][-1])
+
+    def test_a_check_only_vouches_for_the_questions_of_an_older_result_if_it_came_first(self):
+        old = {k: v for k, v in self.made.items() if k != "answers"} | {"program": "one"}
+        for finished, shown in (("2026-12-31T06:00:00.5+00:00", "1,234"), ("2026-12-31T09:00:00.5+00:00", "void"), (None, "void")):
+            self.checked("a", finished=finished)
+            self.timed("a", "order_by_id", depends_on=old, started="2026-12-31T08:00:00Z")
+            self.assertEqual(self.row("order_by_id"), (shown, "1,234"))
+        self.assertIn("void: nobody kept a note of which questions it was asked, and its answers were checked later", self.page())
 
     def test_answers_checked_with_other_options_prove_nothing(self):
         self.checked("a", depends_on=self.made | {"program": "one", "options": ["feed=plain"]})
@@ -1619,6 +1679,24 @@ class Page(unittest.TestCase):
         self.assertIn("| void: 1 wrong answers |", page)
         for figure in ("3,117", "4 MB", "6.0 s"):
             self.assertNotIn(figure, page)
+
+    def test_what_belongs_to_a_void_figure_is_left_out_and_the_rest_stays(self):
+        spoiled, fine = self.measured("a", "insert_order") | {"wrong": 1}, self.measured("a", "insert_order") | {"clients": 8}
+        for m, load, stop in ((spoiled, 7777, 3), (fine, 5, 6)):
+            m["repeats"] = [r | {"seconds": 10, "load_1min": load} for r in m["repeats"]]
+            m["stops"] = [{"began": "2026-12-31T03:26:10.6Z", "seconds": stop}]
+        more = {"flush_us": {"p50": 123_000}, "balance": {"ok": True, "off_by": {}, "read_back": {"wrong": 0}, "unknown_outcomes": 0}}
+        self.timed("a", "insert_order", measurements=[spoiled, fine], **more)
+        page = self.page()
+        self.assertEqual(self.row("insert_order"), ("void / 1,234", "1,234 / –"))
+        self.assertIn("| A | insert_order | 8 | 1 | 6.0 s |", page)
+        self.assertNotIn("3.0 s", page)
+        self.assertIn("123 ms for A", page)
+        self.assertNotIn("7777", page)
+        self.timed("a", "insert_order", measurements=[spoiled], **more)
+        page = self.page()
+        self.assertNotIn("123 ms for A", page)
+        self.assertNotIn("7777", page)
 
     def test_orders_that_were_taken_by_mistake_are_on_the_page(self):
         self.checked("a", wrong=True, accepted=["a product that doesn't exist"])
@@ -1846,6 +1924,14 @@ class Again(unittest.TestCase):
         self.assertIn("**Careful: Hemolith's settings changed too,**", text)
         self.assertIn("**Careful: the client's code has changed since,**", text)
         self.assertNotIn("Careful", self.page([base], [base])[0])
+        # Postgres can only show what the machine did if the same two clients asked it
+        ours, theirs = self.saved("hemolith", "order_by_id", 100, client="y"), self.saved("postgres", "order_by_id", 200, client="y")
+        self.assertIn("Postgres was asked by the same two clients.", self.page([base], [ours, theirs])[0])
+        self.assertIn("**Careful: the machine or the client wasn't as it was.** Postgres hasn't changed", self.page([base], [ours, theirs])[0])
+        for after in ([base, theirs], [ours]):
+            text = self.page([base], after)[0]
+            self.assertIn("**Hemolith and Postgres weren't asked by the same two clients,**", text)
+            self.assertNotIn("asked by the same two clients.", text)
         # But a Postgres with other settings can't show whether the machine has changed
         text, good = self.page([base], [base, self.saved("postgres", "order_by_id", 900, made={"settings": "other"})])
         self.assertFalse(good)
@@ -1952,6 +2038,11 @@ class Again(unittest.TestCase):
             self.assertIn("3 × 5 s or 3 × 10 s for each figure\n", text)
             self.assertNotIn("Careful", text)
             self.assertEqual(self.from_start_to_page(d)[2], [])  # and all of that is done, so the next start has nothing to time
+            # Whoever asks for new figures doesn't get the old ones when there's no time
+            code, text, timed = self.from_start_to_page(d, "--again", "--minutes", "0")
+            self.assertEqual((code, timed), (1, []))
+            self.assertIn("**Only 0 of 39 speeds could be compared.**", text)
+            self.assertIn("- now: there was no time for hemolith: order_by_id\n", text)
             # With other cores, what's there can't be used. And with no time for new ones, there's nothing to show
             code, text, timed = self.from_start_to_page(d, "--server-cores", "40-43", "--minutes", "0")
             self.assertEqual((code, timed), (1, []))
@@ -1978,10 +2069,11 @@ class Again(unittest.TestCase):
                 db = b.databases()[0]
                 bench.write_json(b.result_path(db, w), {"database": "hemolith", "workload": w, "depends_on": b.depends_on("time", db)})
                 files.append(bench.read_json(b.result_path(db, w)))
-            self.assertEqual(again.made_now(benches, files), files)
+            self.assertEqual(again.made_now(benches, files, []), files)
+            self.assertEqual(again.made_now(benches, files, [("hemolith", "mixed")]), files[:1])  # there was no time to do it again
             for b in benches.values():
                 b.args.server_cores = "40-43"
-            self.assertEqual(again.made_now(benches, files), [])
+            self.assertEqual(again.made_now(benches, files, []), [])
 
     def test_nothing_starts_that_would_end_too_late(self):
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(bench.PRESETS, again.LENGTHS), contextlib.redirect_stdout(io.StringIO()):

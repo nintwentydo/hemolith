@@ -128,6 +128,8 @@ MOST_SECONDS = {"docker": 900, "sync": 600, "everything else": 3600}
 
 STARTING = threading.Lock()  # so that clearing up can wait for whatever is just being started
 POOLS = {}  # the ID of each set of questions, by its files' names, sizes and times
+WRITES = ["insert_order", "place_order", "update_order", "delete_order", "mixed"]  # these need proof that every commit was flushed, and that nothing got lost
+CANT_READ = ["database_unavailable", "damaged", "damaged_page", "broken_storage"]  # what Hemolith says when it can't use what was saved
 LOADING_OPTIONS = ("batch",)  # the adapters' options that change how a load is done. The rest makes no difference to what's loaded
 ASKED_FOR = {}  # every container that we asked Docker for, by the process that asks
 
@@ -222,7 +224,10 @@ class Bench:
     @property
     def spec(self):
         if self._spec is None:
-            self._spec = json.loads(capture([self.driver, "spec"]))
+            found = json.loads(capture([self.driver, "spec"]))
+            if set(found["writes"]) != set(WRITES):
+                raise SystemExit(f"the client says that these write: {found['writes']}, and bench.py thinks that it's {WRITES}")
+            self._spec = found
         return self._spec
 
     def databases(self, only_real=False):
@@ -617,7 +622,7 @@ class Bench:
             return wait_for(begin(c, stdout=subprocess.PIPE, **kw), self.most_seconds(command))
         except subprocess.TimeoutExpired:
             if db.get("embedded"):  # stopping docker's own command leaves the container running
-                remove_containers(c[c.index("--name") + 1])
+                remove_ours(c[c.index("--name") + 1])
             raise Trouble("stopped answering", f"`{command}` wasn't done after {self.most_seconds(command) / 60:.0f} minutes") from None
 
     # ------------------------------------------------------------ steps
@@ -766,7 +771,13 @@ class Bench:
                                     stderr=subprocess.PIPE)
                 if asked.returncode == HUNG:
                     raise Trouble("stopped answering", asked.stderr.strip()[-300:])
-                if asked.returncode == 0:
+                if asked.returncode:
+                    said = [line.strip() for line in (asked.stdout + "\n" + asked.stderr).splitlines() if line.strip()]
+                    for line in said:
+                        if re.search(r"[0-9]+ wrong answers$", line) or re.search(rf"question [0-9]+: {re.escape(db['name'])}: ({'|'.join(CANT_READ)}): ", line):
+                            return line[:300]
+                    raise Trouble("failed", (said or ["it said nothing"])[-1][:300])  # such as a full disk, which says nothing about what's loaded
+                else:
                     try:
                         return self.wrong_rows(json.loads(self.drive(db, "totals", data=data, cores=self.args.work_cores)))
                     except (Exception, SystemExit) as e:
@@ -775,7 +786,6 @@ class Bench:
         finally:
             self.remove(data)
             self.remove(out)
-        return (asked.stdout.strip().splitlines() + asked.stderr.strip().splitlines() or ["it said nothing"])[0].strip()[:300]
 
     def load_one(self, db):
         """Load a database, or carry on with a load that was cut off, in this run or an earlier one. It only starts over if the server can't use
@@ -879,7 +889,7 @@ class Bench:
                 try:
                     code = wait_for(begin(c + [self.image(db)] + (step.get("args") or []), stdout=f, stderr=f), self.most_seconds("load")).returncode
                 except subprocess.TimeoutExpired:
-                    remove_containers(c[c.index("--name") + 1])
+                    remove_ours(c[c.index("--name") + 1])
                     raise Trouble("stopped answering", "preparing it took too long") from None
             if code:
                 said = text_of(log)[-3000:]
@@ -1193,9 +1203,9 @@ class Bench:
     def stands(self, db, workload):
         """Was this timed the way that we'd time it now?"""
         path = self.result_path(db, workload)
-        made = (read_json(path).get("depends_on") if os.path.exists(path) else None) or {}
-        # Older results never kept which questions they were asked. Then the check's own note has to do
-        return bool(made) and not differences({"answers": self.pool_id()} | made, self.depends_on("time", db))
+        f = read_json(path) if os.path.exists(path) else {}
+        made = f.get("depends_on")
+        return bool(made) and not differences(made | {"answers": asked(f, self.marker("check", self.name("check", db)))}, self.depends_on("time", db))
 
     def result_path(self, db, workload):
         return os.path.join(self.raw, f"time-{self.name('time', db)}-{workload}.json")
@@ -1632,10 +1642,10 @@ def end_children():
     # Docker goes on making a container when nobody waits for it any more, and it would turn up after we've looked for ours.
     end = time.time() + 60
     for p, name in asking.items():
-        while p.poll() is None and time.time() < end and not capture(["docker", "ps", "-aq", "--filter", f"name=^{name}$"], check=False).strip():
+        while p.poll() is None and time.time() < end and not ours(name):
             time.sleep(0.2)
         stop_group(p.pid)
-        remove_containers(name)
+        remove_ours(name)
 
 
 def clean_up():
@@ -1667,6 +1677,17 @@ def claim(work, alone):
         f.close()
         raise SystemExit(f"NOT STARTED: another run is using {work}. Wait until it's done, or give this one its own --work") from None
     return f
+
+
+def ours(name):
+    """The ID of the container that this very run made under that name, if it's there. Another run's can have the same name."""
+    found = capture(["docker", "ps", "-a", "--filter", f"name=^{name}$", "--format", '{{.ID}} {{.Label "baselines.run"}}'], check=False).split()
+    return found[0] if len(found) == 2 and found[1] == str(os.getpid()) else None
+
+
+def remove_ours(name):
+    if found := ours(name):
+        remove_containers(found)
 
 
 def remove_containers(*names):
@@ -1788,7 +1809,7 @@ class Run:
         """It's taking too long, and others are waiting."""
         self.overran = why
         if self.embedded:  # killing docker's own command would leave the container running
-            remove_containers(self.client)
+            remove_ours(self.client)
         self.proc.kill()
 
     def why_it_stopped(self):
@@ -1868,7 +1889,7 @@ class Guard:
     def stop(self):
         self.ran_out = True
         if self.container:  # killing docker's own command would leave the container running
-            remove_containers(self.container)
+            remove_ours(self.container)
         self.proc.kill()
 
     def cancel(self):
@@ -2258,7 +2279,11 @@ def unproven(f, check, safety, failures, newest):
         if w in (check.get("failed") or {}):
             out.append("void: it couldn't answer every question when it was checked")
         out += other_way(f, check, "its answers were checked")
-    if f.get("balance"):
+        if check.get("depends_on") and not (f.get("depends_on") or {}).get("answers"):
+            out.append("void: nobody kept a note of which questions it was asked, and its answers were checked later")
+    if w in WRITES:
+        if not f.get("balance"):
+            out.append("void: nobody checked its counts and sums after it wrote")
         if ("safety", None) in failed or safety and not safety["ok"]:
             out.append("void: we couldn't show that every commit was flushed")
         elif safety is None:
@@ -2272,13 +2297,22 @@ def unproven(f, check, safety, failures, newest):
     return out
 
 
+def asked(f, check):
+    """The ID of the questions that a result was asked. Older results never kept it. Then a check from before the timing can say it, and a later one can't,
+    because the questions may have been made again in between."""
+    if own := (f.get("depends_on") or {}).get("answers"):
+        return own
+    started = min((m.get("started") or "" for m in f["measurements"]), default="")
+    return (check.get("depends_on") or {}).get("answers") if check and started and (check.get("finished") or "9")[:19] < started[:19] else None  # both are UTC
+
+
 def other_way(f, proof, what):
-    """Was the proof made with exactly what was timed?"""
+    """Was the proof made with exactly what was timed? If nobody can tell, it proves nothing."""
     rests, made = proof.get("depends_on"), f.get("depends_on") or {}
-    if not rests:  # from before we kept this
-        return [f"nobody kept a note of how {what}"]
+    if not rests:
+        return [f"void: nobody kept a note of how {what}"]
     other = [k for k in ("data", "image", "loading", "loading_options", "settings", "options", "program") if (rests.get(k) or None) != (made.get(k) or None)]
-    if "answers" in rests and rests["answers"] != made.get("answers", rests["answers"]):
+    if "answers" in rests and made.get("answers") and rests["answers"] != made["answers"]:
         other.append("questions")
     return [f"void: {what} with different {' and '.join(other)}"] if other else []
 
@@ -2292,9 +2326,9 @@ def results_in(raw):
         newest[f["database"].split("+")[0]] = f.get("program")
     for f in files:
         proofs = [read_json(p) if os.path.exists(p) else None for p in (os.path.join(raw, f"{step}-{f['database']}.json") for step in ("check", "safety"))]
+        if f.get("depends_on") and (questions := asked(f, proofs[0])):
+            f["depends_on"]["answers"] = questions
         f["unproven"] = unproven(f, *proofs, failures, newest)
-        if proofs[0] and f.get("depends_on"):  # older results never kept which questions they were asked, and then the check's own note has to do
-            f["depends_on"].setdefault("answers", (proofs[0].get("depends_on") or {}).get("answers"))
         for m in f["measurements"]:
             m["notes"] = words_for([*f["unproven"], *verdict(m, f.get("balance")).split("; ")])  # worked out again, so a new check also marks older results
     return files, failures, newest
@@ -2391,7 +2425,7 @@ def render(folder, spec, now):
         for what, have in (("Answers", raw_checks), ("Flushes", safety)):
             if missing := [n for n in names if n not in have]:
                 out += [f"**{what} not checked on this size:** {', '.join(missing)}.", ""]
-        good = [f for f in files if not any("void" in x["notes"] for x in f["measurements"])]
+        good = [f | {"measurements": counts} for f in files if (counts := [x for x in f["measurements"] if "void" not in x["notes"]])]
         out += memory_table(good) + stops_table(good, loads)
         clones = os.path.join(raw, "clone-test.json")
         if os.path.exists(clones):
@@ -2413,7 +2447,7 @@ def render(folder, spec, now):
             rows = [(f, x) for f in files if f["workload"] == w for x in f["measurements"]]
             if not rows:
                 continue
-            flushes = {f["label"]: f["flush_us"]["p50"] for f, _ in rows if f.get("flush_us")}
+            flushes = {f["label"]: f["flush_us"]["p50"] for f in good if f["workload"] == w and f.get("flush_us")}
             out += [f"### {w}", ""]
             if flushes:
                 out += ["One 4 KB write and flush on this disk, just before each was timed: "
@@ -2438,7 +2472,7 @@ def render(folder, spec, now):
                     f"{mean('client_cores'):.1f} | {kilobytes(each('read_bytes'))} | {kilobytes(each('write_bytes'))} | {x['notes']} |")
             out.append("")
         other = [(r["load_1min"], (r["other_read_bytes"] + r["other_write_bytes"]) / r["seconds"] / 1e6)
-                 for f in files for x in f["measurements"] for r in x["repeats"] if r["seconds"]]
+                 for f in good for x in f["measurements"] for r in x["repeats"] if r["seconds"]]
         if other:
             out += [f"While these ran, the machine's load average was between {min(o[0] for o in other):.0f} and {max(o[0] for o in other):.0f}, "
                     f"and other programs moved a median of {statistics.median(o[1] for o in other):.0f} MB/s on the same disk "

@@ -635,7 +635,7 @@ func askPool[R interface{ question(string) []any }](cs []Client, rows []R, out, 
 		}
 	}
 	if err := file.Flush(); err != nil {
-		return fail(err)
+		return 0, wrong, first, 0, err
 	}
 	return len(rows), wrong, first, time.Since(start), nil
 }

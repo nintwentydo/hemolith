@@ -129,10 +129,11 @@ def measure(benches, until):
     return skipped
 
 
-def made_now(benches, files):
-    """Without what an earlier start of this command left here with other options."""
+def made_now(benches, files, skipped):
+    """Without what an earlier start of this command left here with other options, and without what there was no time for now."""
     dbs = {db["name"]: db for db in benches["reads"].databases()}
-    return [f for f in files if f["database"] in dbs and benches[kind_of(f["workload"])].stands(dbs[f["database"]], f["workload"])]
+    return [f for f in files if f["database"] in dbs and (f["database"], f["workload"]) not in skipped
+            and benches[kind_of(f["workload"])].stands(dbs[f["database"]], f["workload"])]
 
 
 # ---------------------------------------------------------------- the page
@@ -251,11 +252,15 @@ def page(spec, counts, then, now, skipped, rehearsal=False):
     both = [(old[k], new[k]) for k in new if k[0] == NEW and isinstance(new[k], dict) and isinstance(old.get(k), dict)]
     if other := [WORDS.get(k, k) for k in ("settings", "loading", "loading_options") if any(o["made"].get(k) != m["made"].get(k) for o, m in both)]:
         out += [f"**Careful: Hemolith's {' and '.join(other)} changed too,** so a change may come from there, and not from its program.", ""]
-    if any(o["client"] != m["client"] for o, m in both):
-        out += ["**Careful: the client's code has changed since,** so a change may be the client's. Postgres was asked by the same two clients.", ""]
+    by = {db: {(o["client"], new[k]["client"]) for k, o in old.items() if k[0] == db and isinstance(o, dict) and isinstance(new.get(k), dict)} for db in (NEW, CONTROL)}
+    other = {db: any(o != m for o, m in pairs) for db, pairs in by.items()}
+    if any(other.values()):
+        out += ["**Careful: the client's code has changed since,** so a change may be the client's. "
+                + ("Postgres was asked by the same two clients." if by[NEW] == by[CONTROL] and len(by[NEW]) == 1 else
+                   "**Hemolith and Postgres weren't asked by the same two clients,** so Postgres can't show whether it was."), ""]
     if any(word for _, word in moved):
-        out += ["**Careful: the machine wasn't as it was.** Postgres hasn't changed, and it was " + ", ".join(f"{t} ({w.lower()})" for t, w in moved if w)
-                + ". So Hemolith's changes of about that size may be the machine's.", ""]
+        out += [f"**Careful: the machine{' or the client' if other[CONTROL] else ''} wasn't as it was.** Postgres hasn't changed, and it was " + ", ".join(f"{t} ({w.lower()})" for t, w in moved if w)
+                + f". So Hemolith's changes of about that size may {'have the same cause' if other[CONTROL] else 'be the machine\'s'}.", ""]
     compared, wanted = sum(r[3] != "–" for r in rows), len(asked[NEW]) * len(counts)
     out += [(f"Of {compared} speeds" if compared == wanted else f"**Only {compared} of {wanted} speeds could be compared.** Of those") + f", {faster} are faster and {slower} are "
             f"slower by more than chance. Requests a second, with {clients(counts)}:", ""]
@@ -346,7 +351,7 @@ def main():
     say(f"about {total / 60:.0f} minutes of timing" + ("" if args.no_lock else ", if nobody else holds the timing lock"))
     skipped = measure(benches, began + a.minutes * 60)
     after, failures, load = one_run(b.raw)
-    text, good = page(b.spec, sorted(b.counts()), then, (made_now(benches, after), failures, load), skipped, a.rehearse)
+    text, good = page(b.spec, sorted(b.counts()), then, (made_now(benches, after, skipped), failures, load), skipped, a.rehearse)
     path = os.path.join(home, "page.md")
     with open(path, "w") as f:
         f.write(text)
