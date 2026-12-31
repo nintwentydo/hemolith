@@ -42,6 +42,8 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 
 **Each database has a cache of its own, and they don't share.** So 100 databases with the 64 MB they start with can take 6,400 MB for their caches alone. Linux stops a program that takes more memory than there is.
 
+A cache takes its memory as it fills. So a database that's hardly used takes far less than `cache_mb`, but plan for all of them to fill up.
+
 To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
 
 If all the caches together could take more than the computer or the container has, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. It doesn't notice a limit that's set on a systemd service, such as `MemoryMax`.

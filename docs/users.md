@@ -137,7 +137,7 @@ For an admin, `list_roles` shows every role with its permissions, and `list_data
 
 ### If you don't hear back
 
-**There's no `write_id` for these.** If no answer comes, or an error has `"maybe_done":true`, the change may have happened, or may still be about to. Look at the lists, and only send what's still missing.
+**There's no `write_id` for these.** If no answer comes, if it doesn't have [your request's name](http.md#naming-a-request), or if an error has `"maybe_done":true`, the change may have happened, or may still be about to. Look at the lists, and only send what's still missing.
 
 **A change goes by the name, whoever has that name by then.** So sending one again can undo what somebody did in between. A second `remove_database` could remove a new database that has the old one's name. A second `grant` could give back a permission that was just taken away. It's safest if one person or program looks after each name.
 

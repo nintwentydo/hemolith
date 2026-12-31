@@ -53,6 +53,8 @@ order by first.number
 | [Running a server](server.md) | Settings, memory, disks, crashes, backups, and other computers |
 | [What it doesn't do](differences.md) | What's missing, and what's different from Postgres and Neo4j |
 
+There's also [a command-line tool](../hemolith/cli/README.md), and [a client library for Blood](../hemolith/client/README.md).
+
 ## About the examples
 
 A block like the ones above is the text of a request, and the table under it is the answer. The examples on a page go in order, and each one sees what the ones before it changed.

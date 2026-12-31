@@ -1,5 +1,7 @@
 # Error codes
 
+**Only go by an answer that [has your request's name](http.md#naming-a-request).** Any other one says nothing about your request.
+
 **In an app, go by the marks first and the code second.** Every error has `settled` and `maybe_done`, which say [what became of your change](changes.md#what-an-error-tells-you). The code says why. The message is for people, and its wording can change.
 
 A program needs five rules for most of this page:

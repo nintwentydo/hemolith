@@ -177,6 +177,7 @@ Send exactly the same thing again. It says that it changed a row, and there's st
 ```
 
 - Make a new UUIDv7 for each change, with the time it has now. **Keep it with the change until you get an answer with `"complete":true`, or an error with `"settled":true`.** Keep it even if your program restarts.
+- Give each try a new name, in a `Hemolith-Request` header. **Only go by an answer that [has that name](http.md#naming-a-request).** Any other one can be about something else.
 - Send exactly the same request again: the same login, address, database, query, parameters, `row_limit` and `read_only`. Only `time_limit_ms` can be different. If anything else is, you get `write_id_reused` or another refusal, and that says nothing about your change.
 - **The ID only counts in one database.** If you send the change to another one, it happens there too. The same goes for a database that was removed and made again, or put back from an older copy.
 - **A refusal with `"settled":true` is kept too.** The same ID gets the same refusal, even if the change would work by now.
@@ -184,7 +185,7 @@ Send exactly the same thing again. It says that it changed a row, and there's st
 
 ### What an error tells you
 
-Look at the code for these four first:
+First make sure that the answer [is yours](http.md#naming-a-request). Then look at the code for these four:
 
 - `saved_without_answer`: **the change happened.** Don't send it again.
 - `write_id_reused`: another request had this ID before, and that one may have happened. Send that one again, exactly as it was. If you don't have it any more, [look at the data](#when-you-cant-ask).
@@ -198,7 +199,7 @@ Look at the code for these four first:
 | `false` | `false` | **This try** changed nothing. If you'd sent it before and never heard back, that try may have worked. | Wait, or put right what was in the way, such as the login. Then send exactly the same thing again with the same ID. |
 | `false` | `true` | **Nobody knows whether it happened.** | Send it again with the same ID to find out. |
 
-If no answer comes, or it stops halfway, that counts as the last row. A whole answer ends with `"complete":true`. A whole error has both marks.
+If no answer comes, if it stops halfway, or if it doesn't have your request's name, that counts as the last row. A whole answer ends with `"complete":true`. A whole error has both marks.
 
 **Only send a different request with a new ID in two cases:** an error said `"settled":true`, or this was your first try and `maybe_done` was `false`. Otherwise the change could happen twice.
 

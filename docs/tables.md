@@ -139,7 +139,17 @@ select code, list(body from notes) as notes from Parcel
 | --- | --- |
 | P1 | ["Fragile"] |
 
-For now you can't read through a reference like that. `about.code` is refused, because `about` could be a carrier. Ask from the other side, as above.
+After a reference like that, only `id` works for now. It gives the table and the ID together:
+
+```sql
+select body, about.id from Note
+```
+
+| body | id |
+| --- | --- |
+| Fragile | {"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000002"} |
+
+`about.code` is refused, because `about` could be a carrier. To read the rest of the row, ask from the other side, as above.
 
 ## A table as a link
 

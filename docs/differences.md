@@ -13,7 +13,7 @@ Hemolith is made for everyday reading and writing in apps, and for following lin
 | Exports, and copying a database while the server runs | [Stop the server and copy its folder](server.md#backups). |
 | Adding an index or a rule to a table with rows, and most changes to a field's type there | [Plan them before you add data](structure.md). |
 | Printing the structure | Keep your structure commands in a file. |
-| A command-line tool, and client libraries | Use HTTP. |
+| Client libraries for other languages than Blood | [Use HTTP](http.md). |
 | Searching in text, and comparing vectors | Use something else beside it. |
 | Matching part of a text (`like`) | Save what you want to search by in a field of its own. |
 | Functions for text, dates and rounding | Do it in your app. To group by day, save the day in a `date` field of its own. |
@@ -21,7 +21,7 @@ Hemolith is made for everyday reading and writing in apps, and for following lin
 | Another value in place of a missing one (`coalesce`) | Select both, and choose in your app. |
 | Running totals and ranks (`over`) | Add them up in your app. A rank is one more than the number of rows that come before. |
 | Naming the table in an `update` or `delete` with `as`, such as to swap a value between two rows | Read both values, and send them back in one request. Test the old values in each `where`, and use `one`. |
-| Reading through a reference that can point at several tables | [Ask from the other side](tables.md#pointing-at-several-tables). |
+| Reading any field but `id` through a reference that can point at several tables | [Ask from the other side](tables.md#pointing-at-several-tables). |
 | Leaving out links before a search for a route | Nothing yet. `where` only picks from the finished routes. |
 | Seeing how a query will run (`explain`) | Nothing yet |
 

@@ -21,6 +21,16 @@ A name can have any character in it. In the name only, write `:` as `%3A` and `%
 
 The password isn't hidden on the way. Between two computers, put [something that encrypts](server.md#other-computers) in front.
 
+## Naming a request
+
+**Send a new name with each request, in a `Hemolith-Request` header.** It can have 1 to 64 letters from A to Z, digits and hyphens, so a new UUID will do. The answer has the same header, with the same name.
+
+**An answer without that name isn't yours.** It could be an old answer to something else, from a connection that was used before. Don't use its rows, and don't go by its `settled` or `maybe_done`. Do what you'd do if [no answer had come](changes.md#if-you-dont-hear-back).
+
+The server leaves the name out if it couldn't read it. That goes for `too_many_connections`, `bad_http`, `head_too_big`, `head_too_slow`, `bad_expectation` and `bad_request_id`, and sometimes for `http_version`, `not_supported` and `stopping`.
+
+The examples here leave the header out, to stay short.
+
 ## A request
 
 Send `Content-Type: application/json`, and an object with these fields:
@@ -100,6 +110,7 @@ Go by these, and not by the HTTP status. Something between you and the server ca
 | `bytes` | `"00ff"` | `{"bytes": "00ff"}` |
 | `json` | `{"a": [1, 2]}` | `{"json": {"a": [1, 2]}}` |
 | `id` | `"019b7e00-0000-7000-8000-000000000001"` | `{"id": "019b7e00-0000-7000-8000-000000000001"}`. For a reference to several tables, `{"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000001"}` |
+| `table_and_id` | `{"table":"Parcel","id":"019b7e00-0000-7000-8000-000000000001"}`. The table is `null` if this login can't see it. | `{"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `list(…)` | `[1, 2]`, or `[["bolt", 2], ["nut", 5]]` with more than one value each | |
 | a missing value | `null` | `null` |
 
@@ -156,6 +167,6 @@ A request that goes over one is refused, and that try changes nothing. Time is d
 - **Don't close your sending side early.** The server takes that as leaving, and stops the request. A change may still have happened.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and requests from web pages are refused.
 - **Give every write a `write_id`,** and send it again only if it has one. Changes to users, roles and databases can't have one, and [have rules of their own](users.md#if-you-dont-hear-back).
-- You can name each request with a `Hemolith-Request` header, of 1 to 64 letters from A to Z, digits and hyphens. The answer has the same one, so you can be sure which request it belongs to. It's missing if the name won't do, if the server couldn't read the headers, or if it had no room for the connection.
+- **[Give every request a new name](#naming-a-request),** and only go by an answer that has it.
 
 `hemolith/wire/README.md` in the repository has the rest of the detail, such as every status.

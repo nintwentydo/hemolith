@@ -122,7 +122,7 @@ select count(*) as shipments, sum(cost) as total from Shipment
 - `update` and `delete` need a `where`. Write `where true` for every row. They can't name their table with `as`. An `update` works out every new value from the old ones.
 - To act only if something is true, put it in the `where` and use `one`: `update one Product set stock = stock - 1 where name = $name and stock > 0`.
 
-**An answer can get lost after a change is saved.** So send a new UUIDv7 with each change, as `write_id` beside the query. If you don't hear back, send exactly the same request to the same database with the same ID within a day, and it won't happen twice. See [if you don't hear back](changes.md#if-you-dont-hear-back).
+**An answer can get lost after a change is saved.** So send a new UUIDv7 with each change, as `write_id` beside the query. Send a new name with every request too, in a `Hemolith-Request` header. An answer without that name isn't yours, so take it as no answer. If you don't hear back, send exactly the same request to the same database with the same ID within a day, and it won't happen twice. See [if you don't hear back](changes.md#if-you-dont-hear-back).
 
 ## What isn't there
 
