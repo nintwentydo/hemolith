@@ -1,0 +1,208 @@
+# Error codes
+
+**In an app, go by the marks first and the code second.** Every error has `settled` and `maybe_done`, which say [what became of your change](changes.md#what-an-error-tells-you). The code says why. The message is for people, and its wording can change.
+
+A program needs four rules for most of this page:
+
+1. If `maybe_done` is `true`, the change may have happened. Send it again with the same `write_id` to find out. Without one, or if a table below says **look first**, [look at the data](changes.md#what-an-error-tells-you).
+2. If the code is one of the [busy ones](#busy), wait a second and send the same thing again, with the same `write_id`.
+3. If the code is [about your data](#about-your-data), tell the person who's using your app, or change what you send. **Read [when to use a new ID](changes.md#what-an-error-tells-you) first.**
+4. Anything else is a mistake to fix in the app, or a job for whoever runs the server.
+
+Many errors have a `position`, which says where in the query they are, and some have a `correction` in `details`.
+
+## About your data
+
+A right query can get these, depending on what's saved. An app should expect them.
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `unique_clash` | Another row already has that value. | Use the row that's there, or choose another value. |
+| `check_failed` | A row would break a check. | Change the value. The message shows the check. |
+| `needs_value` | A required field has no value. | Send one. |
+| `bad_value` | A value doesn't fit its field, such as a date that doesn't exist or a decimal with too many places. | Fix the value. Hemolith doesn't round. |
+| `not_one` | `one` found no row, or more than one. | Often this means "it's gone" or "somebody got there first". |
+| `missing_row` | A reference points at a row that isn't there. | Check the ID. |
+| `delete_blocked` | Other rows still point at what would go. In `details`, `blockers` has the table and field they're in, how many there are, and the ID of the first. `hidden_blockers` is `true` if there are more in tables that this login can't use. | Delete or change those first. |
+| `id_taken` | This table has already used that ID. | Make a new one. |
+| `key_too_long` | A value is too long for an index or a unique rule. | Shorten it. |
+| `number_overflow` | The result of a sum is too big. | Change the sum, or use smaller numbers. |
+| `underflow` | The result is too small for a `float` to hold, and isn't zero. | Change the sum. |
+| `inexact` | The exact result never ends, or has too many digits. `1 / 3` is one. | Do the division in your app. |
+| `divide_by_zero` | It divides by zero. | Leave those rows out with `where`. |
+| `structure_changed` | The structure kept changing while the request was starting. | Send the same thing again. |
+
+## Mistakes in a query
+
+The same query is refused every time, so fix the query.
+
+### Names
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `unknown_table`, `unknown_field`, `unknown_type` | There's nothing by that name, or this login has no permission for it. | Check the spelling, capitals too. |
+| `unknown_param` | The query has a `$name` that wasn't sent. | Add it to `parameters`. |
+| `unknown_function`, `unknown_source` | There's no such function. | See [totals](queries.md#totals), [related rows](queries.md#related-rows) and [routes](queries.md#routes). |
+| `duplicate_name`, `duplicate_heading` | Two things have the same name. | Give one another name with `as`. |
+| `reserved_word`, `bad_name` | That can't be a name. | Choose another. See [the reserved words](tables.md#a-table). |
+
+### Rows and values
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `many_rows` | A dot follows many rows, or many rows are used as one value. | Use `count`, `exists`, `sum` or `list`. |
+| `whole_row` | A whole row is used as a value. | Pick a field, such as `origin.name`. |
+| `type_mismatch` | Two values of different types meet, or a condition isn't true or false. | Compare like with like. |
+| `null_comparison` | `= null` or `!= null` | Use `is null` or `is not null`. |
+| `same_both_sides` | A field is compared with itself. | Name the outer row with `as`, and say which one you mean. |
+| `missing_where` | An `update` or `delete` has no `where`. | Add one, or `where true` for every row. |
+| `id_fixed` | It tries to change a row's ID. | Add a new row. |
+| `not_supported`, `unsupported` | Hemolith doesn't do that, or not yet. | The message says what to use. |
+
+### Totals, groups and order
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `repeats` | A total could add the same row more than once. | [Start from that row's table](queries.md#adding-up-the-right-thing). |
+| `misplaced_total` | A total is where there's nothing to add up, such as in `where`. | Use `having`. |
+| `not_fixed` | A field differs within a group. | Put it in `group by`, or use a total. |
+| `having_needs_group` | There's a `having` with no group or total. | Use `where`. |
+| `count_row` | `count(origin)` | Use `count(distinct origin)` or `count(*)`. |
+| `distinct_total` | `sum(distinct …)` or `avg(distinct …)` | Start from the right table. |
+| `distinct_order` | It sorts by something that `select distinct` has dropped. | Select that too. |
+| `bad_sort` | It sorts or groups by something that's the same for every row. | Use a field or a heading. |
+| `misplaced_order` | `order by` is in a function that has no order. | Only `list` takes it. |
+| `bad_limit`, `bad_count` | `limit`, `offset` or a number of steps isn't a whole number that will do. | Use a plain number or a parameter. |
+| `bad_cost` | `cheapest` can't use that field. | It has to be a required `int` with a check that keeps it at zero or more. |
+| `bad_ends` | The table isn't a link, or its ends don't fit. | See [a table as a link](tables.md#a-table-as-a-link). |
+
+### Spelling and punctuation
+
+These have a `position`.
+
+| Code | What happened |
+| --- | --- |
+| `expected` | Something else should be here. The message says what. |
+| `misspelt_keyword` | A keyword is nearly right. |
+| `clause_order` | The clauses are in the wrong order, or one is there twice. |
+| `implicit_alias` | A new name has no `as` in front of it. |
+| `select_star` | `select *`. Name the fields. |
+| `wrong_quotes` | Double quotes. Text goes in single quotes, and names in none. |
+| `unclosed_text`, `unclosed_bracket`, `extra_bracket` | A quote or a bracket has no partner. |
+| `trailing_comma`, `unexpected_character`, `bad_operator` | Something is there that doesn't belong. |
+| `comparison_chain`, `not_needs_brackets` | `1 < x < 5`, or a `not` that needs brackets |
+| `dot_not_allowed` | A dot is where it can't be. |
+| `bad_function_use` | A function has the wrong thing in its brackets. |
+| `bad_parameter` | A `$` has no name after it, or stands where a name should be. |
+| `bad_number`, `number_out_of_range` | A number is written wrongly, or is too big. |
+| `bad_date`, `bad_time`, `bad_timestamp`, `bad_uuid`, `bad_bytes` | A value like `date '…'` isn't written the way it has to be. |
+| `empty_request`, `empty_statement` | There's nothing there. |
+| `too_long`, `too_deep` | The text is too long, or its brackets go too deep. |
+
+## Mistakes in the structure
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `table_taken`, `field_taken`, `inverse_taken`, `rule_taken`, `index_taken`, `choice_taken` | There's one with that name already. | Choose another name. |
+| `unknown_choice`, `unknown_rule`, `unknown_index` | There's nothing like that to change. | Check how it was made. |
+| `loses_data` | It would throw data away. | Add `with data` if that's what you want. |
+| `not_empty` | The rows that are there would have nothing in the new field. | Make it `optional`, or give it a `default`. |
+| `change_needs_every_row` | It has to look at every row, and [Hemolith can't do that yet](structure.md). | Make the change while the table is empty. |
+| `table_in_use`, `field_in_use`, `type_in_use`, `choice_in_use`, `choice_in_check` | Something else in the structure still uses it. | Change that first, in the same request if you like. |
+| `not_structure` | `/structure` only takes structure commands. | Send it to `/query`. |
+| `no_fields`, `undeclared_field`, `field_twice` | A table has no fields, or a rule names a field that isn't there, or names one twice. | Fix the list of fields. |
+| `bad_field_option`, `bad_decimal_places` | An option or a size doesn't suit the field. | See [field types](tables.md#field-types). |
+| `bad_default`, `default_not_allowed`, `now_needs_timestamp` | The default doesn't suit the field. | Change the default or the type. |
+| `no_choices`, `bad_choice`, `choices_are_shared` | The list of choices won't do, or belongs to a type that other fields use. | Change the list, or use `alter type`. |
+| `bad_rule`, `bad_check`, `not_comparable`, `rule_twice`, `index_twice` | The rule or index can't work, or is there already. | See [rules](tables.md#rules). |
+| `same_ends`, `end_not_reference`, `end_several_tables`, `end_optional`, `ends_differ`, `one_end_unique`, `end_inverse`, `not_both_ways` | The two ends can't make that kind of link. | See [a table as a link](tables.md#a-table-as-a-link). |
+| `null_needs_optional` | `on delete set null` is on a field that isn't optional. | Make it `optional`, or choose [another rule](tables.md#what-happens-on-a-delete). |
+| `not_reference` | That only works on a reference. | See [references](tables.md#references). |
+| `cannot_convert`, `converted_twice` | The values can't become the new type. | Add a new field, and copy them across. |
+| `numbers_ran_out`, `slots_ran_out` | The table or the database has had as many fields or tables as it can. The ones you've dropped count too. | Make a new one. |
+
+## The request itself
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `bad_json`, `bad_utf8`, `json_too_deep` | The body isn't valid JSON. | Use a JSON library to write it. |
+| `missing_request_field`, `unknown_request_field`, `repeated_request_field`, `bad_request_field` | A field of the request is missing, unknown, there twice or of the wrong type. | See [a request](http.md#a-request). |
+| `bad_parameter`, `bad_parameter_name`, `repeated_parameter`, `too_many_parameters` | A parameter isn't written the right way. | See [values](http.md#values). |
+| `wrong_type`, `bad_text`, `overflow`, `out_of_range`, `no_time_zone` | A parameter's value doesn't fit its type. | Fix the value. |
+| `json_name_twice`, `json_int_too_big`, `json_too_many_digits` | A `json` value would change if most programs read it. | Put long numbers in quotes. |
+| `not_read_only` | `read_only` was `true`, and the query changes something. | If it should only read, fix the query. If you do want the change, leave out `read_only`. |
+| `bad_write_id` | The `write_id` isn't a UUIDv7. | Make one with a library. |
+| `write_id_too_new` | Its time is more than a day ahead. | Check the clock. |
+| `write_id_too_old` | It's so old that the server has forgotten it. **Nobody knows whether it happened.** | Look first, then send it with a new ID if it isn't there. |
+| `write_id_reused` | The same ID came with something else before. **That write may have happened.** | Look first. Use a new ID for each change. |
+| `time_limit_too_long` | It asks for more time than the server allows. | Ask for less. |
+| `wrong_content_type`, `compressed_body`, `body_too_big` | The body isn't plain JSON, or is too big. | See [limits](http.md#limits). |
+| `unknown_path`, `wrong_method`, `bad_target` | There's no such address, or it takes another method. | See [addresses](http.md#addresses). |
+| `bad_http`, `http_version`, `bad_chunks`, `bad_expectation`, `repeated_header`, `bad_request_id`, `head_too_big` | Something is wrong with the HTTP. | Use an HTTP/1.1 library. |
+| `unknown_host` | The server doesn't go by that name. | Set [`host_name`](server.md#with-caddy). |
+| `web_page` | It came from a web page. | Have the page ask your app, and the app ask Hemolith. |
+
+## Logging in and permissions
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `not_logged_in`, `bad_login_header`, `bad_login_name` | There's no login, or it isn't written the right way. | See [logging in](http.md#logging-in). |
+| `bad_login` | The name or the password is wrong. It doesn't say which. | Check both. |
+| `unknown_database` | There's no such database, or this login can't use it. | Check the name and the roles. |
+| `missing_permission` | This login may not do that. | Give one of its roles the [permission](users.md#permissions). |
+| `not_allowed` | This login can't manage users or databases that way. | Use an admin. |
+
+## Managing users
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `unknown_action`, `bad_permission`, `too_many_listed` | The request isn't written the right way. | See [every action](users.md#every-action). |
+| `name_taken`, `name_empty`, `name_too_long` | The name won't do. | Choose another, of up to 128 bytes. |
+| `password_too_short`, `password_too_long` | The password won't do. | Leave it out, and Hemolith makes one. |
+| `unknown_user`, `unknown_role` | There's none, or this manager can't see it. | Look at the lists. |
+| `last_admin` | It would remove the last admin. | Make another one first. |
+| `not_a_manager`, `maker_cannot_hand_out` | That user can't hand out roles, or its manager can't hand out this one. | See [managers](users.md#managers). |
+
+## Too much for one request
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `out_of_time` | It ran past its time limit. | Narrow it down, add an index, or send a longer `time_limit_ms`. |
+| `work_limit`, `memory_limit` | It needs more work or memory than one request may use. | Narrow it down, or do it in parts. |
+| `too_many_rows` | The answer has more rows than `row_limit` or the server's own limit. | Use `limit`. |
+| `row_too_long` | A row you're saving is only just too big, once its references are counted. One that's further over gets `bad_value`. | See [limits](http.md#limits). Split it over two tables. |
+| `row_too_big`, `reply_too_big` | One row of the answer, or the whole answer to a write with a `write_id`, is too big. | Select less. |
+| `write_too_large` | It changes too much at once. | Do it in parts. |
+
+If a write with a `write_id` goes over the limit on work, memory or rows, that refusal is kept. Use a new ID after you've changed it.
+
+## Busy
+
+Wait a second, or as long as the `Retry-After` header says, and send the same thing again. This try changed nothing. An earlier one that you never heard back from may have.
+
+| Code | What happened |
+| --- | --- |
+| `too_busy`, `too_many_connections`, `too_many_bodies`, `memory_busy` | Too much is going on at once. |
+| `structure_busy`, `management_busy` | Somebody else is changing the structure or the users. |
+| `head_too_slow`, `request_too_slow` | The request took too long to arrive. |
+| `cache_busy` | Every page in memory is in use. If it goes on, give the server more [memory](server.md#memory). |
+| `stopping` | The server is stopping. |
+
+## Trouble on the server
+
+Someone has to look at the server, and [its log](server.md#the-log) says more.
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `database_unavailable` | The database is being opened again, or can't be opened. | Try again in a moment. If it goes on, see [if something goes wrong](server.md#if-something-goes-wrong-with-a-database). |
+| `maybe_saved`, `database_stopped` | The disk failed while a change was being saved. **Nobody knows whether it happened.** | Send it again with the same `write_id`, or look. Then check the disk. |
+| `disk_full` | The disk is full. | Make room on the disk. A small delete may still work. |
+| `disk_error` | The disk refused something. | Check the disk. |
+| `not_saved` | A change to the users, the roles or the list of databases couldn't be saved. If `maybe_done` is `true`, nobody knows whether it was. | Check the disk, and look before you send it again. |
+| `damaged_reply` | This change came before, but the saved answer to it is damaged. **Nobody knows how it went.** | Look first, then send it with a new ID if it isn't there. |
+| `damaged`, `damaged_page` | Something that was saved makes no sense any more. | Don't write to it. Keep a copy of the folder. |
+| `saved_without_answer` | **The change happened,** but the server couldn't write its answer. | Look first. |
+| `broken_answer`, `broken_storage`, `no_users`, `impossible` | That's a mistake in Hemolith. | Please report it. |
+| `random_failed`, `no_randomness` | The computer gave no random numbers. | Restart the server. |
+| `file_full` | The database has as many pages as it can ever have. | Split it into two databases. |
+| `ids_run_out` | The server has used every number it has for users and roles. | Set up a new server. |
