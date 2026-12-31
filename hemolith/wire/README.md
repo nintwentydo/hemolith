@@ -254,7 +254,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | Action | Fields it needs | Fields it can have | What comes back | If you send it again |
 | --- | --- | --- | --- | --- |
 | `create_user` | `user` | `kind`, `roles`, `password` | `password`, unless you sent one | `name_taken` |
-| `replace_password` | `user` | `password` | `password`, unless you sent one | Yours again, or another new one. The last one works. For your own password, see [below](#your-own-password). |
+| `replace_password` | `user` | `password` | `password`, unless you sent one | Yours again, or another new one. If the first request can still arrive later, its password wins. For your own password, see [below](#your-own-password). |
 | `remove_user` | `user` | | `removed`: the user's name, and those of everyone a manager made, who go with it | `unknown_user` |
 | `give_role` | `user`, `role` | | | the same |
 | `take_role` | `user`, `role` | | | the same |
