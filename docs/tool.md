@@ -18,7 +18,7 @@ This makes a database, and keeps the admin's password in a file that only you ca
 
 ```sh
 cd "$TRIAL" &&
-(umask 077 && ./hemolith setup data ann > password.txt) &&
+(umask 077 && set -C && ./hemolith setup data ann > password.txt) &&
 ./hemolith create-database data shop
 ```
 
@@ -100,7 +100,7 @@ The exit code says what became of the request. It means the same for `run` and f
 | 1 | The server or the tool refused, and this try changed nothing. |
 | 2 | The command is wrong, and nothing was sent. |
 | 3 | There was no whole answer, and nothing changed. |
-| 4 | **A change may or may not have happened.** |
+| 4 | **Nobody knows whether a change happened, or it did and its answer got lost.** Read what it says. |
 | 5 | A change happened, but its answer couldn't be written out. Don't run it again, and read what it says. |
 
 ```sh
@@ -121,7 +121,7 @@ This is about `run` and `shell`. Users, roles and databases have [rules of their
 
 The tool gives every change that these send a [`write_id`](changes.md#if-you-dont-hear-back), and tries again by itself. It does that for up to a minute, or for one whole try if `--time-limit` is longer. The change still happens only once.
 
-**If it ends with 4, read what it says.** Usually that's to run the same command again with `--write-id` and the ID that it shows:
+**If it ends with 4, read what it says.** If that's "This write happened", don't send it again. Usually it says to run the same command again with `--write-id` and the ID that it shows:
 
 - Run exactly the same command, with the same input, down to the last space. Do it within a day of the time in the ID. If it had `--write-id` already, run it just as it was.
 - You get the first answer, whether the change worked or was refused. If it never happened, it can happen now.
@@ -148,9 +148,9 @@ An admin can look after these with the tool too, and a manager can look after th
 This makes a role that can read and add products, and a login for an app with that role. The app's password goes into a file that only you can read:
 
 ```sh
-./hemolith-cli role add clerk --password-file password.txt
-./hemolith-cli role grant clerk --allow read --allow add --in shop --table Product --password-file password.txt
-(umask 077 && ./hemolith-cli user add app --role clerk --password-file password.txt > app-password.txt)
+./hemolith-cli role add clerk --password-file password.txt &&
+./hemolith-cli role grant clerk --allow read --allow add --in shop --table Product --password-file password.txt &&
+(umask 077 && set -C && ./hemolith-cli user add app --role clerk --password-file password.txt > app-password.txt) &&
 ./hemolith-cli user list --password-file password.txt
 ```
 
@@ -175,7 +175,7 @@ Each change also says what it did, on standard error. Now the app can log in:
 (1 row)
 ```
 
-These all start with `hemolith-cli`:
+These all start with `hemolith-cli`. Leave out `--database`, because they don't have it. Put `--help` after one to see its options.
 
 | To do this | Use this |
 | --- | --- |
@@ -186,19 +186,35 @@ These all start with `hemolith-cli`:
 | Remove a user | `user remove NAME` |
 | Say which roles a manager can hand out | `user allow-handing-out NAME ROLE`, `user stop-handing-out NAME ROLE` |
 | Make or remove a role | `role add NAME`, `role remove NAME` |
-| Say what a role allows | `role grant NAME --allow read --in DATABASE --table TABLE`, and `role revoke` with the same options |
+| Let a role do something, or stop it | `role grant NAME --allow read --in DATABASE --table TABLE`, `role revoke` with the same options |
 | Make or remove a database | `database add NAME`, `database remove NAME` |
 
-- **`--allow`** is `read`, `add`, `change`, `delete`, `structure` or `export`. The first four need `--table TABLE` or `--all-tables`. See [permissions](users.md#permissions).
-- **A password that Hemolith makes comes out once, on standard output.** Send it straight to a file, as above. If it can't be written there, the tool ends with 5 and shows the command that makes another.
-- **If you're an admin and replace your own password, choose the new one yourself,** with `--choose-password` or `--new-password-file PATH`. Keep both until you know which one works. A manager can't replace its own.
-- **Removing can't be undone.** `database remove` asks you to type the name again, and in a script `--yes` goes in place of that. `user remove` and `role remove` don't ask. If you remove a manager, the users it made go too.
+`--allow` is `read`, `add`, `change`, `delete`, `structure` or `export`. The first four need `--table TABLE` or `--all-tables`. The last two go in a command of their own, without a table. See [permissions](users.md#permissions).
+
+### New passwords
+
+**Always send a new password to a new file.** Your shell empties the file after `>` before the tool starts. So if that file has the old password, it's gone, even if the tool then refuses. `set -C`, as in the example, makes the shell refuse instead. If the tool refuses, an empty file stays behind. Remove it before you try again.
+
+- **A password that Hemolith makes comes out once, on standard output.** If it can't be written out, the tool ends with 5 and shows the command that makes another.
+- To choose one yourself, use `--choose-password` in a terminal, or `--new-password-file PATH`. It needs at least 20 characters.
+- **If you're an admin and replace your own password, you have to choose the new one.** Keep both until you know which one works. A manager can't replace its own.
+
+### Before you take something away
+
+Only `database remove` asks first: you type the name again. In a script, `--yes` goes in place of that. There's no undo for any of these:
+
+- `database remove` removes everything in the database.
+- `user remove` on a manager also removes every user it made.
+- `user stop-handing-out` also takes the role from every user that the manager made.
+- `role remove` takes the role from everybody.
+
+**`role revoke` can work and still leave the way open.** The role may allow the same thing for all tables, or through `change` or `delete`, which include reading. Then the tool lists what's left on standard error, and still ends with 0. The user's other roles can allow it too, and the tool doesn't say so.
 
 ### If nobody knows about one of these
 
-**These changes have no `write_id`, so the tool never sends one again by itself.** If it ends with 4, the change may have happened, or may still be about to. The tool shows what to run to find out. Mostly that's one of the lists.
+**These changes have no `write_id`.** The tool only sends one again if it knows that the last try changed nothing. If it doesn't know, it ends with 4. Then the change may have happened, or may still be about to. The tool shows what to run to find out. Mostly that's one of the lists. No list shows a password, or rules out a change that's still on its way.
 
-Don't just run the same command again. It goes by the name, so it can undo what somebody else did in between, or remove something new that has the old name. Read [if you don't hear back](users.md#if-you-dont-hear-back) first.
+**Don't just run the same command again.** It goes by the name, so it can undo what somebody else did in between, or remove something new that has the old name. Read [if you don't hear back](users.md#if-you-dont-hear-back) first.
 
 ## Stop the server
 
