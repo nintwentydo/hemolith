@@ -270,6 +270,28 @@ MISTAKES = [
      "        if node.order:\n            groups = [frames] if len(frames) == 1 else rank(frames, self.keys(node.order))"),
     ("list(distinct …) stops at the limit", "evaluate.py", "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]",
      "        if node.how and node.limit is not None and not node.order:\n            some = []\n            for f in frames:\n                try:\n                    f.out = [self.value(a, f) for a in node.args]\n                    some.append(f)\n                except Refused:\n                    if len(self.different(some)) < node.offset + node.limit:\n                        raise\n            frames = some\n        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
+    ("later sort keys are only worked out for ties", "evaluate.py", "    values = [[read(unit) for read, _ in keys] for unit in units]\n",
+     "    class Late:\n        def __init__(self, unit):\n            self.unit, self.first = unit, keys[0][0](unit)\n\n        def __iter__(self):\n            yield self.first\n            yield from (read(self.unit) for read, _ in keys[1:])\n    values = [Late(unit) for unit in units]\n"),
+    ("an offset past the end skips the columns", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
+     "        if plan.offset >= len(frames):\n            frames = []\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
+    ("an offset past the end of a list skips its values", "evaluate.py", "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]",
+     "        if node.offset >= len(frames):\n            frames = []\n        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
+    ("offset comes before distinct", "evaluate.py", "        if plan.distinct:\n            frames = self.different(frames)",
+     "        if plan.distinct:\n            frames = self.different([f for tied in rank(frames, self.keys(plan.order)) for f in tied][plan.offset:])\n            plan = __import__(\"dataclasses\").replace(plan, offset=0)"),
+    ("limit comes before distinct", "evaluate.py", "        if plan.distinct:\n            frames = self.different(frames)",
+     "        if plan.distinct:\n            frames = self.different([f for tied in rank(frames, self.keys(plan.order)) for f in tied][:None if plan.limit is None else plan.offset + plan.limit])"),
+    ("offset comes before distinct in a list", "evaluate.py", "        if node.how:\n            frames = self.different(frames)",
+     "        if node.how:\n            frames = self.different([f for tied in rank(frames, self.keys(node.order)) for f in tied][node.offset:])\n            node = __import__(\"dataclasses\").replace(node, offset=0)"),
+    ("limit comes before distinct in a list", "evaluate.py", "        if node.how:\n            frames = self.different(frames)",
+     "        if node.how:\n            frames = self.different([f for tied in rank(frames, self.keys(node.order)) for f in tied][:None if node.limit is None else node.offset + node.limit])"),
+    ("offset comes before having", "evaluate.py", "        if plan.having:\n            frames = [f for f in frames if self.value(plan.having, f) is True]\n",
+     "        if plan.having:\n            order = [(plan.columns[n.index] if isinstance(n, Heading) else n, down) for n, down in plan.order]\n            frames = [f for tied in rank(frames, self.keys(order)) for f in tied][plan.offset:]\n            frames = [f for f in frames if self.value(plan.having, f) is True]\n            plan = __import__(\"dataclasses\").replace(plan, offset=0)\n"),
+    ("limit comes before having", "evaluate.py", "        if plan.having:\n            frames = [f for f in frames if self.value(plan.having, f) is True]\n",
+     "        if plan.having:\n            order = [(plan.columns[n.index] if isinstance(n, Heading) else n, down) for n, down in plan.order]\n            frames = [f for tied in rank(frames, self.keys(order)) for f in tied][:None if plan.limit is None else plan.offset + plan.limit]\n            frames = [f for f in frames if self.value(plan.having, f) is True]\n"),
+    ("groups with a limit of 0 aren't looked at", "evaluate.py", "        if plan.having:\n            frames = [f for f in frames if self.value(plan.having, f) is True]\n",
+     "        if plan.limit == 0 and plan.group:\n            frames = []\n        if plan.having:\n            frames = [f for f in frames if self.value(plan.having, f) is True]\n"),
+    ("a walk stops at the limit", "evaluate.py", "        if plan.where:\n            frames = [f for f in frames if self.value(plan.where, f) is True]",
+     "        if plan.where and isinstance(plan.source, Routes) and plan.limit is not None and not (plan.total or plan.distinct or plan.order):\n            routes, frames = frames, []\n            for f in routes:\n                if len(frames) < plan.offset + plan.limit and self.value(plan.where, f) is True:\n                    frames.append(f)\n        elif plan.where:\n            frames = [f for f in frames if self.value(plan.where, f) is True]"),
     ("distinct keeps every missing value", "evaluate.py", "seen.setdefault(tuple(f.out), f)", "seen.setdefault(tuple(f.out) if None not in f.out else id(f), f)"),
     ("select distinct keeps repeats", "evaluate.py", "if plan.distinct:", "if False:"),
     ("list(distinct …) keeps repeats", "evaluate.py", "        if node.how:\n            frames = self.different(frames)", "        pass"),
@@ -566,6 +588,20 @@ def plant(folder, file, old, new):
     return f"{sys.executable} -B {package / 'reference' / 'serve.py'}"
 
 
+def noticing(questions, command, timeout):
+    """The questions a program fails, or None for trouble after the last one. Running out of time only counts if it
+    happens again with six times as long, because a busy machine is late too."""
+    results = ask_all(questions, Program(command, timeout), patience=3)
+    failed = [(q, any(late in text for late in LATE)) for q, outcome, text in results if outcome != "passed"]
+    sure = [q for q, late in failed if not late]
+    for q, _ in () if sure else failed:
+        again = ask_all([q] if q else questions[:1], Program(command, 6 * timeout))
+        if any(outcome != "passed" for _, outcome, _ in again):
+            return [q]
+    asked = sum(q is not None for q, _, _ in results)       # It gives up early if replies keep going missing.
+    return sure or (noticing(questions[asked:], command, timeout) if asked < len(questions) else [])
+
+
 def try_mistake(mistake, questions, options):
     """Gives what's wrong with the mistake itself, then the titles of the questions that notice it."""
     name, file, old, new = mistake
@@ -582,11 +618,7 @@ def try_mistake(mistake, questions, options):
         probe.stop()
         if broken:
             return f"the reference can't do anything with it in: {broken}", []
-        failed = [r for r in ask_all(questions, Program(command, options.timeout), patience=3) if r[1] != "passed"]
-        if failed and all(any(late in text for late in LATE) for _, _, text in failed):
-            # A busy machine is late too. A program that really hangs is still late with six times as long.
-            failed = [r for r in ask_all(questions, Program(command, 6 * options.timeout), patience=1) if r[1] != "passed"]
-        caught = [q.title if q else "after the last question" for q, _, _ in failed]
+        caught = [q.title if q else "after the last question" for q in noticing(questions, command, options.timeout)]
         if not caught and options.with_generator:
             found = subprocess.run([sys.executable, HERE / "generate.py", "--reference", folder, "--against", options.against, "--keep",
                                     "--count", str(options.count), "--quiet"], capture_output=True, text=True)
