@@ -260,6 +260,31 @@ test "checking a request looks at the clock and the flag as it goes" {
     }
 }
 
+/// Working out what a list of changes does can take seconds, and it's all one call to `schema`.
+test "a long list of changes looks at the clock and the flag before each one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(std.text.join(["create table T$i (n int)" for i in 0..200u64], "; "))?
+        defer MemoryStore.release(move store)
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        let drops = std.text.join(["drop table T$i" for i in 0..200u64], "; ")
+        // With a slip after the last one, it goes through the list again to see whether something before that is wrong.
+        for (text, wanted) in [(drops.clone(), "fine"), ("$drops; alter table T0 add column n int default 1 + 1", "unknown_table")] {
+            let (said, looks) = check_until(known, text, std.u64.MAX, std.u64.MAX)
+            if said != wanted || looks < 200 { dbg("$said after $looks looks") }
+            assert said == wanted && looks >= 200
+            for at in [1u64, 2, 100, 199, looks] { assert check_until(known, text, std.u64.MAX, at) == ("time_limit", at) }
+            for at in [1u64, 2, 100, 199] { assert check_until(known, text, at, std.u64.MAX) == ("stopped", at) }
+        }
+        // The last change can be a long one. If it's time to stop by the end of it, that's the answer, and not a mistake it had. A refusal for
+        // a mistake can be saved with the write's ID, and then sending it again wouldn't help.
+        for (text, changes) in [("create table A (a int, b int); create index ix on A (a); create index ix on A (b); create table B (n int default null)", 3u64), ("drop table T0; create table B (n int default null)", 1)] {
+            assert check_until(known, text, std.u64.MAX, changes + 1).0 == "time_limit"
+            assert check_until(known, text, changes, std.u64.MAX).0 == "stopped"
+        }
+    }
+}
+
 /// Checks a request like [[check_until]], and gives everything that the refusal says.
 priv fn words_until(known: view Structure, text: str, stop_at: u64, until: u64) -> str {
     let .Ok(request) = try hemolith.query.parse(text) else { assert false; return "" }

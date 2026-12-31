@@ -46,18 +46,20 @@ priv struct GoneEnum { change: u64, number: u32, name: str, choices: Vec<Choice>
 /// ```
 pub fn apply(s: Schema, changes: [Change], now: i64) -> Applied fails { Error } {
     let left = u64.MAX
-    apply_within(s, changes, now, mut left)?
+    apply_within(s, changes, now, mut left) { true }?
 }
 
 /// The same for a list that comes from someone else, who could ask for more than there's time or memory for. `left` is how many units of
 /// work it may take, and goes down by what it took. One is about what comparing two names takes, and a step or a new number is
 /// [[UNITS_PER_THING]]. It fails with `TooMuchWork` when there's none left.
 ///
+/// That can still be seconds. So it asks `carry_on` before each change, and a no is `TooMuchWork` as well.
+///
 /// Copying `s` and checking the finished schema aren't in it. They're the same for any list.
-pub fn apply_within(s: Schema, changes: [Change], now: i64, mut left: u64) -> Applied fails { Error } {
+pub fn apply_within(s: Schema, changes: [Change], now: i64, mut left: u64, carry_on: () -> bool) -> Applied fails { Error } {
     let d = new_draft(s, now, left)
     defer { left = d.left }
-    make_each(mut d, s, changes)?
+    make_each(mut d, s, changes, carry_on)?
     find_waiting(mut d)?
     check_gone(mut d)?
     check_schema(d.schema)?
@@ -68,11 +70,11 @@ pub fn apply_within(s: Schema, changes: [Change], now: i64, mut left: u64) -> Ap
 /// What's wrong with the first of these changes that can't be made, or `.None` if they all can.
 ///
 /// It's for a list that isn't finished, so it leaves out the rules that wait until a list ends. A later
-/// change could still put those right. `left` is the same as for [[apply_within]].
-pub fn first_refused(s: Schema, changes: [Change], now: i64, mut left: u64) -> Option<Error> {
+/// change could still put those right. `left` and `carry_on` are the same as for [[apply_within]].
+pub fn first_refused(s: Schema, changes: [Change], now: i64, mut left: u64, carry_on: () -> bool) -> Option<Error> {
     let d = new_draft(s, now, left)
     defer { left = d.left }
-    (try make_each(mut d, s, changes)).err()
+    (try make_each(mut d, s, changes, carry_on)).err()
 }
 
 priv fn new_draft(s: Schema, now: i64, left: u64) -> Draft {
@@ -80,8 +82,9 @@ priv fn new_draft(s: Schema, now: i64, left: u64) -> Draft {
 }
 
 /// `old` is the schema before the whole list.
-priv fn make_each(mut d: Draft, old: Schema, changes: [Change]) fails { Error } {
+priv fn make_each(mut d: Draft, old: Schema, changes: [Change], carry_on: () -> bool) fails { Error } {
     for i in 0..changes.len() {
+        if !carry_on() { fail about(.TooMuchWork, "", "") }
         d.at = i
         make(mut d, old, changes[i]) catch { e => fail at_change(move e, i) }
     }

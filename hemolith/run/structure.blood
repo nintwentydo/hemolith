@@ -152,7 +152,9 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     // Last, so that a table gets the same number here as it would get from the command that makes it, if that came next.
     look_ahead(mut c, q, mut a, statements, later)?
     let left = names_left(c)
-    let made = try hemolith.schema.apply_within(q.everything, a.changes, q.now, mut left)
+    let over: Option<Error> = .None
+    let made = try hemolith.schema.apply_within(q.everything, a.changes, q.now, mut left) { over = why_stop(c.cutoff); over.is_none() }
+    if over is .Some(why) { fail give_up_checking(mut c, why) }
     count_names(mut c, left)?
     let hemolith.schema.Applied { schema: next, steps } = match move made {
         .Ok(done) => move done,
@@ -208,9 +210,12 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
 /// How many names one unit of effort is, when something looks for one among many. It's what `schema` counts in.
 priv const NAMES_PER_EFFORT: u64 = 8
 
-/// How much `schema` may do before the request is too much. It's one call, so nothing looks at the clock until it's done. The slowest lists
-/// we know of took 3 seconds for all of this, on a busy computer.
+/// How much `schema` may do before the request is too much. The slowest lists we know of took 3 seconds for all of this, on a busy computer.
+/// It asks [[why_stop]] before each change, so a request can still stop in the middle of one.
 priv fn names_left(c: Checker) -> u64 { c.effort_left * NAMES_PER_EFFORT }
+
+/// Why a request has to end now, if it does.
+priv fn why_stop(c: Cutoff) -> Option<Error> needs { std.sys.Clock } { if is_stopped(c) { .Some(was_stopped()) } else if is_late(c) { .Some(took_too_long()) } else { .None } }
 
 /// Counts what it did, going by how much of [[names_left]] is still there.
 priv fn count_names(mut c: Checker, left: u64) needs { std.sys.Clock } fails { Stop } { take_effort(mut c, c.effort_left - left / NAMES_PER_EFFORT, NOWHERE)? }
@@ -236,7 +241,7 @@ priv fn refuse_change(mut c: Checker, a: Asking, e: hemolith.schema.Error) -> St
 /// Reading the commands has just stopped at one that's wrong in itself. A command before it can be wrong too,
 /// and only the schema package knows, so it's asked about the ones that were read. The first one is what
 /// the refusal is about.
-priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop {
+priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop needs { std.sys.Clock } {
     // If it stopped because it ran out of time or work, there's none left to look for anything else.
     if c.problem is .Some(why) { if why.kind is .WorkLimit | .TimeLimit | .Stopped { return stop } }
     // The first problem that's written down stays, so this one is put aside. If looking is too much, that's the refusal. Nobody knows then
@@ -245,7 +250,11 @@ priv fn first_wrong(mut c: Checker, q: Asked, a: Asking, stop: Stop) -> Stop {
     std.mem.swap(mut c.problem, mut found)
     // The request is refused whatever this finds, so what it used doesn't have to be counted.
     let left = names_left(c)
-    let earlier = hemolith.schema.first_refused(q.everything, a.changes, q.now, mut left)
+    let over: Option<Error> = .None
+    let earlier = hemolith.schema.first_refused(q.everything, a.changes, q.now, mut left) { over = why_stop(c.cutoff); over.is_none() }
+    // The last change may have been the long one.
+    if over.is_none() { over = why_stop(c.cutoff) }
+    if over is .Some(why) { return give_up_checking(mut c, why) }
     let .Some(e) = earlier else {
         c.problem = move found
         return stop
