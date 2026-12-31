@@ -142,6 +142,8 @@ MISTAKES = [
      "        answer.set_only_reads()\n        if asked.changes { return write(asked, q, mut known, mut answer, send)? }\n", ("leaving.py", "--clients", "16")),
     ("nobody looks whether the client is there before a read that waited", "hemolith/server/run.blood",
      "next_look: started + CLIENT_LOOK_NS,", "next_look: std.sys.Clock.now() + CLIENT_LOOK_NS,", ("leaving.py", "--clients", "16")),
+    ("the log says that a read was saved", "hemolith/server/run.blood",
+     "    if answer.only_reads() { \"client_left\" }", "    if false { \"client_left\" }", ("leaving.py", "--clients", "16")),
     ("nobody hears that a database can't be opened", E + "keep.blood",
      "            if all[i].health is .Waiting(why) | .Broken(why) { found", "            if all[i].health is .Waiting(why) { found", databases("damaged")),
     ("a date that says it is one goes in as text", E + "words.blood",

@@ -65,7 +65,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, started: u64,
         if !s.begun { outcome.status = status_of(r); again = may_send_again(r) }
     }
     if s.cut {
-        if worked { outcome.code = "saved_but_client_left" }
+        if worked { outcome.code = code_for_left(answer) }
         outcome.bytes = s.bytes
         return false
     }
@@ -82,7 +82,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, started: u64,
     }
     let until = std.num.max(s.deadline, std.sys.Clock.now() + LAST_PIECE_NS)
     if send_all(fd, mut c, until, shared) != .All {
-        if worked { outcome.code = "saved_but_client_left" }
+        if worked { outcome.code = code_for_left(answer) }
         return false
     }
     if !keep { linger(fd, mut c, LINGER_MS, shared) }
@@ -142,4 +142,10 @@ priv fn out_of_time() -> hemolith.wire.Error {
 }
 
 /// Nobody reads this one, but the log has its code.
+/// What the log says about a request that did all its work, and whose client had gone before it had the whole answer.
+priv fn code_for_left(answer: hemolith.wire.AnswerWriter) -> str {
+    // One that only reads has nothing to save.
+    if answer.only_reads() { "client_left" } else { "saved_but_client_left" }
+}
+
 priv fn client_left() -> hemolith.wire.Error { hemolith.wire.Error.new(.Limit, "client_left", "The client closed the connection.") }

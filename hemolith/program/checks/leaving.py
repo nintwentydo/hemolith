@@ -187,6 +187,8 @@ def check(rows):
             yield f"{kind}, {way}: {late} clients left too late, so this shows nothing"
         if kind == "a slow read" and set(found) != {"client_left"}:
             yield f"{kind}, {way}: it went on to its end, {dict(found)}"
+        if there is None and found["saved_but_client_left"]:
+            yield f"{kind}, {way}: the log says that {found['saved_but_client_left']} were saved, and a read saves nothing"
         if set(found) - {*SAVED, "client_left"}:
             yield f"{kind}, {way}: some ended in another way, {dict(found)}"
 
