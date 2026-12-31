@@ -37,6 +37,7 @@ create table Place (number int unique);
 create table Road (number int unique, origin references Place inverse ways_out, destination references Place inverse ways_in, from origin to destination)
 """
 PLACES, ROADS = 100, 10
+FIRST = 5  # So many writes of one client are saved before anyone asks for too much. On a busy machine there might be none otherwise.
 # Every way of four roads, all of them in memory before the first one can be sent.
 HUNGRY = "select start.number as a, end.number as b, list(number from edges) as route from paths(Road, 4) order by a desc, b, hops"
 
@@ -117,7 +118,7 @@ def reached(program, given):
         could, text = {}, lambda w, n: f"{w}/{n} " * 60  # (writer, number) -> how many times it may be there, and what has to be in it
         saved, broken = [], []
         for turn in range(given.times):
-            over, began = threading.Event(), time.monotonic()
+            over, enough, began = threading.Event(), threading.Event(), time.monotonic()
 
             def write(i):
                 try:
@@ -129,6 +130,8 @@ def reached(program, given):
                         try:
                             me.ask("insert into Entry set writer = $w, number = $n, words = $words", {"w": i, "n": n, "words": text(i, n)}, write_id=uuid7())
                             could[i, n] = {1}
+                            if n % 1_000_000 + 1 >= FIRST:
+                                enough.set()
                         except Refused as e:
                             ends[e.code] += 1
                             if not e.maybe_done:
@@ -139,6 +142,7 @@ def reached(program, given):
                     broken.append(f"a writer: {type(e).__name__} {e}")
 
             def eat():
+                enough.wait(20)
                 try:
                     me = server.client(timeout=60)
                     while not over.is_set():
