@@ -136,8 +136,9 @@ This is what happens to a row that's out of the ordinary:
 | Long text that's stored outside the row's page | picked | The storage puts the whole row together before the runner sees it. |
 | The keys come to more than a unit of work (1 KiB, with 16 bytes for each key and all of any text) | the long way | Picking copies the keys before they're paid for, so it only takes short ones. The long way pays first. |
 | There isn't enough memory left for the keys | the long way | That's checked before a byte is copied. The long way then refuses at its usual place. |
-| The row is damaged | the long way | The long way finds the damage and refuses. |
-| A field is damaged, and a key or a total wants it | the long way | The same. If only a total that has failed already wants it, neither way refuses. |
+| The row has damage that opening it can find | the long way | The long way finds it too, and refuses. |
+| A field that a key or a total wants has damage that reading it can find | the long way | The same. If only a total that has failed already wants it, neither way refuses. |
+| A field has damage that reading it can't find, such as an enum choice that doesn't exist, or JSON that's cut short | picked | Neither way can tell. It still counts in `count(j)`, and it's only noticed if the value goes into the answer. |
 | A field is damaged, and nothing wants it | picked | Neither way looks at it, so neither can tell. |
 | The login can't read the row's table | neither | The request is refused before it runs. A reference that's used as a key is only an ID, so the row it points at isn't read. |
 | Nobody has read the row's bytes yet | the long way | The long way fetches them when it needs them. |

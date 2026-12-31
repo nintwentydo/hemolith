@@ -259,6 +259,25 @@ test "shortcuts: two rows are in one group only if their keys are equal" {
     }
 }
 
+/// The highest title is copied for as long as the row is in hand. A new group has to keep it before it's let go.
+test "shortcuts: a key that's worked out is still there when its group is made" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Person (name text unique, title text, n int, boss references Person optional inverse staff);
+            insert into Person set name = 'a', title = 'owner', n = 1; insert into Person set name = 'b', title = 'baker', n = 2, boss = one(Person where name = 'a');
+            insert into Person set name = 'c', title = 'cook', n = 3, boss = one(Person where name = 'a'); insert into Person set name = 'd', title = 'cook', n = 4, boss = one(Person where name = 'b');
+            insert into Person set name = 'e', title = 'maid', n = 5, boss = one(Person where name = 'c')")?
+        defer MemoryStore.release(move store)
+        for (keys, wanted) in [
+            ("max(title from staff)", "'cook', 2, 3 | 'maid', 1, 3 | null, 2, 9"),
+            ("max(title from staff), n > 3", "'cook', 2, 3 | 'maid', 1, 3 | null, 2, 9"),
+        ] {
+            let said = both_ways(store, "select max(title from staff) as best, count(*) as many, sum(n) as total from Person group by $keys", 5, 0)
+            if said != "best, many, total | $wanted" { dbg("$keys\n$said") }
+            assert said == "best, many, total | $wanted"
+        }
+    }
+}
+
 /// No request can get a -0 this far today, because everything that makes or reads a float turns it into 0 or refuses it. But to
 /// [[same_cell]] they're the same, so they have to be here too.
 test "shortcuts: 0 and -0 stand for the same group" {
