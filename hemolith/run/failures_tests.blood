@@ -334,7 +334,7 @@ priv fn every_failure() -> Vec<ChangeError> {
     [
         .StructureChanged, .BadWriteId, .IdTaken { table: 1, id: one }, .UniqueClash { table: 1, index: 1, ids: (one, two) },
         .MissingRow { table: 1, slot: 0, id: one, target: hemolith.value.RowRef { table: 1, id: two } }, .DeleteBlocked([]), .TooManyRows,
-        .KeyTooLong { table: 1, index: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, id: one },
+        .KeyTooLong { table: 1, index: 1, id: one }, .RowTooLong { table: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, id: one },
         .Failed(ReadError { code: "torn", at: 4 }), .MaybeSaved(ReadError { code: "torn", at: 4 }), .Stopped, .OutOfTime,
     ]
 }

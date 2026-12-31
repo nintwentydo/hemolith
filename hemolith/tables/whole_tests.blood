@@ -99,6 +99,46 @@ test "whole: a request whose answer can't be made changes nothing, and the next 
     }
 }
 
+/// What a request with these two parameters is told, in full if it's refused.
+priv fn send_long(mut s: Session, text: str, a: str, b: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let params = hemolith.run.Params.new()
+    params.set("a", .Text(a.clone()))
+    params.set("b", .Text(b.clone()))
+    let known = hemolith.run.Structure.unknown()
+    let m = s.start()?
+    defer m.close()
+    let q = hemolith.run.Question { request, text, params, now: 0, limits: hemolith.run.Limits { work: 1_000_000, memory: 64_000_000, rows: 1000, until: .None } }
+    let done = provide { Tables.Stored(m) } { try hemolith.run.change_request(q, mut known, { _ => true }) { move done => .Some("changed ${done.changed}") } }
+    match done {
+        .Ok(said) => said,
+        .Err(e) => "${e.code()}, ${e.maybe_done}: ${e.message}",
+    }
+}
+
+test "whole: a row can be as long as the limit says, and what's longer is the app's to fix" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", roomy())?
+        let db = open("/db", roomy())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        assert send_whole(mut s, "create table Shop (name text); create table Big (a text, b text, v references Shop on delete set null optional, w references Shop on delete set null optional); insert into Shop set name = 'North'", true)? == "changed 1"
+        // The head takes 3 bytes, the fields' places 4 each, and the references 16 each.
+        let a = "x".repeat(1_000_000)
+        let left = hemolith.value.MAX_ROW_BYTES - 1_000_000 - 3 - 4 * 4 - 2 * 16
+        let add = "insert into Big set a = $$a, b = $$b, v = one(Shop where true), w = one(Shop where true)"
+        assert send_long(mut s, add, a, "y".repeat(left + 1))?.starts_with("bad_value, false: This row doesn't fit in Big.")
+        assert send_long(mut s, add, a, "y".repeat(left))? == "changed 1"
+        // It gets longer once the default is written out.
+        assert send_whole(mut s, "alter table Big add column c text default '${"z".repeat(100)}'", true)? == "changed 0"
+        let said = send_long(mut s, "delete from Shop where $$a != $$b", "a", "b")?
+        assert said.starts_with("does_not_fit, false: This delete clears a reference in a Big with the ID ") && said.contains("1114112 bytes")
+        assert send_whole(mut s, "update Big set b = 'short' where true; delete from Shop where true", true)? == "changed 2"
+        check_all_is_well(mut s)?
+    }
+}
+
 /// How many trees aren't the same in both.
 priv fn differing(a: [(u64, u64, u64)], b: [(u64, u64, u64)]) -> u64 {
     let count: u64 = 0

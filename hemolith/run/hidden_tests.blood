@@ -345,6 +345,7 @@ test "a refusal from the storage says no more than the login can see" {
             (missing_target(person, thing, payroll), "Person.thing points at a Payroll that isn't there.", "Person.thing points at a row that isn't there."),
             (missing_target(person, thing, shop), "Person.thing points at a Shop that isn't there.", "Person.thing points at a Shop that isn't there."),
             (.KeyTooLong { table: person, index: code_index, id: one }, "What's in code of a Person is too long to index.", "What's in code of a Person is too long to index."),
+            (.RowTooLong { table: person, id: two }, "clears a reference in a Person with the ID $two. That writes the whole row again", "clears a reference in a Person. That writes the whole row again"),
             (.DeleteBlocked(move blockers), "2 in Person, through shop and 7 in Payroll, through person", "Rows still point at what this deletes: some that this login can't see."),
         ] {
             assert hear_failure(store, error, anything).contains(all)

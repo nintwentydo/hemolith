@@ -372,6 +372,10 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
         },
         .TooManyRows => refusal(.WorkLimit, place, "This delete reaches too many rows for one request. Nothing was changed. Delete them in smaller lots."),
         .KeyTooLong { table, index, .. } => refusal(.KeyTooLong, place, "What's in ${unique_fields(schema, table, index)} of a ${table_name(schema, table)} is too long to index."),
+        .RowTooLong { table, id } => {
+            let which: str = if has_number(unseen, table) { "" } else { " with the ID $id" }
+            refusal(.DoesNotFit, place, "This delete clears a reference in a ${table_name(schema, table)}$which. That writes the whole row again, and it wouldn't fit in the ${hemolith.value.MAX_ROW_BYTES} bytes that a row can have. Nothing was changed. Shorten that row first.")
+        },
         .NotEmpty { .. } => refusal(.NotEmpty, place, "This only works on a table with no rows, because they'd have nothing in the new field. Give it a default, or make it optional."),
         .DoesNotFit { slot, id, .. } => {
             let what = if slot is .Some(_) { "a value in the row" } else { "the row" }

@@ -288,6 +288,9 @@ pub enum ChangeError {
     TooManyRows,
     /// What's in an indexed field is too long for a key.
     KeyTooLong { table: u32, index: u32, id: std.Uuid },
+    /// A delete has to clear a reference in this row, and then the row would be longer than a row can be. Clearing one
+    /// writes the whole row again, with the default of every field that's newer than it. Only `delete` gives this.
+    RowTooLong { table: u32, id: std.Uuid },
     /// Step `step` of a structure change needs the table to be empty, and it isn't.
     NotEmpty { step: u64 },
     /// A saved row doesn't fit step `step` of a structure change.
