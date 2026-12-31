@@ -279,8 +279,6 @@ def kill_again_and_again(programs, parent, seed, kills):
         counts['before_open'] += not opened
         last, generation, copied = count, root['generation'], newest_load
     shutil.rmtree(folder)
-    # Otherwise it never looked at one.
-    assert kills < 100 or len(loads) > 2, 'there were hardly any loads'
     counts['loads'] = len(loads)
     return counts
 
@@ -301,6 +299,10 @@ def main():
                 except Exception as e:
                     bad = True
                     print(f'BAD on disk {i + 1}: {type(e).__name__}: {e}. Its files are still there.')
+            # Otherwise it hardly looked at one. On a busy disk, one part of this may only get as far as a few.
+            if total.get('kills', 0) >= 100 and total['loads'] <= 2 * SIDE_BY_SIDE:
+                bad = True
+                print(f'BAD on disk {i + 1}: there were hardly any loads.')
             print(f'disk {i + 1}: {total.get("kills", 0)} kills, {total.get("before_open", 0)} of them while opening, {total.get("writes", 0)} writes, '
                   f'{total.get("roots", 0)} new roots, {total.get("loads", 0)} different loads seen, {total.get("replayed", 0)} records after the newest root, and {total.get("unheard", 0)} times a write had landed that nobody had heard about')
     sys.exit(1 if bad else 0)

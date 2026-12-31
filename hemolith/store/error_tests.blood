@@ -222,14 +222,14 @@ test "errors: a root that only Linux remembers, on a third day" (seed: u64) { on
 
 /// Flush `first` fails, then flush `n` fails each time it opens, and then the power goes at `at`. The last root that's really on the disk
 /// has to stay there all along, and so do its pages.
-priv fn keeps_failing(first: u64, n: u64, times: u64, at: u64, mix: u64) -> Option<Wrong> needs { std.sys.Fs } {
+priv fn keeps_failing(first: u64, n: u64, times: u64, at: u64, mix: u64, spoils: bool) -> Option<Wrong> needs { std.sys.Fs } {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         try {
             new_folder()?
             let a = new_app()
             if !live(mut a, small(), 5, 12)? { fail Wrong.Unhealthy }
             for i in 0u64..times + 1 {
-                Drive.set_faults(if i == times { Faults { power: at } } else { Faults { flush: if i == 0 { first } else { n }, shows_lost: true } })
+                Drive.set_faults(if i == times { Faults { power: at } } else { Faults { flush: if i == 0 { first } else { n }, shows_lost: true, spoils } })
                 let _ = live(mut a, small(), 60 + i, 2)?
                 Drive.all_let_go()
             }
@@ -242,12 +242,12 @@ priv fn keeps_failing(first: u64, n: u64, times: u64, at: u64, mix: u64) -> Opti
 }
 
 /// `n` is every flush that opening does.
-priv fn opening_keeps_failing(seed: u64, times: u64) {
+priv fn opening_keeps_failing(seed: u64, times: u64, spoils: bool) {
     provide { std.sys.MemFs } {
         let first = 1 + seed % 8
         for n in 1u64..8 {
             for at in 1u64..15 {
-                let wrong = keeps_failing(first, n, times, at, seed + at * 8 + times * 200)
+                let wrong = keeps_failing(first, n, times, at, seed + at * 8 + times * 200, spoils)
                 if wrong is .Some(w) { let _ = dbg("flush $first fails, then flush $n ${times - 1} times, then power $at: $w") }
                 assert wrong is .None
             }
@@ -255,12 +255,23 @@ priv fn opening_keeps_failing(seed: u64, times: u64) {
     }
 }
 
-test "errors: when opening fails, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 1); opening_keeps_failing(seed, 2) }
+test "errors: when opening fails, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 1, false); opening_keeps_failing(seed, 2, false) }
 
-test "errors: when opening fails three times, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 3) }
+test "errors: when opening fails three times, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 3, false) }
 
-/// More often than there are places for a root.
-test "errors: however often opening fails, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 9) }
+/// As often as there are places for a root.
+test "errors: however often opening fails, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 8, false) }
+
+/// And more often than that.
+test "errors: however often opening fails, twelve times over, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 12, false) }
+
+/// The worst disk there could be. Each time opening fails, it spoils the place that it was writing a root in. If that was a new place each
+/// time, there would soon be no root left.
+test "errors: however often opening fails and spoils a root, the last root that's really there stays" (seed: u64) { opening_keeps_failing(seed, 8, true) }
+
+test "errors: when opening fails and spoils a root, the last root that's really there stays" (seed: u64) {
+    for times in 1u64..4 { opening_keeps_failing(seed, times, true) }
+}
 
 /// The program dies at write or flush number `at` each time it opens. Nothing is wrong with the disk, so it still has to open after that.
 /// The power stays on, unless `cuts`. Gives how many times it died.

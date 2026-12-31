@@ -33,6 +33,8 @@ priv struct Faults {
     priv bad_page: u64 = 0,
     /// After a flush fails, reads still show what it didn't save, as Linux does. Otherwise they show the old bytes.
     priv shows_lost: bool = false,
+    /// A flush that fails spoils everything in the data file that it was saving. Otherwise some of it lands, and some of it may be spoiled.
+    priv spoils: bool = false,
     /// The write or flush that fails says the disk is full. A flush can say that too, on a disk that promises more than it has.
     priv says_full: bool = false,
     /// `room` is a quota, so running out of it has its own error.
@@ -148,8 +150,9 @@ priv fn sure(f: DiskFile) -> Vec<u8> {
     f.safe.slice(0, least)
 }
 
-/// A flush fails, and only some of the pieces reach the disk. None of them make the file longer, because that's a change of its own.
-priv fn land_some(mut f: DiskFile, seed: u64, spoils: bool) {
+/// A flush fails, and only some of the pieces reach the disk. None of them make the file longer, because that's a change of its own. With
+/// `all`, each of them is spoiled.
+priv fn land_some(mut f: DiskFile, seed: u64, spoils: bool, all: bool) {
     let pieces: u64 = 0
     for g in f.going { pieces += (g.bytes.len() + PIECE - 1) / PIECE }
     let n: u64 = 0
@@ -160,8 +163,8 @@ priv fn land_some(mut f: DiskFile, seed: u64, spoils: bool) {
         while at < g.bytes.len() {
             let to = std.num.min(at + PIECE, g.bytes.len())
             if g.at + to <= size {
-                if lands(seed, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
-                else if spoils && is_spoiled(seed, n) { paste(mut landed, g.at + at, Vec.filled<u8>(to - at, NONSENSE).view_of()) }
+                if !all && lands(seed, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
+                else if all || (spoils && is_spoiled(seed, n)) { paste(mut landed, g.at + at, Vec.filled<u8>(to - at, NONSENSE).view_of()) }
             }
             at = to
             n += 1
@@ -358,7 +361,7 @@ priv layer DriveState(): Drive {
             if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
             else if d.counts.flushes == f.flush || dying(d, file) {
                 // Some of it may have landed all the same, and the rest is never saved, whatever reads show.
-                land_some(mut d.files[file], d.counts.edges * 7 + file, file == 1)
+                land_some(mut d.files[file], d.counts.edges * 7 + file, file == 1, f.spoils && file == 1)
                 if !f.shows_lost { d.files[file].now = d.files[file].safe.clone(); note_size(mut d.files[file]) }
                 d.files[file].going.clear()
                 .Some(chosen(f, "flush"))
