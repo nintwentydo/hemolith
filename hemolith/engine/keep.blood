@@ -106,12 +106,6 @@ pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
     if found.is_empty() { .None } else { .Some(std.text.join(found, " ")) }
 }
 
-/// What happened since the server last asked, for when it stops. After that nobody asks again.
-pub fn Engine.last_notes(e: Engine) -> Option<str> {
-    let left: Vec<str> = e.notes.with { mut all => [n.text.clone() for n in move std.mem.take(mut all) if n.told.is_none()] }
-    if left.is_empty() { .None } else { .Some(std.text.join(left, " ")) }
-}
-
 /// Claims whichever place needs something first.
 fn Engine.next_job(e: Engine, now: u64) -> Job {
     e.places.all.with { mut all =>

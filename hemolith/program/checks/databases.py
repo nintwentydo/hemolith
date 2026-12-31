@@ -432,6 +432,14 @@ def stuck_log(program):
             if time.monotonic() > until:
                 break
             time.sleep(0.2)
+        # There's something new to say just as it stops: this folder stays, because of someone's file.
+        folder = server.data / "databases/1"
+        (folder / "notes.txt").write_text("mine")
+        c.manage("remove_database", database="shop")
+        while (folder / "data").exists() and time.monotonic() < until:
+            time.sleep(0.01)
+        check([p.name for p in folder.iterdir()] == ["notes.txt"], "the removed database's files are still there, so this shows nothing")
+        time.sleep(0.1)
         started = time.monotonic()
         check(server.stop() == 0, "it didn't stop cleanly")
         check(time.monotonic() - started < 15, "stopping waited for the log")

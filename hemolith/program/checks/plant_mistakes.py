@@ -92,6 +92,8 @@ MISTAKES = [
      "        .Log { error: .Stopped | .DiskFull } => true,\n        _ => false,", "        .Log { error: .Stopped | .DiskFull } => true,\n        _ => true,", OPENING),
     ("a database gets its name although the list doesn't know it", E + "engine.blood",
      "        if !list.make_ready(number, id, name) { fail Error.BadList }\n", "        let _ = list.make_ready(number, id, name)\n", databases("another_list")),
+    ("a server that stops waits for whoever reads its log", P + "program.blood",
+     "        for k in move keepers { std.tasks.Task.join_ok(move k) }\n", "        for k in move keepers { std.tasks.Task.join_ok(move k) }\n        if shared.with({ e => e.trouble() }) is .Some(text) { std.sys.Stdio.eprintln(text) }\n", databases("stuck_log")),
     ("a database that nobody finished making can be deleted once it has its name", E + "engine.blood",
      "    let marked = try is_its_own(e.database_folder(number), id)\n", "    let marked: Result<bool, Error> = .Ok(true)\n", ("old_list.py",)),
     ("the number of a folder that's there already is used again", E + "engine.blood",

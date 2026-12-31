@@ -138,7 +138,6 @@ priv fn serve(folder: str)
         if ended is .Err(why) { served = .Some(why.message.clone()) }
         shared.with { e => e.stop() }
         for k in move keepers { std.tasks.Task.join_ok(move k) }
-        if shared.with({ e => e.last_notes() }) is .Some(text) { std.sys.Stdio.eprintln(text) }
     }
     std.sys.Signals.close(move signals) ?? ()
     std.sync.Shared.release_with(move shared) { move e => e.close() }
