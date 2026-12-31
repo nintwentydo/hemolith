@@ -197,9 +197,10 @@ class Changer:
             return
         for table in self.schema.tables.values():
             for f in table.fields.values():
-                for name in filter(self.gone.get, (*f.type.tables, f.enum)):
-                    raise Refused("type_in_use" if name == f.enum else "table_in_use",
-                                  f"{table.name}.{f.name} still uses {self.gone[name]}, so {self.gone[name]} can't go.")
+                for name in filter(self.gone.get, f.type.tables):
+                    raise Refused("table_in_use", f"{table.name}.{f.name} can still point at {self.gone[name]}, so {self.gone[name]} can't go.")
+                if f.enum in self.gone:
+                    raise Refused("type_in_use", f"{table.name}.{f.name} still uses {self.gone[f.enum]}, so {self.gone[f.enum]} can't go.")
             if not table.fields:
                 raise Refused("bad_rule", f"{table.name} has no fields left, and a table needs one.")
         for name, choices in self.schema.types.items():
@@ -345,6 +346,9 @@ class Changer:
         if new == old:
             return self.done(e.what)
         self.declarer.free_name(new, e.at)
+        for other, f in self.schema.references():       # It can name a table that hasn't come yet.
+            if {old, new} <= set(f.type.tables):
+                raise Refused("duplicate_name", f"{other.name}.{f.name} would name {new} twice.", e.at)
 
         def now(name):
             return new if name == old else name

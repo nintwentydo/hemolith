@@ -204,6 +204,7 @@ class Readings(StructureReadings, Case):
         self.works("create table A (b references B optional inverse bs); drop table A")
         self.works("create table A (n int, b references B optional inverse bs); alter table A drop column b")
         self.works("create table C (b references B optional inverse bs); alter table A rename to B")
+        self.refuses("duplicate_name", "create table D (d references Shop | C optional); alter table C rename to Shop")
 
     def test_row_id(self):
         self.gives(f"select id from Customer where id != '{ANA}' order by id desc", [[CY], [BO]])

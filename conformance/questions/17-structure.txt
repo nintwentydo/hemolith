@@ -3490,7 +3490,7 @@ insert into Box set n = 3, size = 'huge'
 + Box {"n": 3, "size": "huge"}
 
 === A reference to a table that never comes
-why: Nothing is wrong if the reference has gone again once the request ends, or if a table has that name by then.
+why: Nothing is wrong if the reference has gone again once the request ends, or if a table has that name by then. A reference can't name a table twice, though.
 reading: later-tables
 --- schema
 create table Item (n int)
@@ -3520,6 +3520,10 @@ create table Shop (bags int)
 --- after
 + table Bag (n int)
 + table Shop (bags int)
+--- ask
+create table Case (n int, at references Store | Shop optional);
+alter table Shop rename to Store
+--- refuse duplicate_name
 --- ask
 create table Case (n int, at references Store optional inverse cases);
 alter table Shop rename to Store;

@@ -137,7 +137,7 @@ MISTAKES = [
     ("create table ends a list", S, "            self.fresh |= {(tree.table, f.name) for f in tree.fields}\n        elif", "            self.end_list()\n            self.fresh |= {(tree.table, f.name) for f in tree.fields}\n        elif"),
     ("create index ends a list", S, "elif not isinstance(tree, (t.CreateIndex, *s.OWN)):", "elif not isinstance(tree, s.OWN):"),
     ("create type ends a list", S, "elif not isinstance(tree, (t.CreateIndex, *s.OWN)):", "elif isinstance(tree, s.CreateType) or not isinstance(tree, (t.CreateIndex, *s.OWN)):"),
-    ("a table can go while another points at it", S, "for name in filter(self.gone.get, (*f.type.tables, f.enum)):", "for name in filter(self.gone.get, (f.enum,)):"),
+    ("a table can go while another points at it", S, "for name in filter(self.gone.get, f.type.tables):", "for name in ():"),
     ("a table can't go before one that points at it", S, "        name, left = table.name, self.leave(table.name)\n",
      "        name, left = table.name, self.leave(table.name)\n        if any(name in f.type.tables for other, f in self.schema.references() if other is not table):\n"
      "            raise Refused('table_in_use', 'Something points at it.')\n"),
@@ -163,7 +163,7 @@ MISTAKES = [
     ("a table can be without fields while something is read", S, "            self.end_list()\n", "            try:\n                self.end_list()\n"
      "            except Refused as error:\n                if error.code != 'bad_rule':\n                    raise\n                self.fresh, self.owed = set(), {}\n"),
     ("a dropped field leaves its way back", S, "        self.drop_way(table.name, name)\n        del table.fields[name]", "        del table.fields[name]"),
-    ("a dropped table leaves its ways back", S, "        for field in (*self.schema.tables[name].fields, None):\n            self.drop_way(name, field)\n", ""),
+    ("a dropped table leaves its ways back", S, "        for field in (*table.fields, None):\n            self.drop_way(name, field)\n", ""),
 
     # New names
     ("a new table name doesn't reach the rows that point at it", S, "return Ref(now(value.table), value.id) if isinstance(value, Ref) else value", "return value"),
@@ -205,7 +205,6 @@ MISTAKES = [
     ("two rules can share a name", S, "        if e.name in table.rule_names:\n            raise", "        if False:\n            raise"),
     ("a rule can name one end of a pair", S, "len({ends.a, ends.b} & set(names)) == 1:\n            raise Refused(\"one_end_unique\"", "False:\n            raise Refused(\"one_end_unique\""),
     ("a pair can start with a rule on one end", S, "        for names in table.uniques:\n            self.pair_whole(table, names, e.at)\n        built", "        built"),
-    ("a check can be added twice", S, "        if self.find_check(table, value):", "        if False:"),
     ("drop constraint only forgets the name", S, "        return self.drop_rule(table, table.rule_names[e.name], e)", "        del table.rule_names[e.name]\n        return self.done(e.what)"),
     ("a dropped rule's name stays taken", S, "        table.rule_names = {name: found for name, found in table.rule_names.items() if found != rule}\n", ""),
     ("drop unique needs the fields in order", S, "if set(names) == set(e.names) and len(names) == len(e.names)), None)", "if tuple(names) == tuple(e.names)), None)"),
@@ -236,7 +235,8 @@ MISTAKES = [
     ("one field can change the choices of its type", S, '        if f.type.name != "enum" or f.enum:', '        if f.type.name != "enum":'),
     ("a type's new choice only reaches the fields", S, "            self.schema.types[type_name] = new\n", "            pass\n"),
     ("a change to a type only reaches the first field", S, "for f in table.fields.values() if f.enum == name]", "for f in table.fields.values() if f.enum == name][:1]"),
-    ("a type in use can go", S, "for name in filter(self.gone.get, (*f.type.tables, f.enum)):", "for name in filter(self.gone.get, f.type.tables):"),
+    ("a type in use can go", S, "if f.enum in self.gone:", "if False:"),
+    ("a new name can put a table in a reference twice", S, "            if {old, new} <= set(f.type.tables):", "            if False:"),
     ("a type can't go before the fields that use it", S, "        for table, f in fields:\n            table.fields[f.name] = replace(f, enum=left)\n",
      "        if fields:\n            raise Refused('type_in_use', 'A field uses it.')\n"),
     ("a new type takes a dropped one's place", S, "table.fields[f.name] = replace(f, enum=left)", "table.fields[f.name] = f"),
